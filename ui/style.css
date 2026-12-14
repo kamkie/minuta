@@ -91,7 +91,7 @@ body.running:not(.showMetrics) .deck { margin-bottom:16px }
 .countdown:empty { display:none }
 #editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
 .running #title { margin:5px 0 12px; font-size:24px }
-.running main { padding:14px 28px; max-width:1500px }
+.running main { padding:14px clamp(14px,2vw,34px); max-width:none }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
 .running .deck .row { gap:16px }
 .running .deck #signal { height:36px; margin:0; width:0; flex:1; min-width:0 }
@@ -110,8 +110,13 @@ progress { margin:0; min-width:0; flex:1 }
 #summary h2 { font-size:14px; margin:12px 0 4px; color:var(--accent) }
 #summary h2:first-child { margin-top:0 }
 #summary div { margin-bottom:5px }
-#panels.zoomQA>:not(#qaPanel) { display:none }
-#panels #qaPanel { flex-basis:285px }
+#panels.zoomQA>dialog:not(#qaPanel),#panels.zoomQA>.divider { display:none }
+#panels :is(#qaPanel,#manualPanel)[open] { display:flex; flex-direction:column; overflow:hidden }
+#panels :is(#qaPanel,#manualPanel) header { flex:none }
+#manualPanel #manual { width:100%; flex:1; min-height:0; resize:none; margin:0; padding:12px; background:var(--field) }
+#liveAnswers,#savedAnswers { min-height:0; overflow:auto; overflow-anchor:none; scrollbar-width:thin; overscroll-behavior:contain }
+#liveAnswers { flex:1 }
+#liveAnswers #answer:empty::before { content:"Zadaj pytanie pod transkrypcją. Tutaj zobaczysz odpowiedzi."; color:var(--muted) }
 #panels #expandQA { color:var(--accent); background:var(--soft); padding:6px 9px; font-size:12px }
 #answer { overflow-wrap:anywhere; line-height:1.55 }
 #answer section { padding:0 2px 18px }
@@ -132,13 +137,13 @@ progress { margin:0; min-width:0; flex:1 }
 .pane button { background:transparent; color:var(--accent); padding:3px 6px; font-size:12px; text-decoration:underline; text-underline-offset:3px }
 #scroll,#hint,#summary { margin-top:10px; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; line-height:1.55 }
 #scroll { line-height:1.65 }
-.turns time { font:12px Consolas,monospace; color:var(--muted); margin-right:9px }
+.turns time,#preview small { display:inline-block; min-width:43px; font:12px Consolas,monospace; color:var(--muted); margin:0 6px 0 0 }
 .turns b { margin-right:8px; color:var(--accent); font-size:13px }
 .turns b.remote { color:#007e78 }
 .dark .turns b.remote { color:#47e8cc }
-#captions>div,#preview>div { margin-bottom:6px }
-#preview:not(:empty) { border-left:3px solid var(--accent); padding:5px 9px; background:var(--soft); border-radius:6px }
-#preview small { display:inline; margin-right:8px; color:var(--accent); font-weight:600 }
+#captions>div,#preview>div { margin-bottom:5px; padding:1px 5px; border-left:2px solid transparent }
+#preview>div { border-color:var(--accent); background:var(--soft); border-radius:4px }
+#preview small { color:var(--accent); font-weight:600 }
 #follow { white-space:nowrap; margin-left:auto }
 .pane .row:has(#follow:not([hidden])) #speaker { display:none }
 #hint { font-weight:550; font-size:16px }
@@ -242,7 +247,12 @@ dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; 
 #speaker { font-size:12px; color:var(--muted);max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .no-ai .right,.no-ai #editPrompts,.no-ai #liveComposer,.no-ai #qaPanel { display:none }
 #savedQA #historyQA { display:none }
-#savedComposer { position:sticky; top:-1px; background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px; margin-bottom:14px; z-index:1 }
+#savedComposer { background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px }
+#savedAnswers { max-height:max(210px,calc(100dvh - 446px)); margin-bottom:8px; scrollbar-width:auto }
+.resultActions { gap:8px; flex-wrap:wrap }
+#files { margin-left:auto }
+#resume { padding:7px 13px; font-size:13px; background:var(--primary); color:var(--cta) }
+#resume svg { width:16px }
 #savedComposer .row { flex-wrap:wrap; gap:4px }
 #savedComposer form { margin-top:8px }
 #qaModel { font-size:12px; overflow-wrap:anywhere; padding:6px; min-width:0 }
@@ -334,30 +344,27 @@ dialog #analysisSettings .modelChoice {
 .bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
 .pane .row .stats { margin-left:auto; background:var(--soft); border-radius:6px; padding:4px 8px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
 .pane .row .stats:hover { text-decoration:underline }
-#splitter { display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
+#rail { order:-4; z-index:4; flex:0 0 46px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-right:1px solid var(--line); background:var(--field) }
+#rail button { position:relative; border-radius:9px; padding:8px; width:36px; height:36px; color:var(--muted); background:transparent }
+#rail button:hover,#rail button:is([aria-expanded=true],[aria-pressed=true]) { background:var(--soft); color:var(--accent) }
+#rail button[aria-expanded=true]::before { content:""; position:absolute; left:-5px; width:3px; height:22px; background:var(--accent); border-radius:3px }
+#rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; left:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
+#rail hr { width:24px; border:0; border-top:1px solid var(--line) }
+body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { display:none }
+#splitter { order:-2; display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
 #splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
-#dock { display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
-#panels .setting header { background:var(--soft); margin-inline:-14px; padding-inline:14px; padding-block:0; border-top:1px solid var(--line) }
-#panels .setting [data-fold] { min-height:44px; color:var(--accent) }
-#panels .setting.folded header { background:var(--surface) }
-#panels .setting.folded [data-fold] { color:inherit }
-#panels .setting.folded header:hover { background:var(--field) }
-#panels .setting #timing { pointer-events:none; position:absolute; right:14px }
+#dock { order:-3; display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
+#panels header h2 { flex:1; color:inherit; font-size:15px; font-weight:650; margin:0 }
 #panels { flex:1; min-height:0; display:flex; flex-direction:column; overflow:auto; scrollbar-width:thin }
 #panels dialog { position:static; flex:var(--weight,100) 0 164px; min-height:0; width:100%; height:auto; margin:0; padding:0 14px 14px; scroll-padding-top:50px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
+#panels.zoomQA #manualPanel[open] { display:none }
 #panels .divider { flex:0 0 8px; background:var(--field); display:grid; place-items:center; touch-action:none; cursor:row-resize; user-select:none }
 #panels .divider::before { content:""; height:3px; width:36px; border-radius:3px; background:var(--muted) }
 #panels .divider:is(:hover,:active,:focus-visible)::before { background:var(--accent) }
 #panels header { min-height:44px; margin-bottom:10px; padding:6px 0; gap:6px; border-bottom:1px solid var(--line); font-size:16px; letter-spacing:0 }
-#panels [data-fold] { flex:1; justify-content:flex-start; background:transparent; color:inherit; font-size:15px; font-weight:650; padding:6px 0; text-align:left }
-#panels [data-fold]::before { content:""; width:6px; height:6px; margin:0 4px; border:solid var(--accent); border-width:0 2px 2px 0; transform:rotate(45deg) translateY(-2px) }
-#panels [data-fold][aria-expanded=false]::before { transform:rotate(-45deg) }
 #panels [data-close] { background:transparent; color:var(--muted); width:28px; height:28px; padding:0; border-radius:6px }
 #panels [data-close]:hover { color:var(--accent); background:var(--soft) }
 #panels #timing { margin:0; font-variant-numeric:tabular-nums }
-#panels dialog.folded { flex:0 0 auto; padding-bottom:0; overflow:hidden; border-bottom:1px solid var(--line) }
-#panels .folded>header { margin:0; border:0 }
-#panels .folded>:not(header) { display:none }
 #panels:has(#picker[open]) #modelsPanel { display:none }
 #panels #picker { flex-basis:320px }
 body:has(#dock:not([hidden]) dialog[open]) #splitter { display:block }
@@ -392,6 +399,25 @@ main { container-type:inline-size }
 @container (max-width:390px){
   #costContent div:not(.row) { display:grid; grid-template-columns:1fr 1fr }
   #catalogFilters button { padding-inline:7px }
+}
+@container (min-width:1320px) {
+  .running:not(.no-ai,.hideHint,.hideSummary) .panes { grid-template-columns:minmax(0,1.35fr) minmax(0,.84fr) minmax(0,1fr) }
+  .running:not(.no-ai,.hideHint,.hideSummary) .right { display:contents }
+}
+.hideHint .right .accent,.hideSummary .right .pane:not(.accent),.hideHint.hideSummary .right { display:none }
+:is(.hideHint,.hideSummary) .right { grid-template-rows:minmax(0,1fr) }
+.hideHint.hideSummary .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) }
+@container (max-width:390px) {
+  .running .deck .row { gap:4px }
+  .running #state { font-size:11px }
+  .running .deck { padding-inline:6px; gap:4px }
+  .running .deck .actions button { padding:8px 6px }
+  .running #clock { font-size:16px }
+  .top button { font-size:12px }
+  .top #date { display:none }
+  .top { gap:0 }
+  .top button svg { width:15px }
+  .right .row { flex-wrap:wrap }
 }
 #costContent table { margin-top:10px; font-size:12px; font-variant-numeric:tabular-nums; width:100%; text-align:right; border-spacing:0 }
 #costContent :is(th,td) { padding:5px clamp(2px,calc(8cqw - 25px),8px) }

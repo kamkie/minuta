@@ -5,9 +5,9 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 ## Pierwsze spotkanie
 
 1. Otwórz plik EXE z folderu `dist`. Po aktualizacji zamknij poprzednią wersję. Minuta działa w jednej instancji.
-2. W **Ustawienia → Modele** wybierz profil, model transkrypcji i modele analizy. Przełącznik obok ustawień zmienia motyw.
+2. W **Modele i konto** wybierz profil, model transkrypcji i modele analizy. Przełącznik obok ustawień zmienia motyw.
 3. W **Dźwięk** wybierz mikrofony i wyjścia, na których słychać rozmówców. Przycisk **Zastosuj** przełącza zestaw również w trakcie spotkania. WASAPI przechwytuje wszystkie aplikacje grające na wybranych wyjściach. Domyślne urządzenie wybrane też z nazwy liczy się w miksie raz. Użycie słuchawek ogranicza echo.
-4. W **Ustawienia → Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
+4. W **Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
 5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. W polu **Zapytaj** zadaj własne pytanie.
 
 ## Mówcy z Teams
@@ -36,21 +36,27 @@ Kliknij model podpowiedzi lub podsumowań, aby otworzyć katalog. Każde pole ma
 
 Przy włączonej analizie Minuta pobiera w tle katalogi modeli tekstowych z API dostawców skonfigurowanych dla aktywnego profilu. Robi to po uruchomieniu, pierwszym wyborze profilu, zmianie klucza oraz co godzinę poza nagrywaniem. Wyniki są przechowywane oddzielnie dla każdego profilu i dostawcy. Jeśli odczyt się nie uda, widać błąd i datę ostatniej zachowanej listy. Przycisk **Odśwież** pozwala ponowić pobieranie. Lista nie gwarantuje uprawnień do generowania. Pobranie katalogu nie wysyła dźwięku ani treści spotkania.
 
-Kliknij **Ustawienia**. Pionowo ułożone nagłówki **Modele i konto**, **Języki i słownik**, **Prompty** i **Klucze API** rozwijają i zwijają zawartość pod spodem. Możesz trzymać kilka paneli otwartych jednocześnie, również z dźwiękiem i kosztami. Esc zamyka ostatnio używany panel. Ponowne kliknięcie **Ustawienia** chowa lub przywraca całą kolumnę.
+Pionowy pasek ikon po lewej otwiera niezależne panele obok rozmowy. Najedź na ikonę, żeby zobaczyć jej nazwę. Możesz trzymać kilka paneli otwartych jednocześnie. Esc zamyka ostatnio używany panel. **Ustawienia** chowają lub przywracają całą kolumnę. Podczas nagrywania ikona ołówka otwiera **Moje notatki**. Ikony żarówki i listy zmieniają widoczność podpowiedzi i ustaleń. Częstotliwość analizy wybierasz w **Promptach**, w tym tryb **Na żądanie**.
 
-Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Lewa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
+Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Prawa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
 
 W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Domyślne odstępy między początkami wywołań to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania. Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wypowiedziach zwiększa liczbę wywołań. Przycisk **Podpowiedz** omija odliczanie. Dla OpenAI Minuta pokazuje [kolejne fragmenty odpowiedzi](https://developers.openai.com/api/docs/guides/streaming-responses) na pytania i podpowiedzi. Przy podpowiedziach [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) korzysta z ustawienia `reasoning.effort=none`.
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
-## Pytania w trakcie rozmowy
+## Pytania i powrót do spotkania
 
-Wpisz pytanie pod transkrypcją. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Po wysłaniu Minuta otwiera panel **Pytania** z najnowszą odpowiedzią na górze. **Powiększ** daje jej całą wysokość kolumny. Historia pytań jest dostępna do zakończenia spotkania.
+Wpisz pytanie pod transkrypcją. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. **Powiększ** daje im całą wysokość kolumny.
+
+Wybierz zapisane spotkanie i zakładkę **Pytania**. Otwarcie historii odczytuje lokalny plik `questions.json`. Od wersji 0.4.4 zawiera tekst pytań i odpowiedzi, czas, model, odniesienie do wcześniejszego pytania i oznaczenie zdjęcia. Wcześniejsze wersje nie zapisywały pytań. Możesz zadać nowe pytanie o wcześniejsze spotkanie bez wznawiania nagrywania. **Dopytaj** wybiera konkretną odpowiedź. Model dostaje końcowy fragment transkrypcji do 48 000 bajtów, aktualne ustalenia i kontekst do sześciu par pytań i odpowiedzi z tego spotkania, łącznie do 12 000 znaków. Ręczne notatki i odpowiedzi asystenta są oddzielone od podsumowania.
+
+**Wznów** na ekranie zapisanego spotkania uruchamia kolejną część nagrania z aktualnie wybranymi urządzeniami i modelami. Oś czasu, notatki, pytania i koszty pozostają wspólne. Minuta zapisuje kolejne pliki `audio-0002.wav`, `audio-0003.wav` itd. Przed aktualizacją eksportu zachowuje jego kopię, np. `Minuta-przed-0002.md`.
 
 Minuta przekształca obraz lokalnie do JPEG o dłuższej krawędzi do 2048 pikseli i wysyła go tylko z tym pytaniem do wybranego modelu. Model musi obsługiwać obrazy. Minuta nie zapisuje zdjęcia w plikach spotkania. Domyślnie do podpowiedzi dodaje krótki fragment tekstu ostatniego pytania i odpowiedzi. Możesz wyłączyć tę funkcję w **Promptach**. W przypadku [Gemini 4 Neon](https://aistudio.google.com/docs/thinking) Minuta stosuje niski poziom rozumowania tylko dla podpowiedzi.
 
 ## Koszty API
+
+Przycisk **Metryki** włącza lub ukrywa bieżące koszty, czasy i poziomy sygnału. Domyślnie są schowane. Minuta pamięta wybór. Czas ostatniej pełnej odpowiedzi i odliczanie do następnego wywołania widać osobno. Koszt dopytywania po spotkaniu zwiększa sumę w aplikacji i w `costs.json`. Średnia USD/h obejmuje tylko czas i koszty nagrywania z analizą. Dopytanie po zakończeniu spotkania pozostawia eksport `Minuta.md` bez zmian.
 
 Pasek podczas rozmowy i w historii pokazuje szacunek w USD oraz średnią w USD/h. Minuta dzieli koszt przez czas nagrania z pominięciem pauz. Szczegóły pokazują osobno koszt godzinowy transkrypcji i analizy oraz tokeny rozumowania, gdy dostawca je raportuje. Panel **Koszty API** sumuje koszty i czas spotkań z wyceną z danego miesiąca lub całej historii. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
 

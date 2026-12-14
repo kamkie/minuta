@@ -18,6 +18,18 @@
     <symbol id="pc" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
     <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3m-4 5v2"/></symbol>
   </svg>
+  <div id="rail" role="group" aria-label="Panele Minuty">
+    <button id="toolNotes" class="liveOnly" data-panel="manualPanel" aria-label="Moje notatki"><svg viewBox="0 0 24 24"><path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/></svg></button>
+    <button id="toolQA" class="liveAI" data-panel="qaPanel" aria-label="Pytania"><svg viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.5M12 15v.1"/></svg></button>
+    <button id="toolHint" class="liveAI" aria-label="Podpowiedź" aria-controls="hint" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg></button>
+    <button id="toolSummary" class="liveAI" aria-label="Ustalenia na żywo" aria-controls="summary" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h17"/></svg></button>
+    <hr class="liveOnly">
+    <button id="toolModels" data-panel="modelsPanel" aria-label="Modele i konto"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></button>
+    <button id="toolTerms" data-panel="termsPanel" aria-label="Języki i słownik"><svg viewBox="0 0 24 24"><path d="M12 6q-5-3-10-2v15q5-1 10 2 5-3 10-2V4q-5-1-10 2Zm0 0v15M5 9l4 1M5 13l4 1"/></svg></button>
+    <button id="toolPrompts" data-panel="promptsPanel" aria-label="Prompty"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg></button>
+    <button id="toolAudio" data-panel="audioPanel" aria-label="Dźwięk"><svg><use href="#mic"/></svg></button>
+    <button id="toolKeys" data-panel="keysPanel" aria-label="Klucze API"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg></button>
+  </div>
   <aside>
     <header><span><svg><use href="#wave"/></svg></span>Minuta</header>
     <button id="new"><b>＋</b> Nowe spotkanie</button>
@@ -77,21 +89,20 @@
           <button type="button" id="historyQA" class="quiet" title="Pytania z tej rozmowy" hidden>Pytania</button>
           <button id="ask">Zapytaj</button>
         </form></div>
-        <details><summary>Moje notatki</summary><textarea id="manual" placeholder="Prywatne, zapisane tylko w pliku spotkania"></textarea></details>
       </div>
     </section>
     <section id="result" hidden>
       <h1 id="name"></h1>
-      <div class="row"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button></div>
+      <div class="row resultActions"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button><button id="resume" title="Kontynuuj nagrywanie w tym samym spotkaniu"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></svg>Wznów</button></div>
       <button id="savedCost" class="bill" hidden></button>
       <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button><button id="questionsTab">Pytania</button></div>
       <section id="savedQA" hidden>
+        <p id="noQuestions">Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.</p>
+        <div id="savedAnswers"></div>
         <div id="savedComposer">
           <div class="row"><b>Dopytaj o spotkanie</b><button id="qaModel" class="quiet" title="Zmień konto lub model"></button></div>
           <button id="replyTo" title="Usuń odniesienie do odpowiedzi" hidden></button>
         </div>
-        <p id="noQuestions">Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.</p>
-        <div id="savedAnswers"></div>
       </section>
       <article id="text"></article>
     </section>
@@ -114,18 +125,22 @@
   <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Szerokość paneli" tabindex="0" title="Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić domyślną."></div>
   <section id="dock" aria-label="Panele boczne" hidden>
     <div id="panels">
+  <dialog id="manualPanel" aria-labelledby="manualTitle">
+    <header><h2 id="manualTitle">Moje notatki</h2><button aria-label="Zamknij notatki" data-close>×</button></header>
+    <textarea id="manual" aria-label="Moje notatki" placeholder="Notatki zapiszą się lokalnie razem ze spotkaniem."></textarea>
+  </dialog>
   <dialog id="qaPanel" aria-labelledby="qaTitle">
-    <header><button id="qaTitle" data-fold>Pytania</button><button id="expandQA" class="quiet" title="Powiększ panel odpowiedzi">Powiększ</button><button aria-label="Zamknij pytania" data-close>×</button></header>
-    <div id="answer" aria-live="polite"></div>
+    <header><h2 id="qaTitle">Pytania</h2><button id="expandQA" class="quiet" title="Powiększ panel odpowiedzi">Powiększ</button><button aria-label="Zamknij pytania" data-close>×</button></header>
+    <div id="liveAnswers"><div id="answer" aria-live="polite"></div></div>
   </dialog>
   <dialog id="costPanel" aria-labelledby="costTitle">
-    <header><button id="costTitle" data-fold>Koszty i czasy odpowiedzi</button><button aria-label="Zamknij koszty" data-close>×</button></header>
+    <header><h2 id="costTitle">Koszty i czasy odpowiedzi</h2><button aria-label="Zamknij koszty" data-close>×</button></header>
     <label id="periodLabel">Okres<select id="period"></select></label>
     <div id="costContent"></div>
     <p>Szacunek w USD według standardowych stawek dostawców z 14.12.2026. Nie uwzględnia rabatów, podatków ani darmowych limitów. Czas wysłanego audio sumuję osobno dla mikrofonów i dźwięku komputera. Gemini Live ma stawkę uśrednioną.</p>
   </dialog>
   <dialog id="audioPanel" aria-labelledby="audioTitle">
-    <header><button id="audioTitle" data-fold>Dźwięk</button><button aria-label="Zamknij dźwięk" data-close>×</button></header>
+    <header><h2 id="audioTitle">Dźwięk</h2><button aria-label="Zamknij dźwięk" data-close>×</button></header>
     <p>Możesz zaznaczyć kilka urządzeń. Źródła w każdej grupie są miksowane do jednego kanału.</p>
     <div class="row"><h3>Mikrofony · Ja</h3><button class="quiet" id="reloadAudio">Odśwież</button></div>
     <div id="microphones"></div>
@@ -135,8 +150,8 @@
     <p id="audioError" role="alert"></p>
     <button id="applyAudio">Zastosuj</button>
   </dialog>
-  <dialog id="modelsPanel" aria-labelledby="modelsTitle" class="setting folded" open>
-    <header><button id="modelsTitle" data-fold aria-controls="models">Modele i konto</button></header>
+  <dialog id="modelsPanel" aria-labelledby="modelsTitle" class="setting">
+    <header><h2 id="modelsTitle">Modele i konto</h2><button aria-label="Zamknij modele" data-close>×</button></header>
     <section id="models">
       <label>Konto API<select id="account"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select></label>
       <label>Transkrypcja<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (po frazie)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · lokalnie, po frazie</option></select></label>
@@ -155,8 +170,8 @@
       <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
     </section>
   </dialog>
-  <dialog id="termsPanel" aria-labelledby="termsTitle" class="setting folded" open>
-    <header><button id="termsTitle" data-fold aria-controls="terms">Języki i słownik</button></header>
+  <dialog id="termsPanel" aria-labelledby="termsTitle" class="setting">
+    <header><h2 id="termsTitle">Języki i słownik</h2><button aria-label="Zamknij słownik" data-close>×</button></header>
     <section id="terms">
       <div class="row"><h3>Języki rozmowy</h3><select id="langMode" aria-label="Wykrywanie języków"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
       <div id="languages" class="tags"></div>
@@ -169,8 +184,8 @@
       <div id="moreSuggestions"></div>
     </section>
   </dialog>
-  <dialog id="promptsPanel" aria-labelledby="promptsTitle" class="setting folded" open>
-    <header><button id="promptsTitle" data-fold aria-controls="prompts">Prompty</button><small id="timing"></small></header>
+  <dialog id="promptsPanel" aria-labelledby="promptsTitle" class="setting">
+    <header><h2 id="promptsTitle">Prompty</h2><small id="timing"></small><button aria-label="Zamknij prompty" data-close>×</button></header>
       <section id="prompts">
         <label class="device"><input type="checkbox" id="showMetrics">Pokazuj na żywo koszty, czasy i poziomy dźwięku</label>
         <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
@@ -181,8 +196,8 @@
       </section>
 
   </dialog>
-  <dialog id="keysPanel" aria-labelledby="keysTitle" class="setting folded" open>
-    <header><button id="keysTitle" data-fold aria-controls="keys">Klucze API</button></header>
+  <dialog id="keysPanel" aria-labelledby="keysTitle" class="setting">
+    <header><h2 id="keysTitle">Klucze API</h2><button aria-label="Zamknij klucze" data-close>×</button></header>
     <section id="keys">
       <label>Profil kluczy<select id="keyAccount"><option value="personal">Prywatny</option><option value="work">Służbowy</option></select></label>
       <p>Minuta zapisuje klucze w Menedżerze poświadczeń Windows. Zapisany klucz ma pierwszeństwo przed zmienną środowiskową.</p>

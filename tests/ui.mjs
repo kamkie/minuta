@@ -54,8 +54,9 @@ try {
         case 'forget_key':
         case 'switch_audio':
         case 'vocabulary':return;
-        case 'start':return id;
-        case 'meter':return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
+        case 'start':window.resumed=!!args.resume;return id;
+        case 'meter':if(window.resumed)return {costs,speaker:'',revision:0,text:null,preview:'',levels:[0,0],ms:17500};
+          return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
           suggestions:args.revision?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
         case 'record_timing':{
           const task=costs.tasks.find(t=>t.mode===args.mode);
@@ -103,7 +104,7 @@ try {
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
   const el=id=>page.locator('#'+id);
-  const tool=name=>el(name+'Title');
+  const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
   await page.waitForSelector('#outputs input[value=abc]',{state:'attached'});
   assert.equal(await el('account').inputValue(),'personal');
@@ -186,7 +187,6 @@ try {
   assert(!await el('terms').isVisible());
   assert(await el('modelsPanel').isVisible());
   await tool('models').click();
-  await el('settings').click();
   assert(!await el('dock').isVisible());
   await el('title').fill('Release plan');
   await el('sound').click();
@@ -204,6 +204,24 @@ try {
   assert.equal(await page.locator('#captions time').first().textContent(),'00:02');
   assert.equal(await page.locator('#captions b.remote').textContent(),'Ewa');
   assert.equal(await page.locator('#captions b.self').textContent(),'Ja');
+  assert.equal(await page.locator('#captions>div').first().evaluate(e=>e.offsetHeight),await page.locator('#preview>div').evaluate(e=>e.offsetHeight));
+  await tool('notes').click();
+  await el('manual').fill('Notatka');
+  await tool('prompts').click();
+  await page.setViewportSize({width:1600,height:940});
+  await page.mouse.move(1100,90);
+  await page.screenshot({path:'target/tool-windows.png'});
+  assert(await el('manual').isVisible() && await el('hintPrompt').isVisible());
+  await tool('notes').click();
+  assert(await el('manual').isHidden() && await el('hintPrompt').isVisible());
+  await tool('prompts').click();
+  await page.mouse.move(900,130);
+  await page.screenshot({path:'target/wide-live.png'});
+  assert(await el('hint').evaluate(e=>e.getBoundingClientRect().right<document.getElementById('summary').getBoundingClientRect().left));
+  await tool('hint').click();
+  assert(await el('hint').isHidden() && await el('summary').isVisible());
+  await tool('hint').click();
+  await page.setViewportSize({width:1100,height:820});
   assert(await el('liveCost').isHidden());
   assert(await el('hintStats').isHidden());
   await page.screenshot({path:'target/clean-live.png'});
@@ -224,7 +242,7 @@ try {
   await el('suggestions').getByRole('button',{name:'Dodaj GitOps'}).click();
   assert.doesNotMatch(await el('keywords').textContent(),/GUI/);
   await el('pause').click();
-  await page.getByText('Wznów',{exact:true}).click();
+  await page.getByRole('button',{name:'Wznów',exact:true}).click();
   await el('editPrompts').click();
   await el('hintTime').selectOption('5');
   await el('summaryTime').selectOption('40');
@@ -233,12 +251,12 @@ try {
   assert(await el('promptsPanel').isVisible());
   assert(!await page.locator(':modal').count());
   const width=await el('dock').evaluate(e=>e.offsetWidth);
-  await el('splitter').press('ArrowLeft');
+  await el('splitter').press('ArrowRight');
   assert.equal(await el('dock').evaluate(e=>e.offsetWidth),width+20);
   const bounds=await el('splitter').boundingBox();
   await page.mouse.move(bounds.x+3,bounds.y+50);
   await page.mouse.down();
-  await page.mouse.move(bounds.x+33,bounds.y+50);
+  await page.mouse.move(bounds.x-27,bounds.y+50);
   await page.mouse.up();
   assert(await el('dock').evaluate(e=>e.offsetWidth)<width);
   await page.screenshot({path:'target/docked.png'});
@@ -262,21 +280,21 @@ try {
   assert(await el('hintPrompt').isVisible());
   assert(await el('languageSearch').isVisible());
   assert(await page.evaluate(()=>{
-    const buttons=[...document.querySelectorAll('.setting [data-fold]')].map(e=>e.getBoundingClientRect());
+    const buttons=[...document.querySelectorAll('#rail [data-panel]')].filter(e=>e.dataset.panel!=='audioPanel'&&!e.classList.contains('liveOnly')&&!e.classList.contains('liveAI')).map(e=>e.getBoundingClientRect());
     return buttons.length===4 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
   }));
-  await el('promptsTitle').click();
+  await tool('prompts').click();
   assert(!await el('hintPrompt').isVisible());
   assert.equal(await split.count(),0);
   assert(await el('languageSearch').isVisible());
   await el('settings').click();
   assert(!await el('dock').isVisible());
   await el('settings').click();
-  assert.equal(await el('promptsTitle').getAttribute('aria-expanded'),'false');
-  await el('promptsTitle').click();
+  assert.equal(await tool('prompts').getAttribute('aria-expanded'),'false');
+  await tool('prompts').click();
   assert.equal(await el('hintPrompt').inputValue(),'Zapytaj o testy');
   await el('sound').click();
-  assert.equal(await page.locator('#panels dialog[open]:not(.folded)').count(),3);
+  assert.equal(await page.locator('#panels dialog[open]').count(),3);
   await close();
   assert(!await el('audioPanel').isVisible());
   await tool('terms').click();
@@ -324,8 +342,16 @@ try {
   await close();
   await el('historyQA').click();
   assert.match(await el('answer').innerText(),/Jaki jest plan\?/);
-  assert(await el('qaPanel').evaluate(e=>e.scrollHeight>e.clientHeight));
-  assert.match(await page.locator('#answer section').first().innerText(),/Plan testów/);
+  await page.waitForFunction(()=>nearEnd(document.querySelector('#liveAnswers')));
+  assert(await el('liveAnswers').evaluate(e=>e.scrollHeight>e.clientHeight));
+  assert.match(await page.locator('#answer section').last().innerText(),/Plan testów/);
+  await page.setViewportSize({width:980,height:680});
+  await page.waitForFunction(()=>nearEnd(document.querySelector('#liveAnswers')));
+  await page.setViewportSize({width:1100,height:820});
+  await el('liveAnswers').evaluate(e=>e.scrollTop=0);
+  await page.waitForFunction(()=>!document.querySelector('#liveAnswers').follow);
+  await page.setViewportSize({width:1120,height:830});
+  assert.equal(await el('liveAnswers').evaluate(e=>e.scrollTop),0);
   await page.screenshot({path:'target/long-answer.png'});
   await close();
   await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
@@ -444,7 +470,7 @@ try {
   await el('questionsTab').click();
   assert.equal(await page.locator('#savedAnswers section').count(),2);
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='assist')),false);
-  await page.locator('#savedAnswers section').last().getByRole('button',{name:'Dopytaj'}).click();
+  await page.locator('#savedAnswers section').first().getByRole('button',{name:'Dopytaj'}).click();
   assert.match(await el('replyTo').innerText(),/Kiedy/);
   await el('question').fill('Od której godziny?');
   await el('ask').click();
@@ -455,7 +481,7 @@ try {
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='record_timing').args.mode),'followup');
   assert.match(await el('savedCost').innerText(),/0,0094 USD/);
   assert.match(await el('savedCost').innerText(),/2,016 USD\/h/);
-  assert.equal(await page.locator('#savedAnswers .reply strong').first().textContent(),'10:00');
+  assert.equal(await page.locator('#savedAnswers .reply strong').last().textContent(),'10:00');
   await page.screenshot({path:'target/meeting-questions.png'});
   await el('savedCost').click();
   assert.match(await el('costContent').innerText(),/Pytania po spotkaniu · 0,001 USD/);
@@ -471,6 +497,14 @@ try {
   assert.equal(await page.locator('#savedAnswers section').count(),3);
   await el('full').click();
   assert.match(await el('text').innerText(),/Friday/);
+  await el('resume').click();
+  await page.waitForFunction(()=>document.querySelector('#clock').textContent==='00:00:17');
+  assert.equal(await el('manual').inputValue(),'Notatka');
+  assert.match(await el('captions').innerText(),/Friday/);
+  assert.equal(await page.locator('#answer section').count(),3);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='start').args.resume),'20261214120000999');
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='assist').length),1);
+  await el('stop').click();
   await el('new').click();
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();
@@ -488,7 +522,7 @@ try {
   await tool('models').click();
   await tool('keys').click();
   await tool('prompts').click();
-  assert.equal(await page.locator('#panels dialog[open]:not(.folded)').count(),4);
+  assert.equal(await page.locator('#panels dialog[open]').count(),4);
   for(const name of ['models','terms','prompts','keys']){
     const pane=el(name+'Panel');
     await pane.scrollIntoViewIfNeeded();
@@ -519,7 +553,6 @@ try {
   await el('account').selectOption('');
   await close();
   await tool('terms').click();
-  await el('settings').click();
   assert(await el('record').isEnabled());
   await page.screenshot({path:'target/compact.png'});
   assert(await page.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth));

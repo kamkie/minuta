@@ -28,7 +28,7 @@ function controls() {
   document.body.classList.toggle('running',recording);
   for(const id of ['account','stt','teams','context','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
   $('record').disabled = locked || !!needs() || !selected.length;
-  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel']) $(id).disabled = locked;
+  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
   for (const item of $('list').children) item.disabled = locked || recording;
@@ -49,9 +49,11 @@ function wave() {
   if (!c.clientWidth) return;
   const scale = window.devicePixelRatio || 1;
   const w = c.clientWidth, h = c.clientHeight;
-  c.width = w*scale; c.height = h*scale;
+  if(c.width!==Math.round(w*scale))c.width=Math.round(w*scale);
+  if(c.height!==Math.round(h*scale))c.height=Math.round(h*scale);
   const ctx = c.getContext('2d');
-  ctx.scale(scale,scale);
+  ctx.setTransform(scale,0,0,scale,0,0);
+  ctx.clearRect(0,0,w,h);
   const step = w/peaks.length;
   ctx.lineWidth = Math.max(2,step*.53);
   ctx.lineCap = 'round';
@@ -278,9 +280,11 @@ function update(mode,force=false){
   const dirty=seen[mode]!==revision;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
-  stats.textContent=lastTotal[mode]!=null?seconds(lastTotal[mode]):'Czasy';
-  $(mode+'Next').textContent=started[mode]!=null?seconds(Math.floor((now-started[mode])/100)*100)+'…':
+  const label=lastTotal[mode]!=null?seconds(lastTotal[mode]):'Czasy';
+  if(stats.textContent!==label)stats.textContent=label;
+  const remaining=started[mode]!=null?seconds(Math.floor((now-started[mode])/100)*100)+'…':
     automatic && next>now?'Za '+Math.ceil((next-now)/1000)+' s':'';
+  if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
   if(!force && (!automatic || now<next)) return;
   const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
@@ -295,15 +299,19 @@ async function poll(){
   try {
     const info=await invoke('meter',{revision});
     if(!info || !recording || locked) return;
-    $('clock').textContent=clock(info.ms);
+    const time=clock(info.ms);
+    if($('clock').textContent!==time)$('clock').textContent=time;
     elapsed=info.ms;
     renderBill($('liveCost'),info.costs,elapsed);
     const [a,b]=info.levels.map(Math.sqrt);
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
     if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
-    $('speaker').textContent=info.speaker?'Teams · '+info.speaker:($('teams').checked?'Ja / Rozmówcy':'');
-    $('speaker').title=info.speaker?'Ostatni mówca widoczny w panelu Teams':'Brak aktywnego panelu transkrypcji Teams';
+    const speaker=info.speaker?'Teams · '+info.speaker:($('teams').checked?'Ja / Rozmówcy':'');
+    if($('speaker').textContent!==speaker){
+      $('speaker').textContent=speaker;
+      $('speaker').title=info.speaker?'Ostatni mówca widoczny w panelu Teams':'Brak aktywnego panelu transkrypcji Teams';
+    }
     if(info.suggestions)discover(info.suggestions);
     const scroll=$('scroll');
     const follow=nearEnd(scroll);
@@ -313,7 +321,7 @@ async function poll(){
       transcript=info.text;
       renderTranscript($('captions'),transcript);
     }
-    const preview=info.preview || (revision?'':'Czekam na pierwszą wypowiedź…');
+    const preview=info.preview || (transcript?'':'Czekam na pierwszą wypowiedź…');
     const changed=$('preview').turn!==preview;
     if(changed){
       $('preview').turn=preview;
@@ -326,16 +334,26 @@ async function poll(){
   finally{polling=false;}
 }
 
-action('record',()=>serial(async()=>{
+async function startMeeting(resume=null){
+  const old=resume?meetings.find(m=>m.id===resume):null;
+  if(resume && (!old || !doc))return;
+  if(resume && (needs() || !selected.length)){
+    if(!selected.length)await openAudio();else openPanel('modelsPanel');
+    return warn(needs()||'Wybierz źródło dźwięku.');
+  }
   $('picker').close();
   if($('costPanel').open)closePanel($('costPanel'));
   const config=settings();
+  if(old)config.context='';
   $('record').textContent='Uruchamianie…';
   try {
-    active=await invoke('start',{title:$('title').value,settings:config,
+    active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
       teams:$('teams').checked,ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
+  resetQuestions();
+  $('studio').hidden=false;
+  $('result').hidden=true;
   $('liveCost').hidden=true;
   transcript=summary=lastError=lastQA='';
   clearPhoto();
@@ -356,10 +374,28 @@ action('record',()=>serial(async()=>{
   for(const id of ['captions','preview','answer']) $(id).textContent='';
   $('question').value='';
   $('speaker').textContent='';
+  $('clock').textContent=clock(old?.duration||0);
+  if(old){
+    $('title').value=old.title;
+    $('manual').value=old.manual;
+    transcript=doc.transcript;
+    summary=doc.summary;
+    renderTranscript($('captions'),transcript);
+    if(summary){
+      $('summary').replaceChildren();
+      appendSummary($('summary'),summary);
+    }
+    renderQuestions(doc.questions||[],false);
+    const last=doc.questions?.findLast(q=>q.answer);
+    if(last)lastQA='Pytanie: '+last.question.slice(0,350)+'\nOdpowiedź: '+last.answer.slice(0,1100);
+    requestAnimationFrame(()=>$('scroll').scrollTop=$('scroll').scrollHeight);
+  }
   resetDiscovery();
   document.querySelector('main').scrollTop=0;
   interval=setInterval(poll,150);
-}));
+}
+action('record',()=>serial(()=>startMeeting()));
+action('resume',()=>serial(()=>startMeeting(active)));
 action('pause',()=>serial(async()=>{
   await invoke('pause',{paused:!paused});
   paused=!paused;
@@ -368,6 +404,7 @@ action('stop',()=>serial(async()=>{
   clearInterval(interval);
   clearPhoto();
   if($('qaPanel').open)closePanel($('qaPanel'));
+  if($('manualPanel').open)closePanel($('manualPanel'));
   $('stop').textContent='Zapisywanie…';
   let failure;
   try {
@@ -386,7 +423,7 @@ action('stop',()=>serial(async()=>{
   await Promise.allSettled([...pending.values()]);
   lastQA='';
   $('answer').replaceChildren();
-  if($('analysis').checked && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || !summary)) {
+  if($('analysis').checked && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || (!summary && revision))) {
     $('text').textContent='Zapisuję ostatnie ustalenia…';
     await request('summary');
   }
@@ -448,15 +485,17 @@ function billValues(box,costs,ms){
   const unpriced=costs.missing && !costs.llm_usd;
   const total=(costs.audio_usd||0)+costs.llm_usd;
   const liveTotal=Math.max(0,total-followupCost(costs));
-  box.replaceChildren();
+  let index=0;
   for(const [name,value] of [
     ['Transkrypcja',amount(costs.audio_usd)],
     ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
     [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)],
     [partial?'Częściowo':'Na żywo',partial&&!liveTotal?'—':hourly(liveTotal,ms)]
   ]){
-    const item=line(box,'span',name+' ');
-    line(item,'b',value);
+    const item=box.children[index++]||line(box,'span',name+' ');
+    if(item.firstChild.data!==name+' ')item.firstChild.data=name+' ';
+    if(!item.firstElementChild)line(item,'b',value);
+    else if(item.firstElementChild.textContent!==value)item.firstElementChild.textContent=value;
   }
 }
 let selectedBill, billDuration, billDetails=false, billKey='';
@@ -469,7 +508,7 @@ function renderBill(target,costs,ms){
   if(target.id==='liveCost')$('hintStats').disabled=$('summaryStats').disabled=false;
   selectedBill=costs;
   billDuration=ms;
-  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs]);
+  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs.tasks,costs.missing]);
   if(key===billKey)return;
   billKey=key;
   billValues(target,costs,ms);
@@ -515,7 +554,9 @@ function showBill(){
   }
   line(content,'h3','Transkrypcja');
   line(content,'strong',costs.speech);
-  if(costs.speech==='whisper')line(content,'p','Przetwarzanie lokalne · 0 USD');
+  if(costs.audio_segments?.length){
+    costs.audio_segments.forEach((s,i)=>line(content,'p','Część '+(i+1)+' · '+s.model+' · '+amount(s.usd)+' · Mikrofon '+seconds(s.ms[0])+' · Komputer '+seconds(s.ms[1])));
+  } else if(costs.speech==='whisper')line(content,'p','Przetwarzanie lokalne · 0 USD');
   else {
     const lanes=line(content,'div','');lanes.className='lanes';
     ['Mikrofon','Komputer'].forEach((source,i)=>line(line(lanes,'span',source+' · wysłano'),'b',seconds(costs.audio_ms[i])));

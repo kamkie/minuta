@@ -60,7 +60,7 @@ function renderTranscript(box,source,preview=false){
     if(!parts){row.textContent=raw;continue;}
     const [,time,speaker,text]=parts;
     if(time){line(row,'time',time);row.append(' ');}
-    if(preview){line(row,'small','Na żywo');row.append(' ');}
+    if(preview){line(row,'small','Teraz');row.append(' ');}
     line(row,'b',speaker).className=speaker==='Ja'?'self':'remote';
     row.append(' '+text);
   }
@@ -76,6 +76,18 @@ function bindScroll(){
   new ResizeObserver(()=>{
     if($('follow').hidden)scroll.scrollTop=scroll.scrollHeight;
   }).observe(scroll);
+  for(const view of [$('liveAnswers'),$('savedAnswers')]){
+    view.follow=true;
+    view.onscroll=()=>{if(view.clientHeight)view.follow=nearEnd(view);};
+    new ResizeObserver(()=>{
+      if(view.follow && view.clientHeight)view.scrollTop=view.scrollHeight;
+    }).observe(view);
+  }
+  new ResizeObserver(scrollQuestions).observe($('answer'));
+}
+function scrollQuestions(){
+  const view=$('answer').parentElement;
+  if(view.follow)view.scrollTop=view.scrollHeight;
 }
 
 let attachment=null, photoRevision=0, preparing=false, replyTo=null;
@@ -94,7 +106,8 @@ function resetQuestions(){
   $('question').value='';
   $('question').placeholder='Zapytaj o rozmowę lub wklej obraz…';
   $('liveComposer').append($('questionForm'));
-  $('qaPanel').append($('answer'));
+  $('liveAnswers').append($('answer'));
+  $('liveAnswers').follow=true;
   $('answer').replaceChildren();
   $('savedQA').hidden=true;
   $('text').hidden=false;
@@ -111,13 +124,18 @@ function showQuestions(){
   const items=doc.questions||[];
   $('noQuestions').hidden=!!items.length;
   $('noQuestions').textContent=doc.questions_error||'Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.';
-  $('answer').replaceChildren();
+  renderQuestions(items,true);
+  labels();
+}
+function renderQuestions(items,archived){
+  const history=$('answer');
+  history.replaceChildren();
   for(const [index,item] of items.entries()){
     const card=document.createElement('section');
     const top=line(card,'div','');top.className='row';
     const when=new Date(item.at).toLocaleString('pl-PL',{dateStyle:'short',timeStyle:'short'});
     line(top,'small',[when,item.after?'Po spotkaniu':'Na żywo',item.model,item.image?'Ze zdjęciem':''].filter(Boolean).join(' · '));
-    if(item.answer)top.append(button('Dopytaj',()=>{
+    if(archived && item.answer)top.append(button('Dopytaj',()=>{
       if(locked)return;
       selectReply(index);
       $('savedComposer').scrollIntoView({block:'nearest'});
@@ -130,9 +148,14 @@ function showQuestions(){
     const response=line(card,'div','');response.className='reply';
     if(item.answer)appendSummary(response,item.answer);
     else line(response,'small','Brak zapisanej odpowiedzi.');
-    $('answer').prepend(card);
+    history.append(card);
   }
-  labels();
+  history.parentElement.follow=true;
+  scrollQuestions();
+  if(!archived){
+    $('historyQA').hidden=!items.length;
+    $('historyQA').textContent='Pytania · '+items.length;
+  }
 }
 function clearPhoto(){
   photoRevision++;
@@ -210,17 +233,18 @@ function beginQuestion(question,image){
   line(entry,'strong',question);
   const response=line(entry,'div','Przygotowuję odpowiedź…');
   response.className='reply';
-  $('answer').prepend(entry);
+  $('answer').append(entry);
+  $('answer').parentElement.follow=true;
   if(archivedQuestions()){
     $('noQuestions').hidden=true;
-    document.querySelector('main').scrollTop=0;
+    scrollQuestions();
     return response;
   }
   $('historyQA').hidden=false;
   $('historyQA').textContent='Pytania · '+$('answer').childElementCount;
   const focus=document.activeElement;
   openPanel('qaPanel');
-  $('qaPanel').scrollTop=0;
+  scrollQuestions();
   if(focus===$('question')||focus===$('ask'))$('question').focus({preventScroll:true});
   return response;
 }

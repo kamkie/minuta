@@ -21,15 +21,6 @@ function button(title,fn,cls=''){
   return b;
 }
 const panelHistory=[];
-function foldPanel(panel,folded){
-  if(folded && panel.id==='qaPanel')zoomQA(false);
-  if(folded && panel===$('keysPanel'))clearKeyFields();
-  panel.classList.toggle('folded',folded);
-  const toggle=panel.querySelector('[data-fold]');
-  toggle.setAttribute('aria-expanded',String(!folded));
-  toggle.title=folded?'Rozwiń panel':'Zwiń panel';
-  if(panel.open)syncDividers();
-}
 function rememberPanel(panel){
   const i=panelHistory.indexOf(panel);
   if(i>=0)panelHistory.splice(i,1);
@@ -40,16 +31,16 @@ function openPanel(id){
   const panel=$(id);
   $('dock').hidden=false;
   if(id==='modelsPanel')$('picker').close();
-  foldPanel(panel,false);
   if(!panel.open)panel.show();
   rememberPanel(panel);
   panel.scrollIntoView({block:'nearest'});
 }
 function closePanel(panel){
   if(panel.id==='qaPanel')zoomQA(false);
-  if(panel.classList.contains('setting'))foldPanel(panel,true);
-  else panel.close();
-  if(!$('panels').querySelector('dialog[open]:not(.folded)'))$('dock').hidden=true;
+  if(panel.id==='keysPanel')clearKeyFields();
+  if(panel.id==='modelsPanel')$('picker').close();
+  panel.close();
+  if(!$('panels').querySelector('dialog[open]'))$('dock').hidden=true;
 }
 function clearKeyFields(){
   $('keyForms').querySelectorAll('input').forEach(input=>input.value='');
@@ -96,29 +87,52 @@ function divider(above,below){
 function syncDividers(){
   const dock=$('panels');
   for(const handle of dock.querySelectorAll('.divider'))handle.remove();
-  const open=Array.from(dock.querySelectorAll('dialog[open]:not(.folded)'))
+  const open=Array.from(dock.querySelectorAll('dialog[open]'))
     .filter(p=>p.id!=='modelsPanel'||!$('picker').open);
   for(let i=1;i<open.length;i++)open[i].before(divider(open[i-1],open[i]));
 }
 function bindPanels(){
   const panels=$('panels'), dock=$('dock');
+  const tools=$('rail').querySelectorAll('[data-panel]');
   function sync(){
     syncDividers();
     $('settings').setAttribute('aria-expanded',String(!dock.hidden));
+    for(const tool of tools){
+      tool.setAttribute('aria-expanded',String(!dock.hidden && $(tool.dataset.panel).open &&
+        (!panels.classList.contains('zoomQA') || tool.dataset.panel==='qaPanel')));
+    }
   }
-  new MutationObserver(sync).observe(panels,{attributes:true,attributeFilter:['open'],subtree:true});
+  const changes=new MutationObserver(sync);
+  changes.observe(panels,{attributes:true,attributeFilter:['open'],subtree:true});
+  new MutationObserver(sync).observe(panels,{attributes:true,attributeFilter:['class']});
   new MutationObserver(sync).observe(dock,{attributes:true,attributeFilter:['hidden']});
   $('settings').setAttribute('aria-controls','dock');
   $('settings').onclick=()=>{
     if(panels.classList.contains('zoomQA')){zoomQA(false);return;}
-    if(dock.hidden && !panels.querySelector('dialog[open]:not(.folded)'))openPanel('modelsPanel');
+    if(dock.hidden && !panels.querySelector('dialog[open]'))openPanel('modelsPanel');
     else dock.hidden=!dock.hidden;
     if(dock.hidden)clearKeyFields();
   };
-  for(const toggle of panels.querySelectorAll('[data-fold]')){
-    const panel=toggle.closest('dialog');
-    if(panel.open)foldPanel(panel,true);
-    toggle.onclick=()=>panel.classList.contains('folded')?openPanel(panel.id):foldPanel(panel,true);
+  for(const tool of tools){
+    const panel=$(tool.dataset.panel);
+    tool.setAttribute('aria-controls',panel.id);
+    tool.onclick=async()=>{
+      if(tool.getAttribute('aria-expanded')==='true')return closePanel(panel);
+      if(panel.id==='audioPanel' && !panel.open){
+        try {await openAudio();}catch(e){warn(e);}
+        return;
+      }
+      openPanel(panel.id);
+      if(panel.id==='manualPanel')$('manual').focus();
+      if(panel.id==='qaPanel')$('question').focus({preventScroll:true});
+    };
+  }
+  for(const name of ['Hint','Summary']){
+    const tool=$('tool'+name);
+    tool.onclick=()=>{
+      const hidden=document.body.classList.toggle('hide'+name);
+      tool.setAttribute('aria-pressed',String(!hidden));
+    };
   }
   for(const event of ['pointerdown','focusin'])panels.addEventListener(event,e=>{
     const panel=e.target.closest('dialog');
@@ -128,7 +142,7 @@ function bindPanels(){
   const bar=$('splitter');
   let preferred=Number(localStorage.getItem('panelWidth'));
   function resize(value){
-    const max=Math.min(700,Math.floor(innerWidth*.46));
+    const max=Math.max(326,Math.min(700,Math.floor(innerWidth*.46),innerWidth-430));
     const width=Math.round(Math.min(max,Math.max(326,value||innerWidth*.35)));
     document.body.style.setProperty('--panel',width+'px');
     bar.setAttribute('aria-valuemin',326);
@@ -144,11 +158,15 @@ function bindPanels(){
   }
   resize(preferred);
   window.addEventListener('resize',()=>resize(preferred));
+  let grabOffset;
   bar.onpointerdown=e=>{
-    if(e.button===0)bar.setPointerCapture(e.pointerId);
+    if(e.button===0){
+      grabOffset=e.clientX-dock.offsetWidth;
+      bar.setPointerCapture(e.pointerId);
+    }
   };
   bar.onpointermove=e=>{
-    if(bar.hasPointerCapture(e.pointerId))resize(innerWidth-e.clientX);
+    if(bar.hasPointerCapture(e.pointerId))resize(e.clientX-grabOffset);
   };
   bar.onpointerup=e=>{
     if(bar.hasPointerCapture(e.pointerId))save(Number(bar.getAttribute('aria-valuenow')));
@@ -157,12 +175,12 @@ function bindPanels(){
   bar.onkeydown=e=>{
     if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
     e.preventDefault();
-    save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
+    save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowRight'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
     if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open)return;
     if(dock.hidden)return;
-    const panel=panelHistory.findLast(p=>p.open && p.offsetHeight && !p.classList.contains('folded'));
+    const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
     e.preventDefault();
     if(panel)closePanel(panel);
     else dock.hidden=true;
@@ -331,7 +349,11 @@ function renderSuggestions(){
   const candidates=activeSuggestions.filter(({kind,value})=>$(kind==='language'?'langMode':'termMode').value!=='off' &&
     !ignored.has(identity(kind,value)) && !dict[kind].some(x=>normalize(x)===normalize(value)));
   for(const [id,limit] of [['suggestions',1],['moreSuggestions',128]]){
-    const box=$(id);box.replaceChildren();
+    const box=$(id);
+    const signature=JSON.stringify([lastAdded,candidates.slice(0,limit)]);
+    if(box.signature===signature)continue;
+    box.signature=signature;
+    box.replaceChildren();
     for(const {kind,value} of lastAdded.slice(0,id==='suggestions'?(candidates.length?0:1):4)){
       box.append(button('Dodano '+tag(kind,value)+' · Cofnij',()=>removeEntry(kind,value),'chip undo'));
     }
@@ -407,7 +429,7 @@ function bindPreferences(){
   for(const id of ['sourceQuick','reloadAudio'])action(id,openAudio);
   action('sound',()=>{
     if(!$('audioPanel').open)return openAudio();
-    if($('dock').hidden || $('audioPanel').classList.contains('folded'))openPanel('audioPanel');
+    if($('dock').hidden || $('panels').classList.contains('zoomQA'))openPanel('audioPanel');
     else closePanel($('audioPanel'));
   });
   $('applyAudio').onclick=applyAudio;
