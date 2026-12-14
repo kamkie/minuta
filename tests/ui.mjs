@@ -995,6 +995,13 @@ try {
   const count=storedCount+terms.length-1; // GitOps was already accepted live.
   assert.equal(await el('termCount').textContent(),String(count));
   assert(await list.evaluate(e=>e.scrollHeight>e.clientHeight && e.scrollWidth<=e.clientWidth));
+  assert.deepEqual(await page.evaluate(()=>{
+    const stt=document.getElementById('stt'), old=stt.value;
+    stt.value='gemini-transcribe-live-1';
+    const limited=settings().keywords.length;
+    stt.value=old;
+    return [limited,settings().keywords.length];
+  }),[1000,count]);
   await search.scrollIntoViewIfNeeded();
   const y=(await search.boundingBox()).y;
   await list.evaluate(e=>e.scrollTop=e.scrollHeight);

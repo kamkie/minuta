@@ -115,6 +115,19 @@ fn session(s: &Settings) -> Result<Value> {
     )
 }
 
+fn api_error(event: &Value) -> LaneError {
+    let message = code(event);
+    if event["error"]["type"] == "server_error"
+        || matches!(
+            event["error"]["code"].as_str(),
+            Some("server_error" | "session_expired")
+        )
+    {
+        LaneError::transient(&message)
+    } else {
+        message.into()
+    }
+}
 fn code(event: &Value) -> String {
     let code = event["error"]["code"].as_str().unwrap_or("session_error");
     format!(
@@ -125,16 +138,51 @@ fn code(event: &Value) -> String {
             .collect::<String>()
     )
 }
-async fn send(ws: &mut Socket, v: Value) -> Result<()> {
+#[derive(Debug)]
+pub struct LaneError {
+    pub message: String,
+    retry: bool,
+}
+pub type LaneResult<T> = std::result::Result<T, LaneError>;
+
+impl LaneError {
+    pub fn transient(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            retry: true,
+        }
+    }
+    pub fn http(status: u16, message: String) -> Self {
+        Self {
+            message,
+            retry: status == 408 || (500..600).contains(&status),
+        }
+    }
+}
+impl From<String> for LaneError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry: false,
+        }
+    }
+}
+impl From<&str> for LaneError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+async fn send(ws: &mut Socket, v: Value) -> LaneResult<()> {
     timeout(
         Duration::from_secs(5),
         ws.send(Message::Text(v.to_string().into())),
     )
     .await
-    .map_err(|_| "Przekroczono czas wysyłania audio.")?
-    .map_err(|_| "Utracono połączenie z OpenAI.".into())
+    .map_err(|_| LaneError::transient("Przekroczono czas wysyłania audio."))?
+    .map_err(|_| LaneError::transient("Utracono połączenie z OpenAI."))
 }
-async fn connect(s: &Settings) -> Result<Socket> {
+async fn connect(s: &Settings) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
         return crate::gemini::connect(s).await;
     }
@@ -149,10 +197,11 @@ async fn connect(s: &Settings) -> Result<Socket> {
     req.headers_mut().insert("Authorization", auth);
     let handshake = async {
         let (mut ws, _) = connect_async(req).await.map_err(|e| match e {
-            tokio_tungstenite::tungstenite::Error::Http(r) => {
-                format!("OpenAI Realtime • HTTP {}", r.status())
-            }
-            _ => "Nie udało się połączyć z OpenAI Realtime.".into(),
+            tokio_tungstenite::tungstenite::Error::Http(r) => LaneError::http(
+                r.status().as_u16(),
+                format!("OpenAI Realtime • HTTP {}", r.status()),
+            ),
+            _ => LaneError::transient("Nie udało się połączyć z OpenAI Realtime."),
         })?;
         send(&mut ws, config).await?;
         while let Some(Ok(msg)) = ws.next().await {
@@ -160,16 +209,16 @@ async fn connect(s: &Settings) -> Result<Socket> {
                 let v: Value = serde_json::from_str(&t).map_err(|_| "Błędna odpowiedź OpenAI.")?;
                 match v["type"].as_str() {
                     Some("session.updated" | "transcription_session.updated") => return Ok(ws),
-                    Some("error") => return Err(code(&v)),
+                    Some("error") => return Err(api_error(&v)),
                     _ => {}
                 }
             }
         }
-        Err("OpenAI zamknęło sesję.".into())
+        Err(LaneError::transient("OpenAI zamknęło sesję."))
     };
     timeout(Duration::from_secs(15), handshake)
         .await
-        .map_err(|_| "OpenAI nie odpowiada.")?
+        .map_err(|_| LaneError::transient("OpenAI nie odpowiada."))?
 }
 
 pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
@@ -188,7 +237,7 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
             Ok(None)
         }
     };
-    let (a, b) = tokio::try_join!(lane(mic), lane(system))?;
+    let (a, b) = tokio::try_join!(lane(mic), lane(system)).map_err(|e| e.message)?;
     Ok([a, b]
         .into_iter()
         .enumerate()
@@ -198,6 +247,7 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
 
 #[derive(Default)]
 pub struct Captions {
+    pub connected: [bool; 2],
     prefix: String,
     offset_ms: u64,
     pub sent_ms: [u64; 2],
@@ -371,7 +421,7 @@ impl Turns {
     fn pending(&self) -> bool {
         !self.items.is_empty() || !self.commits.is_empty()
     }
-    fn event(&mut self, src: usize, v: &Value, c: &mut Captions) -> Result<bool> {
+    fn event(&mut self, src: usize, v: &Value, c: &mut Captions) -> LaneResult<bool> {
         let id = v["item_id"].as_str().unwrap_or_default().to_string();
         let k = (src, id.clone());
         match v["type"].as_str() {
@@ -414,7 +464,7 @@ impl Turns {
                 return Ok(true);
             }
             Some("error" | "conversation.item.input_audio_transcription.failed") => {
-                return Err(code(v));
+                return Err(api_error(v));
             }
             _ => {}
         }
@@ -552,7 +602,7 @@ impl Gate {
         turns: &mut Turns,
         feed: &Feed,
         source: usize,
-    ) -> Result<()> {
+    ) -> LaneResult<()> {
         if let Some(start) = self.start.take() {
             if self.frames < 3 {
                 send(ws,json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0u8;7200])})).await?;
@@ -574,7 +624,7 @@ async fn stream(
     feed: &Feed,
     dir: &std::path::Path,
     mut settings: tokio::sync::watch::Receiver<Settings>,
-) -> Result<()> {
+) -> LaneResult<()> {
     let mut turns = Turns::default();
     let mut gate = Gate::new(settings.borrow().adaptive);
     let mut closing = false;
@@ -619,7 +669,7 @@ async fn stream(
             _=heartbeat.tick()=>{
                 if last_response.elapsed()>Duration::from_secs(50)
                     || !matches!(timeout(Duration::from_secs(5),ws.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){
-                    return Err("Utracono połączenie z OpenAI.".into())
+                    return Err(LaneError::transient("Utracono połączenie z OpenAI."))
                 }
             }
             msg=ws.next()=>{
@@ -638,8 +688,39 @@ async fn stream(
                             c.checkpoint(dir);
                         }
                     }
-                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err("Rozłączono sesję transkrypcji.".into()),
+                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err(LaneError::transient("Rozłączono sesję transkrypcji.")),
                     _=>{}
+                }
+            }
+        }
+    }
+}
+
+async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
+    mut connect_once: impl FnMut() -> F,
+    stop: &mut tokio::sync::watch::Receiver<()>,
+    feed: &Feed,
+    source: usize,
+    backoff: &mut Duration,
+) -> Option<T> {
+    loop {
+        let delay = *backoff;
+        *backoff = (delay * 2).min(Duration::from_secs(8));
+        let attempt = async {
+            tokio::time::sleep(delay).await;
+            connect_once().await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.changed() => return None,
+            result = attempt => result,
+        };
+        match result {
+            Ok(next) => return Some(next),
+            Err(e) => {
+                feed.lock().unwrap().error = Some(format!("{} • {}", LABELS[source], e.message));
+                if !e.retry {
+                    return None;
                 }
             }
         }
@@ -659,6 +740,7 @@ pub async fn run(
     let mut stamp = 0;
     let offline = settings.borrow().model == "whisper";
     let mut senders = [None, None];
+    let (shutdown, stopping) = tokio::sync::watch::channel(());
     let mut jobs = tokio::task::JoinSet::new();
     'receive: loop {
         while let Ok(lanes) = additions.try_recv() {
@@ -672,43 +754,55 @@ pub async fn run(
                     });
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
+                let mut stop = stopping.clone();
                 jobs.spawn(async move {
-                    let Some(mut ws) = socket else {
-                        if let Err(e) = crate::whisper::stream(i, &mut packets, &f, &dir, s).await {
-                            f.lock().unwrap().error = Some(e);
-                        }
-                        return;
-                    };
-                    let gemini = s.borrow().model.starts_with("gemini-");
-                    loop {
-                        let result = if gemini {
-                            crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone()).await
-                        } else {
-                            stream(ws, i, &mut packets, &f, &dir, s.clone()).await
-                        };
-                        let Err(e) = result else { break };
-                        let retry = e.starts_with("Rozłączono") || e.starts_with("Utracono");
-                        {
-                            let mut c = f.lock().unwrap();
-                            c.partial.retain(|(source, _), _| *source != i);
-                            c.error = Some(format!("{} • {e}", LABELS[i]));
-                        }
-                        if !retry || packets.is_closed() {
-                            break;
-                        }
-                        let latest = s.borrow_and_update().clone();
-                        match connect(&latest).await {
-                            Ok(next) => {
-                                ws = next;
-                                f.lock().unwrap().error =
-                                    Some("Połączono ponownie. W zapisie może być przerwa.".into());
+                    if let Some(mut ws) = socket {
+                        let gemini = s.borrow().model.starts_with("gemini-");
+                        let mut delay = Duration::from_millis(500);
+                        loop {
+                            let started = Instant::now();
+                            let result = if gemini {
+                                crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone())
+                                    .await
+                            } else {
+                                stream(ws, i, &mut packets, &f, &dir, s.clone()).await
+                            };
+                            let Err(e) = result else { break };
+                            {
+                                let mut c = f.lock().unwrap();
+                                c.partial.retain(|(source, _), _| *source != i);
+                                c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
-                            Err(e) => {
-                                f.lock().unwrap().error = Some(e);
+                            if !e.retry || packets.is_closed() {
                                 break;
                             }
+                            if started.elapsed() > Duration::from_secs(30) {
+                                delay = Duration::from_millis(500);
+                            }
+                            let Some(next) = reconnect(
+                                || {
+                                    let latest = s.borrow_and_update().clone();
+                                    async move { connect(&latest).await }
+                                },
+                                &mut stop,
+                                &f,
+                                i,
+                                &mut delay,
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            ws = next;
+                            f.lock().unwrap().error =
+                                Some("Połączono ponownie. W zapisie może być przerwa.".into());
                         }
+                    } else if let Err(e) =
+                        crate::whisper::stream(i, &mut packets, &f, &dir, s).await
+                    {
+                        f.lock().unwrap().error = Some(e);
                     }
+                    f.lock().unwrap().connected[i] = false;
                 });
             }
         }
@@ -739,6 +833,7 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    drop(shutdown);
     drop(senders);
     if timeout(Duration::from_secs(if offline { 60 } else { 15 }), async {
         while let Some(result) = jobs.join_next().await {

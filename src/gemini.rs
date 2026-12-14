@@ -1,7 +1,7 @@
 //! Gemini Transcribe Live 1. See https://aistudio.google.com/docs/live-api/live-transcribe
 use crate::{
     audio::Packet,
-    live::{self, Feed, Settings, Socket},
+    live::{self, Feed, LaneError, LaneResult, Settings, Socket},
     store::Result,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,38 +54,42 @@ fn setup(s: &Settings) -> Result<Value> {
     }}))
 }
 
-async fn send(ws: &mut Socket, message: Message) -> Result<()> {
+async fn send(ws: &mut Socket, message: Message) -> LaneResult<()> {
     timeout(Duration::from_secs(5), ws.send(message))
         .await
-        .map_err(|_| LOST)?
-        .map_err(|_| LOST.into())
+        .map_err(|_| LaneError::transient(LOST))?
+        .map_err(|_| LaneError::transient(LOST))
 }
 
 // Google sends JSON in both text and binary WebSocket frames.
-fn parse(frame: Option<std::result::Result<Message, Error>>) -> Result<Option<Value>> {
+fn parse(frame: Option<std::result::Result<Message, Error>>) -> LaneResult<Option<Value>> {
     let msg = match frame {
         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => msg,
         Some(Ok(Message::Close(Some(frame)))) if matches!(u16::from(frame.code), 1007 | 1008) => {
             return Err(format!(
                 "Gemini Live • WS {}. Sprawdź klucz i ustawienia.",
                 frame.code
-            ));
+            )
+            .into());
         }
-        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(LOST.into()),
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+            return Err(LaneError::transient(LOST));
+        }
         _ => return Ok(None),
     };
     let v: Value = serde_json::from_slice(&msg.into_data())
         .map_err(|_| "Uszkodzony komunikat Gemini Live.")?;
     if let Some(err) = v.get("error") {
-        return Err(format!(
-            "Gemini Live • błąd API {}",
-            err["code"].as_u64().unwrap_or_default()
+        let code = err["code"].as_u64().unwrap_or_default();
+        return Err(LaneError::http(
+            code as u16,
+            format!("Gemini Live • błąd API {code}"),
         ));
     }
     Ok(Some(v))
 }
 
-pub async fn connect(s: &Settings) -> Result<Socket> {
+pub async fn connect(s: &Settings) -> LaneResult<Socket> {
     let config = setup(s)?;
     let mut req = ENDPOINT
         .into_client_request()
@@ -96,8 +100,11 @@ pub async fn connect(s: &Settings) -> Result<Socket> {
     req.headers_mut().insert("x-goog-api-key", key);
     timeout(Duration::from_secs(15), async {
         let (mut ws, _) = connect_async(req).await.map_err(|err| match err {
-            Error::Http(r) => format!("Gemini Live • HTTP {}", r.status()),
-            _ => "Nie udało się połączyć z Gemini Live.".into(),
+            Error::Http(r) => LaneError::http(
+                r.status().as_u16(),
+                format!("Gemini Live • HTTP {}", r.status()),
+            ),
+            _ => LaneError::transient("Nie udało się połączyć z Gemini Live."),
         })?;
         send(&mut ws, Message::text(config.to_string())).await?;
         loop {
@@ -109,7 +116,7 @@ pub async fn connect(s: &Settings) -> Result<Socket> {
         }
     })
     .await
-    .map_err(|_| "Gemini Live nie odpowiada.")?
+    .map_err(|_| LaneError::transient("Gemini Live nie odpowiada."))?
 }
 
 #[derive(Default)]
@@ -167,7 +174,7 @@ impl Audio {
         }
     }
 
-    async fn flush(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> Result<()> {
+    async fn flush(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> LaneResult<()> {
         if !self.bytes.is_empty() {
             let input = json!({"realtimeInput":{"audio":{
                 "mimeType":"audio/pcm;rate=16000", "data":STANDARD.encode(&self.bytes)
@@ -179,7 +186,7 @@ impl Audio {
         Ok(())
     }
 
-    async fn end(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> Result<()> {
+    async fn end(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> LaneResult<()> {
         if self.active {
             self.flush(ws, feed, source).await?;
             send(ws, Message::text(END)).await?;
@@ -188,7 +195,7 @@ impl Audio {
         Ok(())
     }
 
-    fn receive(&mut self, v: &Value, feed: &Feed, dir: &Path, source: usize) -> Result<()> {
+    fn receive(&mut self, v: &Value, feed: &Feed, dir: &Path, source: usize) -> LaneResult<()> {
         let content = &v["serverContent"];
         // Live transcripts lack timestamp offsets. Anchor each segment to the
         // recording clock at its first hypothesis, excluding recording pauses.
@@ -226,7 +233,7 @@ async fn drain(
     feed: &Feed,
     dir: &Path,
     source: usize,
-) -> Result<()> {
+) -> LaneResult<()> {
     audio.end(ws, feed, source).await?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut quiet = Instant::now() + Duration::from_secs(2);
@@ -237,7 +244,11 @@ async fn drain(
             quiet.min(deadline)
         };
         match tokio::time::timeout_at(until, ws.next()).await {
-            Err(_) if audio.interim => return Err("Utracono końcówkę transkrypcji Gemini.".into()),
+            Err(_) if audio.interim => {
+                return Err(LaneError::transient(
+                    "Utracono końcówkę transkrypcji Gemini.",
+                ));
+            }
             Err(_) => break,
             Ok(Some(Ok(Message::Close(_))) | None) if !audio.interim => break,
             Ok(msg) => {
@@ -261,7 +272,7 @@ pub async fn stream(
     feed: &Feed,
     dir: &Path,
     mut settings: watch::Receiver<Settings>,
-) -> Result<()> {
+) -> LaneResult<()> {
     loop {
         let mut audio = Audio::default();
         let mut last_packet = Instant::now();
@@ -287,7 +298,7 @@ pub async fn stream(
                     audio.end(&mut ws,feed,source).await?;
                 }
                 _ = heartbeat.tick() => {
-                    if last_response.elapsed() > Duration::from_secs(50) {return Err(LOST.into())}
+                    if last_response.elapsed() > Duration::from_secs(50) {return Err(LaneError::transient(LOST))}
                     send(&mut ws, Message::Ping(Default::default())).await?;
                 }
                 msg = ws.next() => {
@@ -344,7 +355,9 @@ mod tests {
     fn server_errors_do_not_echo_request_data() {
         let error = json!({"error":{"code":403,"message":"sensitive details"}});
         assert_eq!(
-            parse(Some(Ok(Message::text(error.to_string())))).unwrap_err(),
+            parse(Some(Ok(Message::text(error.to_string()))))
+                .unwrap_err()
+                .message,
             "Gemini Live • błąd API 403"
         );
     }

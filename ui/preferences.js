@@ -394,6 +394,7 @@ function renderSettings(){
     label.title=label.textContent=name;
   }
   const model=$('stt').value, offline=model==='whisper', ai=isOn('analysis');
+  $('geminiTermsLimit').hidden=!model.startsWith('gemini-') || dict.term.length<=1000;
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
@@ -461,7 +462,7 @@ function vocabularyChanged(){
   if(recording){
     const id=active;
     saveTimer=setTimeout(()=>{
-      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:dict.term,polishContext:isOn('polishContext')}).catch(warn);
+      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:speechKeywords(),polishContext:isOn('polishContext')}).catch(warn);
     },350);
   }
 }

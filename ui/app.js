@@ -247,10 +247,11 @@ let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
 const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
+const speechKeywords=()=>$('stt').value.startsWith('gemini-')?dict.term.slice(0,1000):dict.term;
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
     adaptive:isOn('adaptive'),polish_context:isOn('polishContext'),
-    keywords:dict.term,languages:dict.language, context:$('context').value};
+    keywords:speechKeywords(),languages:dict.language, context:$('context').value};
 }
 function labels(){
   renderSettings();

@@ -1,5 +1,59 @@
 use super::*;
 
+#[tokio::test]
+async fn reconnect_retries_transient_failures_but_stops_on_auth_or_shutdown() {
+    let feed = Feed::default();
+    let (shutdown, mut stop) = tokio::sync::watch::channel(());
+    let mut attempts = 0;
+    let mut delay = Duration::from_millis(1);
+    let socket = reconnect(
+        || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(LaneError::transient("timeout")),
+                2 => Err(LaneError::http(503, "unavailable".into())),
+                _ => Ok(42),
+            })
+        },
+        &mut stop,
+        &feed,
+        1,
+        &mut delay,
+    )
+    .await;
+    assert_eq!(socket, Some(42));
+    assert_eq!(attempts, 3);
+    assert_eq!(delay, Duration::from_millis(8));
+    let auth = reconnect(
+        || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(LaneError::http(401, "auth".into())))
+        },
+        &mut stop,
+        &feed,
+        1,
+        &mut delay,
+    )
+    .await;
+    assert!(auth.is_none());
+    assert_eq!(attempts, 4);
+    delay = Duration::from_secs(8);
+    drop(shutdown);
+    let canceled = reconnect(
+        || std::future::pending::<LaneResult<()>>(),
+        &mut stop,
+        &feed,
+        1,
+        &mut delay,
+    );
+    assert!(
+        timeout(Duration::from_secs(1), canceled)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
     let dir = std::env::temp_dir().join(format!("minuta-checkpoint-{}", std::process::id()));

@@ -132,7 +132,6 @@ fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
 struct Session {
     settings: tokio::sync::watch::Sender<live::Settings>,
     additions: tokio::sync::mpsc::UnboundedSender<live::Lanes>,
-    connected: [bool; 2],
     recorder: Recorder,
     meeting: Meeting,
     feed: live::Feed,
@@ -180,7 +179,10 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
             .as_ref()
             .filter(|s| s.meeting.id == id)
             .ok_or("Spotkanie zakończone.")?;
-        (s.connected, s.settings.borrow().clone())
+        (
+            s.feed.lock().unwrap().connected,
+            s.settings.borrow().clone(),
+        )
     };
     let lanes = live::open(&config, mic && !connected[0], system && !connected[1]).await?;
     let mut slot = app.recording.lock().unwrap();
@@ -189,10 +191,17 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
         .filter(|s| s.meeting.id == id)
         .ok_or("Spotkanie zakończone.")?;
     s.recorder.select(ids)?;
+    let mut c = s.feed.lock().unwrap();
+    let mut lanes = lanes;
+    lanes.retain(|(i, _)| !c.connected[*i]);
+    let mut enabled = c.connected;
+    for (i, _) in &lanes {
+        enabled[*i] = true;
+    }
     s.additions
         .send(lanes)
         .map_err(|_| "Zakończono transkrypcję.")?;
-    s.connected = [mic || connected[0], system || connected[1]];
+    c.connected = enabled;
     Ok(())
 }
 
@@ -412,10 +421,10 @@ async fn start(
         };
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
+        feed.lock().unwrap().connected = [mic, system];
         additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
         let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
         *app.recording.lock().unwrap() = Some(Session {
-            connected: [mic, system],
             settings,
             additions,
             recorder,

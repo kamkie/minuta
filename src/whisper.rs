@@ -194,9 +194,10 @@ pub async fn stream(
             let audio = wav(&pcm).map_err(|e| format!("Błąd przygotowania audio: {e}"))?;
             let s = settings.borrow().clone();
             let prompt = format!("{} {}", s.keywords.join(", "), s.context);
-            let text = recognize(&root, &audio, language(&s.languages), &prompt).await?;
-            if !text.is_empty() {
-                complete(feed, dir, source, ms, &text)?;
+            match recognize(&root, &audio, language(&s.languages), &prompt).await {
+                Ok(text) if !text.is_empty() => complete(feed, dir, source, ms, &text)?,
+                Ok(_) => {}
+                Err(e) => feed.lock().unwrap().error = Some(e),
             }
         }
         if closed {
