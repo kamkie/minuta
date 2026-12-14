@@ -13,7 +13,7 @@ function warn(message) {
   $('alert').textContent = String(message);
   $('alert').hidden = !message;
 }
-window.explainClose = () => warn(recording ? 'Najpierw zakończ nagranie.' : 'Trwa transkrypcja. Poczekaj na zapis notatki.');
+window.explainClose = () => warn(recording ? 'Najpierw zakończ nagranie.' : pending.has('ask')?'Trwa zapisywanie odpowiedzi.':'Trwa transkrypcja. Poczekaj na zapis notatki.');
 function action(id, fn) {
   $(id).onclick = async () => {
     warn('');
@@ -28,7 +28,7 @@ function controls() {
   document.body.classList.toggle('running',recording);
   for(const id of ['account','stt','teams','context','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
   $('record').disabled = locked || !!needs() || !selected.length;
-  for (const id of ['pause','stop','brief','full','sound','settings','theme','editPrompts']) $(id).disabled = locked;
+  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
   for (const item of $('list').children) item.disabled = locked || recording;
@@ -77,7 +77,7 @@ async function refresh() {
   }
   for (const m of meetings) {
     const item = document.createElement('button');
-    item.textContent = item.title;
+    item.textContent = m.title;
     item.title = m.title;
     item.classList.toggle('active', m.id === active);
     const when = document.createElement('small');
@@ -95,6 +95,8 @@ async function refresh() {
   controls();
 }
 function showResult() {
+  resetQuestions();
+  document.querySelector('main').scrollTop=0;
   $('savedCost').hidden=true;
   const m = meetings.find(m=>m.id===active);
   $('studio').hidden = true; $('result').hidden = false;
@@ -107,6 +109,10 @@ function showResult() {
 }
 function display(data, full=false) {
   doc = data;
+  $('savedQA').hidden=true;
+  $('text').hidden=false;
+  $('questionsTab').classList.remove('active');
+  $('questionsTab').textContent='Pytania'+(data.questions?.length?' · '+data.questions.length:'');
   renderBill($('savedCost'),data.costs,meetings.find(m=>m.id===active)?.duration);
   $('brief').classList.toggle('active', !full);
   $('full').classList.toggle('active', full);
@@ -131,6 +137,8 @@ function display(data, full=false) {
   else add('p','Podsumowanie AI · Minuta.md');
 }
 async function fresh() {
+  resetQuestions();
+  doc=null;
   if(billDetails && $('costPanel').open)closePanel($('costPanel'));
   active = null;
   $('date').textContent = dateFormat.format(new Date());
@@ -145,10 +153,10 @@ async function fresh() {
 
 let revision=0, transcript='', summary='', lastError='', lastQA='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
-const waitingSince={}, started={}, lastFirst={};
+const waitingSince={}, started={}, lastTotal={};
 let elapsed=0, sessionStart=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA'];
+const preferences=['account','stt','delay','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
@@ -156,6 +164,9 @@ function settings() {
 }
 function labels(){
   renderSettings();
+  document.body.classList.toggle('showMetrics',$('showMetrics').checked);
+  $('toggleMetrics').setAttribute('aria-pressed',String($('showMetrics').checked));
+  $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('brain').value||'Wybierz model'].join(' · ');
   const timing = id=>+$(id).value ? $(id).value+' s' : 'ręcznie';
   $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
   controls();
@@ -178,6 +189,7 @@ async function initialize(){
   if(!$('account').value && saved.length===1 && $('stt').value!=='whisper'){
     $('account').value=saved[0];
   }
+  $('toggleMetrics').onclick=()=>$('showMetrics').click();
   bindPreferences();
   bindScroll();
   bindQuestions();
@@ -186,13 +198,19 @@ async function initialize(){
 }
 
 function request(mode,question='',wait_ms=null,image=null){
-  if(!$('analysis').checked)return;
+  const after=mode==='ask' && archivedQuestions();
+  if(!after && !$('analysis').checked)return;
   if (pending.has(mode)) return pending.get(mode);
   const asking=mode==='ask';
   const button=$(mode==='ask'?'ask':mode+'Now');
   const id=active;
   const req={mode, account:$('account').value, model:$(mode==='summary'?'writer':'brain').value,
-    prompt:mode==='ask'?'':$(mode+'Prompt').value,previous:summary,question};
+    prompt:mode==='ask'?'':$(mode+'Prompt').value,previous:after?'':summary,question};
+  if(after){
+    req.after=true;
+    req.reply_to=replyTo;
+    selectReply(null);
+  }
   if(asking && image)req.extra={image};
   if(mode==='hint' && $('useQA').checked && lastQA)req.extra={last_qa:lastQA};
   const box=asking?beginQuestion(question,image):$(mode);
@@ -224,15 +242,16 @@ function request(mode,question='',wait_ms=null,image=null){
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
-    const first_ms=lastFirst[mode]=first??total_ms;
+    const first_ms=first??total_ms;
+    lastTotal[mode]=total_ms;
     if(mode==='summary')summary=answer;
-    if(asking)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
+    if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
     showAnswer(answer);
     button.classList.remove('busy');
     failed.delete(mode);
     try {
-      await invoke('record_timing',{id,mode,model:req.model,sample:{wait_ms,first_ms,total_ms}});
+      await invoke('record_timing',{id,mode:after?'followup':mode,model:req.model,sample:{wait_ms,first_ms,total_ms}});
     } catch(e){warn('Nie udało się zapisać czasu odpowiedzi. '+e);}
   }).catch(e=>{
     finished=true;
@@ -259,9 +278,9 @@ function update(mode,force=false){
   const dirty=seen[mode]!==revision;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
-  if(started[mode]!=null)stats.textContent=seconds(Math.floor((now-started[mode])/100)*100)+'…';
-  else if(automatic && next>now)stats.textContent='Za '+Math.ceil((next-now)/1000)+' s';
-  else stats.textContent=lastFirst[mode]!=null?seconds(lastFirst[mode]):'Czasy';
+  stats.textContent=lastTotal[mode]!=null?seconds(lastTotal[mode]):'Czasy';
+  $(mode+'Next').textContent=started[mode]!=null?seconds(Math.floor((now-started[mode])/100)*100)+'…':
+    automatic && next>now?'Za '+Math.ceil((next-now)/1000)+' s':'';
   if(pending.has(mode)) return;
   if(!force && (!automatic || now<next)) return;
   const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
@@ -327,7 +346,8 @@ action('record',()=>serial(async()=>{
   sessionStart=performance.now();
   for(const mode of ['hint','summary']){
     seen[mode]=0;
-    lastStart[mode]=waitingSince[mode]=lastFirst[mode]=null;
+    lastStart[mode]=waitingSince[mode]=lastTotal[mode]=null;
+    $(mode+'Next').textContent='';
     $(mode+'Stats').textContent='Czasy';
     $(mode+'Stats').disabled=true;
   }
@@ -377,6 +397,7 @@ action('stop',()=>serial(async()=>{
 action('new',()=>serial(fresh));
 action('brief',()=>display(doc));
 action('full',()=>display(doc,true));
+action('questionsTab',showQuestions);
 action('all',()=>invoke('show_files',{id:null}));
 action('files',()=>invoke('show_files',{id:active}));
 action('hintNow',()=>update('hint',true));
@@ -384,15 +405,30 @@ action('summaryNow',()=>update('summary',true));
 $('questionForm').onsubmit=e=>{
   e.preventDefault();
   const question=$('question').value.trim();
-  if(locked || !recording || pending.has('ask'))return;
+  const after=archivedQuestions();
+  if(locked || (!recording && !after) || pending.has('ask'))return;
   if(preparing)return warn('Trwa przygotowanie zdjęcia.');
   if(!question)return warn('Wpisz pytanie.');
-  if(!transcript && !attachment)return warn('Poczekaj na pierwszą pełną wypowiedź lub dodaj zdjęcie.');
+  if(!after && !transcript && !attachment)return warn('Poczekaj na pierwszą pełną wypowiedź lub dodaj zdjęcie.');
+  if(after){
+    if(doc.questions_error)return warn(doc.questions_error);
+    if(!doc.transcript && !doc.summary && !doc.questions?.some(x=>x.answer) && !attachment)return warn('Brak treści spotkania. Dodaj zdjęcie do pytania.');
+    if(!$('account').value || !$('brain').value){
+      openPanel('modelsPanel');
+      return warn('Wybierz konto i model dla pytań.');
+    }
+  }
   warn('');
   const image=attachment;
   clearPhoto();
   $('question').value='';
-  request('ask',question,null,image);
+  if(!after)return request('ask',question,null,image);
+  serial(async()=>{
+    await request('ask',question,null,image);
+    const data=await invoke('open_meeting',{id:active});
+    display(data);
+    showQuestions();
+  }).catch(warn);
 };
 const amount=usd=>usd==null?'brak stawki':new Intl.NumberFormat('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:6}).format(usd)+' USD';
 function line(parent,tagName,text){
@@ -404,16 +440,20 @@ function line(parent,tagName,text){
 function hourly(total,ms){
   return ms>0 && total!=null?(total*3600000/ms).toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:3})+' USD/h':'—';
 }
+function followupCost(costs){
+  return costs.tasks.reduce((sum,t)=>sum+(t.mode==='followup'?t.usd:0),0);
+}
 function billValues(box,costs,ms){
   const partial=costs.missing || costs.audio_usd==null;
   const unpriced=costs.missing && !costs.llm_usd;
   const total=(costs.audio_usd||0)+costs.llm_usd;
+  const liveTotal=Math.max(0,total-followupCost(costs));
   box.replaceChildren();
   for(const [name,value] of [
     ['Transkrypcja',amount(costs.audio_usd)],
     ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
     [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)],
-    [partial?'Częściowo':'Średnio',partial&&!total?'—':hourly(total,ms)]
+    [partial?'Częściowo':'Na żywo',partial&&!liveTotal?'—':hourly(liveTotal,ms)]
   ]){
     const item=line(box,'span',name+' ');
     line(item,'b',value);
@@ -455,18 +495,21 @@ function showBill(){
   content.replaceChildren();
   line(content,'h3','To spotkanie · '+clock(billDuration||0)+' bez pauz');
   billValues(line(content,'div',''),costs,billDuration);
-  line(content,'p','Transkrypcja · '+hourly(costs.audio_usd,billDuration)+'   |   Analiza · '+hourly(costs.missing&&!costs.llm_usd?null:costs.llm_usd,billDuration));
+  const later=followupCost(costs);
+  const liveLLM=Math.max(0,costs.llm_usd-later);
+  line(content,'p','Transkrypcja · '+hourly(costs.audio_usd,billDuration)+'   |   Analiza · '+hourly(costs.missing&&!liveLLM?null:liveLLM,billDuration));
+  if(later)line(content,'p','Pytania po spotkaniu · '+amount(later)+'. Wliczone w sumę, pominięte w stawce godzinowej.');
   line(content,'h3','Analiza rozmowy');
   line(content,'p','Czekanie liczę od pierwszej nowej wypowiedzi w transkrypcji do automatycznego wywołania. Czasy pierwszego tekstu i całej odpowiedzi liczę od wywołania.');
   if(!costs.tasks.length)line(content,'p','Brak odpowiedzi modelu.');
-  const modes={hint:'Podpowiedzi',summary:'Podsumowania',ask:'Pytania'};
+  const modes={hint:'Podpowiedzi',summary:'Podsumowania',ask:'Pytania na żywo',followup:'Pytania po spotkaniu'};
   for(const task of costs.tasks){
     const row=line(content,'section','');
     row.dataset.mode=task.mode;
     const top=line(row,'div','');top.className='row';
     line(top,'strong',(modes[task.mode]||task.mode)+' × '+task.calls);
     line(top,'b',task.missing===task.calls?'brak wyceny':amount(task.usd));
-    line(row,'small',task.model+(task.missing===task.calls?'':' · '+hourly(task.usd,billDuration)));
+    line(row,'small',task.model+(task.missing===task.calls||task.mode==='followup'?'':' · '+hourly(task.usd,billDuration)));
     showTiming(row,task.timing);
     line(row,'p','Tokeny wejścia '+task.input+' (w tym z pamięci '+task.cached+') · wyjścia '+task.output+(task.reasoning?' (w tym rozumowanie '+task.reasoning+')':''));
   }
@@ -506,7 +549,7 @@ action('spending',async()=>{
     const rows=history.filter(m=>m.id.startsWith(period.value));
     const reports=rows.map(m=>m.costs).filter(Boolean);
     const box=$('costContent');box.replaceChildren();
-    const total={audio_usd:0,llm_usd:0,missing:0};
+    const total={audio_usd:0,llm_usd:0,missing:0,tasks:reports.flatMap(b=>b.tasks)};
     for(const bill of reports){
       total.audio_usd+=bill.audio_usd||0;
       total.llm_usd+=bill.llm_usd;

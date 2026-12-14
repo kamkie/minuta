@@ -83,8 +83,13 @@ details select { height:38px }
 #prompts select { width:auto; margin:0 }
 textarea { height:85px; min-height:70px; line-height:1.45; margin:6px 0 12px }
 body.running aside { display:none }
-body:not(.running) #editPrompts { display:none }
-#editPrompts { margin-left:auto; padding:6px; text-decoration:underline; text-underline-offset:3px }
+body:not(.running) :is(#editPrompts,#toggleMetrics) { display:none }
+#toggleMetrics[aria-pressed=true] { background:var(--soft) }
+body:not(.showMetrics) #live :is(.levels,#liveCost,.stats,.countdown) { display:none }
+body.running:not(.showMetrics) .deck { margin-bottom:16px }
+.countdown { white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+.countdown:empty { display:none }
+#editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
 .running #title { margin:5px 0 12px; font-size:24px }
 .running main { padding:14px 28px; max-width:1500px }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
@@ -143,7 +148,7 @@ progress { margin:0; min-width:0; flex:1 }
 #questionForm.dragging { outline:2px dashed var(--accent); outline-offset:3px; border-radius:9px }
 #attach,#historyQA,#photo { background:var(--soft); color:var(--accent); padding:6px 10px; white-space:nowrap }
 #photo { padding:3px 6px; gap:4px }
-#studio #thumb { height:28px; width:36px; margin:0 }
+#questionForm #thumb { height:28px; width:36px; margin:0 }
 #ask { min-width:90px; padding-inline:10px }
 #ask.busy { opacity:1; gap:4px; cursor:progress }
 #ask.busy::before { width:10px; height:10px; border-color:currentColor; border-top-color:transparent; margin:0 }
@@ -235,7 +240,29 @@ dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; 
   #learning .suggest button,#manageTerms { padding:6px; font-size:12px }
 }
 #speaker { font-size:12px; color:var(--muted);max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
-.no-ai .right,.no-ai #editPrompts,.no-ai #questionForm,.no-ai #answer { display:none }
+.no-ai .right,.no-ai #editPrompts,.no-ai #liveComposer,.no-ai #qaPanel { display:none }
+#savedQA #historyQA { display:none }
+#savedComposer { position:sticky; top:-1px; background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px; margin-bottom:14px; z-index:1 }
+#savedComposer .row { flex-wrap:wrap; gap:4px }
+#savedComposer form { margin-top:8px }
+#qaModel { font-size:12px; overflow-wrap:anywhere; padding:6px; min-width:0 }
+#replyTo { margin-top:8px; width:100%; display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; background:var(--soft); color:var(--accent); text-align:left; font-size:13px }
+#savedAnswers section { background:var(--surface); border-radius:14px; padding:14px 18px; border:1px solid var(--line); margin-bottom:12px }
+#savedAnswers section h3 { letter-spacing:.6px }
+#savedAnswers section .row { flex-wrap:wrap; gap:5px; margin-bottom:9px }
+#savedAnswers .row small { margin:0 }
+#savedAnswers .row button { padding:5px 9px; font-size:12px; background:var(--soft) }
+#savedAnswers .parentQuestion { border-left:2px solid var(--accent); margin:0 0 12px; padding-left:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+@container (max-width:740px) {
+  #toggleMetrics span { display:none }
+  .right .row { gap:3px }
+  .right .row h3 { letter-spacing:.5px; font-size:10px }
+}
+@container (max-width:480px) {
+  #result .tabs button { font-size:12px; padding:10px 8px }
+  #savedComposer { padding:8px }
+  .running .top button { padding-inline:4px }
+}
 .no-ai .panes { grid-template-columns:1fr }
 #prompts textarea { min-height:130px }
 @media(max-width:900px){.top { gap:3px } .top button { padding-inline:6px } #date { font-size:12px }}

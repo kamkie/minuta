@@ -26,6 +26,8 @@ pub fn provider(model: &str) -> &'static str {
 pub struct Extra {
     pub image: Option<String>,
     pub last_qa: Option<String>,
+    #[serde(skip)]
+    pub thread: Vec<Value>,
 }
 
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -88,6 +90,9 @@ fn request_body(
         ),
         "ask" if !question.trim().is_empty() => {
             input["question"] = json!(question.trim());
+            if !extra.thread.is_empty() {
+                input["qa_history"] = json!(&extra.thread);
+            }
             image = extra.image.as_deref();
             if let Some(data) = image {
                 validate_jpeg(data)?;
@@ -99,12 +104,15 @@ fn request_body(
         "ask" => return Err("Wpisz pytanie.".into()),
         _ => return Err("Nieznany tryb asystenta.".into()),
     };
-    let instructions = format!(
+    let mut instructions = format!(
         "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
          Uwzględnij oznaczenia mówców, w tym imiona uczestników zdalnych, jeśli je podano. \
          Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
          materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
     );
+    if mode == "ask" && !extra.thread.is_empty() {
+        instructions.push_str("\nPole qa_history zawiera wcześniejsze pytania i odpowiedzi, od najstarszej do najnowszej. Dopytanie dotyczy ostatniej z nich. Odróżniaj odpowiedzi asystenta od wypowiedzi uczestników.");
+    }
     let input = input.to_string();
     let model = model.trim();
     Ok(match provider(model) {
@@ -716,6 +724,7 @@ mod tests {
         let extra = Extra {
             image: Some(jpeg.clone()),
             last_qa: Some("Old answer".into()),
+            ..Default::default()
         };
         let body = |model| request_body(model, "ask", "", "", "", "Co widać?", &extra).unwrap();
         let openai = body("gpt-6.1-terra");
@@ -743,6 +752,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prior_questions_only_enter_manual_asks() {
+        let extra = Extra {
+            thread: vec![json!({"question":"When?","answer":"Next Friday"})],
+            ..Default::default()
+        };
+        for model in ["claude-test", "gemini-test", "gpt-test"] {
+            for mode in ["ask", "hint", "summary"] {
+                let payload =
+                    request_body(model, mode, "", "", "Transcript", "Who?", &extra).unwrap();
+                assert_eq!(payload.to_string().contains("Next Friday"), mode == "ask");
+            }
+        }
+    }
     #[test]
     fn last_qa_only_in_hints_as_bounded_context() {
         let extra: Extra =

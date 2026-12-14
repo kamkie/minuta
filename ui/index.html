@@ -30,6 +30,7 @@
   <main>
     <div class="row top">
       <span id="date"></span>
+      <button class="quiet" id="toggleMetrics" aria-label="Metryki" title="Pokaż lub ukryj koszty, czasy i poziomy dźwięku"><svg viewBox="0 0 24 24"><path d="M4 20V4m0 16h16M8 16v-5m5 5V6m5 10V9"/></svg><span>Metryki</span></button>
       <button class="quiet" id="editPrompts">Prompty</button>
       <button class="quiet" id="sound"><svg><use href="#mic"/></svg>Dźwięk <b id="sourceCount"></b></button>
       <button class="quiet" id="settings"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Ustawienia</button>
@@ -64,18 +65,18 @@
         <div class="panes">
           <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><button id="follow" hidden>↓ Na żywo</button><span id="speaker"></span></div><div id="scroll" class="turns"><div id="captions"></div><div id="preview"></div></div></section>
           <section class="right">
-            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button class="stats" id="hintStats" title="Czas do pierwszego tekstu · szczegóły pomiarów">Czasy</button><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
-            <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button class="stats" id="summaryStats" title="Czas do odpowiedzi · szczegóły pomiarów">Czasy</button><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
+            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button class="stats" id="hintStats" title="Czas ostatniej pełnej odpowiedzi · szczegóły pomiarów">Czasy</button><span class="countdown" id="hintNext"></span><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
+            <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button class="stats" id="summaryStats" title="Czas ostatniej pełnej odpowiedzi · szczegóły pomiarów">Czasy</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
           </section>
         </div>
-        <form id="questionForm">
+        <div id="liveComposer"><form id="questionForm">
           <input type="file" id="photoFile" accept="image/png,image/jpeg,image/webp" hidden>
           <button type="button" class="quiet" id="attach" title="Dodaj zdjęcie lub wklej je do pola pytania" aria-label="Dodaj zdjęcie"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
           <button type="button" id="photo" hidden aria-label="Usuń zdjęcie" title="Usuń zdjęcie"><canvas id="thumb" width="72" height="56"></canvas>×</button>
           <input id="question" placeholder="Zapytaj o rozmowę lub wklej obraz…" aria-label="Pytanie do asystenta">
           <button type="button" id="historyQA" class="quiet" title="Pytania z tej rozmowy" hidden>Pytania</button>
           <button id="ask">Zapytaj</button>
-        </form>
+        </form></div>
         <details><summary>Moje notatki</summary><textarea id="manual" placeholder="Prywatne, zapisane tylko w pliku spotkania"></textarea></details>
       </div>
     </section>
@@ -83,7 +84,15 @@
       <h1 id="name"></h1>
       <div class="row"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button></div>
       <button id="savedCost" class="bill" hidden></button>
-      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button></div>
+      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button><button id="questionsTab">Pytania</button></div>
+      <section id="savedQA" hidden>
+        <div id="savedComposer">
+          <div class="row"><b>Dopytaj o spotkanie</b><button id="qaModel" class="quiet" title="Zmień konto lub model"></button></div>
+          <button id="replyTo" title="Usuń odniesienie do odpowiedzi" hidden></button>
+        </div>
+        <p id="noQuestions">Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.</p>
+        <div id="savedAnswers"></div>
+      </section>
       <article id="text"></article>
     </section>
   </main>
@@ -163,6 +172,7 @@
   <dialog id="promptsPanel" aria-labelledby="promptsTitle" class="setting folded" open>
     <header><button id="promptsTitle" data-fold aria-controls="prompts">Prompty</button><small id="timing"></small></header>
       <section id="prompts">
+        <label class="device"><input type="checkbox" id="showMetrics">Pokazuj na żywo koszty, czasy i poziomy dźwięku</label>
         <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="hintPrompt">Podpowiedz w jednym zdaniu, co teraz powiedzieć lub o co zapytać.</textarea>
         <label class="device"><input type="checkbox" id="useQA" checked>Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</label>

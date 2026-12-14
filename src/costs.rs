@@ -129,6 +129,17 @@ impl Report {
     pub fn load(dir: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(dir.join("costs.json")).ok()?).ok()
     }
+    pub fn load_for_update(dir: &Path) -> Result<Self> {
+        match std::fs::read(dir.join("costs.json")) {
+            Ok(data) => serde_json::from_slice(&data)
+                .map_err(|_| "Nie można odczytać zapisanego raportu kosztów.".to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                speech: "Brak wcześniejszych danych".into(),
+                ..Default::default()
+            }),
+            Err(e) => Err(e.to_string()),
+        }
+    }
     pub fn markdown(&self) -> String {
         let audio = self
             .audio_usd

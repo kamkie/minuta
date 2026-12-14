@@ -55,10 +55,69 @@ pub fn list(root: &Path) -> Result<Vec<Meeting>> {
     Ok(items)
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Question {
+    pub at: String,
+    pub model: String,
+    pub question: String,
+    pub answer: Option<String>,
+    pub image: bool,
+    pub after: bool,
+    pub reply_to: Option<usize>,
+}
+
+pub fn questions(dir: &Path) -> Result<Vec<Question>> {
+    match fs::read(dir.join("questions.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Nie można odczytać historii pytań z pliku questions.json.".to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(message(e)),
+    }
+}
+
+pub fn save_questions(dir: &Path, entries: &[Question]) -> Result<()> {
+    replace(
+        &dir.join("questions.json"),
+        serde_json::to_vec_pretty(entries).map_err(|e| e.to_string())?,
+    )
+}
+
+// Keep the full history on disk and send a bounded excerpt for follow-ups.
+pub fn question_context(
+    entries: &[Question],
+    reply_to: Option<usize>,
+) -> Result<Vec<serde_json::Value>> {
+    if let Some(i) = reply_to
+        && entries.get(i).and_then(|q| q.answer.as_ref()).is_none()
+    {
+        return Err("Nie znaleziono wskazanej odpowiedzi w tym spotkaniu.".into());
+    }
+    let mut context = Vec::new();
+    let mut remaining = 12000;
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let Some(answer) = &entry.answer else {
+            continue;
+        };
+        if reply_to.is_some_and(|target| index > target) {
+            continue;
+        }
+        let question: String = entry.question.chars().take(remaining.min(1500)).collect();
+        remaining -= question.chars().count();
+        let answer: String = answer.chars().take(remaining.min(7000)).collect();
+        remaining -= answer.chars().count();
+        context.push(serde_json::json!({"question":question,"answer":answer}));
+        if remaining < 500 || context.len() == 6 {
+            break;
+        }
+    }
+    context.reverse();
+    Ok(context)
+}
+
 #[derive(Serialize)]
 pub struct Document {
     costs: Option<crate::costs::Report>,
-    summary: String,
+    pub summary: String,
     pub transcript: String,
 }
 
@@ -110,6 +169,53 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_questions_survive_reopening_and_context_stays_with_its_meeting() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_scratch")
+            .join(format!("questions-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        assert!(questions(&a).unwrap().is_empty());
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            entries.push(Question {
+                at: "2026-12-14T20:01:00+01:00".into(),
+                model: "test".into(),
+                question: format!("Pytanie {i}"),
+                answer: Some(format!("Odpowiedź {i}")),
+                image: i == 0,
+                after: i > 0,
+                reply_to: if i == 0 { None } else { Some(i - 1) },
+            });
+            save_questions(&a, &entries).unwrap();
+        }
+        let mut saved = questions(&a).unwrap();
+        assert_eq!(saved.len(), 10);
+        assert_eq!(saved[9].reply_to, Some(8));
+        assert!(saved[0].image && saved[1].after);
+        assert!(questions(&b).unwrap().is_empty());
+        let recent = question_context(&saved, None).unwrap();
+        assert_eq!(recent.len(), 6);
+        assert_eq!(recent[5]["answer"], "Odpowiedź 9");
+        assert_eq!(question_context(&saved, Some(0)).unwrap().len(), 1);
+        saved[9].answer = None;
+        assert!(question_context(&saved, Some(9)).is_err());
+        saved[8].answer = Some("ę".repeat(20000));
+        assert_eq!(
+            question_context(&saved, None).unwrap().last().unwrap()["answer"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            7000
+        );
+        fs::write(b.join("questions.json"), b"invalid").unwrap();
+        assert!(questions(&b).is_err());
+    }
     #[test]
     fn only_meeting_ids() {
         let root = Path::new("root");

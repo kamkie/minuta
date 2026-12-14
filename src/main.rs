@@ -24,6 +24,7 @@ struct App {
     recording: Mutex<Option<Session>>,
     processing: Mutex<bool>,
     billing: Mutex<Option<(String, costs::Report)>>,
+    question: tokio::sync::Mutex<()>,
 }
 
 #[tauri::command]
@@ -73,9 +74,26 @@ fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
         .collect())
 }
 
+#[derive(serde::Serialize)]
+struct SavedMeeting {
+    #[serde(flatten)]
+    document: Document,
+    questions: Vec<store::Question>,
+    questions_error: Option<String>,
+}
+
 #[tauri::command]
-fn open_meeting(app: State<App>, id: String) -> Result<Document> {
-    store::document(&store::folder(&app.root, &id)?)
+fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
+    let dir = store::folder(&app.root, &id)?;
+    let (questions, questions_error) = match store::questions(&dir) {
+        Ok(items) => (items, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    Ok(SavedMeeting {
+        document: store::document(&dir)?,
+        questions,
+        questions_error,
+    })
 }
 
 #[tauri::command]
@@ -326,6 +344,27 @@ struct Request {
     question: String,
     #[serde(default)]
     extra: notes::Extra,
+    reply_to: Option<usize>,
+    #[serde(default)]
+    after: bool,
+}
+
+fn update_bill(
+    app: &App,
+    dir: &std::path::Path,
+    id: &str,
+    change: impl FnOnce(&mut costs::Report) -> Result<()>,
+) -> Result<()> {
+    let mut slot = app.billing.lock().unwrap();
+    let mut saved;
+    let report = if let Some((_, active)) = slot.as_mut().filter(|(meeting, _)| meeting == id) {
+        active
+    } else {
+        saved = costs::Report::load_for_update(dir)?;
+        &mut saved
+    };
+    change(report)?;
+    report.save(dir)
 }
 
 #[tauri::command]
@@ -337,24 +376,43 @@ fn record_timing(
     sample: costs::Sample,
 ) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
-    let mut billing = app.billing.lock().unwrap();
-    let (_, report) = billing
-        .as_mut()
-        .filter(|(meeting, _)| meeting == &id)
-        .ok_or("Brak aktywnego raportu.")?;
-    report.record_timing(&mode, model.trim(), sample)?;
-    report.save(&dir)
+    update_bill(&app, &dir, &id, |report| {
+        report.record_timing(&mode, model.trim(), sample)
+    })
 }
 
 #[tauri::command]
 async fn assist(
     app: State<'_, App>,
     id: String,
-    request: Request,
+    mut request: Request,
     on_delta: tauri::ipc::Channel<String>,
 ) -> Result<String> {
     let dir = store::folder(&app.root, &id)?;
+    let asking = request.mode == "ask";
+    let _guard = if asking {
+        Some(
+            app.question
+                .try_lock()
+                .map_err(|_| "Trwa odpowiedź na poprzednie pytanie.")?,
+        )
+    } else {
+        None
+    };
+    let after = asking && request.after;
+    if after {
+        store::read(&dir)?;
+        costs::Report::load_for_update(&dir)?;
+    }
     let doc = store::document(&dir)?;
+    let mut questions = Vec::new();
+    if asking {
+        questions = store::questions(&dir)?;
+        request.extra.thread = store::question_context(&questions, request.reply_to)?;
+    }
+    if after {
+        request.previous = doc.summary;
+    }
     let max = match request.mode.as_str() {
         "hint" => 6000,
         "ask" => 48000,
@@ -363,10 +421,27 @@ async fn assist(
     let text = &doc.transcript[doc
         .transcript
         .ceil_char_boundary(doc.transcript.len().saturating_sub(max))..];
-    if text.trim().is_empty() && !(request.mode == "ask" && request.extra.image.is_some()) {
+    if text.trim().is_empty()
+        && !(asking
+            && (request.extra.image.is_some()
+                || !request.extra.thread.is_empty()
+                || !request.previous.trim().is_empty()))
+    {
         return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
     }
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
+    if asking {
+        questions.push(store::Question {
+            at: chrono::Local::now().to_rfc3339(),
+            model: request.model.trim().into(),
+            question: request.question.clone(),
+            answer: None,
+            image: request.extra.image.is_some(),
+            after,
+            reply_to: request.reply_to,
+        });
+        store::save_questions(&dir, &questions)?;
+    }
     let reply = notes::ask(
         &key,
         &request.model,
@@ -381,21 +456,27 @@ async fn assist(
         },
     )
     .await?;
-    let mut billing = app.billing.lock().unwrap();
-    let mut previous;
-    let report = if let Some((_, r)) = billing.as_mut().filter(|(meeting, _)| meeting == &id) {
-        r
+    let save_answer = if let (Some(entry), Ok(answer)) = (questions.last_mut(), &reply.text) {
+        entry.answer = Some(answer.clone());
+        store::save_questions(&dir, &questions)
     } else {
-        previous = costs::Report::load(&dir).unwrap_or_default();
-        &mut previous
+        Ok(())
     };
-    report.add(&request.mode, request.model.trim(), reply.charge);
-    report.save(&dir)?;
+    let mode = if after { "followup" } else { &request.mode };
+    update_bill(&app, &dir, &id, |report| {
+        report.add(mode, request.model.trim(), reply.charge);
+        Ok(())
+    })?;
+    save_answer?;
+    if after {
+        return reply.text;
+    }
     if request.mode == "summary"
         && let Ok(answer) = &reply.text
     {
         store::replace(&dir.join("summary.md"), answer)?;
     }
+    let _billing = app.billing.lock().unwrap();
     store::export(&dir)?;
     reply.text
 }
@@ -416,6 +497,7 @@ fn main() {
                 root,
                 probe: Mutex::default(),
                 billing: Mutex::default(),
+                question: tokio::sync::Mutex::default(),
                 recording: Mutex::default(),
                 processing: Mutex::default(),
             });
@@ -424,7 +506,10 @@ fn main() {
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
                 let app = w.state::<App>();
-                if app.recording.lock().unwrap().is_some() || *app.processing.lock().unwrap() {
+                if app.recording.lock().unwrap().is_some()
+                    || *app.processing.lock().unwrap()
+                    || app.question.try_lock().is_err()
+                {
                     api.prevent_close();
                     if let Some(view) = w.get_webview_window("main") {
                         let _ = view.eval("window.explainClose()");

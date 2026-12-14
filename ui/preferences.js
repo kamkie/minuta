@@ -227,7 +227,7 @@ function renderSettings(){
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
   $('delay').disabled=model!=='gpt-live-transcribe'||recording||locked;
   $('contextLabel').hidden=model.startsWith('gemini-');
-  $('analysisSettings').hidden=!ai;
+  $('analysisSettings').hidden=!ai && !archivedQuestions();
   $('apiHelp').textContent=needs();
   $('configure').hidden=!needs();
   $('configure').textContent=needs()+' Otwórz ustawienia';
@@ -514,7 +514,7 @@ async function fetchModels(account,service,force){
 }
 function syncCatalog(force=false){
   const account=$('account').value;
-  if($('analysis').checked && account){
+  if(($('analysis').checked || archivedQuestions()) && account){
     for(const service of configured(account))void fetchModels(account,service,force);
     suggestDefault();
   }

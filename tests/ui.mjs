@@ -14,6 +14,9 @@ try {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const page=await browser.newPage({viewport:{width:1100,height:820},colorScheme:'dark'});
   const failures=[];
+  const saved=[];
+  await page.exposeFunction('saveTestQuestion',item=>{saved.push(item);});
+  await page.exposeFunction('readTestQuestions',()=>saved);
   page.on('pageerror',e=>failures.push(e.message));
   page.setDefaultTimeout(4500);
   await page.addInitScript(()=>{
@@ -44,15 +47,16 @@ try {
             gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen']
           }[args.service];
         }
-        case 'history':return done?[{id,title:'Release plan',duration:15000,manual:'Notatka'}]:[];
+        case 'history':return done || (await window.readTestQuestions()).length?
+          [{id,title:'Release plan',duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
         case 'devices':return [['default-mic','Domyślny mikrofon',true],['mic2','Mikrofon USB',true],['default-output','Domyślne wyjście',false],['abc','Headset',false]];
         case 'save_key':
         case 'forget_key':
         case 'switch_audio':
         case 'vocabulary':return;
         case 'start':return id;
-        case 'meter':return {costs,speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
-          suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
+        case 'meter':return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
+          suggestions:args.revision?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
         case 'record_timing':{
           const task=costs.tasks.find(t=>t.mode===args.mode);
           if(!task)return;
@@ -69,6 +73,17 @@ try {
             return summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
           }
           if(args.request.mode==='ask'){
+            const {question,model,after=false,reply_to=null,extra}=args.request;
+            const save=async answer=>{
+              await window.saveTestQuestion({at:'2026-12-14T12:00:15+01:00',question,model,answer,after,reply_to,image:!!extra?.image});
+              return answer;
+            };
+            if(after){
+              costs.tasks.push({mode:'followup',model,calls:1,input:100,cached:0,output:25,missing:0,usd:0.001});
+              costs.llm_usd+=0.001;
+              return save('Start o **10:00** w piątek.');
+            }
+            await save(window.finishAsk?'**Plan testów**\n* Sprawdź zmianę języka.':'## Termin\nW piątek.');
             if(window.finishAsk)return '**Ustalenia:**\nPrzed publikacją mamy sprawdzić zachowanie aplikacji przy dłuższych wypowiedziach.\n\n**Plan testów**\n* **Czysta mowa** bez muzyki i szumu w tle.\n* **Zmiana języka** w połowie zdania.\n* **Dwie osoby** mówiące na zmianę.\n\n### Kolejne próby\n'+'1. Zapisz czas pojawienia się pierwszej podpowiedzi.\n2. Porównaj bieżące ustalenia z treścią wypowiedzi.\n'.repeat(12);
             if(!window.finishAsk)await new Promise(resolve=>window.finishAsk=resolve);
             return '## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n';
@@ -80,7 +95,7 @@ try {
           return 'Dopytaj, kto podejmie decyzję o wycofaniu zmian.';
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
-        case 'open_meeting':return {summary,transcript,costs};
+        case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
         case 'spending':return [{id,title:'Release plan',duration:15000,costs},{id:'20261101120000000',title:'Budżet',duration:45000,costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
       }
@@ -189,6 +204,16 @@ try {
   assert.equal(await page.locator('#captions time').first().textContent(),'00:02');
   assert.equal(await page.locator('#captions b.remote').textContent(),'Ewa');
   assert.equal(await page.locator('#captions b.self').textContent(),'Ja');
+  assert(await el('liveCost').isHidden());
+  assert(await el('hintStats').isHidden());
+  await page.screenshot({path:'target/clean-live.png'});
+  await el('toggleMetrics').click();
+  await el('liveCost').waitFor();
+  await page.waitForFunction(()=>document.querySelector('#hintStats').textContent.endsWith(' s'));
+  const completed=await el('hintStats').textContent();
+  await page.evaluate(()=>{window.advance=true;});
+  await page.waitForFunction(()=>document.querySelector('#hintNext').innerText.startsWith('Za '));
+  assert.equal(await el('hintStats').textContent(),completed);
   assert.match(await el('speaker').innerText(),/Ewa/);
   await el('sound').click();
   await page.locator('#microphones input[value=mic2]').check();
@@ -408,6 +433,44 @@ try {
   assert.match(await el('costContent').innerText(),/0,0084 USD/);
   assert.doesNotMatch(await el('costContent').innerText(),/Budżet/);
   await close();
+  await el('questionsTab').click();
+  assert.equal(await page.locator('#savedAnswers section').count(),2);
+  assert.match(await el('answer').innerText(),/W piątek/);
+  await page.reload();
+  await page.waitForSelector('#list>*:not([disabled]),#alert:not([hidden])');
+  assert.match(await el('list').ariaSnapshot(),/Release plan/);
+  await page.screenshot({path:'target/reopened.png'});
+  await el('list').getByText('Release plan',{exact:false}).first().click();
+  await el('questionsTab').click();
+  assert.equal(await page.locator('#savedAnswers section').count(),2);
+  assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='assist')),false);
+  await page.locator('#savedAnswers section').last().getByRole('button',{name:'Dopytaj'}).click();
+  assert.match(await el('replyTo').innerText(),/Kiedy/);
+  await el('question').fill('Od której godziny?');
+  await el('ask').click();
+  await page.waitForFunction(()=>document.querySelector('#questionsTab').textContent.includes('3'));
+  assert.equal(saved[2].reply_to,0);
+  assert(saved[2].after);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='start').length),0);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='record_timing').args.mode),'followup');
+  assert.match(await el('savedCost').innerText(),/0,0094 USD/);
+  assert.match(await el('savedCost').innerText(),/2,016 USD\/h/);
+  assert.equal(await page.locator('#savedAnswers .reply strong').first().textContent(),'10:00');
+  await page.screenshot({path:'target/meeting-questions.png'});
+  await el('savedCost').click();
+  assert.match(await el('costContent').innerText(),/Pytania po spotkaniu · 0,001 USD/);
+  await close();
+  await el('question').fill('Nie wysyłaj do innego spotkania');
+  await el('list').getByText('Archiwum',{exact:false}).first().click();
+  await el('questionsTab').click();
+  assert.equal(await el('question').inputValue(),'');
+  assert.equal(await el('answer').textContent(),'');
+  assert(await el('noQuestions').isVisible());
+  await el('list').getByText('Release plan',{exact:false}).first().click();
+  await el('questionsTab').click();
+  assert.equal(await page.locator('#savedAnswers section').count(),3);
+  await el('full').click();
+  assert.match(await el('text').innerText(),/Friday/);
   await el('new').click();
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();
@@ -415,6 +478,7 @@ try {
   await page.addInitScript(()=>window.breakGoogle=true);
   await page.reload();
   await el('languageQuick').click();
+  assert(await el('showMetrics').isChecked());
   assert.equal(await el('hintTime').inputValue(),'5');
   assert.equal(await el('summaryTime').inputValue(),'40');
   assert.match(await el('keywords').innerText(),/Kubernetes/);

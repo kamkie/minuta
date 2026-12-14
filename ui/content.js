@@ -78,7 +78,62 @@ function bindScroll(){
   }).observe(scroll);
 }
 
-let attachment=null, photoRevision=0, preparing=false;
+let attachment=null, photoRevision=0, preparing=false, replyTo=null;
+function archivedQuestions(){
+  return !!active && !$('result').hidden && !$('savedQA').hidden;
+}
+function selectReply(index){
+  replyTo=index;
+  const ref=$('replyTo');
+  ref.hidden=index==null;
+  ref.textContent=index==null?'':'×  Dopytujesz o: '+doc.questions[index].question;
+}
+function resetQuestions(){
+  selectReply(null);
+  clearPhoto();
+  $('question').value='';
+  $('question').placeholder='Zapytaj o rozmowę lub wklej obraz…';
+  $('liveComposer').append($('questionForm'));
+  $('qaPanel').append($('answer'));
+  $('answer').replaceChildren();
+  $('savedQA').hidden=true;
+  $('text').hidden=false;
+}
+function showQuestions(){
+  $('savedQA').hidden=false;
+  $('text').hidden=true;
+  $('brief').classList.remove('active');
+  $('full').classList.remove('active');
+  $('questionsTab').classList.add('active');
+  $('savedComposer').append($('questionForm'));
+  $('savedAnswers').append($('answer'));
+  $('question').placeholder='Dopytaj o to spotkanie…';
+  const items=doc.questions||[];
+  $('noQuestions').hidden=!!items.length;
+  $('noQuestions').textContent=doc.questions_error||'Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.';
+  $('answer').replaceChildren();
+  for(const [index,item] of items.entries()){
+    const card=document.createElement('section');
+    const top=line(card,'div','');top.className='row';
+    const when=new Date(item.at).toLocaleString('pl-PL',{dateStyle:'short',timeStyle:'short'});
+    line(top,'small',[when,item.after?'Po spotkaniu':'Na żywo',item.model,item.image?'Ze zdjęciem':''].filter(Boolean).join(' · '));
+    if(item.answer)top.append(button('Dopytaj',()=>{
+      if(locked)return;
+      selectReply(index);
+      $('savedComposer').scrollIntoView({block:'nearest'});
+      $('question').focus({preventScroll:true});
+    },'quiet'));
+    if(item.reply_to!=null && items[item.reply_to]){
+      line(card,'p','W odpowiedzi na: '+items[item.reply_to].question).className='parentQuestion';
+    }
+    line(card,'strong',item.question);
+    const response=line(card,'div','');response.className='reply';
+    if(item.answer)appendSummary(response,item.answer);
+    else line(response,'small','Brak zapisanej odpowiedzi.');
+    $('answer').prepend(card);
+  }
+  labels();
+}
 function clearPhoto(){
   photoRevision++;
   attachment=null;
@@ -89,7 +144,7 @@ function clearPhoto(){
   $('thumb').getContext('2d').clearRect(0,0,72,56);
 }
 async function preparePhoto(file){
-  if(!file || !recording || locked)return;
+  if(!file || (!recording && !archivedQuestions()) || locked)return;
   clearPhoto();
   const revision=photoRevision;
   preparing=true;
@@ -97,7 +152,7 @@ async function preparePhoto(file){
   try {
     if(!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Wybierz zdjęcie JPEG, PNG lub WebP.');
     bitmap=await createImageBitmap(file);
-    if(photoRevision!==revision || !recording)return;
+    if(photoRevision!==revision || (!recording && !archivedQuestions()))return;
     const scale=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));
     const canvas=document.createElement('canvas');
     canvas.width=Math.max(1,Math.round(bitmap.width*scale));
@@ -124,6 +179,8 @@ async function preparePhoto(file){
   }
 }
 function bindQuestions(){
+  $('replyTo').onclick=()=>selectReply(null);
+  $('qaModel').onclick=()=>openPanel('modelsPanel');
   $('attach').onclick=()=>$('photoFile').click();
   $('photoFile').onchange=e=>preparePhoto(e.target.files[0]);
   $('photo').onclick=clearPhoto;
@@ -154,6 +211,11 @@ function beginQuestion(question,image){
   const response=line(entry,'div','Przygotowuję odpowiedź…');
   response.className='reply';
   $('answer').prepend(entry);
+  if(archivedQuestions()){
+    $('noQuestions').hidden=true;
+    document.querySelector('main').scrollTop=0;
+    return response;
+  }
   $('historyQA').hidden=false;
   $('historyQA').textContent='Pytania · '+$('answer').childElementCount;
   const focus=document.activeElement;
