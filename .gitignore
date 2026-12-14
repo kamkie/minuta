@@ -1,0 +1,11 @@
+/target/
+/node_modules/
+/gen/
+/_scratch/
+/dist/
+*.wav
+*.bin
+*.exe
+*.dll
+*.zip
+*.log

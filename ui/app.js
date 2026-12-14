@@ -1,0 +1,311 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const invoke = window.__TAURI__.core.invoke;
+const dateFormat = new Intl.DateTimeFormat('pl-PL', {weekday:'long', day:'numeric', month:'long'});
+const pad = n => String(n).padStart(2, '0');
+const clock = ms => [Math.floor(ms/3600000), Math.floor(ms/60000)%60, Math.floor(ms/1000)%60].map(pad).join(':');
+const stamp = id => id.slice(6,8)+'.'+id.slice(4,6)+'.'+id.slice(0,4)+' · '+id.slice(8,10)+':'+id.slice(10,12);
+let active = null, recording = false, paused = false, locked = false;
+let meetings = [], doc = null, interval, polling = false;
+const peaks = Array(92).fill(0);
+
+function warn(message) {
+  $('alert').textContent = String(message);
+  $('alert').hidden = !message;
+}
+window.explainClose = () => warn(recording ? 'Najpierw zakończ nagranie.' : 'Trwa transkrypcja. Poczekaj na zapis notatki.');
+function action(id, fn) {
+  $(id).onclick = async () => {
+    warn('');
+    try { await fn(); } catch (e) { warn(e); }
+  };
+}
+function controls() {
+  $('record').hidden = recording;
+  $('pause').hidden = $('stop').hidden = $('live').hidden = !recording;
+  $('setup').hidden = recording;
+  $('title').readOnly = recording || locked;
+  $('device').disabled = !$('computer').checked || locked;
+  document.body.classList.toggle('running',recording);
+  $('account').disabled = recording || locked;
+  $('record').disabled = locked || !$('account').value || (!$('computer').checked && !$('microphone').checked);
+  for (const id of ['pause','stop','brief','full','microphone','computer']) $(id).disabled = locked;
+  $('new').disabled = locked || recording;
+  for (const item of $('list').children) item.disabled = locked || recording;
+  $('pause').textContent = paused ? 'Wznów' : 'Wstrzymaj';
+  $('state').textContent = paused ? 'Wstrzymano' : recording ? 'Nagrywanie' : 'Gotowe do nagrania';
+  $('studio').classList.toggle('recording', recording && !paused);
+}
+async function serial(fn) {
+  if (locked) return;
+  locked = true;
+  controls();
+  try { await fn(); }
+  finally { locked = false; controls(); }
+}
+
+function wave() {
+  const c = $('signal');
+  if (!c.clientWidth) return;
+  const scale = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w*scale; c.height = h*scale;
+  const ctx = c.getContext('2d');
+  ctx.scale(scale,scale);
+  const step = w/peaks.length;
+  ctx.lineWidth = Math.max(2,step*.53);
+  ctx.lineCap = 'round';
+  peaks.forEach((v,i) => {
+    const x = (i+.5)*step;
+    const envelope = Math.sin(i*Math.PI/peaks.length);
+    const idle = envelope * (.12 + .88*Math.pow(Math.sin(i*.133+.7),4)) * (.34+.64*Math.abs(Math.cos(i*1.7)));
+    const half = Math.max(.5,(recording ? v : idle)*h*.47);
+    ctx.strokeStyle = 'rgba(217,249,154,' + (recording ? .88 : .29+.69*envelope) + ')';
+    ctx.beginPath(); ctx.moveTo(x,h/2-half); ctx.lineTo(x,h/2+half); ctx.stroke();
+  });
+}
+new ResizeObserver(wave).observe($('signal'));
+
+async function refresh() {
+  meetings = await invoke('history');
+  $('list').replaceChildren();
+  if (!meetings.length) {
+    const p = document.createElement('p');
+    p.textContent = 'Tutaj znajdziesz swoje nagrania i notatki.';
+    $('list').append(p);
+  }
+  for (const m of meetings) {
+    const item = document.createElement('button');
+    item.textContent = item.title;
+    item.title = m.title;
+    item.classList.toggle('active', m.id === active);
+    const when = document.createElement('small');
+    when.textContent = stamp(m.id);
+    item.append(when);
+    item.onclick = () => serial(async () => {
+      warn('');
+      const data = await invoke('open_meeting', {id:m.id});
+      active = m.id;
+      showResult();
+      display(data);
+    }).catch(warn);
+    $('list').append(item);
+  }
+  controls();
+}
+function showResult() {
+  const m = meetings.find(m=>m.id===active);
+  $('studio').hidden = true; $('result').hidden = false;
+  $('date').textContent = stamp(active);
+  $('name').textContent = m?.title || 'Spotkanie';
+  $('duration').textContent = clock(m?.duration || 0);
+  $('text').className = 'busy';
+  $('text').textContent = 'Kończę zapis spotkania…';
+  for (const [i,item] of Array.from($('list').children).entries()) item.classList.toggle('active', meetings[i]?.id === active);
+}
+function display(data, full=false) {
+  doc = data;
+  $('brief').classList.toggle('active', !full);
+  $('full').classList.toggle('active', full);
+  const text = $('text');
+  text.className = '';
+  text.replaceChildren();
+  if (full) {
+    text.textContent = data.transcript || 'Brak transkrypcji.';
+    return;
+  }
+  const add = (tag,str) => {
+    const element = document.createElement(tag);
+    element.textContent = str;
+    text.append(element);
+  };
+  const manual = meetings.find(m=>m.id===active)?.manual;
+  if (manual) { add('h2','Moje notatki'); add('div',manual); }
+  for (const line of data.summary.split('\n').filter(Boolean)) {
+    if (line.startsWith('## ')) add('h2',line.slice(3));
+    else add('div',line.replace(/^- \[ \] /,'☐ ').replace(/^- /,'• '));
+  }
+  if (!data.transcript) add('p','Brak transkrypcji. Nagranie znajdziesz w plikach spotkania.');
+  else if (!data.summary) add('p','Brak podsumowania. Otwórz transkrypcję.');
+  else add('p','Podsumowanie AI · Minuta.md');
+}
+async function fresh() {
+  active = null;
+  $('date').textContent = dateFormat.format(new Date());
+  $('studio').hidden = false; $('result').hidden = true;
+  $('title').value = $('manual').value = $('context').value = '';
+  $('clock').textContent = clock(0);
+  peaks.fill(0); wave();
+  const previous = $('device').value;
+  $('device').length = 1;
+  for (const [id,label] of await invoke('outputs')) $('device').add(new Option(label,id,false,id===previous));
+  await refresh();
+}
+
+let revision=0, transcript='', summary='', lastError='';
+const pending = new Map(), seen = {}, next = {}, failed = new Set();
+const preferences=['account','stt','delay','languages','keywords','brain','writer','hintPrompt','summaryPrompt','hintTime','summaryTime'];
+const terms = id => [...new Set($(id).value.split(',').map(s=>s.trim()).filter(Boolean))];
+
+function settings() {
+  return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
+    keywords:terms('keywords'),languages:terms('languages').map(l=>l.toLowerCase()), context:$('context').value};
+}
+function labels(){
+  $('modelTag').textContent = $('stt').value+' · '+(terms('languages').join(' + ').toUpperCase()||'Auto');
+  $('delay').disabled = $('stt').value !== 'gpt-live-transcribe';
+  const timing = id=>+$(id).value ? $(id).value+' s' : 'ręcznie';
+  $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
+  controls();
+}
+async function initialize(){
+  const ready=await invoke('accounts');
+  for(const [i,available] of ready.entries()) {
+    const option=$('account').options[i+1];
+    if(!available){ option.disabled=true; option.textContent+=' · brak klucza'; }
+  }
+  if(!ready.some(Boolean)) warn('Brak kluczy w Windows. Skonfiguruj OPENAI_API_KEY_PERSONAL lub OPENAI_API_KEY_WORK i uruchom Minutę ponownie.');
+  for(const id of preferences){
+    const value=localStorage.getItem(id);
+    if(value!==null) $(id).value=value;
+    $(id).addEventListener('input',()=>{
+      localStorage.setItem(id,$(id).value);
+      labels();
+    });
+  }
+  if($('account').selectedOptions[0]?.disabled) $('account').value='';
+  labels();
+  await fresh();
+}
+
+function request(mode,question=''){
+  if (pending.has(mode)) return pending.get(mode);
+  const target=mode==='ask'?'answer':mode;
+  const button=$(mode==='ask'?'ask':mode+'Now');
+  const id=active;
+  const req={mode, account:$('account').value, model:$(mode==='summary'?'writer':'brain').value,
+    prompt:mode==='ask'?'':$(mode+'Prompt').value,previous:summary,question};
+  button.disabled=true;
+  $(target).classList.add('busy');
+  const work=invoke('assist',{id,request:req}).then(answer=>{
+    if (active!==id) return;
+    if (mode==='summary') summary=answer;
+    $(target).textContent=mode==='ask'?question+'\n'+answer:answer;
+    failed.delete(mode);
+  }).catch(e=>{
+    failed.add(mode);
+    if (active===id) warn(String(e)+' Po poprawieniu ustawień ponów ręcznie.');
+  }).finally(()=>{
+    $(target).classList.remove('busy');
+    button.disabled=false;
+    pending.delete(mode);
+  });
+  pending.set(mode,work);
+  return work;
+}
+function update(mode,force=false){
+  if (!recording || locked || !transcript) {
+    if(force) warn('Poczekaj na pierwszą pełną wypowiedź.');
+    return;
+  }
+  const now=Date.now(), seconds=Number($(mode+'Time').value);
+  if(pending.has(mode)) return;
+  if(!force && (!seconds || paused || failed.has(mode) || seen[mode]===revision || now<next[mode])) return;
+  seen[mode]=revision;
+  next[mode]=now+seconds*1000;
+  return request(mode);
+}
+async function poll(){
+  if (polling || locked || !recording) return;
+  polling=true;
+  try {
+    const info=await invoke('meter',{revision});
+    if(!info || !recording || locked) return;
+    $('clock').textContent=clock(info.ms);
+    const [a,b]=info.levels.map(Math.sqrt);
+    $('m1').value=a; $('m2').value=b;
+    peaks.shift(); peaks.push(Math.max(a,b)); wave();
+    if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
+    const scroll=$('scroll');
+    const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<45;
+    if(info.text!==null){
+      revision=info.revision;
+      transcript=info.text;
+      $('captions').textContent=transcript;
+    }
+    $('preview').textContent=info.preview || (revision?'':'Czekam na pierwszą wypowiedź…');
+    if(follow) scroll.scrollTop=scroll.scrollHeight;
+    update('hint'); update('summary');
+  } catch(e){warn(e);}
+  finally{polling=false;}
+}
+
+action('record',()=>serial(async()=>{
+  const config=settings();
+  $('record').textContent='Łączenie z OpenAI…';
+  try {
+    active=await invoke('start',{title:$('title').value,settings:config,
+      mic:$('microphone').checked,system:$('computer').checked,output:$('device').value||null});
+  } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
+  recording=true; paused=false; revision=0;
+  transcript=summary=lastError='';
+  failed.clear();
+  for(const mode of ['hint','summary']){
+    seen[mode]=0;
+    next[mode]=Date.now()+(mode==='hint'?0:10000);
+  }
+  $('hint').textContent='Po pierwszej wypowiedzi pojawi się tu sugestia.';
+  $('summary').textContent='Tutaj zbiorę decyzje, zadania i otwarte pytania.';
+  for(const id of ['captions','preview','answer']) $(id).textContent='';
+  $('question').value='';
+  $('prompts').open=false;
+  document.querySelector('main').scrollTop=0;
+  interval=setInterval(poll,150);
+}));
+action('pause',()=>serial(async()=>{
+  await invoke('pause',{paused:!paused});
+  paused=!paused;
+}));
+action('stop',()=>serial(async()=>{
+  clearInterval(interval);
+  $('stop').textContent='Zapisywanie…';
+  let failure;
+  try { failure=await invoke('stop',{manual:$('manual').value}); }
+  catch(e){ failure=String(e); }
+  recording=paused=false;
+  $('stop').replaceChildren(document.createElement('i'),'Zakończ');
+  await refresh();
+  showResult();
+  let data=await invoke('open_meeting',{id:active});
+  const needsUpdate=seen.summary!==revision || data.transcript!==transcript;
+  await Promise.allSettled([...pending.values()]);
+  if(data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || !summary)) {
+    $('text').textContent='Zapisuję ostatnie ustalenia…';
+    await request('summary');
+  }
+  data=await invoke('open_meeting',{id:active});
+  display(data);
+  if(failure) warn(failure);
+}));
+action('new',()=>serial(fresh));
+action('brief',()=>display(doc));
+action('full',()=>display(doc,true));
+action('all',()=>invoke('show_files',{id:null}));
+action('files',()=>invoke('show_files',{id:active}));
+action('hintNow',()=>update('hint',true));
+action('summaryNow',()=>update('summary',true));
+action('editPrompts',()=>{
+  $('prompts').open=true;
+  $('hintPrompt').focus();
+  $('prompts').scrollIntoView({block:'end'});
+});
+$('questionForm').onsubmit=e=>{
+  e.preventDefault();
+  const question=$('question').value.trim();
+  if(!question || locked || !recording) return;
+  if(!transcript) return warn('Poczekaj na pierwszą pełną wypowiedź.');
+  $('question').value='';
+  request('ask',question);
+};
+$('microphone').onchange=$('computer').onchange=controls;
+serial(initialize).catch(warn);

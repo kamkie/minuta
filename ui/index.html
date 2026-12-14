@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Minuta</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7V5a1 1 0 011-1h6l3 3h8a2 2 0 012 2v9a2 2 0 01-2 2H4a2 2 0 01-2-2V7zm0 3h20"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2m-7 9v3"/></symbol>
+    <symbol id="pc" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3m-4 5v2"/></symbol>
+  </svg>
+  <aside>
+    <header><span><svg><use href="#wave"/></svg></span>Minuta</header>
+    <button id="new"><b>＋</b> Nowe spotkanie</button>
+    <h3>Ostatnie spotkania</h3>
+    <nav id="list"></nav>
+    <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
+  </aside>
+  <main>
+    <div class="row top"><span id="date"></span><button class="quiet" id="editPrompts">Edytuj prompty</button><label class="local">OpenAI
+      <select id="account" aria-label="Konto OpenAI"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select>
+    </label></div>
+    <div id="alert" role="alert" hidden></div>
+    <section id="studio">
+      <input id="title" type="text" maxlength="100" placeholder="Nowe spotkanie" aria-label="Tytuł spotkania">
+      <div class="deck">
+        <div class="row"><span id="state">Gotowe do nagrania</span><strong id="clock">00:00:00</strong></div>
+        <canvas id="signal" aria-hidden="true"></canvas>
+        <div class="actions">
+          <button id="record"><i></i>Rozpocznij nagrywanie</button>
+          <button id="pause" hidden>Wstrzymaj</button>
+          <button id="stop" hidden><i></i>Zakończ</button>
+        </div>
+      </div>
+      <div id="setup">
+        <div class="row options"><h3>Źródła dźwięku</h3><span>Windows WASAPI</span></div>
+        <div class="inputs">
+          <div class="item"><svg><use href="#mic"/></svg><div><label for="microphone">Mikrofon</label><small>Domyślny w Windows</small></div><input id="microphone" type="checkbox" checked></div>
+          <div class="item"><svg><use href="#pc"/></svg><div><label for="computer">Dźwięk komputera</label>
+            <select id="device" aria-label="Urządzenie odtwarzające"><option value="">Domyślne w Windows</option></select>
+          </div><input id="computer" type="checkbox" checked></div>
+        </div>
+        <details id="config">
+          <summary>Modele i języki <span id="modelTag"></span></summary>
+          <div class="grid">
+            <label>Transkrypcja<select id="stt"><option>gpt-live-transcribe</option><option value="gpt-transcribe">gpt-transcribe · po frazie</option></select></label>
+            <label>Opóźnienie<select id="delay"><option value="minimal">Minimalne</option><option value="low">Małe</option><option value="medium" selected>Średnie</option><option value="high">Duże · więcej kontekstu</option><option value="xhigh">Największe</option></select></label>
+            <label>Języki w tej samej rozmowie<input id="languages" value="pl, en" placeholder="np. pl, en, de"></label>
+            <label>Słownik pojęć<input id="keywords" placeholder="np. GitLab, Argo CD, K8s"></label>
+            <label>Model podpowiedzi i pytań<input id="brain" list="models" value="gpt-5.4-mini"></label>
+            <label>Model podsumowania<input id="writer" list="models" value="gpt-5.4-mini"></label>
+            <datalist id="models"><option value="gpt-5.4-mini"><option value="gpt-5.4"><option value="gpt-5-mini"></datalist>
+          </div>
+          <label>Kontekst dla transkrypcji<input id="context" maxlength="800" placeholder="Temat spotkania, projekty, imiona…"></label>
+        </details>
+        <p>OpenAI otrzyma dźwięk wybranych źródeł, transkrypcję i prompty. API jest płatne. Wybierz to samo wyjście co w Teams i poinformuj uczestników o nagrywaniu. Pliki zostają na komputerze.</p>
+      </div>
+      <div id="live" hidden>
+        <div class="levels"><label>Mikrofon <progress id="m1" max="1" value="0"></progress></label><label>Komputer <progress id="m2" max="1" value="0"></progress></label></div>
+        <div class="panes">
+          <section class="pane"><h3>Transkrypcja na żywo</h3><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
+          <section class="right">
+            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
+            <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
+          </section>
+        </div>
+        <form id="questionForm"><input id="question" placeholder="Zapytaj o rozmowę, np. Kto bierze wdrożenie?" aria-label="Pytanie do asystenta"><button id="ask">Zapytaj</button></form>
+        <div id="answer" aria-live="polite"></div>
+        <details><summary>Moje notatki</summary><textarea id="manual" placeholder="Prywatne, zapisane tylko w pliku spotkania"></textarea></details>
+      </div>
+      <details id="prompts">
+        <summary>Prompty i częstotliwość <span id="timing"></span></summary>
+        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
+        <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
+        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
+        <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
+      </details>
+    </section>
+    <section id="result" hidden>
+      <h1 id="name"></h1>
+      <div class="row"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button></div>
+      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button></div>
+      <article id="text"></article>
+    </section>
+  </main>
+</body>
+</html>
