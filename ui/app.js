@@ -105,6 +105,19 @@ function showResult() {
   $('text').textContent = 'Kończę zapis spotkania…';
   for (const [i,item] of Array.from($('list').children).entries()) item.classList.toggle('active', meetings[i]?.id === active);
 }
+function appendSummary(parent,source){
+  for(const raw of source.split('\n')){
+    const text=raw.trim();
+    if(!text)continue;
+    const heading=/^#{1,6}\s+/.test(text);
+    const node=line(parent,heading?'h2':'div','');
+    const body=text.replace(/^#{1,6}\s+/,'').replace(/^[-*] \[ \] /,'☐ ').replace(/^[-*] /,'• ');
+    for(const [index,part] of body.split(/\*\*([^*]+)\*\*/g).entries()){
+      if(index%2)line(node,'strong',part);
+      else node.append(part);
+    }
+  }
+}
 function display(data, full=false) {
   doc = data;
   renderBill($('savedCost'),data.costs);
@@ -124,10 +137,7 @@ function display(data, full=false) {
   };
   const manual = meetings.find(m=>m.id===active)?.manual;
   if (manual) { add('h2','Moje notatki'); add('div',manual); }
-  for (const line of data.summary.split('\n').filter(Boolean)) {
-    if (line.startsWith('## ')) add('h2',line.slice(3));
-    else add('div',line.replace(/^- \[ \] /,'☐ ').replace(/^- /,'• '));
-  }
+  appendSummary(text,data.summary);
   if (!data.transcript) add('p','Brak transkrypcji. Nagranie znajdziesz w plikach spotkania.');
   else if (!data.summary) add('p','Brak podsumowania. Otwórz transkrypcję.');
   else add('p','Podsumowanie AI · Minuta.md');
@@ -193,8 +203,11 @@ function request(mode,question=''){
   $(target).classList.add('busy');
   const work=invoke('assist',{id,request:req}).then(answer=>{
     if (active!==id) return;
-    if (mode==='summary') summary=answer;
-    $(target).textContent=mode==='ask'?question+'\n'+answer:answer;
+    if (mode==='summary') {
+      summary=answer;
+      $(target).replaceChildren();
+      appendSummary($(target),answer);
+    } else $(target).textContent=mode==='ask'?question+'\n'+answer:answer;
     failed.delete(mode);
   }).catch(e=>{
     failed.add(mode);

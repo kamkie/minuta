@@ -94,8 +94,19 @@ body:not(.running) #editPrompts { display:none }
 .levels { margin:10px 0 16px }
 .levels label { display:flex; align-items:center; gap:10px }
 progress { margin:0; min-width:0; flex:1 }
-.panes { display:grid; grid-template-columns:1fr 1fr; gap:14px; height:clamp(310px,51vh,760px) }
-.right { display:grid; gap:14px; grid-template-rows:minmax(0,2fr) minmax(0,3fr); min-width:0 }
+.running :is(main,#studio,#live) { display:flex; flex-direction:column }
+.running :is(main,#studio,#live)>* { flex-shrink:0 }
+.running #studio,.running #live { flex:1 0 auto }
+.panes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); gap:14px; flex:1 0 270px; min-height:270px; contain:size }
+.right { display:grid; gap:14px; grid-template-rows:minmax(0,2fr) minmax(0,3fr); min-width:0; min-height:0 }
+.panes .pane { overflow:hidden }
+.panes .row { flex:none }
+#scroll,#hint,#summary { flex:1; min-height:0; overscroll-behavior:contain; scrollbar-width:thin }
+#summary h2 { font-size:14px; margin:12px 0 4px; color:var(--accent) }
+#summary h2:first-child { margin-top:0 }
+#summary div { margin-bottom:5px }
+#answer { max-height:16vh }
+#answer:empty:not(.busy) { display:none }
 .pane { display:flex; flex-direction:column; padding:16px 18px; border:1px solid var(--line); border-radius:16px; background:white; min-width:0; min-height:0 }
 .accent { background:#dcfafa; border-color:#9ce8ed }
 .pane button { background:transparent; color:var(--accent); padding:3px 6px; font-size:12px; text-decoration:underline; text-underline-offset:3px }
@@ -253,4 +264,13 @@ dialog #analysisSettings .modelChoice {
 #costContent section div:not(.row) { margin-top:10px }
 #costContent .row b { color:var(--accent); font-size:13px }
 #costContent p { font-size:13px; margin:8px 0 }
-.running .panes { height:clamp(280px,calc(51vh - 44px),760px) }
+@media(max-height:700px){
+  .running main { padding-block:6px }
+  .running #title { font-size:20px; margin:0 0 5px }
+  .running .deck { padding-block:5px }
+  .running .levels,.running .bill { margin-block:6px }
+  .running .bill { padding-block:6px }
+  .running .pane { padding:8px 12px }
+  .running form { margin-top:8px }
+  .running #answer:not(:empty) { padding:6px 10px }
+}

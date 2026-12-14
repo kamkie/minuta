@@ -53,7 +53,7 @@ try {
         case 'meter':return {costs,speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
           suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GitOps',confident:false}]};
         case 'assist':
-          if(args.request.mode==='summary')return summary='- Wdrożenie w piątek po testach.';
+          if(args.request.mode==='summary')return summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
           if(args.request.mode==='ask')return 'W piątek.';
           return 'Dopytaj, kto podejmie decyzję o wycofaniu zmian.';
         case 'pause':return;
@@ -166,6 +166,28 @@ try {
   await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
   await page.locator('main').evaluate(e=>e.scrollTop=0);
   await page.screenshot({path:'target/live.png'});
+  assert.equal(await page.locator('#summary strong').innerText(),'piątek');
+  assert.equal(await page.locator('#summary img').count(),0);
+  await page.evaluate(()=>{
+    document.querySelector('#captions').textContent=('[00:02] Ewa · Kiedy planujemy wdrożenie?\n[00:06] Ja · W piątek, po zakończeniu testów.\n').repeat(150);
+    const box=document.querySelector('#summary');
+    box.replaceChildren();
+    appendSummary(box,'### Ustalenia\n- Testy zakończymy do czwartku.\n- **Wdrożenie** w piątek po testach.\n### Zadania\n- Przygotować plan wycofania zmian.\n'.repeat(20));
+  });
+  for(const [width,height] of [[1440,1000],[760,600],[1100,820]]){
+    await page.setViewportSize({width,height});
+    if(width===1440)await page.screenshot({path:'target/long.png'});
+    const layout=await page.evaluate(()=>{
+      const box=selector=>document.querySelector(selector).getBoundingClientRect();
+      const scrolls=selector=>{
+        const node=document.querySelector(selector);
+        return node.scrollHeight>node.clientHeight && node.clientHeight>0;
+      };
+      return {clear:['.right','.panes>.pane'].every(sel=>box(sel).bottom<box('#questionForm').top),
+        transcript:scrolls('#scroll'),summary:scrolls('#summary'),visible:box('#questionForm').bottom<=innerHeight};
+    });
+    assert.deepEqual(layout,{clear:true,transcript:true,summary:true,visible:true});
+  }
   assert.match(await el('liveCost').innerText(),/0,0084 USD/);
   await el('liveCost').click();
   await page.getByText('Podpowiedzi × 2').waitFor();
