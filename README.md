@@ -58,7 +58,11 @@ Przeciągnij granicę między dwoma narzędziami w prawej kolumnie, aby zmienić
 
 W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Podpowiedzi domyślnie pojawiają się co 15 sekund. Pierwsza notatka powstaje po 3 minutach nagrania, a kolejne najwcześniej co 3 minuty. Pauza zatrzymuje licznik notatki. **Odśwież** aktualizuje ją od razu i rozpoczyna nowy interwał.
 
-Aby otrzymać tylko podsumowanie końcowe, ustaw **Notatka na żywo → Na żądanie** i włącz **Podsumuj przy zakończeniu spotkania**. Oba modele używają tej samej instrukcji. Jeśli wybierzesz inny model końcowy, dostanie też aktualną notatkę. Przy tym samym modelu i aktualnej notatce Minuta pomija dodatkowe wywołanie. W szczegółach kosztów spotkania widać oba zadania oddzielnie.
+Panel **Prompty** zawiera cztery rozwijane sekcje. Podpowiedzi, pytania, notatka na żywo i pełna notatka mają osobne instrukcje. Przy każdej widać bieżący model. Zmiany zapisują się automatycznie, a **Przywróć domyślną instrukcję** przywraca tylko wybrany tekst. Edytor pytań i przycisk **Prompt** w pytajce zmieniają tę samą instrukcję.
+
+Aby otrzymać tylko pełną notatkę, ustaw **Notatka na żywo → Na żądanie** i włącz **Pełna notatka → Podsumuj przy zakończeniu spotkania**. Po nagraniu nowych wypowiedzi jest to osobne płatne wywołanie, również jeśli używasz tego samego modelu do obu notatek. Wyłączenie tej opcji pozostawia ostatnią notatkę na żywo.
+
+Minuta najpierw wysyła modelowi całość materiałów. Jeśli dostawca zgłosi przekroczenie rozmiaru wejścia, Minuta opracuje materiał po kolei, przekazując skrót poprzednich części do następnej. Może to zwiększyć koszt i wpłynąć na szczegółowość notatki. Koszty tych wywołań sumują się w pozycji **Podsumowanie końcowe**. Dopiero gotowy wynik zastępuje notatkę roboczą.
 
 Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wypowiedziach zwiększa liczbę wywołań. Przycisk **Podpowiedz** omija odliczanie. Dla OpenAI Minuta pokazuje [kolejne fragmenty odpowiedzi](https://developers.openai.com/api/docs/guides/streaming-responses) na pytania i podpowiedzi. Przy podpowiedziach [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) korzysta z ustawienia `reasoning.effort=none`.
 
@@ -98,9 +102,9 @@ Analiza korzysta z raportów zużycia z odpowiedzi i standardowych cenników [Op
 
 ## Dane
 
-Dostawca transkrypcji w chmurze otrzymuje dźwięk w dwóch grupach, języki i słownik. Dostawca analizy otrzymuje fragment transkrypcji z etykietami mówców, prompt, pytanie i dotychczasowe ustalenia. Wywołania obciążają wybrane konto API. Do pracy lokalnej wybierz **Whisper** i wyłącz analizę. Whisper może mieć większe opóźnienie i trudniej radzić sobie z mieszaniem języków.
+Dostawca transkrypcji w chmurze otrzymuje dźwięk w dwóch grupach, języki i słownik. Do podpowiedzi, pytań i notatki na żywo Minuta przekazuje fragment transkrypcji, bieżącą notatkę i odpowiednią instrukcję. Model pełnej notatki otrzymuje cały transkrypt z mówcami i czasem, tytuł, języki, kontekst spotkania, słownik pojęć, notatkę roboczą, ręczne notatki oraz zaznaczone pytania i odpowiedzi. Każde zaznaczenie działa niezależnie. Zdjęcia nie wchodzą do pełnej notatki. Wywołania obciążają wybrane konto API. Do pracy lokalnej wybierz **Whisper** i wyłącz analizę. Whisper może mieć większe opóźnienie i trudniej radzić sobie z mieszaniem języków.
 
-**Folder spotkań** otwiera `%LOCALAPPDATA%/io.github.kamkie.minuta/Spotkania`. Każde spotkanie ma nagranie WAV, metadane, transkrypcję i dokument `Minuta.md`. Po wygenerowaniu skrótu powstaje również `summary.md`. Ręczne notatki pozostają lokalne. Przy utracie połączenia zapis WAV trwa, a transkrypcja może zawierać przerwę.
+**Folder spotkań** otwiera `%LOCALAPPDATA%/io.github.kamkie.minuta/Spotkania`. Każde spotkanie ma nagranie WAV, metadane, transkrypcję i dokument `Minuta.md`. Po wygenerowaniu skrótu powstaje również `summary.md`. Przy utracie połączenia zapis WAV trwa, a transkrypcja może zawierać przerwę.
 
 ## Budowanie i testy
 

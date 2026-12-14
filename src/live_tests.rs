@@ -327,6 +327,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     );
     assert!(feed.lock().unwrap().preview().is_empty());
     let m = crate::store::Meeting {
+        context: String::new(),
         id: "20261214120000999".into(),
         title: "Plan".into(),
         language: "pl, en".into(),

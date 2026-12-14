@@ -128,6 +128,11 @@ try {
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
   const el=id=>page.locator('#'+id);
+  const promptSection=task=>page.locator('#prompts details[data-task="'+task+'"]');
+  const expandPrompt=async task=>{
+    const section=promptSection(task);
+    if(!await section.evaluate(e=>e.open))await section.locator('summary').click();
+  };
   const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
   await page.waitForSelector('#outputs button[value=abc]',{state:'attached'});
@@ -385,10 +390,29 @@ try {
   assert.equal(await el('editPrompts').getAttribute('aria-expanded'),'false');
   await el('editPrompts').click();
   await el('hintTime').selectOption('5');
+  assert.equal(await page.locator('#prompts details').count(),4);
+  for(const [task,model] of Object.entries({hint:'claude-haiku-5-5',ask:'gpt-6.1-terra',summary:'gemini-4-neon',final:'claude-opus-5-5'})){
+    assert.equal(await promptSection(task).locator('summary small').innerText(),model);
+  }
+  await page.screenshot({path:'target/prompts-four.png'});
+  await expandPrompt('summary');
   assert.equal(await el('summaryNext').textContent(),'Za 2:48');
   assert.equal(await el('timing').textContent(),'5 s / 3 min');
   await page.screenshot({path:'target/note-frequency.png'});
   await el('summaryTime').selectOption('40');
+  await el('summaryPrompt').fill('Krótka notatka robocza');
+  await expandPrompt('final');
+  await page.waitForFunction(()=>document.getElementById('finalPrompt').getBoundingClientRect().bottom<=innerHeight);
+  const finalDefault=await el('finalPrompt').inputValue();
+  await el('finalPrompt').fill('Test');
+  await promptSection('final').locator('button.resetPrompt').click();
+  assert.equal(await el('finalPrompt').inputValue(),finalDefault);
+  assert.equal(await el('summaryPrompt').inputValue(),'Krótka notatka robocza');
+  await page.screenshot({path:'target/prompts-final.png'});
+  await el('finalPrompt').fill('Pełna notatka z cytatami');
+  await expandPrompt('ask');
+  await el('askEditor').fill('Odpowiedz krótko.');
+  assert.equal(await el('askPrompt').inputValue(),'Odpowiedz krótko.');
   await el('hintPrompt').fill('Zapytaj o testy');
   assert(!await el('questionForm').isVisible());
   await el('historyQA').click();
@@ -413,6 +437,7 @@ try {
   await checkPromptFocus('askPrompt');
   await page.screenshot({path:'target/qa-instruction.png'});
   await el('askPrompt').fill('Odpowiedz w dwóch zdaniach.');
+  assert.equal(await el('askEditor').inputValue(),'Odpowiedz w dwóch zdaniach.');
   await el('question').focus();
   await checkPromptFocus('question');
   await el('editAskPrompt').click();
@@ -709,6 +734,10 @@ try {
   const finals=await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='final'));
   assert.equal(finals.length,1);
   assert.equal(finals[0].args.request.model,'claude-opus-5-5');
+  assert.equal(finals[0].args.request.prompt,'Pełna notatka z cytatami');
+  assert(finals[0].args.request.glossary.includes('GitOps'));
+  assert.equal(requests.find(r=>r.mode==='summary').prompt,'Krótka notatka robocza');
+  assert(!requests.some(r=>r.glossary));
   assert.match(finals[0].args.request.previous,/Wdrożenie/);
   assert(await page.evaluate(()=>window.calls.some(c=>c.command==='record_timing' && c.args.mode==='final' && c.args.model==='claude-opus-5-5')));
   assert.equal(title,'Plan piątkowego wdrożenia');
@@ -903,6 +932,8 @@ try {
   assert.equal(await el('showMetrics').getAttribute('aria-pressed'),'true');
   assert.equal(await el('hintTime').inputValue(),'5');
   assert.equal(await el('summaryTime').inputValue(),'40');
+  assert.equal(await el('finalPrompt').inputValue(),'Pełna notatka z cytatami');
+  assert.equal(await el('askEditor').inputValue(),'Odpowiedz w dwóch zdaniach.');
   assert.match(await el('keywords').innerText(),/Kubernetes/);
   assert.match(await el('keywords').innerText(),/Terraform/);
   assert.match(await el('languages').innerText(),/niemiecki/);
@@ -1025,9 +1056,11 @@ try {
   assert.deepEqual(await noteCalls(),['summary']);
   await el('stop').click();
   await el('saveTitle').waitFor();
-  assert.deepEqual(await noteCalls(),['summary']);
+  assert.deepEqual(await noteCalls(),['summary','final']);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='final').args.request.model),'gemini-4-neon');
   await el('new').click();
   await tool('prompts').click();
+  await expandPrompt('summary');
   await el('summaryTime').selectOption('0');
   await close();
   await el('record').click();
@@ -1039,10 +1072,11 @@ try {
   await close();
   await el('stop').click();
   await el('saveTitle').waitFor();
-  assert.deepEqual(await noteCalls(),['summary','final']);
-  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='final').args.request.model),'claude-sonnet-5-5');
+  assert.deepEqual(await noteCalls(),['summary','final','final']);
+  assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='final').args.request.model),'claude-sonnet-5-5');
   await el('new').click();
   await tool('prompts').click();
+  await expandPrompt('final');
   await el('finalSummary').click();
   await close();
   await el('record').click();
@@ -1080,7 +1114,7 @@ try {
   assert(await el('meetings').isVisible());
   await el('stop').click();
   await el('saveTitle').waitFor();
-  assert.deepEqual(await noteCalls(),['summary','final']);
+  assert.deepEqual(await noteCalls(),['summary','final','final']);
   assert.deepEqual(failures,[]);
   console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

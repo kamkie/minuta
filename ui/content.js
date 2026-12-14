@@ -283,7 +283,7 @@ function showAskPrompt(open){
   $('editAskPrompt').setAttribute('aria-expanded',String(open));
 }
 function bindQuestions(){
-  const promptState=()=>$('editAskPrompt').classList.toggle('hasPrompt',!!$('askPrompt').value.trim());
+  const promptState=()=>$('editAskPrompt').classList.toggle('hasPrompt',$('askPrompt').value!==$('askPrompt').defaultValue);
   $('askPrompt').addEventListener('input',promptState);
   promptState();
   $('editAskPrompt').onclick=()=>{

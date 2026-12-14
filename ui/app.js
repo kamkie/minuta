@@ -35,7 +35,7 @@ function warn(message) {
   $('alert').textContent = String(message);
   $('alert').hidden = !message;
 }
-window.explainClose = () => warn(recording ? 'Najpierw zakończ nagranie.' : pending.has('ask')?'Trwa zapisywanie odpowiedzi.':'Trwa transkrypcja. Poczekaj na zapis notatki.');
+window.explainClose = () => warn(recording ? 'Najpierw zakończ nagranie.' : pending.has('ask')?'Trwa zapisywanie odpowiedzi.':'Poczekaj na zakończenie zapisu spotkania i notatki.');
 function action(id, fn) {
   $(id).onclick = async () => {
     warn('');
@@ -243,9 +243,9 @@ async function fresh() {
 let revision=0, transcript='', summary='', lastError='', lastQA='', lastHint='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
-let elapsed=0, lastSummaryModel='';
+let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
@@ -263,6 +263,7 @@ function labels(){
 }
 async function initialize(){
   keys=await invoke('accounts');
+  $('askPrompt').defaultValue=$('askEditor').defaultValue;
   if(localStorage.getItem('finalSummary')===null){
     const oldTime=localStorage.getItem('summaryTime');
     localStorage.setItem('finalSummary',String(oldTime!=='0'));
@@ -293,6 +294,7 @@ async function initialize(){
   bindPreferences();
   bindScroll();
   bindQuestions();
+  bindPromptEditors();
   labels();
   await fresh();
 }
@@ -315,12 +317,12 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   const button=$(mode==='ask'?'ask':mode+'Now');
   const id=active;
   const req={mode:task, account:$('account').value, model:$(modelFields[task]).value,
-    prompt:$(mode+'Prompt').value,previous:after?'':summary,question};
+    prompt:$(task+'Prompt').value,previous:after?'':summary,question};
+  if(task==='final')req.glossary=[...dict.term];
   if(asking){
     req.request_id=retry?.request_id||crypto.randomUUID();
     req.reply_to=retry?retry.reply_to:after?replyTo:null;
   }
-  if(mode==='summary')lastSummaryModel=req.model;
   if(after){
     req.after=true;
     if(!retry)selectReply(null);
@@ -357,6 +359,10 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   const duration=()=>Math.round(performance.now()-start);
   onDelta.onmessage=part=>{
     if(finished || active!==id)return;
+    if(task==='final'){
+      $('text').textContent=part;
+      return;
+    }
     partial+=part;
     if(!partial.trim())return;
     if(mode==='hint'){
@@ -492,7 +498,7 @@ async function startMeeting(resume=null){
   $('picker').close();
   if($('costPanel').open)closePanel($('costPanel'));
   const config=settings();
-  if(old)config.context='';
+  if(old)config.context=old.context||'';
   $('record').textContent='Uruchamianie…';
   try {
     active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
@@ -512,7 +518,6 @@ async function startMeeting(resume=null){
   $('follow').hidden=true;
   failed.clear();
   elapsed=old?.duration||0;
-  lastSummaryModel='';
   for(const mode of ['hint','summary']){
     seen[mode]=0;
     lastStart[mode]=mode==='summary'?elapsed:null;
@@ -529,6 +534,7 @@ async function startMeeting(resume=null){
   $('speaker').textContent='';
   $('clock').textContent=clock(old?.duration||0);
   if(old){
+    $('context').value=config.context;
     $('title').value=old.title;
     $('manual').value=old.manual;
     transcript=doc.transcript;
@@ -571,16 +577,13 @@ action('stop',()=>serial(async()=>{
   $('stop').replaceChildren(document.createElement('i'),'Zakończ');
   await refresh();
   showResult();
-  let data=await invoke('open_meeting',{id:active});
-  const needsUpdate=seen.summary!==revision || data.transcript!==transcript;
   await Promise.allSettled([...pending.values()]);
+  let data=await invoke('open_meeting',{id:active});
   lastQA='';
   $('answer').replaceChildren();
-  const differentModel=lastSummaryModel!==$('finalModel').value;
-  const canSummarize=differentModel || !failed.has('summary');
-  if(isOn('analysis') && isOn('finalSummary') && data.transcript.trim() && canSummarize &&
-     (needsUpdate || (revision && (!summary || differentModel)))) {
-    $('text').textContent='Przygotowuję podsumowanie końcowe…';
+  if(isOn('analysis') && isOn('finalSummary') && data.transcript.trim() &&
+     (revision || data.transcript!==transcript)) {
+    $('text').textContent='Przygotowuję pełną notatkę ze spotkania…';
     await request('final');
   }
   data=await invoke('open_meeting',{id:active});

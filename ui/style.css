@@ -358,7 +358,17 @@ main:has(#result:not([hidden])) #alert { flex:none; max-height:12vh; overflow:au
   .running .top button { padding-inline:4px }
 }
 .no-ai .panes { grid-template-columns:1fr }
-#prompts textarea { min-height:130px }
+#prompts details { margin:0; border:0; border-bottom:1px solid var(--line); padding:0 0 3px; border-radius:0; background:transparent }
+#prompts summary { display:grid; grid-template-columns:16px minmax(0,1fr); align-items:center; gap:3px 6px; list-style:none; padding:11px 6px; border-radius:8px }
+#prompts summary::before { content:""; width:7px; height:7px; margin-left:3px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg) }
+#prompts summary small { grid-column:2; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; letter-spacing:0 }
+#prompts summary:is(:hover,:focus-visible),#prompts details[open] summary { background:var(--soft); color:var(--accent) }
+#prompts details[open] summary::before { transform:rotate(45deg) }
+#prompts details[open] { padding-block:4px 10px }
+#prompts details>.row,#prompts details>small { margin:10px 0 6px; line-height:1.55 }
+#prompts textarea { display:block; min-height:100px; height:clamp(112px,17vh,180px); padding:10px; margin:8px 0 2px; border-radius:8px; background:var(--field); color:inherit }
+#prompts #finalPrompt { height:clamp(155px,26vh,260px) }
+#prompts .resetPrompt { padding:6px; margin-left:auto; font-size:12px }
 @media(max-width:900px){.top { gap:3px } .top button { padding-inline:6px } #date { font-size:12px }}
 @media(max-width:790px){ body:not(.running) #date { font-size:0 } }
 aside header span,.dark aside header span { background:linear-gradient(135deg,#1549c7,#073776); color:#45fff1 }

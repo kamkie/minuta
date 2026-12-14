@@ -229,13 +229,32 @@
     <header><h2 id="promptsTitle">Prompty</h2><small id="timing"></small><button aria-label="Zamknij prompty" data-close>×</button></header>
       <section id="prompts">
         <button type="button" class="quiet device" id="showMetrics" aria-pressed="false">Pokazuj na żywo koszty, czasy i poziomy dźwięku</button>
-        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime" aria-label="Częstotliwość podpowiedzi"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
-        <textarea id="hintPrompt">Zaproponuj w jednym zdaniu konkretną odpowiedź, którą mogę wypowiedzieć wprost. Gdy brakuje faktów, zaproponuj sposób ich sprawdzenia lub następny krok.</textarea>
-        <button type="button" class="quiet device" id="useQA" aria-pressed="true">Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</button>
-        <div class="row"><label for="summaryPrompt">Notatka na żywo</label><select id="summaryTime" aria-label="Odświeżanie notatki na żywo"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45">Co 45 s</option><option value="90">Co 90 s</option><option value="120">Co 2 min</option><option value="180" selected>Co 3 min</option><option value="300">Co 5 min</option><option value="600">Co 10 min</option><option value="0">Na żądanie</option></select></div>
-        <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
-        <button type="button" class="quiet device" id="finalSummary" aria-pressed="true">Podsumuj przy zakończeniu spotkania</button>
-        <small>Oba modele korzystają z instrukcji powyżej. Jeśli notatka jest aktualna i model jest ten sam, Minuta zapisze ją bez kolejnego wywołania.</small>
+        <details data-task="hint" open>
+          <summary>Podpowiedzi<small></small></summary>
+          <div class="row"><label for="hintTime">Częstotliwość</label><select id="hintTime" aria-label="Częstotliwość podpowiedzi"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
+          <textarea id="hintPrompt" aria-label="Instrukcja podpowiedzi">Zaproponuj w jednym zdaniu konkretną odpowiedź, którą mogę wypowiedzieć wprost. Gdy brakuje faktów, zaproponuj sposób ich sprawdzenia lub następny krok.</textarea>
+          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+          <button type="button" class="quiet device" id="useQA" aria-pressed="true">Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</button>
+        </details>
+        <details data-task="ask">
+          <summary>Pytania<small></small></summary>
+          <small>Wspólna instrukcja dla pytań podczas spotkania i po nim. Możesz ją też zmienić w panelu pytań.</small>
+          <textarea id="askEditor" aria-label="Instrukcja pytań">Odpowiedz w języku pytania. Zacznij od konkretnej odpowiedzi. Przywołaj istotne wypowiedzi i zaznacz, czego brakuje do rozstrzygnięcia sprawy.</textarea>
+          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+        </details>
+        <details data-task="summary">
+          <summary>Notatka na żywo<small></small></summary>
+          <div class="row"><label for="summaryTime">Częstotliwość</label><select id="summaryTime" aria-label="Odświeżanie notatki na żywo"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45">Co 45 s</option><option value="90">Co 90 s</option><option value="120">Co 2 min</option><option value="180" selected>Co 3 min</option><option value="300">Co 5 min</option><option value="600">Co 10 min</option><option value="0">Na żądanie</option></select></div>
+          <textarea id="summaryPrompt" aria-label="Instrukcja notatki na żywo">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
+          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+        </details>
+        <details data-task="final">
+          <summary>Pełna notatka<small></small></summary>
+          <button type="button" class="quiet device" id="finalSummary" aria-pressed="true">Podsumuj przy zakończeniu spotkania</button>
+          <small>Po zakończeniu model dostanie całą transkrypcję, kontekst spotkania, słownik, notatkę na żywo, Twoje notatki i wybrane pytania oraz odpowiedzi. Długa rozmowa może wymagać kilku płatnych wywołań.</small>
+          <textarea id="finalPrompt" aria-label="Instrukcja pełnej notatki">Przygotuj pełną notatkę po polsku, zachowując oryginalne terminy techniczne. Zacznij od krótkiego podsumowania. Opisz najważniejsze tematy, decyzje i ich uzasadnienie. Oddziel propozycje od ustaleń. Wypisz zadania z osobami i terminami, jeśli je podano, oraz otwarte pytania. Uwzględnij późniejsze korekty. Przy kluczowych ustaleniach podaj mówcę i czas wypowiedzi.</textarea>
+          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+        </details>
       </section>
 
   </dialog>

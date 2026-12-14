@@ -277,6 +277,7 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
     let id = "20261214120000999";
     let meeting = Meeting {
         id: id.into(),
+        context: "Projekt".into(),
         title: "Sprint".into(),
         duration: 59_800,
         language: "pl, en".into(),
@@ -374,6 +375,7 @@ async fn start(
                     title.trim().to_owned()
                 },
                 language: settings.languages.join(", "),
+                context: settings.context.clone(),
                 manual: String::new(),
                 duration: 0,
             };
@@ -502,6 +504,8 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
 #[derive(serde::Deserialize)]
 struct Request {
     request_id: Option<String>,
+    #[serde(default)]
+    glossary: Vec<String>,
     account: String,
     model: String,
     mode: String,
@@ -563,11 +567,11 @@ async fn assist(
 ) -> Result<AssistReply> {
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
-    let _guard = if asking {
+    let _guard = if asking || request.mode == "final" {
         Some(
             app.question
                 .try_lock()
-                .map_err(|_| "Trwa odpowiedź na poprzednie pytanie.")?,
+                .map_err(|_| "Trwa przygotowywanie odpowiedzi lub pełnej notatki.")?,
         )
     } else {
         None
@@ -578,6 +582,49 @@ async fn assist(
         costs::Report::load_for_update(&dir)?;
     }
     let doc = store::document(&dir)?;
+    let key = live::provider_key(notes::provider(&request.model), &request.account)?;
+    if request.mode == "final" {
+        if doc.transcript.trim().is_empty() {
+            return Err("Brak transkrypcji spotkania.".into());
+        }
+        let material = store::final_material(&dir, &doc, &request.glossary)?;
+        let mut text = notes::compose(&material, |mode, previous, part| {
+            let (app, dir, id) = (&app, &dir, &id);
+            let (key, model, prompt) = (&key, &request.model, &request.prompt);
+            if mode == "digest" {
+                let _ = on_delta.send("Opracowuję kolejną część długiego spotkania…".into());
+            }
+            async move {
+                let reply = notes::ask(
+                    key,
+                    model,
+                    mode,
+                    prompt,
+                    &previous,
+                    &part,
+                    "",
+                    &notes::Extra::default(),
+                    |_| {},
+                )
+                .await?;
+                update_bill(app, dir, id, |report| {
+                    report.add("final", model.trim(), reply.charge);
+                    Ok(())
+                })?;
+                Ok(reply.text?)
+            }
+        })
+        .await?;
+        let suggested_title = notes::take_title(&mut text);
+        let _billing = app.billing.lock().unwrap();
+        store::replace(&dir.join("summary.md"), &text)?;
+        store::export(&dir)?;
+        return Ok(AssistReply {
+            text,
+            question_index: None,
+            suggested_title,
+        });
+    }
     if after {
         request.previous = doc.summary;
     }
@@ -589,7 +636,6 @@ async fn assist(
     let text = &doc.transcript[doc
         .transcript
         .ceil_char_boundary(doc.transcript.len().saturating_sub(max))..];
-    let key = live::provider_key(notes::provider(&request.model), &request.account)?;
     let question_index = if asking {
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
@@ -621,11 +667,7 @@ async fn assist(
     } else {
         None
     };
-    // Both summaries use the same format and file, but have separate billing and timing.
-    let task = match request.mode.as_str() {
-        "final" => "summary",
-        mode => mode,
-    };
+    let task = request.mode.as_str();
     let reply = notes::ask(
         &key,
         &request.model,
@@ -639,7 +681,8 @@ async fn assist(
             let _ = on_delta.send(part.to_owned());
         },
     )
-    .await?;
+    .await
+    .map_err(notes::Failure::message)?;
     let save_answer = if let (Some(index), Ok(answer)) = (question_index, &reply.text) {
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();

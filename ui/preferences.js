@@ -341,6 +341,34 @@ function keyForms(){
 }
 const modelFields={hint:'brain',ask:'questionModel',summary:'writer',final:'finalModel'};
 const modelIds=Object.values(modelFields);
+function bindPromptEditors(){
+  const ask=$('askPrompt'),editor=$('askEditor');
+  editor.value=ask.value;
+  ask.addEventListener('input',()=>{if(editor.value!==ask.value)editor.value=ask.value;});
+  editor.addEventListener('input',()=>{
+    ask.value=editor.value;
+    ask.dispatchEvent(new Event('input'));
+  });
+  for(const section of $('prompts').querySelectorAll('details')){
+    const field=section.querySelector('textarea');
+    const reset=section.querySelector('.resetPrompt');
+    section.addEventListener('toggle',()=>{
+      const panel=$('promptsPanel');
+      if(section.open && panel.clientHeight){
+        section.scrollIntoView({block:section.offsetHeight>panel.clientHeight-50?'start':'nearest'});
+      }
+    });
+    const sync=()=>{reset.disabled=field.value===field.defaultValue;};
+    if(field===editor)ask.addEventListener('input',sync);
+    field.addEventListener('input',sync);
+    reset.onclick=()=>{
+      field.value=field.defaultValue;
+      field.dispatchEvent(new Event('input'));
+      field.focus();
+    };
+    sync();
+  }
+}
 const activeModels=()=>modelIds.filter(id=>id!=='finalModel'||isOn('finalSummary')).map(id=>$(id).value.trim());
 function needs(){
   const stt=$('stt').value;
@@ -360,13 +388,17 @@ function renderSettings(){
     const model=$(id).value;
     $(id).textContent=model?names[provider(model)]+' · '+model:'Wybierz model';
   }
+  for(const section of $('prompts').querySelectorAll('details')){
+    const label=section.querySelector('summary small');
+    const name=$(modelFields[section.dataset.task]).value||'Wybierz model w ustawieniach';
+    label.title=label.textContent=name;
+  }
   const model=$('stt').value, offline=model==='whisper', ai=isOn('analysis');
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
   $('delay').disabled=model!=='gpt-live-transcribe'||recording||locked;
   $('delayHelp').hidden=model!=='gpt-live-transcribe';
-  $('contextLabel').hidden=model.startsWith('gemini-');
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
   $('polishContext').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
   $('analysisSettings').hidden=!ai && !archivedQuestions();
@@ -377,6 +409,7 @@ function renderSettings(){
   const analysisNames=new Intl.ListFormat('pl').format([...new Set(activeModels().filter(Boolean).map(id=>names[provider(id)]))]);
   $('notice').textContent=(offline?'Whisper przetwarza audio lokalnie. ':'Dźwięk trafia do '+names[provider(model)]+'. ')+
     (ai && analysisNames?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
+    (ai && isOn('finalSummary')?'Pełna notatka uwzględnia też Twoje notatki, słownik i zaznaczone pytania lub odpowiedzi. ':'')+
     (!offline||ai?'API jest płatne. ':'')+'Poinformuj uczestników o nagrywaniu.';
   $('sourceCount').textContent=selected.length;
   const chosen=selected.map(id=>devices.find(d=>d[0]===id)?.[1]||'Odłączone urządzenie');

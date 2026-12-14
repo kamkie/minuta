@@ -11,6 +11,8 @@ pub struct Meeting {
     pub id: String,
     pub title: String,
     pub language: String,
+    #[serde(default)]
+    pub context: String,
     pub duration: u64,
     pub manual: String,
 }
@@ -214,6 +216,35 @@ pub fn document(dir: &Path) -> Result<Document> {
 const NOTE_START: &str = "<!-- minuta:answers -->";
 const NOTE_END: &str = "<!-- /minuta:answers -->";
 
+pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result<String> {
+    let m = read(dir)?;
+    let mut material = format!(
+        "Tytuł: {}\nJęzyki: {}\nKontekst: {}\nSłownik: {}\n\nNotatka robocza:\n{}\n\nNotatki użytkownika:\n{}\n",
+        m.title,
+        m.language,
+        m.context,
+        glossary.join(", "),
+        doc.summary,
+        m.manual
+    );
+    for (i, q) in questions(dir)?.iter().enumerate() {
+        if q.question_in_note {
+            material.push_str(&format!("\nWybrane pytanie {}:\n{}\n", i + 1, q.question));
+        }
+        if q.in_note
+            && let Some(answer) = &q.answer
+        {
+            material.push_str(&format!(
+                "\nWybrana odpowiedź asystenta {}:\n{answer}\n",
+                i + 1
+            ));
+        }
+    }
+    material.push_str("\nTranskrypcja spotkania:\n");
+    material.push_str(&doc.transcript);
+    Ok(material)
+}
+
 fn answer_section(entries: &[Question]) -> String {
     let questions = entries
         .iter()
@@ -373,6 +404,7 @@ mod tests {
                 id: "20261214120000999".into(),
                 title: "Plan".into(),
                 language: "pl".into(),
+                context: "Kontekst projektu".into(),
                 duration: 23000,
                 manual: "Moja notatka".into(),
             },
@@ -434,6 +466,27 @@ mod tests {
         assert!(!questions(&dir).unwrap()[0].in_note);
         set_note_selection(&dir, 1, NotePart::Question, true).unwrap();
         assert!(read().contains("Co jeszcze?") && !read().contains("Druga odpowiedź"));
+        set_answer_in_note(&dir, 0, true).unwrap();
+        let mut doc = document(&dir).unwrap();
+        doc.transcript = format!(
+            "[00:01] Ewa · Początek\n{}\n[59:59] Ja · Koniec",
+            "ś".repeat(30000)
+        );
+        let material = final_material(&dir, &doc, &["Argo CD".into()]).unwrap();
+        for expected in [
+            "Plan wdrożenia",
+            "Kontekst projektu",
+            "Moja notatka",
+            "Argo CD",
+            "Nowe ustalenia",
+            "Co jeszcze?",
+            "Pierwsza **odpowiedź**",
+            &doc.transcript,
+        ] {
+            assert!(material.contains(expected));
+        }
+        assert!(!material.contains("Prywatne pytanie") && !material.contains("Druga odpowiedź"));
+        set_answer_in_note(&dir, 0, false).unwrap();
         set_note_selection(&dir, 1, NotePart::Question, false).unwrap();
         assert!(!read().contains("Wybrane pytania"));
         assert!(questions(&dir).unwrap()[0].answer.is_some());

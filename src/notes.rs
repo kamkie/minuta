@@ -107,6 +107,21 @@ fn request_body(
                 Zamiast powtarzać pytanie, wykorzystaj konkret z rozmowy lub zaproponuj rozwiązanie.\n{hint}"
             )
         }
+        "final" | "digest" => {
+            let stage = if mode == "final" {
+                "Przygotuj kompletną notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów), potem zacznij notatkę."
+            } else {
+                "Opracowujesz fragment długiego spotkania. Zaktualizuj roboczy skrót previous, zachowując kluczowe szczegóły wszystkich części, mówców, czasy, liczby i korekty potrzebne do wykonania instrukcji końcowej. Zwróć sam skrót do dalszej syntezy."
+            };
+            format!(
+                "{stage}\nPole transcript zawiera materiały ze spotkania lub ich dalszy ciąg. \
+                Uwzględnij też wcześniejsze części z previous. Rozróżnij wypowiedzi uczestników, \
+                notatki użytkownika i wybrane odpowiedzi AI. Rozstrzygaj rozbieżności na podstawie \
+                transkrypcji i późniejszych korekt. Ręczne notatki i wybrane wpisy są też w osobnych \
+                sekcjach eksportu, więc wykorzystaj je jako kontekst.\nInstrukcja końcowa:\n{}",
+                prompt.trim()
+            )
+        }
         "summary" => format!(
             "Zaktualizuj poprzednie podsumowanie i zwróć całość w zwięzłym Markdown \
             w głównym języku rozmowy. Uwzględnij decyzje, zadania z podanymi osobami i terminami \
@@ -197,7 +212,7 @@ fn request_body(
             if matches!(mode, "hint" | "ask") {
                 payload["stream"] = json!(true);
             }
-            if (model == "gpt-6-luna" && mode != "summary")
+            if (model == "gpt-6-luna" && matches!(mode, "hint" | "ask"))
                 || (model == "gpt-6.1-terra" && mode == "hint")
             {
                 payload["reasoning"] = json!({"effort":"none"});
@@ -448,6 +463,82 @@ async fn stream_response(
     Err("Strumień OpenAI zakończył się bez pełnej odpowiedzi.".into())
 }
 
+#[derive(Debug)]
+pub enum Failure {
+    TooLong,
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl Failure {
+    pub fn message(self) -> String {
+        match self {
+            Self::TooLong => "Przekroczono limit kontekstu. Skróć instrukcję lub wybierz model z większym kontekstem.".into(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+fn input_too_long(status: u16, body: &str) -> bool {
+    if status == 413 {
+        return true;
+    }
+    let body = body.to_ascii_lowercase();
+    matches!(status, 400 | 422)
+        && ([
+            "context_length_exceeded",
+            "maximum context length",
+            "exceeds the context window",
+            "prompt is too long",
+            "input is too long",
+            "input exceeds the context window",
+            "request_too_large",
+            "too many input tokens",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker))
+            || (body.contains("input token count") && body.contains("exceed")))
+}
+
+// Try the entire meeting first. Only a size rejection triggers smaller, ordered
+// requests. Each accepted part is billed and its digest carried to the next one.
+pub async fn compose<F: Future<Output = Result<String, Failure>>>(
+    material: &str,
+    mut send: impl FnMut(&'static str, String, String) -> F,
+) -> Result<String, String> {
+    let mut rest = material;
+    let mut previous = String::new();
+    let mut limit = rest.len();
+    loop {
+        let end = if rest.len() <= limit {
+            rest.len()
+        } else {
+            let boundary = rest.floor_char_boundary(limit);
+            rest[..boundary]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .filter(|&i| i >= boundary / 2)
+                .unwrap_or(boundary)
+        };
+        let (part, tail) = rest.split_at(end);
+        let mode = if tail.is_empty() { "final" } else { "digest" };
+        match send(mode, previous.clone(), part.to_owned()).await {
+            Ok(text) if tail.is_empty() => return Ok(text),
+            Ok(text) => {
+                previous = text;
+                rest = tail;
+            }
+            Err(Failure::TooLong) if end > 1024 => limit = end / 2,
+            Err(error) => return Err(error.message()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn ask(
     key: &str,
@@ -459,7 +550,7 @@ pub async fn ask(
     question: &str,
     extra: &Extra,
     on_delta: impl Fn(&str) + Send + Sync,
-) -> Result<Reply, String> {
+) -> Result<Reply, Failure> {
     let model = model.trim();
     let service = provider(model);
     let name = match service {
@@ -469,7 +560,7 @@ pub async fn ask(
     };
     let key = key.trim();
     if key.is_empty() {
-        return Err(format!("Brak klucza API {name}."));
+        return Err(format!("Brak klucza API {name}.").into());
     }
     let body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
     let client = CLIENT
@@ -489,6 +580,11 @@ pub async fn ask(
             .post("https://api.openai.com/v1/responses")
             .bearer_auth(key),
     };
+    let request = if matches!(mode, "final" | "digest") {
+        request.timeout(Duration::from_secs(240))
+    } else {
+        request
+    };
     let response = request.json(&body).send().await.map_err(|e| {
         if e.is_timeout() {
             format!("Przekroczono czas oczekiwania na {name}.")
@@ -497,13 +593,20 @@ pub async fn ask(
         }
     })?;
     if !response.status().is_success() {
-        return Err(match response.status().as_u16() {
+        let status = response.status().as_u16();
+        if matches!(status, 400 | 413 | 422)
+            && input_too_long(status, &response.text().await.unwrap_or_default())
+        {
+            return Err(Failure::TooLong);
+        }
+        return Err(match status {
             400 => format!("Sprawdź klucz API, model i długość kontekstu w {name}."),
             401 => format!("Odrzucono klucz API {name}."),
             403 | 404 => format!("Sprawdź nazwę modelu i uprawnienia projektu {name}."),
             429 => format!("Osiągnięto limit żądań lub wydatków w {name}."),
             code => format!("Błąd {name} (HTTP {code})."),
-        });
+        }
+        .into());
     }
     let result = if body["stream"] == true {
         stream_response(response, on_delta).await?
@@ -522,6 +625,71 @@ pub async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn whole_meeting_first_then_ordered_parts_on_size_errors_only() {
+        use std::future::ready;
+        let material = format!(
+            "{}{}\nKorekta: wtorek",
+            "Łukasz · test\n".repeat(2200),
+            "🚀".repeat(900)
+        );
+        let mut calls = 0;
+        let full = compose(&material, |mode, previous, part| {
+            calls += 1;
+            assert_eq!(mode, "final");
+            assert!(previous.is_empty());
+            assert_eq!(part, material);
+            ready(Ok("gotowe".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(full, "gotowe");
+        assert_eq!(calls, 1);
+        let mut accepted = String::new();
+        let mut count = 0;
+        let full = compose(&material, |mode, previous, part| {
+            if part.len() > 3500 {
+                return ready(Err(Failure::TooLong));
+            }
+            if count > 0 {
+                assert_eq!(previous, format!("skrót {count}"));
+            }
+            count += 1;
+            accepted.push_str(&part);
+            if mode == "final" {
+                assert!(part.ends_with("wtorek"));
+                return ready(Ok("wtorek".into()));
+            }
+            ready(Ok(format!("skrót {count}")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted, material);
+        assert_eq!(full, "wtorek");
+        assert!(count > 1);
+        let err = compose(&material, |_, _, _| {
+            calls += 1;
+            ready(Err(Failure::Other("Brak dostępu".into())))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Brak dostępu");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn identifies_size_errors_without_retrying_quota_or_bad_model() {
+        assert!(input_too_long(413, ""));
+        assert!(input_too_long(400, "context_length_exceeded"));
+        assert!(input_too_long(400, "prompt is too long"));
+        assert!(input_too_long(
+            400,
+            "The input token count exceeds the maximum number of tokens allowed"
+        ));
+        assert!(!input_too_long(429, "Too many input tokens"));
+        assert!(!input_too_long(400, "invalid model"));
+    }
 
     #[test]
     fn summary_title_is_separate_from_notes_and_question_instructions() {
@@ -545,6 +713,10 @@ mod tests {
             let ask = request("ask", "Użyj tabeli");
             assert!(ask.contains("Użyj tabeli") && !ask.contains("TITLE:"));
             assert!(request("summary", "").contains("TITLE:"));
+            let full = request("final", "Notatka szczegółowa");
+            assert!(full.contains("TITLE:") && full.contains("Notatka szczegółowa"));
+            assert!(!full.contains("Zaktualizuj poprzednie podsumowanie"));
+            assert!(!request("digest", "").contains("TITLE:"));
         }
     }
 
