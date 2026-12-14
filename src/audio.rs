@@ -437,7 +437,13 @@ fn pcm16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 
-fn transmit(tx: &SyncSender<Packet>, enabled: [bool; 2], first: usize, samples: &[[f32; 2]]) {
+fn transmit(
+    tx: &SyncSender<Packet>,
+    enabled: [bool; 2],
+    first: usize,
+    samples: &[[f32; 2]],
+) -> bool {
+    let mut delivered = true;
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
         for (source, active) in enabled.iter().copied().enumerate() {
@@ -448,10 +454,11 @@ fn transmit(tx: &SyncSender<Packet>, enabled: [bool; 2], first: usize, samples: 
                     *out = pcm16(frame[source]);
                 }
                 // A slow or disconnected transcriber must never stall local recording.
-                let _ = tx.try_send(Packet { source, ms, pcm });
+                delivered &= tx.try_send(Packet { source, ms, pcm }).is_ok();
             }
         }
     }
+    delivered
 }
 
 fn write_error(e: hound::Error) -> String {
@@ -477,7 +484,11 @@ fn save(
         if done && samples.is_empty() {
             return wav.finalize();
         }
-        transmit(&tx, enabled, first, &samples);
+        if !transmit(&tx, enabled, first, &samples) {
+            mix.lock().unwrap().error.get_or_insert_with(|| {
+                "Pominięto część dźwięku w transkrypcji. Nagranie WAV jest nadal zapisywane.".into()
+            });
+        }
         checkpoint += samples.len();
         for [mic, system] in samples {
             wav.write_sample(pcm16(mic + system))?;
@@ -616,6 +627,7 @@ mod tests {
             }
             let mut bytes = std::io::Cursor::new(Vec::new());
             save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+            assert!(mix.lock().unwrap().error.is_some());
             bytes.set_position(0);
             let wav = hound::WavReader::new(bytes).unwrap();
             assert_eq!(wav.spec().sample_rate, 24_000);

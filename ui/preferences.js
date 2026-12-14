@@ -127,12 +127,16 @@ function bindPanels(){
     $('settings').setAttribute('aria-expanded',String(!dock.hidden));
     const questions=!dock.hidden && $('qaPanel').open;
     $('historyQA').setAttribute('aria-expanded',String(questions));
-    $('historyQA').title=questions?'Schowaj pytania':'Zapytaj o to spotkanie';
-    $('historyQA').querySelector('span').textContent=questions?'Schowaj pytania':'Zapytaj';
+    $('historyQA').title=questions?'Schowaj pytania':'Zapytaj o rozmowę';
+    $('historyQA').querySelector('span').textContent=$('historyQA').title;
+    const pair=questions && !!panels.querySelector('dialog[open]:not(#qaPanel,#picker)');
+    $('expandQA').hidden=!pair;
+    if(!pair && panels.classList.contains('zoomQA'))zoomQA(false);
     for(const tool of tools){
       tool.setAttribute('aria-expanded',String(!dock.hidden && $(tool.dataset.panel).open &&
         (!panels.classList.contains('zoomQA') || tool.dataset.panel==='qaPanel')));
     }
+    $('menuKeys').setAttribute('aria-expanded',$('toolKeys').getAttribute('aria-expanded'));
   }
   const changes=new MutationObserver(sync);
   changes.observe(panels,{attributes:true,attributeFilter:['open'],subtree:true});
@@ -226,8 +230,8 @@ function bindPanels(){
 }
 function selectTheme(dark){
   document.documentElement.classList.toggle('dark',dark);
-  $('theme').textContent=dark?'☀':'☾';
-  $('theme').title=dark?'Jasny motyw':'Ciemny motyw';
+  $('themeDark').setAttribute('aria-pressed',String(dark));
+  $('themeLight').setAttribute('aria-pressed',String(!dark));
 }
 
 function keyForms(){
@@ -282,7 +286,10 @@ function renderSettings(){
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
   $('delay').disabled=model!=='gpt-live-transcribe'||recording||locked;
+  $('delayHelp').hidden=model!=='gpt-live-transcribe';
   $('contextLabel').hidden=model.startsWith('gemini-');
+  $('adaptiveControls').hidden=!model.startsWith('gpt-');
+  $('polishOption').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
   $('analysisSettings').hidden=!ai && !archivedQuestions();
   $('apiHelp').textContent=needs();
   $('configure').hidden=!needs();
@@ -342,7 +349,7 @@ function vocabularyChanged(){
   if(recording){
     const id=active;
     saveTimer=setTimeout(()=>{
-      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:dict.term}).catch(warn);
+      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:dict.term,polishContext:$('polishContext').checked}).catch(warn);
     },350);
   }
 }
@@ -449,8 +456,7 @@ function bindPreferences(){
   for(const value of (localStorage.getItem('keywords')||'').split(','))addEntry('term',value);
   selectTheme(document.documentElement.classList.contains('dark'));
   systemLight.onchange=()=>{if(!localStorage.getItem('theme'))selectTheme(!systemLight.matches);};
-  $('theme').onclick=()=>{
-    const dark=!document.documentElement.classList.contains('dark');
+  for(const dark of [false,true])$(dark?'themeDark':'themeLight').onclick=()=>{
     selectTheme(dark);
     localStorage.setItem('theme',dark?'dark':'light');
   };
@@ -461,6 +467,8 @@ function bindPreferences(){
   $('languageQuick').onclick=$('manageTerms').onclick=()=>togglePanel('termsPanel');
   $('editPrompts').onclick=()=>togglePanel('promptsPanel');
   $('toKeys').onclick=()=>openPanel('keysPanel');
+  $('menuKeys').onclick=()=>$('toolKeys').click();
+  $('polishContext').onchange=vocabularyChanged;
   $('keyAccount').onchange=keyForms;
   $('account').onchange=()=>{$('keyAccount').value=$('account').value||'personal';$('keyMessage').textContent='';keyForms();loadProfile();};
   $('keyAccount').value=$('account').value||'personal';keyForms();

@@ -6,7 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Recognition {
+    pub commits: [u64; 2],
+    pub empty: [u64; 2],
+    pub recovered: [u64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<Recognition>,
     pub speech: String,
     pub audio_ms: [u64; 2],
     pub audio_usd: Option<f64>,
@@ -68,6 +77,7 @@ impl Report {
         bill
     }
     pub fn resume(&mut self, model: &str) {
+        self.recognition = None;
         if self.audio_segments.is_empty() {
             // Import the original price verbatim, including older rates.
             self.missing += u64::from(self.audio_usd.is_none());

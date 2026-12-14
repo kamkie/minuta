@@ -37,6 +37,10 @@ pub struct Settings {
     pub delay: String,
     pub keywords: Vec<String>,
     pub context: String,
+    #[serde(default)]
+    pub polish_context: bool,
+    #[serde(default)]
+    pub adaptive: bool,
 }
 
 pub fn key(account: &str) -> Result<String> {
@@ -91,8 +95,18 @@ fn session(s: &Settings) -> Result<Value> {
     if !s.keywords.is_empty() {
         t["keywords"] = json!(s.keywords)
     }
-    if !s.context.trim().is_empty() {
-        t["prompt"] = json!(s.context)
+    let mut context = s.context.trim().to_owned();
+    if s.polish_context
+        && s.languages.iter().any(|l| l == "pl")
+        && s.languages.iter().any(|l| l == "en")
+    {
+        context = format!(
+            "Rozmowa głównie po polsku, z angielskimi terminami i pełnymi wypowiedziami po angielsku. \
+             Rozmówcy zmieniają język także w środku zdania. {context}"
+        ).trim_end().to_owned();
+    }
+    if !context.is_empty() {
+        t["prompt"] = json!(context);
     }
     Ok(
         json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
@@ -187,6 +201,7 @@ pub struct Captions {
     prefix: String,
     offset_ms: u64,
     pub sent_ms: [u64; 2],
+    pub recognition: crate::costs::Recognition,
     lines: BTreeMap<(u64, usize), String>,
     speakers: BTreeMap<u64, String>,
     pub panel: Vec<crate::teams::Entry>,
@@ -328,6 +343,7 @@ pub fn complete_with_language(
 struct Turns {
     commits: VecDeque<u64>,
     items: HashMap<String, u64>,
+    early: HashMap<String, Value>,
 }
 impl Turns {
     fn pending(&self) -> bool {
@@ -339,7 +355,10 @@ impl Turns {
         match v["type"].as_str() {
             Some("input_audio_buffer.committed") => {
                 if let Some(ms) = self.commits.pop_front() {
-                    self.items.insert(id, ms);
+                    self.items.insert(id.clone(), ms);
+                    if let Some(done) = self.early.remove(&id) {
+                        return self.event(src, &done, c);
+                    }
                 }
             }
             Some("conversation.item.input_audio_transcription.delta") => {
@@ -349,14 +368,28 @@ impl Turns {
                     .push_str(v["delta"].as_str().unwrap_or_default());
             }
             Some("conversation.item.input_audio_transcription.completed") => {
-                c.partial.remove(&k);
+                let Some(ms) = self.items.remove(&id) else {
+                    // A final result can precede its commit acknowledgement.
+                    if !self.commits.is_empty() && self.early.len() < self.commits.len() {
+                        self.early.insert(id, v.clone());
+                    }
+                    return Ok(false);
+                };
+                let draft = c.partial.remove(&k);
                 let text = v["transcript"].as_str().unwrap_or_default().trim();
-                if let Some(ms) = self.items.remove(&id)
-                    && !text.is_empty()
-                {
-                    c.insert_language(ms, src, text, v["languages"][0]["code"].as_str());
-                    return Ok(true);
+                if text.is_empty() {
+                    c.recognition.empty[src] += 1;
+                    if let Some(draft) = draft.filter(|t| t.chars().any(char::is_alphanumeric)) {
+                        c.lines
+                            .insert((ms, src), format!("[niepotwierdzone] {}", draft.trim()));
+                        c.recognition.recovered[src] += 1;
+                        c.revision += 1;
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
+                c.insert_language(ms, src, text, v["languages"][0]["code"].as_str());
+                return Ok(true);
             }
             Some("error" | "conversation.item.input_audio_transcription.failed") => {
                 return Err(code(v));
@@ -367,23 +400,84 @@ impl Turns {
     }
 }
 
-// 50 ms frames. Keep 250 ms before speech and finish a turn after 600 ms of silence.
+// One detector per source, retained across turns. Use the quietest fifth of
+// the last two seconds as a floor so normal speech cannot raise the old cutoff.
+#[derive(Default)]
+struct Detector {
+    levels: VecDeque<u16>,
+    weak: bool,
+}
+impl Detector {
+    fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
+        let rms = rms(pcm);
+        let mut history: Vec<_> = self.levels.iter().copied().collect();
+        let i = history.len() / 5;
+        let noise = if history.len() < 5 {
+            0.0
+        } else {
+            f64::from(*history.select_nth_unstable(i).1)
+        };
+        if self.levels.len() == 40 {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(rms as u16);
+        let threshold = (noise * 2.5).clamp(42.0, 115.0);
+        let weak = rms > threshold;
+        let speech = rms > 115.0
+            || (weak && self.weak)
+            || (active && rms > (threshold * 0.75).max(noise * 1.35));
+        self.weak = weak;
+        speech
+    }
+}
+fn rms(pcm: &[i16]) -> f64 {
+    let power = pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+    (power as f64 / pcm.len().max(1) as f64).sqrt()
+}
+
+// Boost only the microphone copy used for recognition. Keep headroom on
+// loud packets and release the limiter gradually. The local WAV is unchanged.
+fn boost(pcm: &mut [i16], gain: &mut f32) {
+    let peak = pcm
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let target = (27000.0 / f32::from(peak)).clamp(1.0, 4.0);
+    *gain = target.min(*gain + 0.15);
+    for sample in pcm {
+        *sample = (f32::from(*sample) * *gain).round() as i16;
+    }
+}
+
 #[derive(Default)]
 struct Gate {
+    detector: Option<Detector>,
+    gain: f32,
     pre: VecDeque<Packet>,
     start: Option<u64>,
     silent: usize,
     frames: usize,
 }
 impl Gate {
+    fn new(adaptive: bool) -> Self {
+        Self {
+            detector: adaptive.then(Detector::default),
+            gain: 4.0,
+            ..Self::default()
+        }
+    }
     fn push(&mut self, p: Packet) -> Option<(Value, u64)> {
-        let energy =
-            p.pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / p.pcm.len().max(1) as f64;
-        let speech = energy > 115.0 * 115.0;
+        let speech = match self.detector.as_mut() {
+            Some(d) => d.speech(&p.pcm, self.start.is_some()),
+            None => rms(&p.pcm) > 115.0,
+        };
         self.pre.push_back(p);
         if self.start.is_none() {
             if !speech {
-                if self.pre.len() > 5 {
+                let keep = if self.detector.is_some() { 7 } else { 5 };
+                if self.pre.len() > keep {
                     self.pre.pop_front();
                 }
                 return None;
@@ -395,7 +489,12 @@ impl Gate {
         let bytes: Vec<_> = self
             .pre
             .drain(..)
-            .flat_map(|p| p.pcm.into_iter().flat_map(i16::to_le_bytes))
+            .flat_map(|mut p| {
+                if self.detector.is_some() && p.source == 0 {
+                    boost(&mut p.pcm, &mut self.gain);
+                }
+                p.pcm.into_iter().flat_map(i16::to_le_bytes)
+            })
             .collect();
         let ms = bytes.len() as u64 / 48; // PCM16, 24 kHz
         Some((
@@ -404,7 +503,26 @@ impl Gate {
         ))
     }
     fn due(&self) -> bool {
-        self.silent >= 12 || self.frames >= 240
+        if self.detector.is_none() {
+            return self.silent >= 12 || self.frames >= 240;
+        }
+        // Give short replies a little longer to join the next phrase. Prefer
+        // a breath over splitting a word when a long turn approaches its cap.
+        let tail = if self.frames - self.silent < 20 {
+            17
+        } else {
+            13
+        };
+        self.silent >= tail || (self.frames >= 220 && self.silent >= 4) || self.frames >= 360
+    }
+    fn reset(&mut self) {
+        self.start = None;
+        self.silent = 0;
+        self.frames = 0;
+        self.pre.clear();
+        if let Some(d) = &mut self.detector {
+            d.weak = false;
+        }
     }
     async fn commit(
         &mut self,
@@ -420,8 +538,9 @@ impl Gate {
             }
             turns.commits.push_back(start);
             send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
+            feed.lock().unwrap().recognition.commits[source] += 1;
         }
-        *self = Self::default();
+        self.reset();
         Ok(())
     }
 }
@@ -435,7 +554,7 @@ async fn stream(
     mut settings: tokio::sync::watch::Receiver<Settings>,
 ) -> Result<()> {
     let mut turns = Turns::default();
-    let mut gate = Gate::default();
+    let mut gate = Gate::new(settings.borrow().adaptive);
     let mut closing = false;
     let mut last = Instant::now();
     let period = Duration::from_secs(20);
@@ -455,6 +574,7 @@ async fn stream(
                 let input=&mut event["session"]["audio"]["input"]["transcription"];
                 input["languages"]=json!(next.languages);
                 input["keywords"]=json!(next.keywords);
+                if input.get("prompt").is_none(){input["prompt"]=json!("");}
                 send(&mut ws,event).await?;
                 updating=true;
             }

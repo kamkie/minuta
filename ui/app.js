@@ -45,9 +45,9 @@ function controls() {
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
   syncMeetings();
-  for(const id of ['account','stt','teams','context','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of ['account','stt','teams','context','adaptive','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
   $('record').disabled = locked || !!needs() || !selected.length;
-  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel','resume']) $(id).disabled = locked;
+  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
   for(const id of ['rename','saveTitle','cancelTitle','suggestTitle'])$(id).disabled=locked;
@@ -239,10 +239,11 @@ const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0, sessionStart=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
+    adaptive:$('adaptive').checked,polish_context:$('polishContext').checked,
     keywords:dict.term,languages:dict.language, context:$('context').value};
 }
 function labels(){
@@ -397,9 +398,9 @@ function update(mode,force=false){
   const dirty=seen[mode]!==revision;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
-  const label=lastTotal[mode]!=null?seconds(lastTotal[mode]):'Czasy';
+  const label=lastTotal[mode]!=null?(lastTotal[mode]/1000).toFixed(2).replace('.',',')+' s':'Czasy';
   if(stats.textContent!==label)stats.textContent=label;
-  const remaining=started[mode]!=null?seconds(Math.floor((now-started[mode])/100)*100)+'…':
+  const remaining=started[mode]!=null?Math.floor((now-started[mode])/1000)+' s…':
     automatic && next>now?'Za '+Math.ceil((next-now)/1000)+' s':'';
   if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
@@ -633,7 +634,7 @@ function renderBill(target,costs,ms){
   if(target.id==='liveCost')$('hintStats').disabled=$('summaryStats').disabled=false;
   selectedBill=costs;
   billDuration=ms;
-  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs.tasks,costs.missing]);
+  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs.tasks,costs.missing,costs.recognition]);
   if(key===billKey)return;
   billKey=key;
   billValues(target,costs,ms);
@@ -679,6 +680,13 @@ function showBill(){
   }
   line(content,'h3','Transkrypcja');
   line(content,'strong',costs.speech);
+  if(costs.recognition){
+    const {commits,empty,recovered}=costs.recognition;
+    line(content,'p','Rozpoznawanie'+(costs.audio_segments?.length?' · ostatnia część':''));
+    ['Mikrofon','Komputer'].forEach((source,i)=>{
+      if(commits[i])line(content,'small',source+' · wysłane frazy '+commits[i]+' · puste wyniki '+empty[i]+' · zachowane z podglądu '+recovered[i]);
+    });
+  }
   if(costs.audio_segments?.length){
     costs.audio_segments.forEach((s,i)=>line(content,'p','Część '+(i+1)+' · '+s.model+' · '+amount(s.usd)+' · Mikrofon '+seconds(s.ms[0])+' · Komputer '+seconds(s.ms[1])));
   } else if(costs.speech==='whisper')line(content,'p','Przetwarzanie lokalne · 0 USD');

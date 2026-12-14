@@ -202,6 +202,7 @@ fn vocabulary(
     id: String,
     languages: Vec<String>,
     keywords: Vec<String>,
+    polish_context: bool,
 ) -> Result<()> {
     let mut slot = app.recording.lock().unwrap();
     let s = slot
@@ -210,11 +211,15 @@ fn vocabulary(
         .ok_or("Spotkanie zakończone.")?;
     s.meeting.language = languages.join(", ");
     s.settings.send_if_modified(|current| {
-        if current.languages == languages && current.keywords == keywords {
+        if current.languages == languages
+            && current.keywords == keywords
+            && current.polish_context == polish_context
+        {
             return false;
         }
         current.languages = languages;
         current.keywords = keywords;
+        current.polish_context = polish_context;
         true
     });
     Ok(())
@@ -431,6 +436,9 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
     let mut billing = app.billing.lock().unwrap();
     let (_, report) = billing.as_mut()?;
     report.audio(c.sent_ms);
+    if c.recognition.commits != [0, 0] {
+        report.recognition = Some(c.recognition.clone());
+    }
     Some(serde_json::json!({
         "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
@@ -476,6 +484,9 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let mut billing = app.billing.lock().unwrap();
         if let Some((_, report)) = billing.as_mut() {
             report.audio(c.sent_ms);
+            if c.recognition.commits != [0, 0] {
+                report.recognition = Some(c.recognition.clone());
+            }
             report.save(&dir)?;
         }
         store::export(&dir)?;

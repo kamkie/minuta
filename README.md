@@ -8,9 +8,17 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 2. W **Modele i konto** wybierz profil, model transkrypcji i modele analizy. Przełącznik obok ustawień zmienia motyw.
 3. W **Dźwięk** wybierz mikrofony i wyjścia, na których słychać rozmówców. Przycisk **Zastosuj** przełącza zestaw również w trakcie spotkania. WASAPI przechwytuje wszystkie aplikacje grające na wybranych wyjściach. Domyślne urządzenie wybrane też z nazwy liczy się w miksie raz. Użycie słuchawek ogranicza echo.
 4. W **Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
-5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. W polu **Zapytaj** zadaj własne pytanie.
+5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. **Zapytaj o rozmowę** otwiera panel pytań.
 
 Po rozpoczęciu nagrania lista spotkań po lewej się zwija. Po prawej możesz mieć otwarte dwa panele. Ponowne kliknięcie ikony zamyka panel. **Ustawienia** chowają i przywracają zestaw paneli. Jeśli po jego schowaniu klikniesz ikonę narzędzia, otworzy się tylko wybrany panel. Ikona wykresu pokazuje koszty bieżącego lub wybranego spotkania, a **Koszty API** po lewej otwierają zestawienie zbiorcze.
+
+## Cicha mowa i rozmowy wielojęzyczne
+
+W **Modele i konto** opcja **Wykrywaj cichą mowę** dostosowuje próg do poziomu tła osobno dla każdego źródła OpenAI. Minuta przechowuje 350 ms przed początkiem frazy i czeka 650 ms na jej kontynuację, a przy krótkich wypowiedziach 850 ms. Wzmacnia cichy mikrofon do czterech razy w kopii wysyłanej do transkrypcji. Głośność lokalnego nagrania pozostaje bez zmian. Więcej wysłanego audio może podnieść koszt. Wyłączenie tej opcji przed nagraniem przywraca poprzedni próg i czasy.
+
+Gdy na liście są polski i angielski, **Języki i słownik** pozwalają opisać rozmowę jako głównie polską z angielskimi wtrąceniami i pełnymi zdaniami. Oba języki pozostają w [konfiguracji OpenAI](https://developers.openai.com/api/docs/guides/realtime-transcription#add-transcription-context). Przy spotkaniach głównie po angielsku możesz wyłączyć tę sugestię również w trakcie nagrania. Jeśli szybkie napisy zawierają błędy, wypróbuj [średnie opóźnienie](https://developers.openai.com/api/docs/guides/realtime-transcription#tune-latency-and-accuracy).
+
+W **Kosztach i czasach odpowiedzi** sekcja **Transkrypcja** pokazuje dla każdego źródła OpenAI liczbę wysłanych fraz i pustych wyników w ostatniej części spotkania. Gdy końcowy tekst jest pusty, a model zwrócił wcześniej słowa, Minuta zachowuje je z oznaczeniem `[niepotwierdzone]`. Pusty wynik może też odpowiadać szumowi.
 
 ## Mówcy z Teams
 
@@ -54,7 +62,7 @@ Domyślna podpowiedź proponuje gotową wypowiedź. Minuta przekazuje modelowi d
 
 Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Osobny przycisk **Dodaj pytanie do notatki** zapisuje samo pytanie w sekcji **Wybrane pytania**. Możesz wybrać obie opcje. Zdjęcie pozostaje poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. Usunięcie pytania lub odpowiedzi z notatki zachowuje je w historii. Te czynności działają lokalnie.
 
-Kliknij **Zapytaj** obok **Metryk**. W prawym panelu wpisz pytanie pod historią odpowiedzi. Enter wysyła pytanie, a Shift+Enter dodaje wiersz. **Prompt** otwiera instrukcję odpowiedzi zapamiętaną również do kolejnych spotkań. Schowanie panelu zachowuje szkic w bieżącym spotkaniu. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. **Powiększ** daje im całą wysokość kolumny.
+Kliknij **Zapytaj o rozmowę** obok **Metryk**. W prawym panelu wpisz pytanie pod historią odpowiedzi. Enter wysyła pytanie, a Shift+Enter dodaje wiersz. **Prompt** otwiera instrukcję odpowiedzi zapamiętaną również do kolejnych spotkań. Schowanie panelu zachowuje szkic w bieżącym spotkaniu. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. Przy dwóch otwartych panelach **Tylko pytania** daje im całą wysokość kolumny, a **Oba panele** przywraca drugi panel.
 
 Po kliknięciu **Zakończ** Minuta zapisuje spotkanie i pokazuje edytowalny tytuł. Jeśli przed nagraniem pole pozostało puste, aplikacja wykorzystuje tytuł z podsumowania. Tytuł powstaje razem z podsumowaniem, bez osobnego wywołania API. Gdy model nie poda tytułu, zostaje data i godzina. Własny tytuł oraz nazwa wznowionego spotkania mają pierwszeństwo. **Zapisz** aktualizuje listę spotkań i nagłówek `Minuta.md`. Później możesz kliknąć ołówek przy tytule w historii.
 

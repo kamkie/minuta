@@ -299,8 +299,8 @@ function bindQuestions(){
 }
 function zoomQA(enable){
   $('panels').classList.toggle('zoomQA',enable);
-  $('expandQA').textContent=enable?'Przywróć':'Powiększ';
-  $('expandQA').title=enable?'Przywróć pozostałe panele':'Powiększ panel odpowiedzi';
+  $('expandQA').textContent=enable?'Oba panele':'Tylko pytania';
+  $('expandQA').title=enable?'Pokaż z powrotem drugi panel':'Ukryj drugi panel';
 }
 function beginQuestion(question,image){
   const entry=document.createElement('section');

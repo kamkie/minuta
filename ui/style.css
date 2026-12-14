@@ -92,14 +92,16 @@ body:not(.running) :is(#editPrompts,#toggleMetrics,#historyQA) { display:none }
 #historyQA,#confirmTitle { background:var(--primary); color:var(--cta); border-radius:8px }
 #historyQA[aria-expanded=true] { color:var(--accent); background:var(--soft) }
 #historyQA svg { width:16px; height:16px }
-#toggleMetrics[aria-pressed=true] { background:var(--soft) }
+#toggleMetrics i { width:24px; height:14px; padding:2px; background:var(--muted); border-radius:14px; display:flex; flex:none }
+#toggleMetrics i::before { content:""; width:10px; height:10px; border-radius:50%; background:var(--surface) }
+#toggleMetrics[aria-pressed=true] i { background:var(--primary); justify-content:flex-end }
 body:not(.showMetrics) #live :is(.levels,#liveCost,.stats,.countdown) { display:none }
 body.running:not(.showMetrics) .deck { margin-bottom:16px }
 .countdown { flex:none; width:51px; text-align:center; white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
 .right .row button:is(#hintNow,#summaryNow) { position:relative; padding-left:20px; flex:none }
 .right .row .busy::before { position:absolute; left:1px; margin:0; width:9px; height:9px }
 #editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
-.running main { padding:14px clamp(14px,2vw,34px); max-width:none }
+.running main { padding:10px 12px 0; max-width:none }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
 .running .deck .row { gap:16px }
 .running .deck #signal { height:36px; margin:0; width:0; flex:1; min-width:0 }
@@ -210,7 +212,10 @@ form { display:flex; gap:10px; margin-top:14px }
 .dark #alert { background:#401c3f;color:#ffe3f4 }
 .dark #new,.dark #ask,dialog button:not(.quiet,.tabs button,[data-close],.chip,.suggest button,[role=option]),#configure { background:var(--primary);color:var(--cta) }
 #date { margin-right:auto }
-#theme { font-size:21px; padding:3px 8px; line-height:1 }
+#theme { display:flex; flex:none; background:var(--field); border:1px solid var(--line); border-radius:9px; padding:2px }
+#theme button { padding:5px; border-radius:6px; color:var(--muted) }
+#theme button[aria-pressed=true] { background:var(--primary); color:var(--cta) }
+#theme svg { width:16px; height:16px }
 .top button { padding:7px 10px; white-space:nowrap; gap:5px }
 #sourceCount { display:grid;place-items:center; background:var(--soft); border-radius:6px; min-width:21px; padding:2px; font-size:11px }
 #setup h3 { margin:25px 0 10px }
@@ -320,7 +325,6 @@ aside header span,.dark aside header span { background:linear-gradient(135deg,#1
 progress { appearance:none; border:none; height:5px }
 progress::-webkit-progress-bar { background:var(--line);border-radius:8px }
 progress::-webkit-progress-value { background:linear-gradient(90deg,#2687ff,#14dccc);border-radius:8px }
-#theme { font-family:"Segoe UI Symbol",sans-serif }
 dialog #analysisSettings .modelChoice {
   display:flex; justify-content:space-between; width:100%; margin:6px 0 14px;
   padding:10px 12px; color:inherit; font-weight:500; text-align:left;
@@ -366,7 +370,8 @@ dialog #analysisSettings .modelChoice {
 #testRows p { margin:4px 0 0; color:inherit }
 #diagnostics #testStop { width:100%; background:var(--primary); color:var(--cta); height:auto; padding:12px; font-size:14px; font-weight:600 }
 #diagnostics #testPhrase { margin-bottom:6px }
-#spending { justify-content:flex-start; margin-bottom:5px }
+#spending,#menuKeys { justify-content:flex-start; margin-bottom:3px }
+#menuKeys[aria-expanded=true] { background:var(--soft) }
 .bill,#costContent div:not(.row) { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px 12px; font-size:12px; font-weight:400; color:var(--muted); font-variant-numeric:tabular-nums }
 .bill { width:100%; border:1px solid var(--line); background:var(--surface); padding:10px 15px; margin:4px 0 14px }
 .bill::after { content:"›"; color:var(--accent); font-weight:700 }
@@ -380,6 +385,7 @@ dialog #analysisSettings .modelChoice {
 #rail button[aria-expanded=true]::before { content:""; position:absolute; right:-3px; width:3px; height:22px; background:var(--accent); border-radius:3px }
 #rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; right:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
 #rail hr { width:24px; border:0; border-top:1px solid var(--line) }
+.running #rail hr { margin-top:auto }
 body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { display:none }
 #splitter { order:1; display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
 #splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
@@ -398,8 +404,8 @@ body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { displ
 #panels:has(#picker[open]) #modelsPanel { display:none }
 #panels #picker { flex-basis:320px }
 body:has(#dock:not([hidden]) dialog[open]) #splitter { display:block }
-#settings[aria-expanded=true],body:has(#dock:not([hidden]) #audioPanel[open]) #sound { background:var(--soft) }
-body:has(#dock:not([hidden]) dialog[open]) main { padding-inline:14px }
+#settings[aria-expanded=true] { background:var(--soft) }
+body:not(.running):has(#dock:not([hidden]) dialog[open]) main { padding-inline:14px }
 main { container-type:inline-size }
 @media(min-width:1021px) and (max-width:1220px){
   body:has(#dock:not([hidden]) dialog[open]) aside { width:188px; padding-inline:12px }
@@ -494,7 +500,25 @@ main { container-type:inline-size }
 }
 
 /* Use the existing panel padding for the hit area. Keep text width stable on overflow. */
-#scroll,#hint,#summary,#liveAnswers,#pickedLive { margin-right:-9px; padding-right:2px; scrollbar-gutter:stable }
+#scroll,#hint,#summary,#liveAnswers,#pickedLive { margin-right:-10px; padding-right:2px; scrollbar-gutter:stable }
+.running main:has(#live) { padding-inline:10px; padding-bottom:0 }
+.running .panes { margin-inline:-10px; border-top:1px solid var(--line); background:var(--line) }
+.running .panes,.running .right { gap:1px }
+.running .panes .pane { padding:9px 11px 6px; border:0; border-radius:0 }
+.running .panes .row { min-height:24px }
+#scroll,#hint,#summary { margin-top:5px }
+#panels dialog { padding-inline:11px; padding-bottom:9px }
+#panels header { min-height:40px; margin-bottom:7px; padding-block:4px }
+#liveComposer { padding-top:7px }
+@container (max-width:760px){
+  .running .top #sound { display:none }
+}
+@container (max-width:390px){
+  .running .top #liveName { font-size:13px }
+  .running .top #historyQA { font-size:11px; padding-inline:5px }
+  .running .top #toggleMetrics svg { display:none }
+  .right .row h3 { font-size:10px; letter-spacing:.4px }
+}
 @supports selector(::-webkit-scrollbar) {
   :is(#scroll,#hint,#summary,#liveAnswers,#pickedLive,#savedAnswers,#panels,#catalog),#panels dialog { scrollbar-width:auto }
   ::-webkit-scrollbar { width:9px; height:9px }

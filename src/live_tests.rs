@@ -7,6 +7,8 @@ fn config() -> Settings {
         delay: "medium".into(),
         keywords: vec!["Argo CD".into()],
         context: "Sprint".into(),
+        adaptive: true,
+        polish_context: true,
     }
 }
 
@@ -16,7 +18,17 @@ fn language_hints_apply_to_same_session() {
     let v = session(&s).unwrap();
     let t = &v["session"]["audio"]["input"]["transcription"];
     assert_eq!(t["languages"], json!(["pl", "en"]));
-    assert_eq!(t["prompt"], "Sprint");
+    let prompt = t["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("po polsku")
+            && prompt.contains("po angielsku")
+            && prompt.ends_with("Sprint")
+    );
+    s.polish_context = false;
+    assert_eq!(
+        session(&s).unwrap()["session"]["audio"]["input"]["transcription"]["prompt"],
+        "Sprint"
+    );
     assert_eq!(t["delay"], "medium");
     assert_eq!(t["keywords"][0], "Argo CD");
     s.model = "gpt-transcribe".into();
@@ -29,6 +41,139 @@ fn language_hints_apply_to_same_session() {
     assert!(session(&s).is_err());
     assert!(key("test").is_err());
 }
+#[test]
+fn quiet_mic_phrase_keeps_its_onset_and_a_pause_without_clipping() {
+    let mut gate = Gate::new(true);
+    let mut legacy = Gate::new(false);
+    let packet = |n: u64, v: i16| Packet {
+        ms: n * 50,
+        source: 0,
+        pcm: vec![v; 1200],
+    };
+    for i in 0..30 {
+        assert!(gate.push(packet(i, 4)).is_none());
+    }
+    assert!(gate.push(packet(30, 65)).is_none());
+    assert!(legacy.push(packet(30, 65)).is_none());
+    assert!(legacy.push(packet(31, 65)).is_none());
+    let (msg, len) = gate.push(packet(31, 65)).unwrap();
+    assert_eq!(len, 400);
+    let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(&bytes[bytes.len() - 2..], &260i16.to_le_bytes());
+    assert_eq!(gate.start, Some(1200));
+    for i in 32..45 {
+        gate.push(packet(i, 0));
+        assert!(!gate.due());
+    }
+    let (msg, _) = gate.push(packet(45, -31000)).unwrap();
+    let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(&bytes[..2], &(-31000i16).to_le_bytes());
+    for i in 46..59 {
+        gate.push(packet(i, 0));
+    }
+    assert!(gate.due());
+    gate.reset();
+    for i in 59..120 {
+        assert!(gate.push(packet(i, 1)).is_none());
+    }
+}
+
+#[test]
+fn raised_noise_floor_closes_and_long_turns_prefer_a_pause() {
+    let mut gate = Gate::new(true);
+    let packet = |v| Packet {
+        ms: 0,
+        source: 0,
+        pcm: vec![v; 1200],
+    };
+    for _ in 0..100 {
+        gate.push(packet(95));
+        if gate.due() {
+            gate.reset();
+        }
+    }
+    assert!(gate.start.is_none());
+    gate = Gate::new(true);
+    for _ in 0..241 {
+        gate.push(packet(240));
+        assert!(!gate.due());
+    }
+    for _ in 0..4 {
+        gate.push(packet(0));
+    }
+    assert!(gate.due());
+}
+
+#[test]
+fn early_result_and_empty_final_preserve_only_real_words() {
+    let mut c = Captions::default();
+    let mut t = Turns::default();
+    t.commits.extend([1000, 2000, 3000]);
+    let ack = |id| json!({"type":"input_audio_buffer.committed","item_id":id});
+    let done = |id, text| json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":text});
+    assert!(
+        !t.event(0, &done("a", "Robimy code review."), &mut c)
+            .unwrap()
+    );
+    assert!(t.event(0, &ack("a"), &mut c).unwrap());
+    t.event(0, &ack("b"), &mut c).unwrap();
+    t.event(0,&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"b","delta":"Dobrze."}),&mut c).unwrap();
+    assert!(t.event(0, &done("b", " "), &mut c).unwrap());
+    t.event(0, &ack("c"), &mut c).unwrap();
+    assert!(!t.event(0, &done("c", ""), &mut c).unwrap());
+    assert_eq!(
+        c.transcript(),
+        "[00:01] Ja · Robimy code review.\n[00:02] Ja · [niepotwierdzone] Dobrze."
+    );
+    assert_eq!(c.recognition.empty, [2, 0]);
+    assert_eq!(c.recognition.recovered, [1, 0]);
+    assert!(!t.pending() && c.preview().is_empty());
+}
+
+#[test]
+#[ignore = "Local 24 kHz mono Minuta WAV, no network"]
+fn compare_detection_on_wav() {
+    let path = std::env::var_os("MINUTA_GATE_WAV").unwrap();
+    let mut reader = hound::WavReader::open(path).unwrap();
+    assert_eq!(
+        (reader.spec().channels, reader.spec().sample_rate),
+        (1, 24000)
+    );
+    let samples = reader
+        .samples::<i16>()
+        .collect::<hound::Result<Vec<_>>>()
+        .unwrap();
+    let intervals = std::env::var_os("MINUTA_GATE_INTERVALS").is_some();
+    for adaptive in [false, true] {
+        let mut gate = Gate::new(adaptive);
+        let (mut sent, mut count, mut short) = (0, 0, 0);
+        for (i, batch) in samples.chunks(1200).enumerate() {
+            let mut pcm = batch.to_vec();
+            pcm.resize(1200, 0);
+            if let Some((_, ms)) = gate.push(Packet {
+                source: 0,
+                ms: i as u64 * 50,
+                pcm,
+            }) {
+                sent += ms;
+            }
+            if gate.due() || ((i + 1) * 1200 >= samples.len() && gate.start.is_some()) {
+                if intervals {
+                    println!(
+                        "turn adaptive={adaptive} start_ms={} end_ms={}",
+                        gate.start.unwrap(),
+                        (i + 1) * 50
+                    );
+                }
+                count += 1;
+                short += usize::from(gate.frames <= 21);
+                gate.reset();
+            }
+        }
+        println!("adaptive={adaptive} turns={count} sent_ms={sent} short={short}");
+    }
+}
+
 #[test]
 fn teams_panel_closing_keeps_old_names_and_restores_default_labels() {
     let mut c = Captions::default();
@@ -132,8 +277,12 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     let feed = Feed::default();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("_scratch")
-        .join(format!("live-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!(
+            "live-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+    std::fs::create_dir(&dir).unwrap();
     let (tx, rx) = mpsc::channel(10);
     let cloned = feed.clone();
     let path = dir.clone();
@@ -204,4 +353,14 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     assert!(
         file.contains("Notatka") && file.contains("green light") && file.contains("## Decyzje")
     );
+    for name in [
+        "transcript.txt",
+        "meeting.json",
+        "summary.md",
+        "Minuta.md",
+        "costs.json",
+    ] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
 }
