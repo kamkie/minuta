@@ -22,6 +22,7 @@
     <button id="testTeams" class="quiet"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>Test Teams</button>
     <h3>Ostatnie spotkania</h3>
     <nav id="list"></nav>
+    <button id="spending" class="quiet"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg>Koszty API</button>
     <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
   </aside>
   <main>
@@ -56,6 +57,7 @@
       </div>
       <div id="live" hidden>
         <div class="levels"><label>Mikrofon <progress id="m1" max="1" value="0"></progress></label><label>Komputer <progress id="m2" max="1" value="0"></progress></label></div>
+        <button id="liveCost" class="bill" hidden></button>
         <div id="learning" hidden><div id="suggestions"></div><button id="manageTerms" class="quiet">Słownik ›</button></div>
         <div class="panes">
           <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><span id="speaker"></span></div><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
@@ -72,10 +74,17 @@
     <section id="result" hidden>
       <h1 id="name"></h1>
       <div class="row"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button></div>
+      <button id="savedCost" class="bill" hidden></button>
       <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button></div>
       <article id="text"></article>
     </section>
   </main>
+  <dialog id="costPanel" aria-labelledby="costTitle">
+    <header id="costTitle">Koszty API<button aria-label="Zamknij koszty" data-close>×</button></header>
+    <label id="periodLabel">Okres<select id="period"></select></label>
+    <div id="costContent"></div>
+    <p>Szacunek w USD według standardowych stawek dostawców z 14.12.2026. Nie uwzględnia rabatów, podatków ani darmowych limitów. Czas wysłanego audio sumuję osobno dla mikrofonów i dźwięku komputera. Gemini Live ma stawkę uśrednioną.</p>
+  </dialog>
   <dialog id="diagnostics" aria-labelledby="testTitle">
     <header id="testTitle">Test Teams<button aria-label="Zamknij test" data-close>×</button></header>
     <div class="row"><strong class="localTest">Lokalnie · 0 USD</strong><small id="testWindows"></small></div>

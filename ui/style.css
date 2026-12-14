@@ -241,3 +241,16 @@ dialog #analysisSettings .modelChoice {
 #testRows p { margin:4px 0 0; color:inherit }
 #diagnostics #testStop { width:100%; background:var(--primary); color:var(--cta); height:auto; padding:12px; font-size:14px; font-weight:600 }
 #diagnostics #testPhrase { margin-bottom:6px }
+#spending { justify-content:flex-start; margin-bottom:5px }
+.bill,#costContent div:not(.row) { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px 12px; font-size:12px; font-weight:400; color:var(--muted); font-variant-numeric:tabular-nums }
+.bill { width:100%; border:1px solid var(--line); background:var(--surface); padding:10px 15px; margin:4px 0 14px }
+.bill::after { content:"›"; color:var(--accent); font-weight:700 }
+.bill span b,#costContent span b { color:var(--accent); white-space:nowrap; font-size:13px }
+.bill span:last-child b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
+#costContent div:not(.row) span { display:grid; gap:6px }
+#costContent>div { padding:14px; background:var(--field); border-radius:12px; margin:12px 0 16px }
+#costContent section { border-bottom:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere }
+#costContent section div:not(.row) { margin-top:10px }
+#costContent .row b { color:var(--accent); font-size:13px }
+#costContent p { font-size:13px; margin:8px 0 }
+.running .panes { height:clamp(280px,calc(51vh - 44px),760px) }

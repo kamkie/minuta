@@ -20,6 +20,9 @@ try {
     const id='20261214120000999';
     const transcript='[00:02] Ewa · Can we ship on Friday?\n[00:06] Ja · Jasne, zrobimy deploy po testach.';
     let summary='',done=false;
+    const costs={speech:'gpt-live-transcribe',audio_ms:[3500,8500],audio_usd:0.0034,llm_usd:0.005,missing:0,
+      tasks:[{mode:'hint',model:'claude-haiku-5-5',usd:0.001,missing:0,calls:2,input:5000,cached:0,output:1000},
+             {mode:'summary',model:'gemini-4-neon',usd:0.004,missing:0,calls:1,input:1000,cached:0,output:67}]};
     window.calls=[];
     window.__TAURI__={core:{invoke:async (command,args)=>{
       if(command!=='meter') window.calls.push(structuredClone({command,args}));
@@ -47,7 +50,7 @@ try {
         case 'switch_audio':
         case 'vocabulary':return;
         case 'start':return id;
-        case 'meter':return {speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
+        case 'meter':return {costs,speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
           suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GitOps',confident:false}]};
         case 'assist':
           if(args.request.mode==='summary')return summary='- Wdrożenie w piątek po testach.';
@@ -55,7 +58,8 @@ try {
           return 'Dopytaj, kto podejmie decyzję o wycofaniu zmian.';
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
-        case 'open_meeting':return {summary,transcript};
+        case 'open_meeting':return {summary,transcript,costs};
+        case 'spending':return [{id,title:'Release plan',costs},{id:'20261101120000000',title:'Budżet',costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
       }
     }}};
@@ -162,6 +166,12 @@ try {
   await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
   await page.locator('main').evaluate(e=>e.scrollTop=0);
   await page.screenshot({path:'target/live.png'});
+  assert.match(await el('liveCost').innerText(),/0,0084 USD/);
+  await el('liveCost').click();
+  await page.getByText('Podpowiedzi × 2').waitFor();
+  assert.match(await el('costContent').innerText(),/Tokeny wejścia 5000/);
+  await page.screenshot({path:'target/costs.png'});
+  await close();
   const calls=await page.evaluate(()=>window.calls);
   const params=calls.find(c=>c.command==='start').args;
   assert.deepEqual(params.ids,['default-mic','default-output','abc']);
@@ -180,6 +190,14 @@ try {
   assert.match(await el('text').innerText(),/Friday/);
   await el('brief').click();
   assert.match(await el('text').innerText(),/Wdrożenie/);
+  assert.match(await el('savedCost').innerText(),/0,0084 USD/);
+  await el('spending').click();
+  assert.match(await el('costContent').innerText(),/0,0168 USD/);
+  assert.match(await el('costContent').innerText(),/Suma częściowa/);
+  await el('period').selectOption('202612');
+  assert.match(await el('costContent').innerText(),/0,0084 USD/);
+  assert.doesNotMatch(await el('costContent').innerText(),/Budżet/);
+  await close();
   await el('new').click();
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();

@@ -95,6 +95,7 @@ async function refresh() {
   controls();
 }
 function showResult() {
+  $('savedCost').hidden=true;
   const m = meetings.find(m=>m.id===active);
   $('studio').hidden = true; $('result').hidden = false;
   $('date').textContent = stamp(active);
@@ -106,6 +107,7 @@ function showResult() {
 }
 function display(data, full=false) {
   doc = data;
+  renderBill($('savedCost'),data.costs);
   $('brief').classList.toggle('active', !full);
   $('full').classList.toggle('active', full);
   const text = $('text');
@@ -224,6 +226,7 @@ async function poll(){
     const info=await invoke('meter',{revision});
     if(!info || !recording || locked) return;
     $('clock').textContent=clock(info.ms);
+    renderBill($('liveCost'),info.costs);
     const [a,b]=info.levels.map(Math.sqrt);
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
@@ -253,6 +256,7 @@ action('record',()=>serial(async()=>{
       teams:$('teams').checked,ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
+  $('liveCost').hidden=true;
   transcript=summary=lastError='';
   failed.clear();
   for(const mode of ['hint','summary']){
@@ -313,6 +317,97 @@ $('questionForm').onsubmit=e=>{
   $('question').value='';
   request('ask',question);
 };
+const amount=usd=>usd==null?'brak stawki':new Intl.NumberFormat('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:6}).format(usd)+' USD';
+function line(parent,tagName,text){
+  const node=document.createElement(tagName);
+  node.textContent=text;
+  parent.append(node);
+  return node;
+}
+function billValues(box,costs){
+  const partial=costs.missing || costs.audio_usd==null;
+  const unpriced=costs.missing && !costs.llm_usd;
+  const total=(costs.audio_usd||0)+costs.llm_usd;
+  box.replaceChildren();
+  for(const [name,value] of [
+    ['Transkrypcja',amount(costs.audio_usd)],
+    ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
+    [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)]
+  ]){
+    const item=line(box,'span',name+' ');
+    line(item,'b',value);
+  }
+}
+let selectedBill, billDetails=false;
+function renderBill(target,costs){
+  target.hidden=!costs;
+  if(!costs)return;
+  selectedBill=costs;
+  billValues(target,costs);
+  if($('costPanel').open && billDetails)showBill();
+}
+function showBill(){
+  const costs=selectedBill;
+  const content=$('costContent');
+  content.replaceChildren();
+  line(content,'h3','To spotkanie');
+  billValues(line(content,'div',''),costs);
+  line(content,'h3','Transkrypcja');
+  line(content,'strong',costs.speech);
+  const seconds=costs.audio_ms.map(ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s');
+  line(content,'p',costs.speech==='whisper'?'Przetwarzanie lokalne · 0 USD':'Wysłane audio · Mikrofon '+seconds[0]+' · Komputer '+seconds[1]);
+  line(content,'h3','Analiza rozmowy');
+  if(!costs.tasks.length)line(content,'p','Brak odpowiedzi modelu.');
+  const modes={hint:'Podpowiedzi',summary:'Podsumowania',ask:'Pytania'};
+  for(const task of costs.tasks){
+    const row=line(content,'section','');
+    const top=line(row,'div','');top.className='row';
+    line(top,'strong',(modes[task.mode]||task.mode)+' × '+task.calls);
+    line(top,'b',task.missing===task.calls?'brak wyceny':amount(task.usd));
+    line(row,'small',task.model);
+    line(row,'p','Tokeny wejścia '+task.input+' (w tym z pamięci '+task.cached+') · wyjścia '+task.output);
+  }
+  if(costs.missing)line(content,'p','Brak danych o zużyciu lub stawki dla '+costs.missing+' wywołań. Suma ich nie obejmuje.');
+}
+for(const id of ['liveCost','savedCost'])action(id,()=>{
+  billDetails=true;
+  $('periodLabel').hidden=true;
+  showBill();
+  $('costPanel').showModal();
+});
+action('spending',async()=>{
+  const history=await invoke('spending');
+  const period=$('period');
+  billDetails=false;
+  $('periodLabel').hidden=false;
+  period.replaceChildren(new Option('Wszystkie spotkania',''));
+  for(const month of new Set(history.map(m=>m.id.slice(0,6)))){
+    period.add(new Option(month.slice(4)+'.'+month.slice(0,4),month));
+  }
+  period.onchange=()=>{
+    const rows=history.filter(m=>m.id.startsWith(period.value));
+    const reports=rows.map(m=>m.costs).filter(Boolean);
+    const box=$('costContent');box.replaceChildren();
+    const total={audio_usd:0,llm_usd:0,missing:0};
+    for(const bill of reports){
+      total.audio_usd+=bill.audio_usd||0;
+      total.llm_usd+=bill.llm_usd;
+      total.missing+=bill.missing+Number(bill.audio_usd==null);
+    }
+    if(reports.length)billValues(line(box,'div',''),total);
+    line(box,'p','Spotkania z wyceną: '+reports.length+' z '+rows.length+'. Starsze spotkania bez danych pomijam.');
+    if(total.missing)line(box,'p','W sumie pominięto pozycje bez wyceny.');
+    for(const {title,id,costs} of rows){
+      const item=line(box,'section','');
+      line(item,'strong',title);
+      line(item,'small',stamp(id));
+      if(costs)billValues(line(item,'div',''),costs);
+      else line(item,'small','Brak danych o kosztach');
+    }
+  };
+  period.onchange();$('costPanel').showModal();
+});
+
 const probeStates={
   starting:['Sprawdzam Teams…',''],
   no_window:['Brak widocznego okna Teams','Otwórz desktopowy Teams i przywróć okno rozmowy.'],

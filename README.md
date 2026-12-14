@@ -12,6 +12,8 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 
 ## Mówcy z Teams
 
+**Test Teams** w lewym panelu działa bez klucza API i bez nagrania. Otwórz transkrypcję w aplikacji Teams. Sprawdź stan okna, panelu i czas ostatniej zmiany. Porównaj maksymalnie sześć ostatnich wpisów z widokiem w Teams. Wpisz fragment wypowiedzi, by sprawdzić ten sam algorytm dopasowania mówcy, który działa podczas nagrywania. Ostatnie nazwisko pochodzi z panelu i może pojawić się z opóźnieniem. Po 15 sekundach bez zmian wpisy są oznaczone jako nieaktualne. Zamknięcie testu zatrzymuje odczyt i usuwa podgląd.
+
 W desktopowym Teams otwórz panel transkrypcji podczas rozmowy. Minuta próbuje odczytać ostatnie widoczne wpisy przez Windows UI Automation. Rozpoznaje polskie i angielskie etykiety okna rozmowy. Wskaźnik Teams pokazuje ostatniego mówcę z panelu. Aplikacja porównuje lokalnie słowa ostatnich wypowiedzi z panelem i uzupełnia nazwę w pasujących fragmentach. Nazwy trafiają też do podsumowania i historii.
 
 Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostają przy zdaniach krótkich lub niejednoznacznych, po zamknięciu panelu, przy zminimalizowanym Teams i gdy Windows nie udostępnia tekstu. Nazwy przypisane wcześniej pozostają w zapisie. W ustawieniach modeli możesz wyłączyć odczyt Teams.
@@ -37,6 +39,14 @@ Przy włączonej analizie Minuta pobiera w tle katalogi modeli tekstowych z API 
 W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Po pierwszej analizie domyślne odstępy to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania.
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
+
+## Koszty API
+
+Pasek podczas rozmowy i w historii pokazuje szacunek w USD. Kliknięcie odsłania czas wysłanego audio, liczbę wywołań, modele i tokeny dla podpowiedzi, pytań i podsumowań. Panel **Koszty API** sumuje spotkania z danego miesiąca lub całej historii. Starsze spotkania bez danych są pomijane. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
+
+Koszt transkrypcji opiera się na czasie próbek wysłanych do API. Strumienie mikrofonów i dźwięku komputera są liczone osobno. Stawki za minutę to 0,017 USD dla [GPT Live Transcribe](https://developers.openai.com/api/docs/models/gpt-live-transcribe), 0,0045 USD dla [GPT Transcribe](https://developers.openai.com/api/docs/models/gpt-transcribe) oraz średnio 0,0064 USD dla [Gemini Transcribe Live](https://aistudio.google.com/docs/pricing#gemini-transcribe-live-1). Lokalny Whisper kosztuje 0 USD w API.
+
+Analiza korzysta z raportów zużycia z odpowiedzi i standardowych cenników [OpenAI](https://developers.openai.com/api/docs/pricing), [Google](https://aistudio.google.com/docs/pricing) i [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) z 14.12.2026. Przy nieznanej stawce lub braku tokenów widoczna jest suma częściowa. Szacunki nie uwzględniają podatków, rabatów, darmowych limitów i żądań bez odpowiedzi serwera.
 
 ## Dane
 
