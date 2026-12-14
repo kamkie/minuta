@@ -26,6 +26,7 @@ pub fn provider(model: &str) -> &'static str {
 pub struct Extra {
     pub image: Option<String>,
     pub last_qa: Option<String>,
+    pub last_hint: Option<String>,
     #[serde(skip)]
     pub thread: Vec<Value>,
 }
@@ -67,7 +68,7 @@ fn request_body(
     let task = match mode {
         "hint" => {
             let mut hint = if prompt.trim().is_empty() {
-                "Podpowiedz krótko, co teraz powiedzieć.".to_owned()
+                "Podaj jedno zdanie, które mogę powiedzieć wprost.".to_owned()
             } else {
                 prompt.trim().to_owned()
             };
@@ -80,7 +81,16 @@ fn request_body(
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
                 hint.push_str("\nPole last_qa to pomocniczy kontekst z ostatniego pytania do asystenta i jego odpowiedzi.");
             }
-            format!("Użyj języka ostatniej wypowiedzi.\n{hint}")
+            if let Some(last) = &extra.last_hint {
+                input["last_hint"] = json!(last.chars().take(480).collect::<String>());
+                hint.push_str("\nPole last_hint zawiera poprzednią podpowiedź. Wnieś nową informację lub zaproponuj inny krok.");
+            }
+            format!(
+                "Użyj języka ostatniej wypowiedzi. Mów z perspektywy osoby oznaczonej Ja. \
+                Odpowiedz na ostatnie otwarte pytanie rozmówcy, uwzględniając to, co już ustalono. \
+                Gdy pytanie zadałem ja, pomóż mi poprowadzić rozmowę dalej. \
+                Zamiast powtarzać pytanie, wykorzystaj konkret z rozmowy lub zaproponuj rozwiązanie.\n{hint}"
+            )
         }
         "summary" => format!(
             "Zaktualizuj poprzednie podsumowanie i zwróć całość w zwięzłym Markdown \
@@ -539,6 +549,35 @@ mod tests {
                 .get("reasoning")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hints_ground_answers_in_the_conversation_and_distinguish_prior_suggestions() {
+        let extra = Extra {
+            last_hint: Some("Poprzednia propozycja".into()),
+            ..Default::default()
+        };
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            let body = |mode| {
+                request_body(
+                    model,
+                    mode,
+                    "Krótko",
+                    "Plan",
+                    "Ewa · Kiedy?",
+                    "Kto?",
+                    &extra,
+                )
+                .unwrap()
+                .to_string()
+            };
+            let hint = body("hint");
+            assert!(hint.contains("Odpowiedz na ostatnie otwarte pytanie"));
+            assert!(hint.contains("Krótko") && hint.contains("Poprzednia propozycja"));
+            for mode in ["summary", "ask"] {
+                assert!(!body(mode).contains("Poprzednia propozycja"));
+            }
+        }
     }
 
     #[test]

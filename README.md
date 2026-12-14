@@ -10,6 +10,8 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 4. W **Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
 5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. W polu **Zapytaj** zadaj własne pytanie.
 
+Po rozpoczęciu nagrania lista spotkań po lewej się zwija. Po prawej możesz mieć otwarte dwa panele. Ponowne kliknięcie ikony zamyka panel. **Ustawienia** chowają i przywracają zestaw paneli. Jeśli po jego schowaniu klikniesz ikonę narzędzia, otworzy się tylko wybrany panel. Ikona wykresu pokazuje koszty bieżącego lub wybranego spotkania, a **Koszty API** po lewej otwierają zestawienie zbiorcze.
+
 ## Mówcy z Teams
 
 **Test Teams** w lewym panelu działa bez klucza API i bez nagrania. Otwórz transkrypcję w aplikacji Teams. Sprawdź stan okna, panelu i czas ostatniej zmiany. Porównaj maksymalnie sześć ostatnich wpisów z widokiem w Teams. Wpisz fragment wypowiedzi, by sprawdzić ten sam algorytm dopasowania mówcy, który działa podczas nagrywania. Ostatnie nazwisko pochodzi z panelu i może pojawić się z opóźnieniem. Po 15 sekundach bez zmian wpisy są oznaczone jako nieaktualne. Zamknięcie testu zatrzymuje odczyt i usuwa podgląd.
@@ -46,9 +48,11 @@ W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatycz
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
+Domyślna podpowiedź proponuje gotową wypowiedź. Minuta przekazuje modelowi do 480 znaków poprzedniej podpowiedzi i lokalnie sprawdza, czy nowa propozycja powtarza pytanie lub poprzednią podpowiedź. W takim przypadku wyświetla „Brak nowej podpowiedzi”.
+
 ## Pytania i powrót do spotkania
 
-Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Pytanie oraz zdjęcie pozostaną poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. **Usuń z notatki** zachowuje odpowiedź w historii. Obie czynności działają lokalnie.
+Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Osobny przycisk **Dodaj pytanie do notatki** zapisuje samo pytanie w sekcji **Wybrane pytania**. Możesz wybrać obie opcje. Zdjęcie pozostaje poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. Usunięcie pytania lub odpowiedzi z notatki zachowuje je w historii. Te czynności działają lokalnie.
 
 Wpisz pytanie pod transkrypcją. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. **Powiększ** daje im całą wysokość kolumny.
 

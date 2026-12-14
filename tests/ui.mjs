@@ -16,9 +16,9 @@ try {
   const failures=[];
   const saved=[];
   await page.exposeFunction('saveTestQuestion',item=>saved.push(item)-1);
-  await page.exposeFunction('setTestNote',({index,selected})=>{
-    assert(saved[index]?.answer);
-    saved[index].in_note=selected;
+  await page.exposeFunction('setTestNote',({index,part,selected})=>{
+    assert(saved[index]?.[part]);
+    saved[index][part==='question'?'question_in_note':'in_note']=selected;
   });
   await page.exposeFunction('readTestQuestions',()=>saved);
   page.on('pageerror',e=>failures.push(e.message));
@@ -72,7 +72,7 @@ try {
           t.max_first_ms=Math.max(last.first_ms,t.max_first_ms);
           return;
         }
-        case 'set_answer_in_note':
+        case 'set_note_selection':
           if(args.id!==id)throw Error('wrong meeting');
           await window.setTestNote(args);return;
         case 'assist':
@@ -97,10 +97,15 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           await new Promise(resolve=>setTimeout(resolve,120));
-          onDelta.onmessage('Dopytaj');
+          if(window.repeatQuestion){
+            onDelta.onmessage('Can we ship');
+            onDelta.onmessage(' on Friday?');
+            return {text:'**Can we ship on Friday?**',question_index:null};
+          }
+          onDelta.onmessage('Proponuję');
           if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
           await new Promise(resolve=>setTimeout(resolve,140));
-          return {text:'Dopytaj, kto podejmie decyzję o wycofaniu zmian.',question_index:null};
+          return {text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu i ustalili, kto odpowiada za plan wycofania zmian.',question_index:null};
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
         case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
@@ -202,8 +207,10 @@ try {
   await el('applyAudio').click();
   await page.screenshot({path:'target/home.png'});
   await el('record').click();
-  await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('Dopytaj'));
-  assert.equal(await el('hint').textContent(),'Dopytaj');
+  assert.deepEqual(await page.evaluate(()=>recentQuestions('[00:01] Ja · Dobra. Kiedy start? Kto decyduje?')),['kiedy start','kto decyduje']);
+  assert.match(await el('hintPrompt').inputValue(),/konkretną odpowiedź/);
+  await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('Proponuję'));
+  assert.equal(await el('hint').textContent(),'Proponuję');
   await page.evaluate(()=>window.finishHint());
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('decyzję'));
   assert.match(await el('captions').innerText(),/deploy/);
@@ -227,8 +234,10 @@ try {
   await page.mouse.move(900,130);
   await page.screenshot({path:'target/wide-live.png'});
   assert(await el('hint').evaluate(e=>e.getBoundingClientRect().right<document.getElementById('summary').getBoundingClientRect().left));
+  assert(await page.locator('.accent #learning').isVisible());
   await tool('hint').click();
   assert(await el('hint').isHidden() && await el('summary').isVisible());
+  await page.locator('#live > #learning').waitFor();
   await tool('hint').click();
   await page.setViewportSize({width:1100,height:820});
   assert(await el('liveCost').isHidden());
@@ -241,6 +250,23 @@ try {
   await el('toggleMeetings').click();
   assert(await el('meetings').isHidden());
   await page.screenshot({path:'target/clean-live.png'});
+  const checkViewport=async name=>{
+    const overflow=await page.evaluate(()=>{
+      const root=document.scrollingElement;
+      return [root.scrollWidth-root.clientWidth,root.scrollHeight-root.clientHeight];
+    });
+    assert.deepEqual(overflow,[0,0],`${name} overflows by ${overflow} px`);
+  };
+  for(const name of ['models','terms','prompts','audio','keys','notes','QA','costs']){
+    const railButton=tool(name);
+    await railButton.click();
+    await el(await railButton.getAttribute('aria-controls')).waitFor();
+    await checkViewport(name);
+    assert.equal(await railButton.getAttribute('aria-expanded'),'true');
+    if(name==='costs')assert.match(await el('costContent').innerText(),/To spotkanie/i);
+    await railButton.click();
+    assert(!await el('dock').isVisible());
+  }
   await el('toggleMetrics').click();
   await el('liveCost').waitFor();
   await page.waitForFunction(()=>document.querySelector('#hintStats').textContent.endsWith(' s'));
@@ -253,11 +279,7 @@ try {
   await page.locator('#microphones input[value=mic2]').check();
   for(const [width,height] of [[2508,1416],[1100,820],[760,600]]){
     await page.setViewportSize({width,height});
-    const overflow=await page.evaluate(()=>{
-      const root=document.scrollingElement;
-      return [root.scrollWidth-root.clientWidth,root.scrollHeight-root.clientHeight];
-    });
-    assert.deepEqual(overflow,[0,0],`Audio panel at ${width}×${height} overflows by ${overflow} px`);
+    await checkViewport(`Audio panel at ${width}×${height}`);
     if(width===1100)await page.screenshot({path:'target/audio-live.png'});
   }
   await page.setViewportSize({width:1100,height:820});
@@ -310,7 +332,7 @@ try {
   assert(await el('languageSearch').isVisible());
   assert(await page.evaluate(()=>{
     const buttons=[...document.querySelectorAll('#rail [data-panel]')].filter(e=>e.dataset.panel!=='audioPanel'&&!e.classList.contains('liveOnly')&&!e.classList.contains('liveAI')).map(e=>e.getBoundingClientRect());
-    return buttons.length===4 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
+    return buttons.length===5 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
   }));
   await tool('prompts').click();
   assert(!await el('hintPrompt').isVisible());
@@ -320,6 +342,7 @@ try {
   assert(!await el('dock').isVisible());
   await el('settings').click();
   assert.equal(await tool('prompts').getAttribute('aria-expanded'),'false');
+  assert(await el('termsPanel').isVisible());
   await tool('prompts').click();
   assert.equal(await el('hintPrompt').inputValue(),'Zapytaj o testy');
   await el('sound').click();
@@ -370,6 +393,11 @@ try {
   await page.getByRole('button',{name:'Usuń z notatki'}).waitFor();
   await tool('notes').click();
   assert.match(await el('pickedLive').innerText(),/W piątek/);
+  await page.getByRole('button',{name:'Dodaj pytanie do notatki'}).click();
+  await el('pickedLive').getByText('Kiedy?').waitFor();
+  assert.match(await el('pickedLive').innerText(),/W piątek/);
+  await page.getByRole('button',{name:'Usuń pytanie z notatki'}).click();
+  await el('pickedLive').getByText('Kiedy?').waitFor({state:'hidden'});
   assert.equal(await el('manual').inputValue(),'Notatka');
   await page.mouse.move(350,150);
   await page.screenshot({path:'target/selected-live.png'});
@@ -430,6 +458,8 @@ try {
   assert.match(await el('liveCost').innerText(),/0,0084 USD/);
   assert.match(await el('liveCost').innerText(),/2,419 USD\/h/);
   await el('hintStats').click();
+  await checkViewport('costPanel');
+  assert.equal(await tool('costs').getAttribute('aria-expanded'),'true');
   assert.match(await el('costContent').innerText(),/Pierwszy tekst/);
   assert.match(await el('costContent').innerText(),/Mikrofon · wysłano/);
   assert.match(await el('costContent').innerText(),/Pomiary: 2/);
@@ -460,6 +490,7 @@ try {
   assert(requests.find(r=>r.mode==='ask').extra.image.startsWith('/9j/'));
   assert.equal(requests.filter(r=>r.extra?.image).length,1);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
+  assert.match(requests.findLast(r=>r.mode==='hint').extra.last_hint,/wycofania zmian/);
   assert(!requests.find(r=>r.mode==='summary').extra);
   assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes('Kiedy?')));
   const samples=calls.filter(c=>c.command==='record_timing'&&c.args.mode==='hint').map(c=>c.args.sample);
@@ -481,9 +512,11 @@ try {
   assert.equal(calls.filter(c=>c.args?.request?.mode==='summary').length,1);
   await el('editPrompts').click();
   await el('useQA').uncheck();
+  await page.evaluate(()=>window.repeatQuestion=true);
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
-  assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra),undefined);
+  assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
+  await page.waitForFunction(()=>document.querySelector('#hint').textContent==='Brak nowej podpowiedzi.');
   await close();
   await el('stop').click();
   await el('full').click();
@@ -497,8 +530,16 @@ try {
   assert.doesNotMatch(await el('text').innerText(),/Kiedy\?|Plan testów/);
   assert.match(await el('savedCost').innerText(),/0,0084 USD/);
   assert.match(await el('savedCost').innerText(),/2,016 USD\/h/);
+  await tool('prompts').click();
+  await el('settings').click();
+  assert(!await el('dock').isVisible());
   await el('spending').click();
+  await el('costPanel').waitFor();
+  assert.equal(await page.locator('#panels dialog[open]').count(),1);
+  assert.equal(await tool('prompts').getAttribute('aria-expanded'),'false');
+  assert.equal(await tool('costs').getAttribute('aria-expanded'),'true');
   assert.match(await el('costContent').innerText(),/0,0168 USD/);
+  await page.screenshot({path:'target/isolated-costs.png'});
   assert.match(await el('costContent').innerText(),/1,008 USD\/h/);
   assert.match(await el('costContent').innerText(),/Suma częściowa/);
   await el('period').selectOption('202612');
@@ -517,7 +558,10 @@ try {
   assert.equal(await page.locator('#savedAnswers section').count(),2);
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='assist')),false);
   await page.getByRole('button',{name:'Usuń z notatki'}).click();
+  await page.locator('#savedAnswers section').first().getByRole('button',{name:'Dodaj pytanie do notatki'}).click();
+  await page.getByRole('button',{name:'Usuń pytanie z notatki'}).waitFor();
   await el('brief').click();
+  assert.match(await el('text').innerText(),/Kiedy\?/);
   assert.doesNotMatch(await el('text').innerText(),/Wybrane odpowiedzi/);
   await el('questionsTab').click();
   await page.locator('#savedAnswers section').first().getByRole('button',{name:'Dopytaj'}).click();

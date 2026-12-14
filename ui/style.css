@@ -244,17 +244,16 @@ dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; 
 #choices { background:var(--field); border-radius:10px; max-height:165px; overflow:auto; padding:5px; border:1px solid var(--line); margin-top:-9px }
 #choices button { width:100%; text-align:left; justify-content:flex-start; background:none; color:inherit; font-weight:400; padding:7px 12px }
 #choices button[aria-selected=true],#choices button:hover { background:var(--soft);color:var(--accent) }
-#learning { display:flex; align-items:center; margin:-8px 0 6px; justify-content:space-between; gap:5px }
-#learning.hasSuggestion { margin:0 0 12px; border:1px solid var(--accent); border-left:4px solid #fc48af; background:var(--soft); border-radius:11px; padding:7px 10px 7px 14px }
-#learning.hasSuggestion #suggestions { flex:1; margin:0 }
-#learning .suggest button:last-child { background:var(--surface); color:inherit }
-#manageTerms { white-space:nowrap }
-@container (max-width:680px){
-  #learning.hasSuggestion { padding:5px 6px; margin-bottom:6px }
-  #learning .suggest { gap:3px }
-  #learning .suggestLabel { font-size:12px; flex:1 }
-  #learning .suggest button,#manageTerms { padding:6px; font-size:12px }
-}
+#learning { display:flex; flex:none; align-items:center; gap:5px; margin:0 0 8px; color:var(--muted) }
+.pane #learning { margin:8px 0 0; padding-top:6px; border-top:1px solid var(--line) }
+#learning #suggestions { margin:0 }
+#learning .suggest { gap:4px }
+#learning .suggestLabel { font-size:12px; gap:2px 6px; font-weight:400 }
+#learning .suggestLabel strong { font-size:13px }
+#learning button { padding:5px 7px; font-size:12px; text-decoration:none; margin:0 }
+#learning .suggest button:last-child,#manageTerms { background:transparent; color:var(--muted); white-space:nowrap }
+#learning button:hover { text-decoration:underline }
+#learning .addTerm,#learning .undo { background:var(--soft); color:var(--accent) }
 #speaker { font-size:12px; color:var(--muted);max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .no-ai .right,.no-ai #editPrompts,.no-ai #liveComposer,.no-ai #qaPanel { display:none }
 #savedQA #historyQA { display:none }

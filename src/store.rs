@@ -66,6 +66,8 @@ pub struct Question {
     pub reply_to: Option<usize>,
     #[serde(default)]
     pub in_note: bool,
+    #[serde(default)]
+    pub question_in_note: bool,
 }
 
 pub fn questions(dir: &Path) -> Result<Vec<Question>> {
@@ -144,6 +146,13 @@ const NOTE_START: &str = "<!-- minuta:answers -->";
 const NOTE_END: &str = "<!-- /minuta:answers -->";
 
 fn answer_section(entries: &[Question]) -> String {
+    let questions = entries
+        .iter()
+        .filter(|q| q.question_in_note)
+        .map(|q| q.question.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("- {}", s.lines().collect::<Vec<_>>().join(" ")))
+        .collect::<Vec<_>>();
     let answers = entries
         .iter()
         .filter(|q| q.in_note)
@@ -157,13 +166,17 @@ fn answer_section(entries: &[Question]) -> String {
                 .join("\n")
         })
         .collect::<Vec<_>>();
-    if answers.is_empty() {
+    let mut sections = Vec::new();
+    if !questions.is_empty() {
+        sections.push(format!("## Wybrane pytania\n\n{}", questions.join("\n")));
+    }
+    if !answers.is_empty() {
+        sections.push(format!("## Wybrane odpowiedzi\n\n{}", answers.join("\n\n")));
+    }
+    if sections.is_empty() {
         return String::new();
     }
-    format!(
-        "{NOTE_START}\n## Wybrane odpowiedzi\n\n{}\n{NOTE_END}\n\n",
-        answers.join("\n\n")
-    )
+    format!("{NOTE_START}\n{}\n{NOTE_END}\n\n", sections.join("\n\n"))
 }
 
 // Patch only the generated answers, preserving any edits made outside this section.
@@ -177,7 +190,7 @@ fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
     if markdown.contains(NOTE_START) || markdown.contains(NOTE_END) {
         let old = old.replace('\n', eol);
         if old.is_empty() || !markdown.contains(&old) {
-            return Err("Sekcja wybranych odpowiedzi w Minuta.md została zmieniona ręcznie. Zachowałem jej treść.".into());
+            return Err("Sekcja pytań i odpowiedzi w Minuta.md została zmieniona ręcznie. Zachowałem jej treść.".into());
         }
         return Ok(markdown.replacen(&old, &new, 1));
     }
@@ -189,17 +202,39 @@ fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
     Ok(markdown)
 }
 
-pub fn set_answer_in_note(dir: &Path, index: usize, selected: bool) -> Result<()> {
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotePart {
+    Question,
+    Answer,
+}
+
+impl NotePart {
+    fn flag(self, entry: &mut Question) -> &mut bool {
+        match self {
+            Self::Question => &mut entry.question_in_note,
+            Self::Answer => &mut entry.in_note,
+        }
+    }
+}
+
+pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bool) -> Result<()> {
     let mut entries = questions(dir)?;
     let entry = entries
-        .get(index)
-        .filter(|e| e.answer.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        .ok_or("Brak gotowej odpowiedzi w tym spotkaniu.")?;
-    if entry.in_note == selected {
+        .get_mut(index)
+        .ok_or("Brak pytania w tym spotkaniu.")?;
+    let content = match part {
+        NotePart::Answer => entry.answer.as_deref().unwrap_or_default(),
+        NotePart::Question => &entry.question,
+    };
+    if content.trim().is_empty() {
+        return Err("Brak treści do dodania.".into());
+    }
+    if *part.flag(entry) == selected {
         return Ok(());
     }
     let old = answer_section(&entries);
-    entries[index].in_note = selected;
+    *part.flag(&mut entries[index]) = selected;
     let path = dir.join("Minuta.md");
     let new = answer_section(&entries);
     let markdown = match fs::read_to_string(&path) {
@@ -209,7 +244,7 @@ pub fn set_answer_in_note(dir: &Path, index: usize, selected: bool) -> Result<()
     };
     save_questions(dir, &entries)?;
     if let Err(e) = replace(&path, markdown) {
-        entries[index].in_note = !selected;
+        *part.flag(&mut entries[index]) = !selected;
         save_questions(dir, &entries)?;
         return Err(e);
     }
@@ -285,12 +320,19 @@ mod tests {
         let read = || fs::read_to_string(&note).unwrap();
         export(&dir).unwrap();
         assert!(!read().contains("Wybrane odpowiedzi"));
+        let set_answer_in_note = |dir: &Path, index, selected| {
+            set_note_selection(dir, index, NotePart::Answer, selected)
+        };
         assert!(set_answer_in_note(&dir, 2, true).is_err());
         assert!(set_answer_in_note(&dir, 3, true).is_err());
         set_answer_in_note(&dir, 0, true).unwrap();
         set_answer_in_note(&dir, 0, true).unwrap();
         assert_eq!(read().matches("Pierwsza").count(), 1);
         assert!(!read().contains("Prywatne pytanie") && !read().contains("Druga odpowiedź"));
+        set_note_selection(&dir, 0, NotePart::Question, true).unwrap();
+        assert!(read().contains("Prywatne pytanie") && read().contains("Pierwsza"));
+        set_note_selection(&dir, 0, NotePart::Question, false).unwrap();
+        assert!(!read().contains("Prywatne pytanie") && read().contains("Pierwsza"));
         fs::write(dir.join("summary.md"), "Nowe ustalenia").unwrap();
         export(&dir).unwrap();
         assert!(read().contains("Pierwsza **odpowiedź**") && read().contains("Moja notatka"));
@@ -305,6 +347,10 @@ mod tests {
         set_answer_in_note(&dir, 0, false).unwrap();
         assert!(!read().contains("Wybrane odpowiedzi"));
         assert!(!questions(&dir).unwrap()[0].in_note);
+        set_note_selection(&dir, 1, NotePart::Question, true).unwrap();
+        assert!(read().contains("Co jeszcze?") && !read().contains("Druga odpowiedź"));
+        set_note_selection(&dir, 1, NotePart::Question, false).unwrap();
+        assert!(!read().contains("Wybrane pytania"));
         assert!(questions(&dir).unwrap()[0].answer.is_some());
         for name in [
             "meeting.json",
@@ -340,6 +386,7 @@ mod tests {
                 after: i > 0,
                 reply_to: if i == 0 { None } else { Some(i - 1) },
                 in_note: false,
+                question_in_note: false,
             });
             save_questions(&a, &entries).unwrap();
         }

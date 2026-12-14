@@ -30,6 +30,12 @@ function rememberPanel(panel){
 function openPanel(id){
   if(id!=='qaPanel')zoomQA(false);
   const panel=$(id);
+  // Only the settings toggle restores a hidden group of panels.
+  if($('dock').hidden){
+    for(const other of $('panels').querySelectorAll('dialog[open]')){
+      if(other!==panel)closePanel(other);
+    }
+  }
   $('dock').hidden=false;
   if(id==='modelsPanel')$('picker').close();
   if(!panel.open){
@@ -106,6 +112,14 @@ function syncDividers(){
 }
 function bindPanels(){
   const panels=$('panels'), dock=$('dock');
+  const hintPane=$('hint').parentElement, learning=$('learning');
+  new ResizeObserver(()=>{
+    // Keep suggestions reachable when the hint is hidden or too short.
+    const inside=learning.parentElement===hintPane;
+    const fits=hintPane.clientHeight>=(inside?150:170) && hintPane.clientWidth>=320;
+    if(fits && !inside)hintPane.append(learning);
+    if(!fits && inside)$('liveCost').after(learning);
+  }).observe(hintPane);
   const tools=$('rail').querySelectorAll('[data-panel]');
   function sync(){
     syncDividers();
@@ -132,6 +146,12 @@ function bindPanels(){
     tool.setAttribute('aria-controls',panel.id);
     tool.onclick=async()=>{
       if(tool.getAttribute('aria-expanded')==='true')return closePanel(panel);
+      if(panel.id==='costPanel'){
+        const bill=recording?$('liveCost'):$('savedCost');
+        if((recording||!$('result').hidden) && !bill.hidden)bill.click();
+        else $('spending').click();
+        return;
+      }
       if(panel.id==='audioPanel' && !panel.open){
         try {await openAudio();}catch(e){warn(e);}
         return;
@@ -391,7 +411,6 @@ function renderSuggestions(){
     }
   }
   $('manageTerms').textContent=candidates.length>1?'Więcej ('+(candidates.length-1)+') ›':'Słownik ›';
-  $('learning').classList.toggle('hasSuggestion',!!candidates.length);
   $('learning').hidden=!$('suggestions').childElementCount;
 }
 function resetDiscovery(){

@@ -173,7 +173,7 @@ async function fresh() {
   await refresh();
 }
 
-let revision=0, transcript='', summary='', lastError='', lastQA='';
+let revision=0, transcript='', summary='', lastError='', lastQA='', lastHint='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0, sessionStart=0;
@@ -196,6 +196,9 @@ function labels(){
 async function initialize(){
   keys=await invoke('accounts');
   for(const id of preferences){
+    if(id==='hintPrompt' && localStorage.getItem(id)==='Podpowiedz w jednym zdaniu, co teraz powiedzieć lub o co zapytać.'){
+      localStorage.removeItem(id);
+    }
     const value=localStorage.getItem(id);
     const check=$(id).type==='checkbox';
     if(value!==null) {
@@ -219,6 +222,15 @@ async function initialize(){
   await fresh();
 }
 
+function hintKey(text){
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+}
+function recentQuestions(text){
+  return text.slice(-6000).split('\n').flatMap(line=>{
+    const speech=line.slice(line.indexOf('·')+1);
+    return speech.match(/[^.!?]+\?/g)||[];
+  }).map(hintKey).filter(Boolean);
+}
 function request(mode,question='',wait_ms=null,image=null){
   const after=mode==='ask' && archivedQuestions();
   if(!after && !$('analysis').checked)return;
@@ -234,7 +246,18 @@ function request(mode,question='',wait_ms=null,image=null){
     selectReply(null);
   }
   if(asking && image)req.extra={image};
-  if(mode==='hint' && $('useQA').checked && lastQA)req.extra={last_qa:lastQA};
+  const echoes=[];
+  if(mode==='hint'){
+    echoes.push(...recentQuestions(transcript));
+    if($('useQA').checked && lastQA){
+      req.extra={last_qa:lastQA};
+      echoes.push(hintKey(lastQA.split('\n')[0].slice('Pytanie: '.length)));
+    }
+    if(lastHint){
+      req.extra={...req.extra,last_hint:Array.from(lastHint).slice(0,480).join('')};
+      echoes.push(hintKey(lastHint));
+    }
+  }
   const box=asking?beginQuestion(question,image):$(mode);
   const previous=Array.from(box.childNodes);
   button.disabled=true;
@@ -253,6 +276,10 @@ function request(mode,question='',wait_ms=null,image=null){
     if(finished || active!==id)return;
     partial+=part;
     if(!partial.trim())return;
+    if(mode==='hint'){
+      const key=hintKey(partial);
+      if(echoes.some(text=>text.startsWith(key)))return;
+    }
     if(first===null){
       first=duration();
       button.classList.remove('busy');
@@ -269,8 +296,13 @@ function request(mode,question='',wait_ms=null,image=null){
     if(mode==='summary')summary=answer;
     if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
-    showAnswer(answer);
-    if(asking && !after)finishLiveQuestion(box,question_index,answer);
+    if(mode==='hint' && echoes.includes(hintKey(answer))){
+      box.textContent='Brak nowej podpowiedzi.';
+    }else{
+      if(mode==='hint')lastHint=answer;
+      showAnswer(answer);
+    }
+    if(asking && !after)finishLiveQuestion(box,question_index,question,answer);
     button.classList.remove('busy');
     failed.delete(mode);
     try {
@@ -379,7 +411,7 @@ async function startMeeting(resume=null){
   $('studio').hidden=false;
   $('result').hidden=true;
   $('liveCost').hidden=true;
-  transcript=summary=lastError=lastQA='';
+  transcript=summary=lastError=lastQA=lastHint='';
   clearPhoto();
   $('preview').turn=null;
   $('follow').hidden=$('historyQA').hidden=true;

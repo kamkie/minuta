@@ -97,10 +97,16 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
 }
 
 #[tauri::command]
-fn set_answer_in_note(app: State<App>, id: String, index: usize, selected: bool) -> Result<()> {
+fn set_note_selection(
+    app: State<App>,
+    id: String,
+    index: usize,
+    part: store::NotePart,
+    selected: bool,
+) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
-    store::set_answer_in_note(&dir, index, selected)
+    store::set_note_selection(&dir, index, part, selected)
 }
 
 #[tauri::command]
@@ -585,6 +591,7 @@ async fn assist(
             after,
             reply_to: request.reply_to,
             in_note: false,
+            question_in_note: false,
         });
         store::save_questions(&dir, &questions)?;
         Some(index)
@@ -686,7 +693,7 @@ fn main() {
             history,
             spending,
             open_meeting,
-            set_answer_in_note,
+            set_note_selection,
             show_files,
             start,
             meter,
