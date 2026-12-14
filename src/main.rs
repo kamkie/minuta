@@ -68,7 +68,7 @@ fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
         .into_iter()
         .map(|m| {
             let report = costs::Report::load(&app.root.join(&m.id));
-            serde_json::json!({"id":m.id,"title":m.title,"costs":report})
+            serde_json::json!({"id":m.id,"title":m.title,"duration":m.duration,"costs":report})
         })
         .collect())
 }
@@ -323,7 +323,30 @@ struct Request {
 }
 
 #[tauri::command]
-async fn assist(app: State<'_, App>, id: String, request: Request) -> Result<String> {
+fn record_timing(
+    app: State<App>,
+    id: String,
+    mode: String,
+    model: String,
+    sample: costs::Sample,
+) -> Result<()> {
+    let dir = store::folder(&app.root, &id)?;
+    let mut billing = app.billing.lock().unwrap();
+    let (_, report) = billing
+        .as_mut()
+        .filter(|(meeting, _)| meeting == &id)
+        .ok_or("Brak aktywnego raportu.")?;
+    report.record_timing(&mode, model.trim(), sample)?;
+    report.save(&dir)
+}
+
+#[tauri::command]
+async fn assist(
+    app: State<'_, App>,
+    id: String,
+    request: Request,
+    on_delta: tauri::ipc::Channel<String>,
+) -> Result<String> {
     let dir = store::folder(&app.root, &id)?;
     let doc = store::document(&dir)?;
     let max = match request.mode.as_str() {
@@ -346,6 +369,9 @@ async fn assist(app: State<'_, App>, id: String, request: Request) -> Result<Str
         &request.previous,
         text,
         &request.question,
+        |part| {
+            let _ = on_delta.send(part.to_owned());
+        },
     )
     .await?;
     let mut billing = app.billing.lock().unwrap();
@@ -416,6 +442,7 @@ fn main() {
             stop,
             accounts,
             notes::list_models,
+            record_timing,
             assist
         ])
         .run(tauri::generate_context!())

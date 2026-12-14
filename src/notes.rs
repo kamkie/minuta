@@ -84,7 +84,12 @@ fn request_body(
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
             });
-            if model == "gpt-6-luna" && mode != "summary" {
+            if matches!(mode, "hint" | "ask") {
+                payload["stream"] = json!(true);
+            }
+            if (model == "gpt-6-luna" && mode != "summary")
+                || (model == "gpt-6.1-terra" && mode == "hint")
+            {
                 payload["reasoning"] = json!({"effort":"none"});
             }
             payload
@@ -270,6 +275,70 @@ pub struct Reply {
     pub charge: crate::pricing::Charge,
 }
 
+// Buffer bytes across HTTP chunks, including splits inside a UTF-8 character.
+#[derive(Default)]
+struct OpenAiEvents {
+    line: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl OpenAiEvents {
+    fn push(&mut self, chunk: &[u8], on_delta: &impl Fn(&str)) -> Result<Option<Value>, String> {
+        for fragment in chunk.split_inclusive(|&b| b == b'\n') {
+            self.line.extend_from_slice(fragment);
+            if !fragment.ends_with(b"\n") {
+                continue;
+            }
+            self.line.pop();
+            let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+            if let Some(data) = line.strip_prefix(b"data:") {
+                self.data.extend_from_slice(data);
+                self.data.push(b'\n');
+            } else if line.is_empty() && !self.data.is_empty() {
+                let mut event: Value = serde_json::from_slice(&self.data)
+                    .map_err(|_| "Nieprawidłowe zdarzenie OpenAI.")?;
+                self.data.clear();
+                match event["type"].as_str() {
+                    Some("response.output_text.delta") => {
+                        if let Some(text) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                            on_delta(text);
+                        }
+                    }
+                    // The terminal response carries usage even for some partial answers.
+                    Some("response.completed" | "response.incomplete" | "response.failed") => {
+                        if event["response"].is_object() {
+                            return Ok(Some(event["response"].take()));
+                        }
+                        return Err("Brak końcowej odpowiedzi OpenAI.".into());
+                    }
+                    Some("error") => return Err("Błąd strumienia OpenAI.".into()),
+                    _ => {}
+                }
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+
+async fn stream_response(
+    mut response: reqwest::Response,
+    on_delta: impl Fn(&str) + Send + Sync,
+) -> Result<Value, String> {
+    let mut events = OpenAiEvents::default();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Przerwano połączenie z OpenAI.")?
+    {
+        if let Some(result) = events.push(&chunk, &on_delta)? {
+            return Ok(result);
+        }
+    }
+    Err("Strumień OpenAI zakończył się bez pełnej odpowiedzi.".into())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn ask(
     key: &str,
     model: &str,
@@ -278,6 +347,7 @@ pub async fn ask(
     previous: &str,
     transcript: &str,
     question: &str,
+    on_delta: impl Fn(&str) + Send + Sync,
 ) -> Result<Reply, String> {
     let model = model.trim();
     let service = provider(model);
@@ -324,10 +394,14 @@ pub async fn ask(
             code => format!("Błąd {name} (HTTP {code})."),
         });
     }
-    let result = response
-        .json()
-        .await
-        .map_err(|_| format!("Nieprawidłowa odpowiedź {name}."))?;
+    let result = if body["stream"] == true {
+        stream_response(response, on_delta).await?
+    } else {
+        response
+            .json()
+            .await
+            .map_err(|_| format!("Nieprawidłowa odpowiedź {name}."))?
+    };
     Ok(Reply {
         charge: crate::pricing::price(model, &result),
         text: response_text(service, &result),
@@ -376,6 +450,79 @@ mod tests {
                 .get("reasoning")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn streams_interactive_openai_requests_and_speeds_up_terra_hints() {
+        let body = |model, mode| request_body(model, mode, "", "", "Treść", "Kiedy?").unwrap();
+        let hint = body("gpt-6.1-terra", "hint");
+        assert_eq!(hint["stream"], true);
+        assert_eq!(hint["reasoning"]["effort"], "none");
+        let question = body("gpt-6.1-terra", "ask");
+        assert_eq!(question["stream"], true);
+        assert!(question.get("reasoning").is_none());
+        let summary = body("gpt-6.1-terra", "summary");
+        assert!(summary.get("stream").is_none() && summary.get("reasoning").is_none());
+        for model in ["claude-test", "gemini-test"] {
+            assert!(body(model, "hint").get("stream").is_none());
+        }
+    }
+
+    #[test]
+    fn streamed_utf8_deltas_precede_terminal_usage() {
+        let mut events = OpenAiEvents::default();
+        let chunks = std::cell::RefCell::new(Vec::new());
+        let emit = |text: &str| chunks.borrow_mut().push(text.to_owned());
+        let stream = concat!(
+            ": ping\r\n\r\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"skip\"}\n\n",
+            "event: response.output_text.delta\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Zażółć\"}\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\" gęślą\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"Zażółć gęślą\"}\n\n",
+        );
+        for byte in stream.as_bytes().chunks(1) {
+            assert!(events.push(byte, &emit).unwrap().is_none());
+        }
+        assert_eq!(*chunks.borrow(), ["Zażółć", " gęślą"]);
+        let done = json!({"type":"response.completed","response":{
+            "status":"completed", "usage":{"input_tokens":100, "output_tokens":20},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"Zażółć gęślą"}]}]
+        }});
+        let body = events
+            .push(
+                format!("data: {done}\n\ndata: [DONE]\n\n").as_bytes(),
+                &emit,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(response_text("openai", &body).unwrap(), "Zażółć gęślą");
+        let charge = crate::pricing::price("gpt-6.1-terra", &body);
+        assert_eq!(
+            (charge.input, charge.output, charge.usd),
+            (100, 20, Some(0.0002))
+        );
+        assert_eq!(chunks.borrow().len(), 2);
+    }
+
+    #[test]
+    fn incomplete_stream_retains_usage_without_accepting_partial_answer() {
+        let terminal = json!({"type":"response.incomplete","response":{
+            "status":"incomplete","usage":{"input_tokens":50,"output_tokens":3}
+        }});
+        let body = OpenAiEvents::default()
+            .push(format!("data: {terminal}\n\n").as_bytes(), &|_| {})
+            .unwrap()
+            .unwrap();
+        assert!(response_text("openai", &body).is_err());
+        assert_eq!(crate::pricing::price("gpt-6.1-terra", &body).output, 3);
+        for invalid in ["data: {\"type\":\"error\"}\n\n", "data: invalid\n\n"] {
+            assert!(
+                OpenAiEvents::default()
+                    .push(invalid.as_bytes(), &|_| {})
+                    .is_err()
+            );
+        }
     }
 
     #[test]

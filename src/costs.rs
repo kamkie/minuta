@@ -25,6 +25,26 @@ pub struct Task {
     output: u64,
     usd: f64,
     missing: u64,
+    #[serde(default)]
+    timing: Timing,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Sample {
+    wait_ms: Option<u64>,
+    first_ms: u64,
+    total_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Timing {
+    count: u64,
+    auto: u64,
+    wait_ms: u64,
+    first_ms: u64,
+    total_ms: u64,
+    max_first_ms: u64,
+    last: Sample,
 }
 
 impl Report {
@@ -75,6 +95,27 @@ impl Report {
             task.missing += 1;
             self.missing += 1;
         }
+    }
+    pub fn record_timing(&mut self, mode: &str, model: &str, sample: Sample) -> Result<()> {
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.mode == mode && t.model == model && t.timing.count < t.calls)
+            .ok_or("Brak pasującego wywołania.")?;
+        let timing = &mut task.timing;
+        if sample.first_ms > sample.total_ms {
+            return Err("Nieprawidłowy czas odpowiedzi.".into());
+        }
+        if let Some(wait) = sample.wait_ms {
+            timing.auto += 1;
+            timing.wait_ms = timing.wait_ms.saturating_add(wait);
+        }
+        timing.count += 1;
+        timing.first_ms = timing.first_ms.saturating_add(sample.first_ms);
+        timing.total_ms = timing.total_ms.saturating_add(sample.total_ms);
+        timing.max_first_ms = timing.max_first_ms.max(sample.first_ms);
+        timing.last = sample;
+        Ok(())
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
         store::replace(
@@ -128,6 +169,29 @@ mod tests {
             r.audio([0, 60000]);
             assert_eq!(r.audio_usd, Some(usd));
         }
+    }
+    #[test]
+    fn timings_upgrade_old_reports_and_exclude_manual_wait() {
+        let mut r = Report::new("whisper");
+        r.tasks.push(serde_json::from_str(r#"{"mode":"hint","model":"test","calls":2,"input":0,"cached":0,"output":0,"usd":0,"missing":0}"#).unwrap());
+        for wait_ms in [Some(7500), None] {
+            r.record_timing(
+                "hint",
+                "test",
+                Sample {
+                    wait_ms,
+                    first_ms: 550,
+                    total_ms: 1520,
+                },
+            )
+            .unwrap();
+        }
+        assert!(r.record_timing("hint", "test", Sample::default()).is_err());
+        let saved: Report = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+        let t = &saved.tasks[0].timing;
+        assert_eq!((t.count, t.auto, t.wait_ms), (2, 1, 7500));
+        assert_eq!((t.first_ms, t.total_ms, t.max_first_ms), (1100, 3040, 550));
+        assert_eq!(t.last.wait_ms, None);
     }
     #[test]
     fn unknown_model_keeps_partial_total_and_persisted_breakdown() {
