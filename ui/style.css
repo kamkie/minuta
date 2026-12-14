@@ -82,7 +82,12 @@ details input, details select, #question { display:block; width:100%; min-width:
 details select { height:38px }
 #prompts select { width:auto; margin:0 }
 textarea { height:85px; min-height:70px; line-height:1.45; margin:6px 0 12px }
-body.running aside { display:none }
+body:not(.running) #liveName,.running #date,.running #title { display:none }
+#liveName { min-width:0; margin-right:auto; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:19px; color:var(--ink,#10274c) }
+.dark #liveName { color:#ebf5ff }
+#toggleMeetings { padding-inline:6px; flex:none }
+#toggleMeetings[aria-expanded=true] { background:var(--soft) }
+.running .top { margin-bottom:9px }
 body:not(.running) :is(#editPrompts,#toggleMetrics) { display:none }
 #toggleMetrics[aria-pressed=true] { background:var(--soft) }
 body:not(.showMetrics) #live :is(.levels,#liveCost,.stats,.countdown) { display:none }
@@ -90,7 +95,6 @@ body.running:not(.showMetrics) .deck { margin-bottom:16px }
 .countdown { white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
 .countdown:empty { display:none }
 #editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
-.running #title { margin:5px 0 12px; font-size:24px }
 .running main { padding:14px clamp(14px,2vw,34px); max-width:none }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
 .running .deck .row { gap:16px }
@@ -114,6 +118,13 @@ progress { margin:0; min-width:0; flex:1 }
 #panels :is(#qaPanel,#manualPanel)[open] { display:flex; flex-direction:column; overflow:hidden }
 #panels :is(#qaPanel,#manualPanel) header { flex:none }
 #manualPanel #manual { width:100%; flex:1; min-height:0; resize:none; margin:0; padding:12px; background:var(--field) }
+#pickedLive { max-height:50%; overflow:auto; overflow-wrap:anywhere; scrollbar-width:thin; margin-top:10px; padding-right:4px; line-height:1.55 }
+#pickedLive h2 { font-size:14px; margin:6px 0 }
+#pickedLive>div,#text>section>div { padding:8px 12px; margin:8px 0; border-left:3px solid var(--accent); background:var(--soft); border-radius:6px }
+#answer footer { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin-top:10px; color:var(--accent); font-size:12px; font-weight:600 }
+#answer .noteAction { padding:6px 10px; border-radius:7px; color:var(--accent); font-size:12px; background:var(--soft) }
+#answer .noteAction[aria-pressed=true] { color:var(--muted); background:var(--field) }
+#answer .noteAction:hover { text-decoration:underline; text-underline-offset:2px }
 #liveAnswers,#savedAnswers { min-height:0; overflow:auto; overflow-anchor:none; scrollbar-width:thin; overscroll-behavior:contain }
 #liveAnswers { flex:1 }
 #liveAnswers #answer:empty::before { content:"Zadaj pytanie pod transkrypcją. Tutaj zobaczysz odpowiedzi."; color:var(--muted) }
@@ -344,16 +355,16 @@ dialog #analysisSettings .modelChoice {
 .bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
 .pane .row .stats { margin-left:auto; background:var(--soft); border-radius:6px; padding:4px 8px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
 .pane .row .stats:hover { text-decoration:underline }
-#rail { order:-4; z-index:4; flex:0 0 46px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-right:1px solid var(--line); background:var(--field) }
+#rail { order:3; z-index:4; flex:0 0 44px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-left:1px solid var(--line); background:var(--field) }
 #rail button { position:relative; border-radius:9px; padding:8px; width:36px; height:36px; color:var(--muted); background:transparent }
 #rail button:hover,#rail button:is([aria-expanded=true],[aria-pressed=true]) { background:var(--soft); color:var(--accent) }
-#rail button[aria-expanded=true]::before { content:""; position:absolute; left:-5px; width:3px; height:22px; background:var(--accent); border-radius:3px }
-#rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; left:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
+#rail button[aria-expanded=true]::before { content:""; position:absolute; right:-4px; width:3px; height:22px; background:var(--accent); border-radius:3px }
+#rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; right:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
 #rail hr { width:24px; border:0; border-top:1px solid var(--line) }
 body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { display:none }
-#splitter { order:-2; display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
+#splitter { order:1; display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
 #splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
-#dock { order:-3; display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
+#dock { order:2; display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
 #panels header h2 { flex:1; color:inherit; font-size:15px; font-weight:650; margin:0 }
 #panels { flex:1; min-height:0; display:flex; flex-direction:column; overflow:auto; scrollbar-width:thin }
 #panels dialog { position:static; flex:var(--weight,100) 0 164px; min-height:0; width:100%; height:auto; margin:0; padding:0 14px 14px; scroll-padding-top:50px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
@@ -371,13 +382,14 @@ body:has(#dock:not([hidden]) dialog[open]) #splitter { display:block }
 #settings[aria-expanded=true],body:has(#dock:not([hidden]) #audioPanel[open]) #sound { background:var(--soft) }
 body:has(#dock:not([hidden]) dialog[open]) main { padding-inline:14px }
 main { container-type:inline-size }
-@media(max-width:1020px){
-  body:has(#dock:not([hidden]) dialog[open]) aside { display:none }
-}
 @media(min-width:1021px) and (max-width:1220px){
   body:has(#dock:not([hidden]) dialog[open]) aside { width:188px; padding-inline:12px }
 }
 @container (max-width:680px){
+  #liveName { font-size:15px }
+  #toggleMeetings { margin-right:auto }
+  .running #toggleMeetings { margin-right:0 }
+  .running .top #sound { display:none }
   .top #date { display:none }
   .top button { padding-inline:6px }
   .top { gap:3px; justify-content:flex-end }
@@ -438,7 +450,6 @@ main { container-type:inline-size }
     .panes { min-height:282px; flex-basis:282px }
   }
   .running main { padding-block:6px }
-  .running #title { font-size:20px; margin:0 0 5px }
   .running .deck { padding-block:5px }
   .running .levels,.running .bill { margin-block:6px }
   .running .bill { padding-block:6px }

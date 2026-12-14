@@ -22,6 +22,7 @@ function button(title,fn,cls=''){
 }
 const panelHistory=[];
 function rememberPanel(panel){
+  if(panel.id==='picker')rememberPanel($('modelsPanel'));
   const i=panelHistory.indexOf(panel);
   if(i>=0)panelHistory.splice(i,1);
   panelHistory.push(panel);
@@ -31,7 +32,11 @@ function openPanel(id){
   const panel=$(id);
   $('dock').hidden=false;
   if(id==='modelsPanel')$('picker').close();
-  if(!panel.open)panel.show();
+  if(!panel.open){
+    const open=panelHistory.filter(p=>p.open && p.id!=='picker');
+    if(open.length>=2)closePanel(open[0]);
+    panel.show();
+  }
   rememberPanel(panel);
   panel.scrollIntoView({block:'nearest'});
 }
@@ -41,6 +46,14 @@ function closePanel(panel){
   if(panel.id==='modelsPanel')$('picker').close();
   panel.close();
   if(!$('panels').querySelector('dialog[open]'))$('dock').hidden=true;
+}
+function hideIfVisible(id){
+  if(!$(id).open || !$(id).offsetHeight)return false;
+  closePanel($(id));
+  return true;
+}
+function togglePanel(id){
+  if(!hideIfVisible(id))openPanel(id);
 }
 function clearKeyFields(){
   $('keyForms').querySelectorAll('input').forEach(input=>input.value='');
@@ -96,6 +109,7 @@ function bindPanels(){
   const tools=$('rail').querySelectorAll('[data-panel]');
   function sync(){
     syncDividers();
+    syncMeetings();
     $('settings').setAttribute('aria-expanded',String(!dock.hidden));
     for(const tool of tools){
       tool.setAttribute('aria-expanded',String(!dock.hidden && $(tool.dataset.panel).open &&
@@ -143,7 +157,7 @@ function bindPanels(){
   let preferred=Number(localStorage.getItem('panelWidth'));
   function resize(value){
     const max=Math.max(326,Math.min(700,Math.floor(innerWidth*.46),innerWidth-430));
-    const width=Math.round(Math.min(max,Math.max(326,value||innerWidth*.35)));
+    const width=Math.round(Math.min(max,Math.max(326,value||Math.min(460,innerWidth*.32))));
     document.body.style.setProperty('--panel',width+'px');
     bar.setAttribute('aria-valuemin',326);
     bar.setAttribute('aria-valuemax',max);
@@ -161,12 +175,12 @@ function bindPanels(){
   let grabOffset;
   bar.onpointerdown=e=>{
     if(e.button===0){
-      grabOffset=e.clientX-dock.offsetWidth;
+      grabOffset=e.clientX+dock.offsetWidth;
       bar.setPointerCapture(e.pointerId);
     }
   };
   bar.onpointermove=e=>{
-    if(bar.hasPointerCapture(e.pointerId))resize(e.clientX-grabOffset);
+    if(bar.hasPointerCapture(e.pointerId))resize(grabOffset-e.clientX);
   };
   bar.onpointerup=e=>{
     if(bar.hasPointerCapture(e.pointerId))save(Number(bar.getAttribute('aria-valuenow')));
@@ -175,7 +189,7 @@ function bindPanels(){
   bar.onkeydown=e=>{
     if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
     e.preventDefault();
-    save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowRight'?20:-20)));
+    save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
     if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open)return;
@@ -419,15 +433,16 @@ function bindPreferences(){
   };
   document.querySelectorAll('[data-close]').forEach(btn=>btn.onclick=()=>closePanel(btn.closest('dialog')));
   $('diagnostics').onclick=e=>{if(e.target===$('diagnostics')&&e.clientX<$('diagnostics').getBoundingClientRect().left)$('diagnostics').close();};
-  $('modelQuick').onclick=$('configure').onclick=()=>openPanel('modelsPanel');
-  $('languageQuick').onclick=$('manageTerms').onclick=()=>openPanel('termsPanel');
-  $('editPrompts').onclick=()=>openPanel('promptsPanel');
+  $('configure').onclick=()=>openPanel('modelsPanel');
+  $('modelQuick').onclick=()=>togglePanel('modelsPanel');
+  $('languageQuick').onclick=$('manageTerms').onclick=()=>togglePanel('termsPanel');
+  $('editPrompts').onclick=()=>togglePanel('promptsPanel');
   $('toKeys').onclick=()=>openPanel('keysPanel');
   $('keyAccount').onchange=keyForms;
   $('account').onchange=()=>{$('keyAccount').value=$('account').value||'personal';$('keyMessage').textContent='';keyForms();loadProfile();};
   $('keyAccount').value=$('account').value||'personal';keyForms();
-  for(const id of ['sourceQuick','reloadAudio'])action(id,openAudio);
-  action('sound',()=>{
+  action('reloadAudio',openAudio);
+  for(const id of ['sound','sourceQuick'])action(id,()=>{
     if(!$('audioPanel').open)return openAudio();
     if($('dock').hidden || $('panels').classList.contains('zoomQA'))openPanel('audioPanel');
     else closePanel($('audioPanel'));

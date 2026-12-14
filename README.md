@@ -36,15 +36,19 @@ Kliknij model podpowiedzi lub podsumowań, aby otworzyć katalog. Każde pole ma
 
 Przy włączonej analizie Minuta pobiera w tle katalogi modeli tekstowych z API dostawców skonfigurowanych dla aktywnego profilu. Robi to po uruchomieniu, pierwszym wyborze profilu, zmianie klucza oraz co godzinę poza nagrywaniem. Wyniki są przechowywane oddzielnie dla każdego profilu i dostawcy. Jeśli odczyt się nie uda, widać błąd i datę ostatniej zachowanej listy. Przycisk **Odśwież** pozwala ponowić pobieranie. Lista nie gwarantuje uprawnień do generowania. Pobranie katalogu nie wysyła dźwięku ani treści spotkania.
 
-Pionowy pasek ikon po lewej otwiera niezależne panele obok rozmowy. Najedź na ikonę, żeby zobaczyć jej nazwę. Możesz trzymać kilka paneli otwartych jednocześnie. Esc zamyka ostatnio używany panel. **Ustawienia** chowają lub przywracają całą kolumnę. Podczas nagrywania ikona ołówka otwiera **Moje notatki**. Ikony żarówki i listy zmieniają widoczność podpowiedzi i ustaleń. Częstotliwość analizy wybierasz w **Promptach**, w tym tryb **Na żądanie**.
+Pionowy pasek ikon po prawej otwiera panele obok rozmowy. Ponowne kliknięcie ikony zamyka jej panel. Jednocześnie możesz otworzyć dwa panele. Trzeci zastępuje najdawniej używany. Esc zamyka ostatnio używany panel. **Ustawienia** chowają lub przywracają całą kolumnę. Przy rozpoczęciu nagrywania lista spotkań po lewej zwija się. Przycisk w lewym górnym rogu ją przywraca.
 
-Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Prawa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
+Podczas nagrywania ikona ołówka otwiera **Moje notatki**. Ikony żarówki i listy zmieniają widoczność podpowiedzi i ustaleń. Częstotliwość analizy wybierasz w **Promptach**, w tym tryb **Na żądanie**.
+
+Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Lewa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
 
 W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Domyślne odstępy między początkami wywołań to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania. Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wypowiedziach zwiększa liczbę wywołań. Przycisk **Podpowiedz** omija odliczanie. Dla OpenAI Minuta pokazuje [kolejne fragmenty odpowiedzi](https://developers.openai.com/api/docs/guides/streaming-responses) na pytania i podpowiedzi. Przy podpowiedziach [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) korzysta z ustawienia `reasoning.effort=none`.
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
 ## Pytania i powrót do spotkania
+
+Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Pytanie oraz zdjęcie pozostaną poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. **Usuń z notatki** zachowuje odpowiedź w historii. Obie czynności działają lokalnie.
 
 Wpisz pytanie pod transkrypcją. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. **Powiększ** daje im całą wysokość kolumny.
 

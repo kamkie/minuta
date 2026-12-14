@@ -8,6 +8,24 @@ const stamp = id => id.slice(6,8)+'.'+id.slice(4,6)+'.'+id.slice(0,4)+' · '+id.
 let active = null, recording = false, paused = false, locked = false;
 let meetings = [], doc = null, interval, polling = false;
 const peaks = Array(92).fill(0);
+let showMeetings=true, showDuringRecording=false;
+function syncMeetings(){
+  const narrow=innerWidth<=1020 && !$('dock').hidden;
+  const visible=!narrow && (recording?showDuringRecording:showMeetings);
+  $('meetings').hidden=!visible;
+  $('toggleMeetings').setAttribute('aria-expanded',String(visible));
+  $('toggleMeetings').title=visible?'Zwiń listę spotkań':'Pokaż listę spotkań';
+}
+$('toggleMeetings').onclick=()=>{
+  const visible=$('meetings').hidden;
+  if(visible && innerWidth<=1020 && !$('dock').hidden){
+    $('dock').hidden=true;
+    clearKeyFields();
+  }
+  if(recording)showDuringRecording=visible;else showMeetings=visible;
+  syncMeetings();
+};
+window.addEventListener('resize',syncMeetings);
 
 function warn(message) {
   $('alert').textContent = String(message);
@@ -26,6 +44,7 @@ function controls() {
   $('setup').hidden = recording;
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
+  syncMeetings();
   for(const id of ['account','stt','teams','context','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel','resume']) $(id).disabled = locked;
@@ -134,6 +153,7 @@ function display(data, full=false) {
   const manual = meetings.find(m=>m.id===active)?.manual;
   if (manual) { add('h2','Moje notatki'); add('div',manual); }
   appendSummary(text,data.summary);
+  displaySelected(line(text,'section',''),data.questions||[]);
   if (!data.transcript) add('p','Brak transkrypcji. Nagranie znajdziesz w plikach spotkania.');
   else if (!data.summary) add('p','Brak podsumowania. Otwórz transkrypcję.');
   else add('p','Podsumowanie AI · Minuta.md');
@@ -240,7 +260,7 @@ function request(mode,question='',wait_ms=null,image=null){
     }
     showAnswer(partial);
   };
-  const work=invoke('assist',{id,request:req,onDelta}).then(async answer=>{
+  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index})=>{
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
@@ -250,6 +270,7 @@ function request(mode,question='',wait_ms=null,image=null){
     if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
     showAnswer(answer);
+    if(asking && !after)finishLiveQuestion(box,question_index,answer);
     button.classList.remove('busy');
     failed.delete(mode);
     try {
@@ -351,6 +372,9 @@ async function startMeeting(resume=null){
       teams:$('teams').checked,ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
+  showDuringRecording=false;
+  $('liveName').textContent=old?.title||$('title').value.trim()||'Nowe spotkanie';
+  $('liveName').title=$('liveName').textContent;
   resetQuestions();
   $('studio').hidden=false;
   $('result').hidden=true;
@@ -567,6 +591,7 @@ function showBill(){
   $('costPanel').scrollTop=scroll;
 }
 for(const id of ['liveCost','savedCost','hintStats','summaryStats'])action(id,()=>{
+  if(billDetails && !id.endsWith('Stats') && hideIfVisible('costPanel'))return;
   billDetails=true;
   $('periodLabel').hidden=true;
   showBill();
@@ -578,6 +603,7 @@ for(const id of ['liveCost','savedCost','hintStats','summaryStats'])action(id,()
   }
 });
 action('spending',async()=>{
+  if(!billDetails && hideIfVisible('costPanel'))return;
   const history=await invoke('spending');
   const period=$('period');
   billDetails=false;

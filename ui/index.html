@@ -30,7 +30,7 @@
     <button id="toolAudio" data-panel="audioPanel" aria-label="Dźwięk"><svg><use href="#mic"/></svg></button>
     <button id="toolKeys" data-panel="keysPanel" aria-label="Klucze API"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg></button>
   </div>
-  <aside>
+  <aside id="meetings">
     <header><span><svg><use href="#wave"/></svg></span>Minuta</header>
     <button id="new"><b>＋</b> Nowe spotkanie</button>
     <button id="testTeams" class="quiet"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>Test Teams</button>
@@ -41,7 +41,9 @@
   </aside>
   <main>
     <div class="row top">
+      <button class="quiet" id="toggleMeetings" aria-controls="meetings" aria-expanded="true" aria-label="Lista spotkań" title="Zwiń listę spotkań"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16M5 8h1m-1 4h1"/></svg></button>
       <span id="date"></span>
+      <strong id="liveName"></strong>
       <button class="quiet" id="toggleMetrics" aria-label="Metryki" title="Pokaż lub ukryj koszty, czasy i poziomy dźwięku"><svg viewBox="0 0 24 24"><path d="M4 20V4m0 16h16M8 16v-5m5 5V6m5 10V9"/></svg><span>Metryki</span></button>
       <button class="quiet" id="editPrompts">Prompty</button>
       <button class="quiet" id="sound"><svg><use href="#mic"/></svg>Dźwięk <b id="sourceCount"></b></button>
@@ -128,6 +130,7 @@
   <dialog id="manualPanel" aria-labelledby="manualTitle">
     <header><h2 id="manualTitle">Moje notatki</h2><button aria-label="Zamknij notatki" data-close>×</button></header>
     <textarea id="manual" aria-label="Moje notatki" placeholder="Notatki zapiszą się lokalnie razem ze spotkaniem."></textarea>
+    <div id="pickedLive" hidden></div>
   </dialog>
   <dialog id="qaPanel" aria-labelledby="qaTitle">
     <header><h2 id="qaTitle">Pytania</h2><button id="expandQA" class="quiet" title="Powiększ panel odpowiedzi">Powiększ</button><button aria-label="Zamknij pytania" data-close>×</button></header>

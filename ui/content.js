@@ -91,6 +91,50 @@ function scrollQuestions(){
 }
 
 let attachment=null, photoRevision=0, preparing=false, replyTo=null;
+let liveQuestions=[];
+function displaySelected(parent,items){
+  const selected=items.filter(item=>item?.in_note && item.answer);
+  parent.hidden=!selected.length;
+  parent.replaceChildren();
+  if(!selected.length)return;
+  line(parent,'h2','Wybrane odpowiedzi');
+  for(const item of selected)appendSummary(line(parent,'div',''),item.answer);
+}
+function noteAction(card,item,index){
+  if(!item.answer?.trim())return;
+  const id=active;
+  const footer=line(card,'footer','');
+  const status=line(footer,'span','✓ W notatce');
+  status.setAttribute('role','status');
+  const toggle=button('',async()=>{
+    if(locked || id!==active)return;
+    toggle.disabled=true;
+    const selected=!item.in_note;
+    try {
+      await serial(async()=>{
+        await invoke('set_answer_in_note',{id,index,selected});
+        item.in_note=selected;
+        paint();
+        if(recording)displaySelected($('pickedLive'),liveQuestions);
+      });
+    }catch(error){warn(error);}
+    finally{toggle.disabled=false;}
+  },'quiet noteAction');
+  footer.append(toggle);
+  function paint(){
+    status.hidden=!item.in_note;
+    toggle.textContent=item.in_note?'Usuń z notatki':'Dodaj do notatki';
+    toggle.title=item.in_note?'Zachowaj odpowiedź tylko w pytaniach':'Dodaj treść odpowiedzi do notatki i Minuta.md';
+    toggle.setAttribute('aria-pressed',String(!!item.in_note));
+  }
+  paint();
+}
+function finishLiveQuestion(box,index,answer){
+  if(!Number.isInteger(index) || !recording || !box.isConnected)return;
+  const item={answer,in_note:false};
+  liveQuestions[index]=item;
+  noteAction(box.parentElement,item,index);
+}
 function archivedQuestions(){
   return !!active && !$('result').hidden && !$('savedQA').hidden;
 }
@@ -101,6 +145,8 @@ function selectReply(index){
   ref.textContent=index==null?'':'×  Dopytujesz o: '+doc.questions[index].question;
 }
 function resetQuestions(){
+  liveQuestions=[];
+  displaySelected($('pickedLive'),liveQuestions);
   selectReply(null);
   clearPhoto();
   $('question').value='';
@@ -146,13 +192,18 @@ function renderQuestions(items,archived){
     }
     line(card,'strong',item.question);
     const response=line(card,'div','');response.className='reply';
-    if(item.answer)appendSummary(response,item.answer);
+    if(item.answer){
+      appendSummary(response,item.answer);
+      noteAction(card,item,index);
+    }
     else line(response,'small','Brak zapisanej odpowiedzi.');
     history.append(card);
   }
   history.parentElement.follow=true;
   scrollQuestions();
   if(!archived){
+    liveQuestions=items.slice();
+    displaySelected($('pickedLive'),liveQuestions);
     $('historyQA').hidden=!items.length;
     $('historyQA').textContent='Pytania · '+items.length;
   }
@@ -219,7 +270,7 @@ function bindQuestions(){
     form.classList.remove('dragging');
     preparePhoto(e.dataTransfer.files[0]);
   };
-  $('historyQA').onclick=()=>openPanel('qaPanel');
+  $('historyQA').onclick=()=>togglePanel('qaPanel');
   $('expandQA').onclick=()=>zoomQA(!$('panels').classList.contains('zoomQA'));
 }
 function zoomQA(enable){
