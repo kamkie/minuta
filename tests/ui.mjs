@@ -1141,6 +1141,28 @@ try {
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.deepEqual(await noteCalls(),['summary','final','final']);
+  await page.evaluate(()=>{
+    localStorage.clear();
+    localStorage.setItem('account','work');
+    localStorage.setItem('languages','pl, de');
+    localStorage.setItem('keywords','LegacyTerm');
+    localStorage.setItem('model.work.questionModel','whisper');
+  });
+  await page.reload();
+  await el('languageQuick').click();
+  assert.notEqual(await el('questionModel').getAttribute('value'),'whisper');
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
+  await el('importTerms').click();
+  assert(await el('importTerms').isHidden());
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),['LegacyTerm']);
+  assert(await page.evaluate(()=>settings().languages.includes('de')));
+  await page.evaluate(()=>{
+    const account=document.getElementById('account');
+    account.value='personal';
+    account.dispatchEvent(new Event('change'));
+  });
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
+  assert(await el('importTerms').isHidden());
   assert.deepEqual(failures,[]);
   console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

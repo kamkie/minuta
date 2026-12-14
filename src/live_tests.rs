@@ -40,7 +40,7 @@ async fn reconnect_retries_transient_failures_but_stops_on_auth_or_shutdown() {
     delay = Duration::from_secs(8);
     drop(shutdown);
     let canceled = reconnect(
-        || std::future::pending::<LaneResult<()>>(),
+        std::future::pending::<LaneResult<()>>,
         &mut stop,
         &feed,
         1,
