@@ -358,7 +358,7 @@ dialog #analysisSettings .modelChoice {
 #rail { order:3; z-index:4; flex:0 0 44px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-left:1px solid var(--line); background:var(--field) }
 #rail button { position:relative; border-radius:9px; padding:8px; width:36px; height:36px; color:var(--muted); background:transparent }
 #rail button:hover,#rail button:is([aria-expanded=true],[aria-pressed=true]) { background:var(--soft); color:var(--accent) }
-#rail button[aria-expanded=true]::before { content:""; position:absolute; right:-4px; width:3px; height:22px; background:var(--accent); border-radius:3px }
+#rail button[aria-expanded=true]::before { content:""; position:absolute; right:-3px; width:3px; height:22px; background:var(--accent); border-radius:3px }
 #rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; right:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
 #rail hr { width:24px; border:0; border-top:1px solid var(--line) }
 body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { display:none }

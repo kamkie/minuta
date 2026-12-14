@@ -251,6 +251,16 @@ try {
   assert.match(await el('speaker').innerText(),/Ewa/);
   await el('sound').click();
   await page.locator('#microphones input[value=mic2]').check();
+  for(const [width,height] of [[2508,1416],[1100,820],[760,600]]){
+    await page.setViewportSize({width,height});
+    const overflow=await page.evaluate(()=>{
+      const root=document.scrollingElement;
+      return [root.scrollWidth-root.clientWidth,root.scrollHeight-root.clientHeight];
+    });
+    assert.deepEqual(overflow,[0,0],`Audio panel at ${width}×${height} overflows by ${overflow} px`);
+    if(width===1100)await page.screenshot({path:'target/audio-live.png'});
+  }
+  await page.setViewportSize({width:1100,height:820});
   await el('applyAudio').click();
   assert.match(await el('suggestions').innerText(),/Dodać do słownika/);
   await page.screenshot({path:'target/suggestion.png'});
