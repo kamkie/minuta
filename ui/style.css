@@ -12,7 +12,7 @@ button:disabled { opacity:.58; cursor:default }
 :focus-visible { outline:3px solid #00b8dc; outline-offset:2px }
 aside { width:clamp(194px,26vw,254px); flex:none; background:#e8f1ff; border-right:1px solid var(--line); display:flex; flex-direction:column; padding:28px 16px 18px }
 header { font-size:23px; font-weight:700; letter-spacing:-1px; gap:10px; padding-left:6px; margin-bottom:30px }
-header span { display:grid; place-items:center; border-radius:10px; width:34px; height:34px; background:var(--accent); color:#4af5f1 }
+aside header span { display:grid; place-items:center; border-radius:10px; width:34px; height:34px; background:var(--accent); color:#4af5f1 }
 header svg { width:24px; height:24px; stroke-width:2.4 }
 #new b { font-size:20px; line-height:1 }
 #new { padding-inline:5px }
@@ -88,12 +88,16 @@ body:not(.running) #liveName,.running #date,.running #title { display:none }
 #toggleMeetings { padding-inline:6px; flex:none }
 #toggleMeetings[aria-expanded=true] { background:var(--soft) }
 .running .top { margin-bottom:9px }
-body:not(.running) :is(#editPrompts,#toggleMetrics) { display:none }
+body:not(.running) :is(#editPrompts,#toggleMetrics,#historyQA) { display:none }
+#historyQA,#confirmTitle { background:var(--primary); color:var(--cta); border-radius:8px }
+#historyQA[aria-expanded=true] { color:var(--accent); background:var(--soft) }
+#historyQA svg { width:16px; height:16px }
 #toggleMetrics[aria-pressed=true] { background:var(--soft) }
 body:not(.showMetrics) #live :is(.levels,#liveCost,.stats,.countdown) { display:none }
 body.running:not(.showMetrics) .deck { margin-bottom:16px }
-.countdown { white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
-.countdown:empty { display:none }
+.countdown { flex:none; width:51px; text-align:center; white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+.right .row button:is(#hintNow,#summaryNow) { position:relative; padding-left:20px; flex:none }
+.right .row .busy::before { position:absolute; left:1px; margin:0; width:9px; height:9px }
 #editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
 .running main { padding:14px clamp(14px,2vw,34px); max-width:none }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
@@ -127,7 +131,9 @@ progress { margin:0; min-width:0; flex:1 }
 #answer .noteAction:hover { text-decoration:underline; text-underline-offset:2px }
 #liveAnswers,#savedAnswers { min-height:0; overflow:auto; overflow-anchor:none; scrollbar-width:thin; overscroll-behavior:contain }
 #liveAnswers { flex:1 }
-#liveAnswers #answer:empty::before { content:"Zadaj pytanie pod transkrypcją. Tutaj zobaczysz odpowiedzi."; color:var(--muted) }
+#liveAnswers #answer:empty::before { content:"O co chcesz zapytać? Możesz też wkleić zrzut ekranu."; color:var(--muted) }
+#qaCount { color:var(--accent); font-size:12px; vertical-align:middle }
+#qaCount:not(:empty) { padding:2px 6px; border-radius:6px; background:var(--soft) }
 #panels #expandQA { color:var(--accent); background:var(--soft); padding:6px 9px; font-size:12px }
 #answer { overflow-wrap:anywhere; line-height:1.55 }
 #answer section { padding:0 2px 18px }
@@ -158,22 +164,31 @@ progress { margin:0; min-width:0; flex:1 }
 #follow { white-space:nowrap; margin-left:auto }
 .pane .row:has(#follow:not([hidden])) #speaker { display:none }
 #hint { font-weight:550; font-size:16px }
-#questionForm { gap:7px; align-items:stretch }
-#questionForm button { flex:none }
-#questionForm #question { flex:1; width:0 }
+#liveComposer { flex:none; border-top:1px solid var(--line); padding-top:10px }
+#questionForm { display:flex; flex-direction:column; gap:5px; background:var(--field); border-radius:12px; padding:8px; margin:0; border:1px solid color-mix(in srgb,var(--accent) 42%,var(--line)) }
+#questionForm:focus-within { border-color:var(--accent) }
+#questionForm .row { justify-content:flex-start; gap:4px; flex-wrap:nowrap }
+#questionForm button { flex:none; font-size:13px; border-radius:8px; padding:7px 9px; height:34px }
+#questionForm button svg { width:16px; height:16px }
+#questionForm #question { width:100%; min-height:42px; height:44px; margin:0; padding:1px 3px; background:transparent; resize:none; border:none; border-radius:4px; cursor:text }
+#question:focus { outline:none }
+#questionForm:has(#question:focus-visible) { box-shadow:0 0 0 1px var(--accent) }
+#question::placeholder,#askPrompt::placeholder { color:var(--muted) }
+#askInstructions { color:var(--muted); font-size:12px }
+#askInstructions #askPrompt { display:block; min-height:54px; height:64px; padding:7px; margin:5px 0 0; border-radius:7px; resize:none; background:var(--surface); color:inherit; font-size:13px; font-weight:400 }
+#editAskPrompt { gap:5px; color:var(--muted) }
+#editAskPrompt[aria-expanded=true],#editAskPrompt.hasPrompt { background:var(--soft); color:var(--accent) }
+#panels #qaPanel { flex-basis:256px }
+#panels #qaPanel:has(#askInstructions:not([hidden])) { flex-basis:336px }
 #questionForm.dragging { outline:2px dashed var(--accent); outline-offset:3px; border-radius:9px }
-#attach,#historyQA,#photo { background:var(--soft); color:var(--accent); padding:6px 10px; white-space:nowrap }
-#photo { padding:3px 6px; gap:4px }
+#attach,#photo { color:var(--accent) }
+#questionForm #photo { background:var(--soft); padding:3px 6px; gap:4px }
 #questionForm #thumb { height:28px; width:36px; margin:0 }
-#ask { min-width:90px; padding-inline:10px }
-#ask.busy { opacity:1; gap:4px; cursor:progress }
+#ask { min-width:92px; margin-left:auto; gap:6px }
+#ask.busy { opacity:1; flex-direction:row-reverse; cursor:progress }
+#ask.busy svg { display:none }
 #ask.busy::before { width:10px; height:10px; border-color:currentColor; border-top-color:transparent; margin:0 }
-@container (max-width:520px) {
-  #questionForm { gap:4px }
-  #attach,#historyQA,#ask { padding-inline:6px; font-size:12px; min-width:0 }
-}
 form { display:flex; gap:10px; margin-top:14px }
-#question { margin:0; background:white }
 #setup { display:flex; flex-direction:column }
 #setup p { margin:0; order:4 }
 #setup details { margin-bottom:0 }
@@ -255,8 +270,13 @@ dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; 
 #learning button:hover { text-decoration:underline }
 #learning .addTerm,#learning .undo { background:var(--soft); color:var(--accent) }
 #speaker { font-size:12px; color:var(--muted);max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
-.no-ai .right,.no-ai #editPrompts,.no-ai #liveComposer,.no-ai #qaPanel { display:none }
-#savedQA #historyQA { display:none }
+.no-ai .right,.no-ai #editPrompts,.no-ai #historyQA,.no-ai #qaPanel { display:none }
+#name { min-width:0 }
+#titleForm { flex-direction:column; padding:14px; gap:9px; margin:16px 0; background:var(--surface); border-radius:14px; border:1px solid var(--line) }
+#titleForm label { font-weight:650 }
+#saveTitle { min-width:0; flex:1; padding:10px; font-size:16px; font-weight:600; background:var(--field); border:1px solid var(--line); border-radius:8px; cursor:text }
+#titleStatus { margin:0 auto 0 0 }
+#titleForm button { padding:8px 11px; font-size:13px }
 #savedComposer { background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px }
 #savedAnswers { max-height:max(210px,calc(100dvh - 446px)); margin-bottom:8px; scrollbar-width:auto }
 .resultActions { gap:8px; flex-wrap:wrap }
@@ -352,7 +372,7 @@ dialog #analysisSettings .modelChoice {
 .bill::after { content:"›"; color:var(--accent); font-weight:700 }
 .bill span b,#costContent span b { color:var(--accent); white-space:nowrap; font-size:13px }
 .bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
-.pane .row .stats { margin-left:auto; background:var(--soft); border-radius:6px; padding:4px 8px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
+.pane .row .stats { margin-left:auto; flex:none; width:61px; background:var(--soft); border-radius:6px; padding:4px 3px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
 .pane .row .stats:hover { text-decoration:underline }
 #rail { order:3; z-index:4; flex:0 0 44px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-left:1px solid var(--line); background:var(--field) }
 #rail button { position:relative; border-radius:9px; padding:8px; width:36px; height:36px; color:var(--muted); background:transparent }
@@ -454,4 +474,33 @@ main { container-type:inline-size }
   .running .bill { padding-block:6px }
   .running .pane { padding:8px 12px }
   .running form { margin-top:8px }
+}
+@container (max-width:850px){
+  .running .top { gap:4px }
+  .running .top button { padding-inline:6px }
+  .right .row { gap:3px }
+}
+@container (max-width:550px){
+  .running .top #settings { font-size:0; gap:0 }
+  .running .top #historyQA svg { display:none }
+}
+@container (max-width:430px){
+  .running .top #editPrompts { display:none }
+  .running .top { gap:2px }
+}
+@container (max-width:360px) {
+  #questionForm button { padding-inline:6px; font-size:12px }
+  #questionForm #ask { min-width:80px }
+}
+
+/* Use the existing panel padding for the hit area. Keep text width stable on overflow. */
+#scroll,#hint,#summary,#liveAnswers,#pickedLive { margin-right:-9px; padding-right:2px; scrollbar-gutter:stable }
+@supports selector(::-webkit-scrollbar) {
+  :is(#scroll,#hint,#summary,#liveAnswers,#pickedLive,#savedAnswers,#panels,#catalog),#panels dialog { scrollbar-width:auto }
+  ::-webkit-scrollbar { width:9px; height:9px }
+  ::-webkit-scrollbar-track,::-webkit-scrollbar-corner { background:transparent }
+  ::-webkit-scrollbar-button { display:none; width:0; height:0 }
+  ::-webkit-scrollbar-thumb { background:color-mix(in srgb,var(--muted) 55%,transparent); border:3px solid transparent; background-clip:padding-box; border-radius:20px; min-height:24px }
+  :hover::-webkit-scrollbar-thumb { background-color:color-mix(in srgb,var(--accent) 72%,transparent) }
+  ::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active { background-color:var(--accent); border-width:1px }
 }

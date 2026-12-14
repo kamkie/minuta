@@ -50,6 +50,8 @@ function controls() {
   for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','theme','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
+  for(const id of ['rename','saveTitle','cancelTitle','suggestTitle'])$(id).disabled=locked;
+  $('confirmTitle').disabled=locked || !$('saveTitle').value.trim();
   for (const item of $('list').children) item.disabled = locked || recording;
   $('pause').textContent = paused ? 'Wznów' : 'Wstrzymaj';
   $('state').textContent = paused ? 'Wstrzymano' : recording ? 'Nagrywanie' : 'Gotowe do nagrania';
@@ -107,6 +109,7 @@ async function refresh() {
     item.onclick = () => serial(async () => {
       warn('');
       const data = await invoke('open_meeting', {id:m.id});
+      suggestedTitle='';
       active = m.id;
       showResult();
       display(data);
@@ -115,7 +118,65 @@ async function refresh() {
   }
   controls();
 }
+let suggestedTitle='',titleChoices=[];
+function closeTitleEditor(){
+  $('titleForm').hidden=true;
+  $('resultTitle').hidden=false;
+}
+function titleSuggestions(data){
+  const choices=[suggestedTitle];
+  for(const line of data.summary.split('\n')){
+    const text=line.trim().replace(/^[-•*+\d. )]+/,'').replace(/[*_`]/g,'').trim();
+    if(!text.startsWith('#') && text.length>=8 && text.length<=90 && !/[<>|]/.test(text)){
+      choices.push(text.replace(/[.]$/,''));
+    }
+    if(choices.length>=4)break;
+  }
+  return [...new Set(choices.filter(Boolean))];
+}
+function editTitle(){
+  const current=$('name').textContent;
+  titleChoices=titleSuggestions(doc);
+  $('saveTitle').value=current;
+  $('suggestTitle').hidden=!titleChoices.some(s=>s!==current);
+  $('titleStatus').textContent=current===suggestedTitle?'Tytuł z podsumowania':'Spotkanie zapisane';
+  $('resultTitle').hidden=true;
+  $('titleForm').hidden=false;
+  $('confirmTitle').disabled=locked || !current;
+  document.querySelector('main').scrollTop=0;
+  if(!locked)$('saveTitle').select();
+}
+async function saveTitle(title){
+  if(title!==$('name').textContent){
+    await invoke('rename_meeting',{id:active,title});
+    $('name').textContent=title;
+    await refresh();
+  }
+}
+$('rename').onclick=editTitle;
+$('cancelTitle').onclick=closeTitleEditor;
+$('saveTitle').oninput=()=>$('confirmTitle').disabled=locked || !$('saveTitle').value.trim();
+$('saveTitle').onkeydown=e=>{
+  if(e.key==='Escape'){e.preventDefault();closeTitleEditor();}
+};
+$('suggestTitle').onclick=()=>{
+  const field=$('saveTitle');
+  field.value=titleChoices[(titleChoices.indexOf(field.value)+1)%titleChoices.length];
+  $('titleStatus').textContent='Propozycja z podsumowania';
+  $('confirmTitle').disabled=false;
+  field.select();
+};
+$('titleForm').onsubmit=e=>{
+  e.preventDefault();
+  const title=$('saveTitle').value.trim();
+  if(!title || locked)return;
+  serial(async()=>{
+    await saveTitle(title);
+    closeTitleEditor();
+  }).catch(warn);
+};
 function showResult() {
+  closeTitleEditor();
   resetQuestions();
   document.querySelector('main').scrollTop=0;
   $('savedCost').hidden=true;
@@ -178,7 +239,7 @@ const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0, sessionStart=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['account','stt','delay','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
@@ -239,7 +300,7 @@ function request(mode,question='',wait_ms=null,image=null){
   const button=$(mode==='ask'?'ask':mode+'Now');
   const id=active;
   const req={mode, account:$('account').value, model:$(mode==='summary'?'writer':'brain').value,
-    prompt:mode==='ask'?'':$(mode+'Prompt').value,previous:after?'':summary,question};
+    prompt:$(mode+'Prompt').value,previous:after?'':summary,question};
   if(after){
     req.after=true;
     req.reply_to=replyTo;
@@ -287,13 +348,16 @@ function request(mode,question='',wait_ms=null,image=null){
     }
     showAnswer(partial);
   };
-  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index})=>{
+  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title})=>{
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
-    if(mode==='summary')summary=answer;
+    if(mode==='summary'){
+      summary=answer;
+      if(suggested_title)suggestedTitle=suggested_title;
+    }
     if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
     if(mode==='hint' && echoes.includes(hintKey(answer))){
@@ -411,10 +475,10 @@ async function startMeeting(resume=null){
   $('studio').hidden=false;
   $('result').hidden=true;
   $('liveCost').hidden=true;
-  transcript=summary=lastError=lastQA=lastHint='';
+  transcript=summary=lastError=lastQA=lastHint=suggestedTitle='';
   clearPhoto();
   $('preview').turn=null;
-  $('follow').hidden=$('historyQA').hidden=true;
+  $('follow').hidden=true;
   failed.clear();
   elapsed=0;
   sessionStart=performance.now();
@@ -485,6 +549,11 @@ action('stop',()=>serial(async()=>{
   }
   data=await invoke('open_meeting',{id:active});
   display(data);
+  if(!failure && !$('title').value.trim() && suggestedTitle){
+    try {await saveTitle(suggestedTitle);}
+    catch(e){failure=String(e);}
+  }
+  editTitle();
   if(failure) warn(failure);
 }));
 action('new',()=>serial(fresh));

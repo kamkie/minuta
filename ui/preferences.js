@@ -125,6 +125,10 @@ function bindPanels(){
     syncDividers();
     syncMeetings();
     $('settings').setAttribute('aria-expanded',String(!dock.hidden));
+    const questions=!dock.hidden && $('qaPanel').open;
+    $('historyQA').setAttribute('aria-expanded',String(questions));
+    $('historyQA').title=questions?'Schowaj pytania':'Zapytaj o to spotkanie';
+    $('historyQA').querySelector('span').textContent=questions?'Schowaj pytania':'Zapytaj';
     for(const tool of tools){
       tool.setAttribute('aria-expanded',String(!dock.hidden && $(tool.dataset.panel).open &&
         (!panels.classList.contains('zoomQA') || tool.dataset.panel==='qaPanel')));

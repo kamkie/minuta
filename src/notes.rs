@@ -51,6 +51,21 @@ fn validate_jpeg(data: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn take_title(summary: &mut String) -> Option<String> {
+    let (first, rest) = summary.trim_start().split_once('\n')?;
+    let title = first.trim().strip_prefix("TITLE:")?.trim();
+    if title.is_empty()
+        || title.chars().any(char::is_control)
+        || title.chars().count() > 100
+        || rest.trim().is_empty()
+    {
+        return None;
+    }
+    let title = title.to_owned();
+    *summary = rest.trim_start().to_owned();
+    Some(title)
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -95,7 +110,9 @@ fn request_body(
         "summary" => format!(
             "Zaktualizuj poprzednie podsumowanie i zwróć całość w zwięzłym Markdown \
             w głównym języku rozmowy. Uwzględnij decyzje, zadania z podanymi osobami i terminami \
-            oraz otwarte pytania. Zachowaj aktualne ustalenia i uwzględnij późniejsze korekty.\n{}",
+            oraz otwarte pytania. Zachowaj aktualne ustalenia i uwzględnij późniejsze korekty.\n{}\n\
+            Przed podsumowaniem wypisz jeden wiersz TITLE: i po spacji konkretny tytuł spotkania \
+            w języku podsumowania (3–8 słów, zwykły tekst). W następnym wierszu zacznij podsumowanie.",
             prompt.trim()
         ),
         "ask" if !question.trim().is_empty() => {
@@ -120,6 +137,10 @@ fn request_body(
          Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
          materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
     );
+    if mode == "ask" && !prompt.trim().is_empty() {
+        instructions.push('\n');
+        instructions.push_str(prompt.trim());
+    }
     if mode == "ask" && !extra.thread.is_empty() {
         instructions.push_str("\nPole qa_history zawiera wcześniejsze pytania i odpowiedzi, od najstarszej do najnowszej. Dopytanie dotyczy ostatniej z nich. Odróżniaj odpowiedzi asystenta od wypowiedzi uczestników.");
     }
@@ -502,6 +523,31 @@ pub async fn ask(
 mod tests {
     use super::*;
 
+    #[test]
+    fn summary_title_is_separate_from_notes_and_question_instructions() {
+        let mut summary = "\nTITLE: Wdrożenie iOS w piątek\r\n\r\n## Plan\n- Testy".to_string();
+        assert_eq!(
+            take_title(&mut summary).as_deref(),
+            Some("Wdrożenie iOS w piątek")
+        );
+        assert_eq!(summary, "## Plan\n- Testy");
+        for raw in ["## Plan\n- Test", "TITLE: Sam tytuł\n", "TITLE: \n- Test"] {
+            let mut plain = raw.to_owned();
+            assert!(take_title(&mut plain).is_none());
+            assert_eq!(plain, raw);
+        }
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            let request = |mode, prompt| {
+                request_body(model, mode, prompt, "", "Test", "Kiedy?", &Extra::default())
+                    .unwrap()
+                    .to_string()
+            };
+            let ask = request("ask", "Użyj tabeli");
+            assert!(ask.contains("Użyj tabeli") && !ask.contains("TITLE:"));
+            assert!(request("summary", "").contains("TITLE:"));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "Explicit catalog check using the selected Minuta profile"]
     async fn configured_catalog() {
@@ -671,10 +717,11 @@ mod tests {
             assert_eq!(body["model"], "model-x");
             assert_eq!(body["store"], false);
             let instructions = body["instructions"].as_str().unwrap();
-            assert_eq!(instructions.contains("Dopytaj o CI"), mode != "ask");
+            assert!(instructions.contains("Dopytaj o CI"));
             assert!(!instructions.contains("Move to B."));
             let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
             assert_eq!(input["previous"], "Plan A");
+            assert!(!input.to_string().contains("Dopytaj o CI"));
             assert_eq!(input["transcript"], "Move to B.");
             assert_eq!(input["question"] == "Kiedy?", mode == "ask");
         }

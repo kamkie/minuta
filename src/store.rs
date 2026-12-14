@@ -44,6 +44,40 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
     )
 }
 
+pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
+        return Err("Podaj tytuł w jednym wierszu, do 100 znaków.".into());
+    }
+    let mut meeting = read(dir)?;
+    if title == meeting.title {
+        return Ok(());
+    }
+    // Keep any hand edits to the exported note, including its line endings.
+    let path = dir.join("Minuta.md");
+    let updated = match fs::read_to_string(&path) {
+        Ok(markdown) => {
+            let rest = markdown
+                .strip_prefix(&format!("# {}", meeting.title))
+                .filter(|s| s.is_empty() || s.starts_with('\n') || s.starts_with("\r\n"))
+                .ok_or("Nagłówek Minuta.md zmieniono poza aplikacją. Tytuł pozostał bez zmian.")?;
+            Some(format!("# {title}{rest}"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(message(e)),
+    };
+    let old = std::mem::replace(&mut meeting.title, title.to_owned());
+    save(dir, &meeting)?;
+    if let Some(markdown) = updated
+        && let Err(error) = replace(&path, markdown)
+    {
+        meeting.title = old;
+        save(dir, &meeting)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn list(root: &Path) -> Result<Vec<Meeting>> {
     let mut items: Vec<_> = fs::read_dir(root)
         .map_err(message)?
@@ -319,6 +353,22 @@ mod tests {
         let note = dir.join("Minuta.md");
         let read = || fs::read_to_string(&note).unwrap();
         export(&dir).unwrap();
+        let body = read()
+            .replace('\n', "\r\n")
+            .replace("Moja notatka", "Moja notatka po edycji");
+        fs::write(&note, &body).unwrap();
+        assert!(rename_meeting(&dir, "   ").is_err());
+        assert!(rename_meeting(&dir, "Pierwszy\nDrugi").is_err());
+        assert!(rename_meeting(&dir, &"a".repeat(101)).is_err());
+        rename_meeting(&dir, "  Plan wdrożenia  ").unwrap();
+        assert_eq!(super::read(&dir).unwrap().title, "Plan wdrożenia");
+        assert_eq!(read(), body.replacen("# Plan", "# Plan wdrożenia", 1));
+        fs::write(&note, "# Plan wdrożenia po edycji\nTekst").unwrap();
+        assert!(rename_meeting(&dir, "Nowy tytuł").is_err());
+        assert_eq!(super::read(&dir).unwrap().title, "Plan wdrożenia");
+        assert_eq!(read(), "# Plan wdrożenia po edycji\nTekst");
+        export(&dir).unwrap();
+        assert!(read().starts_with("# Plan wdrożenia\n"));
         assert!(!read().contains("Wybrane odpowiedzi"));
         let set_answer_in_note = |dir: &Path, index, selected| {
             set_note_selection(dir, index, NotePart::Answer, selected)

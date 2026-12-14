@@ -9,12 +9,15 @@ const server=createServer(async (req,res)=>{
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
-const browser=await chromium.launch({executablePath:process.env.MINUTA_TEST_BROWSER});
+const browser=await chromium.launch({executablePath:process.env.MINUTA_TEST_BROWSER,ignoreDefaultArgs:['--hide-scrollbars']});
 try {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const page=await browser.newPage({viewport:{width:1100,height:820},colorScheme:'dark'});
   const failures=[];
   const saved=[];
+  let title='Spotkanie 14.12 · 12:00';
+  await page.exposeFunction('meetingTitle',()=>title);
+  await page.exposeFunction('setMeetingTitle',name=>{title=name;});
   await page.exposeFunction('saveTestQuestion',item=>saved.push(item)-1);
   await page.exposeFunction('setTestNote',({index,part,selected})=>{
     assert(saved[index]?.[part]);
@@ -51,8 +54,11 @@ try {
             gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen']
           }[args.service];
         }
+        case 'rename_meeting':
+          if(args.id!==id)throw Error('wrong meeting');
+          await window.setMeetingTitle(args.title);return;
         case 'history':return done || (await window.readTestQuestions()).length?
-          [{id,title:'Release plan',duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
+          [{id,title:await window.meetingTitle(),duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
         case 'devices':return [['default-mic','Domyślny mikrofon',true],['mic2','Mikrofon USB',true],['default-output','Domyślne wyjście',false],['abc','Headset',false]];
         case 'save_key':
         case 'forget_key':
@@ -79,7 +85,7 @@ try {
           if(args.request.mode==='summary'){
             await new Promise(resolve=>setTimeout(resolve,240));
             summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
-            return {text:summary,question_index:null};
+            return {text:summary,question_index:null,suggested_title:'Plan piątkowego wdrożenia'};
           }
           if(args.request.mode==='ask'){
             const {question,model,after=false,reply_to=null,extra}=args.request;
@@ -200,7 +206,7 @@ try {
   assert(await el('modelsPanel').isVisible());
   await tool('models').click();
   assert(!await el('dock').isVisible());
-  await el('title').fill('Release plan');
+  assert.equal(await el('title').inputValue(),'');
   await el('sound').click();
   await page.locator('#outputs input[value=abc]').check();
   await page.screenshot({path:'target/audio.png'});
@@ -298,7 +304,19 @@ try {
   await el('hintTime').selectOption('5');
   await el('summaryTime').selectOption('40');
   await el('hintPrompt').fill('Zapytaj o testy');
+  assert(!await el('questionForm').isVisible());
+  await el('historyQA').click();
+  assert(await el('question').evaluate(e=>e===document.activeElement && !!e.closest('#qaPanel')));
+  assert.equal(await el('historyQA').getAttribute('aria-expanded'),'true');
+  await el('editAskPrompt').click();
+  await el('askPrompt').fill('Odpowiedz w dwóch zdaniach.');
+  await el('editAskPrompt').click();
+  await el('question').fill('Kiedy');
+  await el('question').press('Shift+Enter');
+  assert.equal(await el('question').inputValue(),'Kiedy\n');
   await el('question').fill('Kiedy?');
+  await el('historyQA').click();
+  assert(!await el('qaPanel').isVisible());
   assert(await el('promptsPanel').isVisible());
   assert(!await page.locator(':modal').count());
   const width=await el('dock').evaluate(e=>e.offsetWidth);
@@ -313,7 +331,7 @@ try {
   await page.screenshot({path:'target/docked.png'});
   await tool('terms').click();
   await page.setViewportSize({width:1440,height:1000});
-  await el('question').focus();
+  await page.locator('main').click({position:{x:4,y:4}});
   await page.screenshot({path:'target/independent-panels.png'});
   const split=page.locator('#panels .divider');
   const topHeight=()=>el('termsPanel').evaluate(e=>e.offsetHeight);
@@ -355,6 +373,10 @@ try {
   await close();
   assert(!await el('dock').isVisible());
   const png=await page.evaluate(()=>document.createElement('canvas').toDataURL().split(',')[1]);
+  await el('historyQA').click();
+  assert.equal(await el('question').inputValue(),'Kiedy?');
+  assert.equal(await el('qaCount').evaluate(e=>e.offsetWidth),0);
+  await page.screenshot({path:'target/qa-draft.png'});
   await el('photoFile').setInputFiles({name:'plan.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
   await el('photo').waitFor();
   await el('photo').click();
@@ -404,8 +426,9 @@ try {
   await tool('notes').click();
   await el('hintNow').click();
   await el('question').fill('Jaki jest plan?');
-  await el('ask').click();
+  await el('question').press('Enter');
   await page.waitForFunction(()=>document.querySelectorAll('#answer section').length===2);
+  assert(await el('qaCount').evaluate(e=>e.textContent==='2' && e.offsetHeight<24));
   await close();
   await el('historyQA').click();
   assert.match(await el('answer').innerText(),/Jaki jest plan\?/);
@@ -429,6 +452,8 @@ try {
   await page.screenshot({path:'target/live.png'});
   assert.equal(await page.locator('#summary strong').innerText(),'piątek');
   assert.equal(await page.locator('#summary img').count(),0);
+  const textWidth=()=>page.evaluate(()=>['scroll','summary'].map(id=>document.getElementById(id).clientWidth));
+  const initialWidth=await textWidth();
   await page.evaluate(()=>{
     renderTranscript(document.querySelector('#captions'),('[00:02] Ewa · Kiedy planujemy wdrożenie?\n[00:06] Ja · W piątek, po zakończeniu testów.\n').repeat(150));
     const box=document.querySelector('#summary');
@@ -441,7 +466,11 @@ try {
   assert(await el('scroll').evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop>15));
   await el('follow').click();
   await el('follow').waitFor({state:'hidden'});
-  for(const [width,height] of [[1440,1000],[760,600],[1100,820]]){
+  assert.deepEqual(await textWidth(),initialWidth);
+  assert.deepEqual(await el('scroll').evaluate(e=>[
+    getComputedStyle(e,'::-webkit-scrollbar').width,getComputedStyle(e,'::-webkit-scrollbar-thumb').borderLeftWidth
+  ]),['9px','3px']);
+  for(const [width,height] of [[1440,1000],[800,650],[760,600],[1100,820]]){
     await page.setViewportSize({width,height});
     if(width===1440)await page.screenshot({path:'target/long.png'});
     const layout=await page.evaluate(()=>{
@@ -450,10 +479,37 @@ try {
         const node=document.querySelector(selector);
         return node.scrollHeight>node.clientHeight && node.clientHeight>0;
       };
-      return {clear:['.right','.panes>.pane'].every(sel=>box(sel).bottom<box('#questionForm').top),
-        transcript:scrolls('#scroll'),summary:scrolls('#summary'),visible:box('#questionForm').bottom<=innerHeight};
+      return {clear:['#hint','#scroll','#summary'].every(sel=>box(sel).bottom<=innerHeight),
+        transcript:scrolls('#scroll'),summary:scrolls('#summary'),visible:box('#historyQA').right<=box('#toggleMetrics').left};
     });
     assert.deepEqual(layout,{clear:true,transcript:true,summary:true,visible:true});
+    assert(!await el('questionForm').isVisible());
+    await el('historyQA').click();
+    assert(await el('questionForm').evaluate(form=>{
+      const box=form.getBoundingClientRect();
+      return box.bottom<=innerHeight && box.top>=document.querySelector('#liveAnswers').getBoundingClientRect().bottom &&
+        box.left>document.querySelector('main').getBoundingClientRect().right && form.scrollWidth<=form.clientWidth;
+    }));
+    await checkViewport('questions '+width);
+    const shifts=await page.evaluate(()=>{
+      const buttons=['hintNow','summaryNow'].map(id=>document.getElementById(id));
+      const labels=['hintNext','summaryNext'].map(id=>document.getElementById(id));
+      const old=labels.map(el=>el.textContent);
+      const geometry=()=>buttons.map(el=>{
+        const r=el.getBoundingClientRect();
+        return [r.left,r.top,r.width,r.height];
+      });
+      const before=geometry();
+      buttons.forEach(el=>el.classList.add('busy'));
+      labels.forEach(el=>el.textContent='Za 15 s');
+      const during=geometry();
+      buttons.forEach(el=>el.classList.remove('busy'));
+      labels.forEach((el,i)=>el.textContent=old[i]);
+      return {before,during};
+    });
+    assert.deepEqual(shifts.before,shifts.during);
+    if(width===760)await page.screenshot({path:'target/qa-narrow.png'});
+    await el('historyQA').click();
   }
   assert.match(await el('liveCost').innerText(),/0,0084 USD/);
   assert.match(await el('liveCost').innerText(),/2,419 USD\/h/);
@@ -474,9 +530,14 @@ try {
   assert.match(await el('costContent').innerText(),/Analiza · 1,44 USD\/h/);
   await page.screenshot({path:'target/costs.png'});
   await page.setViewportSize({width:760,height:600});
+  await el('historyQA').click();
+  await el('editAskPrompt').click();
   await page.screenshot({path:'target/docked-compact.png'});
+  assert(await el('liveAnswers').evaluate(e=>e.clientHeight>30));
+  await el('editAskPrompt').click();
   assert(await el('questionForm').evaluate(e=>e.getBoundingClientRect().bottom<=innerHeight));
   assert(await el('questionForm').evaluate(form=>Array.from(form.querySelectorAll('button')).every(b=>b.scrollWidth<=b.clientWidth)));
+  await el('historyQA').click();
   for(const selector of ['main','#costPanel']){
     assert(await page.locator(selector).evaluate(e=>e.scrollWidth<=e.clientWidth),selector);
   }
@@ -488,6 +549,7 @@ try {
   const params=calls.find(c=>c.command==='start').args;
   const requests=calls.filter(c=>c.command==='assist').map(c=>c.args.request);
   assert(requests.find(r=>r.mode==='ask').extra.image.startsWith('/9j/'));
+  assert(requests.filter(r=>r.mode==='ask').every(r=>r.prompt==='Odpowiedz w dwóch zdaniach.'));
   assert.equal(requests.filter(r=>r.extra?.image).length,1);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_hint,/wycofania zmian/);
@@ -519,6 +581,23 @@ try {
   await page.waitForFunction(()=>document.querySelector('#hint').textContent==='Brak nowej podpowiedzi.');
   await close();
   await el('stop').click();
+  await el('saveTitle').waitFor();
+  assert.equal(title,'Plan piątkowego wdrożenia');
+  assert.equal(await el('saveTitle').inputValue(),title);
+  assert.match(await el('list').innerText(),/Plan piątkowego wdrożenia/);
+  await page.screenshot({path:'target/save-title.png'});
+  await el('saveTitle').fill('   ');
+  assert(!await el('confirmTitle').isEnabled());
+  await el('saveTitle').fill(' Release plan ');
+  await el('saveTitle').press('Enter');
+  await el('name').waitFor();
+  assert.equal(title,'Release plan');
+  assert.equal(await el('name').innerText(),title);
+  await el('rename').click();
+  await el('suggestTitle').click();
+  assert.equal(await el('saveTitle').inputValue(),'Plan piątkowego wdrożenia');
+  await el('cancelTitle').click();
+  assert.equal(await el('name').innerText(),title);
   await el('full').click();
   assert(await el('meetings').isVisible());
   assert.equal(await el('answer').textContent(),'');
@@ -570,6 +649,7 @@ try {
   await el('ask').click();
   await page.waitForFunction(()=>document.querySelector('#questionsTab').textContent.includes('3'));
   assert.equal(saved[2].reply_to,0);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='assist').args.request.prompt),'Odpowiedz w dwóch zdaniach.');
   assert(saved[2].after);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='start').length),0);
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='record_timing').args.mode),'followup');
@@ -609,6 +689,9 @@ try {
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='start').args.resume),'20261214120000999');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='assist').length),1);
   await el('stop').click();
+  await el('saveTitle').waitFor();
+  assert.equal(await el('saveTitle').inputValue(),'Release plan');
+  assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='rename_meeting')),false);
   await el('new').click();
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();

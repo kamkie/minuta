@@ -97,6 +97,13 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
 }
 
 #[tauri::command]
+fn rename_meeting(app: State<App>, id: String, title: String) -> Result<()> {
+    let dir = store::folder(&app.root, &id)?;
+    let _guard = app.billing.lock().unwrap();
+    store::rename_meeting(&dir, &title)
+}
+
+#[tauri::command]
 fn set_note_selection(
     app: State<App>,
     id: String,
@@ -532,6 +539,7 @@ fn record_timing(
 struct AssistReply {
     text: String,
     question_index: Option<usize>,
+    suggested_title: Option<String>,
 }
 
 #[tauri::command]
@@ -630,9 +638,17 @@ async fn assist(
         Ok(())
     })?;
     save_answer?;
-    let response = reply.text.map(|text| AssistReply {
-        text,
-        question_index,
+    let response = reply.text.map(|mut text| {
+        let suggested_title = if request.mode == "summary" {
+            notes::take_title(&mut text)
+        } else {
+            None
+        };
+        AssistReply {
+            text,
+            question_index,
+            suggested_title,
+        }
     });
     if after {
         return response;
@@ -693,6 +709,7 @@ fn main() {
             history,
             spending,
             open_meeting,
+            rename_meeting,
             set_note_selection,
             show_files,
             start,

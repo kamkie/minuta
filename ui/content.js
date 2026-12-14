@@ -156,6 +156,8 @@ function resetQuestions(){
   selectReply(null);
   clearPhoto();
   $('question').value='';
+  $('qaCount').textContent='';
+  showAskPrompt(false);
   $('question').placeholder='Zapytaj o rozmowę lub wklej obraz…';
   $('liveComposer').append($('questionForm'));
   $('liveAnswers').append($('answer'));
@@ -210,8 +212,7 @@ function renderQuestions(items,archived){
   if(!archived){
     liveQuestions=items.slice();
     displaySelected($('pickedLive'),liveQuestions);
-    $('historyQA').hidden=!items.length;
-    $('historyQA').textContent='Pytania · '+items.length;
+    $('qaCount').textContent=items.length||'';
   }
 }
 function clearPhoto(){
@@ -258,7 +259,24 @@ async function preparePhoto(file){
     if(photoRevision===revision)preparing=false;
   }
 }
+function showAskPrompt(open){
+  $('askInstructions').hidden=!open;
+  $('editAskPrompt').setAttribute('aria-expanded',String(open));
+}
 function bindQuestions(){
+  const promptState=()=>$('editAskPrompt').classList.toggle('hasPrompt',!!$('askPrompt').value.trim());
+  $('askPrompt').addEventListener('input',promptState);
+  promptState();
+  $('editAskPrompt').onclick=()=>{
+    showAskPrompt($('askInstructions').hidden);
+    ($('askInstructions').hidden?$('question'):$('askPrompt')).focus();
+  };
+  $('question').onkeydown=e=>{
+    if(e.key==='Enter' && !e.shiftKey && !e.isComposing){
+      e.preventDefault();
+      $('questionForm').requestSubmit();
+    }
+  };
   $('replyTo').onclick=()=>selectReply(null);
   $('qaModel').onclick=()=>openPanel('modelsPanel');
   $('attach').onclick=()=>$('photoFile').click();
@@ -276,7 +294,7 @@ function bindQuestions(){
     form.classList.remove('dragging');
     preparePhoto(e.dataTransfer.files[0]);
   };
-  $('historyQA').onclick=()=>togglePanel('qaPanel');
+  $('historyQA').onclick=()=>$('toolQA').click();
   $('expandQA').onclick=()=>zoomQA(!$('panels').classList.contains('zoomQA'));
 }
 function zoomQA(enable){
@@ -297,8 +315,7 @@ function beginQuestion(question,image){
     scrollQuestions();
     return response;
   }
-  $('historyQA').hidden=false;
-  $('historyQA').textContent='Pytania · '+$('answer').childElementCount;
+  $('qaCount').textContent=$('answer').childElementCount;
   const focus=document.activeElement;
   openPanel('qaPanel');
   scrollQuestions();
