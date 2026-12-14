@@ -6,7 +6,8 @@ use std::{sync::LazyLock, time::Duration};
 static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(240))
         .build()
 });
 
@@ -469,9 +470,9 @@ async fn stream_response(
     on_delta: impl Fn(&str) + Send + Sync,
 ) -> Result<Value, String> {
     let mut events = OpenAiEvents::default();
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
         .await
+        .map_err(|_| "OpenAI nie przesyła dalszej części odpowiedzi.")?
         .map_err(|_| "Przerwano połączenie z OpenAI.")?
     {
         if let Some(result) = events.push(&chunk, &on_delta)? {
@@ -598,10 +599,11 @@ pub async fn ask(
             .post("https://api.openai.com/v1/responses")
             .bearer_auth(key),
     };
-    let request = if matches!(mode, "final" | "digest") {
-        request.timeout(Duration::from_secs(240))
-    } else {
-        request
+    // Streaming requests use an idle timeout per chunk, so progress resets the clock.
+    let request = match (body["stream"].as_bool(), mode) {
+        (Some(true), _) => request,
+        (_, "hint") => request.timeout(Duration::from_secs(60)),
+        _ => request.timeout(Duration::from_secs(240)),
     };
     let response = request.json(&body).send().await.map_err(|e| {
         if e.is_timeout() {
