@@ -19,6 +19,7 @@
   <aside>
     <header><span><svg><use href="#wave"/></svg></span>Minuta</header>
     <button id="new"><b>＋</b> Nowe spotkanie</button>
+    <button id="testTeams" class="quiet"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>Test Teams</button>
     <h3>Ostatnie spotkania</h3>
     <nav id="list"></nav>
     <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
@@ -75,6 +76,21 @@
       <article id="text"></article>
     </section>
   </main>
+  <dialog id="diagnostics" aria-labelledby="testTitle">
+    <header id="testTitle">Test Teams<button aria-label="Zamknij test" data-close>×</button></header>
+    <div class="row"><strong class="localTest">Lokalnie · 0 USD</strong><small id="testWindows"></small></div>
+    <p>W aplikacji Teams otwórz panel transkrypcji i pozostaw okno rozmowy widoczne. Porównaj poniższe wpisy z tym, co widzisz w Teams.</p>
+    <div class="pane" id="testCard" role="status">
+      <h3 id="testStatus"></h3><strong id="testName"></strong><small id="testAge"></small>
+    </div>
+    <h3>Ostatnie wpisy z panelu</h3>
+    <div id="testRows"></div>
+    <label for="testPhrase">Sprawdź przypisanie wypowiedzi</label>
+    <input id="testPhrase" placeholder="Wpisz kilka słów z ostatniej wypowiedzi" maxlength="300" autocomplete="off" spellcheck="false">
+    <div id="testMatch"></div>
+    <p>Test odczytuje widoczny tekst przez UI Automation. Nie nagrywa dźwięku, nie wysyła tekstu do modeli i nie zapisuje historii.</p>
+    <button id="testStop" data-close>Zakończ test</button>
+  </dialog>
   <dialog id="audioPanel">
     <header>Dźwięk<button aria-label="Zamknij" data-close>×</button></header>
     <p>Możesz zaznaczyć kilka urządzeń. Źródła w każdej grupie są miksowane do jednego kanału.</p>

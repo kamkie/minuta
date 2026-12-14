@@ -13,17 +13,72 @@ use windows::{
     core::{BOOL, Interface, PWSTR, Result},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Entry {
     pub name: String,
     pub text: String,
     pub time: String,
 }
 
+// Prefer the most informative result across Teams windows. An unreadable
+// window takes precedence over negative results, but not a detected panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Starting,
+    NoWindow,
+    NoCall,
+    NoPanel,
+    Error,
+    Empty,
+    Unrecognized,
+    Active,
+    Ambiguous,
+    Stale,
+}
+
 struct Snapshot {
     read: Instant,
     changed: Instant,
+    windows: usize,
+    status: Status,
     rows: Vec<Entry>,
+}
+
+impl Snapshot {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            read: now,
+            changed: now,
+            windows: 0,
+            status: Status::Starting,
+            rows: vec![],
+        }
+    }
+
+    fn update(&mut self, read: Instant, windows: usize, status: Status, rows: Vec<Entry>) {
+        if self.rows != rows {
+            self.changed = read;
+            self.rows = rows;
+        }
+        self.windows = windows;
+        self.read = read;
+        self.status = status;
+    }
+
+    fn status(&self) -> Status {
+        let stalled = self.read.elapsed() > Duration::from_secs(3);
+        if self.status == Status::Active
+            && (stalled || self.changed.elapsed() > Duration::from_secs(15))
+        {
+            Status::Stale
+        } else if stalled {
+            Status::Error
+        } else {
+            self.status
+        }
+    }
 }
 
 pub struct Watcher {
@@ -37,36 +92,41 @@ impl Watcher {
         let Ok(data) = self.data.lock() else {
             return vec![];
         };
-        if data.read.elapsed() > Duration::from_secs(3)
-            || data.changed.elapsed() > Duration::from_secs(15)
-        {
+        if data.status() != Status::Active {
             return vec![];
         }
         data.rows.clone()
+    }
+
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let Ok(data) = self.data.lock() else {
+            return serde_json::json!({"status":"error","windows":0,"age_ms":0,"read_ms":0,"rows":[]});
+        };
+        // Keep the last visible turns for inspection during silence. Recording
+        // still uses snapshot(), which never supplies stale speaker labels.
+        serde_json::json!({
+            "status": data.status(),
+            "windows": data.windows,
+            "age_ms": data.changed.elapsed().as_millis(),
+            "read_ms": data.read.elapsed().as_millis(),
+            "rows": &data.rows[data.rows.len().saturating_sub(6)..],
+        })
     }
 }
 
 pub fn watch() -> Watcher {
     let (tx, rx) = mpsc::channel();
-    let data = Arc::new(Mutex::new(Snapshot {
-        read: Instant::now(),
-        changed: Instant::now(),
-        rows: vec![],
-    }));
+    let data = Arc::new(Mutex::new(Snapshot::new()));
     let shared = data.clone();
-    let _ = thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("teams-uia".into())
         .spawn(move || {
-            let _ = with_reader(|reader| {
+            let result = with_reader(|reader| {
                 loop {
                     let read = Instant::now();
-                    let rows = reader.poll();
+                    let (windows, status, rows) = reader.poll();
                     if let Ok(mut state) = shared.lock() {
-                        if state.rows != rows {
-                            state.changed = read;
-                            state.rows = rows;
-                        }
-                        state.read = read;
+                        state.update(read, windows, status, rows);
                     }
                     if rx.recv_timeout(Duration::from_millis(700))
                         != Err(mpsc::RecvTimeoutError::Timeout)
@@ -76,7 +136,17 @@ pub fn watch() -> Watcher {
                 }
                 Ok(())
             });
+            if result.is_err()
+                && let Ok(mut state) = shared.lock()
+            {
+                state.status = Status::Error;
+            }
         });
+    if worker.is_err()
+        && let Ok(mut state) = data.lock()
+    {
+        state.status = Status::Error;
+    }
     Watcher { data, _stop: tx }
 }
 
@@ -226,7 +296,7 @@ impl Reader {
         }
     }
 
-    fn poll(&self) -> Vec<Entry> {
+    fn poll(&self) -> (usize, Status, Vec<Entry>) {
         let mut windows: Vec<HWND> = vec![];
         unsafe {
             if EnumWindows(
@@ -235,26 +305,23 @@ impl Reader {
             )
             .is_err()
             {
-                return vec![];
+                return (0, Status::Error, vec![]);
             }
         }
-        let mut panels = windows
-            .into_iter()
-            .filter_map(|window| self.read(window).ok())
-            .filter(|rows| !rows.is_empty());
-        let rows = panels.next().unwrap_or_default();
-        if panels.next().is_some() {
-            vec![]
-        } else {
-            rows
-        }
+        let count = windows.len();
+        let (status, rows) = select_panel(windows.into_iter().map(|window| self.read(window)));
+        (count, status, rows)
     }
 
-    fn read(&self, window: HWND) -> Result<Vec<Entry>> {
+    fn read(&self, window: HWND) -> Result<(Status, Vec<Entry>)> {
+        let mut status = Status::NoPanel;
         unsafe {
             let root = self.ui.ElementFromHandle(window)?;
             // A recap in the main Teams window can have the same title and rows.
-            root.FindFirst(TreeScope_Descendants, &self.call)?;
+            // FindAll distinguishes zero matches from a UIA provider error.
+            if root.FindAll(TreeScope_Descendants, &self.call)?.Length()? == 0 {
+                return Ok((Status::NoCall, vec![]));
+            }
             let matches = root.FindAll(TreeScope_Descendants, &self.panel)?;
             for i in 0..matches.Length()?.min(8) {
                 let mut pane = matches.GetElement(i)?;
@@ -293,7 +360,7 @@ impl Reader {
                         && (pane.CurrentIsOffscreen()?.as_bool()
                             || !pane.CurrentIsEnabled()?.as_bool()
                             || !pane.CurrentName()?.is_empty()
-                            || pane.FindFirst(TreeScope_Descendants, &self.call).is_ok())
+                            || pane.FindAll(TreeScope_Descendants, &self.call)?.Length()? > 0)
                     {
                         break;
                     }
@@ -314,13 +381,34 @@ impl Reader {
                     }
                     let rows = parse(&lines);
                     if !rows.is_empty() {
-                        return Ok(rows);
+                        return Ok((Status::Active, rows));
                     }
+                    status = status.max(if lines.is_empty() {
+                        Status::Empty
+                    } else {
+                        Status::Unrecognized
+                    });
                 }
             }
         }
-        Ok(vec![])
+        Ok((status, vec![]))
     }
+}
+
+fn select_panel(
+    windows: impl Iterator<Item = Result<(Status, Vec<Entry>)>>,
+) -> (Status, Vec<Entry>) {
+    let mut best = (Status::NoWindow, vec![]);
+    for window in windows {
+        let (status, rows) = window.unwrap_or((Status::Error, vec![]));
+        if best.0 == Status::Active && status == Status::Active {
+            return (Status::Ambiguous, vec![]);
+        }
+        if status > best.0 {
+            best = (status, rows);
+        }
+    }
+    best
 }
 
 fn timestamp(value: &str) -> bool {
@@ -401,7 +489,7 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::w;
+    use windows::{Win32::Foundation::WPARAM, core::w};
 
     fn lines(values: &[&str]) -> Vec<(String, bool)> {
         values.iter().map(|s| (s.to_string(), false)).collect()
@@ -435,19 +523,69 @@ mod tests {
     fn expires_when_unchanged_or_provider_stops() {
         let (tx, _) = mpsc::channel();
         let watcher = Watcher {
-            data: Arc::new(Mutex::new(Snapshot {
-                rows: parse(&lines(&["Jan", "12:01", "Hej"])),
-                read: Instant::now(),
-                changed: Instant::now(),
-            })),
+            data: Arc::new(Mutex::new(Snapshot::new())),
             _stop: tx,
         };
-        assert_eq!(watcher.snapshot().len(), 1);
+        assert_eq!(watcher.diagnostics()["status"], "starting");
+        let rows: Vec<_> = (0..8)
+            .map(|i| Entry {
+                name: format!("Jan {i}"),
+                time: "12:01".into(),
+                text: "Hej".into(),
+            })
+            .collect();
+        watcher
+            .data
+            .lock()
+            .unwrap()
+            .update(Instant::now(), 2, Status::Active, rows.clone());
+        assert_eq!(watcher.snapshot(), rows);
+        let active = watcher.diagnostics();
+        assert_eq!(active["status"], "active");
+        assert_eq!(active["windows"], 2);
+        assert_eq!(active["rows"], serde_json::json!(&rows[2..]));
         watcher.data.lock().unwrap().changed -= Duration::from_secs(16);
+        watcher
+            .data
+            .lock()
+            .unwrap()
+            .update(Instant::now(), 2, Status::Active, rows);
         assert!(watcher.snapshot().is_empty());
+        let stale = watcher.diagnostics();
+        assert_eq!(stale["status"], "stale");
+        assert!(stale["age_ms"].as_u64().unwrap() >= 16_000);
+        assert_eq!(stale["rows"], active["rows"]);
         watcher.data.lock().unwrap().changed = Instant::now();
         watcher.data.lock().unwrap().read -= Duration::from_secs(4);
         assert!(watcher.snapshot().is_empty());
+        assert!(watcher.diagnostics()["read_ms"].as_u64().unwrap() >= 4_000);
+        watcher
+            .data
+            .lock()
+            .unwrap()
+            .update(Instant::now(), 1, Status::NoPanel, vec![]);
+        assert_eq!(watcher.diagnostics()["status"], "no_panel");
+        assert_eq!(watcher.diagnostics()["rows"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn reports_missing_windows_provider_errors_and_ambiguous_calls() {
+        let call = || Ok((Status::Active, parse(&lines(&["Jan", "12:01", "Hej"]))));
+        let error = || {
+            Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            ))
+        };
+        assert_eq!(select_panel(std::iter::empty()).0, Status::NoWindow);
+        assert_eq!(select_panel([error()].into_iter()).0, Status::Error);
+        assert_eq!(
+            select_panel([error(), call()].into_iter()).0,
+            Status::Active
+        );
+        assert_eq!(
+            select_panel([call(), call()].into_iter()),
+            (Status::Ambiguous, vec![])
+        );
     }
 
     // An isolated Win32 fixture with its own message pump. Only its HWND is
@@ -487,7 +625,7 @@ mod tests {
                     None,
                 )
             };
-            child(root, w!("BUTTON"), w!("Opuść"), WINDOW_STYLE(0), 0, 0, 24)?;
+            let leave = child(root, w!("BUTTON"), w!("Opuść"), WINDOW_STYLE(0), 0, 0, 24)?;
             for (x, title, name) in [
                 (0, w!("Chat"), w!("Jan")),
                 (220, w!("Transkrypcja"), w!("Ewa")),
@@ -507,11 +645,29 @@ mod tests {
             }
             tx.send((root.0 as usize, GetCurrentThreadId())).unwrap();
             let mut msg = MSG::default();
+            let transcript = FindWindowExW(Some(root), None, w!("BUTTON"), w!("Transkrypcja"))?;
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message == WM_APP {
-                    let transcript =
-                        FindWindowExW(Some(root), None, w!("BUTTON"), w!("Transkrypcja"))?;
-                    DestroyWindow(transcript)?;
+                    match msg.wParam.0 {
+                        1 => DestroyWindow(FindWindowExW(
+                            Some(transcript),
+                            None,
+                            w!("STATIC"),
+                            w!("13:02"),
+                        )?)?,
+                        2 => {
+                            for line in [w!("Ewa"), w!("Test")] {
+                                DestroyWindow(FindWindowExW(
+                                    Some(transcript),
+                                    None,
+                                    w!("STATIC"),
+                                    line,
+                                )?)?;
+                            }
+                        }
+                        3 => DestroyWindow(transcript)?,
+                        _ => DestroyWindow(leave)?,
+                    }
                     tx.send((root.0 as usize, GetCurrentThreadId())).unwrap();
                 }
                 DispatchMessageW(&msg);
@@ -520,21 +676,31 @@ mod tests {
         });
         let (handle, thread_id) = rx.recv().unwrap();
         let root = HWND(handle as _);
-        let rows = with_reader(|reader| {
-            let open = reader.read(root)?;
-            unsafe {
-                PostThreadMessageW(thread_id, WM_APP, Default::default(), Default::default())?;
+        let results = with_reader(|reader| {
+            let mut states = vec![reader.read(root)?];
+            for step in 1..=4 {
+                unsafe {
+                    PostThreadMessageW(thread_id, WM_APP, WPARAM(step), Default::default())?;
+                }
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                states.push(reader.read(root)?);
             }
-            rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            Ok((open, reader.read(root)?))
+            Ok(states)
         });
         unsafe {
             PostThreadMessageW(thread_id, WM_QUIT, Default::default(), Default::default())?;
         }
         fixture.join().unwrap()?;
-        let (open, closed) = rows?;
-        assert_eq!(open, parse(&lines(&["Ewa", "13:02", "Test"])));
-        assert!(closed.is_empty());
+        assert_eq!(
+            results?,
+            vec![
+                (Status::Active, parse(&lines(&["Ewa", "13:02", "Test"]))),
+                (Status::Unrecognized, vec![]),
+                (Status::Empty, vec![]),
+                (Status::NoPanel, vec![]),
+                (Status::NoCall, vec![]),
+            ]
+        );
         Ok(())
     }
 }

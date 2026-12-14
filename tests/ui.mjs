@@ -24,6 +24,12 @@ try {
     window.__TAURI__={core:{invoke:async (command,args)=>{
       if(command!=='meter') window.calls.push(structuredClone({command,args}));
       switch(command){
+        case 'teams_test':
+          if(args.action==='stop')return null;
+          if(!window.panel)return {status:'no_panel',windows:1,rows:[]};
+          return {status:window.stale?'stale':'active',windows:1,read_ms:300,age_ms:window.stale?16000:300,
+            rows:[{name:'Jan',time:'09:01',text:'When do we ship?'},{name:'Ewa',time:'09:02',text:'Wdrożenie planujemy na piątek.'}],
+            matched:!window.stale && args.phrase==='Wdrożenie planujemy'?'Ewa':null};
         case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
         case 'list_models':{
           if(args.account==='work')return ['gpt-work-only'];
@@ -61,6 +67,22 @@ try {
   assert.equal(await el('account').inputValue(),'personal');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert(await el('record').isEnabled());
+  const before=await page.evaluate(()=>window.calls.length);
+  await el('testTeams').click();
+  await page.getByText('Nie widzę panelu transkrypcji').waitFor();
+  await page.evaluate(()=>window.panel=true);
+  await el('testPhrase').fill('Wdrożenie planujemy');
+  await page.getByText('Dopasowanie · Ewa').waitFor();
+  assert.equal(await el('testName').textContent(),'Ewa');
+  await page.screenshot({path:'target/teams-test.png'});
+  await page.evaluate(()=>window.stale=true);
+  await page.getByText(/Panel widoczny · brak nowych/).waitFor();
+  assert.match(await el('testMatch').textContent(),/Brak pewnego/);
+  await el('testStop').click();
+  await page.waitForFunction(()=>window.calls.at(-1)?.args?.action==='stop');
+  assert(await page.evaluate(n=>window.calls.slice(n).every(c=>c.command==='teams_test'),before));
+  assert.equal(await el('testRows').getByText(/Ewa/).count(),0);
+  assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes('Wdrożenie planujemy')));
   await el('settings').click();
   await el('account').selectOption('');
   assert(await el('record').isDisabled());

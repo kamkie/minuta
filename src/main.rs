@@ -18,9 +18,36 @@ use tauri::{Manager, State};
 
 struct App {
     root: PathBuf,
+    probe: Mutex<Option<teams::Watcher>>,
     recording: Mutex<Option<Session>>,
     processing: Mutex<bool>,
     export_lock: Mutex<()>,
+}
+
+#[tauri::command]
+fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_json::Value> {
+    let mut probe = app.probe.lock().unwrap();
+    match action.as_str() {
+        "stop" => {
+            *probe = None;
+            return Ok(serde_json::Value::Null);
+        }
+        "start" => {
+            if app.recording.lock().unwrap().is_some() || *app.processing.lock().unwrap() {
+                return Err("Najpierw zakończ nagranie.".into());
+            }
+            *probe = Some(teams::watch());
+        }
+        "poll" => {}
+        _ => return Err("Nieznany tryb testu.".into()),
+    }
+    let watcher = probe.as_ref().ok_or("Test zakończony.")?;
+    let mut data = watcher.diagnostics();
+    if !phrase.trim().is_empty() {
+        let rows = watcher.snapshot();
+        data["matched"] = serde_json::json!(speakers::by_text(&rows, &phrase));
+    }
+    Ok(data)
 }
 
 #[tauri::command]
@@ -147,6 +174,10 @@ async fn start(
     teams: bool,
 ) -> Result<String> {
     {
+        let probe = app.probe.lock().unwrap();
+        if probe.is_some() {
+            return Err("Zamknij test Teams przed nagraniem.".into());
+        }
         let slot = app.recording.lock().unwrap();
         let mut busy = app.processing.lock().unwrap();
         if *busy || slot.is_some() {
@@ -317,6 +348,7 @@ fn main() {
 
             app.manage(App {
                 root,
+                probe: Mutex::default(),
                 export_lock: Mutex::new(()),
                 recording: Mutex::default(),
                 processing: Mutex::default(),
@@ -335,6 +367,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            teams_test,
             devices,
             switch_audio,
             vocabulary,

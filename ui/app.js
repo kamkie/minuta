@@ -30,6 +30,7 @@ function controls() {
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','sound','settings','theme','editPrompts']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
+  $('testTeams').disabled = locked || recording;
   for (const item of $('list').children) item.disabled = locked || recording;
   $('pause').textContent = paused ? 'Wznów' : 'Wstrzymaj';
   $('state').textContent = paused ? 'Wstrzymano' : recording ? 'Nagrywanie' : 'Gotowe do nagrania';
@@ -311,5 +312,63 @@ $('questionForm').onsubmit=e=>{
   if(!transcript) return warn('Poczekaj na pierwszą pełną wypowiedź.');
   $('question').value='';
   request('ask',question);
+};
+const probeStates={
+  starting:['Sprawdzam Teams…',''],
+  no_window:['Brak widocznego okna Teams','Otwórz desktopowy Teams i przywróć okno rozmowy.'],
+  no_call:['Widzę Teams, ale nie widzę rozmowy','Sprawdź, czy widać okno spotkania z przyciskiem opuszczenia rozmowy.'],
+  no_panel:['Nie widzę panelu transkrypcji','W oknie rozmowy wybierz „Pokaż transkrypcję”.'],
+  empty:['Panel widoczny · brak wypowiedzi','Poczekaj na pierwsze słowa w panelu.'],
+  unrecognized:['Panel widoczny · brak przypisania','Nie udało się rozpoznać nazwiska i wypowiedzi. Sprawdź, czy widzisz oba w Teams.'],
+  active:['Panel widoczny · ostatni mówca',''],
+  stale:['Panel widoczny · brak nowych wypowiedzi','Ostatnie wpisy poniżej. Minuta czeka na świeże dane.'],
+  ambiguous:['Kilka otwartych paneli','Zostaw widoczny panel tylko w jednej rozmowie.'],
+  error:['Błąd odczytu UI Automation','Sprawdź, czy okno Teams odpowiada.']
+};
+function showTest(data){
+  const {status,rows=[],windows=0,age_ms=0,read_ms=0}=data;
+  const [title,note]=probeStates[status]||probeStates.error;
+  $('testStatus').textContent=title;
+  $('testWindows').textContent='Widoczne okna · '+windows;
+  $('testCard').classList.toggle('accent',status==='active');
+  $('testName').textContent=status==='active'?rows.at(-1)?.name||'':note;
+  $('testAge').textContent=(rows.length?'Ostatnia zmiana '+Math.floor(age_ms/1000)+' s temu · ':'')+'Odczyt '+Math.floor(read_ms/1000)+' s temu';
+  const box=$('testRows');
+  box.replaceChildren(...rows.slice().reverse().map(row=>{
+    const item=document.createElement('div');
+    const name=document.createElement('strong');
+    name.textContent=row.name+(row.time?' · '+row.time:'');
+    const text=document.createElement('p');text.textContent=row.text;
+    item.append(name,text);
+    return item;
+  }));
+  if(!rows.length) box.textContent='Czekam na dane z Teams.';
+  $('testMatch').textContent=!$('testPhrase').value.trim()?'':data.matched?'Dopasowanie · '+data.matched:'Brak pewnego dopasowania · Rozmówcy';
+}
+let probeId=0,probeTimer;
+action('testTeams',async()=>{
+  const session=++probeId;
+  const dialog=$('diagnostics');
+  showTest({status:'starting'});
+  dialog.showModal();
+  async function check(action){
+    const phrase=$('testPhrase').value;
+    try {
+      const state=await invoke('teams_test',{action,phrase});
+      if(session!==probeId || !dialog.open)return;
+      showTest(state);
+      probeTimer=setTimeout(()=>check('poll'),650);
+    }catch(error){
+      if(session!==probeId)return;
+      showTest({status:'error'});$('testName').textContent=String(error);
+    }
+  }
+  await check('start');
+});
+$('diagnostics').onclose=()=>{
+  probeId++;clearTimeout(probeTimer);
+  $('testPhrase').value='';
+  showTest({status:'starting'});
+  invoke('teams_test',{action:'stop',phrase:''}).catch(warn);
 };
 serial(initialize).catch(warn);

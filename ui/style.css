@@ -229,3 +229,15 @@ dialog #analysisSettings .modelChoice {
 #catalog .empty { margin:20px 10px; font-size:14px }
 #catalog h3 span { text-transform:none; letter-spacing:0 }
 #catalog .modelOption { flex-shrink:0 }
+#testTeams { margin-top:10px; border:1px solid var(--line); background:var(--surface) }
+#diagnostics p { font-size:13px }
+.localTest { color:var(--accent); font-size:13px }
+#testCard h3 { margin:0 0 10px }
+#testName { font-size:15px; line-height:1.45; overflow-wrap:anywhere }
+#testCard.accent #testName { font-size:23px }
+#testRows { background:var(--field); border-radius:12px; padding:14px; max-height:225px; overflow:auto; overflow-wrap:anywhere; margin-bottom:18px; font-size:13px }
+#testRows div+div { margin-top:10px; padding-top:10px; border-top:1px solid var(--line) }
+#testRows strong,#testMatch { color:var(--accent); font-size:13px }
+#testRows p { margin:4px 0 0; color:inherit }
+#diagnostics #testStop { width:100%; background:var(--primary); color:var(--cta); height:auto; padding:12px; font-size:14px; font-weight:600 }
+#diagnostics #testPhrase { margin-bottom:6px }

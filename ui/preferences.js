@@ -459,6 +459,6 @@ function bindModelPicker(){
   refresh.onclick=()=>syncCatalog(true);
   $('analysis').addEventListener('change',()=>syncCatalog());
   $('stt').addEventListener('change',()=>syncCatalog());
-  setInterval(()=>{if(!recording && !locked)syncCatalog();},hour);
+  setInterval(()=>{if(!recording && !locked && !$('diagnostics').open)syncCatalog();},hour);
   loadProfile();
 }
