@@ -1,4 +1,29 @@
 use super::*;
+
+#[test]
+fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
+    let dir = std::env::temp_dir().join(format!("minuta-checkpoint-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let blocked = dir.join("transcript.tmp");
+    let feed = Feed::default();
+    for (i, text) in ["Pierwsza", "Ostatnia"].into_iter().enumerate() {
+        std::fs::create_dir(&blocked).unwrap();
+        complete(&feed, &dir, i, 1000 + i as u64, text).unwrap();
+        assert!(feed.lock().unwrap().warning().is_some());
+        std::fs::remove_dir(&blocked).unwrap();
+        if i == 0 {
+            complete(&feed, &dir, 1, 1000, "Druga").unwrap();
+        } else {
+            feed.lock().unwrap().flush(&dir).unwrap();
+        }
+        assert!(feed.lock().unwrap().warning().is_none());
+        let saved = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        assert!(saved.contains(text) && saved.contains("Pierwsza") && saved.contains("Druga"));
+    }
+    std::fs::remove_file(dir.join("transcript.txt")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn config() -> Settings {
     Settings {
         account: "test".into(),

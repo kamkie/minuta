@@ -208,6 +208,7 @@ pub struct Captions {
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
     pub revision: u64,
+    write_error: Option<String>,
     pub error: Option<String>,
 }
 impl Captions {
@@ -261,6 +262,26 @@ impl Captions {
         }
         changed
     }
+    // Keep recognizing while e.g. an editor temporarily locks the export.
+    // Every snapshot contains all committed turns, including earlier failed writes.
+    fn checkpoint(&mut self, dir: &std::path::Path) {
+        self.write_error = crate::store::replace(&dir.join("transcript.txt"), self.transcript())
+            .err()
+            .map(|e| format!("Nie zapisano transkrypcji. Ponowię zapis. {e}"));
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        self.write_error.clone().or_else(|| self.error.clone())
+    }
+
+    pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {
+        if self.write_error.is_some() {
+            crate::store::replace(&dir.join("transcript.txt"), self.transcript())?;
+            self.write_error = None;
+        }
+        Ok(())
+    }
+
     pub fn transcript(&self) -> String {
         let current = self
             .lines
@@ -336,7 +357,8 @@ pub fn complete_with_language(
     let mut c = feed.lock().unwrap();
     c.partial.remove(&(source, String::new()));
     c.insert_language(ms, source, text.trim(), language);
-    crate::store::replace(&dir.join("transcript.txt"), c.transcript())
+    c.checkpoint(dir);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -613,7 +635,7 @@ async fn stream(
                         }
                         if v["type"]=="session.updated" || v["type"]=="transcription_session.updated"{updating=false;}
                         if turns.event(source,&v,&mut c)?{
-                            crate::store::replace(&dir.join("transcript.txt"),c.transcript())?;
+                            c.checkpoint(dir);
                         }
                     }
                     Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err("Rozłączono sesję transkrypcji.".into()),
@@ -696,10 +718,8 @@ pub async fn run(
             checked = Instant::now();
             let rows = reader.snapshot();
             let mut c = feed.lock().unwrap();
-            if c.panel_update(rows, stamp)
-                && let Err(e) = crate::store::replace(&dir.join("transcript.txt"), c.transcript())
-            {
-                c.error = Some(e);
+            if c.panel_update(rows, stamp) {
+                c.checkpoint(&dir);
             }
         }
         loop {

@@ -445,7 +445,7 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
         "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
-        "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.error.clone()),
+        "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
         "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision).then(||c.transcript())
     }))
 }
@@ -482,7 +482,8 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let save = store::save(&dir, &meeting);
         let streamed = worker.await;
         save?;
-        let c = feed.lock().unwrap();
+        let mut c = feed.lock().unwrap();
+        let transcript = c.flush(&dir);
         let mut billing = app.billing.lock().unwrap();
         if let Some((_, report)) = billing.as_mut() {
             report.audio(c.sent_ms);
@@ -491,6 +492,7 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
             }
             report.save(&dir)?;
         }
+        transcript?;
         store::export(&dir)?;
         audio?;
         streamed.map_err(|_| "Przerwano zapis transkrypcji.")?;
