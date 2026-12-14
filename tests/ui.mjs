@@ -67,7 +67,7 @@ try {
         case 'vocabulary':return;
         case 'start':window.resumed=!!args.resume;return id;
         case 'meter':if(window.resumed)return {costs,speaker:'',revision:0,text:null,preview:'',levels:[0,0],ms:17500};
-          return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
+          return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:window.audioTime??12500,
           suggestions:args.revision?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
         case 'record_timing':{
           const task=costs.tasks.find(t=>t.mode===args.mode);
@@ -83,7 +83,8 @@ try {
           if(args.id!==id)throw Error('wrong meeting');
           await window.setTestNote(args);return;
         case 'assist':
-          if(args.request.mode==='summary'){
+          if(['summary','final'].includes(args.request.mode)){
+            if(args.request.mode==='final')costs.tasks.push({mode:'final',model:args.request.model,usd:0,missing:0,calls:1,input:100,cached:0,output:25});
             await new Promise(resolve=>setTimeout(resolve,240));
             summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
             return {text:summary,question_index:null,suggested_title:'Plan piątkowego wdrożenia'};
@@ -127,6 +128,8 @@ try {
   const close=()=>page.keyboard.press('Escape');
   await page.waitForSelector('#outputs button[value=abc]',{state:'attached'});
   assert.equal(await el('account').inputValue(),'personal');
+  assert.equal(await el('summaryTime').inputValue(),'180');
+  assert.equal(await el('finalSummary').getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert(await el('record').isEnabled());
   const before=await page.evaluate(()=>window.calls.length);
@@ -179,7 +182,12 @@ try {
   assert.equal(await el('writer').getAttribute('value'),'gemini-custom-id');
   await el('writer').click();
   await model('gemini-4-neon').click();
+  await el('questionModel').click();
+  await model('gpt-6.1-terra').click();
+  await el('finalModel').click();
+  await model('claude-opus-5-5').click();
   assert.equal(await el('brain').getAttribute('value'),'claude-haiku-5-5');
+  await el('finalModel').scrollIntoViewIfNeeded();
   await page.screenshot({path:'target/models.png'});
   await el('stt').selectOption('gpt-live-transcribe');
   assert.equal(await el('adaptive').getAttribute('aria-pressed'),'true');
@@ -272,13 +280,14 @@ try {
     return height('hint')/(height('hint')+height('summary'));
   });
   assert(Math.abs(await hintShare()-.30)<.01);
+  await liveDivider.hover();
   const handle=await liveDivider.boundingBox();
   await page.mouse.move(handle.x+handle.width/2,handle.y+4);
   await page.mouse.down();
   await page.mouse.move(handle.x+handle.width/2,handle.y+85,{steps:5});
   await page.mouse.up();
   const resized=await hintShare();
-  assert(resized>.39 && resized<.49);
+  assert(resized>.39 && resized<.49,'Dragged hint height: '+resized);
   await liveDivider.press('ArrowUp');
   assert(Math.abs(await hintShare()-(resized-.05))<.01);
   await liveDivider.dblclick();
@@ -368,6 +377,9 @@ try {
   assert.equal(await el('editPrompts').getAttribute('aria-expanded'),'false');
   await el('editPrompts').click();
   await el('hintTime').selectOption('5');
+  assert.equal(await el('summaryNext').textContent(),'Za 2:48');
+  assert.equal(await el('timing').textContent(),'5 s / 3 min');
+  await page.screenshot({path:'target/note-frequency.png'});
   await el('summaryTime').selectOption('40');
   await el('hintPrompt').fill('Zapytaj o testy');
   assert(!await el('questionForm').isVisible());
@@ -541,7 +553,9 @@ try {
   assert.equal(await el('liveAnswers').evaluate(e=>e.scrollTop),0);
   await page.screenshot({path:'target/long-answer.png'});
   await close();
-  await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
+  assert(!await page.evaluate(()=>window.calls.some(c=>c.args?.request?.mode==='summary')));
+  await el('summaryNow').click();
+  await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'));
   await page.locator('main').evaluate(e=>e.scrollTop=0);
   await page.screenshot({path:'target/live.png'});
   assert.equal(await page.locator('#summary strong').innerText(),'piątek');
@@ -650,6 +664,9 @@ try {
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_hint,/wycofania zmian/);
   assert(!requests.find(r=>r.mode==='summary').extra);
+  assert.equal(requests.find(r=>r.mode==='summary').model,'gemini-4-neon');
+  assert.equal(requests.find(r=>r.mode==='hint').model,'claude-haiku-5-5');
+  assert.equal(requests.find(r=>r.mode==='ask').model,'gpt-6.1-terra');
   assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes('Kiedy?')));
   const samples=calls.filter(c=>c.command==='record_timing'&&c.args.mode==='hint').map(c=>c.args.sample);
   assert.equal(samples[0].wait_ms,0);
@@ -681,6 +698,11 @@ try {
   await close();
   await el('stop').click();
   await el('saveTitle').waitFor();
+  const finals=await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='final'));
+  assert.equal(finals.length,1);
+  assert.equal(finals[0].args.request.model,'claude-opus-5-5');
+  assert.match(finals[0].args.request.previous,/Wdrożenie/);
+  assert(await page.evaluate(()=>window.calls.some(c=>c.command==='record_timing' && c.args.mode==='final' && c.args.model==='claude-opus-5-5')));
   assert.equal(title,'Plan piątkowego wdrożenia');
   assert.equal(await el('saveTitle').inputValue(),title);
   assert.match(await el('list').innerText(),/Plan piątkowego wdrożenia/);
@@ -708,6 +730,10 @@ try {
   assert.doesNotMatch(await el('text').innerText(),/Kiedy\?|Plan testów/);
   assert.match(await el('savedCost').innerText(),/0,0084 USD/);
   assert.match(await el('savedCost').innerText(),/2,016 USD\/h/);
+  await el('savedCost').click();
+  await el('costPanel').waitFor();
+  assert.match(await el('costContent').innerText(),/Podsumowanie końcowe/);
+  await close();
   await tool('prompts').click();
   await el('settings').click();
   assert(!await el('dock').isVisible());
@@ -758,6 +784,7 @@ try {
   await el('ask').click();
   await page.waitForFunction(()=>document.querySelector('#questionsTab').textContent.includes('3'));
   assert.equal(saved[2].reply_to,0);
+  assert.equal(saved[2].model,'gpt-6.1-terra');
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='assist').args.request.prompt),'Odpowiedz w dwóch zdaniach.');
   assert(saved[2].after);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='start').length),0);
@@ -846,6 +873,8 @@ try {
   assert.match(await el('catalogStatus').innerText(),/HTTP 503/);
   await close();
   await el('account').selectOption('work');
+  assert.equal(await el('questionModel').getAttribute('value'),'');
+  assert.equal(await el('finalModel').getAttribute('value'),'');
   await el('writer').click();
   assert(await model('gpt-work-only').isVisible());
   assert.equal(await model('gemini-4-neon').count(),0);
@@ -853,6 +882,8 @@ try {
   await close();
   await el('account').selectOption('personal');
   assert.equal(await el('writer').getAttribute('value'),'gemini-4-neon');
+  assert.equal(await el('questionModel').getAttribute('value'),'gpt-6.1-terra');
+  assert.equal(await el('finalModel').getAttribute('value'),'claude-opus-5-5');
   await el('writer').click();
   assert.equal(await model('gpt-work-only').count(),0);
   await close();
@@ -906,6 +937,61 @@ try {
   assert.equal(await search.inputValue(),'');
   assert(!await page.evaluate(()=>settings().keywords.includes('Łódź')));
   assert(await page.evaluate(()=>settings().keywords.includes('Łódź Widzew')));
+  // Simulate a profile from before the model split, then drive the recorder clock.
+  await page.evaluate(()=>{
+    localStorage.clear();
+    localStorage.setItem('model.personal.brain','gpt-6.1-terra');
+    localStorage.setItem('model.personal.writer','gemini-4-neon');
+    localStorage.setItem('summaryTime','45');
+    localStorage.setItem('hintTime','0');
+  });
+  await page.reload();
+  await el('record').waitFor();
+  assert.equal(await el('questionModel').getAttribute('value'),'gpt-6.1-terra');
+  assert.equal(await el('finalModel').getAttribute('value'),'gemini-4-neon');
+  assert.equal(await el('summaryTime').inputValue(),'180');
+  const noteCalls=()=>page.evaluate(()=>window.calls.filter(c=>['summary','final'].includes(c.args?.request?.mode)).map(c=>c.args.request.mode));
+  const setTime=async ms=>{
+    await page.evaluate(t=>{window.audioTime=t;},ms);
+    await page.waitForFunction(t=>elapsed===t,ms);
+  };
+  await el('record').click();
+  await setTime(179999);
+  assert.deepEqual(await noteCalls(),[]);
+  await el('pause').click();
+  await setTime(180000);
+  assert.deepEqual(await noteCalls(),[]);
+  await el('pause').click();
+  await page.waitForFunction(()=>summary.includes('Wdrożenie'));
+  await setTime(360000);
+  assert.deepEqual(await noteCalls(),['summary']);
+  await el('stop').click();
+  await el('saveTitle').waitFor();
+  assert.deepEqual(await noteCalls(),['summary']);
+  await el('new').click();
+  await tool('prompts').click();
+  await el('summaryTime').selectOption('0');
+  await close();
+  await el('record').click();
+  await page.waitForFunction(()=>revision>0);
+  await tool('models').click();
+  await el('finalModel').click();
+  await model('claude-sonnet-5-5').click();
+  assert.equal(await el('writer').getAttribute('value'),'gemini-4-neon');
+  await close();
+  await el('stop').click();
+  await el('saveTitle').waitFor();
+  assert.deepEqual(await noteCalls(),['summary','final']);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='final').args.request.model),'claude-sonnet-5-5');
+  await el('new').click();
+  await tool('prompts').click();
+  await el('finalSummary').click();
+  await close();
+  await el('record').click();
+  await page.waitForFunction(()=>revision>0);
+  await el('stop').click();
+  await el('saveTitle').waitFor();
+  assert.deepEqual(await noteCalls(),['summary','final']);
   assert.deepEqual(failures,[]);
   console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

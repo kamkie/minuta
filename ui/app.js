@@ -45,7 +45,8 @@ function controls() {
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
   syncMeetings();
-  for(const id of ['account','stt','teams','context','adaptive','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of ['account','stt','teams','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of [...modelIds,'finalSummary'])$(id).disabled=locked;
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
@@ -237,9 +238,9 @@ async function fresh() {
 let revision=0, transcript='', summary='', lastError='', lastQA='', lastHint='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
-let elapsed=0, sessionStart=0;
+let elapsed=0, lastSummaryModel='';
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
@@ -250,13 +251,18 @@ function labels(){
   renderSettings();
   document.body.classList.toggle('showMetrics',isOn('showMetrics'));
   $('toggleMetrics').setAttribute('aria-pressed',String(isOn('showMetrics')));
-  $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('brain').value||'Wybierz model'].join(' · ');
-  const timing = id=>+$(id).value ? $(id).value+' s' : 'ręcznie';
+  $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('questionModel').value||'Wybierz model'].join(' · ');
+  const timing = id=>+$(id).value ? $(id).selectedOptions[0].textContent.replace(/^Co /,'') : 'ręcznie';
   $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
   controls();
 }
 async function initialize(){
   keys=await invoke('accounts');
+  if(localStorage.getItem('finalSummary')===null){
+    const oldTime=localStorage.getItem('summaryTime');
+    localStorage.setItem('finalSummary',String(oldTime!=='0'));
+    if(oldTime==='45')localStorage.removeItem('summaryTime');
+  }
   for(const id of preferences){
     if(id==='hintPrompt' && localStorage.getItem(id)==='Podpowiedz w jednym zdaniu, co teraz powiedzieć lub o co zapytać.'){
       localStorage.removeItem(id);
@@ -295,15 +301,17 @@ function recentQuestions(text){
     return speech.match(/[^.!?]+\?/g)||[];
   }).map(hintKey).filter(Boolean);
 }
-function request(mode,question='',wait_ms=null,image=null){
+function request(task,question='',wait_ms=null,image=null){
+  const mode=task==='final'?'summary':task;
   const after=mode==='ask' && archivedQuestions();
   if(!after && !isOn('analysis'))return;
   if (pending.has(mode)) return pending.get(mode);
   const asking=mode==='ask';
   const button=$(mode==='ask'?'ask':mode+'Now');
   const id=active;
-  const req={mode, account:$('account').value, model:$(mode==='summary'?'writer':'brain').value,
+  const req={mode:task, account:$('account').value, model:$(modelFields[task]).value,
     prompt:$(mode+'Prompt').value,previous:after?'':summary,question};
+  if(mode==='summary')lastSummaryModel=req.model;
   if(after){
     req.after=true;
     req.reply_to=replyTo;
@@ -373,14 +381,14 @@ function request(mode,question='',wait_ms=null,image=null){
     button.classList.remove('busy');
     failed.delete(mode);
     try {
-      await invoke('record_timing',{id,mode:after?'followup':mode,model:req.model,sample:{wait_ms,first_ms,total_ms}});
+      await invoke('record_timing',{id,mode:after?'followup':task,model:req.model,sample:{wait_ms,first_ms,total_ms}});
     } catch(e){warn('Nie udało się zapisać czasu odpowiedzi. '+e);}
   }).catch(e=>{
     finished=true;
     if(asking)box.textContent='Nie udało się uzyskać odpowiedzi. '+String(e);
     else if(first!==null && active===id)box.replaceChildren(...previous);
     failed.add(mode);
-    if (active===id) warn(String(e)+' Po poprawieniu ustawień ponów ręcznie.');
+    if (active===id) warn(task==='final'?'Nie udało się przygotować podsumowania końcowego. '+e:String(e)+' Po poprawieniu ustawień ponów ręcznie.');
   }).finally(()=>{
     button.classList.remove('busy');
     delete started[mode];
@@ -396,20 +404,22 @@ function update(mode,force=false){
     return;
   }
   const now=performance.now(), cadence=Number($(mode+'Time').value);
-  const next=lastStart[mode]==null?sessionStart+(mode==='hint'?0:10000):lastStart[mode]+cadence*1000;
+  const time=mode==='summary'?elapsed:now;
+  const next=lastStart[mode]==null?time:lastStart[mode]+cadence*1000;
   const dirty=seen[mode]!==revision;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
   const label=lastTotal[mode]!=null?(lastTotal[mode]/1000).toFixed(2).replace('.',',')+' s':'Czasy';
   if(stats.textContent!==label)stats.textContent=label;
+  const left=Math.ceil((next-time)/1000);
   const remaining=started[mode]!=null?Math.floor((now-started[mode])/1000)+' s…':
-    automatic && next>now?'Za '+Math.ceil((next-now)/1000)+' s':'';
+    automatic && left>0?'Za '+(left>=60?Math.floor(left/60)+':'+pad(left%60):left+' s'):'';
   if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
-  if(!force && (!automatic || now<next)) return;
+  if(!force && (!automatic || time<next)) return;
   const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
   seen[mode]=revision;
-  lastStart[mode]=now;
+  lastStart[mode]=time;
   waitingSince[mode]=null;
   return request(mode,'',wait);
 }
@@ -483,11 +493,12 @@ async function startMeeting(resume=null){
   $('preview').turn=null;
   $('follow').hidden=true;
   failed.clear();
-  elapsed=0;
-  sessionStart=performance.now();
+  elapsed=old?.duration||0;
+  lastSummaryModel='';
   for(const mode of ['hint','summary']){
     seen[mode]=0;
-    lastStart[mode]=waitingSince[mode]=lastTotal[mode]=null;
+    lastStart[mode]=mode==='summary'?elapsed:null;
+    waitingSince[mode]=lastTotal[mode]=null;
     $(mode+'Next').textContent='';
     $(mode+'Stats').textContent='Czasy';
     $(mode+'Stats').disabled=true;
@@ -546,9 +557,12 @@ action('stop',()=>serial(async()=>{
   await Promise.allSettled([...pending.values()]);
   lastQA='';
   $('answer').replaceChildren();
-  if(isOn('analysis') && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || (!summary && revision))) {
-    $('text').textContent='Zapisuję ostatnie ustalenia…';
-    await request('summary');
+  const differentModel=lastSummaryModel!==$('finalModel').value;
+  const canSummarize=differentModel || !failed.has('summary');
+  if(isOn('analysis') && isOn('finalSummary') && data.transcript.trim() && canSummarize &&
+     (needsUpdate || (revision && (!summary || differentModel)))) {
+    $('text').textContent='Przygotowuję podsumowanie końcowe…';
+    await request('final');
   }
   data=await invoke('open_meeting',{id:active});
   display(data);
@@ -578,7 +592,7 @@ $('questionForm').onsubmit=e=>{
   if(after){
     if(doc.questions_error)return warn(doc.questions_error);
     if(!doc.transcript && !doc.summary && !doc.questions?.some(x=>x.answer) && !attachment)return warn('Brak treści spotkania. Dodaj zdjęcie do pytania.');
-    if(!$('account').value || !$('brain').value){
+    if(!$('account').value || !$('questionModel').value){
       openPanel('modelsPanel');
       return warn('Wybierz konto i model dla pytań.');
     }
@@ -669,7 +683,7 @@ function showBill(){
   line(content,'h3','Analiza rozmowy');
   line(content,'p','Czekanie liczę od pierwszej nowej wypowiedzi w transkrypcji do automatycznego wywołania. Czasy pierwszego tekstu i całej odpowiedzi liczę od wywołania.');
   if(!costs.tasks.length)line(content,'p','Brak odpowiedzi modelu.');
-  const modes={hint:'Podpowiedzi',summary:'Podsumowania',ask:'Pytania na żywo',followup:'Pytania po spotkaniu'};
+  const modes={hint:'Podpowiedzi',summary:'Notatka na żywo',final:'Podsumowanie końcowe',ask:'Pytania na żywo',followup:'Pytania po spotkaniu'};
   for(const task of costs.tasks){
     const row=line(content,'section','');
     row.dataset.mode=task.mode;

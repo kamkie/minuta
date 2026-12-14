@@ -337,10 +337,13 @@ function keyForms(){
     $('keyForms').append(box);
   });
 }
+const modelFields={hint:'brain',ask:'questionModel',summary:'writer',final:'finalModel'};
+const modelIds=Object.values(modelFields);
+const activeModels=()=>modelIds.filter(id=>id!=='finalModel'||isOn('finalSummary')).map(id=>$(id).value.trim());
 function needs(){
   const stt=$('stt').value;
   const models=[stt];
-  if(isOn('analysis')) models.push($('brain').value.trim(),$('writer').value.trim());
+  if(isOn('analysis')) models.push(...activeModels());
   if(models.includes(''))return !$('account').value?'Wybierz konto API.':catalogBusy()?'Pobieranie modeli…':'Wybierz modele analizy.';
   const cloud=[...new Set(models.map(provider).filter(p=>p!=='whisper'))];
   if(stt==='whisper' && !keys.whisper)return 'Brak plików Whisper. Uruchom whisper.ps1.';
@@ -350,7 +353,7 @@ function needs(){
   return missing.length?'Brak klucza API · '+missing.map(p=>names[p]).join(', '):'';
 }
 function renderSettings(){
-  for(const id of ['brain','writer']){
+  for(const id of modelIds){
     const model=$(id).value;
     $(id).textContent=model?names[provider(model)]+' · '+model:'Wybierz model';
   }
@@ -367,7 +370,7 @@ function renderSettings(){
   $('apiHelp').textContent=needs();
   $('configure').hidden=!needs();
   $('configure').textContent=needs()+' Otwórz ustawienia';
-  const analysisNames=[...new Set(['brain','writer'].map(id=>$(id).value.trim()).filter(Boolean).map(id=>names[provider(id)]))].join(' i ');
+  const analysisNames=new Intl.ListFormat('pl').format([...new Set(activeModels().filter(Boolean).map(id=>names[provider(id)]))]);
   $('notice').textContent=(offline?'Whisper przetwarza audio lokalnie. ':'Dźwięk trafia do '+names[provider(model)]+'. ')+
     (ai && analysisNames?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
     (!offline||ai?'API jest płatne. ':'')+'Poinformuj uczestników o nagrywaniu.';
@@ -631,7 +634,7 @@ function invalidateCatalog(account,service){
 }
 function loadProfile(){
   const account=$('account').value;
-  for(const id of ['brain','writer']){
+  for(const id of modelIds){
     const key=choiceKey(account,id);
     // Migrate explicit choices from earlier releases only into the active profile.
     if(account && localStorage.getItem(id)){
@@ -639,6 +642,17 @@ function loadProfile(){
       localStorage.removeItem(id);
     }
     $(id).value=account?localStorage.getItem(key)||'':'';
+  }
+  // Split previously shared choices once per profile, before catalog suggestions.
+  const migrated=choiceKey(account,'split');
+  if(account && !localStorage.getItem(migrated)){
+    for(const [id,source] of [['questionModel','brain'],['finalModel','writer']]){
+      if(!$(id).value && $(source).value){
+        $(id).value=$(source).value;
+        localStorage.setItem(choiceKey(account,id),$(id).value);
+      }
+    }
+    localStorage.setItem(migrated,'1');
   }
   syncCatalog();
 }
@@ -658,7 +672,7 @@ function suggestDefault(){
   // a saved choice, even when the provider stops listing it.
   const quick=ids.find(id=>/(?:^gpt-[\d.]+-luna|^gemini-[\d.]+-hydrogen|^claude-haiku-[\d-]+)$/.test(id)) ||
     ids.find(id=>/-(mini|flash-lite|flash)$/.test(id));
-  if(quick)for(const id of ['brain','writer'])if(!$(id).value)$(id).value=quick;
+  if(quick)for(const id of modelIds)if(!$(id).value)$(id).value=quick;
 }
 async function fetchModels(account,service,force){
   const data=catalog(account,service);
@@ -694,7 +708,7 @@ function bindModelPicker(){
   const dialog=$('picker'), search=$('modelSearch'), list=$('catalog'), refresh=$('refreshModels');
   let field, profile, filter='';
   function choose(id){
-    if(!profile || profile!==$('account').value)return;
+    if(locked || !profile || profile!==$('account').value)return;
     field.value=id;
     localStorage.setItem(choiceKey(profile,field.id),id);
     labels();dialog.close();
@@ -753,7 +767,7 @@ function bindModelPicker(){
     if(focused)Array.from(list.querySelectorAll('button')).find(b=>b.dataset.model===focused)?.focus({preventScroll:true});
   }
   redrawCatalog=()=>{if(dialog.open && profile===$('account').value)draw(true);};
-  for(const id of ['brain','writer']){
+  for(const id of modelIds){
     $(id).onclick=()=>{
       field=$(id);profile=$('account').value;filter='';
       $('pickTitle').textContent=field.labels[0].textContent;

@@ -190,10 +190,14 @@
       <h3>Analiza rozmowy</h3>
       <button type="button" class="quiet device" id="analysis" aria-pressed="true">Podpowiedzi, pytania i podsumowania</button>
       <div id="analysisSettings">
-        <label for="brain">Podpowiedzi i pytania</label>
+        <label for="brain">Podpowiedzi</label>
         <button id="brain" class="modelChoice" aria-haspopup="dialog"></button>
-        <label for="writer">Podsumowania</label>
+        <label for="questionModel">Pytania podczas i po spotkaniu</label>
+        <button id="questionModel" class="modelChoice" aria-haspopup="dialog"></button>
+        <label for="writer">Notatka na żywo</label>
         <button id="writer" class="modelChoice" aria-haspopup="dialog"></button>
+        <label for="finalModel">Podsumowanie końcowe</label>
+        <button id="finalModel" class="modelChoice" aria-haspopup="dialog"></button>
       </div>
       <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
     </section>
@@ -227,8 +231,10 @@
         <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="hintPrompt">Zaproponuj w jednym zdaniu konkretną odpowiedź, którą mogę wypowiedzieć wprost. Gdy brakuje faktów, zaproponuj sposób ich sprawdzenia lub następny krok.</textarea>
         <button type="button" class="quiet device" id="useQA" aria-pressed="true">Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</button>
-        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
+        <div class="row"><label for="summaryPrompt">Notatka na żywo</label><select id="summaryTime" aria-label="Odświeżanie notatki na żywo"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45">Co 45 s</option><option value="90">Co 90 s</option><option value="120">Co 2 min</option><option value="180" selected>Co 3 min</option><option value="300">Co 5 min</option><option value="600">Co 10 min</option><option value="0">Na żądanie</option></select></div>
         <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
+        <button type="button" class="quiet device" id="finalSummary" aria-pressed="true">Podsumuj przy zakończeniu spotkania</button>
+        <small>Oba modele korzystają z instrukcji powyżej. Jeśli notatka jest aktualna i model jest ten sam, Minuta zapisze ją bez kolejnego wywołania.</small>
       </section>
 
   </dialog>

@@ -619,10 +619,15 @@ async fn assist(
     } else {
         None
     };
+    // Both summaries use the same format and file, but have separate billing and timing.
+    let task = match request.mode.as_str() {
+        "final" => "summary",
+        mode => mode,
+    };
     let reply = notes::ask(
         &key,
         &request.model,
-        &request.mode,
+        task,
         &request.prompt,
         &request.previous,
         text,
@@ -650,7 +655,7 @@ async fn assist(
     })?;
     save_answer?;
     let response = reply.text.map(|mut text| {
-        let suggested_title = if request.mode == "summary" {
+        let suggested_title = if task == "summary" {
             notes::take_title(&mut text)
         } else {
             None
@@ -664,7 +669,7 @@ async fn assist(
     if after {
         return response;
     }
-    if request.mode == "summary"
+    if task == "summary"
         && let Ok(answer) = &response
     {
         store::replace(&dir.join("summary.md"), &answer.text)?;
