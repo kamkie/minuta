@@ -193,7 +193,8 @@ fn request_body(
             json!({
                 "model": model,
                 "system": instructions,
-                "max_tokens": 4096,
+                "max_tokens": if matches!(mode, "final" | "digest")
+                    && model.split('-').find_map(|part| part.parse::<u32>().ok()).is_some_and(|generation| (4..100).contains(&generation)) { 16384 } else { 4096 },
                 "messages": [{"role":"user","content":content}],
             })
         }
@@ -337,12 +338,20 @@ pub async fn list_models(service: String, account: String) -> Result<Vec<String>
     Ok(ids.into_iter().collect())
 }
 
-fn response_text(service: &str, body: &Value) -> Result<String, String> {
+fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, String> {
     let mut parts = Vec::new();
+    // Keep an explicitly marked partial final note. An incomplete digest
+    // must never silently become the input to the next part of the meeting.
+    let truncated = mode == "final"
+        && match service {
+            "gemini" => body["candidates"][0]["finishReason"] == "MAX_TOKENS",
+            "claude" => body["stop_reason"] == "max_tokens",
+            _ => false,
+        };
     match service {
         "gemini" => {
             let candidate = &body["candidates"][0];
-            if candidate["finishReason"] != "STOP" {
+            if candidate["finishReason"] != "STOP" && !truncated {
                 return Err("Gemini nie zwróciło pełnej odpowiedzi.".into());
             }
             for part in candidate["content"]["parts"]
@@ -357,7 +366,7 @@ fn response_text(service: &str, body: &Value) -> Result<String, String> {
             }
         }
         "claude" => {
-            if body["stop_reason"] != "end_turn" {
+            if body["stop_reason"] != "end_turn" && !truncated {
                 return Err("Claude nie zwrócił pełnej odpowiedzi.".into());
             }
             for part in body["content"].as_array().ok_or("Brak wyniku Claude.")? {
@@ -392,7 +401,16 @@ fn response_text(service: &str, body: &Value) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err(format!("Brak tekstu w odpowiedzi API ({service})."));
     }
-    Ok(text.trim().to_owned())
+    let mut text = text.trim().to_owned();
+    if truncated {
+        let title = take_title(&mut text)
+            .map(|t| format!("TITLE: {t}\n"))
+            .unwrap_or_default();
+        text = format!(
+            "{title}**Notatka niepełna. Model osiągnął limit długości odpowiedzi.**\n\n{text}"
+        );
+    }
+    Ok(text)
 }
 
 pub struct Reply {
@@ -618,7 +636,7 @@ pub async fn ask(
     };
     Ok(Reply {
         charge: crate::pricing::price(model, &result),
-        text: response_text(service, &result),
+        text: response_text(service, &result, mode),
     })
 }
 
@@ -844,7 +862,10 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(response_text("openai", &body).unwrap(), "Zażółć gęślą");
+        assert_eq!(
+            response_text("openai", &body, "ask").unwrap(),
+            "Zażółć gęślą"
+        );
         let charge = crate::pricing::price("gpt-6.1-terra", &body);
         assert_eq!(
             (charge.input, charge.output, charge.usd),
@@ -862,7 +883,7 @@ mod tests {
             .push(format!("data: {terminal}\n\n").as_bytes(), &|_| {})
             .unwrap()
             .unwrap();
-        assert!(response_text("openai", &body).is_err());
+        assert!(response_text("openai", &body, "ask").is_err());
         assert_eq!(crate::pricing::price("gpt-6.1-terra", &body).output, 3);
         for invalid in ["data: {\"type\":\"error\"}\n\n", "data: invalid\n\n"] {
             assert!(
@@ -909,7 +930,7 @@ mod tests {
             {"type":"message","content":[{"type":"output_text","text":"- Ship it!"}]}
         ]});
         assert_eq!(
-            response_text("openai", &reply).unwrap(),
+            response_text("openai", &reply, "ask").unwrap(),
             "Plan na dziś\n- Ship it!"
         );
     }
@@ -919,8 +940,10 @@ mod tests {
         let reply = json!({"status":"incomplete","output":[
             {"type":"message","content":[{"type":"output_text","text":"Partial"}]}
         ]});
-        assert!(response_text("openai", &reply).is_err());
-        assert!(response_text("openai", &json!({"status":"completed","output":[]})).is_err());
+        assert!(response_text("openai", &reply, "ask").is_err());
+        assert!(
+            response_text("openai", &json!({"status":"completed","output":[]}), "ask").is_err()
+        );
     }
 
     #[test]
@@ -1071,11 +1094,30 @@ mod tests {
         let mut claude = json!({"stop_reason":"end_turn","content":[
             {"type":"thinking","thinking":"Skip"},{"type":"text","text":"Hola"}
         ]});
-        assert_eq!(response_text("gemini", &gemini).unwrap(), "Hola");
-        assert_eq!(response_text("claude", &claude).unwrap(), "Hola");
+        assert_eq!(response_text("gemini", &gemini, "ask").unwrap(), "Hola");
+        assert_eq!(response_text("claude", &claude, "ask").unwrap(), "Hola");
         gemini["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
         claude["stop_reason"] = json!("max_tokens");
-        assert!(response_text("gemini", &gemini).is_err());
-        assert!(response_text("claude", &claude).is_err());
+        for (service, result) in [("gemini", gemini), ("claude", claude)] {
+            assert!(response_text(service, &result, "digest").is_err());
+            assert!(response_text(service, &result, "ask").is_err());
+            let note = response_text(service, &result, "final").unwrap();
+            assert!(note.starts_with("**Notatka niepełna") && note.ends_with("Hola"));
+        }
+        let body = |mode| {
+            request_body(
+                "claude-sonnet-5-5",
+                mode,
+                "",
+                "",
+                "Test",
+                "",
+                &Extra::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(body("final")["max_tokens"], 16384);
+        assert_eq!(body("digest")["max_tokens"], 16384);
+        assert_eq!(body("hint")["max_tokens"], 4096);
     }
 }
