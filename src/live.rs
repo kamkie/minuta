@@ -727,20 +727,18 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
     loop {
         let delay = *backoff;
         *backoff = (delay * 2).min(Duration::from_secs(8));
-        let attempt = async {
-            tokio::time::sleep(delay).await;
-            connect_once().await
-        };
-        let result = tokio::select! {
+        // Stop skips backoff but lets a final connection drain queued audio.
+        // The worker's shutdown deadline bounds the handshake and drain together.
+        let last_attempt = tokio::select! {
             biased;
-            _ = stop.changed() => return None,
-            result = attempt => result,
+            _ = stop.changed() => true,
+            _ = tokio::time::sleep(delay) => false,
         };
-        match result {
+        match connect_once().await {
             Ok(next) => return Some(next),
             Err(e) => {
                 feed.lock().unwrap().error = Some(format!("{} • {}", LABELS[source], e.message));
-                if !e.retry {
+                if last_attempt || stop.has_changed().is_err() || !e.retry {
                     return None;
                 }
             }
@@ -780,6 +778,7 @@ pub async fn run(
                     if let Some(mut ws) = socket {
                         let gemini = s.borrow().model.starts_with("gemini-");
                         let mut delay = Duration::from_millis(500);
+                        let mut final_attempt = false;
                         loop {
                             let started = Instant::now();
                             let result = if gemini {
@@ -794,7 +793,10 @@ pub async fn run(
                                 c.partial.retain(|(source, _), _| *source != i);
                                 c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
-                            if !e.retry || packets.is_closed() {
+                            if !e.retry
+                                || final_attempt
+                                || (packets.is_closed() && packets.is_empty())
+                            {
                                 break;
                             }
                             if started.elapsed() > Duration::from_secs(30) {
@@ -814,6 +816,7 @@ pub async fn run(
                             else {
                                 break;
                             };
+                            final_attempt = packets.is_closed();
                             ws = next;
                             f.lock().unwrap().error =
                                 Some("Połączono ponownie. W zapisie może być przerwa.".into());

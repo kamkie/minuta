@@ -39,19 +39,32 @@ async fn reconnect_retries_transient_failures_but_stops_on_auth_or_shutdown() {
     assert_eq!(attempts, 4);
     delay = Duration::from_secs(8);
     drop(shutdown);
-    let canceled = reconnect(
-        std::future::pending::<LaneResult<()>>,
+    let last_attempt = reconnect(
+        || std::future::ready(Ok(7)),
         &mut stop,
         &feed,
         1,
         &mut delay,
     );
-    assert!(
-        timeout(Duration::from_secs(1), canceled)
-            .await
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        timeout(Duration::from_secs(1), last_attempt).await.unwrap(),
+        Some(7)
     );
+    let exhausted = reconnect(
+        || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(LaneError::transient("offline")))
+        },
+        &mut stop,
+        &feed,
+        1,
+        &mut delay,
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(1), exhausted).await.unwrap(),
+        None
+    );
+    assert_eq!(attempts, 5);
 }
 
 #[tokio::test]
