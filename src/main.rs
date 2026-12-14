@@ -688,6 +688,9 @@ fn main() {
             }
         }))
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_title(&format!("Minuta {}", app.package_info().version))?;
+            }
             let root = app.path().app_local_data_dir()?.join("Spotkania");
             fs::create_dir_all(&root)?;
 

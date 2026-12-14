@@ -150,7 +150,7 @@ function editTitle(){
 async function saveTitle(title){
   if(title!==$('name').textContent){
     await invoke('rename_meeting',{id:active,title});
-    $('name').textContent=title;
+    $('name').title=$('name').textContent=title;
     await refresh();
   }
 }
@@ -184,7 +184,7 @@ function showResult() {
   const m = meetings.find(m=>m.id===active);
   $('studio').hidden = true; $('result').hidden = false;
   $('date').textContent = stamp(active);
-  $('name').textContent = m?.title || 'Spotkanie';
+  $('name').title=$('name').textContent=m?.title || 'Spotkanie';
   $('duration').textContent = clock(m?.duration || 0);
   $('text').className = 'busy';
   $('text').textContent = 'Kończę zapis spotkania…';
@@ -200,6 +200,7 @@ function display(data, full=false) {
   $('brief').classList.toggle('active', !full);
   $('full').classList.toggle('active', full);
   const text = $('text');
+  text.scrollTop=0;
   text.className = '';
   text.replaceChildren();
   if (full) {

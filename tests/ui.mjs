@@ -707,6 +707,32 @@ try {
   assert.equal(await el('saveTitle').inputValue(),title);
   assert.match(await el('list').innerText(),/Plan piątkowego wdrożenia/);
   await page.screenshot({path:'target/save-title.png'});
+  const savedBar=()=>page.evaluate(()=>['.top','#savedCost','.tabs'].map(sel=>document.querySelector(sel).getBoundingClientRect().top));
+  const checkReading=async()=>{
+    const before=await savedBar();
+    const article=el('text');
+    assert(await article.evaluate(e=>e.scrollHeight>e.clientHeight && e.clientHeight>120));
+    await article.hover();
+    await page.mouse.wheel(0,600);
+    await page.waitForFunction(()=>document.getElementById('text').scrollTop>0);
+    await article.evaluate(e=>e.scrollTop=e.scrollHeight);
+    await page.mouse.wheel(0,500);
+    assert.deepEqual(await savedBar(),before);
+    assert(await page.locator('main').evaluate(e=>e.scrollTop===0 && e.scrollHeight<=e.clientHeight && e.scrollWidth<=e.clientWidth));
+    assert(await article.evaluate(e=>e.getBoundingClientRect().bottom<=innerHeight && nearEnd(e)));
+  };
+  await el('text').evaluate(e=>{
+    for(let i=1;i<=24;i++)appendSummary(e,'## Wdrożenie · etap '+i+'\n- Sprawdzamy wyniki testów.\n- Ewa przygotuje plan wycofania zmian.');
+  });
+  await checkReading();
+  await page.screenshot({path:'target/scroll-result.png'});
+  await page.setViewportSize({width:760,height:600});
+  await tool('prompts').click();
+  await el('text').evaluate(e=>e.scrollTop=0);
+  await checkReading();
+  await page.screenshot({path:'target/scroll-compact.png'});
+  await close();
+  await page.setViewportSize({width:1100,height:820});
   await el('saveTitle').fill('   ');
   assert(!await el('confirmTitle').isEnabled());
   await el('saveTitle').fill(' Release plan ');
@@ -723,7 +749,11 @@ try {
   assert(await el('meetings').isVisible());
   assert.equal(await el('answer').textContent(),'');
   assert.match(await el('text').innerText(),/Friday/);
+  assert.equal(await el('text').evaluate(e=>e.scrollTop),0);
+  await el('text').evaluate(e=>renderTranscript(e,e.innerText.repeat(120)));
+  await checkReading();
   await el('brief').click();
+  assert.equal(await el('text').evaluate(e=>e.scrollTop),0);
   assert.match(await el('text').innerText(),/Wdrożenie/);
   assert.match(await el('text').innerText(),/Wybrane odpowiedzi/);
   assert.match(await el('text').innerText(),/W piątek/);
@@ -778,6 +808,8 @@ try {
   await checkPromptFocus('askPrompt');
   assert(await el('ask').evaluate(b=>b.getBoundingClientRect().bottom<=innerHeight));
   await page.screenshot({path:'target/qa-instruction-light.png'});
+  assert(await el('savedAnswers').evaluate(e=>e.clientHeight>70 && e.scrollHeight>e.clientHeight));
+  assert(await page.locator('main').evaluate(e=>e.scrollTop===0 && e.scrollHeight<=e.clientHeight));
   await el('editAskPrompt').click();
   await el('themeDark').click();
   await el('question').fill('Od której godziny?');
