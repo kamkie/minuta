@@ -97,6 +97,13 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
 }
 
 #[tauri::command]
+fn set_answer_in_note(app: State<App>, id: String, index: usize, selected: bool) -> Result<()> {
+    let dir = store::folder(&app.root, &id)?;
+    let _guard = app.billing.lock().unwrap();
+    store::set_answer_in_note(&dir, index, selected)
+}
+
+#[tauri::command]
 fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
     let path = match id {
         Some(id) => store::folder(&app.root, &id)?,
@@ -515,13 +522,19 @@ fn record_timing(
     })
 }
 
+#[derive(serde::Serialize)]
+struct AssistReply {
+    text: String,
+    question_index: Option<usize>,
+}
+
 #[tauri::command]
 async fn assist(
     app: State<'_, App>,
     id: String,
     mut request: Request,
     on_delta: tauri::ipc::Channel<String>,
-) -> Result<String> {
+) -> Result<AssistReply> {
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
     let _guard = if asking {
@@ -539,11 +552,6 @@ async fn assist(
         costs::Report::load_for_update(&dir)?;
     }
     let doc = store::document(&dir)?;
-    let mut questions = Vec::new();
-    if asking {
-        questions = store::questions(&dir)?;
-        request.extra.thread = store::question_context(&questions, request.reply_to)?;
-    }
     if after {
         request.previous = doc.summary;
     }
@@ -555,16 +563,19 @@ async fn assist(
     let text = &doc.transcript[doc
         .transcript
         .ceil_char_boundary(doc.transcript.len().saturating_sub(max))..];
-    if text.trim().is_empty()
-        && !(asking
-            && (request.extra.image.is_some()
-                || !request.extra.thread.is_empty()
-                || !request.previous.trim().is_empty()))
-    {
-        return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
-    }
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
-    if asking {
+    let question_index = if asking {
+        let _guard = app.billing.lock().unwrap();
+        let mut questions = store::questions(&dir)?;
+        request.extra.thread = store::question_context(&questions, request.reply_to)?;
+        if text.trim().is_empty()
+            && request.extra.image.is_none()
+            && request.extra.thread.is_empty()
+            && request.previous.trim().is_empty()
+        {
+            return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
+        }
+        let index = questions.len();
         questions.push(store::Question {
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
@@ -573,9 +584,15 @@ async fn assist(
             image: request.extra.image.is_some(),
             after,
             reply_to: request.reply_to,
+            in_note: false,
         });
         store::save_questions(&dir, &questions)?;
-    }
+        Some(index)
+    } else if text.trim().is_empty() {
+        return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
+    } else {
+        None
+    };
     let reply = notes::ask(
         &key,
         &request.model,
@@ -590,7 +607,11 @@ async fn assist(
         },
     )
     .await?;
-    let save_answer = if let (Some(entry), Ok(answer)) = (questions.last_mut(), &reply.text) {
+    let save_answer = if let (Some(index), Ok(answer)) = (question_index, &reply.text) {
+        // A previous answer may have been added to the note during this request.
+        let _guard = app.billing.lock().unwrap();
+        let mut questions = store::questions(&dir)?;
+        let entry = questions.get_mut(index).ok_or("Nie znaleziono pytania.")?;
         entry.answer = Some(answer.clone());
         store::save_questions(&dir, &questions)
     } else {
@@ -602,17 +623,21 @@ async fn assist(
         Ok(())
     })?;
     save_answer?;
+    let response = reply.text.map(|text| AssistReply {
+        text,
+        question_index,
+    });
     if after {
-        return reply.text;
+        return response;
     }
     if request.mode == "summary"
-        && let Ok(answer) = &reply.text
+        && let Ok(answer) = &response
     {
-        store::replace(&dir.join("summary.md"), answer)?;
+        store::replace(&dir.join("summary.md"), &answer.text)?;
     }
     let _billing = app.billing.lock().unwrap();
     store::export(&dir)?;
-    reply.text
+    response
 }
 
 fn main() {
@@ -661,6 +686,7 @@ fn main() {
             history,
             spending,
             open_meeting,
+            set_answer_in_note,
             show_files,
             start,
             meter,

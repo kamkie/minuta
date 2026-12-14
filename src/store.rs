@@ -64,6 +64,8 @@ pub struct Question {
     pub image: bool,
     pub after: bool,
     pub reply_to: Option<usize>,
+    #[serde(default)]
+    pub in_note: bool,
 }
 
 pub fn questions(dir: &Path) -> Result<Vec<Question>> {
@@ -138,9 +140,84 @@ pub fn document(dir: &Path) -> Result<Document> {
     })
 }
 
-pub fn export(dir: &Path) -> Result<Document> {
+const NOTE_START: &str = "<!-- minuta:answers -->";
+const NOTE_END: &str = "<!-- /minuta:answers -->";
+
+fn answer_section(entries: &[Question]) -> String {
+    let answers = entries
+        .iter()
+        .filter(|q| q.in_note)
+        .filter_map(|q| q.answer.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect::<Vec<_>>();
+    if answers.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{NOTE_START}\n## Wybrane odpowiedzi\n\n{}\n{NOTE_END}\n\n",
+        answers.join("\n\n")
+    )
+}
+
+// Patch only the generated answers, preserving any edits made outside this section.
+fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
+    let eol = if markdown.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let new = new.replace('\n', eol);
+    if markdown.contains(NOTE_START) || markdown.contains(NOTE_END) {
+        let old = old.replace('\n', eol);
+        if old.is_empty() || !markdown.contains(&old) {
+            return Err("Sekcja wybranych odpowiedzi w Minuta.md została zmieniona ręcznie. Zachowałem jej treść.".into());
+        }
+        return Ok(markdown.replacen(&old, &new, 1));
+    }
+    if let Some(position) = markdown.rfind(&format!("{eol}## Transkrypcja{eol}")) {
+        markdown.insert_str(position + eol.len(), &new);
+    } else if !new.is_empty() {
+        markdown.push_str(&format!("{eol}{eol}{new}"));
+    }
+    Ok(markdown)
+}
+
+pub fn set_answer_in_note(dir: &Path, index: usize, selected: bool) -> Result<()> {
+    let mut entries = questions(dir)?;
+    let entry = entries
+        .get(index)
+        .filter(|e| e.answer.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .ok_or("Brak gotowej odpowiedzi w tym spotkaniu.")?;
+    if entry.in_note == selected {
+        return Ok(());
+    }
+    let old = answer_section(&entries);
+    entries[index].in_note = selected;
+    let path = dir.join("Minuta.md");
+    let new = answer_section(&entries);
+    let markdown = match fs::read_to_string(&path) {
+        Ok(text) => patch_answers(text, &old, &new)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => render_export(dir, &document(dir)?, &new)?,
+        Err(e) => return Err(message(e)),
+    };
+    save_questions(dir, &entries)?;
+    if let Err(e) = replace(&path, markdown) {
+        entries[index].in_note = !selected;
+        save_questions(dir, &entries)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
     let m = read(dir)?;
-    let doc = document(dir)?;
     let date = chrono::NaiveDateTime::parse_from_str(&m.id, "%Y%m%d%H%M%S%3f")
         .map_err(|e| e.to_string())?;
     let mut text = format!(
@@ -156,19 +233,91 @@ pub fn export(dir: &Path) -> Result<Document> {
     if !m.manual.trim().is_empty() {
         text.push_str(&format!("## Moje notatki\n\n{}\n\n", m.manual.trim()));
     }
-    if !doc.transcript.is_empty() {
-        text.push_str(&format!(
-            "{}\n\n## Transkrypcja\n\n{}\n",
-            doc.summary, doc.transcript
-        ));
+    if !doc.summary.is_empty() {
+        text.push_str(&format!("{}\n\n", doc.summary));
     }
-    replace(&dir.join("Minuta.md"), text)?;
+    text.push_str(answers);
+    if !doc.transcript.is_empty() {
+        text.push_str(&format!("## Transkrypcja\n\n{}\n", doc.transcript));
+    }
+    Ok(text)
+}
+
+pub fn export(dir: &Path) -> Result<Document> {
+    let doc = document(dir)?;
+    let section = answer_section(&questions(dir)?);
+    replace(&dir.join("Minuta.md"), render_export(dir, &doc, &section)?)?;
     Ok(doc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_selected_answers_reach_the_export_and_manual_edits_survive() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_scratch")
+            .join(format!(
+                "answer-selection-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_micros()
+            ));
+        fs::create_dir(&dir).unwrap();
+        save(
+            &dir,
+            &Meeting {
+                id: "20261214120000999".into(),
+                title: "Plan".into(),
+                language: "pl".into(),
+                duration: 23000,
+                manual: "Moja notatka".into(),
+            },
+        )
+        .unwrap();
+        let data = serde_json::json!([
+            {"at":"t1","model":"test","question":"Prywatne pytanie","answer":"Pierwsza **odpowiedź**","image":true,"after":false},
+            {"at":"t2","model":"test","question":"Co jeszcze?","answer":"Druga odpowiedź","image":false,"after":true},
+            {"at":"t3","model":"test","question":"Brak","answer":null,"image":false,"after":true}
+        ]);
+        fs::write(dir.join("questions.json"), data.to_string()).unwrap();
+        fs::write(dir.join("transcript.txt"), "Test").unwrap();
+        let note = dir.join("Minuta.md");
+        let read = || fs::read_to_string(&note).unwrap();
+        export(&dir).unwrap();
+        assert!(!read().contains("Wybrane odpowiedzi"));
+        assert!(set_answer_in_note(&dir, 2, true).is_err());
+        assert!(set_answer_in_note(&dir, 3, true).is_err());
+        set_answer_in_note(&dir, 0, true).unwrap();
+        set_answer_in_note(&dir, 0, true).unwrap();
+        assert_eq!(read().matches("Pierwsza").count(), 1);
+        assert!(!read().contains("Prywatne pytanie") && !read().contains("Druga odpowiedź"));
+        fs::write(dir.join("summary.md"), "Nowe ustalenia").unwrap();
+        export(&dir).unwrap();
+        assert!(read().contains("Pierwsza **odpowiedź**") && read().contains("Moja notatka"));
+        let custom = read()
+            .replace("Nowe ustalenia", "Własna treść")
+            .replace('\n', "\r\n");
+        fs::write(&note, &custom).unwrap();
+        set_answer_in_note(&dir, 1, true).unwrap();
+        assert!(read().contains("Druga odpowiedź") && read().contains("Własna treść"));
+        set_answer_in_note(&dir, 1, false).unwrap();
+        assert_eq!(read(), custom);
+        set_answer_in_note(&dir, 0, false).unwrap();
+        assert!(!read().contains("Wybrane odpowiedzi"));
+        assert!(!questions(&dir).unwrap()[0].in_note);
+        assert!(questions(&dir).unwrap()[0].answer.is_some());
+        for name in [
+            "meeting.json",
+            "questions.json",
+            "transcript.txt",
+            "summary.md",
+            "Minuta.md",
+        ] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn saved_questions_survive_reopening_and_context_stays_with_its_meeting() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -190,6 +339,7 @@ mod tests {
                 image: i == 0,
                 after: i > 0,
                 reply_to: if i == 0 { None } else { Some(i - 1) },
+                in_note: false,
             });
             save_questions(&a, &entries).unwrap();
         }
