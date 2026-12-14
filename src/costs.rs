@@ -10,9 +10,18 @@ pub struct Report {
     pub speech: String,
     pub audio_ms: [u64; 2],
     pub audio_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    audio_segments: Vec<AudioSegment>,
     pub llm_usd: f64,
     pub missing: u64,
     pub tasks: Vec<Task>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AudioSegment {
+    model: String,
+    ms: [u64; 2],
+    usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -58,19 +67,55 @@ impl Report {
         bill.audio([0, 0]);
         bill
     }
+    pub fn resume(&mut self, model: &str) {
+        if self.audio_segments.is_empty() {
+            // Import the original price verbatim, including older rates.
+            self.missing += u64::from(self.audio_usd.is_none());
+            self.audio_segments.push(AudioSegment {
+                model: self.speech.clone(),
+                ms: self.audio_ms,
+                usd: self.audio_usd,
+            });
+        }
+        if !self.audio_segments.iter().any(|s| s.model == model) {
+            self.speech.push_str(" + ");
+            self.speech.push_str(model);
+        }
+        self.audio_segments.push(AudioSegment {
+            model: model.to_owned(),
+            ms: [0; 2],
+            usd: None,
+        });
+        self.audio([0; 2]);
+        if self.audio_segments.last().is_some_and(|s| s.usd.is_none()) {
+            self.missing += 1;
+        }
+    }
+
     pub fn audio(&mut self, ms: [u64; 2]) {
         // Duration pricing for OpenAI and published blended estimate for
         // Gemini Transcribe Live (audio input + typical text output), 2026-12-14.
-        self.audio_ms = ms;
-        let rate = match self.speech.as_str() {
+        let current = self.audio_segments.last_mut();
+        let model = current
+            .as_ref()
+            .map_or(self.speech.as_str(), |s| s.model.as_str());
+        let rate = match model {
             "whisper" => Some(0.0),
             "gpt-live-transcribe" => Some(0.017),
             "gpt-transcribe" => Some(0.0045),
             "gemini-transcribe-live-1" => Some(0.0064),
             _ => None,
         };
-        self.audio_usd =
-            rate.map(|per_minute| ms.iter().sum::<u64>() as f64 / 60_000.0 * per_minute);
+        let usd = rate.map(|per_minute| ms.iter().sum::<u64>() as f64 / 60_000.0 * per_minute);
+        if let Some(segment) = current {
+            segment.ms = ms;
+            segment.usd = usd;
+            self.audio_ms = [0, 1].map(|i| self.audio_segments.iter().map(|s| s.ms[i]).sum());
+            self.audio_usd = Some(self.audio_segments.iter().filter_map(|s| s.usd).sum());
+        } else {
+            self.audio_ms = ms;
+            self.audio_usd = usd;
+        }
     }
     pub fn add(&mut self, mode: &str, model: &str, charge: Charge) {
         let index = self
@@ -168,6 +213,46 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_preserves_saved_rates_tasks_and_repeated_meter_reads() {
+        let mut r = Report::new("gpt-live-transcribe");
+        r.audio([60_000, 0]);
+        r.audio_usd = Some(0.021); // historical price
+        r.add(
+            "followup",
+            "test",
+            Charge {
+                input: 10,
+                cached: 0,
+                output: 5,
+                reasoning: 0,
+                usd: Some(0.01),
+            },
+        );
+        r.resume("gpt-transcribe");
+        r.audio([0, 20_000]);
+        r.audio([0, 60_000]);
+        let mut r: Report = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+        r.resume("gpt-live-transcribe");
+        r.audio([30_000, 30_000]);
+        assert_eq!(r.audio_ms, [90_000, 90_000]);
+        assert!((r.audio_usd.unwrap() - 0.0425).abs() < 1e-10);
+        assert_eq!(r.speech, "gpt-live-transcribe + gpt-transcribe");
+        assert_eq!(r.tasks[0].calls, 1);
+        assert_eq!(r.llm_usd, 0.01);
+        assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn missing_history_does_not_hide_new_audio_charges() {
+        let mut r = Report::new("unknown");
+        r.resume("gpt-transcribe");
+        r.audio([60_000, 0]);
+        r.resume("whisper");
+        assert_eq!(r.audio_usd, Some(0.0045));
+        assert_eq!(r.missing, 1);
+    }
+
     #[test]
     fn sums_audio_lanes_without_double_counting_meter_reads() {
         let mut r = Report::new("gpt-live-transcribe");

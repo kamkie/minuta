@@ -200,6 +200,117 @@ fn vocabulary(
     Ok(())
 }
 
+fn previous(dir: &std::path::Path, id: &str) -> Result<(Meeting, live::Feed)> {
+    let meeting = store::read(dir)?;
+    if meeting.id != id {
+        return Err("Identyfikator spotkania nie pasuje do folderu.".into());
+    }
+    let doc = store::document(dir)?;
+    costs::Report::load_for_update(dir)?;
+    let feed = live::Captions::resume(doc.transcript, meeting.duration);
+    Ok((meeting, feed))
+}
+
+fn next_segment(dir: &std::path::Path) -> Result<PathBuf> {
+    // Keep an exact copy of the previous export, including user edits. Both the
+    // backup and the recorder use create_new so an old segment cannot be replaced.
+    let original = match fs::read(dir.join("Minuta.md")) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    for n in 2u64.. {
+        let audio = dir.join(format!("audio-{n:04}.wav"));
+        let backup = dir.join(format!("Minuta-przed-{n:04}.md"));
+        if audio.try_exists().map_err(|e| e.to_string())?
+            || backup.try_exists().map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        if let Some(bytes) = &original {
+            use std::io::Write;
+            fs::File::create_new(backup)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|e| format!("Nie można zapisać kopii Minuta.md: {e}"))?;
+        }
+        return Ok(audio);
+    }
+    Err("Brak wolnej nazwy nagrania.".into())
+}
+
+#[cfg(test)]
+#[test]
+fn resume_preserves_the_archive_and_appends_timestamped_captions() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("_scratch");
+    fs::create_dir_all(&root).unwrap();
+    let dir = root.join(format!(
+        "resume-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let id = "20261214120000999";
+    let meeting = Meeting {
+        id: id.into(),
+        title: "Sprint".into(),
+        duration: 59_800,
+        language: "pl, en".into(),
+        manual: "Moje notatki".into(),
+    };
+    store::save(&dir, &meeting).unwrap();
+    let prefix = "[00:05] Ewa · poprzednia rozmowa\r\n";
+    for (name, data) in [
+        ("audio.wav", "original"),
+        ("audio-0002.wav", "resumed"),
+        ("Minuta.md", "Ręczna korekta"),
+        ("summary.md", "Podsumowanie"),
+        ("questions.json", "[]"),
+        ("transcript.txt", prefix),
+    ] {
+        fs::write(dir.join(name), data).unwrap();
+    }
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    assert!(previous(&dir, "20261214120000998").is_err());
+    fs::write(dir.join("costs.json"), "invalid").unwrap();
+    assert!(previous(&dir, id).is_err());
+    assert_eq!(read("costs.json"), "invalid");
+    costs::Report::new("whisper").save(&dir).unwrap();
+    let (prior, feed) = previous(&dir, id).unwrap();
+    assert_eq!(prior.manual, meeting.manual);
+    assert_eq!(prior.title, meeting.title);
+    assert_eq!(feed.lock().unwrap().transcript(), prefix);
+    assert_eq!(feed.lock().unwrap().revision, 0);
+    assert_eq!(next_segment(&dir).unwrap(), dir.join("audio-0003.wav"));
+    assert_eq!(next_segment(&dir).unwrap(), dir.join("audio-0004.wav"));
+    live::complete(&feed, &dir, 1, 1500, "Later").unwrap();
+    live::complete(&feed, &dir, 0, 250, "Now").unwrap();
+    store::export(&dir).unwrap();
+    assert_eq!(
+        read("transcript.txt"),
+        format!("{prefix}[01:00] Ja · Now\n[01:01] Rozmówcy · Later")
+    );
+    assert_eq!(read("Minuta-przed-0003.md"), "Ręczna korekta");
+    assert_eq!(read("summary.md"), "Podsumowanie");
+    assert_eq!(read("questions.json"), "[]");
+    assert_eq!(read("audio.wav"), "original");
+    assert_eq!(read("audio-0002.wav"), "resumed");
+    for file in [
+        "audio.wav",
+        "audio-0002.wav",
+        "Minuta.md",
+        "summary.md",
+        "questions.json",
+        "transcript.txt",
+        "meeting.json",
+        "costs.json",
+        "Minuta-przed-0003.md",
+        "Minuta-przed-0004.md",
+    ] {
+        fs::remove_file(dir.join(file)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
 #[tauri::command]
 async fn start(
     app: State<'_, App>,
@@ -207,6 +318,7 @@ async fn start(
     settings: live::Settings,
     ids: Vec<String>,
     teams: bool,
+    resume: Option<String>,
 ) -> Result<String> {
     {
         let probe = app.probe.lock().unwrap();
@@ -222,34 +334,55 @@ async fn start(
     }
     let result = async {
         let [mic, system] = groups(&ids)?;
-        let lanes = live::open(&settings, mic, system).await?;
         let now = chrono::Local::now();
-        let id = now.format("%Y%m%d%H%M%S%3f").to_string();
-        let title = if title.trim().is_empty() {
-            now.format("Spotkanie %d.%m · %H:%M").to_string()
-        } else {
-            title.trim().to_owned()
-        };
-        let meeting = Meeting {
-            id: id.clone(),
-            title,
-            language: settings.languages.join(", "),
-            manual: String::new(),
-            duration: 0,
-        };
+        let resuming = resume.is_some();
+        let id = resume.unwrap_or_else(|| now.format("%Y%m%d%H%M%S%3f").to_string());
         let dir = store::folder(&app.root, &id)?;
-        fs::create_dir(&dir).map_err(|e| e.to_string())?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(240);
-        let recorder = match Recorder::start(&dir.join("audio.wav"), ids, tx) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = fs::remove_dir(&dir);
-                return Err(e);
-            }
+        let (meeting, feed) = if resuming {
+            previous(&dir, &id)?
+        } else {
+            let meeting = Meeting {
+                id: id.clone(),
+                title: if title.trim().is_empty() {
+                    now.format("Spotkanie %d.%m · %H:%M").to_string()
+                } else {
+                    title.trim().to_owned()
+                },
+                language: settings.languages.join(", "),
+                manual: String::new(),
+                duration: 0,
+            };
+            (meeting, live::Feed::default())
         };
-        store::save(&dir, &meeting)?;
-        let feed = live::Feed::default();
-        *app.billing.lock().unwrap() = Some((id.clone(), costs::Report::new(&settings.model)));
+        let lanes = live::open(&settings, mic, system).await?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(240);
+        let recorder = {
+            // A follow-up may have finished during connection. Snapshot its bill
+            // under the same lock as update_bill, then activate the new segment.
+            let mut slot = app.billing.lock().unwrap();
+            let (path, report) = if resuming {
+                let mut report = costs::Report::load_for_update(&dir)?;
+                report.resume(&settings.model);
+                (next_segment(&dir)?, report)
+            } else {
+                fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                (dir.join("audio.wav"), costs::Report::new(&settings.model))
+            };
+            let recorder = match Recorder::start(&path, ids, tx) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !resuming {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                    return Err(e);
+                }
+            };
+            if !resuming {
+                store::save(&dir, &meeting)?;
+            }
+            *slot = Some((id.clone(), report));
+            recorder
+        };
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
@@ -282,7 +415,7 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
         "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
-        "ms":s.recorder.elapsed_ms(),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.error.clone()),
+        "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.error.clone()),
         "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision).then(||c.transcript())
     }))
 }
@@ -310,7 +443,8 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         *app.processing.lock().unwrap() = true;
         s
     };
-    meeting.duration = recorder.elapsed_ms();
+    recorder.pause(true);
+    meeting.duration = meeting.duration.saturating_add(recorder.elapsed_ms());
     meeting.manual = manual;
     let audio = recorder.stop();
     let result = async {

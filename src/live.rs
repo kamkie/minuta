@@ -184,6 +184,8 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
 
 #[derive(Default)]
 pub struct Captions {
+    prefix: String,
+    offset_ms: u64,
     pub sent_ms: [u64; 2],
     lines: BTreeMap<(u64, usize), String>,
     speakers: BTreeMap<u64, String>,
@@ -194,6 +196,16 @@ pub struct Captions {
     pub error: Option<String>,
 }
 impl Captions {
+    // Keep previously edited captions verbatim. Recognition and Teams timestamps
+    // are relative to the current segment, including after a reconnect.
+    pub fn resume(prefix: String, offset_ms: u64) -> Feed {
+        Arc::new(Mutex::new(Self {
+            prefix,
+            offset_ms,
+            ..Self::default()
+        }))
+    }
+
     #[cfg(test)]
     fn insert(&mut self, ms: u64, src: usize, line: &str) {
         self.insert_language(ms, src, line, None)
@@ -235,13 +247,15 @@ impl Captions {
         changed
     }
     pub fn transcript(&self) -> String {
-        self.lines
+        let current = self
+            .lines
             .iter()
             .map(|(&(ms, src), line)| {
+                let stamp = self.offset_ms.saturating_add(ms);
                 format!(
                     "[{:02}:{:02}] {} · {}",
-                    ms / 60000,
-                    ms / 1000 % 60,
+                    stamp / 60000,
+                    stamp / 1000 % 60,
                     if src == 1 {
                         self.speakers
                             .get(&ms)
@@ -254,7 +268,16 @@ impl Captions {
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        if self.prefix.is_empty() {
+            return current;
+        }
+        let mut text = self.prefix.clone();
+        if !current.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&current);
+        text
     }
     pub fn preview(&self) -> String {
         self.partial

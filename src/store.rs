@@ -215,6 +215,11 @@ mod tests {
         );
         fs::write(b.join("questions.json"), b"invalid").unwrap();
         assert!(questions(&b).is_err());
+        for dir in [a, b] {
+            fs::remove_file(dir.join("questions.json")).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+        fs::remove_dir(base).unwrap();
     }
     #[test]
     fn only_meeting_ids() {
