@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  if(!['index.html','app.js','preferences.js','content.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
@@ -21,7 +21,7 @@ try {
     const transcript='[00:02] Ewa · Can we ship on Friday?\n[00:06] Ja · Jasne, zrobimy deploy po testach.';
     let summary='',done=false;
     const costs={speech:'gpt-live-transcribe',audio_ms:[3500,8500],audio_usd:0.0034,llm_usd:0.005,missing:0,
-      tasks:[{mode:'hint',model:'claude-haiku-5-5',usd:0.001,missing:0,calls:2,input:5000,cached:0,output:1000},
+      tasks:[{mode:'hint',model:'claude-haiku-5-5',usd:0.001,missing:0,calls:2,input:5000,cached:0,output:1000,reasoning:300},
              {mode:'summary',model:'gemini-4-neon',usd:0.004,missing:0,calls:1,input:1000,cached:0,output:67}]};
     window.calls=[];
     window.__TAURI__={core:{Channel:class {},invoke:async (command,args)=>{
@@ -68,7 +68,11 @@ try {
             await new Promise(resolve=>setTimeout(resolve,240));
             return summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
           }
-          if(args.request.mode==='ask')return 'W piątek.';
+          if(args.request.mode==='ask'){
+            if(window.finishAsk)return '**Ustalenia:**\nPrzed publikacją mamy sprawdzić zachowanie aplikacji przy dłuższych wypowiedziach.\n\n**Plan testów**\n* **Czysta mowa** bez muzyki i szumu w tle.\n* **Zmiana języka** w połowie zdania.\n* **Dwie osoby** mówiące na zmianę.\n\n### Kolejne próby\n'+'1. Zapisz czas pojawienia się pierwszej podpowiedzi.\n2. Porównaj bieżące ustalenia z treścią wypowiedzi.\n'.repeat(12);
+            if(!window.finishAsk)await new Promise(resolve=>window.finishAsk=resolve);
+            return '## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n';
+          }
           await new Promise(resolve=>setTimeout(resolve,120));
           onDelta.onmessage('Dopytaj');
           if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
@@ -182,6 +186,9 @@ try {
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('decyzję'));
   assert.match(await el('captions').innerText(),/deploy/);
   assert.match(await el('preview').innerText(),/rollback/);
+  assert.equal(await page.locator('#captions time').first().textContent(),'00:02');
+  assert.equal(await page.locator('#captions b.remote').textContent(),'Ewa');
+  assert.equal(await page.locator('#captions b.self').textContent(),'Ja');
   assert.match(await el('speaker').innerText(),/Ewa/);
   await el('sound').click();
   await page.locator('#microphones input[value=mic2]').check();
@@ -251,20 +258,68 @@ try {
   await page.setViewportSize({width:1100,height:820});
   await close();
   assert(!await el('dock').isVisible());
-  await el('hintNow').click();
+  const png=await page.evaluate(()=>document.createElement('canvas').toDataURL().split(',')[1]);
+  await el('photoFile').setInputFiles({name:'plan.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
+  await el('photo').waitFor();
+  await el('photo').click();
+  assert(await el('photo').isHidden());
+  await page.evaluate(async()=>{
+    const blob=await new Promise(resolve=>document.createElement('canvas').toBlob(resolve));
+    const transfer=new DataTransfer();
+    transfer.items.add(new File([blob],'test.png',{type:'image/png'}));
+    document.querySelector('#questionForm').dispatchEvent(new DragEvent('drop',{dataTransfer:transfer}));
+  });
+  await el('photo').waitFor();
+  await el('photo').click();
+  await page.evaluate(async()=>{
+    const blob=await new Promise(resolve=>document.createElement('canvas').toBlob(resolve));
+    const transfer=new DataTransfer();
+    transfer.items.add(new File([blob],'test.png',{type:'image/png'}));
+    document.querySelector('#question').dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer}));
+  });
+  await el('photo').waitFor();
   await el('ask').click();
+  await page.getByText('Przygotowuję odpowiedź…').waitFor();
+  assert.match(await el('answer').innerText(),/Kiedy\?/);
+  assert.equal(await page.locator('#answer.busy').count(),0);
+  await page.screenshot({path:'target/asking.png'});
+  await page.evaluate(()=>window.finishAsk());
   await page.getByText('W piątek.',{exact:false}).first().waitFor();
+  assert.equal(await page.locator('#answer li').count(),4);
+  assert.equal(await page.locator('#answer em').textContent(),'planu');
+  assert.doesNotMatch(await el('answer').innerText(),/\*\*|##/);
+  await el('expandQA').click();
+  assert(!await el('modelsPanel').isVisible());
+  await page.screenshot({path:'target/answer.png'});
+  await el('expandQA').click();
+  await el('hintNow').click();
+  await el('question').fill('Jaki jest plan?');
+  await el('ask').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#answer section').length===2);
+  await close();
+  await el('historyQA').click();
+  assert.match(await el('answer').innerText(),/Jaki jest plan\?/);
+  assert(await el('qaPanel').evaluate(e=>e.scrollHeight>e.clientHeight));
+  assert.match(await page.locator('#answer section').first().innerText(),/Plan testów/);
+  await page.screenshot({path:'target/long-answer.png'});
+  await close();
   await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
   await page.locator('main').evaluate(e=>e.scrollTop=0);
   await page.screenshot({path:'target/live.png'});
   assert.equal(await page.locator('#summary strong').innerText(),'piątek');
   assert.equal(await page.locator('#summary img').count(),0);
   await page.evaluate(()=>{
-    document.querySelector('#captions').textContent=('[00:02] Ewa · Kiedy planujemy wdrożenie?\n[00:06] Ja · W piątek, po zakończeniu testów.\n').repeat(150);
+    renderTranscript(document.querySelector('#captions'),('[00:02] Ewa · Kiedy planujemy wdrożenie?\n[00:06] Ja · W piątek, po zakończeniu testów.\n').repeat(150));
     const box=document.querySelector('#summary');
     box.replaceChildren();
     appendSummary(box,'### Ustalenia\n- Testy zakończymy do czwartku.\n- **Wdrożenie** w piątek po testach.\n### Zadania\n- Przygotować plan wycofania zmian.\n'.repeat(20));
   });
+  await el('scroll').evaluate(e=>e.scrollTop=e.scrollHeight-e.clientHeight-20);
+  await el('follow').waitFor();
+  await page.waitForTimeout(380);
+  assert(await el('scroll').evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop>15));
+  await el('follow').click();
+  await el('follow').waitFor({state:'hidden'});
   for(const [width,height] of [[1440,1000],[760,600],[1100,820]]){
     await page.setViewportSize({width,height});
     if(width===1440)await page.screenshot({path:'target/long.png'});
@@ -292,10 +347,13 @@ try {
   await el('liveCost').click();
   await page.getByText('Podpowiedzi × 2').waitFor();
   assert.match(await el('costContent').innerText(),/Tokeny wejścia 5000/);
+  assert.match(await el('costContent').innerText(),/rozumowanie 300/);
+  assert.match(await el('costContent').innerText(),/Analiza · 1,44 USD\/h/);
   await page.screenshot({path:'target/costs.png'});
   await page.setViewportSize({width:760,height:600});
   await page.screenshot({path:'target/docked-compact.png'});
   assert(await el('questionForm').evaluate(e=>e.getBoundingClientRect().bottom<=innerHeight));
+  assert(await el('questionForm').evaluate(form=>Array.from(form.querySelectorAll('button')).every(b=>b.scrollWidth<=b.clientWidth)));
   for(const selector of ['main','#costPanel']){
     assert(await page.locator(selector).evaluate(e=>e.scrollWidth<=e.clientWidth),selector);
   }
@@ -305,6 +363,12 @@ try {
   await close();
   const calls=await page.evaluate(()=>window.calls);
   const params=calls.find(c=>c.command==='start').args;
+  const requests=calls.filter(c=>c.command==='assist').map(c=>c.args.request);
+  assert(requests.find(r=>r.mode==='ask').extra.image.startsWith('/9j/'));
+  assert.equal(requests.filter(r=>r.extra?.image).length,1);
+  assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
+  assert(!requests.find(r=>r.mode==='summary').extra);
+  assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes('Kiedy?')));
   const samples=calls.filter(c=>c.command==='record_timing'&&c.args.mode==='hint').map(c=>c.args.sample);
   assert.equal(samples[0].wait_ms,0);
   assert(samples[0].first_ms<samples[0].total_ms);
@@ -322,8 +386,15 @@ try {
   assert.deepEqual(params.settings.keywords,['GitLab','Argo CD']);
   assert(calls.some(c=>c.args?.request?.prompt==='Zapytaj o testy'));
   assert.equal(calls.filter(c=>c.args?.request?.mode==='summary').length,1);
+  await el('editPrompts').click();
+  await el('useQA').uncheck();
+  await el('hintNow').click();
+  await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
+  assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra),undefined);
+  await close();
   await el('stop').click();
   await el('full').click();
+  assert.equal(await el('answer').textContent(),'');
   assert.match(await el('text').innerText(),/Friday/);
   await el('brief').click();
   assert.match(await el('text').innerText(),/Wdrożenie/);

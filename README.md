@@ -22,7 +22,7 @@ Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostaj
 
 Minuta lokalnie analizuje pełne wypowiedzi. Rozpoznaje języki na podstawie tekstu i dostępnych metadanych od dostawcy. Wyszukuje również nazwy techniczne, skróty i pisownię mieszaną. Dla każdej listy możesz wybrać tryb **Dodawaj automatycznie**, **Proponuj** albo **Tylko ręcznie**. W pierwszym trybie powtarzające się wiarygodne rozpoznania z co najmniej dwóch różnych wypowiedzi są dopisywane automatycznie. Możesz je cofnąć i zaakceptować lub odrzucić pozostałe propozycje.
 
-Lista działa w bieżącym spotkaniu i jest zapamiętywana w profilu WebView2. OpenAI otrzymuje aktualizację po frazie, Gemini wznawia połączenie z nową konfiguracją, a Whisper używa zmian przy kolejnym rozpoznaniu. Krótkie wypowiedzi i zmiany języka w środku zdania mogą pozostać niewykryte.
+Lista działa w bieżącym spotkaniu i jest zapamiętywana w profilu WebView2. Pasek **Dodać do słownika?** pokazuje wykryte hasło. **Dodaj** zapisuje je, a **Pomiń** ukrywa propozycję do końca spotkania. OpenAI otrzymuje aktualizację po frazie. Gemini grupuje zmiany i czeka na zakończenie wypowiedzi, ciszę lub pauzę przed wznowieniem połączenia. Whisper używa zmian przy kolejnym rozpoznaniu. Krótkie wypowiedzi i zmiany języka w środku zdania mogą pozostać niewykryte.
 
 ## Modele i klucze
 
@@ -36,7 +36,7 @@ Kliknij model podpowiedzi lub podsumowań, aby otworzyć katalog. Każde pole ma
 
 Przy włączonej analizie Minuta pobiera w tle katalogi modeli tekstowych z API dostawców skonfigurowanych dla aktywnego profilu. Robi to po uruchomieniu, pierwszym wyborze profilu, zmianie klucza oraz co godzinę poza nagrywaniem. Wyniki są przechowywane oddzielnie dla każdego profilu i dostawcy. Jeśli odczyt się nie uda, widać błąd i datę ostatniej zachowanej listy. Przycisk **Odśwież** pozwala ponowić pobieranie. Lista nie gwarantuje uprawnień do generowania. Pobranie katalogu nie wysyła dźwięku ani treści spotkania.
 
-Kliknij **Ustawienia**. Przełączniki u góry prawej kolumny otwierają niezależne panele **Modele**, **Języki i słownik**, **Prompty** oraz **Klucze API**. Możesz trzymać kilka paneli otwartych jednocześnie, również z dźwiękiem i kosztami. Kliknięcie nagłówka zwija panel, a × go zamyka. Esc zamyka ostatnio używany panel. Ponowne kliknięcie **Ustawienia** chowa lub przywraca całą kolumnę.
+Kliknij **Ustawienia**. Pionowo ułożone nagłówki **Modele i konto**, **Języki i słownik**, **Prompty** i **Klucze API** rozwijają i zwijają zawartość pod spodem. Możesz trzymać kilka paneli otwartych jednocześnie, również z dźwiękiem i kosztami. Esc zamyka ostatnio używany panel. Ponowne kliknięcie **Ustawienia** chowa lub przywraca całą kolumnę.
 
 Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Lewa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
 
@@ -44,9 +44,15 @@ W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatycz
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
+## Pytania w trakcie rozmowy
+
+Wpisz pytanie pod transkrypcją. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Po wysłaniu Minuta otwiera panel **Pytania** z najnowszą odpowiedzią na górze. **Powiększ** daje jej całą wysokość kolumny. Historia pytań jest dostępna do zakończenia spotkania.
+
+Minuta przekształca obraz lokalnie do JPEG o dłuższej krawędzi do 2048 pikseli i wysyła go tylko z tym pytaniem do wybranego modelu. Model musi obsługiwać obrazy. Minuta nie zapisuje zdjęcia w plikach spotkania. Domyślnie do podpowiedzi dodaje krótki fragment tekstu ostatniego pytania i odpowiedzi. Możesz wyłączyć tę funkcję w **Promptach**. W przypadku [Gemini 4 Neon](https://aistudio.google.com/docs/thinking) Minuta stosuje niski poziom rozumowania tylko dla podpowiedzi.
+
 ## Koszty API
 
-Pasek podczas rozmowy i w historii pokazuje szacunek w USD oraz średnią w USD/h. Minuta dzieli koszt przez czas nagrania z pominięciem pauz. Panel **Koszty API** sumuje koszty i czas spotkań z wyceną z danego miesiąca lub całej historii. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
+Pasek podczas rozmowy i w historii pokazuje szacunek w USD oraz średnią w USD/h. Minuta dzieli koszt przez czas nagrania z pominięciem pauz. Szczegóły pokazują osobno koszt godzinowy transkrypcji i analizy oraz tokeny rozumowania, gdy dostawca je raportuje. Panel **Koszty API** sumuje koszty i czas spotkań z wyceną z danego miesiąca lub całej historii. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
 
 Kliknij pasek lub czas obok podpowiedzi, aby zobaczyć liczbę wywołań, modele, tokeny i czasy udanych odpowiedzi. **Czekanie** mierzy czas od pierwszej nowej, zatwierdzonej wypowiedzi do automatycznego wywołania, bez pauz. **Pierwszy tekst** i **Całość** mierzą czas od rozpoczęcia żądania w interfejsie do otrzymania pierwszego fragmentu i pełnej odpowiedzi. Przy odpowiedzi dostarczonej w całości te dwa czasy są równe. Pomiary są przechowywane w `costs.json` od wersji 0.4.1.
 

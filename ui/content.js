@@ -1,0 +1,164 @@
+'use strict';
+
+// Text nodes keep model-generated markup inert.
+function inlineText(node,text){
+  let offset=0;
+  for(const match of text.matchAll(/\x60([^\x60]+)\x60|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*/g)){
+    node.append(text.slice(offset,match.index));
+    line(node,match[1]?'code':match[4]?'em':'strong',match[1]||match[2]||match[3]||match[4]);
+    offset=match.index+match[0].length;
+  }
+  node.append(text.slice(offset));
+}
+function appendSummary(parent,source){
+  const block=document.createDocumentFragment();
+  let list,code,table;
+  const rows=source.split(/\r?\n/);
+  for(const [index,raw] of rows.entries()){
+    const s=raw.trim();
+    if(s.startsWith('\x60\x60\x60')){
+      code=code?null:line(block,'pre','');
+      list=table=null;
+      continue;
+    }
+    if(code){code.append(raw+'\n');continue;}
+    if(s.includes('|') && (table || /^\|?\s*:?-{3,}:?\s*\|/.test(rows[index+1]?.trim()||''))){
+      if(/^\|?\s*:?-{3,}:?\s*\|/.test(s))continue;
+      const tag=table?'td':'th';
+      table??=line(block,'table','');
+      const row=line(table,'tr','');
+      for(const field of s.replace(/^\||\|$/g,'').split('|'))inlineText(line(row,tag,''),field.trim());
+      list=null;
+      continue;
+    }
+    table=null;
+    const item=/^([-*+•]|\d+[.)])\s+(.+)$/.exec(s);
+    if(item){
+      const tag=/^\d/.test(item[1])?'ol':'ul';
+      if(list?.localName!==tag)list=line(block,tag,'');
+      inlineText(line(list,'li',''),item[2].replace(/^\[ \] /,'☐ ').replace(/^\[x\] /i,'☑ '));
+      continue;
+    }
+    list=null;
+    if(!s || /^-{3,}$/.test(s))continue;
+    const heading=/^#{1,6}\s+/.test(s);
+    inlineText(line(block,heading?'h2':'div',''),s.replace(/^#{1,6}\s+/,''));
+  }
+  parent.append(block);
+}
+
+function renderTranscript(box,source,preview=false){
+  const rows=source?source.split('\n'):[];
+  // Keep unchanged turns in place when Teams relabels a speaker or a new turn arrives.
+  for(const [i,raw] of rows.entries()){
+    let row=box.children[i];
+    if(row?.turn===raw)continue;
+    if(!row)row=line(box,'div','');
+    row.turn=raw;
+    row.replaceChildren();
+    const parts=/^(?:\[(\d+:\d\d)\] )?(.+?) · (.*)$/.exec(raw);
+    if(!parts){row.textContent=raw;continue;}
+    const [,time,speaker,text]=parts;
+    if(time){line(row,'time',time);row.append(' ');}
+    if(preview){line(row,'small','Na żywo');row.append(' ');}
+    line(row,'b',speaker).className=speaker==='Ja'?'self':'remote';
+    row.append(' '+text);
+  }
+  while(box.childElementCount>rows.length)box.lastElementChild.remove();
+}
+function nearEnd(box){
+  return box.scrollHeight-box.scrollTop-box.clientHeight<3;
+}
+function bindScroll(){
+  const scroll=$('scroll');
+  scroll.onscroll=()=>$('follow').hidden=nearEnd(scroll);
+  $('follow').onclick=()=>scroll.scrollTop=scroll.scrollHeight;
+  new ResizeObserver(()=>{
+    if($('follow').hidden)scroll.scrollTop=scroll.scrollHeight;
+  }).observe(scroll);
+}
+
+let attachment=null, photoRevision=0, preparing=false;
+function clearPhoto(){
+  photoRevision++;
+  attachment=null;
+  preparing=false;
+  $('photo').hidden=true;
+  $('attach').hidden=false;
+  $('photoFile').value='';
+  $('thumb').getContext('2d').clearRect(0,0,72,56);
+}
+async function preparePhoto(file){
+  if(!file || !recording || locked)return;
+  clearPhoto();
+  const revision=photoRevision;
+  preparing=true;
+  let bitmap;
+  try {
+    if(!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Wybierz zdjęcie JPEG, PNG lub WebP.');
+    bitmap=await createImageBitmap(file);
+    if(photoRevision!==revision || !recording)return;
+    const scale=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+    canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='white';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+    const data=canvas.toDataURL('image/jpeg',.88).split(',')[1];
+    if(!data || data.length>4*1024*1024*4/3)throw Error('Obraz jest za duży. Wybierz mniejszy plik.');
+    const ratio=Math.min(72/canvas.width,56/canvas.height);
+    const w=canvas.width*ratio,h=canvas.height*ratio;
+    $('thumb').getContext('2d').drawImage(canvas,(72-w)/2,(56-h)/2,w,h);
+    attachment=data;
+    $('attach').hidden=true;
+    $('photo').hidden=false;
+    $('question').focus();
+    warn('');
+  } catch(e){
+    if(photoRevision===revision)warn(e.name==='InvalidStateError'?'Nie udało się odczytać obrazu.':e.message);
+  } finally{
+    bitmap?.close();
+    if(photoRevision===revision)preparing=false;
+  }
+}
+function bindQuestions(){
+  $('attach').onclick=()=>$('photoFile').click();
+  $('photoFile').onchange=e=>preparePhoto(e.target.files[0]);
+  $('photo').onclick=clearPhoto;
+  $('question').onpaste=e=>{
+    const file=e.clipboardData.files[0];
+    if(file){e.preventDefault();preparePhoto(file);}
+  };
+  const form=$('questionForm');
+  form.ondragover=e=>{e.preventDefault();form.classList.add('dragging');};
+  form.ondragleave=e=>{if(!form.contains(e.relatedTarget))form.classList.remove('dragging');};
+  form.ondrop=e=>{
+    e.preventDefault();
+    form.classList.remove('dragging');
+    preparePhoto(e.dataTransfer.files[0]);
+  };
+  $('historyQA').onclick=()=>openPanel('qaPanel');
+  $('expandQA').onclick=()=>zoomQA(!$('panels').classList.contains('zoomQA'));
+}
+function zoomQA(enable){
+  $('panels').classList.toggle('zoomQA',enable);
+  $('expandQA').textContent=enable?'Przywróć':'Powiększ';
+  $('expandQA').title=enable?'Przywróć pozostałe panele':'Powiększ panel odpowiedzi';
+}
+function beginQuestion(question,image){
+  const entry=document.createElement('section');
+  line(entry,'h3',image?'Pytanie ze zdjęciem':'Pytanie');
+  line(entry,'strong',question);
+  const response=line(entry,'div','Przygotowuję odpowiedź…');
+  response.className='reply';
+  $('answer').prepend(entry);
+  $('historyQA').hidden=false;
+  $('historyQA').textContent='Pytania · '+$('answer').childElementCount;
+  const focus=document.activeElement;
+  openPanel('qaPanel');
+  $('qaPanel').scrollTop=0;
+  if(focus===$('question')||focus===$('ask'))$('question').focus({preventScroll:true});
+  return response;
+}

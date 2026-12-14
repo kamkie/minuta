@@ -1,6 +1,6 @@
 {
   "productName": "Minuta",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "identifier": "io.github.kamkie.minuta",
   "build": { "frontendDist": "ui" },
   "app": {
@@ -8,7 +8,7 @@
     "windows": [{
       "title": "Minuta",
       "width": 1100, "height": 820, "minWidth": 760, "minHeight": 600,
-      "center": true
+      "center": true, "dragDropEnabled": false
     }],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"

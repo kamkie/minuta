@@ -105,16 +105,52 @@ progress { margin:0; min-width:0; flex:1 }
 #summary h2 { font-size:14px; margin:12px 0 4px; color:var(--accent) }
 #summary h2:first-child { margin-top:0 }
 #summary div { margin-bottom:5px }
-#answer { max-height:16vh }
-#answer:empty:not(.busy) { display:none }
+#panels.zoomQA>:not(#qaPanel) { display:none }
+#panels #qaPanel { flex-basis:285px }
+#panels #expandQA { color:var(--accent); background:var(--soft); padding:6px 9px; font-size:12px }
+#answer { overflow-wrap:anywhere; line-height:1.55 }
+#answer section { padding:0 2px 18px }
+#answer section+section { border-top:1px solid var(--line); padding-top:14px }
+#answer h3 { margin:4px 0 6px }
+#answer section>strong { display:block; font-size:16px; color:var(--accent); margin-bottom:12px }
+.reply h2 { font-size:16px; margin:15px 0 6px }
+.reply div { margin:7px 0 }
+:is(.reply,#summary,#hint,#text) :is(ul,ol) { margin:5px 0 12px; padding-left:21px }
+:is(.reply,#summary,#hint,#text) li { margin:5px 0 }
+:is(.reply,#summary,#hint,#text) li::marker { color:var(--accent) }
+:is(.reply,#summary,#hint,#text) :is(pre,code) { background:var(--field); white-space:pre-wrap; padding:2px 5px; border-radius:4px; font-size:13px }
+:is(.reply,#summary,#hint,#text) pre { padding:10px }
+:is(.reply,#summary,#hint,#text) table { border-collapse:collapse; width:100%; table-layout:fixed }
+:is(.reply,#summary,#hint,#text) :is(th,td) { text-align:left; border:1px solid var(--line); padding:5px }
 .pane { display:flex; flex-direction:column; padding:16px 18px; border:1px solid var(--line); border-radius:16px; background:white; min-width:0; min-height:0 }
 .accent { background:#dcfafa; border-color:#9ce8ed }
 .pane button { background:transparent; color:var(--accent); padding:3px 6px; font-size:12px; text-decoration:underline; text-underline-offset:3px }
-#scroll,#hint,#summary,#answer { margin-top:10px; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; line-height:1.55 }
-#scroll { line-height:1.9 }
+#scroll,#hint,#summary { margin-top:10px; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; line-height:1.55 }
+#scroll { line-height:1.65 }
+.turns time { font:12px Consolas,monospace; color:var(--muted); margin-right:9px }
+.turns b { margin-right:8px; color:var(--accent); font-size:13px }
+.turns b.remote { color:#007e78 }
+.dark .turns b.remote { color:#47e8cc }
+#captions>div,#preview>div { margin-bottom:6px }
+#preview:not(:empty) { border-left:3px solid var(--accent); padding:5px 9px; background:var(--soft); border-radius:6px }
+#preview small { display:inline; margin-right:8px; color:var(--accent); font-weight:600 }
+#follow { white-space:nowrap; margin-left:auto }
+.pane .row:has(#follow:not([hidden])) #speaker { display:none }
 #hint { font-weight:550; font-size:16px }
-#preview { color:var(--muted); font-style:italic }
-#answer:not(:empty) { padding:12px; background:#e6f4ff; border-radius:10px }
+#questionForm { gap:7px; align-items:stretch }
+#questionForm button { flex:none }
+#questionForm #question { flex:1; width:0 }
+#questionForm.dragging { outline:2px dashed var(--accent); outline-offset:3px; border-radius:9px }
+#attach,#historyQA,#photo { background:var(--soft); color:var(--accent); padding:6px 10px; white-space:nowrap }
+#photo { padding:3px 6px; gap:4px }
+#studio #thumb { height:28px; width:36px; margin:0 }
+#ask { min-width:90px; padding-inline:10px }
+#ask.busy { opacity:1; gap:4px; cursor:progress }
+#ask.busy::before { width:10px; height:10px; border-color:currentColor; border-top-color:transparent; margin:0 }
+@container (max-width:520px) {
+  #questionForm { gap:4px }
+  #attach,#historyQA,#ask { padding-inline:6px; font-size:12px; min-width:0 }
+}
 form { display:flex; gap:10px; margin-top:14px }
 #question { margin:0; background:white }
 #setup { display:flex; flex-direction:column }
@@ -132,7 +168,7 @@ form { display:flex; gap:10px; margin-top:14px }
 .dark progress { accent-color:#35e8dd }
 .dark #title::placeholder { color:#e8f5ff }
 .dark .deck { box-shadow:inset 0 0 0 1px #24518a }
-.dark nav button:hover,.dark nav button.active,.dark .quiet:hover,.dark #answer:not(:empty) { background:var(--soft) }
+.dark nav button:hover,.dark nav button.active,.dark .quiet:hover { background:var(--soft) }
 .dark details,.dark .inputs,.dark .pane,.dark #question,.dark textarea { background:var(--surface) }
 .dark .accent { background:#093047; border-color:#136280 }
 .dark #alert { background:#401c3f;color:#ffe3f4 }
@@ -355,5 +391,4 @@ main { container-type:inline-size }
   .running .bill { padding-block:6px }
   .running .pane { padding:8px 12px }
   .running form { margin-top:8px }
-  .running #answer:not(:empty) { padding:6px 10px }
 }

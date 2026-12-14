@@ -7,6 +7,7 @@
   <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
   <script defer src="preferences.js"></script>
+  <script defer src="content.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -61,14 +62,20 @@
         <button id="liveCost" class="bill" hidden></button>
         <div id="learning" hidden><div id="suggestions"></div><button id="manageTerms" class="quiet">Słownik ›</button></div>
         <div class="panes">
-          <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><span id="speaker"></span></div><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
+          <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><button id="follow" hidden>↓ Na żywo</button><span id="speaker"></span></div><div id="scroll" class="turns"><div id="captions"></div><div id="preview"></div></div></section>
           <section class="right">
             <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button class="stats" id="hintStats" title="Czas do pierwszego tekstu · szczegóły pomiarów">Czasy</button><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
             <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button class="stats" id="summaryStats" title="Czas do odpowiedzi · szczegóły pomiarów">Czasy</button><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
           </section>
         </div>
-        <form id="questionForm"><input id="question" placeholder="Zapytaj o rozmowę, np. Kto bierze wdrożenie?" aria-label="Pytanie do asystenta"><button id="ask">Zapytaj</button></form>
-        <div id="answer" aria-live="polite"></div>
+        <form id="questionForm">
+          <input type="file" id="photoFile" accept="image/png,image/jpeg,image/webp" hidden>
+          <button type="button" class="quiet" id="attach" title="Dodaj zdjęcie lub wklej je do pola pytania" aria-label="Dodaj zdjęcie"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
+          <button type="button" id="photo" hidden aria-label="Usuń zdjęcie" title="Usuń zdjęcie"><canvas id="thumb" width="72" height="56"></canvas>×</button>
+          <input id="question" placeholder="Zapytaj o rozmowę lub wklej obraz…" aria-label="Pytanie do asystenta">
+          <button type="button" id="historyQA" class="quiet" title="Pytania z tej rozmowy" hidden>Pytania</button>
+          <button id="ask">Zapytaj</button>
+        </form>
         <details><summary>Moje notatki</summary><textarea id="manual" placeholder="Prywatne, zapisane tylko w pliku spotkania"></textarea></details>
       </div>
     </section>
@@ -98,6 +105,10 @@
   <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Szerokość paneli" tabindex="0" title="Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić domyślną."></div>
   <section id="dock" aria-label="Panele boczne" hidden>
     <div id="panels">
+  <dialog id="qaPanel" aria-labelledby="qaTitle">
+    <header><button id="qaTitle" data-fold>Pytania</button><button id="expandQA" class="quiet" title="Powiększ panel odpowiedzi">Powiększ</button><button aria-label="Zamknij pytania" data-close>×</button></header>
+    <div id="answer" aria-live="polite"></div>
+  </dialog>
   <dialog id="costPanel" aria-labelledby="costTitle">
     <header><button id="costTitle" data-fold>Koszty i czasy odpowiedzi</button><button aria-label="Zamknij koszty" data-close>×</button></header>
     <label id="periodLabel">Okres<select id="period"></select></label>
@@ -153,7 +164,8 @@
     <header><button id="promptsTitle" data-fold aria-controls="prompts">Prompty</button><small id="timing"></small></header>
       <section id="prompts">
         <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
-        <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
+        <textarea id="hintPrompt">Podpowiedz w jednym zdaniu, co teraz powiedzieć lub o co zapytać.</textarea>
+        <label class="device"><input type="checkbox" id="useQA" checked>Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</label>
         <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
       </section>

@@ -22,6 +22,7 @@ function button(title,fn,cls=''){
 }
 const panelHistory=[];
 function foldPanel(panel,folded){
+  if(folded && panel.id==='qaPanel')zoomQA(false);
   if(folded && panel===$('keysPanel'))clearKeyFields();
   panel.classList.toggle('folded',folded);
   const toggle=panel.querySelector('[data-fold]');
@@ -35,6 +36,7 @@ function rememberPanel(panel){
   panelHistory.push(panel);
 }
 function openPanel(id){
+  if(id!=='qaPanel')zoomQA(false);
   const panel=$(id);
   $('dock').hidden=false;
   if(id==='modelsPanel')$('picker').close();
@@ -44,6 +46,7 @@ function openPanel(id){
   panel.scrollIntoView({block:'nearest'});
 }
 function closePanel(panel){
+  if(panel.id==='qaPanel')zoomQA(false);
   if(panel.classList.contains('setting'))foldPanel(panel,true);
   else panel.close();
   if(!$('panels').querySelector('dialog[open]:not(.folded)'))$('dock').hidden=true;
@@ -107,6 +110,7 @@ function bindPanels(){
   new MutationObserver(sync).observe(dock,{attributes:true,attributeFilter:['hidden']});
   $('settings').setAttribute('aria-controls','dock');
   $('settings').onclick=()=>{
+    if(panels.classList.contains('zoomQA')){zoomQA(false);return;}
     if(dock.hidden && !panels.querySelector('dialog[open]:not(.folded)'))openPanel('modelsPanel');
     else dock.hidden=!dock.hidden;
     if(dock.hidden)clearKeyFields();
