@@ -54,6 +54,29 @@ async fn reconnect_retries_transient_failures_but_stops_on_auth_or_shutdown() {
     );
 }
 
+#[tokio::test]
+async fn persistent_lock_recovers_last_turn_for_reopen_and_resume() {
+    let dir = std::env::temp_dir().join(format!("minuta-recovery-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let blocked = dir.join("transcript.tmp");
+    let feed = Feed::default();
+    complete(&feed, &dir, 0, 100, "First").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    complete(&feed, &dir, 0, 200, "Last").unwrap();
+    let warning = finish_transcript(&feed, &dir).await.unwrap();
+    assert!(warning.contains(crate::store::RECOVERED));
+    std::fs::remove_dir(&blocked).unwrap();
+    let doc = crate::store::document(&dir).unwrap();
+    assert!(doc.transcript.contains("Last"));
+    let next = Captions::resume(doc.transcript, 400);
+    complete(&next, &dir, 0, 500, "More").unwrap();
+    let text = crate::store::document(&dir).unwrap().transcript;
+    assert!(text.contains("First") && text.contains("Last") && text.contains("More"));
+    std::fs::remove_file(dir.join(crate::store::RECOVERED)).unwrap();
+    std::fs::remove_file(dir.join("transcript.txt")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
     let dir = std::env::temp_dir().join(format!("minuta-checkpoint-{}", std::process::id()));

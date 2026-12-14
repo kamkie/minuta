@@ -490,22 +490,31 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let dir = store::folder(&app.root, &meeting.id)?;
         let save = store::save(&dir, &meeting);
         let streamed = worker.await;
-        save?;
-        let mut c = feed.lock().unwrap();
-        let transcript = c.flush(&dir);
+        let transcript = live::finish_transcript(&feed, &dir).await;
+        let c = feed.lock().unwrap();
+        let mut errors: Vec<_> = [
+            save.err(),
+            transcript,
+            audio.err(),
+            streamed
+                .err()
+                .map(|_| "Przerwano zapis transkrypcji.".to_string()),
+            c.error.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let mut billing = app.billing.lock().unwrap();
         if let Some((_, report)) = billing.as_mut() {
             report.audio(c.sent_ms);
             if c.recognition.commits != [0, 0] {
                 report.recognition = Some(c.recognition.clone());
             }
-            report.save(&dir)?;
+            errors.extend(report.save(&dir).err());
         }
-        transcript?;
-        store::export(&dir)?;
-        audio?;
-        streamed.map_err(|_| "Przerwano zapis transkrypcji.")?;
-        Ok(serde_json::json!({"error":c.error,"suggestions":c.discovery.candidates()}))
+        errors.extend(store::export(&dir).err());
+        let warning = (!errors.is_empty()).then(|| errors.join(" "));
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates()}))
     }
     .await;
     *app.processing.lock().unwrap() = false;

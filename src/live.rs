@@ -315,7 +315,8 @@ impl Captions {
     // Keep recognizing while e.g. an editor temporarily locks the export.
     // Every snapshot contains all committed turns, including earlier failed writes.
     fn checkpoint(&mut self, dir: &std::path::Path) {
-        self.write_error = crate::store::replace(&dir.join("transcript.txt"), self.transcript())
+        self.write_error = crate::store::transcript_path(dir)
+            .and_then(|path| crate::store::replace(&path, self.transcript()))
             .err()
             .map(|e| format!("Nie zapisano transkrypcji. Ponowię zapis. {e}"));
     }
@@ -326,7 +327,7 @@ impl Captions {
 
     pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {
         if self.write_error.is_some() {
-            crate::store::replace(&dir.join("transcript.txt"), self.transcript())?;
+            crate::store::replace(&crate::store::transcript_path(dir)?, self.transcript())?;
             self.write_error = None;
         }
         Ok(())
@@ -379,6 +380,26 @@ impl Captions {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<String> {
+    for delay in [0, 100, 250] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if feed.lock().unwrap().flush(dir).is_ok() {
+            return None;
+        }
+    }
+    let path = dir.join(crate::store::RECOVERED);
+    let text = feed.lock().unwrap().transcript();
+    Some(match crate::store::replace(&path, text) {
+        Ok(()) => format!(
+            "Plik transkrypcji był zablokowany. Zapisano pełny tekst w {}.",
+            crate::store::RECOVERED
+        ),
+        Err(e) => format!("Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"),
+    })
 }
 
 pub fn partial(feed: &Feed, source: usize, text: &str) {

@@ -196,8 +196,19 @@ pub struct Document {
     pub transcript: String,
 }
 
+// Once recovered, keep the same file authoritative on reopen and resume.
+pub const RECOVERED: &str = "transcript.recovered.txt";
+pub fn transcript_path(dir: &Path) -> Result<PathBuf> {
+    let backup = dir.join(RECOVERED);
+    if backup.try_exists().map_err(message)? {
+        Ok(backup)
+    } else {
+        Ok(dir.join("transcript.txt"))
+    }
+}
+
 pub fn document(dir: &Path) -> Result<Document> {
-    let transcript = match fs::read_to_string(dir.join("transcript.txt")) {
+    let transcript = match fs::read_to_string(transcript_path(dir)?) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(message(e)),
