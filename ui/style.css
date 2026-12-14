@@ -121,7 +121,6 @@ form { display:flex; gap:10px; margin-top:14px }
 #setup p { margin:0; order:4 }
 #setup details { margin-bottom:0 }
 #setup p { margin-top:10px }
-.running #prompts { margin-bottom:22px }
 @media (max-width:900px){ aside { width:188px; padding-inline:12px } main { padding-inline:20px } }
 @media (max-width:820px){ .running main { padding-inline:14px } .panes { gap:9px } .pane { padding:12px } }
 @media (max-height:620px) { main { padding-block:19px } #title,h1 { margin:16px 0 } .deck { padding:16px 20px } .item { padding:10px 0 } }
@@ -157,8 +156,6 @@ dialog header { position:sticky; top:0; z-index:2; padding:22px 0 14px; justify-
 dialog [data-close] { width:34px; height:34px; font-weight:400; font-size:22px; background:var(--field); color:inherit }
 dialog h3 { margin:20px 0 12px }
 dialog .row h3 { margin:10px 0 }
-#tabs { justify-content:space-between; margin:0 0 24px }
-#tabs button { font-size:13px; padding:10px 7px }
 dialog label { display:block; font-size:13px; font-weight:600 }
 dialog input:not([type=checkbox]),dialog select { display:block; width:100%; margin:6px 0 14px; padding:10px; border:1px solid var(--line); border-radius:9px; background:var(--field); color:inherit; font-weight:400 }
 dialog .row select { margin:0; width:auto; padding:7px; font-size:12px }
@@ -262,17 +259,38 @@ dialog #analysisSettings .modelChoice {
 .pane .row .stats:hover { text-decoration:underline }
 #splitter { display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
 #splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
-body:has(dialog[open]:not(#diagnostics)) #splitter { display:block }
-dialog:not(#diagnostics) { position:static; flex:none; margin:0; width:var(--panel); padding-inline:16px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
-body:has(#picker[open]) #settingsPanel { display:none }
-body:has(#settingsPanel[open]) #settings,body:has(#audioPanel[open]) #sound { background:var(--soft) }
-body:has(dialog[open]:not(#diagnostics)) main { padding-inline:14px }
+#dock { display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
+#dock:not(:has(dialog[open])) { display:none }
+#panelTools { display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:9px 7px; border-bottom:1px solid var(--line) }
+#panelTools button { flex:auto; padding:7px 4px; background:transparent; color:var(--muted); font-size:12px; border-radius:6px; white-space:nowrap }
+#panelTools button:hover { color:var(--accent); background:var(--field) }
+#panelTools button[aria-pressed=true] { color:var(--accent); background:var(--soft); box-shadow:inset 0 -2px var(--accent) }
+#panels { flex:1; min-height:0; display:flex; flex-direction:column; overflow:auto; scrollbar-width:thin }
+#panels dialog { position:static; flex:var(--weight,100) 0 164px; min-height:0; width:100%; height:auto; margin:0; padding:0 14px 14px; scroll-padding-top:50px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
+#panels .divider { flex:0 0 8px; background:var(--field); display:grid; place-items:center; touch-action:none; cursor:row-resize; user-select:none }
+#panels .divider::before { content:""; height:3px; width:36px; border-radius:3px; background:var(--muted) }
+#panels .divider:is(:hover,:active,:focus-visible)::before { background:var(--accent) }
+#panels header { min-height:44px; margin-bottom:10px; padding:6px 0; gap:6px; border-bottom:1px solid var(--line); font-size:16px; letter-spacing:0 }
+#panels [data-fold] { flex:1; justify-content:flex-start; background:transparent; color:inherit; font-size:15px; font-weight:650; padding:6px 0; text-align:left }
+#panels [data-fold]::before { content:""; width:6px; height:6px; margin:0 4px; border:solid var(--accent); border-width:0 2px 2px 0; transform:rotate(45deg) translateY(-2px) }
+#panels [data-fold][aria-expanded=false]::before { transform:rotate(-45deg) }
+#panels [data-close] { background:transparent; color:var(--muted); width:28px; height:28px; padding:0; border-radius:6px }
+#panels [data-close]:hover { color:var(--accent); background:var(--soft) }
+#panels #timing { margin:0; font-variant-numeric:tabular-nums }
+#panels dialog.folded { flex:0 0 auto; padding-bottom:0; overflow:hidden; border-bottom:1px solid var(--line) }
+#panels .folded>header { margin:0; border:0 }
+#panels .folded>:not(header) { display:none }
+#panels:has(#picker[open]) #modelsPanel { display:none }
+#panels #picker { flex-basis:320px }
+body:has(#dock:not([hidden]) dialog[open]) #splitter { display:block }
+#settings[aria-expanded=true],body:has(#dock:not([hidden]) #audioPanel[open]) #sound { background:var(--soft) }
+body:has(#dock:not([hidden]) dialog[open]) main { padding-inline:14px }
 main { container-type:inline-size }
 @media(max-width:1020px){
-  body:has(dialog[open]:not(#diagnostics)) aside { display:none }
+  body:has(#dock:not([hidden]) dialog[open]) aside { display:none }
 }
 @media(min-width:1021px) and (max-width:1220px){
-  body:has(dialog[open]:not(#diagnostics)) aside { width:188px; padding-inline:12px }
+  body:has(#dock:not([hidden]) dialog[open]) aside { width:188px; padding-inline:12px }
 }
 @container (max-width:680px){
   .top #date { display:none }
@@ -294,10 +312,8 @@ main { container-type:inline-size }
   #title { font-size:24px }
 }
 @container (max-width:390px){
-  #tabs button { font-size:12px; padding-inline:4px }
   #costContent div:not(.row) { display:grid; grid-template-columns:1fr 1fr }
   #catalogFilters button { padding-inline:7px }
-  #costTitle { font-size:20px }
 }
 #costContent table { margin-top:10px; font-size:12px; font-variant-numeric:tabular-nums; width:100%; text-align:right; border-spacing:0 }
 #costContent :is(th,td) { padding:5px clamp(2px,calc(8cqw - 25px),8px) }
