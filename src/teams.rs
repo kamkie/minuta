@@ -443,6 +443,20 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
         }
         if timestamp(last) {
             let (name, time) = line.rsplit_once(last).unwrap();
+            // Inside an existing turn, a trailing wall-clock time can be
+            // part of the speech. Require a speaker marker, a separator,
+            // an elapsed timestamp or a name-like label before splitting.
+            if !headers.is_empty()
+                && !*author
+                && !name.trim().is_empty()
+                && !name.trim_end().ends_with([',', '•'])
+                && last.matches(':').count() == 1
+                && !name
+                    .split_whitespace()
+                    .all(|word| word.starts_with(char::is_uppercase) || word.starts_with('('))
+            {
+                continue;
+            }
             let name = name.trim().trim_end_matches([',', '•']).trim();
             let (start, name) = if name.is_empty() && i > 0 {
                 (i - 1, lines[i - 1].0.as_str())
@@ -493,6 +507,22 @@ mod tests {
 
     fn lines(values: &[&str]) -> Vec<(String, bool)> {
         values.iter().map(|s| (s.to_string(), false)).collect()
+    }
+
+    #[test]
+    fn time_mentioned_in_speech_does_not_replace_the_speaker() {
+        let rows = parse(&lines(&[
+            "Jan",
+            "12:01",
+            "Wracam o 14:30",
+            "Zdążymy na spotkanie.",
+            "Ewa Kowalska 12:02",
+            "Tak.",
+        ]));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Jan");
+        assert_eq!(rows[0].text, "Wracam o 14:30 Zdążymy na spotkanie.");
+        assert_eq!(rows[1].name, "Ewa Kowalska");
     }
 
     #[test]
