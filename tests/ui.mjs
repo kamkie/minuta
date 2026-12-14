@@ -186,6 +186,9 @@ try {
   await el('modelSearch').press('Enter');
   await el('writer').click();
   assert.equal(await el('modelSearch').inputValue(),'');
+  await el('modelSearch').fill('whisper');
+  assert.equal(await page.locator('#catalog .manual').count(),0);
+  assert.match(await el('catalog').innerText(),/wyłącznie do transkrypcji/);
   await el('modelSearch').fill('gemini-custom-id');
   await el('modelSearch').press('Enter');
   assert.equal(await el('writer').getAttribute('value'),'gemini-custom-id');

@@ -76,6 +76,9 @@ fn request_body(
     question: &str,
     extra: &Extra,
 ) -> Result<Value, String> {
+    if model.trim().eq_ignore_ascii_case("whisper") {
+        return Err("Whisper służy wyłącznie do transkrypcji.".into());
+    }
     if model.trim().is_empty() {
         return Err("Wybierz model odpowiedzi.".into());
     }
@@ -922,6 +925,18 @@ mod tests {
         }
         assert!(request_body("x", "ask", "", "", "", " ", &Extra::default()).is_err());
         assert!(request_body("x", "other", "", "", "", "", &Extra::default()).is_err());
+        assert!(
+            request_body(
+                " Whisper ",
+                "ask",
+                "",
+                "",
+                "Test",
+                "Kto?",
+                &Extra::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -701,7 +701,8 @@ function loadProfile(){
       if(!localStorage.getItem(key))localStorage.setItem(key,localStorage.getItem(id));
       localStorage.removeItem(id);
     }
-    $(id).value=account?localStorage.getItem(key)||'':'';
+    const saved=account?localStorage.getItem(key)||'':'';
+    $(id).value=saved.trim().toLowerCase()==='whisper'?'':saved;
   }
   // Split previously shared choices once per profile, before catalog suggestions.
   const migrated=choiceKey(account,'split');
@@ -768,7 +769,7 @@ function bindModelPicker(){
   const dialog=$('picker'), search=$('modelSearch'), list=$('catalog'), refresh=$('refreshModels');
   let field, profile, filter='';
   function choose(id){
-    if(locked || !profile || profile!==$('account').value)return;
+    if(locked || !profile || profile!==$('account').value || id.trim().toLowerCase()==='whisper')return;
     field.value=id;
     localStorage.setItem(choiceKey(profile,field.id),id);
     labels();dialog.close();
@@ -814,7 +815,9 @@ function bindModelPicker(){
     status.textContent=!services.length?(profile?'Ustaw klucz API dla tego konta.':'Wybierz konto API.'):
       [busy?'Pobieranie w tle…':'Modele z API · '+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
     refresh.disabled=busy||!services.length;
-    if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
+    if(needle==='whisper'){
+      line(list,'p','Whisper służy wyłącznie do transkrypcji.','empty');
+    }else if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
       const custom=button('Użyj własnego ID · '+query,()=>choose(query),'modelOption manual');
       list.append(custom);
     }
