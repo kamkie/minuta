@@ -196,15 +196,38 @@ pub struct Document {
     pub transcript: String,
 }
 
-// Once recovered, keep the same file authoritative on reopen and resume.
-pub const RECOVERED: &str = "transcript.recovered.txt";
-pub fn transcript_path(dir: &Path) -> Result<PathBuf> {
-    let backup = dir.join(RECOVERED);
-    if backup.try_exists().map_err(message)? {
-        Ok(backup)
-    } else {
-        Ok(dir.join("transcript.txt"))
+// Use the highest recovery number even if an older file was removed.
+fn latest_recovery(dir: &Path) -> Result<u64> {
+    let mut latest = 0;
+    for entry in fs::read_dir(dir).map_err(message)? {
+        let name = entry.map_err(message)?.file_name();
+        if let Some(number) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("transcript.recovered-"))
+            .and_then(|s| s.strip_suffix(".txt"))
+            .and_then(|s| s.parse::<u64>().ok())
+            && name == std::ffi::OsStr::new(&format!("transcript.recovered-{number}.txt"))
+        {
+            latest = latest.max(number);
+        }
     }
+    Ok(latest)
+}
+
+pub fn transcript_path(dir: &Path) -> Result<PathBuf> {
+    Ok(match latest_recovery(dir)? {
+        0 => dir.join("transcript.txt"),
+        n => dir.join(format!("transcript.recovered-{n}.txt")),
+    })
+}
+
+pub fn recover_transcript(dir: &Path, text: &str) -> Result<String> {
+    let n = latest_recovery(dir)?
+        .checked_add(1)
+        .ok_or("Brak wolnej nazwy kopii.")?;
+    let name = format!("transcript.recovered-{n}.txt");
+    replace(&dir.join(&name), text)?;
+    Ok(name)
 }
 
 pub fn document(dir: &Path) -> Result<Document> {

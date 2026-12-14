@@ -391,13 +391,9 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
             return None;
         }
     }
-    let path = dir.join(crate::store::RECOVERED);
     let text = feed.lock().unwrap().transcript();
-    Some(match crate::store::replace(&path, text) {
-        Ok(()) => format!(
-            "Plik transkrypcji był zablokowany. Zapisano pełny tekst w {}.",
-            crate::store::RECOVERED
-        ),
+    Some(match crate::store::recover_transcript(dir, &text) {
+        Ok(name) => format!("Plik transkrypcji był zablokowany. Zapisano pełny tekst w {name}."),
         Err(e) => format!("Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"),
     })
 }

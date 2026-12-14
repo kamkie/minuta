@@ -77,15 +77,24 @@ async fn persistent_lock_recovers_last_turn_for_reopen_and_resume() {
     std::fs::create_dir(&blocked).unwrap();
     complete(&feed, &dir, 0, 200, "Last").unwrap();
     let warning = finish_transcript(&feed, &dir).await.unwrap();
-    assert!(warning.contains(crate::store::RECOVERED));
+    assert!(warning.contains("transcript.recovered-1.txt"));
     std::fs::remove_dir(&blocked).unwrap();
     let doc = crate::store::document(&dir).unwrap();
     assert!(doc.transcript.contains("Last"));
     let next = Captions::resume(doc.transcript, 400);
     complete(&next, &dir, 0, 500, "More").unwrap();
+    let locked_again = dir.join("transcript.recovered-1.tmp");
+    std::fs::create_dir(&locked_again).unwrap();
+    complete(&next, &dir, 1, 700, "End").unwrap();
+    let warning = finish_transcript(&next, &dir).await.unwrap();
+    assert!(warning.contains("transcript.recovered-2.txt"));
+    std::fs::remove_dir(&locked_again).unwrap();
     let text = crate::store::document(&dir).unwrap().transcript;
     assert!(text.contains("First") && text.contains("Last") && text.contains("More"));
-    std::fs::remove_file(dir.join(crate::store::RECOVERED)).unwrap();
+    assert!(text.contains("End"));
+    std::fs::remove_file(dir.join("transcript.recovered-1.txt")).unwrap();
+    assert_eq!(crate::store::document(&dir).unwrap().transcript, text);
+    std::fs::remove_file(dir.join("transcript.recovered-2.txt")).unwrap();
     std::fs::remove_file(dir.join("transcript.txt")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
