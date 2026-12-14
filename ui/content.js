@@ -269,6 +269,7 @@ function bindQuestions(){
   promptState();
   $('editAskPrompt').onclick=()=>{
     showAskPrompt($('askInstructions').hidden);
+    if(archivedQuestions())$('savedComposer').scrollIntoView({block:'nearest'});
     ($('askInstructions').hidden?$('question'):$('askPrompt')).focus();
   };
   $('question').onkeydown=e=>{

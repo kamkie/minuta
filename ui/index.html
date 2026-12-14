@@ -139,14 +139,18 @@
     <header><h2 id="qaTitle">Pytania <span id="qaCount"></span></h2><button id="expandQA" class="quiet" title="Ukryj drugi panel" hidden>Tylko pytania</button><button aria-label="Zamknij pytania" data-close>×</button></header>
     <div id="liveAnswers"><div id="answer" aria-live="polite"></div></div>
     <div id="liveComposer"><form id="questionForm">
-      <label id="askInstructions" hidden>Instrukcja odpowiedzi<textarea id="askPrompt" rows="2" placeholder="Np. Odpowiadaj krótko. Wskaż osoby, terminy i brakujące decyzje."></textarea></label>
-      <textarea id="question" rows="2" placeholder="Zapytaj o rozmowę lub wklej obraz…" aria-label="Pytanie do asystenta"></textarea>
-      <div class="row">
-        <input type="file" id="photoFile" accept="image/png,image/jpeg,image/webp" hidden>
-        <button type="button" class="quiet" id="attach" title="Dodaj zdjęcie lub wklej je do pola pytania" aria-label="Dodaj zdjęcie"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
-        <button type="button" class="quiet" id="photo" hidden aria-label="Usuń zdjęcie" title="Usuń zdjęcie"><canvas id="thumb" width="72" height="56"></canvas>×</button>
-        <button type="button" class="quiet" id="editAskPrompt" aria-controls="askInstructions" aria-expanded="false" title="Edytuj instrukcję odpowiedzi"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Prompt</button>
-        <button id="ask" title="Enter wysyła · Shift+Enter dodaje wiersz">Zapytaj<svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+      <label id="askInstructions" hidden>Instrukcja odpowiedzi
+        <textarea id="askPrompt" rows="2" placeholder="Np. Odpowiadaj krótko, w punktach."></textarea>
+      </label>
+      <div id="questionBox">
+        <textarea id="question" rows="2" placeholder="Zapytaj o rozmowę lub wklej obraz…" aria-label="Pytanie do asystenta"></textarea>
+        <div class="row">
+          <input type="file" id="photoFile" accept="image/png,image/jpeg,image/webp" hidden>
+          <button type="button" class="quiet" id="attach" title="Dodaj zdjęcie lub wklej je do pola pytania" aria-label="Dodaj zdjęcie"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
+          <button type="button" class="quiet" id="photo" hidden aria-label="Usuń zdjęcie" title="Usuń zdjęcie"><canvas id="thumb" width="72" height="56"></canvas>×</button>
+          <button type="button" class="quiet" id="editAskPrompt" aria-controls="askInstructions" aria-expanded="false" title="Edytuj instrukcję odpowiedzi"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Prompt</button>
+          <button id="ask" title="Enter wysyła · Shift+Enter dodaje wiersz">Zapytaj<svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+        </div>
       </div>
     </form></div>
   </dialog>

@@ -325,8 +325,27 @@ try {
   assert(await el('question').evaluate(e=>e===document.activeElement && !!e.closest('#qaPanel')));
   assert.equal(await el('historyQA').getAttribute('aria-expanded'),'true');
   await el('editAskPrompt').click();
+  const checkPromptFocus=async active=>{
+    const state=await page.evaluate(()=>{
+      const prompt=document.getElementById('askPrompt'),box=document.getElementById('questionBox');
+      const focused=document.activeElement;
+      return {
+        focus:focused.id,
+        separated:prompt.getBoundingClientRect().bottom+6<=box.getBoundingClientRect().top,
+        outer:getComputedStyle(document.getElementById('questionForm')).borderTopWidth,
+        distinct:getComputedStyle(prompt).borderColor!==getComputedStyle(box).borderColor,
+        aligned:prompt.clientWidth===box.clientWidth,
+      };
+    });
+    assert.deepEqual(state,{focus:active,separated:true,outer:'0px',distinct:true,aligned:true});
+  };
+  await checkPromptFocus('askPrompt');
+  await page.screenshot({path:'target/qa-instruction.png'});
   await el('askPrompt').fill('Odpowiedz w dwóch zdaniach.');
+  await el('question').focus();
+  await checkPromptFocus('question');
   await el('editAskPrompt').click();
+  assert(!await el('askPrompt').isVisible());
   await el('question').fill('Kiedy');
   await el('question').press('Shift+Enter');
   assert.equal(await el('question').inputValue(),'Kiedy\n');
@@ -671,6 +690,13 @@ try {
   await el('questionsTab').click();
   await page.locator('#savedAnswers section').first().getByRole('button',{name:'Dopytaj'}).click();
   assert.match(await el('replyTo').innerText(),/Kiedy/);
+  await el('themeLight').click();
+  await el('editAskPrompt').click();
+  await checkPromptFocus('askPrompt');
+  assert(await el('ask').evaluate(b=>b.getBoundingClientRect().bottom<=innerHeight));
+  await page.screenshot({path:'target/qa-instruction-light.png'});
+  await el('editAskPrompt').click();
+  await el('themeDark').click();
   await el('question').fill('Od której godziny?');
   await el('ask').click();
   await page.waitForFunction(()=>document.querySelector('#questionsTab').textContent.includes('3'));
