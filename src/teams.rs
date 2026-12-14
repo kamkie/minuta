@@ -433,6 +433,38 @@ fn speaker(value: &str) -> bool {
         )
 }
 
+fn inline_name(label: &str) -> bool {
+    let label = label.trim();
+    if !label.contains(char::is_whitespace) {
+        // A single login can be lowercase. Bare time qualifiers are speech.
+        return !matches!(
+            label.to_lowercase().as_str(),
+            "o" | "od"
+                | "na"
+                | "do"
+                | "po"
+                | "przed"
+                | "około"
+                | "koło"
+                | "at"
+                | "after"
+                | "before"
+                | "around"
+                | "from"
+                | "until"
+                | "by"
+        );
+    }
+    label.split_whitespace().all(|word| {
+        word.starts_with(char::is_uppercase)
+            || word.starts_with('(')
+            || matches!(
+                word,
+                "de" | "van" | "von" | "der" | "da" | "di" | "la" | "le" | "du" | "bin"
+            )
+    })
+}
+
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
     let mut headers = vec![];
     for (i, (line, author)) in lines.iter().enumerate() {
@@ -444,19 +476,13 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
         if timestamp(last) {
             let (name, time) = line.rsplit_once(last).unwrap();
             // Inside an existing turn, a trailing wall-clock time can be
-            // part of the speech. Names can include lowercase particles
-            // and guest login IDs, so test the word introducing the time.
+            // part of the speech. Check the entire candidate name.
             if !headers.is_empty()
                 && !*author
                 && !name.trim().is_empty()
                 && !name.trim_end().ends_with([',', '•'])
                 && last.matches(':').count() == 1
-                && name.split_whitespace().next_back().is_some_and(|word| {
-                    matches!(
-                        word.to_lowercase().as_str(),
-                        "o" | "od" | "do" | "na" | "po" | "przed" | "at" | "until" | "by" | "from"
-                    )
-                })
+                && !inline_name(name)
             {
                 continue;
             }
@@ -530,6 +556,34 @@ mod tests {
         assert_eq!(rows[1].name, "Anna de Vries");
         assert_eq!(rows[2].name, "kamil.k");
         assert_eq!(rows[2].text, "See you at 14:30");
+    }
+
+    #[test]
+    fn inline_names_and_clock_qualifiers_are_distinct() {
+        for phrase in [
+            "We start after 14:30",
+            "około 14:30",
+            "around 3:30 PM",
+            "o godzinie 14:30",
+            "Spotkanie jutro 14:30",
+            "between 14:00 and 15:30",
+        ] {
+            let rows = parse(&lines(&[
+                "Jan",
+                "12:01",
+                phrase,
+                "Ok.",
+                "Thanh Do 12:05",
+                "Tak.",
+                "Kim Na 12:06",
+                "Hej.",
+            ]));
+            assert_eq!(rows.len(), 3, "{phrase}");
+            assert_eq!(rows[0].name, "Jan");
+            assert_eq!(rows[0].text, format!("{phrase} Ok."));
+            assert_eq!(rows[1].name, "Thanh Do");
+            assert_eq!(rows[2].name, "Kim Na");
+        }
     }
 
     #[test]
