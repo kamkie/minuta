@@ -25,7 +25,15 @@ try {
       if(command!=='meter') window.calls.push(structuredClone({command,args}));
       switch(command){
         case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
-        case 'list_models':return {openai:['gpt-6-luna','gpt-test-catalog'],claude:['claude-opus-5-5'],gemini:['gemini-4-neon']}[args.service];
+        case 'list_models':{
+          if(args.account==='work')return ['gpt-work-only'];
+          if(args.service==='gemini' && window.breakGoogle)throw Error('HTTP 503');
+          return {
+            openai:['gpt-6.3-astra','gpt-6-luna','gpt-5.4-mini','gpt-6.2-sol','gpt-6.1-terra'],
+            claude:['claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5-5'],
+            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen']
+          }[args.service];
+        }
         case 'history':return done?[{id,title:'Release plan',duration:15000,manual:'Notatka'}]:[];
         case 'devices':return [['default-mic','Domyślny mikrofon',true],['mic2','Mikrofon USB',true],['default-output','Domyślne wyjście',false],['abc','Headset',false]];
         case 'save_key':
@@ -51,6 +59,7 @@ try {
   const close=()=>page.keyboard.press('Escape');
   await page.waitForSelector('#outputs input[value=abc]',{state:'attached'});
   assert.equal(await el('account').inputValue(),'personal');
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert(await el('record').isEnabled());
   await el('settings').click();
   await el('account').selectOption('');
@@ -65,11 +74,18 @@ try {
   await model('gpt-5.4-mini').click();
   await el('brain').click();
   assert.equal(await el('modelSearch').inputValue(),'');
-  assert.equal(await page.locator('[data-model]').count(),14);
+  assert.equal(await page.locator('[data-model]').count(),11);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await model('gpt-5.4-mini').getAttribute('aria-pressed'),'true');
   await page.screenshot({path:'target/catalog.png'});
+  await el('catalogFilters').getByText('Gemini').click();
+  assert.equal(await page.locator('[data-model]').count(),3);
+  await el('catalogFilters').getByText('Wszystkie').click();
+  await page.evaluate(()=>window.breakGoogle=true);
   await el('refreshModels').click();
-  await model('gpt-test-catalog').waitFor();
+  await page.getByText(/HTTP 503/).waitFor();
+  assert(await model('gemini-4-neon').isVisible());
+  await page.evaluate(()=>window.breakGoogle=false);
   await el('modelSearch').fill('haiku');
   await el('modelSearch').press('Enter');
   await el('writer').click();
@@ -131,7 +147,7 @@ try {
   assert(calls.some(c=>c.command==='vocabulary' && c.args.languages.includes('de') && c.args.keywords.includes('Kubernetes') && c.args.keywords.includes('GitOps')));
   assert(calls.some(c=>c.args?.request?.model==='claude-haiku-5-5'));
   assert(calls.some(c=>c.args?.request?.model==='gemini-4-neon'));
-  assert.equal(calls.filter(c=>c.command==='list_models').length,3);
+  assert.equal(calls.filter(c=>c.command==='list_models').length,7);
   assert.equal(params.settings.account,'personal');
   assert.deepEqual(params.settings.languages,['pl','en','fr']);
   assert.deepEqual(params.settings.keywords,['GitLab','Argo CD']);
@@ -146,6 +162,7 @@ try {
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();
   await el('theme').click();
+  await page.addInitScript(()=>window.breakGoogle=true);
   await page.reload();
   await el('languageQuick').click();
   assert.match(await el('keywords').innerText(),/Kubernetes/);
@@ -157,6 +174,18 @@ try {
   await el('writer').click();
   assert.equal(await model('gemini-4-neon').getAttribute('aria-pressed'),'true');
   assert(await model('gpt-6.3-astra').isVisible());
+  assert.match(await el('catalogStatus').innerText(),/HTTP 503/);
+  await close();
+  await el('account').selectOption('work');
+  await el('writer').click();
+  assert(await model('gpt-work-only').isVisible());
+  assert.equal(await model('gemini-4-neon').count(),0);
+  assert.equal(await page.locator('[data-model]').count(),1);
+  await close();
+  await el('account').selectOption('personal');
+  assert.equal(await el('writer').getAttribute('value'),'gemini-4-neon');
+  await el('writer').click();
+  assert.equal(await model('gpt-work-only').count(),0);
   await close();
   await el('stt').selectOption('whisper');
   await el('analysis').uncheck();
@@ -166,5 +195,5 @@ try {
   await page.screenshot({path:'target/compact.png'});
   assert(await page.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth));
   assert.deepEqual(failures,[]);
-  console.log('OK: setup, mixed transcript, partial, prompt, auto hint and summary, manual Q&A, pause, stop, history, compact layout');
+  console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

@@ -55,7 +55,7 @@ function keyForms(){
       try{
         await invoke(cmd,{account:profile,provider:p,...(cmd==='save_key'?{value}:{})});
         keys=await invoke('accounts');
-        delete modelCatalogs[profile];
+        invalidateCatalog(profile,p);
         $('keyMessage').textContent=cmd==='save_key'?'Zapisano w Windows.':'Usunięto zapisany klucz.';
         keyForms();labels();
       }catch(e){$('keyMessage').textContent=String(e);}
@@ -70,7 +70,7 @@ function needs(){
   const stt=$('stt').value;
   const models=[stt];
   if($('analysis').checked) models.push($('brain').value.trim(),$('writer').value.trim());
-  if(models.includes(''))return 'Wybierz modele analizy.';
+  if(models.includes(''))return !$('account').value?'Wybierz konto API.':catalogBusy()?'Pobieranie modeli…':'Wybierz modele analizy.';
   const cloud=[...new Set(models.map(provider).filter(p=>p!=='whisper'))];
   if(stt==='whisper' && !keys.whisper)return 'Brak plików Whisper. Uruchom whisper.ps1.';
   const profile=$('account').value;
@@ -81,7 +81,7 @@ function needs(){
 function renderSettings(){
   for(const id of ['brain','writer']){
     const model=$(id).value;
-    $(id).textContent=names[provider(model)]+' · '+model;
+    $(id).textContent=model?names[provider(model)]+' · '+model:'Wybierz model';
   }
   const model=$('stt').value, offline=model==='whisper', ai=$('analysis').checked;
   const account=$('account').selectedOptions[0]?.textContent;
@@ -93,9 +93,9 @@ function renderSettings(){
   $('apiHelp').textContent=needs();
   $('configure').hidden=!needs();
   $('configure').textContent=needs()+' Otwórz ustawienia';
-  const analysisNames=[...new Set(['brain','writer'].map(id=>names[provider($(id).value.trim())]))].join(' i ');
+  const analysisNames=[...new Set(['brain','writer'].map(id=>$(id).value.trim()).filter(Boolean).map(id=>names[provider(id)]))].join(' i ');
   $('notice').textContent=(offline?'Whisper przetwarza audio lokalnie. ':'Dźwięk trafia do '+names[provider(model)]+'. ')+
-    (ai?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
+    (ai && analysisNames?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
     (!offline||ai?'API jest płatne. ':'')+'Poinformuj uczestników o nagrywaniu.';
   $('sourceCount').textContent=selected.length;
   const chosen=selected.map(id=>devices.find(d=>d[0]===id)?.[1]||'Odłączone urządzenie');
@@ -247,7 +247,7 @@ function bindPreferences(){
   $('editPrompts').onclick=()=>openSettings('prompts');
   $('toKeys').onclick=()=>openSettings('keys');
   $('keyAccount').onchange=keyForms;
-  $('account').onchange=()=>{$('keyAccount').value=$('account').value||'personal';$('keyMessage').textContent='';keyForms();};
+  $('account').onchange=()=>{$('keyAccount').value=$('account').value||'personal';$('keyMessage').textContent='';keyForms();loadProfile();};
   $('keyAccount').value=$('account').value||'personal';keyForms();
   for(const id of ['sound','sourceQuick','reloadAudio'])action(id,openAudio);
   $('applyAudio').onclick=applyAudio;
@@ -272,78 +272,178 @@ function bindPreferences(){
   renderVocabulary();
 }
 
-const presets={
-  openai:['gpt-6.3-astra','gpt-6.2-sol','gpt-6.1-terra','gpt-6-luna','gpt-5.4-mini','gpt-5.4'],
-  gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash'],
-  claude:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5','claude-fable-5-2']
-};
-const modelCatalogs={};
+// IDs and successful fetch times only. Credentials stay in the native client.
+const catalogEntries=new Map();
+const catalogKey=(account,service)=>'catalog.v1.'+account+'.'+service;
+const configured=account=>providers.filter((_,index)=>keys[account]?.[index]);
+const choiceKey=(account,id)=>'model.'+account+'.'+id;
+const hour=60*60*1000;
+let redrawCatalog=()=>{};
+function catalog(account,service){
+  const key=catalogKey(account,service);
+  if(!catalogEntries.has(key)){
+    let cached;
+    try{cached=JSON.parse(localStorage.getItem(key));}catch{ /* fetch a fresh copy */ }
+    const ids=Array.isArray(cached?.ids)?cached.ids.filter(id=>typeof id==='string' && provider(id)===service):[];
+    catalogEntries.set(key,{ids,time:Number(cached?.time)||0,busy:false,error:'',attempt:0});
+  }
+  return catalogEntries.get(key);
+}
+function catalogBusy(){
+  const profile=$('account').value;
+  return configured(profile).some(service=>catalog(profile,service).busy);
+}
+function invalidateCatalog(account,service){
+  const key=catalogKey(account,service);
+  catalogEntries.delete(key);
+  localStorage.removeItem(key);
+  if(account===$('account').value)syncCatalog();
+}
+function loadProfile(){
+  const account=$('account').value;
+  for(const id of ['brain','writer']){
+    const key=choiceKey(account,id);
+    // Migrate explicit choices from earlier releases only into the active profile.
+    if(account && localStorage.getItem(id)){
+      if(!localStorage.getItem(key))localStorage.setItem(key,localStorage.getItem(id));
+      localStorage.removeItem(id);
+    }
+    $(id).value=account?localStorage.getItem(key)||'':'';
+  }
+  syncCatalog();
+}
+function compareModels(a,b){
+  const snapshot=id=>/-\d{4}-?\d{2}-?\d{2}$/.test(id);
+  return Number(snapshot(a))-Number(snapshot(b))||b.localeCompare(a,'en',{numeric:true});
+}
+function suggestDefault(){
+  const account=$('account').value;
+  if(!account || recording || !$('analysis').checked)return;
+  const services=configured(account);
+  const preferred=provider($('stt').value);
+  const source=services.includes(preferred)?preferred:services[0];
+  if(!source)return;
+  const ids=catalog(account,source).ids;
+  // Only suggest a quick model actually present on this account. Never change
+  // a saved choice, even when the provider stops listing it.
+  const quick=ids.find(id=>/(?:^gpt-[\d.]+-luna|^gemini-[\d.]+-hydrogen|^claude-haiku-[\d-]+)$/.test(id)) ||
+    ids.find(id=>/-(mini|flash-lite|flash)$/.test(id));
+  if(quick)for(const id of ['brain','writer'])if(!$(id).value)$(id).value=quick;
+}
+async function fetchModels(account,service,force){
+  const data=catalog(account,service);
+  if(data.busy || (!force && (data.error || Date.now()-data.attempt<hour)))return;
+  data.busy=true;
+  data.attempt=Date.now();
+  data.error='';
+  const key=catalogKey(account,service);
+  try{
+    const ids=await invoke('list_models',{service,account});
+    if(catalogEntries.get(key)!==data)return;
+    data.ids=[...new Set(ids)].sort(compareModels);
+    data.time=Date.now();
+    try{localStorage.setItem(key,JSON.stringify({ids:data.ids,time:data.time}));}catch{ /* keep in-memory results */ }
+  }catch(e){
+    data.error=String(e);
+  }finally{
+    data.busy=false;
+    if(account===$('account').value && catalogEntries.get(key)===data){
+      suggestDefault();labels();redrawCatalog();
+    }
+  }
+}
+function syncCatalog(force=false){
+  const account=$('account').value;
+  if($('analysis').checked && account){
+    for(const service of configured(account))void fetchModels(account,service,force);
+    suggestDefault();
+  }
+  labels();redrawCatalog();
+}
 function bindModelPicker(){
   const dialog=$('picker'), search=$('modelSearch'), list=$('catalog'), refresh=$('refreshModels');
-  let field, profile;
-  const configured=()=>providers.filter((_,index)=>keys[profile]?.[index]);
+  let field, profile, filter='';
   function choose(id){
+    if(!profile || profile!==$('account').value)return;
     field.value=id;
-    field.dispatchEvent(new Event('input'));
-    dialog.close();
+    localStorage.setItem(choiceKey(profile,field.id),id);
+    labels();dialog.close();
   }
-  function draw(){
+  function draw(preserve=false){
     const query=search.value.trim();
     const needle=query.toLowerCase();
-    const remote=modelCatalogs[profile]||{};
-    const saved=[$('brain').value,$('writer').value];
+    const scroll=preserve?list.scrollTop:0;
+    const focused=document.activeElement?.dataset.model;
+    const services=configured(profile);
+    const errors=[], counts=[];
+    let busy=false,exact=false,results=0;
     list.replaceChildren();
-    let exact=false;
-    const extras=[];
-    function group(service,ids,extra=false){
+    for(const service of services){
+      const data=catalog(profile,service);
+      const {ids,busy:loading,error}=data;
+      busy ||= loading;
+      counts.push(ids.length);
+      if(error)errors.push(names[service]+' · '+error);
+      if(filter && filter!==service)continue;
       const matches=ids.filter(id=>(names[service]+' '+id).toLowerCase().includes(needle));
-      if(!matches.length)return;
+      if(!matches.length)continue;
       const heading=document.createElement('h3');
-      heading.textContent=(extra?'Więcej · ':'')+names[service];
+      heading.textContent=names[service];
       const state=document.createElement('span');
-      state.textContent=!configured().includes(service)?'Brak klucza':remote[service]?'Z API: '+remote[service].length:'Klucz ustawiony';
-      heading.append(state);
-      list.append(heading);
+      const saved=new Date(data.time).toLocaleString('pl-PL',{dateStyle:'short',timeStyle:'short'});
+      state.textContent=matches.length+' · '+((loading||error)?'z pamięci · ':'')+saved;
+      heading.append(state);list.append(heading);
       for(const id of matches){
         if(id===query)exact=true;
         const row=button(id,()=>choose(id),'modelOption');
         row.dataset.model=id;
         row.setAttribute('aria-pressed',String(field.value===id));
-        const mark=document.createElement('span');
-        mark.textContent=[remote[service]?.includes(id)?'API':'',field.value===id?'✓':''].filter(Boolean).join('  ');
-        row.append(mark);
+        if(field.value===id){
+          const mark=document.createElement('span');mark.textContent='✓';row.append(mark);
+        }
         list.append(row);
+        results++;
       }
     }
-    for(const service of providers){
-      const ids=[...new Set([...presets[service],...saved.filter(id=>provider(id)===service)])];
-      group(service,ids);
-      extras.push([service,(remote[service]||[]).filter(id=>!ids.includes(id))]);
-    }
-    for(const [service,ids] of extras)group(service,ids,true);
-    if(!exact && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
+    const status=$('catalogStatus');
+    status.classList.toggle('error',errors.length>0);
+    status.textContent=!services.length?'Wybierz konto i ustaw klucz API.':
+      [busy?'Pobieranie w tle…':'Modele z API · '+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
+    refresh.disabled=busy||!services.length;
+    if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
       const custom=button('Użyj własnego ID · '+query,()=>choose(query),'modelOption manual');
       list.append(custom);
     }
-    if(!list.childElementCount)list.textContent='Nie znaleziono modelu.';
-    list.scrollTop=0;
+    if(!results && !list.childElementCount){
+      const msg=document.createElement('p');msg.className='empty';
+      msg.textContent=busy?'Czekam na listę modeli…':!profile?'Wybierz profil w ustawieniach modeli.':'Brak pasujących modeli. Możesz wpisać własny identyfikator.';
+      list.append(msg);
+    }
+    list.scrollTop=scroll;
+    if(focused)Array.from(list.querySelectorAll('button')).find(b=>b.dataset.model===focused)?.focus({preventScroll:true});
   }
-  function status(){
-    const data=modelCatalogs[profile];
-    $('catalogStatus').textContent=data?.status || (configured().length?'Katalog wbudowany':'Wybierz konto i ustaw klucz, aby odświeżyć.');
-    refresh.disabled=!configured().length||!!data?.busy;
-  }
+  redrawCatalog=()=>{if(dialog.open && profile===$('account').value)draw(true);};
   for(const id of ['brain','writer']){
     $(id).onclick=()=>{
-      field=$(id);profile=$('account').value;
+      field=$(id);profile=$('account').value;filter='';
       $('pickTitle').textContent=field.labels[0].textContent;
       search.value='';
-      draw();status();
-      dialog.showModal();
-      search.focus();
+      const filters=$('catalogFilters');
+      filters.replaceChildren();
+      if(configured(profile).length>1)for(const service of ['',...configured(profile)]){
+        const tab=button(names[service]||'Wszystkie',()=>{
+          filter=service;
+          for(const node of filters.children)node.setAttribute('aria-pressed',String(node===tab));
+          draw();
+        });
+        tab.setAttribute('aria-pressed',String(!service));
+        filters.append(tab);
+      }
+      syncCatalog();
+      draw();dialog.showModal();search.focus();
     };
   }
-  search.oninput=draw;
+  search.oninput=()=>draw();
   search.onkeydown=e=>{
     const first=list.querySelector('button');
     if(e.key==='ArrowDown'){e.preventDefault();first?.focus();}
@@ -356,19 +456,9 @@ function bindModelPicker(){
     const index=rows.indexOf(e.target)+(e.key==='ArrowDown'?1:-1);
     (rows[index]||search).focus();
   };
-  refresh.onclick=async()=>{
-    const account=profile;
-    const data=modelCatalogs[account]={busy:true,status:'Pobieranie modeli…'};
-    status();
-    const messages=await Promise.all(configured().map(async service=>{
-      try{
-        const models=await invoke('list_models',{service,account});
-        data[service]=models;
-        return names[service]+' · '+models.length;
-      }catch(e){return names[service]+' · '+String(e);}
-    }));
-    data.status=messages.join(' / ');
-    data.busy=false;
-    if(dialog.open && profile===account){draw();status();}
-  };
+  refresh.onclick=()=>syncCatalog(true);
+  $('analysis').addEventListener('change',()=>syncCatalog());
+  $('stt').addEventListener('change',()=>syncCatalog());
+  setInterval(()=>{if(!recording && !locked)syncCatalog();},hour);
+  loadProfile();
 }

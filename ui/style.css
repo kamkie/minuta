@@ -220,3 +220,12 @@ dialog #analysisSettings .modelChoice {
 #catalog .modelOption[aria-pressed=true] { color:var(--accent); background:var(--soft) }
 #catalog .modelOption span { color:var(--accent); font-size:12px; white-space:nowrap }
 #catalog .manual { border:1px dashed var(--line); margin-top:12px; color:var(--accent) }
+#catalogFilters { display:flex; flex-wrap:wrap; gap:5px; padding:10px 0 3px }
+#catalogFilters button { background:var(--field); color:var(--muted); font-size:12px; padding:7px 10px }
+#catalogFilters button[aria-pressed=true] { color:var(--accent); background:var(--soft) }
+#catalogStatus { line-height:1.5; margin:0 }
+#catalogStatus.error { color:#bf5410 }
+.dark #catalogStatus.error { color:#ffcb98 }
+#catalog .empty { margin:20px 10px; font-size:14px }
+#catalog h3 span { text-transform:none; letter-spacing:0 }
+#catalog .modelOption { flex-shrink:0 }

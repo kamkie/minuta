@@ -143,7 +143,7 @@ async function fresh() {
 
 let revision=0, transcript='', summary='', lastError='';
 const pending = new Map(), seen = {}, next = {}, failed = new Set();
-const preferences=['account','stt','delay','brain','writer','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode'];
+const preferences=['account','stt','delay','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
@@ -162,15 +162,15 @@ async function initialize(){
     const check=$(id).type==='checkbox';
     if(value!==null) {
       if(check) $(id).checked=value==='true';
-      else if(value || !['brain','writer'].includes(id)) $(id).value=value;
+      else $(id).value=value;
     }
     $(id).addEventListener('input',()=>{
       localStorage.setItem(id,check?$(id).checked:$(id).value);
       labels();
     });
   }
-  const saved=['personal','work'].filter(account=>keys[account][0]==='Windows');
-  if(!$('account').value && saved.length===1 && provider($('stt').value)==='openai'){
+  const saved=['personal','work'].filter(account=>keys[account].includes('Windows'));
+  if(!$('account').value && saved.length===1 && $('stt').value!=='whisper'){
     $('account').value=saved[0];
   }
   bindPreferences();
