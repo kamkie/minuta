@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Minuta</title>
   <link rel="stylesheet" href="style.css">
+  <script defer src="preferences.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -23,9 +24,13 @@
     <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
   </aside>
   <main>
-    <div class="row top"><span id="date"></span><button class="quiet" id="editPrompts">Edytuj prompty</button><label class="local">OpenAI
-      <select id="account" aria-label="Konto OpenAI"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select>
-    </label></div>
+    <div class="row top">
+      <span id="date"></span>
+      <button class="quiet" id="editPrompts">Prompty</button>
+      <button class="quiet" id="sound"><svg><use href="#mic"/></svg>Dźwięk <b id="sourceCount"></b></button>
+      <button class="quiet" id="settings"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Ustawienia</button>
+      <button class="quiet" id="theme" aria-label="Przełącz motyw" title="Przełącz motyw"></button>
+    </div>
     <div id="alert" role="alert" hidden></div>
     <section id="studio">
       <input id="title" type="text" maxlength="100" placeholder="Nowe spotkanie" aria-label="Tytuł spotkania">
@@ -39,32 +44,20 @@
         </div>
       </div>
       <div id="setup">
-        <div class="row options"><h3>Źródła dźwięku</h3><span>Windows WASAPI</span></div>
+        <h3>Przed spotkaniem</h3>
         <div class="inputs">
-          <div class="item"><svg><use href="#mic"/></svg><div><label for="microphone">Mikrofon</label><small>Domyślny w Windows</small></div><input id="microphone" type="checkbox" checked></div>
-          <div class="item"><svg><use href="#pc"/></svg><div><label for="computer">Dźwięk komputera</label>
-            <select id="device" aria-label="Urządzenie odtwarzające"><option value="">Domyślne w Windows</option></select>
-          </div><input id="computer" type="checkbox" checked></div>
+          <button class="quick" id="sourceQuick"><svg><use href="#mic"/></svg><span>Dźwięk<small id="sourceTag"></small></span><b>›</b></button>
+          <button class="quick" id="modelQuick"><svg><use href="#wave"/></svg><span>Modele i konto<small id="modelTag"></small></span><b>›</b></button>
+          <button class="quick" id="languageQuick"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Języki i słownik<small id="termsTag"></small></span><b>›</b></button>
         </div>
-        <details id="config">
-          <summary>Modele i języki <span id="modelTag"></span></summary>
-          <div class="grid">
-            <label>Transkrypcja<select id="stt"><option>gpt-live-transcribe</option><option value="gpt-transcribe">gpt-transcribe · po frazie</option></select></label>
-            <label>Opóźnienie<select id="delay"><option value="minimal">Minimalne</option><option value="low">Małe</option><option value="medium" selected>Średnie</option><option value="high">Duże · więcej kontekstu</option><option value="xhigh">Największe</option></select></label>
-            <label>Języki w tej samej rozmowie<input id="languages" value="pl, en" placeholder="np. pl, en, de"></label>
-            <label>Słownik pojęć<input id="keywords" placeholder="np. GitLab, Argo CD, K8s"></label>
-            <label>Model podpowiedzi i pytań<input id="brain" list="models" value="gpt-5.4-mini"></label>
-            <label>Model podsumowania<input id="writer" list="models" value="gpt-5.4-mini"></label>
-            <datalist id="models"><option value="gpt-5.4-mini"><option value="gpt-5.4"><option value="gpt-5-mini"></datalist>
-          </div>
-          <label>Kontekst dla transkrypcji<input id="context" maxlength="800" placeholder="Temat spotkania, projekty, imiona…"></label>
-        </details>
-        <p>OpenAI otrzyma dźwięk wybranych źródeł, transkrypcję i prompty. API jest płatne. Wybierz to samo wyjście co w Teams i poinformuj uczestników o nagrywaniu. Pliki zostają na komputerze.</p>
+        <p id="notice"></p>
+        <button id="configure" hidden>Wybierz konto i modele</button>
       </div>
       <div id="live" hidden>
         <div class="levels"><label>Mikrofon <progress id="m1" max="1" value="0"></progress></label><label>Komputer <progress id="m2" max="1" value="0"></progress></label></div>
+        <div id="learning" hidden><div id="suggestions"></div><button id="manageTerms" class="quiet">Słownik ›</button></div>
         <div class="panes">
-          <section class="pane"><h3>Transkrypcja na żywo</h3><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
+          <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><span id="speaker"></span></div><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
           <section class="right">
             <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
             <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
@@ -74,13 +67,6 @@
         <div id="answer" aria-live="polite"></div>
         <details><summary>Moje notatki</summary><textarea id="manual" placeholder="Prywatne, zapisane tylko w pliku spotkania"></textarea></details>
       </div>
-      <details id="prompts">
-        <summary>Prompty i częstotliwość <span id="timing"></span></summary>
-        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
-        <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
-        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
-        <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
-      </details>
     </section>
     <section id="result" hidden>
       <h1 id="name"></h1>
@@ -89,5 +75,62 @@
       <article id="text"></article>
     </section>
   </main>
+  <dialog id="audioPanel">
+    <header>Dźwięk<button aria-label="Zamknij" data-close>×</button></header>
+    <p>Możesz zaznaczyć kilka urządzeń. Źródła w każdej grupie są miksowane do jednego kanału.</p>
+    <div class="row"><h3>Mikrofony · Ja</h3><button class="quiet" id="reloadAudio">Odśwież</button></div>
+    <div id="microphones"></div>
+    <h3>Dźwięk komputera · Rozmówcy</h3>
+    <div id="outputs"></div>
+    <p>Wybierz wyjście używane w Teams. Do nagrania trafią wszystkie dźwięki z zaznaczonych wyjść.</p>
+    <p id="audioError" role="alert"></p>
+    <button id="applyAudio">Zastosuj</button>
+  </dialog>
+  <dialog id="settingsPanel">
+    <header>Ustawienia<button aria-label="Zamknij" data-close>×</button></header>
+    <div class="tabs" id="tabs">
+      <button data-tab="models">Modele</button><button data-tab="terms">Języki i słownik</button><button data-tab="prompts">Prompty</button><button data-tab="keys">Klucze API</button>
+    </div>
+    <section id="models">
+      <label>Konto API<select id="account"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select></label>
+      <label>Transkrypcja<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (po frazie)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · lokalnie, po frazie</option></select></label>
+      <label>Opóźnienie<select id="delay"><option value="minimal">Minimalne</option><option value="low">Małe</option><option value="medium" selected>Średnie</option><option value="high">Duże · więcej kontekstu</option><option value="xhigh">Największe</option></select></label>
+      <label id="contextLabel">Kontekst tego spotkania<input id="context" maxlength="800" placeholder="Temat spotkania, projekty, imiona…"></label>
+      <label class="device"><input type="checkbox" id="teams" checked>Nazwy mówców z panelu transkrypcji Teams</label>
+      <p>Otwórz transkrypcję w oknie spotkania Teams. Przy braku dopasowania zobaczysz „Ja” i „Rozmówcy”.</p>
+      <h3>Analiza rozmowy</h3>
+      <label class="device"><input type="checkbox" id="analysis" checked>Włącz podpowiedzi, pytania i podsumowania</label>
+      <div id="analysisSettings"><label>Podpowiedzi i pytania<input id="brain" list="modelsList" value="gpt-5.4-mini"></label>
+      <label>Podsumowania<input id="writer" list="modelsList" value="gpt-5.4-mini"></label>
+      <datalist id="modelsList"><option value="gpt-5.4-mini"><option value="gpt-5.4"><option value="gemini-3.8-flash"><option value="claude-haiku-5-5"><option value="claude-sonnet-5-5"></datalist>
+      <small>Wybierz z listy albo wpisz identyfikator modelu OpenAI, Gemini lub Claude.</small></div>
+      <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
+    </section>
+    <section id="terms" hidden>
+      <div class="row"><h3>Języki rozmowy</h3><select id="langMode" aria-label="Wykrywanie języków"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
+      <div id="languages" class="tags"></div>
+      <input type="search" role="combobox" id="languageSearch" aria-controls="choices" aria-expanded="false" aria-label="Szukaj języka" placeholder="Szukaj języka, np. niemiecki lub de" autocomplete="off">
+      <div id="choices" role="listbox" hidden></div>
+      <div class="row"><h3>Słownik pojęć</h3><select id="termMode" aria-label="Wykrywanie pojęć"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
+      <form id="termForm"><input id="termInput" placeholder="GitLab, Argo CD, K8s" aria-label="Dodaj pojęcia"><button>Dodaj</button></form>
+      <div id="keywords" class="tags"></div>
+      <p>Po dwóch osobnych wypowiedziach pewne rozpoznania trafią do ustawień automatycznie. Pozostałe propozycje możesz zaakceptować w trakcie rozmowy. Ustawienia są pamiętane po zamknięciu aplikacji.</p>
+      <div id="moreSuggestions"></div>
+    </section>
+      <section id="prompts" hidden>
+        <h3>Prompty i częstotliwość <span id="timing"></span></h3>
+        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
+        <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
+        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
+        <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
+      </section>
+
+    <section id="keys" hidden>
+      <label>Profil kluczy<select id="keyAccount"><option value="personal">Prywatny</option><option value="work">Służbowy</option></select></label>
+      <p>Minuta zapisuje klucze w Menedżerze poświadczeń Windows. Zapisany klucz ma pierwszeństwo przed zmienną środowiskową.</p>
+      <div id="keyForms"></div>
+      <p id="keyMessage" role="status"></p>
+    </section>
+  </dialog>
 </body>
 </html>

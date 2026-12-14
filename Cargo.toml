@@ -1,6 +1,6 @@
 [package]
 name = "minuta"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -8,6 +8,8 @@ publish = false
 tauri-build = "2"
 
 [dependencies]
+whatlang = "0.18"
+windows = { version = "0.62.2", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_Accessibility","Win32_UI_WindowsAndMessaging","Win32_System_Threading","Win32_System_Variant","Win32_System_Ole","Win32_Security_Credentials"] }
 tauri = "2"
 tauri-plugin-single-instance = "2"
 cpal = "0.18.2"
@@ -15,7 +17,7 @@ hound = "3.5"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros","time","net","sync","rt-multi-thread"] }
+tokio = { version = "1", features = ["macros","time","net","sync","rt-multi-thread","process","io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = { version = "0.3", features = ["sink"] }
 base64 = "0.22"

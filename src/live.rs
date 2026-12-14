@@ -19,9 +19,9 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type Feed = Arc<Mutex<Captions>>;
-pub type Lanes = Vec<(usize, Socket)>;
+pub type Lanes = Vec<(usize, Option<Socket>)>;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
@@ -40,14 +40,34 @@ pub struct Settings {
 }
 
 pub fn key(account: &str) -> Result<String> {
-    let name = match account {
-        "personal" => "OPENAI_API_KEY_PERSONAL",
-        "work" => "OPENAI_API_KEY_WORK",
-        _ => return Err("Wybierz konto OpenAI.".into()),
+    provider_key("openai", account)
+}
+
+pub fn provider_key(provider: &str, account: &str) -> Result<String> {
+    let prefix = match provider {
+        "gemini" => "GEMINI_API_KEY",
+        "claude" => "ANTHROPIC_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        _ => return Err("Nieznany dostawca.".into()),
     };
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    let suffix = match account {
+        "personal" => "PERSONAL",
+        "work" => "WORK",
+        _ => return Err("Wybierz konto API.".into()),
+    };
+    let name = format!("{prefix}_{suffix}");
+    if let Some(value) = crate::credentials::load(provider, account)? {
+        return Ok(value);
+    }
+    let read = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+    read(&name)
+        .or_else(|| {
+            if account == "personal" && provider != "openai" {
+                read(prefix)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| format!("Brak zmiennej {name} w Windows."))
 }
 
@@ -101,6 +121,9 @@ async fn send(ws: &mut Socket, v: Value) -> Result<()> {
     .map_err(|_| "Utracono połączenie z OpenAI.".into())
 }
 async fn connect(s: &Settings) -> Result<Socket> {
+    if s.model.starts_with("gemini-") {
+        return crate::gemini::connect(s).await;
+    }
     let config = session(s)?;
     let mut req = ENDPOINT
         .into_client_request()
@@ -136,6 +159,14 @@ async fn connect(s: &Settings) -> Result<Socket> {
 }
 
 pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
+    if s.model == "whisper" {
+        crate::whisper::check()?;
+        return Ok([mic, system]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, active)| active.then_some((i, None)))
+            .collect());
+    }
     let lane = |enabled| async move {
         if enabled {
             connect(s).await.map(Some)
@@ -147,18 +178,61 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
     Ok([a, b]
         .into_iter()
         .enumerate()
-        .filter_map(|(i, w)| w.map(|w| (i, w)))
+        .filter_map(|(i, w)| w.map(|w| (i, Some(w))))
         .collect())
 }
 
 #[derive(Default)]
 pub struct Captions {
     lines: BTreeMap<(u64, usize), String>,
+    speakers: BTreeMap<u64, String>,
+    pub panel: Vec<crate::teams::Entry>,
+    pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
     pub revision: u64,
     pub error: Option<String>,
 }
 impl Captions {
+    #[cfg(test)]
+    fn insert(&mut self, ms: u64, src: usize, line: &str) {
+        self.insert_language(ms, src, line, None)
+    }
+    fn insert_language(&mut self, ms: u64, src: usize, line: &str, language: Option<&str>) {
+        if line.is_empty() {
+            return;
+        }
+        if src == 1
+            && let Some(name) = crate::speakers::by_text(&self.panel, line)
+        {
+            self.speakers.insert(ms, name.to_owned());
+        }
+        self.discovery.observe_with_language(line, language);
+        self.lines.insert((ms, src), line.to_owned());
+        self.revision += 1;
+    }
+    fn panel_update(&mut self, rows: Vec<crate::teams::Entry>, now_ms: u64) -> bool {
+        if rows == self.panel {
+            return false;
+        }
+        self.panel = rows;
+        if self.panel.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (&(ms, src), text) in self.lines.range((now_ms.saturating_sub(18000), 0)..) {
+            if src == 1
+                && !self.speakers.contains_key(&ms)
+                && let Some(name) = crate::speakers::by_text(&self.panel, text)
+            {
+                self.speakers.insert(ms, name.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
     pub fn transcript(&self) -> String {
         self.lines
             .iter()
@@ -167,7 +241,14 @@ impl Captions {
                     "[{:02}:{:02}] {} · {}",
                     ms / 60000,
                     ms / 1000 % 60,
-                    LABELS[src],
+                    if src == 1 {
+                        self.speakers
+                            .get(&ms)
+                            .map(String::as_str)
+                            .unwrap_or(LABELS[src])
+                    } else {
+                        LABELS[src]
+                    },
                     line
                 )
             })
@@ -177,10 +258,46 @@ impl Captions {
     pub fn preview(&self) -> String {
         self.partial
             .iter()
-            .map(|((src, _), line)| format!("{} · {}", LABELS[*src], line.trim()))
+            .map(|((src, _), line)| {
+                let name = if *src == 1 {
+                    crate::speakers::by_text(&self.panel, line).unwrap_or(LABELS[*src])
+                } else {
+                    LABELS[*src]
+                };
+                format!("{} · {}", name, line.trim())
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+pub fn partial(feed: &Feed, source: usize, text: &str) {
+    let mut c = feed.lock().unwrap();
+    c.partial.insert((source, String::new()), text.to_owned());
+}
+
+pub fn complete(
+    feed: &Feed,
+    dir: &std::path::Path,
+    source: usize,
+    ms: u64,
+    text: &str,
+) -> Result<()> {
+    complete_with_language(feed, dir, source, ms, text, None)
+}
+
+pub fn complete_with_language(
+    feed: &Feed,
+    dir: &std::path::Path,
+    source: usize,
+    ms: u64,
+    text: &str,
+    language: Option<&str>,
+) -> Result<()> {
+    let mut c = feed.lock().unwrap();
+    c.partial.remove(&(source, String::new()));
+    c.insert_language(ms, source, text.trim(), language);
+    crate::store::replace(&dir.join("transcript.txt"), c.transcript())
 }
 
 #[derive(Default)]
@@ -213,8 +330,7 @@ impl Turns {
                 if let Some(ms) = self.items.remove(&id)
                     && !text.is_empty()
                 {
-                    c.lines.insert((ms, src), text.to_string());
-                    c.revision += 1;
+                    c.insert_language(ms, src, text, v["languages"][0]["code"].as_str());
                     return Ok(true);
                 }
             }
@@ -281,6 +397,7 @@ async fn stream(
     rx: &mut mpsc::Receiver<Packet>,
     feed: &Feed,
     dir: &std::path::Path,
+    mut settings: tokio::sync::watch::Receiver<Settings>,
 ) -> Result<()> {
     let mut turns = Turns::default();
     let mut gate = Gate::default();
@@ -289,11 +406,23 @@ async fn stream(
     let period = Duration::from_secs(20);
     let mut heartbeat = tokio::time::interval_at(last + period, period);
     let mut last_response = last;
+    let mut listening = true;
+    let mut updating = false;
     loop {
         if closing && !turns.pending() {
             return Ok(());
         }
         tokio::select! {
+            changed=settings.changed(),if listening && !closing && !updating && gate.start.is_none()=>{
+                if changed.is_err(){listening=false;continue}
+                let next=settings.borrow_and_update().clone();
+                let mut event=session(&next)?;
+                let input=&mut event["session"]["audio"]["input"]["transcription"];
+                input["languages"]=json!(next.languages);
+                input["keywords"]=json!(next.keywords);
+                send(&mut ws,event).await?;
+                updating=true;
+            }
             packet=rx.recv(),if !closing=>{
                 if let Some(p)=packet{
                     last=Instant::now();
@@ -319,6 +448,12 @@ async fn stream(
                     Some(Ok(Message::Text(text)))=>{
                         let v:Value=serde_json::from_str(&text).map_err(|_|"Uszkodzony komunikat Realtime.")?;
                         let mut c=feed.lock().unwrap();
+                        if updating && v["type"]=="error"{
+                            updating=false;
+                            c.error=Some(format!("Nie zastosowano zmian języka lub słownika. {}",code(&v)));
+                            continue
+                        }
+                        if v["type"]=="session.updated" || v["type"]=="transcription_session.updated"{updating=false;}
                         if turns.event(source,&v,&mut c)?{
                             crate::store::replace(&dir.join("transcript.txt"),c.transcript())?;
                         }
@@ -331,42 +466,82 @@ async fn stream(
     }
 }
 
-pub async fn run(lanes: Lanes, rx: Receiver<Packet>, feed: Feed, dir: PathBuf, settings: Settings) {
+pub async fn run(
+    mut additions: mpsc::UnboundedReceiver<Lanes>,
+    rx: Receiver<Packet>,
+    feed: Feed,
+    dir: PathBuf,
+    settings: tokio::sync::watch::Receiver<Settings>,
+    teams: bool,
+) {
+    let reader = teams.then(crate::teams::watch);
+    let mut checked = Instant::now();
+    let mut stamp = 0;
+    let offline = settings.borrow().model == "whisper";
     let mut senders = [None, None];
     let mut jobs = tokio::task::JoinSet::new();
-    for (i, mut ws) in lanes {
-        let (tx, mut packets) = mpsc::channel(240);
-        senders[i] = Some(tx);
-        let (f, dir, s) = (feed.clone(), dir.clone(), settings.clone());
-        jobs.spawn(async move {
-            while let Err(e) = stream(ws, i, &mut packets, &f, &dir).await {
-                let retry = e.starts_with("Rozłączono") || e.starts_with("Utracono");
-                {
-                    let mut c = f.lock().unwrap();
-                    c.partial.retain(|(source, _), _| *source != i);
-                    c.error = Some(format!("{} • {e}", LABELS[i]));
-                }
-                if !retry || packets.is_closed() {
-                    break;
-                }
-                match connect(&s).await {
-                    Ok(next) => {
-                        ws = next;
-                        f.lock().unwrap().error =
-                            Some("Połączono ponownie. W zapisie może być przerwa.".into());
-                    }
-                    Err(e) => {
-                        f.lock().unwrap().error = Some(e);
-                        break;
-                    }
-                }
-            }
-        });
-    }
     'receive: loop {
+        while let Ok(lanes) = additions.try_recv() {
+            for (i, socket) in lanes {
+                let (tx, mut packets) = mpsc::channel(240);
+                senders[i] = Some(tx);
+                let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
+                jobs.spawn(async move {
+                    let Some(mut ws) = socket else {
+                        if let Err(e) = crate::whisper::stream(i, &mut packets, &f, &dir, s).await {
+                            f.lock().unwrap().error = Some(e);
+                        }
+                        return;
+                    };
+                    let gemini = s.borrow().model.starts_with("gemini-");
+                    loop {
+                        let result = if gemini {
+                            crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone()).await
+                        } else {
+                            stream(ws, i, &mut packets, &f, &dir, s.clone()).await
+                        };
+                        let Err(e) = result else { break };
+                        let retry = e.starts_with("Rozłączono") || e.starts_with("Utracono");
+                        {
+                            let mut c = f.lock().unwrap();
+                            c.partial.retain(|(source, _), _| *source != i);
+                            c.error = Some(format!("{} • {e}", LABELS[i]));
+                        }
+                        if !retry || packets.is_closed() {
+                            break;
+                        }
+                        let latest = s.borrow_and_update().clone();
+                        match connect(&latest).await {
+                            Ok(next) => {
+                                ws = next;
+                                f.lock().unwrap().error =
+                                    Some("Połączono ponownie. W zapisie może być przerwa.".into());
+                            }
+                            Err(e) => {
+                                f.lock().unwrap().error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(reader) = &reader
+            && checked.elapsed() >= Duration::from_millis(300)
+        {
+            checked = Instant::now();
+            let rows = reader.snapshot();
+            let mut c = feed.lock().unwrap();
+            if c.panel_update(rows, stamp)
+                && let Err(e) = crate::store::replace(&dir.join("transcript.txt"), c.transcript())
+            {
+                c.error = Some(e);
+            }
+        }
         loop {
             match rx.try_recv() {
                 Ok(p) => {
+                    stamp = p.ms;
                     if let Some(tx) = &senders[p.source]
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
@@ -381,7 +556,7 @@ pub async fn run(lanes: Lanes, rx: Receiver<Packet>, feed: Feed, dir: PathBuf, s
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(senders);
-    if timeout(Duration::from_secs(12), async {
+    if timeout(Duration::from_secs(if offline { 60 } else { 15 }), async {
         while let Some(result) = jobs.join_next().await {
             if result.is_err() {
                 feed.lock().unwrap().error = Some("Przerwano transkrypcję.".into());

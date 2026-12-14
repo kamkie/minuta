@@ -1,0 +1,404 @@
+//! Gemini Transcribe Live 1. See https://aistudio.google.com/docs/live-api/live-transcribe
+use crate::{
+    audio::Packet,
+    live::{self, Feed, Settings, Socket},
+    store::Result,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest, http::HeaderValue},
+};
+
+const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const LOST: &str = "Utracono połączenie z Gemini Live.";
+const END: &str = r#"{"realtimeInput":{"audioStreamEnd":true}}"#;
+
+fn setup(s: &Settings) -> Result<Value> {
+    if s.model != "gemini-transcribe-live-1" {
+        return Err("Nieobsługiwany model Gemini Live.".into());
+    }
+    if s.keywords.len() > 1000 {
+        return Err("Słownik Gemini może zawierać do 1000 pojęć.".into());
+    }
+    // Language hints use regional BCP-47 tags. Unknown locales are left to
+    // automatic detection instead of breaking a running session.
+    const TAGS: &str = "af-ZA am-ET ar-EG hy-AM az-AZ be-BY bn-BD bs-BA bg-BG my-MM ca-ES km-KH hr-HR cs-CZ da-DK nl-NL en-US et-EE fa-IR fi-FI fr-FR gl-ES ka-GE de-DE el-GR gu-IN he-IL hi-IN hu-HU is-IS id-ID it-IT ja-JP kn-IN kk-KZ ko-KR lv-LV lt-LT mk-MK ms-MY ml-IN mt-MT mr-IN mn-MN ne-NP pl-PL pt-PT pa-IN ro-RO ru-RU sr-RS sk-SK sl-SI es-419 sw-KE sv-SE te-IN th-TH tr-TR uk-UA uz-UZ vi-VN";
+    let languages: Vec<_> = s
+        .languages
+        .iter()
+        .filter_map(|lang| match lang.as_str() {
+            "no" => Some("nb-NO"),
+            "zh" | "zh-cn" => Some("cmn-Hans-CN"),
+            "yue" | "zh-hk" => Some("yue-Hant-HK"),
+            other if other.contains('-') => Some(other),
+            other => TAGS
+                .split_whitespace()
+                .find(|t| t.split('-').next() == Some(other)),
+        })
+        .collect();
+    // VERBATIM returns one final segment per utterance. SMART rewrites past turns.
+    Ok(json!({"setup": {
+        "model": format!("models/{}", s.model),
+        "generationConfig": {"responseModalities": ["TEXT"]},
+        "inputAudioTranscription": {
+            "mode": "VERBATIM", "languageCodes": languages, "customVocabulary": s.keywords
+        }
+    }}))
+}
+
+async fn send(ws: &mut Socket, message: Message) -> Result<()> {
+    timeout(Duration::from_secs(5), ws.send(message))
+        .await
+        .map_err(|_| LOST)?
+        .map_err(|_| LOST.into())
+}
+
+// Google sends JSON in both text and binary WebSocket frames.
+fn parse(frame: Option<std::result::Result<Message, Error>>) -> Result<Option<Value>> {
+    let msg = match frame {
+        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => msg,
+        Some(Ok(Message::Close(Some(frame)))) if matches!(u16::from(frame.code), 1007 | 1008) => {
+            return Err(format!(
+                "Gemini Live • WS {}. Sprawdź klucz i ustawienia.",
+                frame.code
+            ));
+        }
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(LOST.into()),
+        _ => return Ok(None),
+    };
+    let v: Value = serde_json::from_slice(&msg.into_data())
+        .map_err(|_| "Uszkodzony komunikat Gemini Live.")?;
+    if let Some(err) = v.get("error") {
+        return Err(format!(
+            "Gemini Live • błąd API {}",
+            err["code"].as_u64().unwrap_or_default()
+        ));
+    }
+    Ok(Some(v))
+}
+
+pub async fn connect(s: &Settings) -> Result<Socket> {
+    let config = setup(s)?;
+    let mut req = ENDPOINT
+        .into_client_request()
+        .map_err(|_| "Błąd adresu Gemini.")?;
+    let mut key = HeaderValue::from_str(live::provider_key("gemini", &s.account)?.trim())
+        .map_err(|_| "Błędny format klucza Gemini.")?;
+    key.set_sensitive(true);
+    req.headers_mut().insert("x-goog-api-key", key);
+    timeout(Duration::from_secs(15), async {
+        let (mut ws, _) = connect_async(req).await.map_err(|err| match err {
+            Error::Http(r) => format!("Gemini Live • HTTP {}", r.status()),
+            _ => "Nie udało się połączyć z Gemini Live.".into(),
+        })?;
+        send(&mut ws, Message::text(config.to_string())).await?;
+        loop {
+            if let Some(event) = parse(ws.next().await)?
+                && event.get("setupComplete").is_some()
+            {
+                return Ok(ws);
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Gemini Live nie odpowiada.")?
+}
+
+#[derive(Default)]
+struct Audio {
+    bytes: Vec<u8>,
+    active: bool,
+    latest: u64,
+    start: Option<u64>,
+    interim: bool,
+}
+
+impl Audio {
+    fn push(&mut self, p: Packet) {
+        self.active = true;
+        self.latest = self.latest.max(p.ms);
+        // Integrate over 1.5 source samples per output sample. Each 50 ms
+        // packet contains 1200 mono samples, so phase aligns at both ends.
+        for chunk in p.pcm.as_chunks::<3>().0 {
+            let (a, b, c) = (
+                i32::from(chunk[0]),
+                i32::from(chunk[1]),
+                i32::from(chunk[2]),
+            );
+            for value in [2 * a + b, b + 2 * c] {
+                self.bytes
+                    .extend_from_slice(&((value / 3) as i16).to_le_bytes());
+            }
+        }
+    }
+
+    async fn flush(&mut self, ws: &mut Socket) -> Result<()> {
+        if !self.bytes.is_empty() {
+            let input = json!({"realtimeInput":{"audio":{
+                "mimeType":"audio/pcm;rate=16000", "data":STANDARD.encode(&self.bytes)
+            }}});
+            send(ws, Message::text(input.to_string())).await?;
+            self.bytes.clear();
+        }
+        Ok(())
+    }
+
+    async fn end(&mut self, ws: &mut Socket) -> Result<()> {
+        if self.active {
+            self.flush(ws).await?;
+            send(ws, Message::text(END)).await?;
+            self.active = false;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, v: &Value, feed: &Feed, dir: &Path, source: usize) -> Result<()> {
+        let content = &v["serverContent"];
+        // Live transcripts lack timestamp offsets. Anchor each segment to the
+        // recording clock at its first hypothesis, excluding recording pauses.
+        if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
+            self.start.get_or_insert(self.latest);
+            self.interim = !text.trim().is_empty();
+            live::partial(feed, source, text);
+        }
+        if let Some(final_text) = content.get("inputTranscription") {
+            let ms = self.start.take().unwrap_or(self.latest);
+            // Buffered finals may arrive together while capture is paused.
+            // Each source needs distinct millisecond keys in the shared feed.
+            self.latest = self.latest.max(ms.saturating_add(1));
+            self.interim = false;
+            live::complete_with_language(
+                feed,
+                dir,
+                source,
+                ms,
+                final_text["text"].as_str().unwrap_or_default(),
+                final_text["languageCode"].as_str(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// There is no end-of-stream acknowledgement for silence. Allow a quiet
+// interval after the last result, and wait longer for outstanding previews.
+async fn drain(
+    ws: &mut Socket,
+    audio: &mut Audio,
+    feed: &Feed,
+    dir: &Path,
+    source: usize,
+) -> Result<()> {
+    audio.end(ws).await?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut quiet = Instant::now() + Duration::from_secs(2);
+    loop {
+        let until = if audio.interim {
+            deadline
+        } else {
+            quiet.min(deadline)
+        };
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Err(_) if audio.interim => return Err("Utracono końcówkę transkrypcji Gemini.".into()),
+            Err(_) => break,
+            Ok(Some(Ok(Message::Close(_))) | None) if !audio.interim => break,
+            Ok(msg) => {
+                if let Some(event) = parse(msg)? {
+                    audio.receive(&event, feed, dir, source)?;
+                    if event["serverContent"].get("inputTranscription").is_some() {
+                        quiet = Instant::now() + Duration::from_millis(500);
+                    }
+                }
+            }
+        }
+    }
+    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+    Ok(())
+}
+
+pub async fn stream(
+    mut ws: Socket,
+    source: usize,
+    rx: &mut mpsc::Receiver<Packet>,
+    feed: &Feed,
+    dir: &Path,
+    mut settings: watch::Receiver<Settings>,
+) -> Result<()> {
+    loop {
+        let mut audio = Audio::default();
+        let mut last_packet = Instant::now();
+        let mut last_response = last_packet;
+        // Transcribe Live sessions last at most ten minutes. While renewing
+        // or changing hints, the existing lane queue retains incoming audio.
+        let renew = last_packet + Duration::from_secs(9 * 60);
+        let period = Duration::from_secs(20);
+        let mut heartbeat = tokio::time::interval_at(last_packet + period, period);
+        let stopped = loop {
+            tokio::select! {
+                packet = rx.recv() => {
+                    let Some(packet) = packet else { break true };
+                    last_packet = Instant::now();
+                    audio.push(packet);
+                    if audio.bytes.len() >= 3200 { audio.flush(&mut ws).await?; }
+                }
+                _ = sleep_until(last_packet + Duration::from_millis(650)), if audio.active => {
+                    audio.end(&mut ws).await?;
+                }
+                _ = heartbeat.tick() => {
+                    if last_response.elapsed() > Duration::from_secs(50) {return Err(LOST.into())}
+                    send(&mut ws, Message::Ping(Default::default())).await?;
+                }
+                msg = ws.next() => {
+                    last_response = Instant::now();
+                    if let Some(event) = parse(msg)? {
+                        audio.receive(&event, feed, dir, source)?;
+                        if event.get("goAway").is_some() { break false }
+                    }
+                }
+                Ok(()) = settings.changed() => break false,
+                _ = sleep_until(renew) => break false,
+            }
+        };
+        drain(&mut ws, &mut audio, feed, dir, source).await?;
+        if stopped || (rx.is_closed() && rx.is_empty()) {
+            return Ok(());
+        }
+        let s = settings.borrow_and_update().clone();
+        ws = connect(&s).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Settings {
+        serde_json::from_value(json!({
+            "model":"gemini-transcribe-live-1", "account":"test", "delay":"medium",
+            "languages":["pl","en","en-GB"], "keywords":["Argo CD"], "context":"Sprint"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn verbatim_transcription_has_language_and_vocabulary_hints() {
+        let mut s = config();
+        let v = setup(&s).unwrap();
+        let setup_message = &v["setup"];
+        assert_eq!(setup_message["model"], "models/gemini-transcribe-live-1");
+        assert_eq!(
+            setup_message["generationConfig"]["responseModalities"],
+            json!(["TEXT"])
+        );
+        let hints = &setup_message["inputAudioTranscription"];
+        assert_eq!(hints["mode"], "VERBATIM");
+        assert_eq!(hints["languageCodes"], json!(["pl-PL", "en-US", "en-GB"]));
+        assert_eq!(hints["customVocabulary"], json!(["Argo CD"]));
+        s.keywords = vec!["word".into(); 1001];
+        assert!(setup(&s).is_err());
+    }
+
+    #[test]
+    fn server_errors_do_not_echo_request_data() {
+        let error = json!({"error":{"code":403,"message":"sensitive details"}});
+        assert_eq!(
+            parse(Some(Ok(Message::text(error.to_string())))).unwrap_err(),
+            "Gemini Live • błąd API 403"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_socket_resamples_and_drains_one_last_partial_packet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for expected in [3200, 1600] {
+                let msg = socket.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+                let audio = &v["realtimeInput"]["audio"];
+                assert_eq!(audio["mimeType"], "audio/pcm;rate=16000");
+                let pcm = STANDARD.decode(audio["data"].as_str().unwrap()).unwrap();
+                assert_eq!(pcm.len(), expected);
+                assert_eq!(&pcm[..2], &(-1000i16).to_le_bytes());
+                if expected == 3200 {
+                    for text in ["Ma", "Mamy"] {
+                        let event =
+                            json!({"serverContent":{"interimInputTranscription":{"text":text}}});
+                        socket
+                            .send(Message::binary(event.to_string().into_bytes()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                socket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .as_str(),
+                END
+            );
+            for text in ["Mamy czas.", "Tak."] {
+                let event = json!({"serverContent":{"inputTranscription":{"text":text}}});
+                socket.send(Message::text(event.to_string())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+        let (ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let feed = Feed::default();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_scratch")
+            .join(format!(
+                "gemini-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_micros()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::channel(5);
+        let (_updates, settings) = watch::channel(config());
+        let producer = async {
+            for ms in [4000, 4050, 4100] {
+                tx.send(Packet {
+                    source: 1,
+                    ms,
+                    pcm: vec![-1000; 1200],
+                })
+                .await
+                .unwrap();
+            }
+            while feed.lock().unwrap().preview() != "Rozmówcy · Mamy" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(tx);
+        };
+        timeout(Duration::from_secs(4), async {
+            let (res, ()) = tokio::join!(stream(ws, 1, &mut rx, &feed, &dir, settings), producer);
+            res.unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        let transcript = dir.join("transcript.txt");
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "[00:04] Rozmówcy · Mamy czas.\n[00:04] Rozmówcy · Tak."
+        );
+        assert!(feed.lock().unwrap().preview().is_empty());
+        std::fs::remove_file(transcript).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

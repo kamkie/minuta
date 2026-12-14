@@ -3,7 +3,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::BufWriter,
     path::Path,
@@ -32,104 +32,175 @@ const SPEC: hound::WavSpec = hound::WavSpec {
 };
 type Shared = Arc<Mutex<Mix>>;
 
-pub fn outputs() -> Vec<(String, String)> {
-    let Ok(devices) = cpal::default_host().output_devices() else {
-        return vec![];
-    };
-    devices
+fn physical(host: &cpal::Host) -> HashMap<String, cpal::Device> {
+    host.devices()
+        .into_iter()
+        .flatten()
         .filter_map(|device| {
-            Some((
-                device.id().ok()?.to_string(),
-                device.description().ok()?.name().to_owned(),
-            ))
+            let id = device.id().ok()?.to_string();
+            Some((id, device))
         })
         .collect()
 }
 
+pub fn devices() -> Vec<(String, String, bool)> {
+    let mut list = vec![
+        ("default-mic".into(), "Domyślny mikrofon".into(), true),
+        (
+            "default-output".into(),
+            "Domyślne wyjście dźwięku".into(),
+            false,
+        ),
+    ];
+    list.extend(
+        physical(&cpal::default_host())
+            .into_iter()
+            .filter_map(|(id, device)| {
+                let description = device.description().ok()?;
+                Some((id, description.name().to_owned(), device.supports_input()))
+            }),
+    );
+    list[2..].sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+    list
+}
+
+fn resolve(ids: Vec<String>, defaults: [Option<String>; 2]) -> Result<HashSet<String>, String> {
+    if ids.is_empty() {
+        return Err("Wybierz źródło dźwięku.".into());
+    }
+    ids.into_iter()
+        .map(|id| match id.as_str() {
+            "default-mic" => defaults[0]
+                .clone()
+                .ok_or_else(|| "Brak domyślnego mikrofonu.".into()),
+            "default-output" => defaults[1]
+                .clone()
+                .ok_or_else(|| "Brak domyślnego wyjścia dźwięku.".into()),
+            _ => Ok(id),
+        })
+        .collect()
+}
+
+type DeviceError = Arc<Mutex<Option<String>>>;
+
+struct Capture {
+    _stream: Stream,
+    key: usize,
+    group: usize,
+    error: DeviceError,
+}
+
+impl Capture {
+    fn open(device: &cpal::Device, key: usize, mix: Shared) -> Result<Self, String> {
+        // An input stream on a WASAPI render endpoint enables loopback.
+        let index = usize::from(!device.supports_input());
+        let label = ["Mikrofon", "Dźwięk systemu"][index];
+        let error = DeviceError::default();
+        let explain = |e| format!("{label}: {e}");
+        let config = if index == 0 {
+            device.default_input_config()
+        } else {
+            device.default_output_config()
+        }
+        .map_err(explain)?;
+        let open = match config.sample_format() {
+            SampleFormat::U8 => input::<u8>,
+            SampleFormat::I16 => input::<i16>,
+            SampleFormat::I24 => input::<cpal::I24>,
+            SampleFormat::I32 => input::<i32>,
+            SampleFormat::I64 => input::<i64>,
+            SampleFormat::F32 => input::<f32>,
+            SampleFormat::F64 => input::<f64>,
+            _ => return Err(format!("{label}: nieobsługiwany format dźwięku.")),
+        };
+        let stream =
+            open(device, config.into(), key, label, mix, error.clone()).map_err(explain)?;
+        stream.play().map_err(explain)?;
+
+        Ok(Self {
+            _stream: stream,
+            key,
+            group: index,
+            error,
+        })
+    }
+}
+
 pub struct Recorder {
-    streams: Vec<Stream>,
+    streams: HashMap<String, Capture>,
+    next_key: usize,
     mix: Shared,
     writer: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Recorder {
-    pub fn start(
-        path: &Path,
-        mic: bool,
-        system: bool,
-        output: Option<String>,
-        tx: SyncSender<Packet>,
-    ) -> Result<Self, String> {
-        if !mic && !system {
-            return Err("Wybierz źródło dźwięku.".into());
-        }
-        let mix = Shared::default();
-        let host = cpal::default_host();
-        let mut streams = vec![];
-        for (index, enabled) in [mic, system].into_iter().enumerate() {
-            if !enabled {
-                continue;
-            }
-            // WASAPI enables loopback when an input stream opens on a render endpoint.
-            let (label, device) = if index == 0 {
-                ("Mikrofon", host.default_input_device())
-            } else {
-                (
-                    "Dźwięk systemu",
-                    match output.as_deref() {
-                        Some(id) => host
-                            .output_devices()
-                            .map_err(|e| format!("Dźwięk systemu: {e}"))?
-                            .find(|dev| {
-                                dev.id().is_ok_and(|device_id| device_id.to_string() == id)
-                            }),
-                        None => host.default_output_device(),
-                    },
-                )
-            };
-            let device = device.ok_or_else(|| format!("{label}: nie znaleziono urządzenia."))?;
-            let explain = |e| format!("{label}: {e}");
-            let config = if index == 0 {
-                device.default_input_config()
-            } else {
-                device.default_output_config()
-            }
-            .map_err(explain)?;
-            let open = match config.sample_format() {
-                SampleFormat::U8 => input::<u8>,
-                SampleFormat::I16 => input::<i16>,
-                SampleFormat::I24 => input::<cpal::I24>,
-                SampleFormat::I32 => input::<i32>,
-                SampleFormat::I64 => input::<i64>,
-                SampleFormat::F32 => input::<f32>,
-                SampleFormat::F64 => input::<f64>,
-                _ => return Err(format!("{label}: nieobsługiwany format dźwięku.")),
-            };
-            let stream =
-                open(&device, config.into(), index, label, mix.clone()).map_err(explain)?;
-            stream.play().map_err(explain)?;
-            streams.push(stream);
-        }
+    pub fn start(path: &Path, ids: Vec<String>, tx: SyncSender<Packet>) -> Result<Self, String> {
+        let mut recorder = Self {
+            streams: HashMap::new(),
+            mix: Shared::default(),
+            next_key: 0,
+            writer: None,
+        };
+        recorder.select(ids)?;
         let file =
             File::create_new(path).map_err(|e| format!("Nie można utworzyć nagrania: {e}"))?;
         let wav = hound::WavWriter::new(BufWriter::new(file), SPEC).map_err(write_error)?;
-        let state = mix.clone();
+        let state = recorder.mix.clone();
         let writer = thread::Builder::new()
             .spawn(move || {
-                save(wav, &state, [mic, system], tx).map_err(|e| {
+                save(wav, &state, tx).map_err(|e| {
                     let message = write_error(e);
                     state.lock().unwrap().error = Some(message.clone());
                     message
                 })
             })
             .map_err(|e| format!("Nie można rozpocząć zapisu: {e}"))?;
-        let recorder = Self {
-            streams,
-            mix,
-            writer: Some(writer),
-        };
+        recorder.writer = Some(writer);
         recorder.pause(false);
         Ok(recorder)
+    }
+
+    pub fn select(&mut self, ids: Vec<String>) -> Result<(), String> {
+        let host = cpal::default_host();
+        let defaults = [host.default_input_device(), host.default_output_device()]
+            .map(|dev| dev?.id().ok().map(|id| id.to_string()));
+        let wanted = resolve(ids, defaults)?;
+        let available = physical(&host);
+        if !wanted.iter().all(|id| available.contains_key(id)) {
+            return Err("Nie znaleziono wybranego urządzenia audio.".into());
+        }
+
+        // Staged streams are inaudible until their keys enter the mixer together.
+        // On any error, only the staged streams are dropped.
+        let mut staged = HashMap::new();
+        for id in &wanted {
+            if self
+                .streams
+                .get(id)
+                .is_some_and(|s| s.error.lock().unwrap().is_none())
+            {
+                continue;
+            }
+            let key = self.next_key;
+            self.next_key += 1;
+            staged.insert(
+                id.clone(),
+                Capture::open(&available[id], key, self.mix.clone())?,
+            );
+        }
+        let mut routes = HashMap::new();
+        for id in &wanted {
+            let capture = staged.get(id).unwrap_or_else(|| &self.streams[id]);
+            if let Some(error) = capture.error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            routes.insert(capture.key, capture.group);
+        }
+        self.mix.lock().unwrap().route(routes, Instant::now());
+        // Dropping a CPAL stream may join its callback. Release the mixer lock first.
+        self.streams.retain(|id, _| wanted.contains(id));
+        self.streams.extend(staged);
+        Ok(())
     }
 
     pub fn levels(&self) -> [f32; 2] {
@@ -141,7 +212,11 @@ impl Recorder {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.mix.lock().unwrap().error.clone()
+        self.mix.lock().unwrap().error.clone().or_else(|| {
+            self.streams
+                .values()
+                .find_map(|s| s.error.lock().unwrap().clone())
+        })
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -181,11 +256,11 @@ fn input<T: SizedSample + 'static>(
     index: usize,
     label: &'static str,
     mix: Shared,
+    errors: DeviceError,
 ) -> Result<Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
-    let errors = mix.clone();
     let mut converter = Converter::default();
     let mut samples = Vec::new();
     let channels = config.channels as usize;
@@ -197,7 +272,7 @@ where
             let now = Instant::now();
             let delay = time.callback.duration_since(time.capture);
             let mut state = mix.lock().unwrap();
-            if state.started.is_none() {
+            if state.started.is_none() || !state.tracks.contains_key(&index) {
                 converter = Converter::default();
                 return;
             }
@@ -210,7 +285,6 @@ where
                 errors
                     .lock()
                     .unwrap()
-                    .error
                     .get_or_insert_with(|| format!("{label}: {e}"));
             }
         },
@@ -256,7 +330,9 @@ struct Mix {
     started: Option<Instant>,
     previous: Duration,
     peaks: [Option<(f32, Instant)>; 2],
-    cursor: [usize; 2],
+    // Each physical stream owns its own sample position, including within a group.
+    tracks: HashMap<usize, (usize, usize)>,
+    enabled: [bool; 2],
     pending: VecDeque<[f32; 2]>,
     written: usize,
     done: bool,
@@ -264,6 +340,20 @@ struct Mix {
 }
 
 impl Mix {
+    fn route(&mut self, routes: HashMap<usize, usize>, now: Instant) {
+        let end = frames(self.elapsed(now));
+        self.enabled = [false; 2];
+        self.tracks = routes
+            .into_iter()
+            .map(|(key, group)| {
+                self.enabled[group] = true;
+                let position = self.tracks.get(&key).map_or(end, |&(_, pos)| pos);
+                (key, (group, position))
+            })
+            .collect();
+        self.peaks = [None; 2];
+    }
+
     fn elapsed(&self, now: Instant) -> Duration {
         self.previous
             + self
@@ -278,13 +368,15 @@ impl Mix {
             self.peaks = [None; 2];
             let end = frames(self.previous);
             self.pending.truncate(end.saturating_sub(self.written));
-            self.cursor = [end; 2];
+            for (_, cursor) in self.tracks.values_mut() {
+                *cursor = end;
+            }
         } else {
             self.started.get_or_insert(now);
         }
     }
 
-    fn add(&mut self, index: usize, samples: &[f32], now: Instant, delay: Duration) {
+    fn add(&mut self, key: usize, samples: &[f32], now: Instant, delay: Duration) {
         let Some(started) = self.started else { return };
         // Discard any prefix captured before start or during a pause.
         let active = now.duration_since(started);
@@ -294,7 +386,11 @@ impl Mix {
         }
         let samples = &samples[skip..];
         let stamp = frames(self.previous + active.saturating_sub(delay));
-        let cursor = self.cursor[index];
+        let Some((group, position)) = self.tracks.get_mut(&key) else {
+            return;
+        };
+        let index = *group;
+        let cursor = *position;
         // Ignore small timestamp jitter, then resynchronize on drift or a real gap.
         let start = if cursor.abs_diff(stamp) < RATE as usize / 500 {
             cursor
@@ -314,11 +410,12 @@ impl Mix {
         let mut peak = 0.0_f32;
         for pos in start.max(self.written).max(cursor)..end {
             let sample = samples[pos - start];
-            self.pending[pos - self.written][index] = sample;
-            peak = peak.max(sample.abs());
+            let mixed = &mut self.pending[pos - self.written][index];
+            *mixed += sample;
+            peak = peak.max(mixed.abs());
         }
         self.peaks[index] = Some((peak.min(1.0), now));
-        self.cursor[index] = end;
+        *position = end;
     }
 
     fn take(&mut self, now: Instant) -> Vec<[f32; 2]> {
@@ -344,7 +441,8 @@ fn transmit(tx: &SyncSender<Packet>, enabled: [bool; 2], first: usize, samples: 
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
         for (source, active) in enabled.iter().copied().enumerate() {
-            if active {
+            // Drain any audio captured just before a group was disabled.
+            if active || batch.iter().any(|frame| frame[source] != 0.0) {
                 let mut pcm = vec![0; PACKET_FRAMES];
                 for (out, frame) in pcm.iter_mut().zip(batch) {
                     *out = pcm16(frame[source]);
@@ -363,14 +461,18 @@ fn write_error(e: hound::Error) -> String {
 fn save(
     mut wav: hound::WavWriter<impl std::io::Write + std::io::Seek>,
     mix: &Shared,
-    enabled: [bool; 2],
     tx: SyncSender<Packet>,
 ) -> hound::Result<()> {
     let mut checkpoint = 0;
     loop {
-        let (first, samples, done) = {
+        let (first, samples, done, enabled) = {
             let mut state = mix.lock().unwrap();
-            (state.written, state.take(Instant::now()), state.done)
+            (
+                state.written,
+                state.take(Instant::now()),
+                state.done,
+                state.enabled,
+            )
         };
         if done && samples.is_empty() {
             return wav.finalize();
@@ -395,9 +497,65 @@ mod tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
 
+    fn routed() -> Mix {
+        let mut mix = Mix::default();
+        mix.route(HashMap::from([(0, 0), (1, 1)]), Instant::now());
+        mix
+    }
+
+    #[test]
+    fn aliases_collapse_and_unavailable_defaults_fail() {
+        let ids = [
+            "default-mic",
+            "desk",
+            "default-output",
+            "headphones",
+            "desk",
+        ]
+        .map(String::from);
+        let selected = resolve(
+            ids.to_vec(),
+            [Some("desk".into()), Some("headphones".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            selected,
+            HashSet::from(["desk".into(), "headphones".into()])
+        );
+        assert!(resolve(ids.to_vec(), [None, Some("headphones".into())]).is_err());
+        assert!(resolve(vec![], [None, None]).is_err());
+    }
+
+    #[test]
+    fn switching_mixes_independent_streams_and_keeps_the_clock() {
+        let mut mix = Mix::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        mix.route(HashMap::from([(1, 0), (2, 0), (3, 1), (4, 1)]), start);
+        mix.pause(false, start);
+        for key in 1..=5 {
+            // Key 5 is staged and cannot affect the live mix yet.
+            mix.add(key, &[0.125; 1200], start + ms(50), ms(50));
+        }
+        mix.route(HashMap::from([(2, 0), (5, 0)]), start + ms(50));
+        assert_eq!(mix.enabled, [true, false]);
+        for key in 1..=5 {
+            mix.add(key, &[0.25; 1200], start + ms(100), ms(50));
+        }
+        mix.pause(true, start + ms(100));
+        mix.route(HashMap::from([(3, 1)]), start + ms(150));
+        assert!(mix.started.is_none());
+        assert_eq!(mix.elapsed(start + ms(200)), ms(100));
+        mix.done = true;
+        let samples = mix.take(start + ms(200));
+        assert_eq!(samples.len(), 2400);
+        assert!(samples[..1200].iter().all(|&s| s == [0.25, 0.25]));
+        assert!(samples[1200..].iter().all(|&s| s == [0.50, 0.0]));
+    }
+
     #[test]
     fn finalization_flushes_the_tail_and_sets_the_wav_length() {
-        let mix = Shared::default();
+        let mix = Arc::new(Mutex::new(routed()));
         {
             let mut state = mix.lock().unwrap();
             let start = Instant::now();
@@ -409,13 +567,7 @@ mod tests {
         }
         let mut bytes = std::io::Cursor::new(Vec::new());
         let (tx, rx) = sync_channel(1);
-        save(
-            hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
-            &mix,
-            [true, false],
-            tx,
-        )
-        .unwrap();
+        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
         let packet = rx.recv().unwrap();
         assert_eq!(packet.pcm.len(), 1200);
         assert!(packet.pcm[..240].iter().all(|&s| s == 16384));
@@ -430,7 +582,7 @@ mod tests {
     #[test]
     fn live_sources_are_separate_and_time_aligned() {
         let (tx, rx) = sync_channel(4);
-        let mut mix = Mix::default();
+        let mut mix = routed();
         let start = Instant::now();
         mix.pause(false, start);
         let period = Duration::from_millis(100);
@@ -444,7 +596,7 @@ mod tests {
             assert_eq!((packet.source, packet.ms), (source, ms));
             assert_eq!(packet.pcm, vec![value; 1200]);
         }
-        transmit(&tx, [false, true], mix.written, &data[..1200]);
+        transmit(&tx, [false, true], mix.written, &[[0.0, -0.25]; 1200]);
         let packet = rx.try_recv().unwrap();
         assert_eq!((packet.source, packet.ms), (1, 100));
         assert!(rx.try_recv().is_err());
@@ -455,7 +607,7 @@ mod tests {
         for disconnected in [true, false] {
             let (tx, rx) = sync_channel(1);
             let receiver = (!disconnected).then_some(rx);
-            let mix = Shared::default();
+            let mix = Arc::new(Mutex::new(routed()));
             {
                 let mut state = mix.lock().unwrap();
                 state.previous = Duration::from_millis(150);
@@ -463,13 +615,7 @@ mod tests {
                 state.done = true;
             }
             let mut bytes = std::io::Cursor::new(Vec::new());
-            save(
-                hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
-                &mix,
-                [true, true],
-                tx,
-            )
-            .unwrap();
+            save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
             bytes.set_position(0);
             let wav = hound::WavReader::new(bytes).unwrap();
             assert_eq!(wav.spec().sample_rate, 24_000);
@@ -494,7 +640,7 @@ mod tests {
 
     #[test]
     fn timestamps_mix_late_audio_and_fill_a_gap() {
-        let mut mix = Mix::default();
+        let mut mix = routed();
         let now = Instant::now();
         mix.pause(false, now);
         let ms = Duration::from_millis;
@@ -516,7 +662,7 @@ mod tests {
 
     #[test]
     fn pause_cuts_time_and_discards_buffered_audio() {
-        let mut mix = Mix::default();
+        let mut mix = routed();
         let now = Instant::now();
         let ms = Duration::from_millis;
         mix.pause(false, now);

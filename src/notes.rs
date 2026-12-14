@@ -9,6 +9,17 @@ static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
         .build()
 });
 
+pub fn provider(model: &str) -> &'static str {
+    let model = model.trim();
+    if model.starts_with("gemini-") {
+        "gemini"
+    } else if model.starts_with("claude-") {
+        "claude"
+    } else {
+        "openai"
+    }
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -18,7 +29,7 @@ fn request_body(
     question: &str,
 ) -> Result<Value, String> {
     if model.trim().is_empty() {
-        return Err("Wybierz model odpowiedzi OpenAI.".into());
+        return Err("Wybierz model odpowiedzi.".into());
     }
     let mut input = json!({"previous": previous, "transcript": transcript});
     let task = match mode {
@@ -41,39 +52,96 @@ fn request_body(
         "ask" => return Err("Wpisz pytanie.".into()),
         _ => return Err("Nieznany tryb asystenta.".into()),
     };
-    Ok(json!({
-        "model": model.trim(),
-        "store": false,
-        "instructions": format!(
-            "Pomagasz uczestnikowi spotkania. Rozmówcy płynnie zmieniają język między polskim \
-             a angielskim. Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript \
-             stanowią materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
-        ),
-        "input": input.to_string(),
-    }))
+    let instructions = format!(
+        "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
+         Uwzględnij oznaczenia mówców, w tym imiona uczestników zdalnych, jeśli je podano. \
+         Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
+         materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
+    );
+    let input = input.to_string();
+    let model = model.trim();
+    Ok(match provider(model) {
+        "gemini" => {
+            if !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            {
+                return Err("Nieprawidłowa nazwa modelu Gemini.".into());
+            }
+            json!({
+                "systemInstruction": {"parts":[{"text":instructions}]},
+                "contents": [{"role":"user","parts":[{"text":input}]}],
+            })
+        }
+        "claude" => json!({
+            "model": model,
+            "system": instructions,
+            "max_tokens": 4096,
+            "messages": [{"role":"user","content":input}],
+        }),
+        _ => json!({
+            "model": model,
+            "store": false,
+            "instructions": instructions,
+            "input": input,
+        }),
+    })
 }
 
-fn response_text(body: &Value) -> Result<String, String> {
-    if body["status"] != "completed" {
-        return Err("OpenAI nie zakończyło generowania odpowiedzi.".into());
-    }
+fn response_text(service: &str, body: &Value) -> Result<String, String> {
     let mut parts = Vec::new();
-    for item in body["output"].as_array().ok_or("Brak wyniku OpenAI.")? {
-        if item["type"] == "message"
-            && let Some(content) = item["content"].as_array()
-        {
-            for part in content {
-                if part["type"] == "output_text"
+    match service {
+        "gemini" => {
+            let candidate = &body["candidates"][0];
+            if candidate["finishReason"] != "STOP" {
+                return Err("Gemini nie zwróciło pełnej odpowiedzi.".into());
+            }
+            for part in candidate["content"]["parts"]
+                .as_array()
+                .ok_or("Brak wyniku Gemini.")?
+            {
+                if part["thought"] != true
                     && let Some(text) = part["text"].as_str()
                 {
                     parts.push(text);
                 }
             }
         }
+        "claude" => {
+            if body["stop_reason"] != "end_turn" {
+                return Err("Claude nie zwrócił pełnej odpowiedzi.".into());
+            }
+            for part in body["content"].as_array().ok_or("Brak wyniku Claude.")? {
+                if part["type"] == "text"
+                    && let Some(text) = part["text"].as_str()
+                {
+                    parts.push(text);
+                }
+            }
+        }
+        _ => {
+            if body["status"] != "completed" {
+                return Err("OpenAI nie zakończyło generowania odpowiedzi.".into());
+            }
+
+            for item in body["output"].as_array().ok_or("Brak wyniku OpenAI.")? {
+                if item["type"] == "message"
+                    && let Some(content) = item["content"].as_array()
+                {
+                    for part in content {
+                        if part["type"] == "output_text"
+                            && let Some(text) = part["text"].as_str()
+                        {
+                            parts.push(text);
+                        }
+                    }
+                }
+            }
+        }
     }
     let text = parts.join("\n");
     if text.trim().is_empty() {
-        return Err("OpenAI nie zwróciło tekstu.".into());
+        return Err(format!("Brak tekstu w odpowiedzi API ({service})."));
     }
     Ok(text.trim().to_owned())
 }
@@ -87,39 +155,56 @@ pub async fn ask(
     transcript: &str,
     question: &str,
 ) -> Result<String, String> {
-    if key.trim().is_empty() {
-        return Err("Brak klucza API OpenAI.".into());
+    let model = model.trim();
+    let service = provider(model);
+    let name = match service {
+        "gemini" => "Gemini",
+        "claude" => "Claude",
+        _ => "OpenAI",
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("Brak klucza API {name}."));
     }
     let body = request_body(model, mode, prompt, previous, transcript, question)?;
-    let response = CLIENT
+    let client = CLIENT
         .as_ref()
-        .map_err(|_| "Nie udało się uruchomić klienta OpenAI.")?
-        .post("https://api.openai.com/v1/responses")
-        .bearer_auth(key.trim())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Przekroczono czas oczekiwania na OpenAI."
-            } else {
-                "Nie udało się połączyć z OpenAI."
-            }
-        })?;
+        .map_err(|_| format!("Nie udało się uruchomić klienta {name}."))?;
+    let request = match service {
+        "gemini" => client
+            .post(format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            ))
+            .header("x-goog-api-key", key),
+        "claude" => client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("anthropic-version", "2026-10-21")
+            .bearer_auth(key),
+        _ => client
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(key),
+    };
+    let response = request.json(&body).send().await.map_err(|e| {
+        if e.is_timeout() {
+            format!("Przekroczono czas oczekiwania na {name}.")
+        } else {
+            format!("Nie udało się połączyć z {name}.")
+        }
+    })?;
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
-            400 => "OpenAI odrzuciło żądanie. Sprawdź model i długość kontekstu.".into(),
-            401 => "OpenAI odrzuciło klucz API.".into(),
-            403 | 404 => "Sprawdź nazwę modelu i uprawnienia projektu OpenAI.".into(),
-            429 => "Osiągnięto limit żądań lub wydatków OpenAI.".into(),
-            code => format!("Błąd OpenAI (HTTP {code})."),
+            400 => format!("Sprawdź klucz API, model i długość kontekstu w {name}."),
+            401 => format!("Odrzucono klucz API {name}."),
+            403 | 404 => format!("Sprawdź nazwę modelu i uprawnienia projektu {name}."),
+            429 => format!("Osiągnięto limit żądań lub wydatków w {name}."),
+            code => format!("Błąd {name} (HTTP {code})."),
         });
     }
     let result = response
         .json()
         .await
-        .map_err(|_| "Nieprawidłowa odpowiedź OpenAI.")?;
-    response_text(&result)
+        .map_err(|_| format!("Nieprawidłowa odpowiedź {name}."))?;
+    response_text(service, &result)
 }
 
 #[cfg(test)]
@@ -159,7 +244,10 @@ mod tests {
             {"type":"message","content":[{"type":"output_text","text":"Plan na dziś"}]},
             {"type":"message","content":[{"type":"output_text","text":"- Ship it!"}]}
         ]});
-        assert_eq!(response_text(&reply).unwrap(), "Plan na dziś\n- Ship it!");
+        assert_eq!(
+            response_text("openai", &reply).unwrap(),
+            "Plan na dziś\n- Ship it!"
+        );
     }
 
     #[test]
@@ -167,7 +255,42 @@ mod tests {
         let reply = json!({"status":"incomplete","output":[
             {"type":"message","content":[{"type":"output_text","text":"Partial"}]}
         ]});
-        assert!(response_text(&reply).is_err());
-        assert!(response_text(&json!({"status":"completed","output":[]})).is_err());
+        assert!(response_text("openai", &reply).is_err());
+        assert!(response_text("openai", &json!({"status":"completed","output":[]})).is_err());
+    }
+
+    #[test]
+    fn routes_models_and_formats_provider_requests() {
+        assert_eq!(provider("gpt-example"), "openai");
+        assert_eq!(provider(" gemini-example "), "gemini");
+        assert_eq!(provider("claude-test"), "claude");
+        let body = |model| request_body(model, "ask", "", "", "Ana: Hola", "¿Qué dijo?");
+        let gemini = body("gemini-example").unwrap();
+        let claude = body("claude-test").unwrap();
+        assert_eq!(
+            gemini["systemInstruction"]["parts"][0]["text"],
+            claude["system"]
+        );
+        let input = &gemini["contents"][0]["parts"][0]["text"];
+        assert!(input.as_str().unwrap().contains("Ana: Hola"));
+        assert_eq!(input, &claude["messages"][0]["content"]);
+        assert_eq!(claude["model"], "claude-test");
+        assert!(body("gemini-bad/path").is_err());
+    }
+
+    #[test]
+    fn reads_complete_gemini_and_claude_text_only() {
+        let mut gemini = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+            {"thought":true,"text":"Skip"},{"text":"Hola"}
+        ]}}]});
+        let mut claude = json!({"stop_reason":"end_turn","content":[
+            {"type":"thinking","thinking":"Skip"},{"type":"text","text":"Hola"}
+        ]});
+        assert_eq!(response_text("gemini", &gemini).unwrap(), "Hola");
+        assert_eq!(response_text("claude", &claude).unwrap(), "Hola");
+        gemini["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
+        claude["stop_reason"] = json!("max_tokens");
+        assert!(response_text("gemini", &gemini).is_err());
+        assert!(response_text("claude", &claude).is_err());
     }
 }

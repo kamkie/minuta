@@ -25,11 +25,10 @@ function controls() {
   $('pause').hidden = $('stop').hidden = $('live').hidden = !recording;
   $('setup').hidden = recording;
   $('title').readOnly = recording || locked;
-  $('device').disabled = !$('computer').checked || locked;
   document.body.classList.toggle('running',recording);
-  $('account').disabled = recording || locked;
-  $('record').disabled = locked || !$('account').value || (!$('computer').checked && !$('microphone').checked);
-  for (const id of ['pause','stop','brief','full','microphone','computer']) $(id).disabled = locked;
+  for(const id of ['account','stt','teams','context','analysis','brain','writer','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  $('record').disabled = locked || !!needs() || !selected.length;
+  for (const id of ['pause','stop','brief','full','sound','settings','theme','editPrompts']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   for (const item of $('list').children) item.disabled = locked || recording;
   $('pause').textContent = paused ? 'Wznów' : 'Wstrzymaj';
@@ -60,7 +59,8 @@ function wave() {
     const envelope = Math.sin(i*Math.PI/peaks.length);
     const idle = envelope * (.12 + .88*Math.pow(Math.sin(i*.133+.7),4)) * (.34+.64*Math.abs(Math.cos(i*1.7)));
     const half = Math.max(.5,(recording ? v : idle)*h*.47);
-    ctx.strokeStyle = 'rgba(217,249,154,' + (recording ? .88 : .29+.69*envelope) + ')';
+    const mix = Math.sin(i*.065)**2;
+    ctx.strokeStyle = 'rgba('+Math.round(56+36*mix)+','+Math.round(178+77*mix)+','+Math.round(255-36*mix)+',' + (recording ? .97 : .58+.42*envelope) + ')';
     ctx.beginPath(); ctx.moveTo(x,h/2-half); ctx.lineTo(x,h/2+half); ctx.stroke();
   });
 }
@@ -136,49 +136,50 @@ async function fresh() {
   $('title').value = $('manual').value = $('context').value = '';
   $('clock').textContent = clock(0);
   peaks.fill(0); wave();
-  const previous = $('device').value;
-  $('device').length = 1;
-  for (const [id,label] of await invoke('outputs')) $('device').add(new Option(label,id,false,id===previous));
+  resetDiscovery();
+  await enumerate();
   await refresh();
 }
 
 let revision=0, transcript='', summary='', lastError='';
 const pending = new Map(), seen = {}, next = {}, failed = new Set();
-const preferences=['account','stt','delay','languages','keywords','brain','writer','hintPrompt','summaryPrompt','hintTime','summaryTime'];
-const terms = id => [...new Set($(id).value.split(',').map(s=>s.trim()).filter(Boolean))];
+const preferences=['account','stt','delay','brain','writer','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode'];
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
-    keywords:terms('keywords'),languages:terms('languages').map(l=>l.toLowerCase()), context:$('context').value};
+    keywords:dict.term,languages:dict.language, context:$('context').value};
 }
 function labels(){
-  $('modelTag').textContent = $('stt').value+' · '+(terms('languages').join(' + ').toUpperCase()||'Auto');
-  $('delay').disabled = $('stt').value !== 'gpt-live-transcribe';
+  renderSettings();
   const timing = id=>+$(id).value ? $(id).value+' s' : 'ręcznie';
   $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
   controls();
 }
 async function initialize(){
-  const ready=await invoke('accounts');
-  for(const [i,available] of ready.entries()) {
-    const option=$('account').options[i+1];
-    if(!available){ option.disabled=true; option.textContent+=' · brak klucza'; }
-  }
-  if(!ready.some(Boolean)) warn('Brak kluczy w Windows. Skonfiguruj OPENAI_API_KEY_PERSONAL lub OPENAI_API_KEY_WORK i uruchom Minutę ponownie.');
+  keys=await invoke('accounts');
   for(const id of preferences){
     const value=localStorage.getItem(id);
-    if(value!==null) $(id).value=value;
+    const check=$(id).type==='checkbox';
+    if(value!==null) {
+      if(check) $(id).checked=value==='true';
+      else $(id).value=value;
+    }
     $(id).addEventListener('input',()=>{
-      localStorage.setItem(id,$(id).value);
+      localStorage.setItem(id,check?$(id).checked:$(id).value);
       labels();
     });
   }
-  if($('account').selectedOptions[0]?.disabled) $('account').value='';
+  const saved=['personal','work'].filter(account=>keys[account][0]==='Windows');
+  if(!$('account').value && saved.length===1 && provider($('stt').value)==='openai'){
+    $('account').value=saved[0];
+  }
+  bindPreferences();
   labels();
   await fresh();
 }
 
 function request(mode,question=''){
+  if(!$('analysis').checked)return;
   if (pending.has(mode)) return pending.get(mode);
   const target=mode==='ask'?'answer':mode;
   const button=$(mode==='ask'?'ask':mode+'Now');
@@ -226,6 +227,9 @@ async function poll(){
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
     if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
+    $('speaker').textContent=info.speaker?'Teams · '+info.speaker:($('teams').checked?'Ja / Rozmówcy':'');
+    $('speaker').title=info.speaker?'Ostatni mówca widoczny w panelu Teams':'Brak aktywnego panelu transkrypcji Teams';
+    if(info.suggestions)discover(info.suggestions);
     const scroll=$('scroll');
     const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<45;
     if(info.text!==null){
@@ -235,17 +239,17 @@ async function poll(){
     }
     $('preview').textContent=info.preview || (revision?'':'Czekam na pierwszą wypowiedź…');
     if(follow) scroll.scrollTop=scroll.scrollHeight;
-    update('hint'); update('summary');
+    if($('analysis').checked){update('hint'); update('summary');}
   } catch(e){warn(e);}
   finally{polling=false;}
 }
 
 action('record',()=>serial(async()=>{
   const config=settings();
-  $('record').textContent='Łączenie z OpenAI…';
+  $('record').textContent='Uruchamianie…';
   try {
     active=await invoke('start',{title:$('title').value,settings:config,
-      mic:$('microphone').checked,system:$('computer').checked,output:$('device').value||null});
+      teams:$('teams').checked,ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
   transcript=summary=lastError='';
@@ -258,7 +262,8 @@ action('record',()=>serial(async()=>{
   $('summary').textContent='Tutaj zbiorę decyzje, zadania i otwarte pytania.';
   for(const id of ['captions','preview','answer']) $(id).textContent='';
   $('question').value='';
-  $('prompts').open=false;
+  $('speaker').textContent='';
+  resetDiscovery();
   document.querySelector('main').scrollTop=0;
   interval=setInterval(poll,150);
 }));
@@ -270,7 +275,12 @@ action('stop',()=>serial(async()=>{
   clearInterval(interval);
   $('stop').textContent='Zapisywanie…';
   let failure;
-  try { failure=await invoke('stop',{manual:$('manual').value}); }
+  try {
+    const result=await invoke('stop',{manual:$('manual').value});
+    failure=result?.error;
+    recording=false;
+    if(result?.suggestions)discover(result.suggestions);
+  }
   catch(e){ failure=String(e); }
   recording=paused=false;
   $('stop').replaceChildren(document.createElement('i'),'Zakończ');
@@ -279,7 +289,7 @@ action('stop',()=>serial(async()=>{
   let data=await invoke('open_meeting',{id:active});
   const needsUpdate=seen.summary!==revision || data.transcript!==transcript;
   await Promise.allSettled([...pending.values()]);
-  if(data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || !summary)) {
+  if($('analysis').checked && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || !summary)) {
     $('text').textContent='Zapisuję ostatnie ustalenia…';
     await request('summary');
   }
@@ -294,11 +304,6 @@ action('all',()=>invoke('show_files',{id:null}));
 action('files',()=>invoke('show_files',{id:active}));
 action('hintNow',()=>update('hint',true));
 action('summaryNow',()=>update('summary',true));
-action('editPrompts',()=>{
-  $('prompts').open=true;
-  $('hintPrompt').focus();
-  $('prompts').scrollIntoView({block:'end'});
-});
 $('questionForm').onsubmit=e=>{
   e.preventDefault();
   const question=$('question').value.trim();
@@ -307,5 +312,4 @@ $('questionForm').onsubmit=e=>{
   $('question').value='';
   request('ask',question);
 };
-$('microphone').onchange=$('computer').onchange=controls;
 serial(initialize).catch(warn);

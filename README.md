@@ -4,31 +4,54 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 
 ## Pierwsze spotkanie
 
-1. Otwórz `dist/Minuta.exe` i wybierz konto w prawym górnym rogu. Konto prywatne używa `OPENAI_API_KEY_PERSONAL`, służbowe używa `OPENAI_API_KEY_WORK`. Minuta odczytuje klucz ze środowiska procesu Windows. Po zmianie zmiennych uruchom ją ponownie.
-2. Wybierz mikrofon i wyjście dźwięku używane w Teams. WASAPI przechwytuje wszystkie aplikacje grające na wybranym wyjściu. Przy słuchawkach głos z komputera rzadziej wraca przez mikrofon.
-3. W **Modele i języki** wpisz języki po przecinku, np. `pl, en, de`. Podaj słownik nazw i kontekst rozmowy. Domyślny `gpt-live-transcribe` zwraca tekst w trakcie wypowiedzi. `gpt-transcribe` przetwarza kolejne zamknięte frazy. Modele do analizy można wpisać osobno. Domyślnie oba pola mają wartość `gpt-5.4-mini`.
-4. W **Prompty i częstotliwość** ustaw rolę asystenta i format podsumowania. Możesz je zmieniać również w trakcie rozmowy. Domyślne odstępy po pierwszej analizie to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania. Automatyczna analiza czeka na nowe wypowiedzi. Wybór **Na żądanie** wyłącza ją dla danej funkcji.
-5. Poinformuj uczestników o nagraniu. Kliknij **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** wymuszają analizę ostatnich pełnych wypowiedzi. W polu **Zapytaj** zadaj własne pytanie.
+1. Otwórz plik EXE z folderu `dist`. Po aktualizacji zamknij poprzednią wersję. Minuta działa w jednej instancji.
+2. W **Ustawienia → Modele** wybierz profil, model transkrypcji i modele analizy. Przełącznik obok ustawień zmienia motyw.
+3. W **Dźwięk** wybierz mikrofony i wyjścia, na których słychać rozmówców. Przycisk **Zastosuj** przełącza zestaw również w trakcie spotkania. WASAPI przechwytuje wszystkie aplikacje grające na wybranych wyjściach. Domyślne urządzenie wybrane też z nazwy liczy się w miksie raz. Użycie słuchawek ogranicza echo.
+4. W **Ustawienia → Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
+5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. W polu **Zapytaj** zadaj własne pytanie.
 
-## Dane i działanie
+## Mówcy z Teams
 
-Wybrane źródła audio trafiają osobnymi połączeniami do [OpenAI Realtime](https://developers.openai.com/api/docs/guides/realtime-transcription). Etykieta **Ja** oznacza mikrofon, **Rozmówcy** oznacza wybrane wyjście Windows. Minuta nie pobiera listy osób z Teams.
+W desktopowym Teams otwórz panel transkrypcji podczas rozmowy. Minuta próbuje odczytać ostatnie widoczne wpisy przez Windows UI Automation. Rozpoznaje polskie i angielskie etykiety okna rozmowy. Wskaźnik Teams pokazuje ostatniego mówcę z panelu. Aplikacja porównuje lokalnie słowa ostatnich wypowiedzi z panelem i uzupełnia nazwę w pasujących fragmentach. Nazwy trafiają też do podsumowania i historii.
 
-[Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) otrzymuje prompt, opcjonalne pytanie, poprzednie ustalenia i ostatni fragment transkrypcji. Dla podpowiedzi to do 6 kB, dla podsumowania do 24 kB, dla pytań do 48 kB. Ustawienie `store` ma wartość `false`. Wywołania obciążają wybrane konto API.
+Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostają przy zdaniach krótkich lub niejednoznacznych, po zamknięciu panelu, przy zminimalizowanym Teams i gdy Windows nie udostępnia tekstu. Nazwy przypisane wcześniej pozostają w zapisie. W ustawieniach modeli możesz wyłączyć odczyt Teams.
 
-**Folder spotkań** otwiera `%LOCALAPPDATA%/io.github.kamkie.minuta/Spotkania`. Każde spotkanie ma własne pliki z nagraniem WAV, metadanymi, transkrypcją, wygenerowanym skrótem i dokumentem `Minuta.md`. Ręczne notatki pozostają lokalne. W razie utraty łączności nagrywanie trwa, a transkrypcja może zawierać przerwę. Ustawienia i prompty są pamiętane w lokalnym profilu WebView2.
+## Uczenie słownika i języków
+
+Minuta lokalnie analizuje pełne wypowiedzi. Rozpoznaje języki na podstawie tekstu i dostępnych metadanych od dostawcy. Wyszukuje również nazwy techniczne, skróty i pisownię mieszaną. Dla każdej listy możesz wybrać tryb **Dodawaj automatycznie**, **Proponuj** albo **Tylko ręcznie**. W pierwszym trybie powtarzające się wiarygodne rozpoznania z co najmniej dwóch różnych wypowiedzi są dopisywane automatycznie. Możesz je cofnąć i zaakceptować lub odrzucić pozostałe propozycje.
+
+Lista działa w bieżącym spotkaniu i jest zapamiętywana w profilu WebView2. OpenAI otrzymuje aktualizację po frazie, Gemini wznawia połączenie z nową konfiguracją, a Whisper używa zmian przy kolejnym rozpoznaniu. Krótkie wypowiedzi i zmiany języka w środku zdania mogą pozostać niewykryte.
+
+## Modele i klucze
+
+| Funkcja | Wybór |
+| --- | --- |
+| Transkrypcja na żywo z częściowymi napisami | [OpenAI gpt-live-transcribe](https://developers.openai.com/api/docs/guides/realtime-transcription), [Gemini Transcribe Live 1](https://aistudio.google.com/docs/live-api/live-transcribe) |
+| Transkrypcja po kolejnych frazach | OpenAI gpt-transcribe, lokalny [whisper.cpp](https://github.com/ggml-org/whisper.cpp) |
+| Podpowiedzi, pytania i podsumowania | [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create), [Gemini](https://aistudio.google.com/api-reference/generate-content/generate-content), [Claude Messages](https://platform.claude.com/docs/en/api/messages/create) |
+
+Modele analizy można wybrać osobno z listy albo wpisać identyfikator. Prefiks `gemini-` wybiera Google, `claude-` wybiera Anthropic. Pozostałe identyfikatory dotyczą OpenAI. Domyślna analiza używa `gpt-5.4-mini`. W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Po pierwszej analizie domyślne odstępy to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania.
+
+W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
+
+## Dane
+
+Dostawca transkrypcji w chmurze otrzymuje dźwięk w dwóch grupach, języki i słownik. Dostawca analizy otrzymuje fragment transkrypcji z etykietami mówców, prompt, pytanie i dotychczasowe ustalenia. Wywołania obciążają wybrane konto API. Do pracy lokalnej wybierz **Whisper** i wyłącz analizę. Whisper może mieć większe opóźnienie i trudniej radzić sobie z mieszaniem języków.
+
+**Folder spotkań** otwiera `%LOCALAPPDATA%/io.github.kamkie.minuta/Spotkania`. Każde spotkanie ma nagranie WAV, metadane, transkrypcję i dokument `Minuta.md`. Po wygenerowaniu skrótu powstaje również `summary.md`. Ręczne notatki pozostają lokalne. Przy utracie połączenia zapis WAV trwa, a transkrypcja może zawierać przerwę.
 
 ## Budowanie i testy
 
 Windows x64, Rust stable MSVC, Visual Studio Build Tools z C++ i Windows SDK, WebView2 oraz PowerShell 7. Node i Playwright służą do testowania interfejsu.
 
 ```powershell
-./prepare.ps1
+./prepare.ps1 -WithWhisper
 cargo test --locked --release
 cargo clippy --locked --release --all-targets -- -D warnings
+./tests/speech.ps1
 npm ci
 npx playwright install chromium
 npm test
 ```
 
-Testy korzystają z lokalnego serwera WebSocket, syntetycznych próbek i symulacji komunikacji Tauri. Nie wymagają konta API ani dostępu do mikrofonu.
+Flaga `-WithWhisper` pobiera binaria whisper.cpp i model small q5_1 z weryfikacją SHA-256. Można je dodać później przez `./whisper.ps1`. Przy przenoszeniu programu zachowaj katalog `whisper` obok EXE. Test polskiej mowy wymaga głosu SAPI w Windows. Test UI Automation otwiera syntetyczny panel Win32. Testy korzystają z lokalnych serwerów i symulacji komunikacji z dostawcami.

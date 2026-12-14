@@ -1,9 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod credentials;
+mod discovery;
+mod gemini;
 mod live;
 mod notes;
+mod speakers;
 mod store;
+mod teams;
+mod whisper;
 
 use audio::Recorder;
 use std::{fs, path::PathBuf, process::Command, sync::Mutex};
@@ -18,8 +24,8 @@ struct App {
 }
 
 #[tauri::command]
-fn outputs() -> Vec<(String, String)> {
-    audio::outputs()
+fn devices() -> Vec<(String, String, bool)> {
+    audio::devices()
 }
 
 #[tauri::command]
@@ -46,6 +52,9 @@ fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
 }
 
 struct Session {
+    settings: tokio::sync::watch::Sender<live::Settings>,
+    additions: tokio::sync::mpsc::UnboundedSender<live::Lanes>,
+    connected: [bool; 2],
     recorder: Recorder,
     meeting: Meeting,
     feed: live::Feed,
@@ -53,8 +62,80 @@ struct Session {
 }
 
 #[tauri::command]
-fn accounts() -> [bool; 2] {
-    ["personal", "work"].map(|account| live::key(account).is_ok())
+fn accounts() -> serde_json::Value {
+    let status = |account: &str| {
+        ["openai", "gemini", "claude"].map(|p| {
+            if credentials::load(p, account).ok().flatten().is_some() {
+                "Windows"
+            } else if live::provider_key(p, account).is_ok() {
+                "ENV"
+            } else {
+                ""
+            }
+        })
+    };
+    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok()})
+}
+
+fn groups(ids: &[String]) -> Result<[bool; 2]> {
+    let devices = audio::devices();
+    let mut enabled = [false; 2];
+    for id in ids {
+        let (_, _, mic) = devices
+            .iter()
+            .find(|d| d.0 == *id)
+            .ok_or("Urządzenie odłączone. Odśwież listę.")?;
+        enabled[usize::from(!mic)] = true;
+    }
+    if ids.is_empty() {
+        return Err("Wybierz źródło dźwięku.".into());
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Result<()> {
+    let [mic, system] = groups(&ids)?;
+    let (connected, config) = {
+        let slot = app.recording.lock().unwrap();
+        let s = slot
+            .as_ref()
+            .filter(|s| s.meeting.id == id)
+            .ok_or("Spotkanie zakończone.")?;
+        (s.connected, s.settings.borrow().clone())
+    };
+    let lanes = live::open(&config, mic && !connected[0], system && !connected[1]).await?;
+    let mut slot = app.recording.lock().unwrap();
+    let s = slot
+        .as_mut()
+        .filter(|s| s.meeting.id == id)
+        .ok_or("Spotkanie zakończone.")?;
+    s.recorder.select(ids)?;
+    s.additions
+        .send(lanes)
+        .map_err(|_| "Zakończono transkrypcję.")?;
+    s.connected = [mic || connected[0], system || connected[1]];
+    Ok(())
+}
+
+#[tauri::command]
+fn vocabulary(
+    app: State<App>,
+    id: String,
+    languages: Vec<String>,
+    keywords: Vec<String>,
+) -> Result<()> {
+    let mut slot = app.recording.lock().unwrap();
+    let s = slot
+        .as_mut()
+        .filter(|s| s.meeting.id == id)
+        .ok_or("Spotkanie zakończone.")?;
+    s.meeting.language = languages.join(", ");
+    s.settings.send_modify(|current| {
+        current.languages = languages;
+        current.keywords = keywords;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -62,9 +143,8 @@ async fn start(
     app: State<'_, App>,
     title: String,
     settings: live::Settings,
-    mic: bool,
-    system: bool,
-    output: Option<String>,
+    ids: Vec<String>,
+    teams: bool,
 ) -> Result<String> {
     {
         let slot = app.recording.lock().unwrap();
@@ -75,9 +155,7 @@ async fn start(
         *busy = true;
     }
     let result = async {
-        if !mic && !system {
-            return Err("Wybierz źródło dźwięku.".into());
-        }
+        let [mic, system] = groups(&ids)?;
         let lanes = live::open(&settings, mic, system).await?;
         let now = chrono::Local::now();
         let id = now.format("%Y%m%d%H%M%S%3f").to_string();
@@ -96,7 +174,7 @@ async fn start(
         let dir = store::folder(&app.root, &id)?;
         fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let (tx, rx) = std::sync::mpsc::sync_channel(240);
-        let recorder = match Recorder::start(&dir.join("audio.wav"), mic, system, output, tx) {
+        let recorder = match Recorder::start(&dir.join("audio.wav"), ids, tx) {
             Ok(r) => r,
             Err(e) => {
                 let _ = fs::remove_dir(&dir);
@@ -105,8 +183,14 @@ async fn start(
         };
         store::save(&dir, &meeting)?;
         let feed = live::Feed::default();
-        let worker = tokio::spawn(live::run(lanes, rx, feed.clone(), dir, settings));
+        let (settings, updates) = tokio::sync::watch::channel(settings);
+        let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
+        additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
+        let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
         *app.recording.lock().unwrap() = Some(Session {
+            connected: [mic, system],
+            settings,
+            additions,
             recorder,
             meeting,
             feed,
@@ -125,6 +209,8 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
     Some(serde_json::json!({
+        "speaker":c.panel.last().map(|row|&row.name),
+        "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "ms":s.recorder.elapsed_ms(),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.error.clone()),
         "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision).then(||c.transcript())
     }))
@@ -138,12 +224,15 @@ fn pause(app: State<App>, paused: bool) {
 }
 
 #[tauri::command]
-async fn stop(app: State<'_, App>, manual: String) -> Result<Option<String>> {
+async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> {
     let Session {
         recorder,
         mut meeting,
         worker,
         feed,
+        settings: _settings,
+        additions: _additions,
+        ..
     } = {
         let mut slot = app.recording.lock().unwrap();
         let s = slot.take().ok_or("Brak nagrania.")?;
@@ -162,7 +251,8 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<Option<String>> {
         store::export(&dir)?;
         audio?;
         streamed.map_err(|_| "Przerwano zapis transkrypcji.")?;
-        Ok(feed.lock().unwrap().error.clone())
+        let c = feed.lock().unwrap();
+        Ok(serde_json::json!({"error":c.error,"suggestions":c.discovery.candidates()}))
     }
     .await;
     *app.processing.lock().unwrap() = false;
@@ -194,7 +284,7 @@ async fn assist(app: State<'_, App>, id: String, request: Request) -> Result<Str
     if text.trim().is_empty() {
         return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
     }
-    let key = live::key(&request.account)?;
+    let key = live::provider_key(notes::provider(&request.model), &request.account)?;
     let answer = notes::ask(
         &key,
         &request.model,
@@ -245,7 +335,11 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            outputs,
+            devices,
+            switch_audio,
+            vocabulary,
+            credentials::save_key,
+            credentials::forget_key,
             history,
             open_meeting,
             show_files,
