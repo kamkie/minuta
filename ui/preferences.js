@@ -453,9 +453,25 @@ async function applyAudio(){
 }
 
 let saveTimer;
+const vocabularyKey=field=>'vocabulary.'+($('account').value||'local')+'.'+field;
+function readVocabulary(languages,terms){
+  for(const code of languages.split(','))addEntry('language',code.toLowerCase());
+  for(const value of terms.split(','))addEntry('term',value);
+}
+function loadVocabulary(){
+  clearTimeout(saveTimer);
+  resetDiscovery();
+  vocabularyKeys.clear();
+  dict.language.length=dict.term.length=0;
+  for(const id of ['termInput','termSearch','languageSearch'])$(id).value='';
+  hideLanguages();
+  readVocabulary(localStorage.getItem(vocabularyKey('languages'))??'pl,en',localStorage.getItem(vocabularyKey('keywords'))||'');
+  $('importTerms').hidden=localStorage.getItem('languages')===null && localStorage.getItem('keywords')===null;
+  renderVocabulary();
+}
 function vocabularyChanged(){
-  localStorage.setItem('languages',dict.language.join(', '));
-  localStorage.setItem('keywords',dict.term.join(', '));
+  localStorage.setItem(vocabularyKey('languages'),dict.language.join(', '));
+  localStorage.setItem(vocabularyKey('keywords'),dict.term.join(', '));
   renderVocabulary();
   labels();
   clearTimeout(saveTimer);
@@ -595,8 +611,13 @@ function hideLanguages(){
 function bindPreferences(){
   bindPanels();
   bindModelPicker();
-  for(const value of (localStorage.getItem('languages')??'pl,en').split(','))addEntry('language',value.toLowerCase());
-  for(const value of (localStorage.getItem('keywords')||'').split(','))addEntry('term',value);
+  $('importTerms').onclick=()=>{
+    readVocabulary(localStorage.getItem('languages')||'',localStorage.getItem('keywords')||'');
+    vocabularyChanged();
+    localStorage.removeItem('languages');
+    localStorage.removeItem('keywords');
+    $('importTerms').hidden=true;
+  };
   selectTheme(document.documentElement.classList.contains('dark'));
   systemLight.onchange=()=>{if(!localStorage.getItem('theme'))selectTheme(!systemLight.matches);};
   for(const dark of [false,true])$(dark?'themeDark':'themeLight').onclick=()=>{
@@ -672,6 +693,7 @@ function invalidateCatalog(account,service){
 }
 function loadProfile(){
   const account=$('account').value;
+  loadVocabulary();
   for(const id of modelIds){
     const key=choiceKey(account,id);
     // Migrate explicit choices from earlier releases only into the active profile.

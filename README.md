@@ -32,6 +32,8 @@ Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostaj
 
 ## Uczenie słownika i języków
 
+Konto prywatne, służbowe i tryb bez konta mają osobne słowniki i listy języków. Po aktualizacji wybierz właściwy profil i użyj przycisku **Przenieś poprzedni wspólny słownik i języki do tego profilu**. Import jest jednorazowy. Transkrypcja Gemini otrzymuje pierwsze 1000 pojęć w kolejności dodania.
+
 W panelu **Języki i słownik** pojęcia są ułożone alfabetycznie. Wpisz fragment nazwy w polu **Szukaj w słowniku**. Wyszukiwarka pomija wielkość liter i polskie znaki, więc „lodz” znajdzie „Łódź”. Klawisz Esc czyści filtr. Filtrowanie zmienia tylko widok listy.
 
 Minuta lokalnie analizuje pełne wypowiedzi. Rozpoznaje języki na podstawie tekstu i dostępnych metadanych od dostawcy. Wyszukuje również nazwy techniczne, skróty i pisownię mieszaną. Dla każdej listy możesz wybrać tryb **Dodawaj automatycznie**, **Proponuj** albo **Tylko ręcznie**. W pierwszym trybie powtarzające się wiarygodne rozpoznania z co najmniej dwóch różnych wypowiedzi są dopisywane automatycznie. Możesz je cofnąć i zaakceptować lub odrzucić pozostałe propozycje.

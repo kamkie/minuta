@@ -962,6 +962,9 @@ try {
   assert.match(await el('catalogStatus').innerText(),/HTTP 503/);
   await close();
   await el('account').selectOption('work');
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
+  assert.deepEqual(await page.evaluate(()=>settings().languages),['pl','en']);
+  await page.evaluate(()=>{addEntry('term','WorkOnly');vocabularyChanged();});
   assert.equal(await el('questionModel').getAttribute('value'),'');
   assert.equal(await el('finalModel').getAttribute('value'),'');
   await el('writer').click();
@@ -971,6 +974,7 @@ try {
   await close();
   await el('account').selectOption('personal');
   assert.equal(await el('writer').getAttribute('value'),'gemini-4-neon');
+  assert(await page.evaluate(()=>settings().keywords.includes('Kubernetes') && !settings().keywords.includes('WorkOnly')));
   assert.equal(await el('questionModel').getAttribute('value'),'gpt-6.1-terra');
   assert.equal(await el('finalModel').getAttribute('value'),'claude-opus-5-5');
   await el('writer').click();
@@ -979,6 +983,7 @@ try {
   await el('stt').selectOption('whisper');
   await el('analysis').click();
   await el('account').selectOption('');
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
   await close();
   await tool('terms').click();
   assert(await el('record').isEnabled());
@@ -992,7 +997,7 @@ try {
     ...Array.from({length:1000},(_,i)=>'Projekt '+(1000-i))];
   await el('termInput').fill(terms.join(', '));
   await el('termInput').press('Enter');
-  const count=storedCount+terms.length-1; // GitOps was already accepted live.
+  const count=storedCount+terms.length;
   assert.equal(await el('termCount').textContent(),String(count));
   assert(await list.evaluate(e=>e.scrollHeight>e.clientHeight && e.scrollWidth<=e.clientWidth));
   assert.deepEqual(await page.evaluate(()=>{
@@ -1025,8 +1030,8 @@ try {
   await page.screenshot({path:'target/terms-list.png'});
   await search.fill('git');
   await page.screenshot({path:'target/terms-filter.png'});
-  assert.equal(await el('termCount').textContent(),'3 / '+count);
-  assert.deepEqual(await page.locator('#keywords li:visible span').allTextContents(),['GitHub','GitLab','GitOps']);
+  assert.equal(await el('termCount').textContent(),'2 / '+count);
+  assert.deepEqual(await page.locator('#keywords li:visible span').allTextContents(),['GitHub','GitOps']);
   await page.reload();
   await el('languageQuick').click();
   assert.equal(await el('termCount').textContent(),String(count));
