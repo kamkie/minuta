@@ -498,7 +498,13 @@ pub async fn run(
     'receive: loop {
         while let Ok(lanes) = additions.try_recv() {
             for (i, socket) in lanes {
-                let (tx, mut packets) = mpsc::channel(240);
+                // Allow a live session to drain and reconnect without dropping queued audio.
+                let (tx, mut packets) =
+                    mpsc::channel(if settings.borrow().model.starts_with("gemini-") {
+                        600
+                    } else {
+                        240
+                    });
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
                 jobs.spawn(async move {

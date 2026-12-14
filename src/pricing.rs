@@ -7,6 +7,8 @@ pub struct Charge {
     pub input: u64,
     pub cached: u64,
     pub output: u64,
+    #[serde(default)]
+    pub reasoning: u64,
     pub usd: Option<f64>,
 }
 
@@ -146,13 +148,18 @@ pub fn price(model: &str, body: &Value) -> Charge {
         input = input.saturating_add(cached).saturating_add(writes);
     }
     let mut output = generated.unwrap_or_default();
-    if gemini {
-        output = output.saturating_add(n(&usage["thoughtsTokenCount"]));
-    }
+    let reasoning = if gemini {
+        let thoughts = n(&usage["thoughtsTokenCount"]);
+        output = output.saturating_add(thoughts);
+        thoughts
+    } else {
+        n(&usage["output_tokens_details"]["reasoning_tokens"])
+    };
     let mut charge = Charge {
         input,
         cached,
         output,
+        reasoning,
         usd: None,
     };
     if raw.is_none() || generated.is_none() || long_writes > writes {
@@ -190,6 +197,7 @@ mod tests {
             }}),
         );
         assert_eq!((c.input, c.cached, c.output), (12000, 4000, 1000));
+        assert_eq!(c.reasoning, 500);
         assert!((c.usd.unwrap() - 0.002015).abs() < 1e-12);
         assert_eq!(rates("gpt-6-luna", 272001), Some((0.2, 0.02, 0.75)));
     }
@@ -204,6 +212,7 @@ mod tests {
             }}),
         );
         assert_eq!((c.input, c.cached, c.output), (1000, 200, 100));
+        assert_eq!(c.reasoning, 35);
         assert!((c.usd.unwrap() - 0.001965).abs() < 1e-12);
     }
 

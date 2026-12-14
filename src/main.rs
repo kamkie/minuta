@@ -171,9 +171,13 @@ fn vocabulary(
         .filter(|s| s.meeting.id == id)
         .ok_or("Spotkanie zakończone.")?;
     s.meeting.language = languages.join(", ");
-    s.settings.send_modify(|current| {
+    s.settings.send_if_modified(|current| {
+        if current.languages == languages && current.keywords == keywords {
+            return false;
+        }
         current.languages = languages;
         current.keywords = keywords;
+        true
     });
     Ok(())
 }
@@ -320,6 +324,8 @@ struct Request {
     prompt: String,
     previous: String,
     question: String,
+    #[serde(default)]
+    extra: notes::Extra,
 }
 
 #[tauri::command]
@@ -357,7 +363,7 @@ async fn assist(
     let text = &doc.transcript[doc
         .transcript
         .ceil_char_boundary(doc.transcript.len().saturating_sub(max))..];
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && !(request.mode == "ask" && request.extra.image.is_some()) {
         return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
     }
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
@@ -369,6 +375,7 @@ async fn assist(
         &request.previous,
         text,
         &request.question,
+        &request.extra,
         |part| {
             let _ = on_delta.send(part.to_owned());
         },

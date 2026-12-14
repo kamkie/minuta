@@ -23,6 +23,8 @@ pub struct Task {
     input: u64,
     cached: u64,
     output: u64,
+    #[serde(default)]
+    reasoning: u64,
     usd: f64,
     missing: u64,
     #[serde(default)]
@@ -88,6 +90,7 @@ impl Report {
         task.input += charge.input;
         task.cached += charge.cached;
         task.output += charge.output;
+        task.reasoning += charge.reasoning;
         if let Some(price) = charge.usd {
             task.usd += price;
             self.llm_usd += price;
@@ -204,6 +207,7 @@ mod tests {
                     input: 200,
                     cached: 40,
                     output: 50,
+                    reasoning: 15,
                     usd: Some(0.005),
                 },
             );
@@ -215,6 +219,7 @@ mod tests {
                 input: 40,
                 cached: 0,
                 output: 20,
+                reasoning: 0,
                 usd: None,
             },
         );
@@ -222,6 +227,7 @@ mod tests {
         assert_eq!(saved.tasks.len(), 3);
         assert_eq!(saved.tasks[0].calls, 2);
         assert_eq!(saved.tasks[0].input, 400);
+        assert_eq!(saved.tasks[0].reasoning, 30);
         assert_eq!(saved.missing, 1);
         assert!(saved.markdown().contains("Suma częściowa — 0.015000 USD"));
     }

@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
@@ -20,6 +21,33 @@ pub fn provider(model: &str) -> &'static str {
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Extra {
+    pub image: Option<String>,
+    pub last_qa: Option<String>,
+}
+
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QA_CHARS: usize = 1500;
+
+fn validate_jpeg(data: &str) -> Result<(), String> {
+    const SIZE_ERROR: &str = "Obraz przekracza limit 4 MiB.";
+    if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err(SIZE_ERROR.into());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| "Nieprawidłowe dane obrazu.")?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(SIZE_ERROR.into());
+    }
+    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err("Oczekiwano obrazu JPEG.".into());
+    }
+    Ok(())
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -27,18 +55,31 @@ fn request_body(
     previous: &str,
     transcript: &str,
     question: &str,
+    extra: &Extra,
 ) -> Result<Value, String> {
     if model.trim().is_empty() {
         return Err("Wybierz model odpowiedzi.".into());
     }
     let mut input = json!({"previous": previous, "transcript": transcript});
+    let mut image = None;
     let task = match mode {
-        "hint" => format!(
-            "W języku ostatniej wypowiedzi zaproponuj jeden konkretny następny krok albo krótką \
-             odpowiedź gotową do wypowiedzenia. Nawiąż do szczegółu z rozmowy. Gdy brakuje \
-             danych, podsuń pytanie doprecyzowujące.\n{}",
-            prompt.trim()
-        ),
+        "hint" => {
+            let mut hint = if prompt.trim().is_empty() {
+                "Podpowiedz krótko, co teraz powiedzieć.".to_owned()
+            } else {
+                prompt.trim().to_owned()
+            };
+            if let Some(qa) = extra
+                .last_qa
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
+                hint.push_str("\nPole last_qa to pomocniczy kontekst z ostatniego pytania do asystenta i jego odpowiedzi.");
+            }
+            format!("Użyj języka ostatniej wypowiedzi.\n{hint}")
+        }
         "summary" => format!(
             "Zaktualizuj poprzednie podsumowanie i zwróć całość w zwięzłym Markdown \
             w głównym języku rozmowy. Uwzględnij decyzje, zadania z podanymi osobami i terminami \
@@ -47,7 +88,13 @@ fn request_body(
         ),
         "ask" if !question.trim().is_empty() => {
             input["question"] = json!(question.trim());
-            "Odpowiedz zwięźle na pytanie z pola question w jego języku, uwzględniając przebieg spotkania.".into()
+            image = extra.image.as_deref();
+            if let Some(data) = image {
+                validate_jpeg(data)?;
+                "Odpowiedz zwięźle na pytanie z pola question w jego języku, uwzględniając załączony obraz i przebieg spotkania.".into()
+            } else {
+                "Odpowiedz zwięźle na pytanie z pola question w jego języku, uwzględniając przebieg spotkania.".into()
+            }
         }
         "ask" => return Err("Wpisz pytanie.".into()),
         _ => return Err("Nieznany tryb asystenta.".into()),
@@ -68,18 +115,42 @@ fn request_body(
             {
                 return Err("Nieprawidłowa nazwa modelu Gemini.".into());
             }
-            json!({
+            let mut parts = vec![json!({"text":input})];
+            if let Some(data) = image {
+                parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
+            }
+            let mut payload = json!({
                 "systemInstruction": {"parts":[{"text":instructions}]},
-                "contents": [{"role":"user","parts":[{"text":input}]}],
+                "contents": [{"role":"user","parts":parts}],
+            });
+            if model == "gemini-4-neon" && mode == "hint" {
+                payload["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":"LOW"}});
+            }
+            payload
+        }
+        "claude" => {
+            let content = match image {
+                Some(data) => json!([
+                    {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}},
+                    {"type":"text","text":input}
+                ]),
+                None => Value::String(input),
+            };
+            json!({
+                "model": model,
+                "system": instructions,
+                "max_tokens": 4096,
+                "messages": [{"role":"user","content":content}],
             })
         }
-        "claude" => json!({
-            "model": model,
-            "system": instructions,
-            "max_tokens": 4096,
-            "messages": [{"role":"user","content":input}],
-        }),
         _ => {
+            let input = match image {
+                Some(data) => json!([{"role":"user","content":[
+                    {"type":"input_text","text":input},
+                    {"type":"input_image","image_url":format!("data:image/jpeg;base64,{data}")}
+                ]}]),
+                None => Value::String(input),
+            };
             let mut payload = json!({
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
@@ -347,6 +418,7 @@ pub async fn ask(
     previous: &str,
     transcript: &str,
     question: &str,
+    extra: &Extra,
     on_delta: impl Fn(&str) + Send + Sync,
 ) -> Result<Reply, String> {
     let model = model.trim();
@@ -360,7 +432,7 @@ pub async fn ask(
     if key.is_empty() {
         return Err(format!("Brak klucza API {name}."));
     }
-    let body = request_body(model, mode, prompt, previous, transcript, question)?;
+    let body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
     let client = CLIENT
         .as_ref()
         .map_err(|_| format!("Nie udało się uruchomić klienta {name}."))?;
@@ -442,10 +514,19 @@ mod tests {
 
     #[test]
     fn selected_luna_uses_low_latency_for_questions() {
-        let req = request_body("gpt-6-luna", "ask", "", "", "s", "Which?").unwrap();
+        let req = request_body(
+            "gpt-6-luna",
+            "ask",
+            "",
+            "",
+            "s",
+            "Which?",
+            &Extra::default(),
+        )
+        .unwrap();
         assert_eq!(req["reasoning"]["effort"], "none");
         assert!(
-            request_body("gpt-6-luna", "summary", "", "", "s", "")
+            request_body("gpt-6-luna", "summary", "", "", "s", "", &Extra::default())
                 .unwrap()
                 .get("reasoning")
                 .is_none()
@@ -454,7 +535,9 @@ mod tests {
 
     #[test]
     fn streams_interactive_openai_requests_and_speeds_up_terra_hints() {
-        let body = |model, mode| request_body(model, mode, "", "", "Treść", "Kiedy?").unwrap();
+        let body = |model, mode| {
+            request_body(model, mode, "", "", "Treść", "Kiedy?", &Extra::default()).unwrap()
+        };
         let hint = body("gpt-6.1-terra", "hint");
         assert_eq!(hint["stream"], true);
         assert_eq!(hint["reasoning"]["effort"], "none");
@@ -535,6 +618,7 @@ mod tests {
                 "Plan A",
                 "Move to B.",
                 "Kiedy?",
+                &Extra::default(),
             )
             .unwrap();
             assert_eq!(body["model"], "model-x");
@@ -547,8 +631,8 @@ mod tests {
             assert_eq!(input["transcript"], "Move to B.");
             assert_eq!(input["question"] == "Kiedy?", mode == "ask");
         }
-        assert!(request_body("x", "ask", "", "", "", " ").is_err());
-        assert!(request_body("x", "other", "", "", "", "").is_err());
+        assert!(request_body("x", "ask", "", "", "", " ", &Extra::default()).is_err());
+        assert!(request_body("x", "other", "", "", "", "", &Extra::default()).is_err());
     }
 
     #[test]
@@ -578,7 +662,17 @@ mod tests {
         assert_eq!(provider("gpt-example"), "openai");
         assert_eq!(provider(" gemini-example "), "gemini");
         assert_eq!(provider("claude-test"), "claude");
-        let body = |model| request_body(model, "ask", "", "", "Ana: Hola", "¿Qué dijo?");
+        let body = |model| {
+            request_body(
+                model,
+                "ask",
+                "",
+                "",
+                "Ana: Hola",
+                "¿Qué dijo?",
+                &Extra::default(),
+            )
+        };
         let gemini = body("gemini-example").unwrap();
         let claude = body("claude-test").unwrap();
         assert_eq!(
@@ -590,6 +684,102 @@ mod tests {
         assert_eq!(input, &claude["messages"][0]["content"]);
         assert_eq!(claude["model"], "claude-test");
         assert!(body("gemini-bad/path").is_err());
+    }
+
+    #[test]
+    fn neon_low_thinking_is_specific_to_hints() {
+        let body = |model, mode| {
+            request_body(model, mode, "", "", "Treść", "Kiedy?", &Extra::default()).unwrap()
+        };
+        let hint = body("gemini-4-neon", "hint");
+        assert_eq!(
+            hint["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+        for mode in ["ask", "summary"] {
+            assert!(
+                body("gemini-4-neon", mode)
+                    .get("generationConfig")
+                    .is_none()
+            );
+        }
+        assert!(
+            body("gemini-4-hydrogen", "hint")
+                .get("generationConfig")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sends_question_image_in_each_provider_format_without_last_qa() {
+        let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
+        let extra = Extra {
+            image: Some(jpeg.clone()),
+            last_qa: Some("Old answer".into()),
+        };
+        let body = |model| request_body(model, "ask", "", "", "", "Co widać?", &extra).unwrap();
+        let openai = body("gpt-6.1-terra");
+        let google = body("gemini-4-neon");
+        let claude = body("claude-test");
+        let content = &openai["input"][0]["content"];
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(
+            content[1]["image_url"],
+            format!("data:image/jpeg;base64,{jpeg}")
+        );
+        assert_eq!(openai["stream"], true);
+        assert_eq!(
+            google["contents"][0]["parts"][1]["inlineData"],
+            json!({"mimeType":"image/jpeg","data":jpeg})
+        );
+        assert_eq!(
+            claude["messages"][0]["content"][0]["source"],
+            json!({"type":"base64","media_type":"image/jpeg","data":jpeg})
+        );
+        for payload in [&openai, &google, &claude] {
+            let text = payload.to_string();
+            assert!(text.contains("Co widać?"));
+            assert!(!text.contains("Old answer"));
+        }
+    }
+
+    #[test]
+    fn last_qa_only_in_hints_as_bounded_context() {
+        let extra: Extra =
+            serde_json::from_value(json!({"last_qa":"Ł".repeat(MAX_QA_CHARS+1),"image":"invalid"}))
+                .unwrap();
+        let body = |mode| {
+            request_body(
+                "gpt-test",
+                mode,
+                "Własna instrukcja",
+                "",
+                "Tekst",
+                "Pytanie",
+                &extra,
+            )
+        };
+        let hint = body("hint").unwrap();
+        let input: Value = serde_json::from_str(hint["input"].as_str().unwrap()).unwrap();
+        assert_eq!(input["last_qa"], "Ł".repeat(MAX_QA_CHARS));
+        let prompt = hint["instructions"].as_str().unwrap();
+        assert!(prompt.contains("Własna instrukcja"));
+        assert!(!prompt.contains("ŁŁ"));
+        assert!(!hint.to_string().contains("invalid"));
+        assert!(!body("summary").unwrap().to_string().contains("last_qa"));
+        assert!(body("ask").is_err());
+    }
+
+    #[test]
+    fn validates_jpeg_signature_and_exact_decoded_limit() {
+        assert!(validate_jpeg(&STANDARD.encode(b"\x89PNG")).is_err());
+        assert!(validate_jpeg(&STANDARD.encode(b"\xff\xd8\xff\xe0")).is_err());
+        let mut bytes = vec![0; MAX_IMAGE_BYTES];
+        bytes[..3].copy_from_slice(b"\xff\xd8\xff");
+        bytes[MAX_IMAGE_BYTES - 2..].copy_from_slice(b"\xff\xd9");
+        validate_jpeg(&STANDARD.encode(&bytes)).unwrap();
+        bytes.extend_from_slice(b"\xff\xd9");
+        assert!(validate_jpeg(&STANDARD.encode(&bytes)).is_err());
     }
 
     #[test]

@@ -119,11 +119,38 @@ struct Audio {
     latest: u64,
     start: Option<u64>,
     interim: bool,
+    finalized: bool,
+    quiet_frames: usize,
+    refresh_after: Option<Instant>,
 }
 
 impl Audio {
+    fn hints_changed(&mut self, now: Instant) {
+        // The watch channel holds the latest vocabulary throughout the drain.
+        self.refresh_after = Some(now + Duration::from_secs(1));
+    }
+
+    fn renew_at(&self, limit: Instant, stopping: bool) -> Instant {
+        // A quiet loopback still sends 50 ms packets. Accept 600 ms of low
+        // energy, an actual pause, or the boundary before the next utterance.
+        let boundary = !self.active || self.quiet_frames >= 12 || self.finalized;
+        if stopping || self.interim || !boundary {
+            return limit;
+        }
+        self.refresh_after.unwrap_or(limit).min(limit)
+    }
+
     fn push(&mut self, p: Packet) {
         self.active = true;
+        self.finalized = false;
+        // Match the speech threshold used by live::Gate. Continue sending
+        // every sample, including silence, for Gemini's own speech detection.
+        let energy: i64 = p.pcm.iter().map(|&x| i64::from(x).pow(2)).sum();
+        self.quiet_frames = if energy <= 115 * 115 * p.pcm.len() as i64 {
+            self.quiet_frames + 1
+        } else {
+            0
+        };
         self.latest = self.latest.max(p.ms);
         // Integrate over 1.5 source samples per output sample. Each 50 ms
         // packet contains 1200 mono samples, so phase aligns at both ends.
@@ -168,6 +195,7 @@ impl Audio {
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
             self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
+            self.finalized = false;
             live::partial(feed, source, text);
         }
         if let Some(final_text) = content.get("inputTranscription") {
@@ -176,6 +204,7 @@ impl Audio {
             // Each source needs distinct millisecond keys in the shared feed.
             self.latest = self.latest.max(ms.saturating_add(1));
             self.interim = false;
+            self.finalized = true;
             live::complete_with_language(
                 feed,
                 dir,
@@ -243,6 +272,10 @@ pub async fn stream(
         let period = Duration::from_secs(20);
         let mut heartbeat = tokio::time::interval_at(last_packet + period, period);
         let stopped = loop {
+            let deadline = audio.renew_at(renew, rx.is_closed());
+            if deadline <= Instant::now() {
+                break false;
+            }
             tokio::select! {
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break true };
@@ -264,8 +297,8 @@ pub async fn stream(
                         if event.get("goAway").is_some() { break false }
                     }
                 }
-                Ok(()) = settings.changed() => break false,
-                _ = sleep_until(renew) => break false,
+                Ok(()) = settings.changed() => audio.hints_changed(Instant::now()),
+                _ = sleep_until(deadline) => break false,
             }
         };
         drain(&mut ws, &mut audio, feed, dir, source).await?;
@@ -316,6 +349,59 @@ mod tests {
         );
     }
 
+    fn packet(ms: u64, sample: i16) -> Packet {
+        Packet {
+            source: 1,
+            ms,
+            pcm: vec![sample; 1200],
+        }
+    }
+
+    #[test]
+    fn vocabulary_waits_for_a_final_and_coalesces_edits() {
+        let now = Instant::now();
+        let limit = now + Duration::from_secs(540);
+        let mut audio = Audio::default();
+        audio.push(packet(0, -1000));
+        audio.hints_changed(now);
+        audio.hints_changed(now + Duration::from_millis(800));
+        assert_eq!(audio.renew_at(limit, false), limit);
+        audio.finalized = true;
+        assert_eq!(
+            audio.renew_at(limit, false),
+            now + Duration::from_millis(1800)
+        );
+        assert_eq!(audio.renew_at(limit, true), limit);
+        audio.push(packet(50, i16::MIN));
+        assert_eq!(audio.renew_at(limit, false), limit);
+        audio.active = false;
+        assert_eq!(
+            audio.renew_at(limit, false),
+            now + Duration::from_millis(1800)
+        );
+        audio.hints_changed(limit - Duration::from_millis(300));
+        assert_eq!(audio.renew_at(limit, false), limit);
+    }
+
+    #[test]
+    fn quiet_packets_allow_refresh_unless_a_caption_is_pending() {
+        let now = Instant::now();
+        let limit = now + Duration::from_secs(540);
+        let mut audio = Audio::default();
+        audio.hints_changed(now);
+        for i in 0..11 {
+            audio.push(packet(i * 50, 25));
+        }
+        assert_eq!(audio.renew_at(limit, false), limit);
+        audio.push(packet(550, 0));
+        assert_eq!(audio.renew_at(limit, false), now + Duration::from_secs(1));
+        audio.interim = true;
+        assert_eq!(audio.renew_at(limit, false), limit);
+        audio.interim = false;
+        audio.push(packet(600, 1000));
+        assert_eq!(audio.renew_at(limit, false), limit);
+    }
+
     #[tokio::test]
     async fn local_socket_resamples_and_drains_one_last_partial_packet() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -323,7 +409,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-            for expected in [3200, 1600] {
+            for (index, expected) in [3200, 3200, 1600].into_iter().enumerate() {
                 let msg = socket.next().await.unwrap().unwrap();
                 let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
                 let audio = &v["realtimeInput"]["audio"];
@@ -331,7 +417,7 @@ mod tests {
                 let pcm = STANDARD.decode(audio["data"].as_str().unwrap()).unwrap();
                 assert_eq!(pcm.len(), expected);
                 assert_eq!(&pcm[..2], &(-1000i16).to_le_bytes());
-                if expected == 3200 {
+                if index == 0 {
                     for text in ["Ma", "Mamy"] {
                         let event =
                             json!({"serverContent":{"interimInputTranscription":{"text":text}}});
@@ -370,20 +456,19 @@ mod tests {
             ));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, mut rx) = mpsc::channel(5);
-        let (_updates, settings) = watch::channel(config());
+        let (updates, settings) = watch::channel(config());
         let producer = async {
             for ms in [4000, 4050, 4100] {
-                tx.send(Packet {
-                    source: 1,
-                    ms,
-                    pcm: vec![-1000; 1200],
-                })
-                .await
-                .unwrap();
+                tx.send(packet(ms, -1000)).await.unwrap();
             }
             while feed.lock().unwrap().preview() != "Rozmówcy · Mamy" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            // A change during speech must keep sending on the original socket.
+            updates.send_modify(|s| s.keywords.push("Gemini".into()));
+            tokio::task::yield_now().await;
+            tx.send(packet(4150, -1000)).await.unwrap();
+            tx.send(packet(4200, -1000)).await.unwrap();
             drop(tx);
         };
         timeout(Duration::from_secs(4), async {
@@ -394,7 +479,7 @@ mod tests {
         .await
         .unwrap();
         let transcript = dir.join("transcript.txt");
-        assert_eq!(feed.lock().unwrap().sent_ms, [0, 150]);
+        assert_eq!(feed.lock().unwrap().sent_ms, [0, 250]);
         assert_eq!(
             std::fs::read_to_string(&transcript).unwrap(),
             "[00:04] Rozmówcy · Mamy czas.\n[00:04] Rozmówcy · Tak."

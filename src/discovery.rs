@@ -146,7 +146,7 @@ const TERMS: &[&str] = &[
     "Kubernetes", "K8s", "GitLab", "GitHub", "Bitbucket", "Jira", "Confluence",
     "Grafana", "Prometheus", "Terraform", "Ansible", "Docker", "Jenkins", "Kafka", "Redis",
     "PostgreSQL", "MySQL", "MongoDB", "Elasticsearch", "OpenSearch", "OpenTelemetry",
-    "OpenAI", "ChatGPT", "DevOps", "GitOps", "JavaScript", "TypeScript", "Python", "ReactJS",
+    "OpenAI", "ChatGPT", "Gemini", "Claude", "DevOps", "GitOps", "JavaScript", "TypeScript", "Python", "ReactJS",
     "OAuth", "OAuth2", "GraphQL", "gRPC", "WebSocket", "OpenAPI", "FastAPI", "Keycloak",
     "CI/CD", "SQL", "API", "SDK", "DNS", "HTTP", "HTTPS", "TLS", "VPN", "SSH", "JSON",
     "YAML", "JWT", "SSO", "MFA", "SAML", "OIDC", "AWS", "GCP", "AKS", "EKS", "GKE",
