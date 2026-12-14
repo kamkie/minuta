@@ -865,6 +865,17 @@ try {
   await el('editAskPrompt').click();
   await el('themeDark').click();
   await el('question').fill('Od której godziny?');
+  const sentWhileDisabled=await page.evaluate(()=>{
+    const count=()=>window.calls.filter(c=>c.command==='assist').length;
+    const before=count();
+    document.getElementById('analysis').click();
+    sendQuestion('Nie wysyłaj',null);
+    document.getElementById('analysis').click();
+    closePanel(document.getElementById('modelsPanel'));
+    return count()-before;
+  });
+  assert.equal(sentWhileDisabled,0);
+  assert.equal(await el('question').inputValue(),'Od której godziny?');
   await page.evaluate(()=>window.failAsk=true);
   await el('ask').click();
   await el('savedAnswers').getByRole('button',{name:'Ponów',exact:true}).click();

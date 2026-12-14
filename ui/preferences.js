@@ -402,7 +402,8 @@ function renderSettings(){
   $('delayHelp').hidden=model!=='gpt-live-transcribe';
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
   $('polishContext').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
-  $('analysisSettings').hidden=!ai && !archivedQuestions();
+  $('analysisSettings').hidden=!ai;
+  $('analysisOff').hidden=ai;
   const reason=needs();
   $('apiHelp').textContent=reason;
   $('configure').hidden=!reason;
@@ -759,7 +760,7 @@ async function fetchModels(account,service,force){
 }
 function syncCatalog(force=false){
   const account=$('account').value;
-  if((isOn('analysis') || archivedQuestions()) && account){
+  if(isOn('analysis') && account){
     for(const service of configured(account))void fetchModels(account,service,force);
     suggestDefault();
   }

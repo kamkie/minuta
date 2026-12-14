@@ -312,7 +312,7 @@ function recentQuestions(text){
 function request(task,question='',wait_ms=null,image=null,retry=null){
   const mode=task==='final'?'summary':task;
   const after=mode==='ask' && archivedQuestions();
-  if(!after && !isOn('analysis'))return;
+  if(!isOn('analysis'))return;
   if (pending.has(mode)) return pending.get(mode);
   const asking=mode==='ask';
   const button=$(mode==='ask'?'ask':mode+'Now');
@@ -611,6 +611,10 @@ $('questionForm').onsubmit=e=>{
 function sendQuestion(question,image,retry=null){
   const after=archivedQuestions();
   if(locked || (!recording && !after) || pending.has('ask'))return;
+  if(!isOn('analysis')){
+    openPanel('modelsPanel');
+    return warn('Włącz analizę w panelu Modele i konto, aby wysłać pytanie do API.');
+  }
   if(preparing)return warn('Trwa przygotowanie zdjęcia.');
   if(!question)return warn('Wpisz pytanie.');
   if(!after && !transcript && !image)return warn('Poczekaj na pierwszą pełną wypowiedź lub dodaj zdjęcie.');
