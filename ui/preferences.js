@@ -6,6 +6,8 @@ const provider=model=>model==='whisper'?'whisper':model.startsWith('gemini-')?'g
 let keys={},devices=[], selected=[], activeSuggestions=[], lastAdded=[];
 const ignored=new Set();
 const dict={language:[],term:[]};
+const vocabularyKeys=new Set();
+const termOrder=new Intl.Collator('pl',{numeric:true,sensitivity:'base'});
 const languageCodes='pl en de fr es it uk cs sk nl pt da sv no fi ru zh ja ko ar he hi tr bg hr sr sl hu ro el et lv lt id vi th af am az be bn bs ca cy eu fa ga gl gu hy is ka kk km kn lo mk ml mn mr ms mt my ne pa ps si sq sw ta te ur uz yue zh-cn zh-tw zh-hk'.split(' ');
 const polish=new Intl.DisplayNames(['pl'],{type:'language',fallback:'none'});
 const english=new Intl.DisplayNames(['en'],{type:'language',fallback:'none'});
@@ -425,25 +427,55 @@ function vocabularyChanged(){
 }
 function addEntry(kind,raw){
   const value=raw.trim().replace(/\s+/g,' ');
-  if(!value||value.length>100||/[<>]/.test(value)||dict[kind].some(x=>normalize(x)===normalize(value)))return false;
+  const key=identity(kind,value);
+  if(!value||value.length>100||/[<>]/.test(value)||vocabularyKeys.has(key))return false;
   dict[kind].push(value);
-  ignored.delete(identity(kind,value));
+  vocabularyKeys.add(key);
+  ignored.delete(key);
   return true;
 }
 function removeEntry(kind,value){
   dict[kind]=dict[kind].filter(t=>t!==value);
+  vocabularyKeys.delete(identity(kind,value));
   ignored.add(identity(kind,value));
   lastAdded=lastAdded.filter(x=>x.value!==value);
   vocabularyChanged();
 }
-function renderVocabulary(){
-  for(const [kind,id] of [['language','languages'],['term','keywords']]){
-    const buttons=dict[kind].map(value=>{
-      const b=button(tag(kind,value)+' ×',()=>removeEntry(kind,value),'chip');
-      b.title='Usuń · '+value;return b;
-    });
-    $(id).replaceChildren(...buttons);
+function filterTerms(resetScroll=false){
+  const list=$('keywords'),query=normalize($('termSearch').value.trim().replace(/\s+/g,' '));
+  let matches=0;
+  for(const row of list.children){
+    if(row.classList.contains('termEmpty'))continue;
+    const visible=row.dataset.search.includes(query);
+    if(row.hidden===visible)row.hidden=!visible;
+    if(visible)matches++;
   }
+  const total=dict.term.length;
+  $('termCount').textContent=query?matches+' / '+total:String(total);
+  const empty=list.lastElementChild;
+  empty.hidden=matches!==0;
+  if(!matches)empty.textContent=total?'Brak pasujących pojęć.':'Słownik jest pusty.';
+  if(resetScroll)list.scrollTop=0;
+}
+function renderVocabulary(){
+  $('languages').replaceChildren(...dict.language.map(value=>{
+    const b=button(tag('language',value)+' ×',()=>removeEntry('language',value),'chip');
+    b.title='Usuń · '+value;return b;
+  }));
+  // Sorting affects only the view. Keep the provider's vocabulary and its order intact.
+  const list=$('keywords'), rows=document.createDocumentFragment();
+  for(const value of [...dict.term].sort(termOrder.compare)){
+    const row=line(rows,'li','');
+    row.dataset.search=normalize(value);
+    line(row,'span',value);
+    const remove=button('×',()=>removeEntry('term',value),'quiet');
+    remove.title='Usuń ze słownika · '+value;
+    remove.setAttribute('aria-label','Usuń pojęcie '+value);
+    row.append(remove);
+  }
+  line(rows,'li','').className='termEmpty';
+  list.replaceChildren(rows);
+  filterTerms();
   renderSuggestions();
 }
 function discover(candidates){
@@ -462,7 +494,7 @@ function discover(candidates){
 }
 function renderSuggestions(){
   const candidates=activeSuggestions.filter(({kind,value})=>$(kind==='language'?'langMode':'termMode').value!=='off' &&
-    !ignored.has(identity(kind,value)) && !dict[kind].some(x=>normalize(x)===normalize(value)));
+    !ignored.has(identity(kind,value)) && !vocabularyKeys.has(identity(kind,value)));
   for(const [id,limit] of [['suggestions',1],['moreSuggestions',128]]){
     const box=$(id);
     const signature=JSON.stringify([lastAdded,candidates.slice(0,limit)]);
@@ -552,6 +584,15 @@ function bindPreferences(){
     opts[focusIndex].setAttribute('aria-selected','false');
     focusIndex=(focusIndex+(e.key==='ArrowDown'?1:-1)+opts.length)%opts.length;
     opts[focusIndex].setAttribute('aria-selected','true');opts[focusIndex].scrollIntoView({block:'nearest'});
+  };
+  const filter=$('termSearch');
+  filter.oninput=()=>filterTerms(true);
+  filter.onkeydown=e=>{
+    if(e.key==='Escape' && filter.value){
+      e.preventDefault();
+      filter.value='';
+      filterTerms(true);
+    }
   };
   $('termForm').onsubmit=e=>{
     e.preventDefault();$('termInput').value.split(',').forEach(x=>addEntry('term',x));

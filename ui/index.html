@@ -207,8 +207,15 @@
       <input type="search" role="combobox" id="languageSearch" aria-controls="choices" aria-expanded="false" aria-label="Szukaj języka" placeholder="Szukaj języka, np. niemiecki lub de" autocomplete="off">
       <div id="choices" role="listbox" hidden></div>
       <div class="row"><h3>Słownik pojęć</h3><select id="termMode" aria-label="Wykrywanie pojęć"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
-      <form id="termForm"><input id="termInput" placeholder="GitLab, Argo CD, K8s" aria-label="Dodaj pojęcia"><button>Dodaj</button></form>
-      <div id="keywords" class="tags"></div>
+      <form id="termForm"><input id="termInput" placeholder="Nowe pojęcia, np. GitLab, Argo CD" aria-label="Dodaj pojęcia" autocomplete="off"><button>Dodaj</button></form>
+      <div id="termLibrary">
+        <div id="termFilter">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" id="termSearch" placeholder="Szukaj w słowniku…" aria-label="Szukaj w słowniku" aria-controls="keywords" autocomplete="off" spellcheck="false">
+          <span id="termCount" role="status"></span>
+        </div>
+        <ul id="keywords" aria-label="Zapisane pojęcia"></ul>
+      </div>
       <p>Po dwóch osobnych wypowiedziach pewne rozpoznania trafią do ustawień automatycznie. Pozostałe propozycje możesz zaakceptować w trakcie rozmowy. Ustawienia są pamiętane po zamknięciu aplikacji.</p>
       <div id="moreSuggestions"></div>
     </section>

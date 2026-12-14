@@ -32,6 +32,8 @@ Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostaj
 
 ## Uczenie słownika i języków
 
+W panelu **Języki i słownik** pojęcia są ułożone alfabetycznie. Wpisz fragment nazwy w polu **Szukaj w słowniku**. Wyszukiwarka pomija wielkość liter i polskie znaki, więc „lodz” znajdzie „Łódź”. Klawisz Esc czyści filtr. Filtrowanie zmienia tylko widok listy.
+
 Minuta lokalnie analizuje pełne wypowiedzi. Rozpoznaje języki na podstawie tekstu i dostępnych metadanych od dostawcy. Wyszukuje również nazwy techniczne, skróty i pisownię mieszaną. Dla każdej listy możesz wybrać tryb **Dodawaj automatycznie**, **Proponuj** albo **Tylko ręcznie**. W pierwszym trybie powtarzające się wiarygodne rozpoznania z co najmniej dwóch różnych wypowiedzi są dopisywane automatycznie. Możesz je cofnąć i zaakceptować lub odrzucić pozostałe propozycje.
 
 Lista działa w bieżącym spotkaniu i jest zapamiętywana w profilu WebView2. Pasek **Dodać do słownika?** pokazuje wykryte hasło. **Dodaj** zapisuje je, a **Pomiń** ukrywa propozycję do końca spotkania. OpenAI otrzymuje aktualizację po frazie. Gemini grupuje zmiany i czeka na zakończenie wypowiedzi, ciszę lub pauzę przed wznowieniem połączenia. Whisper używa zmian przy kolejnym rozpoznaniu. Krótkie wypowiedzi i zmiany języka w środku zdania mogą pozostać niewykryte.

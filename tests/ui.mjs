@@ -211,6 +211,13 @@ try {
   await page.getByRole('option',{name:/francuski/}).click();
   await el('termInput').fill('GitLab, Argo CD');
   await el('termInput').press('Enter');
+  assert.deepEqual(await page.locator('#keywords li span').allTextContents(),['Argo CD','GitLab']);
+  await el('termSearch').fill('argo');
+  assert.equal(await el('termCount').textContent(),'1 / 2');
+  assert.deepEqual(await page.evaluate(()=>settings().keywords),['GitLab','Argo CD']);
+  await el('termSearch').press('Escape');
+  assert(await el('termsPanel').isVisible());
+  assert.equal(await el('termSearch').inputValue(),'');
   await page.screenshot({path:'target/settings.png'});
   await close();
   assert(!await el('terms').isVisible());
@@ -857,6 +864,48 @@ try {
   assert(await el('record').isEnabled());
   await page.screenshot({path:'target/compact.png'});
   assert(await page.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await el('languageQuick').click();
+  const search=el('termSearch'),list=el('keywords');
+  const storedCount=await page.evaluate(()=>settings().keywords.length);
+  const terms=['Łódź','Łódź Fabryczna','GitHub','GitOps','API','Grafana','Kafka','Argo Workflows','Azure',
+    'API Gateway','App Service','Cloud Run','Data Factory','Docker','C++','C#','CI/CD','Z'.repeat(100),
+    ...Array.from({length:1000},(_,i)=>'Projekt '+(1000-i))];
+  await el('termInput').fill(terms.join(', '));
+  await el('termInput').press('Enter');
+  const count=storedCount+terms.length-1; // GitOps was already accepted live.
+  assert.equal(await el('termCount').textContent(),String(count));
+  assert(await list.evaluate(e=>e.scrollHeight>e.clientHeight && e.scrollWidth<=e.clientWidth));
+  await search.scrollIntoViewIfNeeded();
+  const y=(await search.boundingBox()).y;
+  await list.evaluate(e=>e.scrollTop=e.scrollHeight);
+  assert.equal((await search.boundingBox()).y,y);
+  await search.fill('lODz');
+  assert.equal(await el('termCount').textContent(),'2 / '+count);
+  assert.equal(await list.evaluate(e=>e.scrollTop),0);
+  await el('termInput').fill('Łódź Widzew, ŁÓDŹ');
+  await el('termInput').press('Enter');
+  assert.equal(await el('termCount').textContent(),'3 / '+(count+1));
+  await list.getByRole('button',{name:'Usuń pojęcie Łódź',exact:true}).click();
+  assert.equal(await search.inputValue(),'lODz');
+  assert.deepEqual(await page.locator('#keywords li:not([hidden]) span').allTextContents(),['Łódź Fabryczna','Łódź Widzew']);
+  await search.fill('brak-wyników');
+  assert.match(await list.innerText(),/Brak pasujących pojęć/);
+  await search.press('Escape');
+  assert.equal(await el('termCount').textContent(),String(count));
+  await page.setViewportSize({width:1220,height:910});
+  await el('themeDark').click();
+  await el('termsPanel').evaluate(e=>e.scrollTop=0);
+  await page.screenshot({path:'target/terms-list.png'});
+  await search.fill('git');
+  await page.screenshot({path:'target/terms-filter.png'});
+  assert.equal(await el('termCount').textContent(),'3 / '+count);
+  assert.deepEqual(await page.locator('#keywords li:visible span').allTextContents(),['GitHub','GitLab','GitOps']);
+  await page.reload();
+  await el('languageQuick').click();
+  assert.equal(await el('termCount').textContent(),String(count));
+  assert.equal(await search.inputValue(),'');
+  assert(!await page.evaluate(()=>settings().keywords.includes('Łódź')));
+  assert(await page.evaluate(()=>settings().keywords.includes('Łódź Widzew')));
   assert.deepEqual(failures,[]);
   console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

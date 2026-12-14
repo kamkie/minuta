@@ -248,7 +248,24 @@ dialog .device { width:100%; justify-content:flex-start; text-align:left; overfl
 #keyForms input { flex:1; min-width:0; margin:0 }
 #terms .row { margin-top:20px }
 #terms form { margin:8px 0 }
-#terms #termInput { margin:0 }
+#terms #termInput { min-width:0; margin:0 }
+#panels #termsPanel { container-type:size }
+#termLibrary { margin-top:12px }
+#termFilter { display:flex; align-items:center; gap:8px; padding:0 10px; background:var(--field); border:1px solid var(--line); border-radius:8px; color:var(--muted); position:sticky; top:40px; z-index:1 }
+#termFilter:focus-within { border-color:var(--accent) }
+#termFilter svg { width:16px; height:16px }
+#termFilter #termSearch { flex:1; min-width:0; margin:0; padding:9px 0; border:0; background:transparent; color:inherit; cursor:text }
+#termSearch:focus-visible { outline:none }
+#termFilter:has(:focus-visible) { outline:1px solid var(--accent) }
+#termFilter:focus-within #termSearch { color:var(--accent) }
+#termSearch::placeholder { color:var(--muted) }
+#termCount { font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap }
+#keywords { list-style:none; margin:4px 0 0; padding:0; overflow:auto; max-height:clamp(108px,45cqh,320px); overscroll-behavior:contain; scrollbar-gutter:stable }
+#keywords li { display:flex; align-items:center; gap:8px; padding:3px 1px 3px 10px; min-height:36px; border-bottom:1px solid var(--line) }
+#keywords li span { flex:1; overflow-wrap:anywhere; line-height:1.4 }
+#keywords button { flex:none; padding:0; width:28px; height:28px; border-radius:6px; font-size:18px; font-weight:400; color:var(--muted) }
+#keywords button:is(:hover,:focus-visible) { color:var(--accent); background:var(--soft); outline-offset:-2px }
+#keywords .termEmpty { color:var(--muted); font-size:13px }
 .tags,#suggestions,#moreSuggestions { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; min-width:0 }
 .chip,.suggest button { padding:6px 9px; font-size:12px; background:var(--soft); color:var(--accent); overflow-wrap:anywhere; border-radius:8px }
 .suggest { display:flex; align-items:center; gap:7px; width:100%; min-width:0 }
