@@ -257,7 +257,56 @@ dialog #analysisSettings .modelChoice {
 .bill { width:100%; border:1px solid var(--line); background:var(--surface); padding:10px 15px; margin:4px 0 14px }
 .bill::after { content:"›"; color:var(--accent); font-weight:700 }
 .bill span b,#costContent span b { color:var(--accent); white-space:nowrap; font-size:13px }
-.bill span:last-child b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
+.bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
+.pane .row .stats { margin-left:auto; background:var(--soft); border-radius:6px; padding:4px 8px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
+.pane .row .stats:hover { text-decoration:underline }
+#splitter { display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
+#splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
+body:has(dialog[open]:not(#diagnostics)) #splitter { display:block }
+dialog:not(#diagnostics) { position:static; flex:none; margin:0; width:var(--panel); padding-inline:16px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
+body:has(#picker[open]) #settingsPanel { display:none }
+body:has(#settingsPanel[open]) #settings,body:has(#audioPanel[open]) #sound { background:var(--soft) }
+body:has(dialog[open]:not(#diagnostics)) main { padding-inline:14px }
+main { container-type:inline-size }
+@media(max-width:1020px){
+  body:has(dialog[open]:not(#diagnostics)) aside { display:none }
+}
+@media(min-width:1021px) and (max-width:1220px){
+  body:has(dialog[open]:not(#diagnostics)) aside { width:188px; padding-inline:12px }
+}
+@container (max-width:680px){
+  .top #date { display:none }
+  .top button { padding-inline:6px }
+  .top { gap:3px; justify-content:flex-end }
+  .running .deck { gap:6px; padding-inline:9px }
+  .running .deck .row { gap:6px }
+  .running .actions { gap:4px }
+  .running .actions button { padding:9px; font-size:12px; gap:4px }
+  #clock { font-size:18px }
+  .bill { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px; text-align:left }
+  .bill::after { display:none }
+  .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) minmax(0,2fr); gap:8px; min-height:310px; flex-basis:310px }
+  .no-ai .panes { grid-template-rows:minmax(0,1fr) }
+  .right { gap:8px; grid-template-rows:minmax(0,1fr) minmax(0,1.2fr) }
+  .panes .pane { padding:8px 12px }
+  #scroll,#hint,#summary { margin-top:5px }
+  #hint { font-size:14px }
+  #title { font-size:24px }
+}
+@container (max-width:390px){
+  #tabs button { font-size:12px; padding-inline:4px }
+  #costContent div:not(.row) { display:grid; grid-template-columns:1fr 1fr }
+  #catalogFilters button { padding-inline:7px }
+  #costTitle { font-size:20px }
+}
+#costContent table { margin-top:10px; font-size:12px; font-variant-numeric:tabular-nums; width:100%; text-align:right; border-spacing:0 }
+#costContent :is(th,td) { padding:5px clamp(2px,calc(8cqw - 25px),8px) }
+#costContent th { color:var(--muted); font-weight:500 }
+#costContent th:first-child { text-align:left }
+#costContent tr:nth-child(2) { background:var(--soft) }
+#costContent .lanes { display:grid; grid-template-columns:1fr 1fr; margin-top:8px }
+#costContent .lanes b { font-size:16px }
+@media(max-width:850px){.right h3 { font-size:10px; letter-spacing:.6px }.right .row { gap:3px }}
 #costContent div:not(.row) span { display:grid; gap:6px }
 #costContent>div { padding:14px; background:var(--field); border-radius:12px; margin:12px 0 16px }
 #costContent section { border-bottom:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere }
@@ -265,6 +314,9 @@ dialog #analysisSettings .modelChoice {
 #costContent .row b { color:var(--accent); font-size:13px }
 #costContent p { font-size:13px; margin:8px 0 }
 @media(max-height:700px){
+  @container (max-width:680px){
+    .panes { min-height:282px; flex-basis:282px }
+  }
   .running main { padding-block:6px }
   .running #title { font-size:20px; margin:0 0 5px }
   .running .deck { padding-block:5px }

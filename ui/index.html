@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="pl">
+<html lang="pl" class="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Minuta</title>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
   <script defer src="preferences.js"></script>
   <script defer src="app.js"></script>
@@ -62,8 +63,8 @@
         <div class="panes">
           <section class="pane"><div class="row"><h3>Transkrypcja na żywo</h3><span id="speaker"></span></div><div id="scroll"><div id="captions"></div><div id="preview"></div></div></section>
           <section class="right">
-            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
-            <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
+            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button class="stats" id="hintStats" title="Czas do pierwszego tekstu · szczegóły pomiarów">Czasy</button><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
+            <div class="pane"><div class="row"><h3>Ustalenia na żywo</h3><button class="stats" id="summaryStats" title="Czas do odpowiedzi · szczegóły pomiarów">Czasy</button><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
           </section>
         </div>
         <form id="questionForm"><input id="question" placeholder="Zapytaj o rozmowę, np. Kto bierze wdrożenie?" aria-label="Pytanie do asystenta"><button id="ask">Zapytaj</button></form>
@@ -79,8 +80,9 @@
       <article id="text"></article>
     </section>
   </main>
+  <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Szerokość panelu" tabindex="0" title="Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić domyślną."></div>
   <dialog id="costPanel" aria-labelledby="costTitle">
-    <header id="costTitle">Koszty API<button aria-label="Zamknij koszty" data-close>×</button></header>
+    <header id="costTitle">Koszty i czasy odpowiedzi<button aria-label="Zamknij koszty" data-close>×</button></header>
     <label id="periodLabel">Okres<select id="period"></select></label>
     <div id="costContent"></div>
     <p>Szacunek w USD według standardowych stawek dostawców z 14.12.2026. Nie uwzględnia rabatów, podatków ani darmowych limitów. Czas wysłanego audio sumuję osobno dla mikrofonów i dźwięku komputera. Gemini Live ma stawkę uśrednioną.</p>
@@ -146,9 +148,9 @@
     </section>
       <section id="prompts" hidden>
         <h3>Prompty i częstotliwość <span id="timing"></span></h3>
-        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
+        <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
-        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
+        <div class="row"><label for="summaryPrompt">Podsumowanie</label><select id="summaryTime"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45" selected>Co 45 s</option><option value="90">Co 90 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="summaryPrompt">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
       </section>
 

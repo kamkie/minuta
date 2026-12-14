@@ -36,13 +36,19 @@ Kliknij model podpowiedzi lub podsumowań, aby otworzyć katalog. Każde pole ma
 
 Przy włączonej analizie Minuta pobiera w tle katalogi modeli tekstowych z API dostawców skonfigurowanych dla aktywnego profilu. Robi to po uruchomieniu, pierwszym wyborze profilu, zmianie klucza oraz co godzinę poza nagrywaniem. Wyniki są przechowywane oddzielnie dla każdego profilu i dostawcy. Jeśli odczyt się nie uda, widać błąd i datę ostatniej zachowanej listy. Przycisk **Odśwież** pozwala ponowić pobieranie. Lista nie gwarantuje uprawnień do generowania. Pobranie katalogu nie wysyła dźwięku ani treści spotkania.
 
-W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Po pierwszej analizie domyślne odstępy to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania.
+Panele ustawień, dźwięku i kosztów zajmują prawą część okna. Możesz w tym czasie sterować nagraniem i zadawać pytania. Przeciągnij krawędź panelu lub zaznacz ją klawiszem Tab i użyj strzałek. Minuta pamięta szerokość. Dwuklik przywraca domyślną, a Esc zamyka panel.
+
+W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Domyślne odstępy między początkami wywołań to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania. Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wypowiedziach zwiększa liczbę wywołań. Przycisk **Podpowiedz** omija odliczanie. Dla OpenAI Minuta pokazuje [kolejne fragmenty odpowiedzi](https://developers.openai.com/api/docs/guides/streaming-responses) na pytania i podpowiedzi. Przy podpowiedziach [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) korzysta z ustawienia `reasoning.effort=none`.
 
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
 ## Koszty API
 
-Pasek podczas rozmowy i w historii pokazuje szacunek w USD. Kliknięcie odsłania czas wysłanego audio, liczbę wywołań, modele i tokeny dla podpowiedzi, pytań i podsumowań. Panel **Koszty API** sumuje spotkania z danego miesiąca lub całej historii. Starsze spotkania bez danych są pomijane. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
+Pasek podczas rozmowy i w historii pokazuje szacunek w USD oraz średnią w USD/h. Minuta dzieli koszt przez czas nagrania z pominięciem pauz. Panel **Koszty API** sumuje koszty i czas spotkań z wyceną z danego miesiąca lub całej historii. Zestawienie każdego nowego spotkania trafia do `costs.json` i `Minuta.md`.
+
+Kliknij pasek lub czas obok podpowiedzi, aby zobaczyć liczbę wywołań, modele, tokeny i czasy udanych odpowiedzi. **Czekanie** mierzy czas od pierwszej nowej, zatwierdzonej wypowiedzi do automatycznego wywołania, bez pauz. **Pierwszy tekst** i **Całość** mierzą czas od rozpoczęcia żądania w interfejsie do otrzymania pierwszego fragmentu i pełnej odpowiedzi. Przy odpowiedzi dostarczonej w całości te dwa czasy są równe. Pomiary są przechowywane w `costs.json` od wersji 0.4.1.
+
+Paski mikrofonu i komputera pokazują chwilowy poziom sygnału. Czas w szczegółach dotyczy wysłanego audio. Minuta pomija dłuższą ciszę w transkrypcji OpenAI i zostawia krótki zapas dźwięku wokół wypowiedzi. Do Gemini przesyła również ciszę.
 
 Koszt transkrypcji opiera się na czasie próbek wysłanych do API. Strumienie mikrofonów i dźwięku komputera są liczone osobno. Stawki za minutę to 0,017 USD dla [GPT Live Transcribe](https://developers.openai.com/api/docs/models/gpt-live-transcribe), 0,0045 USD dla [GPT Transcribe](https://developers.openai.com/api/docs/models/gpt-transcribe) oraz średnio 0,0064 USD dla [Gemini Transcribe Live](https://aistudio.google.com/docs/pricing#gemini-transcribe-live-1). Lokalny Whisper kosztuje 0 USD w API.
 

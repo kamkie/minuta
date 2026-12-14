@@ -5,14 +5,14 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','style.css'].includes(name)){res.writeHead(404).end();return}
-  res.setHeader('Content-Type',({'index.html':'text/html','app.js':'text/javascript','preferences.js':'text/javascript','style.css':'text/css'})[name]+'; charset=utf-8');
+  if(!['index.html','app.js','preferences.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
 const browser=await chromium.launch({executablePath:process.env.MINUTA_TEST_BROWSER});
 try {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const page=await browser.newPage({viewport:{width:1100,height:820}});
+  const page=await browser.newPage({viewport:{width:1100,height:820},colorScheme:'dark'});
   const failures=[];
   page.on('pageerror',e=>failures.push(e.message));
   page.setDefaultTimeout(4500);
@@ -24,8 +24,9 @@ try {
       tasks:[{mode:'hint',model:'claude-haiku-5-5',usd:0.001,missing:0,calls:2,input:5000,cached:0,output:1000},
              {mode:'summary',model:'gemini-4-neon',usd:0.004,missing:0,calls:1,input:1000,cached:0,output:67}]};
     window.calls=[];
-    window.__TAURI__={core:{invoke:async (command,args)=>{
-      if(command!=='meter') window.calls.push(structuredClone({command,args}));
+    window.__TAURI__={core:{Channel:class {},invoke:async (command,args)=>{
+      const {onDelta,...plain}=args||{};
+      if(command!=='meter') window.calls.push(structuredClone({command,args:plain}));
       switch(command){
         case 'teams_test':
           if(args.action==='stop')return null;
@@ -52,14 +53,31 @@ try {
         case 'start':return id;
         case 'meter':return {costs,speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
           suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GitOps',confident:false}]};
+        case 'record_timing':{
+          const task=costs.tasks.find(t=>t.mode===args.mode);
+          if(!task)return;
+          const last=args.sample;
+          const t=task.timing??={count:0,auto:0,wait_ms:0,first_ms:0,total_ms:0,max_first_ms:0};
+          t.last=last;t.count++;t.auto+=Number(last.wait_ms!==null);
+          t.wait_ms+=last.wait_ms||0;t.first_ms+=last.first_ms;t.total_ms+=last.total_ms;
+          t.max_first_ms=Math.max(last.first_ms,t.max_first_ms);
+          return;
+        }
         case 'assist':
-          if(args.request.mode==='summary')return summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
+          if(args.request.mode==='summary'){
+            await new Promise(resolve=>setTimeout(resolve,240));
+            return summary='### Ustalenia\n- Wdrożenie w **piątek** po testach. <img src=x>';
+          }
           if(args.request.mode==='ask')return 'W piątek.';
+          await new Promise(resolve=>setTimeout(resolve,120));
+          onDelta.onmessage('Dopytaj');
+          if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
+          await new Promise(resolve=>setTimeout(resolve,140));
           return 'Dopytaj, kto podejmie decyzję o wycofaniu zmian.';
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
         case 'open_meeting':return {summary,transcript,costs};
-        case 'spending':return [{id,title:'Release plan',costs},{id:'20261101120000000',title:'Budżet',costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
+        case 'spending':return [{id,title:'Release plan',duration:15000,costs},{id:'20261101120000000',title:'Budżet',duration:45000,costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
       }
     }}};
@@ -147,6 +165,9 @@ try {
   await page.screenshot({path:'target/home.png'});
   await el('record').click();
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('Dopytaj'));
+  assert.equal(await el('hint').textContent(),'Dopytaj');
+  await page.evaluate(()=>window.finishHint());
+  await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('decyzję'));
   assert.match(await el('captions').innerText(),/deploy/);
   assert.match(await el('preview').innerText(),/rollback/);
   assert.match(await el('speaker').innerText(),/Ewa/);
@@ -157,10 +178,24 @@ try {
   await el('pause').click();
   await page.getByText('Wznów',{exact:true}).click();
   await el('editPrompts').click();
+  await el('hintTime').selectOption('5');
+  await el('summaryTime').selectOption('40');
   await el('hintPrompt').fill('Zapytaj o testy');
+  await el('question').fill('Kiedy?');
+  assert(await el('settingsPanel').isVisible());
+  assert(!await page.locator(':modal').count());
+  const width=await el('settingsPanel').evaluate(e=>e.offsetWidth);
+  await el('splitter').press('ArrowLeft');
+  assert.equal(await el('settingsPanel').evaluate(e=>e.offsetWidth),width+20);
+  const bounds=await el('splitter').boundingBox();
+  await page.mouse.move(bounds.x+3,bounds.y+50);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x+33,bounds.y+50);
+  await page.mouse.up();
+  assert(await el('settingsPanel').evaluate(e=>e.offsetWidth)<width);
+  await page.screenshot({path:'target/docked.png'});
   await close();
   await el('hintNow').click();
-  await el('question').fill('Kiedy?');
   await el('ask').click();
   await page.getByText('W piątek.',{exact:false}).first().waitFor();
   await page.waitForFunction(()=>document.querySelector('#summary').innerText.includes('Wdrożenie'),null,{timeout:13000});
@@ -189,13 +224,37 @@ try {
     assert.deepEqual(layout,{clear:true,transcript:true,summary:true,visible:true});
   }
   assert.match(await el('liveCost').innerText(),/0,0084 USD/);
+  assert.match(await el('liveCost').innerText(),/2,419 USD\/h/);
+  await el('hintStats').click();
+  assert.match(await el('costContent').innerText(),/Pierwszy tekst/);
+  assert.match(await el('costContent').innerText(),/Mikrofon · wysłano/);
+  assert.match(await el('costContent').innerText(),/Pomiary: 2/);
+  await el('pause').click();
+  await el('pause').click();
+  assert(await el('costPanel').isVisible());
+  await close();
   await el('liveCost').click();
   await page.getByText('Podpowiedzi × 2').waitFor();
   assert.match(await el('costContent').innerText(),/Tokeny wejścia 5000/);
   await page.screenshot({path:'target/costs.png'});
+  await page.setViewportSize({width:760,height:600});
+  await page.screenshot({path:'target/docked-compact.png'});
+  assert(await el('questionForm').evaluate(e=>e.getBoundingClientRect().bottom<=innerHeight));
+  for(const selector of ['main','#costPanel']){
+    assert(await page.locator(selector).evaluate(e=>e.scrollWidth<=e.clientWidth),selector);
+  }
+  await page.setViewportSize({width:1440,height:1000});
+  await page.screenshot({path:'target/metrics.png'});
+  await page.setViewportSize({width:1100,height:820});
   await close();
   const calls=await page.evaluate(()=>window.calls);
   const params=calls.find(c=>c.command==='start').args;
+  const samples=calls.filter(c=>c.command==='record_timing'&&c.args.mode==='hint').map(c=>c.args.sample);
+  assert.equal(samples[0].wait_ms,0);
+  assert(samples[0].first_ms<samples[0].total_ms);
+  assert.equal(samples[1].wait_ms,null);
+  const summarySample=calls.find(c=>c.command==='record_timing'&&c.args.mode==='summary').args.sample;
+  assert.equal(summarySample.first_ms,summarySample.total_ms);
   assert.deepEqual(params.ids,['default-mic','default-output','abc']);
   assert(calls.some(c=>c.command==='switch_audio'&&c.args.ids.includes('mic2')));
   assert(calls.some(c=>c.command==='vocabulary' && c.args.languages.includes('de') && c.args.keywords.includes('Kubernetes') && c.args.keywords.includes('GitOps')));
@@ -213,8 +272,10 @@ try {
   await el('brief').click();
   assert.match(await el('text').innerText(),/Wdrożenie/);
   assert.match(await el('savedCost').innerText(),/0,0084 USD/);
+  assert.match(await el('savedCost').innerText(),/2,016 USD\/h/);
   await el('spending').click();
   assert.match(await el('costContent').innerText(),/0,0168 USD/);
+  assert.match(await el('costContent').innerText(),/1,008 USD\/h/);
   assert.match(await el('costContent').innerText(),/Suma częściowa/);
   await el('period').selectOption('202612');
   assert.match(await el('costContent').innerText(),/0,0084 USD/);
@@ -227,6 +288,8 @@ try {
   await page.addInitScript(()=>window.breakGoogle=true);
   await page.reload();
   await el('languageQuick').click();
+  assert.equal(await el('hintTime').inputValue(),'5');
+  assert.equal(await el('summaryTime').inputValue(),'40');
   assert.match(await el('keywords').innerText(),/Kubernetes/);
   assert.match(await el('keywords').innerText(),/Terraform/);
   assert.match(await el('languages').innerText(),/niemiecki/);

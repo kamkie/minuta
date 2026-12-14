@@ -120,7 +120,7 @@ function appendSummary(parent,source){
 }
 function display(data, full=false) {
   doc = data;
-  renderBill($('savedCost'),data.costs);
+  renderBill($('savedCost'),data.costs,meetings.find(m=>m.id===active)?.duration);
   $('brief').classList.toggle('active', !full);
   $('full').classList.toggle('active', full);
   const text = $('text');
@@ -143,6 +143,7 @@ function display(data, full=false) {
   else add('p','Podsumowanie AI · Minuta.md');
 }
 async function fresh() {
+  if(billDetails)$('costPanel').close();
   active = null;
   $('date').textContent = dateFormat.format(new Date());
   $('studio').hidden = false; $('result').hidden = true;
@@ -155,7 +156,10 @@ async function fresh() {
 }
 
 let revision=0, transcript='', summary='', lastError='';
-const pending = new Map(), seen = {}, next = {}, failed = new Set();
+const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
+const waitingSince={}, started={}, lastFirst={};
+let elapsed=0, sessionStart=0;
+const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
 const preferences=['account','stt','delay','hintPrompt','summaryPrompt','hintTime','summaryTime','analysis','teams','langMode','termMode'];
 
 function settings() {
@@ -191,7 +195,7 @@ async function initialize(){
   await fresh();
 }
 
-function request(mode,question=''){
+function request(mode,question='',wait_ms=null){
   if(!$('analysis').checked)return;
   if (pending.has(mode)) return pending.get(mode);
   const target=mode==='ask'?'answer':mode;
@@ -200,20 +204,48 @@ function request(mode,question=''){
   const req={mode, account:$('account').value, model:$(mode==='summary'?'writer':'brain').value,
     prompt:mode==='ask'?'':$(mode+'Prompt').value,previous:summary,question};
   button.disabled=true;
-  $(target).classList.add('busy');
-  const work=invoke('assist',{id,request:req}).then(answer=>{
+  const box=$(target), previous=box.textContent;
+  const onDelta=new window.__TAURI__.core.Channel();
+  const prefix=mode==='ask'?question+'\n':'';
+  let partial='', first=null, finished=false;
+  box.classList.add('busy');
+  const start=started[mode]=performance.now();
+  const duration=()=>Math.round(performance.now()-start);
+  onDelta.onmessage=part=>{
+    if(finished || active!==id)return;
+    partial+=part;
+    if(!partial.trim())return;
+    if(first===null){
+      first=duration();
+      box.classList.remove('busy');
+      box.scrollTop=0;
+    }
+    box.textContent=prefix+partial;
+  };
+  const work=invoke('assist',{id,request:req,onDelta}).then(async answer=>{
+    finished=true;
     if (active!==id) return;
+    const total_ms=duration();
+    const first_ms=lastFirst[mode]=first??total_ms;
     if (mode==='summary') {
       summary=answer;
-      $(target).replaceChildren();
-      appendSummary($(target),answer);
-    } else $(target).textContent=mode==='ask'?question+'\n'+answer:answer;
+      box.replaceChildren();
+      appendSummary(box,answer);
+    } else box.textContent=prefix+answer;
+    if(first===null)box.scrollTop=0;
+    box.classList.remove('busy');
     failed.delete(mode);
+    try {
+      await invoke('record_timing',{id,mode,model:req.model,sample:{wait_ms,first_ms,total_ms}});
+    } catch(e){warn('Nie udało się zapisać czasu odpowiedzi. '+e);}
   }).catch(e=>{
+    finished=true;
+    if(first!==null && active===id)box.textContent=previous;
     failed.add(mode);
     if (active===id) warn(String(e)+' Po poprawieniu ustawień ponów ręcznie.');
   }).finally(()=>{
-    $(target).classList.remove('busy');
+    box.classList.remove('busy');
+    delete started[mode];
     button.disabled=false;
     pending.delete(mode);
   });
@@ -225,12 +257,21 @@ function update(mode,force=false){
     if(force) warn('Poczekaj na pierwszą pełną wypowiedź.');
     return;
   }
-  const now=Date.now(), seconds=Number($(mode+'Time').value);
+  const now=performance.now(), cadence=Number($(mode+'Time').value);
+  const next=lastStart[mode]==null?sessionStart+(mode==='hint'?0:10000):lastStart[mode]+cadence*1000;
+  const dirty=seen[mode]!==revision;
+  const automatic=cadence && !paused && !failed.has(mode) && dirty;
+  const stats=$(mode+'Stats');
+  if(started[mode]!=null)stats.textContent=seconds(Math.floor((now-started[mode])/100)*100)+'…';
+  else if(automatic && next>now)stats.textContent='Za '+Math.ceil((next-now)/1000)+' s';
+  else stats.textContent=lastFirst[mode]!=null?seconds(lastFirst[mode]):'Czasy';
   if(pending.has(mode)) return;
-  if(!force && (!seconds || paused || failed.has(mode) || seen[mode]===revision || now<next[mode])) return;
+  if(!force && (!automatic || now<next)) return;
+  const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
   seen[mode]=revision;
-  next[mode]=now+seconds*1000;
-  return request(mode);
+  lastStart[mode]=now;
+  waitingSince[mode]=null;
+  return request(mode,'',wait);
 }
 async function poll(){
   if (polling || locked || !recording) return;
@@ -239,7 +280,8 @@ async function poll(){
     const info=await invoke('meter',{revision});
     if(!info || !recording || locked) return;
     $('clock').textContent=clock(info.ms);
-    renderBill($('liveCost'),info.costs);
+    elapsed=info.ms;
+    renderBill($('liveCost'),info.costs,elapsed);
     const [a,b]=info.levels.map(Math.sqrt);
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
@@ -250,6 +292,7 @@ async function poll(){
     const scroll=$('scroll');
     const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<45;
     if(info.text!==null){
+      for(const mode of ['hint','summary'])waitingSince[mode]??=elapsed;
       revision=info.revision;
       transcript=info.text;
       $('captions').textContent=transcript;
@@ -262,6 +305,8 @@ async function poll(){
 }
 
 action('record',()=>serial(async()=>{
+  $('picker').close();
+  $('costPanel').close();
   const config=settings();
   $('record').textContent='Uruchamianie…';
   try {
@@ -272,9 +317,13 @@ action('record',()=>serial(async()=>{
   $('liveCost').hidden=true;
   transcript=summary=lastError='';
   failed.clear();
+  elapsed=0;
+  sessionStart=performance.now();
   for(const mode of ['hint','summary']){
     seen[mode]=0;
-    next[mode]=Date.now()+(mode==='hint'?0:10000);
+    lastStart[mode]=waitingSince[mode]=lastFirst[mode]=null;
+    $(mode+'Stats').textContent='Czasy';
+    $(mode+'Stats').disabled=true;
   }
   $('hint').textContent='Po pierwszej wypowiedzi pojawi się tu sugestia.';
   $('summary').textContent='Tutaj zbiorę decyzje, zadania i otwarte pytania.';
@@ -325,7 +374,7 @@ action('summaryNow',()=>update('summary',true));
 $('questionForm').onsubmit=e=>{
   e.preventDefault();
   const question=$('question').value.trim();
-  if(!question || locked || !recording) return;
+  if(!question || locked || !recording || pending.has('ask')) return;
   if(!transcript) return warn('Poczekaj na pierwszą pełną wypowiedź.');
   $('question').value='';
   request('ask',question);
@@ -337,7 +386,7 @@ function line(parent,tagName,text){
   parent.append(node);
   return node;
 }
-function billValues(box,costs){
+function billValues(box,costs,ms){
   const partial=costs.missing || costs.audio_usd==null;
   const unpriced=costs.missing && !costs.llm_usd;
   const total=(costs.audio_usd||0)+costs.llm_usd;
@@ -345,48 +394,83 @@ function billValues(box,costs){
   for(const [name,value] of [
     ['Transkrypcja',amount(costs.audio_usd)],
     ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
-    [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)]
+    [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)],
+    [partial?'Częściowo':'Średnio',ms>0 && (!partial || total)?(total*3600000/ms).toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:3})+' USD/h':'—']
   ]){
     const item=line(box,'span',name+' ');
     line(item,'b',value);
   }
 }
-let selectedBill, billDetails=false;
-function renderBill(target,costs){
+let selectedBill, billDuration, billDetails=false, billKey='';
+function renderBill(target,costs,ms){
   target.hidden=!costs;
-  if(!costs)return;
+  if(!costs){
+    if(billDetails)$('costPanel').close();
+    return;
+  }
+  if(target.id==='liveCost')$('hintStats').disabled=$('summaryStats').disabled=false;
   selectedBill=costs;
-  billValues(target,costs);
+  billDuration=ms;
+  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs]);
+  if(key===billKey)return;
+  billKey=key;
+  billValues(target,costs,ms);
   if($('costPanel').open && billDetails)showBill();
+}
+function showTiming(row,t){
+  if(!t?.count)return;
+  const table=line(row,'table','');
+  function cells(values,heading=false){
+    const tr=line(table,'tr','');
+    values.forEach((value,i)=>line(tr,i===0||heading?'th':'td',value));
+  }
+  cells(['','Czekanie','Pierwszy tekst','Całość'],true);
+  const sample=(name,wait,first,total)=>cells([name,wait==null?'—':seconds(wait),seconds(first),seconds(total)]);
+  sample('Ostatnia',t.last.wait_ms,t.last.first_ms,t.last.total_ms);
+  sample('Średnia',t.auto?t.wait_ms/t.auto:null,t.first_ms/t.count,t.total_ms/t.count);
+  line(row,'small','Pomiary: '+t.count+' · Najdłużej do pierwszego tekstu: '+seconds(t.max_first_ms));
 }
 function showBill(){
   const costs=selectedBill;
   const content=$('costContent');
   content.replaceChildren();
-  line(content,'h3','To spotkanie');
-  billValues(line(content,'div',''),costs);
-  line(content,'h3','Transkrypcja');
-  line(content,'strong',costs.speech);
-  const seconds=costs.audio_ms.map(ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s');
-  line(content,'p',costs.speech==='whisper'?'Przetwarzanie lokalne · 0 USD':'Wysłane audio · Mikrofon '+seconds[0]+' · Komputer '+seconds[1]);
+  line(content,'h3','To spotkanie · '+clock(billDuration||0)+' bez pauz');
+  billValues(line(content,'div',''),costs,billDuration);
   line(content,'h3','Analiza rozmowy');
+  line(content,'p','Czekanie liczę od pierwszej nowej wypowiedzi w transkrypcji do automatycznego wywołania. Czasy pierwszego tekstu i całej odpowiedzi liczę od wywołania.');
   if(!costs.tasks.length)line(content,'p','Brak odpowiedzi modelu.');
   const modes={hint:'Podpowiedzi',summary:'Podsumowania',ask:'Pytania'};
   for(const task of costs.tasks){
     const row=line(content,'section','');
+    row.dataset.mode=task.mode;
     const top=line(row,'div','');top.className='row';
     line(top,'strong',(modes[task.mode]||task.mode)+' × '+task.calls);
     line(top,'b',task.missing===task.calls?'brak wyceny':amount(task.usd));
     line(row,'small',task.model);
+    showTiming(row,task.timing);
     line(row,'p','Tokeny wejścia '+task.input+' (w tym z pamięci '+task.cached+') · wyjścia '+task.output);
+  }
+  line(content,'h3','Transkrypcja');
+  line(content,'strong',costs.speech);
+  if(costs.speech==='whisper')line(content,'p','Przetwarzanie lokalne · 0 USD');
+  else {
+    const lanes=line(content,'div','');lanes.className='lanes';
+    ['Mikrofon','Komputer'].forEach((source,i)=>line(line(lanes,'span',source+' · wysłano'),'b',seconds(costs.audio_ms[i])));
+    line(content,'p','Paski pokazują bieżący poziom sygnału. Czas wynika z liczby wysłanych próbek. '+(costs.speech.startsWith('gemini-')?
+      'Gemini otrzymuje także ciszę, więc oba czasy mogą być podobne.':'Minuta pomija dłuższą ciszę, zachowując krótki zapas przed i po dźwięku.'));
   }
   if(costs.missing)line(content,'p','Brak danych o zużyciu lub stawki dla '+costs.missing+' wywołań. Suma ich nie obejmuje.');
 }
-for(const id of ['liveCost','savedCost'])action(id,()=>{
+for(const id of ['liveCost','savedCost','hintStats','summaryStats'])action(id,()=>{
   billDetails=true;
   $('periodLabel').hidden=true;
   showBill();
-  $('costPanel').showModal();
+  openPanel('costPanel');
+  $('costPanel').scrollTop=0;
+  if(id.endsWith('Stats')){
+    const row=$('costContent').querySelector('[data-mode="'+id.slice(0,-5)+'"]');
+    row?.scrollIntoView({block:'nearest'});
+  }
 });
 action('spending',async()=>{
   const history=await invoke('spending');
@@ -407,18 +491,19 @@ action('spending',async()=>{
       total.llm_usd+=bill.llm_usd;
       total.missing+=bill.missing+Number(bill.audio_usd==null);
     }
-    if(reports.length)billValues(line(box,'div',''),total);
+    const duration=rows.reduce((sum,m)=>sum+(m.costs?m.duration:0),0);
+    if(reports.length)billValues(line(box,'div',''),total,duration);
     line(box,'p','Spotkania z wyceną: '+reports.length+' z '+rows.length+'. Starsze spotkania bez danych pomijam.');
     if(total.missing)line(box,'p','W sumie pominięto pozycje bez wyceny.');
-    for(const {title,id,costs} of rows){
+    for(const {title,id,costs,duration} of rows){
       const item=line(box,'section','');
       line(item,'strong',title);
       line(item,'small',stamp(id));
-      if(costs)billValues(line(item,'div',''),costs);
+      if(costs)billValues(line(item,'div',''),costs,duration);
       else line(item,'small','Brak danych o kosztach');
     }
   };
-  period.onchange();$('costPanel').showModal();
+  period.onchange();openPanel('costPanel');
 });
 
 const probeStates={
