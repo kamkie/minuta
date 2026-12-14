@@ -501,6 +501,7 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
 
 #[derive(serde::Deserialize)]
 struct Request {
+    request_id: Option<String>,
     account: String,
     model: String,
     mode: String,
@@ -600,8 +601,8 @@ async fn assist(
         {
             return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
         }
-        let index = questions.len();
-        questions.push(store::Question {
+        let entry = store::Question {
+            request_id: request.request_id,
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
             question: request.question.clone(),
@@ -611,7 +612,8 @@ async fn assist(
             reply_to: request.reply_to,
             in_note: false,
             question_in_note: false,
-        });
+        };
+        let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
         Some(index)
     } else if text.trim().is_empty() {

@@ -107,7 +107,7 @@ progress { margin:0; min-width:0; flex:1 }
 .running :is(main,#studio,#live)>* { flex-shrink:0 }
 .running #studio,.running #live { flex:1 0 auto }
 .panes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); gap:14px; flex:1 0 270px; min-height:270px; contain:size }
-.right { display:grid; grid-template-rows:minmax(76px,var(--hintSize,30fr)) 8px minmax(76px,var(--noteSize,70fr)); min-width:0; min-height:0 }
+.right { --minHint:128px; --minNote:80px; display:grid; grid-template-rows:minmax(var(--minHint),var(--hintSize,30fr)) 8px minmax(var(--minNote),var(--noteSize,70fr)); min-width:0; min-height:0 }
 .panes .pane { overflow:hidden }
 .panes .row { flex:none }
 #scroll,#hint,#summary { flex:1; min-height:0; overscroll-behavior:contain; scrollbar-width:thin }
@@ -146,7 +146,7 @@ progress { margin:0; min-width:0; flex:1 }
 :is(.reply,#summary,#hint,#text) :is(th,td) { text-align:left; border:1px solid var(--line); padding:5px }
 .pane { display:flex; flex-direction:column; padding:16px 18px; border:1px solid var(--line); border-radius:16px; background:white; min-width:0; min-height:0 }
 .accent { background:#dcfafa; border-color:#9ce8ed }
-.pane button { background:transparent; color:var(--accent); padding:3px 6px; font-size:12px; text-decoration:underline; text-underline-offset:3px }
+.pane button { background:var(--soft); color:var(--accent); padding:4px 7px; font-size:12px; border-radius:6px }
 #scroll,#hint,#summary { margin-top:10px; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; line-height:1.55 }
 #scroll { line-height:1.65 }
 .turns time,#preview small { display:inline-block; min-width:43px; font:12px Consolas,monospace; color:var(--muted); margin:0 6px 0 0 }
@@ -159,6 +159,8 @@ progress { margin:0; min-width:0; flex:1 }
 #follow { white-space:nowrap; margin-left:auto }
 .pane .row:has(#follow:not([hidden])) #speaker { display:none }
 #hint { font-weight:550; font-size:16px }
+#hint.placeholder { color:var(--muted); font-size:13px; font-weight:400 }
+#answer .retry { margin-top:8px; padding:6px 12px; background:var(--soft); color:var(--accent) }
 #liveComposer { flex:none; padding-top:7px }
 #questionForm { flex-direction:column; gap:9px; margin:0 }
 #questionBox,#askInstructions #askPrompt { border:1px solid var(--line); background:var(--field); border-radius:10px }
@@ -237,8 +239,9 @@ dialog input:not([type=checkbox]),dialog select { display:block; width:100%; mar
 dialog .row select { margin:0; width:auto; padding:7px; font-size:12px }
 dialog select:disabled { opacity:.63 }
 dialog .device { width:100%; justify-content:flex-start; text-align:left; overflow-wrap:anywhere; color:inherit; font-size:14px; font-weight:500; line-height:1.4; padding:10px; border-radius:9px }
-.device::after { content:""; width:6px; height:11px; margin:0 5px 3px auto; flex:none; transform:rotate(45deg); border:solid transparent; border-width:0 2px 2px 0 }
-.device[aria-pressed=true]::after { border-color:currentColor }
+.device::after { content:""; width:15px; height:15px; margin-left:auto; flex:none; border:1px solid var(--muted); border-radius:4px }
+.device[aria-pressed=true]::after { content:"✓"; text-align:center; font-weight:700; font-size:12px; line-height:15px; border-color:var(--primary); background:var(--primary); color:var(--cta) }
+#prompts .device { margin:6px 0 10px }
 .device + .device { margin-top:4px }
 #applyAudio { width:100%; margin-top:18px }
 #audioError,#apiHelp:not(:empty),#keyMessage { color:#b25e2d;font-weight:600 }
@@ -280,11 +283,17 @@ dialog .device { width:100%; justify-content:flex-start; text-align:left; overfl
 #choices { background:var(--field); border-radius:10px; max-height:165px; overflow:auto; padding:5px; border:1px solid var(--line); margin-top:-9px }
 #choices button { width:100%; text-align:left; justify-content:flex-start; background:none; color:inherit; font-weight:400; padding:7px 12px }
 #choices button[aria-selected=true],#choices button:hover { background:var(--soft);color:var(--accent) }
-#learning { display:flex; flex:none; align-items:center; gap:5px; margin:0 0 8px; color:var(--muted) }
-.pane #learning { margin:8px 0 0; padding-top:6px; border-top:1px solid var(--line) }
-#learning #suggestions { margin:0 }
-#learning .suggest { gap:4px }
-#learning .suggestLabel { font-size:12px; gap:2px 6px; font-weight:400 }
+#transcriptPane { container-type:inline-size }
+#learning { display:flex; flex:0 0 33px; align-items:center; gap:5px; margin-top:4px; padding-top:4px; border-top:1px solid var(--line); color:var(--muted) }
+#learning #suggestions { margin:0; min-width:0; flex:1 }
+#learning .suggest { gap:4px; flex-wrap:nowrap }
+#learning .suggestLabel { font-size:12px; gap:6px; font-weight:400; flex-wrap:nowrap; white-space:nowrap }
+#learning .undo { display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#learning .suggest button { flex:none }
+@container (max-width:400px) {
+  #learning .suggestLabel span { display:none }
+  #learning .suggest .addTerm { margin-left:auto }
+}
 #learning .suggestLabel strong { font-size:13px }
 #learning button { padding:5px 7px; font-size:12px; text-decoration:none; margin:0 }
 #learning .suggest button:last-child,#manageTerms { background:transparent; color:var(--muted); white-space:nowrap }
@@ -307,8 +316,11 @@ main:has(#result:not([hidden])) #alert { flex:none; max-height:12vh; overflow:au
 #saveTitle { min-width:0; flex:1; padding:10px; font-size:16px; font-weight:600; background:var(--field); border:1px solid var(--line); border-radius:8px; cursor:text }
 #titleStatus { margin:0 auto 0 0 }
 #titleForm button { padding:8px 11px; font-size:13px }
-#savedQA { padding-top:10px }
-#savedComposer { flex:none; max-height:calc(100% - 72px); overflow:auto; background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px }
+#savedQA { padding-top:10px; container-type:size }
+#savedComposer { display:flex; flex-direction:column; flex:none; max-height:calc(100% - 72px); background:var(--surface); padding:12px 16px 16px; border:1px solid var(--line); border-radius:14px }
+#savedComposer #questionForm { min-height:0 }
+#savedComposer #askInstructions { min-height:0; overflow:auto }
+#savedComposer #questionBox,#savedComposer #replyTo { flex:none }
 #savedAnswers { flex:1; margin-bottom:8px }
 #noQuestions { margin:0 0 8px; max-height:56px; overflow:auto }
 .resultActions { gap:8px; flex-wrap:wrap }
@@ -325,6 +337,16 @@ main:has(#result:not([hidden])) #alert { flex:none; max-height:12vh; overflow:au
 #savedAnswers .row small { margin:0 }
 #savedAnswers .row button { padding:5px 9px; font-size:12px; background:var(--soft) }
 #savedAnswers .parentQuestion { border-left:2px solid var(--accent); margin:0 0 12px; padding-left:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+@container (max-height:405px) {
+  #savedQA #savedComposer { padding:7px 9px; border-radius:10px }
+  #savedComposer .row b { display:none }
+  #savedComposer #qaModel { padding:2px; max-width:100%; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  #savedComposer #replyTo { padding:4px 6px; font-size:12px; margin-top:3px }
+  #savedComposer #questionForm { gap:6px; margin-top:4px }
+  #savedComposer #questionBox { padding:5px; gap:3px }
+  #savedComposer #question { min-height:26px; height:29px }
+  #savedComposer #askPrompt { margin-top:3px; height:40px; padding:6px 8px }
+}
 @container (max-width:740px) {
   #toggleMetrics span { display:none }
   .right .row { gap:3px }
@@ -354,10 +376,10 @@ progress::-webkit-progress-bar { background:var(--line);border-radius:8px }
 progress::-webkit-progress-value { background:linear-gradient(90deg,#2687ff,#14dccc);border-radius:8px }
 dialog #analysisSettings .modelChoice {
   display:flex; justify-content:space-between; width:100%; margin:6px 0 14px;
-  padding:10px 12px; color:inherit; font-weight:500; text-align:left;
+  padding:10px; color:inherit; font-size:13px; font-weight:400; text-align:left;
   background:var(--field); border:1px solid var(--line); border-radius:9px; overflow-wrap:anywhere;
 }
-.modelChoice::after { content:"⌄"; color:var(--accent); font-size:17px; line-height:1 }
+.modelChoice::after { content:""; flex:none; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg) }
 #picker { display:flex; flex-direction:column; padding-bottom:12px }
 #picker:not([open]) { display:none }
 #picker::backdrop { background:transparent; backdrop-filter:none }
@@ -403,7 +425,8 @@ dialog #analysisSettings .modelChoice {
 .bill[aria-expanded=true] { background:var(--soft) }
 .bill::after { content:"›"; color:var(--accent); font-weight:700 }
 .bill span b,#costContent span b { color:var(--accent); white-space:nowrap; font-size:13px }
-.bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
+.bill span:nth-child(3) b { color:inherit; font-weight:700 }
+.bill span:nth-child(3) { color:var(--accent) }
 .pane .row .stats { margin-left:auto; flex:none; width:61px; background:var(--soft); border-radius:6px; padding:4px 3px; text-decoration:none; font-variant-numeric:tabular-nums; white-space:nowrap }
 .pane .row .stats:hover { text-decoration:underline }
 #rail { order:3; z-index:4; flex:0 0 44px; display:flex; flex-direction:column; align-items:center; gap:5px; padding:12px 0; border-left:1px solid var(--line); background:var(--field) }
@@ -412,6 +435,7 @@ dialog #analysisSettings .modelChoice {
 #rail button[aria-expanded=true]::before { content:""; position:absolute; right:-3px; width:3px; height:22px; background:var(--accent); border-radius:3px }
 #rail button:is(:hover,:focus-visible)::after { content:attr(aria-label); position:absolute; right:calc(100% + 9px); top:50%; transform:translateY(-50%); background:var(--surface); color:var(--accent); font-size:12px; padding:7px 11px; border:1px solid var(--line); border-radius:7px; white-space:nowrap; box-shadow:0 4px 12px #0003; pointer-events:none }
 #rail hr { width:24px; border:0; border-top:1px solid var(--line) }
+#rail button[aria-expanded=true]:hover::after { display:none }
 .running #rail hr { margin-top:auto }
 body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { display:none }
 #splitter { order:1; display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
@@ -455,7 +479,7 @@ main { container-type:inline-size }
   #clock { font-size:18px }
   .bill { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px; text-align:left }
   .bill::after { display:none }
-  .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) minmax(0,2fr); gap:8px; min-height:310px; flex-basis:310px }
+  .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(122px,1fr) minmax(216px,2fr); gap:8px; min-height:340px; flex-basis:340px }
   .no-ai .panes { grid-template-rows:minmax(0,1fr) }
   .panes .pane { padding:8px 12px }
   #scroll,#hint,#summary { margin-top:5px }
@@ -485,7 +509,7 @@ main { container-type:inline-size }
   .top #date { display:none }
   .top { gap:0 }
   .top button svg { width:15px }
-  .right .row { flex-wrap:wrap }
+  .right .row { flex-wrap:nowrap }
 }
 #costContent table { margin-top:10px; font-size:12px; font-variant-numeric:tabular-nums; width:100%; text-align:right; border-spacing:0 }
 #costContent :is(th,td) { padding:5px clamp(2px,calc(8cqw - 25px),8px) }
@@ -509,10 +533,10 @@ main { container-type:inline-size }
   #result #savedCost { padding-block:6px }
   #result .tabs button { padding-block:8px }
   #savedComposer { padding:6px 10px }
-  @container (max-width:680px){
-    .panes { min-height:282px; flex-basis:282px }
-  }
   .running main { padding-block:6px }
+  .running .deck #signal { height:32px }
+  .running #learning { margin-top:2px; flex-basis:30px; padding-top:2px }
+  .running #liveCost { font-size:11px; column-gap:6px }
   .running .deck { padding-block:5px }
   .running .levels,.running .bill { margin-block:6px }
   .running .bill { padding-block:6px }
@@ -537,6 +561,9 @@ main { container-type:inline-size }
 @container (max-width:360px) {
   #questionForm button { padding-inline:6px; font-size:12px }
   #questionForm #ask { min-width:80px }
+  #files { font-size:0; gap:0 }
+  #questionForm #photo { padding:2px; gap:0 }
+  #questionForm #thumb { width:27px; height:21px }
 }
 
 /* Use the existing panel padding for the hit area. Keep text width stable on overflow. */
@@ -556,6 +583,50 @@ main { container-type:inline-size }
   .running .top #liveName { font-size:13px }
   .running .top #historyQA { font-size:11px; padding-inline:5px }
   .right .row h3 { font-size:10px; letter-spacing:.4px }
+}
+@container (max-width:440px){
+  .running .actions { gap:8px }
+  .running .deck #signal { display:none }
+  .running .deck { justify-content:space-between }
+  .running .deck .row { gap:10px }
+  .right .row .stats { width:52px; font-size:11px }
+  .right .row button:is(#hintNow,#summaryNow) { padding-left:7px }
+  .right .row .busy::before { left:-13px }
+}
+@container (max-width:345px){
+  .running .top #liveName,.running #state { font-size:0 }
+  .running .top #historyQA svg { display:block }
+  .running .top #historyQA { gap:0 }
+  .running .right .countdown { display:none }
+  .running .deck .actions button { padding:7px 6px }
+}
+@container (max-width:390px){
+  .running .top #historyQA[aria-expanded=true] span { display:none }
+  .running .top #historyQA[aria-expanded=true] svg { display:block }
+}
+@media (max-height:570px) {
+  #panels #qaPanel:has(#askInstructions:not([hidden])) { flex-basis:300px }
+  #panels #picker { flex-basis:260px }
+  .running .levels { margin-block:2px; font-size:11px }
+  .running .top { margin-bottom:4px }
+  .running .panes .pane { padding-block:5px }
+  .running .panes .right { --minHint:116px; --minNote:72px }
+  #result #titleForm { padding:4px; margin-block:2px; gap:2px }
+  #titleForm label { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
+  #titleForm button,#result #files,#result #resume { padding:4px 7px }
+  #result #titleForm #saveTitle { font-size:14px; padding:4px 7px }
+  #result .tabs { margin-top:1px }
+  #result .tabs button { padding-block:5px }
+  #result #savedCost,.running #liveCost { padding-block:4px; margin-block:3px; font-size:11px }
+  #result #savedCost b,.running #liveCost b { font-size:11px }
+  #savedQA { padding-top:4px }
+  #savedComposer { max-height:calc(100% - 48px) }
+  @container (max-width:680px) {
+    .panes { grid-template-rows:minmax(126px,1fr) minmax(196px,2fr); min-height:324px; flex-basis:324px }
+    .no-ai .panes { grid-template-rows:minmax(0,1fr) }
+    .bill span:nth-child(-n+2) { display:none }
+    .bill { gap:3px }
+  }
 }
 @supports selector(::-webkit-scrollbar) {
   :is(#scroll,#hint,#summary,#liveAnswers,#pickedLive,#savedAnswers,#panels,#catalog),#panels dialog { scrollbar-width:auto }

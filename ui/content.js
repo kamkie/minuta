@@ -137,9 +137,11 @@ function noteAction(card,item,index){
 }
 function finishLiveQuestion(box,index,question,answer){
   if(!Number.isInteger(index) || !recording || !box.isConnected)return;
-  const item={question,answer,in_note:false,question_in_note:false};
+  const item={...liveQuestions[index],question,answer};
   liveQuestions[index]=item;
+  box.parentElement.querySelector('footer')?.remove();
   noteAction(box.parentElement,item,index);
+  displaySelected($('pickedLive'),liveQuestions);
 }
 function archivedQuestions(){
   return !!active && !$('result').hidden && !$('savedQA').hidden;
@@ -181,6 +183,23 @@ function showQuestions(){
   renderQuestions(items,true);
   labels();
 }
+function failedQuestion(box,item,image,message){
+  box.replaceChildren();
+  line(box,'small',message?'Nie udało się uzyskać odpowiedzi. '+message.replace(/^Error: /,''):'Brak zapisanej odpowiedzi.');
+  const needsPhoto=item.image&&!image;
+  const again=button(needsPhoto?'Ponów ze zdjęciem':'Ponów',()=>{
+    if(locked || pending.has('ask'))return;
+    if(needsPhoto && !attachment){
+      warn('Dołącz zdjęcie w polu pytania, a potem kliknij „Ponów ze zdjęciem”.');
+      $('attach').click();
+      return;
+    }
+    sendQuestion(item.question,needsPhoto?attachment:image,{box,request_id:item.request_id,reply_to:item.reply_to,needsPhoto});
+  },'quiet retry');
+  again.title='Wyślij pytanie ponownie z bieżącym modelem i instrukcją';
+  box.append(again);
+  if(box.isConnected)scrollQuestions();
+}
 function renderQuestions(items,archived){
   const history=$('answer');
   history.replaceChildren();
@@ -203,7 +222,7 @@ function renderQuestions(items,archived){
     if(item.answer){
       appendSummary(response,item.answer);
     }
-    else line(response,'small','Brak zapisanej odpowiedzi.');
+    else failedQuestion(response,item,null);
     noteAction(card,item,index);
     history.append(card);
   }

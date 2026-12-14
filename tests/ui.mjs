@@ -90,6 +90,10 @@ try {
             return {text:summary,question_index:null,suggested_title:'Plan piątkowego wdrożenia'};
           }
           if(args.request.mode==='ask'){
+            if(window.failAsk){
+              window.failAsk=false;
+              throw Error('Brak dostępu do modelu.');
+            }
             const {question,model,after=false,reply_to=null,extra}=args.request;
             const save=async answer=>{
               const question_index=await window.saveTestQuestion({at:'2026-12-14T12:00:15+01:00',question,model,answer,after,reply_to,image:!!extra?.image});
@@ -268,10 +272,11 @@ try {
   const liveDivider=el('liveDivider');
   assert(await liveDivider.isHidden());
   assert(await el('hint').evaluate(e=>e.getBoundingClientRect().right<document.getElementById('summary').getBoundingClientRect().left));
-  assert(await page.locator('.accent #learning').isVisible());
+  assert(await page.locator('#transcriptPane #learning').isVisible());
+  const dictionaryY=(await el('learning').boundingBox()).y;
   await tool('hint').click();
   assert(await el('hint').isHidden() && await el('summary').isVisible());
-  await page.locator('#live > #learning').waitFor();
+  assert.equal((await el('learning').boundingBox()).y,dictionaryY);
   await tool('hint').click();
   await page.setViewportSize({width:1100,height:820});
   await liveDivider.waitFor();
@@ -329,7 +334,8 @@ try {
     const shortcut={prompts:'editPrompts',audio:'sound',QA:'historyQA',keys:'menuKeys'}[name];
     if(shortcut){
       assert.equal(await el(shortcut).getAttribute('aria-expanded'),'true');
-      assert(await el(shortcut).evaluate(e=>getComputedStyle(e).backgroundColor===getComputedStyle(document.getElementById('settings')).backgroundColor));
+      assert.equal(await el('settings').getAttribute('aria-expanded'),String(name!=='QA'));
+      assert(await el(shortcut).evaluate(e=>getComputedStyle(e).backgroundColor!=='rgba(0, 0, 0, 0)'));
     }
     if(name==='costs')assert.match(await el('costContent').innerText(),/To spotkanie/i);
     await railButton.click();
@@ -362,10 +368,12 @@ try {
   await page.setViewportSize({width:1100,height:820});
   await el('applyAudio').click();
   assert.equal(await el('sound').getAttribute('aria-expanded'),'false');
-  assert.match(await el('suggestions').innerText(),/Dodać do słownika/);
+  assert.match(await el('suggestions').textContent(),/Dodać do słownika/);
+  const scrollBefore=await el('scroll').boundingBox();
   await page.screenshot({path:'target/suggestion.png'});
   await el('suggestions').getByRole('button',{name:'Pomiń GUI'}).click();
   await el('suggestions').getByRole('button',{name:'Dodaj GitOps'}).click();
+  assert.deepEqual(await el('scroll').boundingBox(),scrollBefore);
   assert.doesNotMatch(await el('keywords').textContent(),/GUI/);
   await el('pause').click();
   await page.getByRole('button',{name:'Wznów',exact:true}).click();
@@ -705,6 +713,18 @@ try {
   assert(await page.evaluate(()=>window.calls.some(c=>c.command==='record_timing' && c.args.mode==='final' && c.args.model==='claude-opus-5-5')));
   assert.equal(title,'Plan piątkowego wdrożenia');
   assert.equal(await el('saveTitle').inputValue(),title);
+  assert.equal(await el('answer').textContent(),'');
+  await page.setViewportSize({width:760,height:600});
+  await el('questionsTab').click();
+  await el('savedAnswers').getByRole('button',{name:'Dopytaj'}).first().click();
+  await el('editAskPrompt').click();
+  await page.screenshot({path:'target/small-followup.png'});
+  assert(await el('ask').evaluate(b=>b.getBoundingClientRect().bottom<=innerHeight &&
+    b.getBoundingClientRect().bottom<=document.getElementById('savedComposer').getBoundingClientRect().bottom));
+  await el('editAskPrompt').click();
+  await el('replyTo').click();
+  await el('brief').click();
+  await page.setViewportSize({width:1100,height:820});
   assert.match(await el('list').innerText(),/Plan piątkowego wdrożenia/);
   await page.screenshot({path:'target/save-title.png'});
   const savedBar=()=>page.evaluate(()=>['.top','#savedCost','.tabs'].map(sel=>document.querySelector(sel).getBoundingClientRect().top));
@@ -747,7 +767,7 @@ try {
   assert.equal(await el('name').innerText(),title);
   await el('full').click();
   assert(await el('meetings').isVisible());
-  assert.equal(await el('answer').textContent(),'');
+  assert(await el('answer').isHidden());
   assert.match(await el('text').innerText(),/Friday/);
   assert.equal(await el('text').evaluate(e=>e.scrollTop),0);
   await el('text').evaluate(e=>renderTranscript(e,e.innerText.repeat(120)));
@@ -813,8 +833,14 @@ try {
   await el('editAskPrompt').click();
   await el('themeDark').click();
   await el('question').fill('Od której godziny?');
+  await page.evaluate(()=>window.failAsk=true);
   await el('ask').click();
+  await el('savedAnswers').getByRole('button',{name:'Ponów',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('#questionsTab').textContent.includes('3'));
+  const attempts=await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='ask').map(c=>c.args.request));
+  assert.equal(attempts.length,2);
+  assert(attempts[0].request_id && attempts[0].request_id===attempts[1].request_id);
+  assert.equal(attempts[1].reply_to,0);
   assert.equal(saved[2].reply_to,0);
   assert.equal(saved[2].model,'gpt-6.1-terra');
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='assist').args.request.prompt),'Odpowiedz w dwóch zdaniach.');
@@ -836,7 +862,7 @@ try {
   await el('savedCost').click();
   assert.equal(await el('savedCost').getAttribute('aria-expanded'),'true');
   assert.equal(await el('spending').getAttribute('aria-expanded'),'false');
-  assert.match(await el('costContent').innerText(),/Pytania po spotkaniu · 0,001 USD/);
+  assert.match(await el('costContent').innerText(),/Pytania po spotkaniu · 0,0010 USD/);
   await close();
   await el('question').fill('Nie wysyłaj do innego spotkania');
   await el('list').getByText('Archiwum',{exact:false}).first().click();
@@ -860,7 +886,7 @@ try {
   assert.match(await el('captions').innerText(),/Friday/);
   assert.equal(await page.locator('#answer section').count(),3);
   assert.equal(await page.evaluate(()=>window.calls.find(c=>c.command==='start').args.resume),'20261214120000999');
-  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='assist').length),1);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='assist').length),attempts.length);
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.equal(await el('saveTitle').inputValue(),'Release plan');
@@ -1021,6 +1047,37 @@ try {
   await close();
   await el('record').click();
   await page.waitForFunction(()=>revision>0);
+  await el('toggleMetrics').click();
+  await el('historyQA').click();
+  await page.setViewportSize({width:760,height:600});
+  await el('question').fill('Co jest na obrazku?');
+  await el('photoFile').setInputFiles({name:'plan.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
+  await el('photo').waitFor();
+  await page.evaluate(()=>window.failAsk=true);
+  await el('ask').click();
+  const retry=el('liveAnswers').getByRole('button',{name:'Ponów',exact:true});
+  await retry.waitFor();
+  await page.screenshot({path:'target/retry.png'});
+  await el('question').fill('Następne pytanie');
+  await retry.click();
+  await page.waitForFunction(()=>window.finishAsk!==undefined);
+  await page.evaluate(()=>window.finishAsk());
+  await el('answer').getByText('Termin',{exact:true}).waitFor();
+  assert.equal(await el('question').inputValue(),'Następne pytanie');
+  const images=await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='ask').map(c=>c.args.request));
+  assert.equal(images.length,2);
+  assert(images[0].extra.image.startsWith('/9j/'));
+  assert.deepEqual(images[0],images[1]);
+  assert.equal(await el('qaCount').textContent(),'1');
+  assert(await el('hint').evaluate(e=>e.clientHeight>=3*parseFloat(getComputedStyle(e).lineHeight)));
+  assert(await el('stop').evaluate(e=>e.getBoundingClientRect().right<=e.closest('.deck').getBoundingClientRect().right));
+  await page.setViewportSize({width:1100,height:820});
+  await el('toggleMeetings').click();
+  assert(await el('meetings').isVisible());
+  for(let i=0;i<8;i++)await el('splitter').press('ArrowLeft');
+  assert(await el('meetings').isHidden());
+  await el('splitter').dblclick();
+  assert(await el('meetings').isVisible());
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.deepEqual(await noteCalls(),['summary','final']);

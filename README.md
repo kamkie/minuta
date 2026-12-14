@@ -68,6 +68,8 @@ Domyślna podpowiedź proponuje gotową wypowiedź. Minuta przekazuje modelowi d
 
 ## Pytania i powrót do spotkania
 
+Jeśli model nie odpowie, kliknij **Ponów** przy pytaniu. Minuta ponownie użyje jego treści i aktualnych ustawień modelu. Po błędzie zdjęcie pozostaje w pamięci w bieżącym widoku. Po ponownym otwarciu historii dołącz je jeszcze raz i wybierz **Ponów ze zdjęciem**.
+
 Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Osobny przycisk **Dodaj pytanie do notatki** zapisuje samo pytanie w sekcji **Wybrane pytania**. Możesz wybrać obie opcje. Zdjęcie pozostaje poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. Usunięcie pytania lub odpowiedzi z notatki zachowuje je w historii. Te czynności działają lokalnie.
 
 Kliknij **Napisz pytanie** obok **Metryk**. W prawym panelu wpisz pytanie pod historią odpowiedzi. Enter wysyła pytanie, a Shift+Enter dodaje wiersz. **Prompt** otwiera instrukcję odpowiedzi zapamiętaną również do kolejnych spotkań. Schowanie panelu zachowuje szkic w bieżącym spotkaniu. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. Przy dwóch otwartych panelach **Tylko pytania** daje im całą wysokość kolumny, a **Oba panele** przywraca drugi panel.

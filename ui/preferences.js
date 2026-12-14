@@ -112,13 +112,15 @@ function syncDividers(){
 }
 function bindLiveDivider(){
   const bar=$('liveDivider'), column=bar.parentElement;
-  const initial=30, minHeight=76;
+  const initial=30;
   const saved=Number(localStorage.getItem('hintShare'));
   let share=saved>0 && saved<100?saved:initial;
   function bounds(){
     const height=column.clientHeight-bar.offsetHeight;
-    const min=height>0?Math.min(50,100*minHeight/height):0;
-    return {height,min,max:100-min};
+    const style=getComputedStyle(column);
+    const min=height>0?100*parseFloat(style.getPropertyValue('--minHint'))/height:0;
+    const max=height>0?100-100*parseFloat(style.getPropertyValue('--minNote'))/height:100;
+    return {height,min,max:Math.max(min,max)};
   }
   function render(){
     // Apply the stored split even before the first frame of a resumed meeting.
@@ -170,21 +172,15 @@ function bindLiveDivider(){
 function bindPanels(){
   bindLiveDivider();
   const panels=$('panels'), dock=$('dock');
-  const hintPane=$('hint').parentElement, learning=$('learning');
-  new ResizeObserver(()=>{
-    // Keep suggestions reachable when the hint is hidden or too short.
-    const inside=learning.parentElement===hintPane;
-    const fits=hintPane.clientHeight>=(inside?150:170) && hintPane.clientWidth>=320;
-    if(fits && !inside)hintPane.append(learning);
-    if(!fits && inside)$('liveCost').after(learning);
-  }).observe(hintPane);
   const tools=$('rail').querySelectorAll('[data-panel]');
+  const settingsVisible=()=>!panels.classList.contains('zoomQA') && !!panels.querySelector('dialog[open]:not(#qaPanel,#manualPanel)');
   function sync(){
     syncDividers();
     syncMeetings();
-    $('settings').setAttribute('aria-expanded',String(!dock.hidden));
+    $('settings').setAttribute('aria-expanded',String(!dock.hidden && settingsVisible()));
     const questions=!dock.hidden && $('qaPanel').open;
     $('historyQA').title=questions?'Schowaj pytania':'Napisz pytanie';
+    $('historyQA').setAttribute('aria-label',$('historyQA').title);
     $('historyQA').querySelector('span').textContent=$('historyQA').title;
     const pair=questions && !!panels.querySelector('dialog[open]:not(#qaPanel,#picker)');
     $('expandQA').hidden=!pair;
@@ -217,8 +213,11 @@ function bindPanels(){
   new MutationObserver(sync).observe($('periodLabel'),{attributes:true,attributeFilter:['hidden']});
   $('settings').setAttribute('aria-controls','dock');
   $('settings').onclick=()=>{
-    if(panels.classList.contains('zoomQA')){zoomQA(false);return;}
-    if(dock.hidden && !panels.querySelector('dialog[open]'))openPanel('modelsPanel');
+    if(panels.classList.contains('zoomQA')){
+      zoomQA(false);
+      if(settingsVisible())return;
+    }
+    if(!settingsVisible())openPanel('modelsPanel');
     else dock.hidden=!dock.hidden;
     if(dock.hidden)clearKeyFields();
   };
@@ -257,10 +256,12 @@ function bindPanels(){
   const bar=$('splitter');
   let preferred=Number(localStorage.getItem('panelWidth'));
   function resize(value){
-    const max=Math.max(326,Math.min(700,Math.floor(innerWidth*.46),innerWidth-430));
-    const width=Math.round(Math.min(max,Math.max(326,value||Math.min(460,innerWidth*.32))));
+    const min=Math.max(254,Math.min(326,innerWidth-390));
+    const max=Math.max(min,Math.min(700,Math.floor(innerWidth*.46),innerWidth-430));
+    const width=Math.round(Math.min(max,Math.max(min,value||Math.min(460,innerWidth*.32))));
     document.body.style.setProperty('--panel',width+'px');
-    bar.setAttribute('aria-valuemin',326);
+    syncMeetings();
+    bar.setAttribute('aria-valuemin',min);
     bar.setAttribute('aria-valuemax',max);
     bar.setAttribute('aria-valuenow',width);
     bar.setAttribute('aria-valuetext',width+' px');
@@ -317,7 +318,8 @@ function keyForms(){
     heading.textContent=names[p]+' · '+(state||'brak klucza');
     const field=document.createElement('input');
     field.type='password'; field.autocomplete='new-password';
-    field.placeholder=keyNames[i]+'_'+profile.toUpperCase();
+    field.placeholder='Wklej klucz '+names[p];
+    field.title=keyNames[i]+'_'+profile.toUpperCase();
     field.setAttribute('aria-label','Klucz '+names[p]);
     const submit=button('Zapisz',null);submit.type='submit';
     const change=async cmd=>{
@@ -342,12 +344,13 @@ const modelIds=Object.values(modelFields);
 const activeModels=()=>modelIds.filter(id=>id!=='finalModel'||isOn('finalSummary')).map(id=>$(id).value.trim());
 function needs(){
   const stt=$('stt').value;
+  const profile=$('account').value;
+  if(profile && isOn('analysis') && !configured(profile).length)return 'Brak klucza API.';
   const models=[stt];
   if(isOn('analysis')) models.push(...activeModels());
   if(models.includes(''))return !$('account').value?'Wybierz konto API.':catalogBusy()?'Pobieranie modeli…':'Wybierz modele analizy.';
   const cloud=[...new Set(models.map(provider).filter(p=>p!=='whisper'))];
   if(stt==='whisper' && !keys.whisper)return 'Brak plików Whisper. Uruchom whisper.ps1.';
-  const profile=$('account').value;
   if(cloud.length && !profile)return 'Wybierz konto API.';
   const missing=cloud.filter(p=>!keys[profile]?.[providers.indexOf(p)]);
   return missing.length?'Brak klucza API · '+missing.map(p=>names[p]).join(', '):'';
@@ -367,9 +370,10 @@ function renderSettings(){
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
   $('polishContext').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
   $('analysisSettings').hidden=!ai && !archivedQuestions();
-  $('apiHelp').textContent=needs();
-  $('configure').hidden=!needs();
-  $('configure').textContent=needs()+' Otwórz ustawienia';
+  const reason=needs();
+  $('apiHelp').textContent=reason;
+  $('configure').hidden=!reason;
+  $('configure').textContent=reason.startsWith('Brak klucza API')?'Ustaw klucz API':reason+' Otwórz ustawienia';
   const analysisNames=new Intl.ListFormat('pl').format([...new Set(activeModels().filter(Boolean).map(id=>names[provider(id)]))]);
   $('notice').textContent=(offline?'Whisper przetwarza audio lokalnie. ':'Dźwięk trafia do '+names[provider(model)]+'. ')+
     (ai && analysisNames?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
@@ -510,8 +514,9 @@ function renderSuggestions(){
     for(const {kind,value} of candidates.slice(0,limit)){
       const item=document.createElement('span');item.className='suggest';
       const name=tag(kind,value);
-      const label=line(item,'span',kind==='language'?'Dodać język?':'Dodać do słownika?');
+      const label=line(item,'span','');
       label.className='suggestLabel';
+      line(label,'span',kind==='language'?'Dodać język?':'Dodać do słownika?');
       line(label,'strong',name).title=name;
       const add=button('Dodaj',()=>{
         if(addEntry(kind,value)){
@@ -526,8 +531,7 @@ function renderSuggestions(){
       box.append(item);
     }
   }
-  $('manageTerms').textContent=candidates.length>1?'Więcej ('+(candidates.length-1)+') ›':'Słownik ›';
-  $('learning').hidden=!$('suggestions').childElementCount;
+  $('manageTerms').textContent=candidates.length>1?'Słownik (+'+(candidates.length-1)+') ›':'Słownik ›';
 }
 function resetDiscovery(){
   ignored.clear();activeSuggestions=[];lastAdded=[];renderSuggestions();
@@ -567,7 +571,7 @@ function bindPreferences(){
   };
   document.querySelectorAll('[data-close]').forEach(btn=>btn.onclick=()=>closePanel(btn.closest('dialog')));
   $('diagnostics').onclick=e=>{if(e.target===$('diagnostics')&&e.clientX<$('diagnostics').getBoundingClientRect().left)$('diagnostics').close();};
-  $('configure').onclick=()=>openPanel('modelsPanel');
+  $('configure').onclick=()=>openPanel(needs().startsWith('Brak klucza API')?'keysPanel':'modelsPanel');
   $('toKeys').onclick=()=>openPanel('keysPanel');
   $('polishContext').addEventListener('click',vocabularyChanged);
   $('keyAccount').onchange=keyForms;
@@ -751,14 +755,16 @@ function bindModelPicker(){
     }
     const status=$('catalogStatus');
     status.classList.toggle('error',errors.length>0);
-    status.textContent=!services.length?'Wybierz konto i ustaw klucz API.':
+    status.textContent=!services.length?(profile?'Ustaw klucz API dla tego konta.':'Wybierz konto API.'):
       [busy?'Pobieranie w tle…':'Modele z API · '+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
     refresh.disabled=busy||!services.length;
     if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
       const custom=button('Użyj własnego ID · '+query,()=>choose(query),'modelOption manual');
       list.append(custom);
     }
-    if(!results && !list.childElementCount){
+    if(!services.length && profile){
+      list.append(button('Ustaw klucz API',()=>{dialog.close();openPanel('keysPanel');}));
+    }else if(!results && !list.childElementCount){
       const msg=document.createElement('p');msg.className='empty';
       msg.textContent=busy?'Czekam na listę modeli…':!profile?'Wybierz profil w ustawieniach modeli.':'Brak pasujących modeli. Możesz wpisać własny identyfikator.';
       list.append(msg);

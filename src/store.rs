@@ -91,6 +91,8 @@ pub fn list(root: &Path) -> Result<Vec<Meeting>> {
 
 #[derive(Serialize, Deserialize)]
 pub struct Question {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub at: String,
     pub model: String,
     pub question: String,
@@ -106,8 +108,18 @@ pub struct Question {
 
 pub fn questions(dir: &Path) -> Result<Vec<Question>> {
     match fs::read(dir.join("questions.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| "Nie można odczytać historii pytań z pliku questions.json.".to_owned()),
+        Ok(bytes) => {
+            let mut entries: Vec<Question> = serde_json::from_slice(&bytes).map_err(|_| {
+                "Nie można odczytać historii pytań z pliku questions.json.".to_owned()
+            })?;
+            // Legacy history is append-only, so the existing reply index is stable.
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if entry.answer.is_none() && entry.request_id.is_none() {
+                    entry.request_id = Some(format!("legacy-{index}"));
+                }
+            }
+            Ok(entries)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(message(e)),
     }
@@ -118,6 +130,29 @@ pub fn save_questions(dir: &Path, entries: &[Question]) -> Result<()> {
         &dir.join("questions.json"),
         serde_json::to_vec_pretty(entries).map_err(|e| e.to_string())?,
     )
+}
+
+// A failed request may already have reserved a row before the provider returned.
+pub fn reserve_question(entries: &mut Vec<Question>, question: Question) -> Result<usize> {
+    if let Some(id) = &question.request_id
+        && let Some(index) = entries
+            .iter()
+            .position(|q| q.request_id.as_ref() == Some(id))
+    {
+        let entry = &mut entries[index];
+        if entry.answer.is_some()
+            || entry.question != question.question
+            || entry.reply_to != question.reply_to
+            || entry.image != question.image
+        {
+            return Err("Pytanie ma już odpowiedź lub uległo zmianie.".into());
+        }
+        entry.model = question.model;
+        entry.after = question.after;
+        return Ok(index);
+    }
+    entries.push(question);
+    Ok(entries.len() - 1)
 }
 
 // Keep the full history on disk and send a bounded excerpt for follow-ups.
@@ -415,6 +450,33 @@ mod tests {
     }
 
     #[test]
+    fn retry_reuses_unanswered_question_and_preserves_selection() {
+        let question = || Question {
+            request_id: Some("retry".into()),
+            at: "2026-12-14T20:01:00+01:00".into(),
+            model: "test".into(),
+            question: "Kiedy?".into(),
+            answer: None,
+            image: true,
+            after: false,
+            reply_to: None,
+            in_note: false,
+            question_in_note: false,
+        };
+        let mut entries = vec![];
+        assert_eq!(reserve_question(&mut entries, question()).unwrap(), 0);
+        entries[0].question_in_note = true;
+        let mut retry = question();
+        retry.model = "other".into();
+        assert_eq!(reserve_question(&mut entries, retry).unwrap(), 0);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].question_in_note);
+        assert_eq!(entries[0].model, "other");
+        entries[0].answer = Some("Dziś".into());
+        assert!(reserve_question(&mut entries, question()).is_err());
+    }
+
+    #[test]
     fn saved_questions_survive_reopening_and_context_stays_with_its_meeting() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("_scratch")
@@ -428,6 +490,7 @@ mod tests {
         let mut entries = Vec::new();
         for i in 0..10 {
             entries.push(Question {
+                request_id: None,
                 at: "2026-12-14T20:01:00+01:00".into(),
                 model: "test".into(),
                 question: format!("Pytanie {i}"),
@@ -450,6 +513,10 @@ mod tests {
         assert_eq!(recent[5]["answer"], "Odpowiedź 9");
         assert_eq!(question_context(&saved, Some(0)).unwrap().len(), 1);
         saved[9].answer = None;
+        save_questions(&a, &saved).unwrap();
+        let reopened = questions(&a).unwrap();
+        assert_eq!(reopened[9].request_id.as_deref(), Some("legacy-9"));
+        assert!(reopened[8].request_id.is_none());
         assert!(question_context(&saved, Some(9)).is_err());
         saved[8].answer = Some("ę".repeat(20000));
         assert_eq!(
