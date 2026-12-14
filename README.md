@@ -5,10 +5,12 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 ## Pierwsze spotkanie
 
 1. Otwórz plik EXE z folderu `dist`. Po aktualizacji zamknij poprzednią wersję. Minuta działa w jednej instancji.
-2. W **Modele i konto** wybierz profil, model transkrypcji i modele analizy. Przełącznik obok ustawień zmienia motyw.
+2. W **Modele i konto** wybierz profil, model transkrypcji i modele analizy. Ikony słońca i księżyca obok ustawień zmieniają motyw.
 3. W **Dźwięk** wybierz mikrofony i wyjścia, na których słychać rozmówców. Przycisk **Zastosuj** przełącza zestaw również w trakcie spotkania. WASAPI przechwytuje wszystkie aplikacje grające na wybranych wyjściach. Domyślne urządzenie wybrane też z nazwy liczy się w miksie raz. Użycie słuchawek ogranicza echo.
 4. W **Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
-5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. **Zapytaj o rozmowę** otwiera panel pytań.
+5. Poinformuj uczestników o nagraniu. Wybierz **Rozpocznij nagrywanie**. Przyciski **Podpowiedz** i **Odśwież** inicjują analizę ostatnich pełnych wypowiedzi. **Napisz pytanie** otwiera panel pytań.
+
+Między podpowiedzią a notatką na żywo znajduje się uchwyt. Przeciągnij go albo użyj strzałek w górę i w dół po wybraniu go klawiszem Tab. Minuta zapamiętuje podział. Dwuklik przywraca 30% wysokości dla podpowiedzi i 70% dla notatki. W niskim oknie oba panele zachowują minimalną wysokość.
 
 Po rozpoczęciu nagrania lista spotkań po lewej się zwija. Po prawej możesz mieć otwarte dwa panele. Ponowne kliknięcie ikony zamyka panel. **Ustawienia** chowają i przywracają zestaw paneli. Jeśli po jego schowaniu klikniesz ikonę narzędzia, otworzy się tylko wybrany panel. Ikona wykresu pokazuje koszty bieżącego lub wybranego spotkania, a **Koszty API** po lewej otwierają zestawienie zbiorcze.
 
@@ -50,7 +52,7 @@ Pionowy pasek ikon po prawej otwiera panele obok rozmowy. Ponowne kliknięcie ik
 
 Podczas nagrywania ikona ołówka otwiera **Moje notatki**. Ikony żarówki i listy zmieniają widoczność podpowiedzi i ustaleń. Częstotliwość analizy wybierasz w **Promptach**, w tym tryb **Na żądanie**.
 
-Przeciągnij granicę między panelami, aby zmienić ich wysokość. Dwuklik wyrównuje podział. Lewa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
+Przeciągnij granicę między dwoma narzędziami w prawej kolumnie, aby zmienić ich wysokość. Dwuklik wyrównuje podział narzędzi. Lewa krawędź kolumny zmienia jej szerokość, którą Minuta pamięta między uruchomieniami. Dwuklik przywraca szerokość domyślną. Możesz też wybrać granicę klawiszem Tab i użyć strzałek.
 
 W **Prompty** zmienisz instrukcje i częstotliwość podczas rozmowy. Automatyczna analiza czeka na nowe wypowiedzi. Domyślne odstępy między początkami wywołań to 15 sekund dla podpowiedzi i 45 sekund dla podsumowania. Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wypowiedziach zwiększa liczbę wywołań. Przycisk **Podpowiedz** omija odliczanie. Dla OpenAI Minuta pokazuje [kolejne fragmenty odpowiedzi](https://developers.openai.com/api/docs/guides/streaming-responses) na pytania i podpowiedzi. Przy podpowiedziach [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) korzysta z ustawienia `reasoning.effort=none`.
 
@@ -62,7 +64,7 @@ Domyślna podpowiedź proponuje gotową wypowiedź. Minuta przekazuje modelowi d
 
 Pod gotową odpowiedzią kliknij **Dodaj do notatki**. Treść odpowiedzi trafi do sekcji **Wybrane odpowiedzi** w aplikacji i w `Minuta.md`. Osobny przycisk **Dodaj pytanie do notatki** zapisuje samo pytanie w sekcji **Wybrane pytania**. Możesz wybrać obie opcje. Zdjęcie pozostaje poza notatką. Podczas rozmowy wybór zobaczysz w **Moich notatkach**. Później możesz go zmienić w zakładce **Pytania**. Usunięcie pytania lub odpowiedzi z notatki zachowuje je w historii. Te czynności działają lokalnie.
 
-Kliknij **Zapytaj o rozmowę** obok **Metryk**. W prawym panelu wpisz pytanie pod historią odpowiedzi. Enter wysyła pytanie, a Shift+Enter dodaje wiersz. **Prompt** otwiera instrukcję odpowiedzi zapamiętaną również do kolejnych spotkań. Schowanie panelu zachowuje szkic w bieżącym spotkaniu. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. Przy dwóch otwartych panelach **Tylko pytania** daje im całą wysokość kolumny, a **Oba panele** przywraca drugi panel.
+Kliknij **Napisz pytanie** obok **Metryk**. W prawym panelu wpisz pytanie pod historią odpowiedzi. Enter wysyła pytanie, a Shift+Enter dodaje wiersz. **Prompt** otwiera instrukcję odpowiedzi zapamiętaną również do kolejnych spotkań. Schowanie panelu zachowuje szkic w bieżącym spotkaniu. Możesz dodać jeden obraz JPEG, PNG lub WebP przyciskiem, przeciągnąć plik na formularz albo wkleić obraz do pola pytania. Kliknij miniaturę, aby usunąć załącznik. Odpowiedzi pojawiają się w kolejności rozmowy, najnowsza na dole. Przy dwóch otwartych panelach **Tylko pytania** daje im całą wysokość kolumny, a **Oba panele** przywraca drugi panel.
 
 Po kliknięciu **Zakończ** Minuta zapisuje spotkanie i pokazuje edytowalny tytuł. Jeśli przed nagraniem pole pozostało puste, aplikacja wykorzystuje tytuł z podsumowania. Tytuł powstaje razem z podsumowaniem, bez osobnego wywołania API. Gdy model nie poda tytułu, zostaje data i godzina. Własny tytuł oraz nazwa wznowionego spotkania mają pierwszeństwo. **Zapisz** aktualizuje listę spotkań i nagłówek `Minuta.md`. Później możesz kliknąć ołówek przy tytule w historii.
 

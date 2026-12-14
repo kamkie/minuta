@@ -20,6 +20,7 @@ function button(title,fn,cls=''){
   b.type='button'; b.className=cls; b.textContent=title; b.onclick=fn;
   return b;
 }
+const isOn=id=>$(id).ariaPressed==='true';
 const panelHistory=[];
 function rememberPanel(panel){
   if(panel.id==='picker')rememberPanel($('modelsPanel'));
@@ -57,9 +58,6 @@ function hideIfVisible(id){
   if(!$(id).open || !$(id).offsetHeight)return false;
   closePanel($(id));
   return true;
-}
-function togglePanel(id){
-  if(!hideIfVisible(id))openPanel(id);
 }
 function clearKeyFields(){
   $('keyForms').querySelectorAll('input').forEach(input=>input.value='');
@@ -110,7 +108,65 @@ function syncDividers(){
     .filter(p=>p.id!=='modelsPanel'||!$('picker').open);
   for(let i=1;i<open.length;i++)open[i].before(divider(open[i-1],open[i]));
 }
+function bindLiveDivider(){
+  const bar=$('liveDivider'), column=bar.parentElement;
+  const initial=30, minHeight=76;
+  const saved=Number(localStorage.getItem('hintShare'));
+  let share=saved>0 && saved<100?saved:initial;
+  function bounds(){
+    const height=column.clientHeight-bar.offsetHeight;
+    const min=height>0?Math.min(50,100*minHeight/height):0;
+    return {height,min,max:100-min};
+  }
+  function render(){
+    // Apply the stored split even before the first frame of a resumed meeting.
+    column.style.setProperty('--hintSize',share+'fr');
+    column.style.setProperty('--noteSize',(100-share)+'fr');
+    const {height,min,max}=bounds();
+    if(height<=0 || !bar.offsetHeight)return;
+    const value=Math.min(max,Math.max(min,share));
+    bar.ariaValueMin=String(Math.round(min));
+    bar.ariaValueMax=String(Math.round(max));
+    bar.ariaValueNow=String(Math.round(value));
+    bar.ariaValueText='Podpowiedź '+Math.round(value)+'%, notatka '+Math.round(100-value)+'%';
+  }
+  function set(value){
+    share=value;
+    render();
+    localStorage.setItem('hintShare',String(share));
+  }
+  let offset=0;
+  bar.onpointerdown=e=>{
+    if(e.button!==0)return;
+    offset=e.clientY-bar.getBoundingClientRect().top;
+    bar.setPointerCapture(e.pointerId);
+  };
+  bar.onpointermove=e=>{
+    if(!bar.hasPointerCapture(e.pointerId))return;
+    const {height,min,max}=bounds();
+    if(height>0){
+      const value=100*(e.clientY-column.getBoundingClientRect().top-offset)/height;
+      share=Math.min(max,Math.max(min,value));
+      render();
+    }
+  };
+  bar.onlostpointercapture=()=>set(share);
+  bar.ondblclick=()=>set(initial);
+  bar.onkeydown=e=>{
+    const {min,max}=bounds();
+    const current=Math.min(max,Math.max(min,share));
+    const change={ArrowUp:current-5,ArrowDown:current+5,Home:min,End:max}[e.key];
+    if(change===undefined)return;
+    e.preventDefault();
+    set(Math.min(max,Math.max(min,change)));
+  };
+  const observer=new ResizeObserver(render);
+  observer.observe(column);
+  observer.observe(bar);
+  render();
+}
 function bindPanels(){
+  bindLiveDivider();
   const panels=$('panels'), dock=$('dock');
   const hintPane=$('hint').parentElement, learning=$('learning');
   new ResizeObserver(()=>{
@@ -126,8 +182,7 @@ function bindPanels(){
     syncMeetings();
     $('settings').setAttribute('aria-expanded',String(!dock.hidden));
     const questions=!dock.hidden && $('qaPanel').open;
-    $('historyQA').setAttribute('aria-expanded',String(questions));
-    $('historyQA').title=questions?'Schowaj pytania':'Zapytaj o rozmowę';
+    $('historyQA').title=questions?'Schowaj pytania':'Napisz pytanie';
     $('historyQA').querySelector('span').textContent=$('historyQA').title;
     const pair=questions && !!panels.querySelector('dialog[open]:not(#qaPanel,#picker)');
     $('expandQA').hidden=!pair;
@@ -136,12 +191,28 @@ function bindPanels(){
       tool.setAttribute('aria-expanded',String(!dock.hidden && $(tool.dataset.panel).open &&
         (!panels.classList.contains('zoomQA') || tool.dataset.panel==='qaPanel')));
     }
-    $('menuKeys').setAttribute('aria-expanded',$('toolKeys').getAttribute('aria-expanded'));
+    for(const [shortcut,tool] of shortcuts){
+      shortcut.setAttribute('aria-expanded',tool.getAttribute('aria-expanded'));
+    }
+    const costsOpen=$('toolCosts').ariaExpanded==='true';
+    $('spending').ariaExpanded=String(costsOpen && !billDetails);
+    $('liveCost').ariaExpanded=String(costsOpen && billDetails && recording);
+    $('savedCost').ariaExpanded=String(costsOpen && billDetails && !recording);
   }
+  const shortcuts=Object.entries({
+    historyQA:'toolQA', editPrompts:'toolPrompts', sound:'toolAudio', menuKeys:'toolKeys',
+    sourceQuick:'toolAudio', modelQuick:'toolModels', languageQuick:'toolTerms', manageTerms:'toolTerms'
+  }).map(([alias,id])=>{
+    const entry=$(alias),tool=$(id);
+    entry.setAttribute('aria-controls',tool.dataset.panel);
+    entry.onclick=()=>tool.click();
+    return [entry,tool];
+  });
   const changes=new MutationObserver(sync);
   changes.observe(panels,{attributes:true,attributeFilter:['open'],subtree:true});
   new MutationObserver(sync).observe(panels,{attributes:true,attributeFilter:['class']});
   new MutationObserver(sync).observe(dock,{attributes:true,attributeFilter:['hidden']});
+  new MutationObserver(sync).observe($('periodLabel'),{attributes:true,attributeFilter:['hidden']});
   $('settings').setAttribute('aria-controls','dock');
   $('settings').onclick=()=>{
     if(panels.classList.contains('zoomQA')){zoomQA(false);return;}
@@ -267,7 +338,7 @@ function keyForms(){
 function needs(){
   const stt=$('stt').value;
   const models=[stt];
-  if($('analysis').checked) models.push($('brain').value.trim(),$('writer').value.trim());
+  if(isOn('analysis')) models.push($('brain').value.trim(),$('writer').value.trim());
   if(models.includes(''))return !$('account').value?'Wybierz konto API.':catalogBusy()?'Pobieranie modeli…':'Wybierz modele analizy.';
   const cloud=[...new Set(models.map(provider).filter(p=>p!=='whisper'))];
   if(stt==='whisper' && !keys.whisper)return 'Brak plików Whisper. Uruchom whisper.ps1.';
@@ -281,7 +352,7 @@ function renderSettings(){
     const model=$(id).value;
     $(id).textContent=model?names[provider(model)]+' · '+model:'Wybierz model';
   }
-  const model=$('stt').value, offline=model==='whisper', ai=$('analysis').checked;
+  const model=$('stt').value, offline=model==='whisper', ai=isOn('analysis');
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
@@ -289,7 +360,7 @@ function renderSettings(){
   $('delayHelp').hidden=model!=='gpt-live-transcribe';
   $('contextLabel').hidden=model.startsWith('gemini-');
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
-  $('polishOption').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
+  $('polishContext').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
   $('analysisSettings').hidden=!ai && !archivedQuestions();
   $('apiHelp').textContent=needs();
   $('configure').hidden=!needs();
@@ -311,11 +382,10 @@ async function enumerate(){
     const box=$(id);box.replaceChildren();
     for(const [key,name,input] of devices){
       if(input!==mic)continue;
-      const line=document.createElement('label');
-      line.className='device';
-      const check=document.createElement('input');check.type='checkbox';check.value=key;
-      check.checked=selected.includes(key);
-      line.append(check,document.createTextNode(name));box.append(line);
+      const choice=button(name,()=>{choice.ariaPressed=String(choice.ariaPressed!=='true');},'quiet device');
+      choice.value=key;
+      choice.ariaPressed=String(selected.includes(key));
+      box.append(choice);
     }
   }
   $('audioError').textContent=selected.some(id=>!devices.some(d=>d[0]===id))?'Urządzenie odłączone. Wybierz dostępne źródła.':'';
@@ -326,7 +396,7 @@ async function openAudio(){
   openPanel('audioPanel');
 }
 async function applyAudio(){
-  const ids=Array.from(document.querySelectorAll('#audioPanel input:checked'),el=>el.value);
+  const ids=Array.from(document.querySelectorAll('#audioPanel .device[aria-pressed=true]'),el=>el.value);
   if(!ids.length){$('audioError').textContent='Wybierz przynajmniej jedno urządzenie.';return;}
   $('applyAudio').disabled=true;
   try {
@@ -349,7 +419,7 @@ function vocabularyChanged(){
   if(recording){
     const id=active;
     saveTimer=setTimeout(()=>{
-      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:dict.term,polishContext:$('polishContext').checked}).catch(warn);
+      if(recording && id===active)invoke('vocabulary',{id,languages:dict.language,keywords:dict.term,polishContext:isOn('polishContext')}).catch(warn);
     },350);
   }
 }
@@ -463,21 +533,12 @@ function bindPreferences(){
   document.querySelectorAll('[data-close]').forEach(btn=>btn.onclick=()=>closePanel(btn.closest('dialog')));
   $('diagnostics').onclick=e=>{if(e.target===$('diagnostics')&&e.clientX<$('diagnostics').getBoundingClientRect().left)$('diagnostics').close();};
   $('configure').onclick=()=>openPanel('modelsPanel');
-  $('modelQuick').onclick=()=>togglePanel('modelsPanel');
-  $('languageQuick').onclick=$('manageTerms').onclick=()=>togglePanel('termsPanel');
-  $('editPrompts').onclick=()=>togglePanel('promptsPanel');
   $('toKeys').onclick=()=>openPanel('keysPanel');
-  $('menuKeys').onclick=()=>$('toolKeys').click();
-  $('polishContext').onchange=vocabularyChanged;
+  $('polishContext').addEventListener('click',vocabularyChanged);
   $('keyAccount').onchange=keyForms;
   $('account').onchange=()=>{$('keyAccount').value=$('account').value||'personal';$('keyMessage').textContent='';keyForms();loadProfile();};
   $('keyAccount').value=$('account').value||'personal';keyForms();
   action('reloadAudio',openAudio);
-  for(const id of ['sound','sourceQuick'])action(id,()=>{
-    if(!$('audioPanel').open)return openAudio();
-    if($('dock').hidden || $('panels').classList.contains('zoomQA'))openPanel('audioPanel');
-    else closePanel($('audioPanel'));
-  });
   $('applyAudio').onclick=applyAudio;
   const search=$('languageSearch');
   search.onfocus=search.oninput=listLanguages;search.onblur=hideLanguages;
@@ -546,7 +607,7 @@ function compareModels(a,b){
 }
 function suggestDefault(){
   const account=$('account').value;
-  if(!account || recording || !$('analysis').checked)return;
+  if(!account || recording || !isOn('analysis'))return;
   const services=configured(account);
   const preferred=provider($('stt').value);
   const source=services.includes(preferred)?preferred:services[0];
@@ -582,7 +643,7 @@ async function fetchModels(account,service,force){
 }
 function syncCatalog(force=false){
   const account=$('account').value;
-  if(($('analysis').checked || archivedQuestions()) && account){
+  if((isOn('analysis') || archivedQuestions()) && account){
     for(const service of configured(account))void fetchModels(account,service,force);
     suggestDefault();
   }
@@ -686,7 +747,7 @@ function bindModelPicker(){
     (rows[index]||search).focus();
   };
   refresh.onclick=()=>syncCatalog(true);
-  $('analysis').addEventListener('change',()=>syncCatalog());
+  $('analysis').addEventListener('click',()=>syncCatalog());
   $('stt').addEventListener('change',()=>syncCatalog());
   setInterval(()=>{if(!recording && !locked && !$('diagnostics').open)syncCatalog();},hour);
   loadProfile();

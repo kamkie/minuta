@@ -295,11 +295,11 @@ function bindQuestions(){
     form.classList.remove('dragging');
     preparePhoto(e.dataTransfer.files[0]);
   };
-  $('historyQA').onclick=()=>$('toolQA').click();
   $('expandQA').onclick=()=>zoomQA(!$('panels').classList.contains('zoomQA'));
 }
 function zoomQA(enable){
   $('panels').classList.toggle('zoomQA',enable);
+  $('expandQA').ariaPressed=String(enable);
   $('expandQA').textContent=enable?'Oba panele':'Tylko pytania';
   $('expandQA').title=enable?'Pokaż z powrotem drugi panel':'Ukryj drugi panel';
 }

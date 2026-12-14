@@ -4,7 +4,7 @@
 body { display:flex; margin:0; height:100vh }
 svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex-shrink:0 }
 button,select,input,textarea { font:inherit; color:inherit }
-button,select,input[type=checkbox],.item label { cursor:pointer }
+button,select,.item label { cursor:pointer }
 button,.local,header,.row,.actions,.levels,.item { display:flex; align-items:center; gap:9px }
 button { border:0; justify-content:center; background:var(--accent); color:white; padding:11px 15px; border-radius:11px; font-weight:600 }
 button:hover:not(:disabled) { filter:brightness(1.13) }
@@ -86,21 +86,15 @@ body:not(.running) #liveName,.running #date,.running #title { display:none }
 #liveName { min-width:0; margin-right:auto; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:19px; color:var(--ink,#10274c) }
 .dark #liveName { color:#ebf5ff }
 #toggleMeetings { padding-inline:6px; flex:none }
-#toggleMeetings[aria-expanded=true] { background:var(--soft) }
 .running .top { margin-bottom:9px }
 body:not(.running) :is(#editPrompts,#toggleMetrics,#historyQA) { display:none }
-#historyQA,#confirmTitle { background:var(--primary); color:var(--cta); border-radius:8px }
-#historyQA[aria-expanded=true] { color:var(--accent); background:var(--soft) }
-#historyQA svg { width:16px; height:16px }
-#toggleMetrics i { width:24px; height:14px; padding:2px; background:var(--muted); border-radius:14px; display:flex; flex:none }
-#toggleMetrics i::before { content:""; width:10px; height:10px; border-radius:50%; background:var(--surface) }
-#toggleMetrics[aria-pressed=true] i { background:var(--primary); justify-content:flex-end }
+#confirmTitle { background:var(--primary); color:var(--cta); border-radius:8px }
+#historyQA svg,#editPrompts svg { width:17px; height:17px }
 body:not(.showMetrics) #live :is(.levels,#liveCost,.stats,.countdown) { display:none }
 body.running:not(.showMetrics) .deck { margin-bottom:16px }
 .countdown { flex:none; width:51px; text-align:center; white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
 .right .row button:is(#hintNow,#summaryNow) { position:relative; padding-left:20px; flex:none }
 .right .row .busy::before { position:absolute; left:1px; margin:0; width:9px; height:9px }
-#editPrompts { padding:6px; text-decoration:underline; text-underline-offset:3px }
 .running main { padding:10px 12px 0; max-width:none }
 .running .deck { display:flex; align-items:center; gap:22px; border-radius:15px; padding:12px 18px }
 .running .deck .row { gap:16px }
@@ -113,7 +107,7 @@ progress { margin:0; min-width:0; flex:1 }
 .running :is(main,#studio,#live)>* { flex-shrink:0 }
 .running #studio,.running #live { flex:1 0 auto }
 .panes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); gap:14px; flex:1 0 270px; min-height:270px; contain:size }
-.right { display:grid; gap:14px; grid-template-rows:minmax(0,2fr) minmax(0,3fr); min-width:0; min-height:0 }
+.right { display:grid; grid-template-rows:minmax(76px,var(--hintSize,30fr)) 8px minmax(76px,var(--noteSize,70fr)); min-width:0; min-height:0 }
 .panes .pane { overflow:hidden }
 .panes .row { flex:none }
 #scroll,#hint,#summary { flex:1; min-height:0; overscroll-behavior:contain; scrollbar-width:thin }
@@ -128,15 +122,14 @@ progress { margin:0; min-width:0; flex:1 }
 #pickedLive h2 { font-size:14px; margin:6px 0 }
 #pickedLive>div,#text>section>div { padding:8px 12px; margin:8px 0; border-left:3px solid var(--accent); background:var(--soft); border-radius:6px }
 #answer footer { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin-top:10px; color:var(--accent); font-size:12px; font-weight:600 }
-#answer .noteAction { padding:6px 10px; border-radius:7px; color:var(--accent); font-size:12px; background:var(--soft) }
-#answer .noteAction[aria-pressed=true] { color:var(--muted); background:var(--field) }
-#answer .noteAction:hover { text-decoration:underline; text-underline-offset:2px }
+#answer .noteAction { padding:6px 9px; border-radius:7px; color:var(--accent); font-size:12px }
+#answer .noteAction[aria-pressed=true] { background:var(--soft) }
 #liveAnswers,#savedAnswers { min-height:0; overflow:auto; overflow-anchor:none; scrollbar-width:thin; overscroll-behavior:contain }
 #liveAnswers { flex:1 }
 #liveAnswers #answer:empty::before { content:"O co chcesz zapytać? Możesz też wkleić zrzut ekranu."; color:var(--muted) }
 #qaCount { color:var(--accent); font-size:12px; vertical-align:middle }
 #qaCount:not(:empty) { padding:2px 6px; border-radius:6px; background:var(--soft) }
-#panels #expandQA { color:var(--accent); background:var(--soft); padding:6px 9px; font-size:12px }
+#panels #expandQA { padding:6px 9px; font-size:12px }
 #answer { overflow-wrap:anywhere; line-height:1.55 }
 #answer section { padding:0 2px 18px }
 #answer section+section { border-top:1px solid var(--line); padding-top:14px }
@@ -180,10 +173,11 @@ progress { margin:0; min-width:0; flex:1 }
 #questionForm button svg { width:16px; height:16px }
 #questionForm #question { width:100%; min-height:42px; height:44px; margin:0; padding:1px 3px; background:transparent; resize:none; border:none; border-radius:4px; cursor:text }
 #question::placeholder,#askPrompt::placeholder { color:var(--muted) }
-#askInstructions { font-size:12px; font-weight:600 }
-#askInstructions #askPrompt { display:block; min-height:0; height:56px; padding:8px 11px; margin:5px 0 0; resize:none; font-size:13px; font-weight:400; cursor:text }
+#askInstructions .row { justify-content:space-between; flex-wrap:wrap; gap:3px 6px }
+#askInstructions label { font-size:12px; font-weight:600 }
+#askInstructions small { margin:0; font-size:11px }
+#askInstructions #askPrompt { display:block; min-height:0; height:58px; padding:8px 11px; margin:6px 0 0; resize:none; font-size:14px; font-weight:400; cursor:text }
 #editAskPrompt { gap:5px; color:var(--muted) }
-#editAskPrompt[aria-expanded=true] { background:var(--soft); color:var(--accent) }
 #editAskPrompt.hasPrompt[aria-expanded=false]::after { content:""; width:5px; height:5px; border-radius:50%; background:var(--accent) }
 #panels #qaPanel { flex-basis:256px }
 #panels #qaPanel:has(#askInstructions:not([hidden])) { flex-basis:336px }
@@ -242,9 +236,9 @@ dialog label { display:block; font-size:13px; font-weight:600 }
 dialog input:not([type=checkbox]),dialog select { display:block; width:100%; margin:6px 0 14px; padding:10px; border:1px solid var(--line); border-radius:9px; background:var(--field); color:inherit; font-weight:400 }
 dialog .row select { margin:0; width:auto; padding:7px; font-size:12px }
 dialog select:disabled { opacity:.63 }
-dialog input[type=checkbox] { accent-color:#15cade; width:18px; height:18px; margin:0 2px 0 0; flex-shrink:0 }
-dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; cursor:pointer; font-weight:500; line-height:1.45; border-radius:9px }
-.device:hover,.device:has(:checked) { background:var(--soft) }
+dialog .device { width:100%; justify-content:flex-start; text-align:left; overflow-wrap:anywhere; color:inherit; font-size:14px; font-weight:500; line-height:1.4; padding:10px; border-radius:9px }
+.device::after { content:""; width:6px; height:11px; margin:0 5px 3px auto; flex:none; transform:rotate(45deg); border:solid transparent; border-width:0 2px 2px 0 }
+.device[aria-pressed=true]::after { border-color:currentColor }
 .device + .device { margin-top:4px }
 #applyAudio { width:100%; margin-top:18px }
 #audioError,#apiHelp:not(:empty),#keyMessage { color:#b25e2d;font-weight:600 }
@@ -376,9 +370,9 @@ dialog #analysisSettings .modelChoice {
 #diagnostics #testStop { width:100%; background:var(--primary); color:var(--cta); height:auto; padding:12px; font-size:14px; font-weight:600 }
 #diagnostics #testPhrase { margin-bottom:6px }
 #spending,#menuKeys { justify-content:flex-start; margin-bottom:3px }
-#menuKeys[aria-expanded=true] { background:var(--soft) }
 .bill,#costContent div:not(.row) { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px 12px; font-size:12px; font-weight:400; color:var(--muted); font-variant-numeric:tabular-nums }
 .bill { width:100%; border:1px solid var(--line); background:var(--surface); padding:10px 15px; margin:4px 0 14px }
+.bill[aria-expanded=true] { background:var(--soft) }
 .bill::after { content:"›"; color:var(--accent); font-weight:700 }
 .bill span b,#costContent span b { color:var(--accent); white-space:nowrap; font-size:13px }
 .bill span:nth-child(3) b { color:var(--cta); background:var(--primary); padding:3px 7px; border-radius:6px }
@@ -399,9 +393,10 @@ body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { displ
 #panels { flex:1; min-height:0; display:flex; flex-direction:column; overflow:auto; scrollbar-width:thin }
 #panels dialog { position:static; flex:var(--weight,100) 0 164px; min-height:0; width:100%; height:auto; margin:0; padding:0 14px 14px; scroll-padding-top:50px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
 #panels.zoomQA #manualPanel[open] { display:none }
-#panels .divider { flex:0 0 8px; background:var(--field); display:grid; place-items:center; touch-action:none; cursor:row-resize; user-select:none }
-#panels .divider::before { content:""; height:3px; width:36px; border-radius:3px; background:var(--muted) }
-#panels .divider:is(:hover,:active,:focus-visible)::before { background:var(--accent) }
+#panels .divider,#liveDivider { flex:0 0 8px; background:var(--field); display:grid; place-items:center; touch-action:none; cursor:row-resize; user-select:none }
+#panels .divider::before,#liveDivider::before { content:""; height:3px; width:36px; border-radius:3px; background:var(--muted) }
+:is(#panels .divider,#liveDivider):is(:hover,:active,:focus-visible)::before { background:var(--accent) }
+#liveDivider:focus-visible { outline-offset:-2px }
 #panels header { min-height:44px; margin-bottom:10px; padding:6px 0; gap:6px; border-bottom:1px solid var(--line); font-size:16px; letter-spacing:0 }
 #panels [data-close] { background:transparent; color:var(--muted); width:28px; height:28px; padding:0; border-radius:6px }
 #panels [data-close]:hover { color:var(--accent); background:var(--soft) }
@@ -409,7 +404,10 @@ body:not(.running) #rail :is(.liveOnly,.liveAI),body.no-ai #rail .liveAI { displ
 #panels:has(#picker[open]) #modelsPanel { display:none }
 #panels #picker { flex-basis:320px }
 body:has(#dock:not([hidden]) dialog[open]) #splitter { display:block }
-#settings[aria-expanded=true] { background:var(--soft) }
+button:is(.quiet,.quick):is([aria-expanded=true],[aria-pressed=true]):not(#theme button),
+#manageTerms[aria-expanded=true],#editAskPrompt[aria-expanded=true] { background:var(--soft); color:var(--accent) }
+.top>button:not([aria-expanded=true],[aria-pressed=true]):hover,#rail button:not([aria-expanded=true],[aria-pressed=true]):hover,
+.device[aria-pressed=false]:hover { background:color-mix(in srgb,var(--soft) 48%,transparent) }
 body:not(.running):has(#dock:not([hidden]) dialog[open]) main { padding-inline:14px }
 main { container-type:inline-size }
 @media(min-width:1021px) and (max-width:1220px){
@@ -419,7 +417,6 @@ main { container-type:inline-size }
   #liveName { font-size:15px }
   #toggleMeetings { margin-right:auto }
   .running #toggleMeetings { margin-right:0 }
-  .running .top #sound { display:none }
   .top #date { display:none }
   .top button { padding-inline:6px }
   .top { gap:3px; justify-content:flex-end }
@@ -432,7 +429,6 @@ main { container-type:inline-size }
   .bill::after { display:none }
   .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) minmax(0,2fr); gap:8px; min-height:310px; flex-basis:310px }
   .no-ai .panes { grid-template-rows:minmax(0,1fr) }
-  .right { gap:8px; grid-template-rows:minmax(0,1fr) minmax(0,1.2fr) }
   .panes .pane { padding:8px 12px }
   #scroll,#hint,#summary { margin-top:5px }
   #hint { font-size:14px }
@@ -445,7 +441,9 @@ main { container-type:inline-size }
 @container (min-width:1320px) {
   .running:not(.no-ai,.hideHint,.hideSummary) .panes { grid-template-columns:minmax(0,1.35fr) minmax(0,.84fr) minmax(0,1fr) }
   .running:not(.no-ai,.hideHint,.hideSummary) .right { display:contents }
+  #liveDivider { display:none }
 }
+:is(.hideHint,.hideSummary) #liveDivider { display:none }
 .hideHint .right .accent,.hideSummary .right .pane:not(.accent),.hideHint.hideSummary .right { display:none }
 :is(.hideHint,.hideSummary) .right { grid-template-rows:minmax(0,1fr) }
 .hideHint.hideSummary .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) }
@@ -494,10 +492,12 @@ main { container-type:inline-size }
 @container (max-width:550px){
   .running .top #settings { font-size:0; gap:0 }
   .running .top #historyQA svg { display:none }
+  .running .top #editPrompts { font-size:0; gap:0 }
+  .running .top #sourceCount { display:none }
 }
 @container (max-width:430px){
-  .running .top #editPrompts { display:none }
   .running .top { gap:2px }
+  .running .top>button { padding-inline:4px }
 }
 @container (max-width:360px) {
   #questionForm button { padding-inline:6px; font-size:12px }
@@ -508,19 +508,18 @@ main { container-type:inline-size }
 #scroll,#hint,#summary,#liveAnswers,#pickedLive { margin-right:-10px; padding-right:2px; scrollbar-gutter:stable }
 .running main:has(#live) { padding-inline:10px; padding-bottom:0 }
 .running .panes { margin-inline:-10px; border-top:1px solid var(--line); background:var(--line) }
-.running .panes,.running .right { gap:1px }
+.running .panes { gap:1px }
 .running .panes .pane { padding:9px 11px 6px; border:0; border-radius:0 }
 .running .panes .row { min-height:24px }
 #scroll,#hint,#summary { margin-top:5px }
 #panels dialog { padding-inline:11px; padding-bottom:9px }
 #panels header { min-height:40px; margin-bottom:7px; padding-block:4px }
 @container (max-width:760px){
-  .running .top #sound { display:none }
+  .running .top #sound { font-size:0; gap:3px }
 }
 @container (max-width:390px){
   .running .top #liveName { font-size:13px }
   .running .top #historyQA { font-size:11px; padding-inline:5px }
-  .running .top #toggleMetrics svg { display:none }
   .right .row h3 { font-size:10px; letter-spacing:.4px }
 }
 @supports selector(::-webkit-scrollbar) {

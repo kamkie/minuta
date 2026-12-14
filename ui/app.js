@@ -243,13 +243,13 @@ const preferences=['account','stt','delay','adaptive','polishContext','hintPromp
 
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
-    adaptive:$('adaptive').checked,polish_context:$('polishContext').checked,
+    adaptive:isOn('adaptive'),polish_context:isOn('polishContext'),
     keywords:dict.term,languages:dict.language, context:$('context').value};
 }
 function labels(){
   renderSettings();
-  document.body.classList.toggle('showMetrics',$('showMetrics').checked);
-  $('toggleMetrics').setAttribute('aria-pressed',String($('showMetrics').checked));
+  document.body.classList.toggle('showMetrics',isOn('showMetrics'));
+  $('toggleMetrics').setAttribute('aria-pressed',String(isOn('showMetrics')));
   $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('brain').value||'Wybierz model'].join(' · ');
   const timing = id=>+$(id).value ? $(id).value+' s' : 'ręcznie';
   $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
@@ -262,13 +262,15 @@ async function initialize(){
       localStorage.removeItem(id);
     }
     const value=localStorage.getItem(id);
-    const check=$(id).type==='checkbox';
-    if(value!==null) {
-      if(check) $(id).checked=value==='true';
-      else $(id).value=value;
+    const field=$(id);
+    const toggle=field.hasAttribute('aria-pressed');
+    if(value!==null){
+      if(toggle)field.ariaPressed=String(value==='true');
+      else field.value=value;
     }
-    $(id).addEventListener('input',()=>{
-      localStorage.setItem(id,check?$(id).checked:$(id).value);
+    field.addEventListener(toggle?'click':'input',()=>{
+      if(toggle)field.ariaPressed=String(!isOn(id));
+      localStorage.setItem(id,toggle?field.ariaPressed:field.value);
       labels();
     });
   }
@@ -295,7 +297,7 @@ function recentQuestions(text){
 }
 function request(mode,question='',wait_ms=null,image=null){
   const after=mode==='ask' && archivedQuestions();
-  if(!after && !$('analysis').checked)return;
+  if(!after && !isOn('analysis'))return;
   if (pending.has(mode)) return pending.get(mode);
   const asking=mode==='ask';
   const button=$(mode==='ask'?'ask':mode+'Now');
@@ -311,7 +313,7 @@ function request(mode,question='',wait_ms=null,image=null){
   const echoes=[];
   if(mode==='hint'){
     echoes.push(...recentQuestions(transcript));
-    if($('useQA').checked && lastQA){
+    if(isOn('useQA') && lastQA){
       req.extra={last_qa:lastQA};
       echoes.push(hintKey(lastQA.split('\n')[0].slice('Pytanie: '.length)));
     }
@@ -425,7 +427,7 @@ async function poll(){
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
     if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
-    const speaker=info.speaker?'Teams · '+info.speaker:($('teams').checked?'Ja / Rozmówcy':'');
+    const speaker=info.speaker?'Teams · '+info.speaker:(isOn('teams')?'Ja / Rozmówcy':'');
     if($('speaker').textContent!==speaker){
       $('speaker').textContent=speaker;
       $('speaker').title=info.speaker?'Ostatni mówca widoczny w panelu Teams':'Brak aktywnego panelu transkrypcji Teams';
@@ -447,7 +449,7 @@ async function poll(){
     }
     if(follow && (changed || info.text!==null))scroll.scrollTop=scroll.scrollHeight;
     $('follow').hidden=nearEnd(scroll);
-    if($('analysis').checked){update('hint'); update('summary');}
+    if(isOn('analysis')){update('hint'); update('summary');}
   } catch(e){warn(e);}
   finally{polling=false;}
 }
@@ -466,7 +468,7 @@ async function startMeeting(resume=null){
   $('record').textContent='Uruchamianie…';
   try {
     active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
-      teams:$('teams').checked,ids:selected});
+      teams:isOn('teams'),ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
   showDuringRecording=false;
@@ -544,7 +546,7 @@ action('stop',()=>serial(async()=>{
   await Promise.allSettled([...pending.values()]);
   lastQA='';
   $('answer').replaceChildren();
-  if($('analysis').checked && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || (!summary && revision))) {
+  if(isOn('analysis') && data.transcript && +$('summaryTime').value && !failed.has('summary') && (needsUpdate || (!summary && revision))) {
     $('text').textContent='Zapisuję ostatnie ustalenia…';
     await request('summary');
   }
