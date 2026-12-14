@@ -55,6 +55,7 @@ function keyForms(){
       try{
         await invoke(cmd,{account:profile,provider:p,...(cmd==='save_key'?{value}:{})});
         keys=await invoke('accounts');
+        delete modelCatalogs[profile];
         $('keyMessage').textContent=cmd==='save_key'?'Zapisano w Windows.':'Usunięto zapisany klucz.';
         keyForms();labels();
       }catch(e){$('keyMessage').textContent=String(e);}
@@ -78,6 +79,10 @@ function needs(){
   return missing.length?'Brak klucza API · '+missing.map(p=>names[p]).join(', '):'';
 }
 function renderSettings(){
+  for(const id of ['brain','writer']){
+    const model=$(id).value;
+    $(id).textContent=names[provider(model)]+' · '+model;
+  }
   const model=$('stt').value, offline=model==='whisper', ai=$('analysis').checked;
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
@@ -228,6 +233,7 @@ function hideLanguages(){
   $('choices').hidden=true;$('languageSearch').setAttribute('aria-expanded','false');
 }
 function bindPreferences(){
+  bindModelPicker();
   for(const value of (localStorage.getItem('languages')??'pl,en').split(','))addEntry('language',value.toLowerCase());
   for(const value of (localStorage.getItem('keywords')||'').split(','))addEntry('term',value);
   selectTheme(localStorage.getItem('theme')!=='light');
@@ -264,4 +270,105 @@ function bindPreferences(){
   };
   for(const mode of ['langMode','termMode'])$(mode).onchange=()=>discover(activeSuggestions);
   renderVocabulary();
+}
+
+const presets={
+  openai:['gpt-6.3-astra','gpt-6.2-sol','gpt-6.1-terra','gpt-6-luna','gpt-5.4-mini','gpt-5.4'],
+  gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash'],
+  claude:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5','claude-fable-5-2']
+};
+const modelCatalogs={};
+function bindModelPicker(){
+  const dialog=$('picker'), search=$('modelSearch'), list=$('catalog'), refresh=$('refreshModels');
+  let field, profile;
+  const configured=()=>providers.filter((_,index)=>keys[profile]?.[index]);
+  function choose(id){
+    field.value=id;
+    field.dispatchEvent(new Event('input'));
+    dialog.close();
+  }
+  function draw(){
+    const query=search.value.trim();
+    const needle=query.toLowerCase();
+    const remote=modelCatalogs[profile]||{};
+    const saved=[$('brain').value,$('writer').value];
+    list.replaceChildren();
+    let exact=false;
+    const extras=[];
+    function group(service,ids,extra=false){
+      const matches=ids.filter(id=>(names[service]+' '+id).toLowerCase().includes(needle));
+      if(!matches.length)return;
+      const heading=document.createElement('h3');
+      heading.textContent=(extra?'Więcej · ':'')+names[service];
+      const state=document.createElement('span');
+      state.textContent=!configured().includes(service)?'Brak klucza':remote[service]?'Z API: '+remote[service].length:'Klucz ustawiony';
+      heading.append(state);
+      list.append(heading);
+      for(const id of matches){
+        if(id===query)exact=true;
+        const row=button(id,()=>choose(id),'modelOption');
+        row.dataset.model=id;
+        row.setAttribute('aria-pressed',String(field.value===id));
+        const mark=document.createElement('span');
+        mark.textContent=[remote[service]?.includes(id)?'API':'',field.value===id?'✓':''].filter(Boolean).join('  ');
+        row.append(mark);
+        list.append(row);
+      }
+    }
+    for(const service of providers){
+      const ids=[...new Set([...presets[service],...saved.filter(id=>provider(id)===service)])];
+      group(service,ids);
+      extras.push([service,(remote[service]||[]).filter(id=>!ids.includes(id))]);
+    }
+    for(const [service,ids] of extras)group(service,ids,true);
+    if(!exact && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
+      const custom=button('Użyj własnego ID · '+query,()=>choose(query),'modelOption manual');
+      list.append(custom);
+    }
+    if(!list.childElementCount)list.textContent='Nie znaleziono modelu.';
+    list.scrollTop=0;
+  }
+  function status(){
+    const data=modelCatalogs[profile];
+    $('catalogStatus').textContent=data?.status || (configured().length?'Katalog wbudowany':'Wybierz konto i ustaw klucz, aby odświeżyć.');
+    refresh.disabled=!configured().length||!!data?.busy;
+  }
+  for(const id of ['brain','writer']){
+    $(id).onclick=()=>{
+      field=$(id);profile=$('account').value;
+      $('pickTitle').textContent=field.labels[0].textContent;
+      search.value='';
+      draw();status();
+      dialog.showModal();
+      search.focus();
+    };
+  }
+  search.oninput=draw;
+  search.onkeydown=e=>{
+    const first=list.querySelector('button');
+    if(e.key==='ArrowDown'){e.preventDefault();first?.focus();}
+    if(e.key==='Enter'){e.preventDefault();first?.click();}
+  };
+  list.onkeydown=e=>{
+    if(!['ArrowDown','ArrowUp'].includes(e.key))return;
+    e.preventDefault();
+    const rows=[...list.querySelectorAll('button')];
+    const index=rows.indexOf(e.target)+(e.key==='ArrowDown'?1:-1);
+    (rows[index]||search).focus();
+  };
+  refresh.onclick=async()=>{
+    const account=profile;
+    const data=modelCatalogs[account]={busy:true,status:'Pobieranie modeli…'};
+    status();
+    const messages=await Promise.all(configured().map(async service=>{
+      try{
+        const models=await invoke('list_models',{service,account});
+        data[service]=models;
+        return names[service]+' · '+models.length;
+      }catch(e){return names[service]+' · '+String(e);}
+    }));
+    data.status=messages.join(' / ');
+    data.busy=false;
+    if(dialog.open && profile===account){draw();status();}
+  };
 }

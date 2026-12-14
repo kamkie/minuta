@@ -196,3 +196,27 @@ progress { appearance:none; border:none; height:5px }
 progress::-webkit-progress-bar { background:var(--line);border-radius:8px }
 progress::-webkit-progress-value { background:linear-gradient(90deg,#2687ff,#14dccc);border-radius:8px }
 #theme { font-family:"Segoe UI Symbol",sans-serif }
+dialog #analysisSettings .modelChoice {
+  display:flex; justify-content:space-between; width:100%; margin:6px 0 14px;
+  padding:10px 12px; color:inherit; font-weight:500; text-align:left;
+  background:var(--field); border:1px solid var(--line); border-radius:9px; overflow-wrap:anywhere;
+}
+.modelChoice::after { content:"⌄"; color:var(--accent); font-size:17px; line-height:1 }
+#picker { display:flex; flex-direction:column; padding-bottom:12px }
+#picker:not([open]) { display:none }
+#picker::backdrop { background:transparent; backdrop-filter:none }
+#picker header span { display:block; width:auto; height:auto; background:none; color:inherit }
+#picker input { margin-bottom:0 }
+#picker .row { padding:3px 0 7px; border-bottom:1px solid var(--line) }
+#picker .quiet { white-space:nowrap; color:var(--accent) }
+#catalog { flex:1; min-height:0; overflow:auto; padding:0 6px 8px 0; scrollbar-width:thin }
+#catalog h3 { display:flex; justify-content:space-between; color:var(--accent); margin:14px 8px 5px }
+#catalog h3 span { font-size:11px; color:var(--muted); font-weight:400; text-transform:none; letter-spacing:0 }
+#catalog .modelOption {
+  background:transparent; color:inherit; width:100%; justify-content:space-between;
+  font-weight:500; text-align:left; overflow-wrap:anywhere; padding:7px 10px; border-radius:8px;
+}
+#catalog .modelOption:hover,#catalog .modelOption:focus-visible { background:var(--field); outline-offset:-2px }
+#catalog .modelOption[aria-pressed=true] { color:var(--accent); background:var(--soft) }
+#catalog .modelOption span { color:var(--accent); font-size:12px; white-space:nowrap }
+#catalog .manual { border:1px dashed var(--line); margin-top:12px; color:var(--accent) }

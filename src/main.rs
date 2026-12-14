@@ -348,6 +348,7 @@ fn main() {
             pause,
             stop,
             accounts,
+            notes::list_models,
             assist
         ])
         .run(tauri::generate_context!())

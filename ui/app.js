@@ -162,7 +162,7 @@ async function initialize(){
     const check=$(id).type==='checkbox';
     if(value!==null) {
       if(check) $(id).checked=value==='true';
-      else $(id).value=value;
+      else if(value || !['brain','writer'].includes(id)) $(id).value=value;
     }
     $(id).addEventListener('input',()=>{
       localStorage.setItem(id,check?$(id).checked:$(id).value);

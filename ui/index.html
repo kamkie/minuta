@@ -100,10 +100,12 @@
       <p>Otwórz transkrypcję w oknie spotkania Teams. Przy braku dopasowania zobaczysz „Ja” i „Rozmówcy”.</p>
       <h3>Analiza rozmowy</h3>
       <label class="device"><input type="checkbox" id="analysis" checked>Włącz podpowiedzi, pytania i podsumowania</label>
-      <div id="analysisSettings"><label>Podpowiedzi i pytania<input id="brain" list="modelsList" value="gpt-5.4-mini"></label>
-      <label>Podsumowania<input id="writer" list="modelsList" value="gpt-5.4-mini"></label>
-      <datalist id="modelsList"><option value="gpt-5.4-mini"><option value="gpt-5.4"><option value="gemini-3.8-flash"><option value="claude-haiku-5-5"><option value="claude-sonnet-5-5"></datalist>
-      <small>Wybierz z listy albo wpisz identyfikator modelu OpenAI, Gemini lub Claude.</small></div>
+      <div id="analysisSettings">
+        <label for="brain">Podpowiedzi i pytania</label>
+        <button id="brain" class="modelChoice" aria-haspopup="dialog" value="gpt-6-luna"></button>
+        <label for="writer">Podsumowania</label>
+        <button id="writer" class="modelChoice" aria-haspopup="dialog" value="gpt-6-luna"></button>
+      </div>
       <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
     </section>
     <section id="terms" hidden>
@@ -131,6 +133,12 @@
       <div id="keyForms"></div>
       <p id="keyMessage" role="status"></p>
     </section>
+  </dialog>
+  <dialog id="picker" aria-labelledby="pickTitle">
+    <header><span id="pickTitle"></span><button aria-label="Wróć" data-close>×</button></header>
+    <input id="modelSearch" type="search" aria-label="Szukaj modelu" placeholder="Szukaj modelu lub wpisz własny identyfikator" autocomplete="off" autofocus>
+    <div class="row"><small id="catalogStatus" role="status"></small><button class="quiet" id="refreshModels">Odśwież z API</button></div>
+    <div id="catalog"></div>
   </dialog>
 </body>
 </html>

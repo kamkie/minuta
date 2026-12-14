@@ -79,13 +79,132 @@ fn request_body(
             "max_tokens": 4096,
             "messages": [{"role":"user","content":input}],
         }),
-        _ => json!({
-            "model": model,
-            "store": false,
-            "instructions": instructions,
-            "input": input,
-        }),
+        _ => {
+            let mut payload = json!({
+                "model": model, "store": false,
+                "instructions": instructions, "input": input,
+            });
+            if model == "gpt-6-luna" && mode != "summary" {
+                payload["reasoning"] = json!({"effort":"none"});
+            }
+            payload
+        }
     })
+}
+
+fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String>), String> {
+    let google = service == "gemini";
+    let rows = body[if google { "models" } else { "data" }]
+        .as_array()
+        .ok_or("Brak listy modeli.")?;
+    let ids = rows
+        .iter()
+        .filter_map(|row| {
+            if google
+                && row["supportedGenerationMethods"]
+                    .as_array()
+                    .is_some_and(|methods| !methods.iter().any(|m| m == "generateContent"))
+            {
+                return None;
+            }
+            let id = row[if google { "name" } else { "id" }]
+                .as_str()?
+                .trim_start_matches("models/");
+            let supported = match service {
+                "openai" => {
+                    id.starts_with("gpt-")
+                        || id.starts_with("chatgpt-")
+                        || id.starts_with("o3")
+                        || id.starts_with("o4")
+                }
+                "claude" => id.starts_with("claude-"),
+                "gemini" => id.starts_with("gemini-"),
+                _ => false,
+            };
+            let excluded = [
+                "audio",
+                "live",
+                "tts",
+                "realtime",
+                "transcrib",
+                "image",
+                "embedding",
+                "moderation",
+                "search-preview",
+                "computer-use",
+                "codex",
+                "translate",
+                "video",
+                "robotics",
+            ];
+            (supported && !excluded.iter().any(|part| id.contains(part))).then(|| id.to_owned())
+        })
+        .collect();
+    let next = match service {
+        "gemini" => body["nextPageToken"].as_str(),
+        "claude" if body["has_more"] == true => body["last_id"].as_str(),
+        _ => None,
+    };
+    Ok((ids, next.filter(|s| !s.is_empty()).map(str::to_owned)))
+}
+
+#[tauri::command]
+pub async fn list_models(service: String, account: String) -> Result<Vec<String>, String> {
+    let key = crate::live::provider_key(&service, &account)?;
+    let client = CLIENT
+        .as_ref()
+        .map_err(|_| "Nie można uruchomić klienta API.")?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let mut req = match service.as_str() {
+            "gemini" => client
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", key.trim())
+                .query(&[("pageSize", "100")]),
+            "claude" => client
+                .get("https://api.anthropic.com/v1/models")
+                .header("anthropic-version", "2026-10-21")
+                .bearer_auth(key.trim())
+                .query(&[("limit", "100")]),
+            "openai" => client
+                .get("https://api.openai.com/v1/models")
+                .bearer_auth(key.trim()),
+            _ => return Err("Nieznany dostawca.".into()),
+        };
+        if let Some(ref token) = cursor {
+            req = req.query(&[(
+                if service == "gemini" {
+                    "pageToken"
+                } else {
+                    "after_id"
+                },
+                token,
+            )]);
+        }
+        let response = req
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .map_err(|_| "Błąd połączenia z katalogiem modeli.")?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Błędna odpowiedź katalogu.")?;
+        let (page, next) = model_page(&service, &body)?;
+        ids.extend(page);
+        if next.is_none() {
+            break;
+        }
+        if next == cursor {
+            return Err("Powtórzona strona katalogu.".into());
+        }
+        cursor = next;
+    }
+    Ok(ids.into_iter().collect())
 }
 
 fn response_text(service: &str, body: &Value) -> Result<String, String> {
@@ -210,6 +329,35 @@ pub async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogs_keep_text_models_and_handle_pagination() {
+        let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
+        assert_eq!(
+            model_page("gemini", &google).unwrap(),
+            (vec!["gemini-4-neon".into()], Some("two".into()))
+        );
+        let openai = json!({"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-live-transcribe"},{"id":"gpt-image-2"}]});
+        assert_eq!(model_page("openai", &openai).unwrap().0, ["gpt-6.3-astra"]);
+        let claude = json!({"data":[{"id":"claude-opus-5-5"}],"has_more":true,"last_id":"last"});
+        assert_eq!(
+            model_page("claude", &claude).unwrap().1.as_deref(),
+            Some("last")
+        );
+        assert!(model_page("openai", &json!({})).is_err());
+    }
+
+    #[test]
+    fn selected_luna_uses_low_latency_for_questions() {
+        let req = request_body("gpt-6-luna", "ask", "", "", "s", "Which?").unwrap();
+        assert_eq!(req["reasoning"]["effort"], "none");
+        assert!(
+            request_body("gpt-6-luna", "summary", "", "", "s", "")
+                .unwrap()
+                .get("reasoning")
+                .is_none()
+        );
+    }
 
     #[test]
     fn separates_context_and_custom_instructions() {
