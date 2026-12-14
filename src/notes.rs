@@ -330,6 +330,17 @@ pub async fn ask(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "Explicit catalog check using the selected Minuta profile"]
+    async fn configured_catalog() {
+        let service = std::env::var("MINUTA_CATALOG_SERVICE").unwrap();
+        let profile = std::env::var("MINUTA_CATALOG_PROFILE").unwrap();
+        let ids = list_models(service.clone(), profile).await.unwrap();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| provider(id) == service));
+        println!("{} analysis models", ids.len());
+    }
+
     #[test]
     fn catalogs_keep_text_models_and_handle_pagination() {
         let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
