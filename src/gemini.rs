@@ -140,20 +140,21 @@ impl Audio {
         }
     }
 
-    async fn flush(&mut self, ws: &mut Socket) -> Result<()> {
+    async fn flush(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> Result<()> {
         if !self.bytes.is_empty() {
             let input = json!({"realtimeInput":{"audio":{
                 "mimeType":"audio/pcm;rate=16000", "data":STANDARD.encode(&self.bytes)
             }}});
             send(ws, Message::text(input.to_string())).await?;
+            feed.lock().unwrap().sent_ms[source] += self.bytes.len() as u64 / 32; // PCM16, 16 kHz
             self.bytes.clear();
         }
         Ok(())
     }
 
-    async fn end(&mut self, ws: &mut Socket) -> Result<()> {
+    async fn end(&mut self, ws: &mut Socket, feed: &Feed, source: usize) -> Result<()> {
         if self.active {
-            self.flush(ws).await?;
+            self.flush(ws, feed, source).await?;
             send(ws, Message::text(END)).await?;
             self.active = false;
         }
@@ -197,7 +198,7 @@ async fn drain(
     dir: &Path,
     source: usize,
 ) -> Result<()> {
-    audio.end(ws).await?;
+    audio.end(ws, feed, source).await?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut quiet = Instant::now() + Duration::from_secs(2);
     loop {
@@ -247,10 +248,10 @@ pub async fn stream(
                     let Some(packet) = packet else { break true };
                     last_packet = Instant::now();
                     audio.push(packet);
-                    if audio.bytes.len() >= 3200 { audio.flush(&mut ws).await?; }
+                    if audio.bytes.len() >= 3200 { audio.flush(&mut ws,feed,source).await?; }
                 }
                 _ = sleep_until(last_packet + Duration::from_millis(650)), if audio.active => {
-                    audio.end(&mut ws).await?;
+                    audio.end(&mut ws,feed,source).await?;
                 }
                 _ = heartbeat.tick() => {
                     if last_response.elapsed() > Duration::from_secs(50) {return Err(LOST.into())}
@@ -393,6 +394,7 @@ mod tests {
         .await
         .unwrap();
         let transcript = dir.join("transcript.txt");
+        assert_eq!(feed.lock().unwrap().sent_ms, [0, 150]);
         assert_eq!(
             std::fs::read_to_string(&transcript).unwrap(),
             "[00:04] Rozmówcy · Mamy czas.\n[00:04] Rozmówcy · Tak."

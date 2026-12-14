@@ -171,6 +171,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         .unwrap()
         .unwrap();
     server.await.unwrap();
+    assert_eq!(feed.lock().unwrap().sent_ms, [0, 200]); // 50 ms audio + 150 ms padding
     assert_eq!(
         std::fs::read_to_string(dir.join("transcript.txt")).unwrap(),
         "[00:04] Rozmówcy · Mamy green light."
@@ -184,9 +185,22 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         duration: 4900,
     };
     crate::store::save(&dir, &m).unwrap();
+    let mut bill = crate::costs::Report::new("gpt-live-transcribe");
+    bill.audio(feed.lock().unwrap().sent_ms);
+    bill.add(
+        "summary",
+        "gpt-6-luna",
+        crate::pricing::price(
+            "gpt-6-luna",
+            &json!({"usage":{"input_tokens":1000,"output_tokens":100}}),
+        ),
+    );
+    bill.save(&dir).unwrap();
+    assert_eq!(crate::costs::Report::load(&dir).unwrap().audio_ms, [0, 200]);
     crate::store::replace(&dir.join("summary.md"), "## Decyzje\nStart").unwrap();
     crate::store::export(&dir).unwrap();
     let file = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+    assert!(file.contains("Razem — 0.000207 USD"));
     assert!(
         file.contains("Notatka") && file.contains("green light") && file.contains("## Decyzje")
     );

@@ -184,6 +184,7 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
 
 #[derive(Default)]
 pub struct Captions {
+    pub sent_ms: [u64; 2],
     lines: BTreeMap<(u64, usize), String>,
     speakers: BTreeMap<u64, String>,
     pub panel: Vec<crate::teams::Entry>,
@@ -352,7 +353,7 @@ struct Gate {
     frames: usize,
 }
 impl Gate {
-    fn push(&mut self, p: Packet) -> Vec<Value> {
+    fn push(&mut self, p: Packet) -> Option<(Value, u64)> {
         let energy =
             p.pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / p.pcm.len().max(1) as f64;
         let speech = energy > 115.0 * 115.0;
@@ -362,7 +363,7 @@ impl Gate {
                 if self.pre.len() > 5 {
                     self.pre.pop_front();
                 }
-                return vec![];
+                return None;
             }
             self.start = self.pre.front().map(|p| p.ms);
         }
@@ -373,15 +374,26 @@ impl Gate {
             .drain(..)
             .flat_map(|p| p.pcm.into_iter().flat_map(i16::to_le_bytes))
             .collect();
-        vec![json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)})]
+        let ms = bytes.len() as u64 / 48; // PCM16, 24 kHz
+        Some((
+            json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}),
+            ms,
+        ))
     }
     fn due(&self) -> bool {
         self.silent >= 12 || self.frames >= 240
     }
-    async fn commit(&mut self, ws: &mut Socket, turns: &mut Turns) -> Result<()> {
+    async fn commit(
+        &mut self,
+        ws: &mut Socket,
+        turns: &mut Turns,
+        feed: &Feed,
+        source: usize,
+    ) -> Result<()> {
         if let Some(start) = self.start.take() {
             if self.frames < 3 {
                 send(ws,json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0u8;7200])})).await?;
+                feed.lock().unwrap().sent_ms[source] += 150;
             }
             turns.commits.push_back(start);
             send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
@@ -426,15 +438,18 @@ async fn stream(
             packet=rx.recv(),if !closing=>{
                 if let Some(p)=packet{
                     last=Instant::now();
-                    for event in gate.push(p){send(&mut ws,event).await?;}
-                    if gate.due(){gate.commit(&mut ws,&mut turns).await?;}
+                    if let Some((event,ms))=gate.push(p){
+                        send(&mut ws,event).await?;
+                        feed.lock().unwrap().sent_ms[source]+=ms;
+                    }
+                    if gate.due(){gate.commit(&mut ws,&mut turns,feed,source).await?;}
                 }else{
-                    gate.commit(&mut ws,&mut turns).await?;
+                    gate.commit(&mut ws,&mut turns,feed,source).await?;
                     closing=true;
                 }
             }
             _=tokio::time::sleep_until(last+Duration::from_millis(650)),if gate.start.is_some()=>{
-                gate.commit(&mut ws,&mut turns).await?;
+                gate.commit(&mut ws,&mut turns,feed,source).await?;
             }
             _=heartbeat.tick()=>{
                 if last_response.elapsed()>Duration::from_secs(50)

@@ -265,6 +265,11 @@ fn response_text(service: &str, body: &Value) -> Result<String, String> {
     Ok(text.trim().to_owned())
 }
 
+pub struct Reply {
+    pub text: Result<String, String>,
+    pub charge: crate::pricing::Charge,
+}
+
 pub async fn ask(
     key: &str,
     model: &str,
@@ -273,7 +278,7 @@ pub async fn ask(
     previous: &str,
     transcript: &str,
     question: &str,
-) -> Result<String, String> {
+) -> Result<Reply, String> {
     let model = model.trim();
     let service = provider(model);
     let name = match service {
@@ -323,7 +328,10 @@ pub async fn ask(
         .json()
         .await
         .map_err(|_| format!("Nieprawidłowa odpowiedź {name}."))?;
-    response_text(service, &result)
+    Ok(Reply {
+        charge: crate::pricing::price(model, &result),
+        text: response_text(service, &result),
+    })
 }
 
 #[cfg(test)]

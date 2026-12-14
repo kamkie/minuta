@@ -57,6 +57,7 @@ pub fn list(root: &Path) -> Result<Vec<Meeting>> {
 
 #[derive(Serialize)]
 pub struct Document {
+    costs: Option<crate::costs::Report>,
     summary: String,
     pub transcript: String,
 }
@@ -68,6 +69,7 @@ pub fn document(dir: &Path) -> Result<Document> {
         Err(e) => return Err(message(e)),
     };
     Ok(Document {
+        costs: crate::costs::Report::load(dir),
         summary: match fs::read_to_string(dir.join("summary.md")) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -89,6 +91,9 @@ pub fn export(dir: &Path) -> Result<Document> {
         m.duration / 60000,
         m.duration / 1000 % 60
     );
+    if let Some(report) = &doc.costs {
+        text.push_str(&report.markdown());
+    }
     if !m.manual.trim().is_empty() {
         text.push_str(&format!("## Moje notatki\n\n{}\n\n", m.manual.trim()));
     }

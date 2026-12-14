@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod costs;
 mod credentials;
 mod discovery;
 mod gemini;
 mod live;
 mod notes;
+mod pricing;
 mod speakers;
 mod store;
 mod teams;
@@ -21,7 +23,7 @@ struct App {
     probe: Mutex<Option<teams::Watcher>>,
     recording: Mutex<Option<Session>>,
     processing: Mutex<bool>,
-    export_lock: Mutex<()>,
+    billing: Mutex<Option<(String, costs::Report)>>,
 }
 
 #[tauri::command]
@@ -58,6 +60,17 @@ fn devices() -> Vec<(String, String, bool)> {
 #[tauri::command]
 fn history(app: State<App>) -> Result<Vec<Meeting>> {
     store::list(&app.root)
+}
+
+#[tauri::command]
+fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
+    Ok(store::list(&app.root)?
+        .into_iter()
+        .map(|m| {
+            let report = costs::Report::load(&app.root.join(&m.id));
+            serde_json::json!({"id":m.id,"title":m.title,"costs":report})
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -214,6 +227,7 @@ async fn start(
         };
         store::save(&dir, &meeting)?;
         let feed = live::Feed::default();
+        *app.billing.lock().unwrap() = Some((id.clone(), costs::Report::new(&settings.model)));
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
@@ -239,7 +253,11 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
+    let mut billing = app.billing.lock().unwrap();
+    let (_, report) = billing.as_mut()?;
+    report.audio(c.sent_ms);
     Some(serde_json::json!({
+        "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "ms":s.recorder.elapsed_ms(),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.error.clone()),
@@ -278,11 +296,15 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let save = store::save(&dir, &meeting);
         let streamed = worker.await;
         save?;
-        let _guard = app.export_lock.lock().unwrap();
+        let c = feed.lock().unwrap();
+        let mut billing = app.billing.lock().unwrap();
+        if let Some((_, report)) = billing.as_mut() {
+            report.audio(c.sent_ms);
+            report.save(&dir)?;
+        }
         store::export(&dir)?;
         audio?;
         streamed.map_err(|_| "Przerwano zapis transkrypcji.")?;
-        let c = feed.lock().unwrap();
         Ok(serde_json::json!({"error":c.error,"suggestions":c.discovery.candidates()}))
     }
     .await;
@@ -316,7 +338,7 @@ async fn assist(app: State<'_, App>, id: String, request: Request) -> Result<Str
         return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
     }
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
-    let answer = notes::ask(
+    let reply = notes::ask(
         &key,
         &request.model,
         &request.mode,
@@ -326,12 +348,23 @@ async fn assist(app: State<'_, App>, id: String, request: Request) -> Result<Str
         &request.question,
     )
     .await?;
-    if request.mode == "summary" {
-        let _guard = app.export_lock.lock().unwrap();
-        store::replace(&dir.join("summary.md"), &answer)?;
-        store::export(&dir)?;
+    let mut billing = app.billing.lock().unwrap();
+    let mut previous;
+    let report = if let Some((_, r)) = billing.as_mut().filter(|(meeting, _)| meeting == &id) {
+        r
+    } else {
+        previous = costs::Report::load(&dir).unwrap_or_default();
+        &mut previous
+    };
+    report.add(&request.mode, request.model.trim(), reply.charge);
+    report.save(&dir)?;
+    if request.mode == "summary"
+        && let Ok(answer) = &reply.text
+    {
+        store::replace(&dir.join("summary.md"), answer)?;
     }
-    Ok(answer)
+    store::export(&dir)?;
+    reply.text
 }
 
 fn main() {
@@ -349,7 +382,7 @@ fn main() {
             app.manage(App {
                 root,
                 probe: Mutex::default(),
-                export_lock: Mutex::new(()),
+                billing: Mutex::default(),
                 recording: Mutex::default(),
                 processing: Mutex::default(),
             });
@@ -374,6 +407,7 @@ fn main() {
             credentials::save_key,
             credentials::forget_key,
             history,
+            spending,
             open_meeting,
             show_files,
             start,
