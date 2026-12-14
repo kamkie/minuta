@@ -22,6 +22,7 @@ function button(title,fn,cls=''){
 }
 const panelHistory=[];
 function foldPanel(panel,folded){
+  if(folded && panel===$('keysPanel'))clearKeyFields();
   panel.classList.toggle('folded',folded);
   const toggle=panel.querySelector('[data-fold]');
   toggle.setAttribute('aria-expanded',String(!folded));
@@ -38,17 +39,14 @@ function openPanel(id){
   $('dock').hidden=false;
   if(id==='modelsPanel')$('picker').close();
   foldPanel(panel,false);
-  if(!panel.open){
-    $('panels').append(panel);
-    panel.show();
-  }
+  if(!panel.open)panel.show();
   rememberPanel(panel);
   panel.scrollIntoView({block:'nearest'});
 }
 function closePanel(panel){
-  if(panel===$('keysPanel'))clearKeyFields();
-  if(panel===$('modelsPanel'))$('picker').close();
-  panel.close();
+  if(panel.classList.contains('setting'))foldPanel(panel,true);
+  else panel.close();
+  if(!$('panels').querySelector('dialog[open]:not(.folded)'))$('dock').hidden=true;
 }
 function clearKeyFields(){
   $('keyForms').querySelectorAll('input').forEach(input=>input.value='');
@@ -66,7 +64,7 @@ function divider(above,below){
   const ratio=()=>weight(above)/(weight(above)+weight(below));
   function split(value){
     const total=weight(above)+weight(below);
-    const upper=Math.max(1,Math.min(total-1,Math.round(value*total)));
+    const upper=Math.max(1,Math.min(total-1,value*total));
     above.style.setProperty('--weight',upper);
     below.style.setProperty('--weight',total-upper);
     for(const handle of $('panels').querySelectorAll('.divider'))handle.updateRatio();
@@ -78,7 +76,7 @@ function divider(above,below){
     if(e.button!==0)return;
     start=e.clientY;
     initial=ratio();
-    available=[above,below].reduce((sum,p)=>sum+p.offsetHeight-parseFloat(getComputedStyle(p).flexBasis),0);
+    available=[above,below].reduce((sum,p)=>sum+p.getBoundingClientRect().height-parseFloat(getComputedStyle(p).flexBasis),0);
     bar.setPointerCapture(e.pointerId);
   };
   bar.onpointermove=e=>{
@@ -101,34 +99,22 @@ function syncDividers(){
 }
 function bindPanels(){
   const panels=$('panels'), dock=$('dock');
-  const tools=Array.from($('panelTools').children);
-  const target=btn=>$(btn.getAttribute('aria-controls'));
   function sync(){
     syncDividers();
-    for(const btn of tools){
-      const open=target(btn).open;
-      btn.setAttribute('aria-pressed',String(open));
-      btn.title=(open?'Zamknij panel · ':'Otwórz panel · ')+btn.textContent;
-    }
-    $('settings').setAttribute('aria-expanded',String(!dock.hidden && !!panels.querySelector('dialog[open]')));
+    $('settings').setAttribute('aria-expanded',String(!dock.hidden));
   }
   new MutationObserver(sync).observe(panels,{attributes:true,attributeFilter:['open'],subtree:true});
+  new MutationObserver(sync).observe(dock,{attributes:true,attributeFilter:['hidden']});
   $('settings').setAttribute('aria-controls','dock');
   $('settings').onclick=()=>{
-    if(!panels.querySelector('dialog[open]'))openPanel('modelsPanel');
-    else {
-      dock.hidden=!dock.hidden;
-      if(dock.hidden)clearKeyFields();
-    }
-    sync();
+    if(dock.hidden && !panels.querySelector('dialog[open]:not(.folded)'))openPanel('modelsPanel');
+    else dock.hidden=!dock.hidden;
+    if(dock.hidden)clearKeyFields();
   };
-  for(const btn of tools){
-    const panel=target(btn);
-    btn.onclick=()=>panel.open?closePanel(panel):openPanel(panel.id);
-  }
   for(const toggle of panels.querySelectorAll('[data-fold]')){
     const panel=toggle.closest('dialog');
-    toggle.onclick=()=>foldPanel(panel,!panel.classList.contains('folded'));
+    if(panel.open)foldPanel(panel,true);
+    toggle.onclick=()=>panel.classList.contains('folded')?openPanel(panel.id):foldPanel(panel,true);
   }
   for(const event of ['pointerdown','focusin'])panels.addEventListener(event,e=>{
     const panel=e.target.closest('dialog');
@@ -172,8 +158,10 @@ function bindPanels(){
   document.addEventListener('keydown',e=>{
     if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open)return;
     if(dock.hidden)return;
-    const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
-    if(panel){e.preventDefault();closePanel(panel);}
+    const panel=panelHistory.findLast(p=>p.open && p.offsetHeight && !p.classList.contains('folded'));
+    e.preventDefault();
+    if(panel)closePanel(panel);
+    else dock.hidden=true;
   });
 }
 function selectTheme(dark){
@@ -279,7 +267,7 @@ async function applyAudio(){
     selected=ids;
     localStorage.setItem('devices',JSON.stringify(ids));
     labels();
-    $('audioPanel').close();
+    closePanel($('audioPanel'));
   } catch(e){$('audioError').textContent=String(e);}
   finally{$('applyAudio').disabled=false;}
 }
@@ -338,19 +326,32 @@ function discover(candidates){
 function renderSuggestions(){
   const candidates=activeSuggestions.filter(({kind,value})=>$(kind==='language'?'langMode':'termMode').value!=='off' &&
     !ignored.has(identity(kind,value)) && !dict[kind].some(x=>normalize(x)===normalize(value)));
-  for(const [id,limit] of [['suggestions',3],['moreSuggestions',128]]){
+  for(const [id,limit] of [['suggestions',1],['moreSuggestions',128]]){
     const box=$(id);box.replaceChildren();
-    for(const {kind,value} of lastAdded.slice(0,id==='suggestions'?1:4)){
+    for(const {kind,value} of lastAdded.slice(0,id==='suggestions'?(candidates.length?0:1):4)){
       box.append(button('Dodano '+tag(kind,value)+' · Cofnij',()=>removeEntry(kind,value),'chip undo'));
     }
     for(const {kind,value} of candidates.slice(0,limit)){
       const item=document.createElement('span');item.className='suggest';
-      item.append(button('＋ '+tag(kind,value),()=>{addEntry(kind,value);vocabularyChanged();}),
-        button('×',()=>{ignored.add(identity(kind,value));renderSuggestions();}));
-      item.lastChild.title='Pomiń '+value;
+      const name=tag(kind,value);
+      const label=line(item,'span',kind==='language'?'Dodać język?':'Dodać do słownika?');
+      label.className='suggestLabel';
+      line(label,'strong',name).title=name;
+      const add=button('Dodaj',()=>{
+        if(addEntry(kind,value)){
+          lastAdded=[{kind,value},...lastAdded].slice(0,4);
+          vocabularyChanged();
+        }
+      },'addTerm');
+      const skip=button('Pomiń',()=>{ignored.add(identity(kind,value));renderSuggestions();});
+      add.setAttribute('aria-label','Dodaj '+name);
+      skip.setAttribute('aria-label','Pomiń '+name);
+      item.append(add,skip);
       box.append(item);
     }
   }
+  $('manageTerms').textContent=candidates.length>1?'Więcej ('+(candidates.length-1)+') ›':'Słownik ›';
+  $('learning').classList.toggle('hasSuggestion',!!candidates.length);
   $('learning').hidden=!$('suggestions').childElementCount;
 }
 function resetDiscovery(){
@@ -403,7 +404,7 @@ function bindPreferences(){
   action('sound',()=>{
     if(!$('audioPanel').open)return openAudio();
     if($('dock').hidden || $('audioPanel').classList.contains('folded'))openPanel('audioPanel');
-    else $('audioPanel').close();
+    else closePanel($('audioPanel'));
   });
   $('applyAudio').onclick=applyAudio;
   const search=$('languageSearch');

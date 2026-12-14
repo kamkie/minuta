@@ -96,13 +96,7 @@
     <button id="testStop" data-close>Zakończ test</button>
   </dialog>
   <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Szerokość paneli" tabindex="0" title="Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić domyślną."></div>
-  <section id="dock" aria-label="Panele boczne">
-    <div id="panelTools" role="group" aria-label="Panele ustawień">
-      <button aria-controls="modelsPanel">Modele</button>
-      <button aria-controls="termsPanel">Języki i słownik</button>
-      <button aria-controls="promptsPanel">Prompty</button>
-      <button aria-controls="keysPanel">Klucze API</button>
-    </div>
+  <section id="dock" aria-label="Panele boczne" hidden>
     <div id="panels">
   <dialog id="costPanel" aria-labelledby="costTitle">
     <header><button id="costTitle" data-fold>Koszty i czasy odpowiedzi</button><button aria-label="Zamknij koszty" data-close>×</button></header>
@@ -121,8 +115,8 @@
     <p id="audioError" role="alert"></p>
     <button id="applyAudio">Zastosuj</button>
   </dialog>
-  <dialog id="modelsPanel" aria-labelledby="modelsTitle">
-    <header><button id="modelsTitle" data-fold>Modele i konto</button><button aria-label="Zamknij modele i konto" data-close>×</button></header>
+  <dialog id="modelsPanel" aria-labelledby="modelsTitle" class="setting folded" open>
+    <header><button id="modelsTitle" data-fold aria-controls="models">Modele i konto</button></header>
     <section id="models">
       <label>Konto API<select id="account"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select></label>
       <label>Transkrypcja<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (po frazie)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · lokalnie, po frazie</option></select></label>
@@ -141,8 +135,8 @@
       <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
     </section>
   </dialog>
-  <dialog id="termsPanel" aria-labelledby="termsTitle">
-    <header><button id="termsTitle" data-fold>Języki i słownik</button><button aria-label="Zamknij języki i słownik" data-close>×</button></header>
+  <dialog id="termsPanel" aria-labelledby="termsTitle" class="setting folded" open>
+    <header><button id="termsTitle" data-fold aria-controls="terms">Języki i słownik</button></header>
     <section id="terms">
       <div class="row"><h3>Języki rozmowy</h3><select id="langMode" aria-label="Wykrywanie języków"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
       <div id="languages" class="tags"></div>
@@ -155,8 +149,8 @@
       <div id="moreSuggestions"></div>
     </section>
   </dialog>
-  <dialog id="promptsPanel" aria-labelledby="promptsTitle">
-    <header><button id="promptsTitle" data-fold>Prompty</button><small id="timing"></small><button aria-label="Zamknij prompty" data-close>×</button></header>
+  <dialog id="promptsPanel" aria-labelledby="promptsTitle" class="setting folded" open>
+    <header><button id="promptsTitle" data-fold aria-controls="prompts">Prompty</button><small id="timing"></small></header>
       <section id="prompts">
         <div class="row"><label for="hintPrompt">Podpowiedzi</label><select id="hintTime"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
         <textarea id="hintPrompt">Pomóż mi prowadzić rozmowę. Gdy ktoś o coś pyta, zaproponuj krótką odpowiedź, którą mogę powiedzieć. W innym przypadku wskaż najważniejszą lukę i jedno pytanie, które ją wyjaśni. Maksymalnie dwa zdania.</textarea>
@@ -165,8 +159,8 @@
       </section>
 
   </dialog>
-  <dialog id="keysPanel" aria-labelledby="keysTitle">
-    <header><button id="keysTitle" data-fold>Klucze API</button><button aria-label="Zamknij klucze API" data-close>×</button></header>
+  <dialog id="keysPanel" aria-labelledby="keysTitle" class="setting folded" open>
+    <header><button id="keysTitle" data-fold aria-controls="keys">Klucze API</button></header>
     <section id="keys">
       <label>Profil kluczy<select id="keyAccount"><option value="personal">Prywatny</option><option value="work">Służbowy</option></select></label>
       <p>Minuta zapisuje klucze w Menedżerze poświadczeń Windows. Zapisany klucz ma pierwszeństwo przed zmienną środowiskową.</p>

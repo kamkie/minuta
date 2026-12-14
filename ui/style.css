@@ -175,15 +175,29 @@ dialog .device { display:flex; align-items:center; gap:12px; padding:12px 10px; 
 #terms #termInput { margin:0 }
 .tags,#suggestions,#moreSuggestions { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; min-width:0 }
 .chip,.suggest button { padding:6px 9px; font-size:12px; background:var(--soft); color:var(--accent); overflow-wrap:anywhere; border-radius:8px }
-.suggest { display:flex; max-width:100% }
-.suggest button:first-child { border-radius:8px 0 0 8px }
-.suggest button:last-child { border-radius:0 8px 8px 0; padding-left:3px }
+.suggest { display:flex; align-items:center; gap:7px; width:100%; min-width:0 }
+.suggestLabel { display:flex; flex-wrap:wrap; align-items:center; gap:2px 10px; min-width:0; font-size:14px; font-weight:550 }
+.suggestLabel strong { color:var(--accent); font-size:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.suggest button { padding:7px 12px; font-size:13px; white-space:nowrap }
+.suggest .addTerm { background:var(--primary); color:var(--cta); margin-left:6px }
+#moreSuggestions .suggest { flex-wrap:wrap; padding-block:8px; border-bottom:1px solid var(--line) }
+#moreSuggestions .suggestLabel { width:100% }
+#moreSuggestions .addTerm { margin-left:0 }
 .undo { font-weight:400 }
 #choices { background:var(--field); border-radius:10px; max-height:165px; overflow:auto; padding:5px; border:1px solid var(--line); margin-top:-9px }
 #choices button { width:100%; text-align:left; justify-content:flex-start; background:none; color:inherit; font-weight:400; padding:7px 12px }
 #choices button[aria-selected=true],#choices button:hover { background:var(--soft);color:var(--accent) }
-#learning { display:flex; align-items:center; margin:-8px 0 6px; justify-content:space-between }
+#learning { display:flex; align-items:center; margin:-8px 0 6px; justify-content:space-between; gap:5px }
+#learning.hasSuggestion { margin:0 0 12px; border:1px solid var(--accent); border-left:4px solid #fc48af; background:var(--soft); border-radius:11px; padding:7px 10px 7px 14px }
+#learning.hasSuggestion #suggestions { flex:1; margin:0 }
+#learning .suggest button:last-child { background:var(--surface); color:inherit }
 #manageTerms { white-space:nowrap }
+@container (max-width:680px){
+  #learning.hasSuggestion { padding:5px 6px; margin-bottom:6px }
+  #learning .suggest { gap:3px }
+  #learning .suggestLabel { font-size:12px; flex:1 }
+  #learning .suggest button,#manageTerms { padding:6px; font-size:12px }
+}
 #speaker { font-size:12px; color:var(--muted);max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .no-ai .right,.no-ai #editPrompts,.no-ai #questionForm,.no-ai #answer { display:none }
 .no-ai .panes { grid-template-columns:1fr }
@@ -260,11 +274,12 @@ dialog #analysisSettings .modelChoice {
 #splitter { display:none; flex:0 0 7px; cursor:col-resize; touch-action:none; user-select:none; background:linear-gradient(to right,transparent 3px,var(--line) 3px 4px,transparent 4px) }
 #splitter:is(:hover,:active,:focus-visible) { background:linear-gradient(to right,transparent 2px,var(--accent) 2px 5px,transparent 5px); outline:none }
 #dock { display:flex; flex-direction:column; width:var(--panel); flex:none; background:var(--surface) }
-#dock:not(:has(dialog[open])) { display:none }
-#panelTools { display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:9px 7px; border-bottom:1px solid var(--line) }
-#panelTools button { flex:auto; padding:7px 4px; background:transparent; color:var(--muted); font-size:12px; border-radius:6px; white-space:nowrap }
-#panelTools button:hover { color:var(--accent); background:var(--field) }
-#panelTools button[aria-pressed=true] { color:var(--accent); background:var(--soft); box-shadow:inset 0 -2px var(--accent) }
+#panels .setting header { background:var(--soft); margin-inline:-14px; padding-inline:14px; padding-block:0; border-top:1px solid var(--line) }
+#panels .setting [data-fold] { min-height:44px; color:var(--accent) }
+#panels .setting.folded header { background:var(--surface) }
+#panels .setting.folded [data-fold] { color:inherit }
+#panels .setting.folded header:hover { background:var(--field) }
+#panels .setting #timing { pointer-events:none; position:absolute; right:14px }
 #panels { flex:1; min-height:0; display:flex; flex-direction:column; overflow:auto; scrollbar-width:thin }
 #panels dialog { position:static; flex:var(--weight,100) 0 164px; min-height:0; width:100%; height:auto; margin:0; padding:0 14px 14px; scroll-padding-top:50px; overflow:auto; scrollbar-width:thin; box-shadow:none; border:none; container-type:inline-size }
 #panels .divider { flex:0 0 8px; background:var(--field); display:grid; place-items:center; touch-action:none; cursor:row-resize; user-select:none }

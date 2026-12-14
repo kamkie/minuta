@@ -52,7 +52,7 @@ try {
         case 'vocabulary':return;
         case 'start':return id;
         case 'meter':return {costs,speaker:'Ewa',revision:2,text:args.revision===2?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:12500,
-          suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GitOps',confident:false}]};
+          suggestions:args.revision===2?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
         case 'record_timing':{
           const task=costs.tasks.find(t=>t.mode===args.mode);
           if(!task)return;
@@ -84,7 +84,7 @@ try {
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
   const el=id=>page.locator('#'+id);
-  const tool=name=>page.locator('#panelTools [aria-controls="'+name+'Panel"]');
+  const tool=name=>el(name+'Title');
   const close=()=>page.keyboard.press('Escape');
   await page.waitForSelector('#outputs input[value=abc]',{state:'attached'});
   assert.equal(await el('account').inputValue(),'personal');
@@ -145,7 +145,7 @@ try {
   await el('stt').selectOption('gpt-live-transcribe');
   await tool('keys').click();
   assert(await el('modelsPanel').isVisible());
-  assert.equal(await tool('keys').getAttribute('aria-pressed'),'true');
+  assert.equal(await tool('keys').getAttribute('aria-expanded'),'true');
   await page.screenshot({path:'target/keys.png'});
   const field=page.getByLabel('Klucz Gemini');
   await field.fill('sample-test-value');
@@ -154,7 +154,7 @@ try {
   assert.equal(await field.inputValue(),'');
   assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes('sample-test-value')));
   await field.fill('sample-unsaved');
-  await page.locator('#keysPanel [data-close]').click();
+  await tool('keys').click();
   assert.equal(await field.inputValue(),'');
   assert(await el('modelsPanel').isVisible());
   await tool('terms').click();
@@ -164,9 +164,10 @@ try {
   await el('termInput').press('Enter');
   await page.screenshot({path:'target/settings.png'});
   await close();
-  assert(!await el('termsPanel').isVisible());
+  assert(!await el('terms').isVisible());
   assert(await el('modelsPanel').isVisible());
   await tool('models').click();
+  await el('settings').click();
   assert(!await el('dock').isVisible());
   await el('title').fill('Release plan');
   await el('sound').click();
@@ -185,7 +186,11 @@ try {
   await el('sound').click();
   await page.locator('#microphones input[value=mic2]').check();
   await el('applyAudio').click();
-  await el('suggestions').getByText(/GitOps/).click();
+  assert.match(await el('suggestions').innerText(),/Dodać do słownika/);
+  await page.screenshot({path:'target/suggestion.png'});
+  await el('suggestions').getByRole('button',{name:'Pomiń GUI'}).click();
+  await el('suggestions').getByRole('button',{name:'Dodaj GitOps'}).click();
+  assert.doesNotMatch(await el('keywords').textContent(),/GUI/);
   await el('pause').click();
   await page.getByText('Wznów',{exact:true}).click();
   await el('editPrompts').click();
@@ -210,7 +215,7 @@ try {
   await el('question').focus();
   await page.screenshot({path:'target/independent-panels.png'});
   const split=page.locator('#panels .divider');
-  const topHeight=()=>el('promptsPanel').evaluate(e=>e.offsetHeight);
+  const topHeight=()=>el('termsPanel').evaluate(e=>e.offsetHeight);
   const equalHeight=await topHeight();
   const pos=await split.boundingBox();
   await page.mouse.move(pos.x+80,pos.y+4);
@@ -224,7 +229,10 @@ try {
   assert.equal(await topHeight(),equalHeight);
   assert(await el('hintPrompt').isVisible());
   assert(await el('languageSearch').isVisible());
-  assert(await el('promptsPanel').evaluate(p=>p.getBoundingClientRect().bottom<=document.querySelector('#termsPanel').getBoundingClientRect().top));
+  assert(await page.evaluate(()=>{
+    const buttons=[...document.querySelectorAll('.setting [data-fold]')].map(e=>e.getBoundingClientRect());
+    return buttons.length===4 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
+  }));
   await el('promptsTitle').click();
   assert(!await el('hintPrompt').isVisible());
   assert.equal(await split.count(),0);
@@ -236,7 +244,7 @@ try {
   await el('promptsTitle').click();
   assert.equal(await el('hintPrompt').inputValue(),'Zapytaj o testy');
   await el('sound').click();
-  assert.equal(await page.locator('#panels dialog[open]').count(),3);
+  assert.equal(await page.locator('#panels dialog[open]:not(.folded)').count(),3);
   await close();
   assert(!await el('audioPanel').isVisible());
   await tool('terms').click();
@@ -345,7 +353,7 @@ try {
   await tool('models').click();
   await tool('keys').click();
   await tool('prompts').click();
-  assert.equal(await page.locator('#panels dialog[open]').count(),4);
+  assert.equal(await page.locator('#panels dialog[open]:not(.folded)').count(),4);
   for(const name of ['models','terms','prompts','keys']){
     const pane=el(name+'Panel');
     await pane.scrollIntoViewIfNeeded();
@@ -376,6 +384,7 @@ try {
   await el('account').selectOption('');
   await close();
   await tool('terms').click();
+  await el('settings').click();
   assert(await el('record').isEnabled());
   await page.screenshot({path:'target/compact.png'});
   assert(await page.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth));
