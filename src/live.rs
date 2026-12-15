@@ -285,8 +285,8 @@ impl Captions {
         }
         self.discovery.observe_with_language(line, language);
         self.lines.insert((ms, src), line.to_owned());
-        self.matches.remove(&(ms, src));
         if !self.panel.is_empty() {
+            self.matches.remove(&(ms, src));
             self.align(ms);
         }
         self.revision += 1;

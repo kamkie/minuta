@@ -367,6 +367,7 @@ fn teams_panel_closing_keeps_old_names_and_restores_default_labels() {
     assert_eq!(c.preview(), "Ewa · We can ship");
     c.insert(3000, 0, "We can ship on Friday");
     c.panel_update(vec![], 3200);
+    c.insert(1000, 1, "We can ship on Friday.");
     c.insert(4000, 1, "We can ship on Friday");
     assert!(c.preview().starts_with("Rozmówcy"));
     let txt = c.transcript();
