@@ -2065,19 +2065,23 @@ dependencies = [
 
 [[package]]
 name = "minuta"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "cpal",
  "futures-util",
+ "hex",
  "hound",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "whatlang",
