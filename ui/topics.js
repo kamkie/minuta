@@ -23,6 +23,7 @@ function openTopics(data){
 }
 
 function clearSources(){
+  if(prepared)prepared.sources=[];
   sources=[];
   $('sourceMessage').textContent='';
   renderSources();

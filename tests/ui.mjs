@@ -975,6 +975,11 @@ try {
   assert.equal(await el('question').inputValue(),'');
   assert.equal(await el('answer').textContent(),'');
   assert(await el('noQuestions').isVisible());
+  await el('new').click();
+  await el('prepareTopics').click();
+  await el('careerFiles').setInputFiles({name:'tymczasowe.txt',mimeType:'text/plain',buffer:Buffer.from('Projekt')});
+  await el('careerSources').getByText('tymczasowe.txt').waitFor();
+  await close();
   await el('list').getByText('Release plan',{exact:false}).first().click();
   await el('questionsTab').click();
   assert.equal(await page.locator('#savedAnswers section').count(),3);
@@ -999,6 +1004,7 @@ try {
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='rename_meeting')),false);
   await el('new').click();
   await el('prepareTopics').click();
+  assert.equal(await el('careerSources').textContent(),'');
   await el('newTopic').fill('Następna rozmowa');
   await el('newTopic').press('Enter');
   await el('careerFiles').setInputFiles({name:'kryteria.txt',mimeType:'text/plain',buffer:Buffer.from('Planowanie')});
