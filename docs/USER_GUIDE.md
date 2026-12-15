@@ -18,9 +18,9 @@ In **Models and account**, choose a personal or work profile. Under **API keys**
 | --- | --- |
 | Live partial captions | OpenAI `gpt-live-transcribe` or Gemini Transcribe Live 1 |
 | Transcribe completed phrases | OpenAI `gpt-transcribe` or local Whisper |
-| Hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
+| Conversation analysis, hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
 
-Each profile remembers its four analysis models independently. You can change them during a call. With analysis enabled, Minuta refreshes model lists for configured providers in the background on startup, when you first choose a profile, after key changes, and hourly outside recordings. If a refresh fails, the last list is still available. You can enter a model ID manually. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
+Each profile remembers its five analysis models independently. You can change them during a call. With analysis enabled, Minuta refreshes model lists for configured providers in the background on startup, when you first choose a profile, after key changes, and hourly outside recordings. If a refresh fails, the last list is still available. You can enter a model ID manually. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
 
 For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_KEY_PERSONAL`, or `ANTHROPIC_API_KEY_PERSONAL`. Replace `_PERSONAL` with `_WORK` for the work profile. Personal Gemini and Claude profiles can also use unsuffixed variables. Removing a stored key leaves environment variables in place.
 
@@ -59,19 +59,29 @@ For a one-on-one call, enable **One-on-one** before recording. Enter the remote 
 
 Start with **New meeting**, optionally enter a title, then select **Start recording**. The meeting list collapses to make room for the transcript. The right toolbar opens up to two panels. A third replaces the older panel. Use **Settings** to hide or restore the panels, or **Esc** to close the most recent one.
 
-Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore the hint to 30% of its column. The dividers also support the arrow keys.
+Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore hints to 55% of its column. The dividers also support the arrow keys.
 
 ### Hints and notes
 
-**Prompts** lets you edit or reset the instructions for each task. Hints default to every 15 seconds and live notes to every three minutes. Automatic calls wait for new speech. **Get hint** and **Refresh** run immediately. Shorter intervals can increase costs. Minuta filters repeated suggestions and can include the last question and answer in hints.
+Choose a fast **Conversation analysis** model in **Models and account**. It reads completed turns in batches and remembers questions, answers, and unresolved parts. The separate **Hints** model checks proposed resolutions against the original question and quoted evidence, then suggests what to say. Both calls are billed. The checks can make mistakes, especially when speaker labels are uncertain.
+
+**Prompts** lets you edit wording preferences, include the latest question and answer, and choose a refresh interval. Hints default to every 15 seconds and live notes to every three minutes. A new question or a return to the subject can bring hints forward. Between updates, analysis can run as often as every five seconds when there is new speech. Automatic mode also processes outstanding turns when you stop. Set hints to **On demand** to run both steps manually. When catching up after a long gap, analysis may need multiple requests.
+
+The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. Pin a subject to keep it in focus as facts change. Pinning a standalone suggestion adds a topic. Dismiss hides that wording and leaves the topic open. **New wording** requests alternatives. **Collapse** gives more room to hints in the stacked layout.
 
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
-### Topics and requirements
+### Meeting goal and topics
 
-Open **Topics and requirements** before or during a call. Add each question separately. Hints can mark a topic **Covered** or **Deferred** when supported by a quote from the recent transcript. An incomplete answer should keep it **Open**. You can change the status manually. Topics are saved from the start of recording.
+Open **Meeting goal and topics** before or during a call. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned subjects are saved in the meeting’s local `topics.json`. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
 
-**Add files** accepts UTF-8 TXT, MD, and CSV files. Minuta searches them locally and sends up to four excerpts of 600 characters each, including filenames and line numbers, to hint and question models. If nothing matches, it uses the start of the files. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
+**Open** shows unresolved issues first. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
+
+- Select **＋ Add topic** to keep track of a question yourself.
+- Expand a row to inspect the intent, known facts and transcript excerpts. **Bring back** asks for a way to return to the subject.
+- The check mark moves a row to **Covered**. The clock moves it to **Later**. Expand either group to reopen a topic. You can undo the latest manual status change or removal.
+
+**Reference files** accepts UTF-8 TXT, MD and CSV files, such as a release plan or a career path. Minuta ranks excerpts locally using the recent transcript, goal, questions and open gaps. It sends up to four matching excerpts of 600 characters each, including filenames and line numbers, to analysis, hints and questions. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
 
 ### Ask a question
 
@@ -106,8 +116,10 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | Feature | What it sends |
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
-| Hints, questions, live notes | Relevant transcript, current notes, instructions, and applicable excerpts or attachments |
-| Full notes | Full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
+| Conversation analysis | New transcript turns with recent context, working notes, goal, topics and matching reference excerpts |
+| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer |
+| Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
+| Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |
 
 **Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history.
