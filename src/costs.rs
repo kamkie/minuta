@@ -216,13 +216,24 @@ impl Report {
                 .to_owned()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                speech: crate::i18n::tr("No earlier data", "Brak wcześniejszych danych").into(),
+                speech: "no_earlier_data".into(),
                 ..Default::default()
             }),
             Err(e) => Err(e.to_string()),
         }
     }
     pub fn markdown(&self, lang: crate::i18n::Language) -> String {
+        let speech = self
+            .speech
+            .split(" + ")
+            .map(|model| match model {
+                "no_earlier_data" | "Brak wcześniejszych danych" | "No earlier data" => {
+                    lang.text("No earlier data", "Brak wcześniejszych danych")
+                }
+                model => model,
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
         let audio = self.audio_usd.map_or_else(
             || lang.text("rate unavailable", "brak stawki").into(),
             |v| format!("{v:.6} USD"),
@@ -267,7 +278,7 @@ impl Report {
             lang,
             "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}- Analysis — {llm}\n- {label} — {total:.6} USD\n\n",
             "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}- Analiza — {llm}\n- {label} — {total:.6} USD\n\n",
-            self.speech
+            speech
         )
     }
 }
@@ -275,6 +286,26 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_history_uses_the_export_language_even_after_resume() {
+        use crate::i18n::Language;
+        let dir = tempfile::tempdir().unwrap();
+        let mut report = Report::load_for_update(dir.path()).unwrap();
+        assert_eq!(report.speech, "no_earlier_data");
+        report.resume("whisper");
+        assert!(
+            report
+                .markdown(Language::Polish)
+                .contains("Brak wcześniejszych danych + whisper")
+        );
+        report.speech = "Brak wcześniejszych danych + whisper".into();
+        assert!(
+            report
+                .markdown(Language::English)
+                .contains("No earlier data + whisper")
+        );
+    }
+
     #[test]
     fn resume_preserves_saved_rates_tasks_and_repeated_meter_reads() {
         let mut r = Report::new("gpt-live-transcribe");

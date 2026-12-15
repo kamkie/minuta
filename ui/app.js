@@ -778,7 +778,8 @@ function showBill(){
     line(row,'p',localize('Input tokens ')+task.input+localize(' (including cached ')+task.cached+localize(') · output ')+task.output+(task.reasoning?localize(' (including reasoning ')+task.reasoning+')':''));
   }
   line(content,'h3',localize('Transcript'));
-  line(content,'strong',costs.speech==='Brak wcześniejszych danych'?localize('No earlier data'):costs.speech);
+  const speechLabel=model=>['no_earlier_data','Brak wcześniejszych danych','No earlier data'].includes(model)?localize('No earlier data'):model;
+  line(content,'strong',costs.speech.split(' + ').map(speechLabel).join(' + '));
   if(costs.repair_ms)line(content,'p',localize('Including repair · gpt-transcribe · ')+seconds(costs.repair_ms)+' · '+amount(costs.repair_ms/60000*0.0045));
   if(costs.recognition){
     const {commits,empty,recovered}=costs.recognition;
@@ -788,7 +789,7 @@ function showBill(){
     });
   }
   if(costs.audio_segments?.length){
-    costs.audio_segments.forEach((s,i)=>line(content,'p',localize('Segment ')+(i+1)+' · '+s.model+' · '+amount(s.usd)+localize(' · Microphone ')+seconds(s.ms[0])+localize(' · Computer ')+seconds(s.ms[1])));
+    costs.audio_segments.forEach((s,i)=>line(content,'p',localize('Segment ')+(i+1)+' · '+speechLabel(s.model)+' · '+amount(s.usd)+localize(' · Microphone ')+seconds(s.ms[0])+localize(' · Computer ')+seconds(s.ms[1])));
   } else if(costs.speech==='whisper')line(content,'p',localize('Local processing · USD 0'));
   else {
     const lanes=line(content,'div','');lanes.className='lanes';
