@@ -318,8 +318,11 @@ impl Captions {
             return None;
         }
         let mut local = None;
-        for (&(_, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
+        for (&(time, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
             if src == 1 {
+                if self.corrections.contains_key(&time) {
+                    continue;
+                }
                 if other != name {
                     return None;
                 }
@@ -395,6 +398,18 @@ impl Captions {
                 })
                 .ok_or("Wypowiedź uległa zmianie.")?;
             self.corrections.insert(ms, name.to_owned());
+            self.tentative.remove(&ms);
+            // Invalidate dependent guesses even for an old turn or a closed panel.
+            if self.matches.contains_key(&(ms, 1)) {
+                for (&(time, src), _) in self.lines.range((ms, 1)..=(ms.saturating_add(15_000), 1)) {
+                    if src == 1 && time != ms {
+                        if self.matches.contains_key(&(time, 1)) {
+                            break;
+                        }
+                        self.tentative.remove(&time);
+                    }
+                }
+            }
         }
         self.revision += 1;
         self.checkpoint(dir);
