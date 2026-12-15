@@ -554,6 +554,27 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
 }
 
 #[test]
+fn delayed_remote_recognition_does_not_make_an_echo_the_interviewer() {
+    let mut c = Captions::default();
+    c.set_pair("").unwrap();
+    let text = "Mam komplet testów";
+    c.panel_update(
+        vec![crate::teams::Entry {
+            name: "Ewa".into(),
+            time: "0:00".into(),
+            text: text.into(),
+        }],
+        100,
+    );
+    c.insert(900, 1, text);
+    c.insert(30000, 0, text);
+    c.insert(29900, 1, text);
+    assert_eq!(c.assigned.as_deref(), Some("Ewa"));
+    assert!(c.matches.contains_key(&(900, 1)));
+    assert!(!c.matches.contains_key(&(30000, 0)));
+}
+
+#[test]
 fn pair_names_the_channel_without_echoes_and_reverts_on_third_participant() {
     let mut c = Captions::default();
     c.set_pair("").unwrap();

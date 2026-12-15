@@ -384,17 +384,26 @@ impl Captions {
     fn align(&mut self, now: u64) -> bool {
         let recent = (now.saturating_sub(33_000), 0)..;
         let mut changed = false;
-        let mut seen = BTreeSet::new();
+        let cutoff = now.saturating_sub(18_000);
+        let mut seen: BTreeSet<_> = self
+            .matches
+            .range(..(cutoff, 0))
+            .filter(|&(&(at, src), _)| src == 1 && !self.corrections.contains_key(&at))
+            .map(|(_, n)| n.clone())
+            .collect();
         for (&key, text) in self.lines.range((now.saturating_sub(18_000), 0)..) {
             // The first source to use a phrase is stronger evidence than an echo.
             let Some(name) = crate::speakers::by_text(&self.panel, text) else {
                 continue;
             };
             if key.1 == 0 && seen.contains(name) {
+                if self.matches.get(&key).is_some_and(|n| n == name) {
+                    self.matches.remove(&key);
+                }
                 continue;
             }
             if key.1 == 1 {
-                seen.insert(name);
+                seen.insert(name.to_owned());
             }
             if let std::collections::btree_map::Entry::Vacant(slot) = self.matches.entry(key) {
                 slot.insert(name.to_owned());
@@ -409,8 +418,8 @@ impl Captions {
             .rev()
             .find_map(|(&(_, src), n)| (src == 0).then(|| n.clone()));
         if let Some(local) = &local {
-            self.matches.retain(|&(_, src), name| {
-                let keep = src == 0 || name != local;
+            self.matches.retain(|&(at, src), name| {
+                let keep = at < cutoff || src == 0 || name != local;
                 changed |= !keep;
                 keep
             });
