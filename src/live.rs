@@ -311,14 +311,14 @@ impl Captions {
     fn candidate(&self, ms: u64) -> Option<&str> {
         let (&(at, _), name) = self
             .matches
-            .range(..=(ms, 1))
+            .range((ms.saturating_sub(15_000), 1)..=(ms, 1))
             .rev()
             .find(|&(&(_, src), _)| src == 1)?;
-        if ms - at > 15_000 || self.corrections.contains_key(&at) {
+        if self.corrections.contains_key(&at) {
             return None;
         }
         let mut local = None;
-        for (&(_, src), other) in &self.matches {
+        for (&(_, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
             if src == 1 {
                 if other != name {
                     return None;

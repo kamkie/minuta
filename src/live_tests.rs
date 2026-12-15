@@ -341,6 +341,10 @@ fn remote_guesses_require_a_recent_match_and_yield_to_corrections() {
     assert!(c.transcript().contains("Jan · Tak"));
     c.insert(21000, 1, "Tak");
     assert!(c.transcript().ends_with("Rozmówcy · Tak"));
+    c.panel_update(vec![row("Ola", "Nowe zadanie zespołu")], 31000);
+    c.insert(31000, 1, "Nowe zadanie zespołu");
+    c.insert(32000, 1, "Tak");
+    assert!(c.transcript().ends_with("Ola (?) · Tak"));
     let saved = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
     assert!(saved.contains("Jan · Tak"));
     std::fs::remove_dir_all(dir).unwrap();
