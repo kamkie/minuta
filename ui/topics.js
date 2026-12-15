@@ -194,7 +194,7 @@ function topicArray(raw){
   return [];
 }
 
-function applyTopicChanges(raw,before,context){
+function applyTopicChanges(raw,before,context,allowNew=true){
   if(!raw || topicsError)return;
   let changed=false,added=false;
   // The byte window can start halfway through a speaker's turn.
@@ -216,7 +216,7 @@ function applyTopicChanges(raw,before,context){
       if(prior.status===change.status && prior.detail===detail && prior.quote===quote)continue;
       topics=topics.map(t=>t===prior?{...t,status:change.status,detail,quote}:t);
     }else{
-      if(added || change.status!=='open' || topics.some(t=>t.quote===quote))continue;
+      if(!allowNew || added || change.status!=='open' || topics.some(t=>t.quote===quote))continue;
       topics.push({title,status:'open',detail,quote});
       added=true;
     }

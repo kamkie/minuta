@@ -407,27 +407,29 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   };
   const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title,hint_context})=>{
     finished=true;
-    if (stale()) return;
+    if (active!==id) return;
     const total_ms=duration();
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
     if(mode==='hint'){
       const [suggestion,changes]=splitHint(answer);
       answer=suggestion;
-      applyTopicChanges(changes,before,hint_context||'');
+      applyTopicChanges(changes,before,hint_context||'',!stale());
     }
     if(mode==='summary'){
       summary=answer;
       if(suggested_title)suggestedTitle=suggested_title;
     }
     if(asking && !after)lastQA=localize('Question: ')+Array.from(question).slice(0,350).join('')+localize('\nAnswer: ')+Array.from(answer).slice(0,1100).join('');
-    if(first===null && mode!=='summary')box.scrollTop=0;
-    if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
-      box.classList.add('placeholder');
-      box.textContent=localize('Nothing to add right now.');
-    }else{
-      if(mode==='hint')recentHints=[...recentHints.slice(-3),answer];
-      showAnswer(answer);
+    if(!stale()){
+      if(first===null && mode!=='summary')box.scrollTop=0;
+      if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
+        box.classList.add('placeholder');
+        box.textContent=localize('Nothing to add right now.');
+      }else{
+        if(mode==='hint')recentHints=[...recentHints.slice(-3),answer];
+        showAnswer(answer);
+      }
     }
     if(asking && !after)finishLiveQuestion(box,question_index,question,answer);
     button.classList.remove('busy');

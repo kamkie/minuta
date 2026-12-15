@@ -133,7 +133,10 @@ try {
           if(window.holdHint){
             onDelta.onmessage('Stara sugestia');
             await new Promise(resolve=>window.releaseHint=resolve);
-            return {text:'Stara sugestia\nTOPICS: [{"title":"Nieaktualne","status":"open","detail":"Stara sprawa","quote":"po testach"}]',hint_context:transcript};
+            return {text:'Stara sugestia\nTOPICS: '+JSON.stringify([
+              {title:'Nieaktualne',status:'open',detail:'Stara sprawa',quote:'po testach'},
+              {title:'Plan wycofania',status:'open',detail:'Plan wymaga uzupełnienia.',quote:'po testach'}
+            ]),hint_context:transcript};
           }
           if(window.quietHint){
             for(const chunk of ['TO','PICS',': ','[]'])onDelta.onmessage(chunk);
@@ -931,6 +934,8 @@ try {
   await page.evaluate(()=>{window.releaseHint();return pending.get('hint');});
   assert.doesNotMatch(await el('hint').textContent(),/Stara/);
   assert.doesNotMatch(await el('topicList').textContent(),/Nieaktualne/);
+  assert.match(await el('topicList').textContent(),/Plan wymaga uzupełnienia/);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='record_timing' && c.args.mode==='hint').length),4);
   await el('meetingGoal').fill(goal);
   await page.evaluate(()=>{window.holdHint=false;window.quietHint=true;});
   await el('hintNow').click();
