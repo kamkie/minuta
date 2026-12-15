@@ -542,7 +542,9 @@ function discover(candidates){
   for(const {kind,value,confident} of candidates){
     if(ignored.has(identity(kind,value)))continue;
     const mode=$(kind==='language'?'langMode':'termMode').value;
-    if(confident && mode==='auto' && addEntry(kind,value)){
+    const unexpected=kind==='language' && dict.language.includes('pl') && dict.language.includes('en')
+      && ['ru','uk','be','sr','bg','mk','kk','mn','ky','tg'].includes(value);
+    if(confident && !unexpected && mode==='auto' && addEntry(kind,value)){
       lastAdded.unshift({kind,value});
       lastAdded=lastAdded.slice(0,4);
       changed=true;

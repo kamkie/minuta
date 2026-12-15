@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc::Receiver},
     time::Duration,
@@ -247,14 +247,18 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
 
 #[derive(Default)]
 pub struct Captions {
+    pub spans: BTreeMap<(u64, usize), (u64, u64)>,
+    pub pair: bool,
+    pub assigned: Option<String>,
+    participants: BTreeSet<String>,
     pub connected: [bool; 2],
-    prefix: String,
-    offset_ms: u64,
+    pub prefix: String,
+    pub offset_ms: u64,
     pub sent_ms: [u64; 2],
     pub recognition: crate::costs::Recognition,
-    lines: BTreeMap<(u64, usize), String>,
+    pub lines: BTreeMap<(u64, usize), String>,
     matches: BTreeMap<(u64, usize), String>,
-    corrections: BTreeMap<u64, String>,
+    pub corrections: BTreeMap<u64, String>,
     tentative: BTreeMap<u64, String>,
     panel_ms: u64,
     pub panel: Vec<crate::teams::Entry>,
@@ -265,6 +269,24 @@ pub struct Captions {
     pub error: Option<String>,
 }
 impl Captions {
+    pub fn set_pair(&mut self, name: &str) -> Result<()> {
+        if !name.is_empty() && name != "Rozmówcy" {
+            crate::store::validate_speaker(name)?;
+            self.assigned = Some(name.to_owned());
+        } else {
+            self.assigned = None;
+        }
+        self.pair = true;
+        Ok(())
+    }
+    pub fn assign_channel(&mut self, dir: &std::path::Path, name: &str) -> Result<()> {
+        self.set_pair(name)?;
+        // A deliberate channel edit overrides automatic pairing.
+        self.pair = false;
+        self.revision += 1;
+        self.checkpoint(dir);
+        self.flush(dir)
+    }
     // Keep previously edited captions verbatim. Recognition and Teams timestamps
     // are relative to the current segment, including after a reconnect.
     pub fn resume(prefix: String, offset_ms: u64) -> Feed {
@@ -284,7 +306,8 @@ impl Captions {
             return;
         }
         self.discovery.observe_with_language(line, language);
-        self.lines.insert((ms, src), line.to_owned());
+        self.lines
+            .insert((ms, src), line.replace(['\n', '\r'], " "));
         if !self.panel.is_empty() {
             self.matches.remove(&(ms, src));
             self.align(ms);
@@ -297,6 +320,8 @@ impl Captions {
             return false;
         }
         self.panel = rows;
+        self.participants
+            .extend(self.panel.iter().map(|r| r.name.clone()));
         if self.panel.is_empty() {
             return false;
         }
@@ -311,19 +336,30 @@ impl Captions {
     fn candidate(&self, ms: u64) -> Option<&str> {
         let (&(at, _), name) = self
             .matches
-            .range((ms.saturating_sub(15_000), 1)..=(ms, 1))
-            .rev()
-            .find(|&(&(_, src), _)| src == 1)?;
+            .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
+            .filter(|&(&(_, src), _)| src == 1)
+            .min_by_key(|&(&(at, _), _)| at.abs_diff(ms))?;
+        if at > ms
+            && self
+                .lines
+                .range((ms, 1)..(at, 1))
+                .any(|(&(_, src), _)| src == 0)
+        {
+            return None;
+        }
         if self.corrections.contains_key(&at) {
             return None;
         }
         // The microphone user can be silent for the entire remote answer.
         let local = self
             .matches
-            .range(..=(ms, 0))
+            .range(..)
             .rev()
             .find_map(|(&(_, src), speaker)| (src == 0).then_some(speaker));
-        for (&(time, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
+        for (&(time, src), other) in self
+            .matches
+            .range((ms.saturating_sub(18_000), 0)..=(ms.max(at), 1))
+        {
             if src == 1 {
                 if self.corrections.contains_key(&time) {
                     continue;
@@ -347,14 +383,80 @@ impl Captions {
     }
 
     fn align(&mut self, now: u64) -> bool {
-        let recent = (now.saturating_sub(18_000), 0)..;
+        let recent = (now.saturating_sub(33_000), 0)..;
         let mut changed = false;
-        for (&key, text) in self.lines.range(recent.clone()) {
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.matches.entry(key)
-                && let Some(name) = crate::speakers::by_text(&self.panel, text)
-            {
+        let cutoff = now.saturating_sub(18_000);
+        let mut seen: BTreeSet<_> = self
+            .matches
+            .range(..(cutoff, 0))
+            .filter(|&(&(at, src), _)| src == 1 && !self.corrections.contains_key(&at))
+            .map(|(_, n)| n.clone())
+            .collect();
+        for (&key, text) in self.lines.range((now.saturating_sub(18_000), 0)..) {
+            // The first source to use a phrase is stronger evidence than an echo.
+            let Some(name) = crate::speakers::by_text(&self.panel, text) else {
+                continue;
+            };
+            if key.1 == 0 && seen.contains(name) {
+                if self.matches.get(&key).is_some_and(|n| n == name) {
+                    self.matches.remove(&key);
+                }
+                continue;
+            }
+            if key.1 == 1 {
+                if self
+                    .matches
+                    .range(..key)
+                    .rev()
+                    .find(|&(&(_, src), _)| src == 0)
+                    .is_some_and(|(_, local)| local == name)
+                {
+                    continue;
+                }
+                seen.insert(name.to_owned());
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.matches.entry(key) {
                 slot.insert(name.to_owned());
                 changed |= key.1 == 1;
+            }
+        }
+        // A remote answer can repeat the question word for word. A later
+        // microphone match also invalidates an earlier attribution.
+        let local = self
+            .matches
+            .iter()
+            .rev()
+            .find_map(|(&(_, src), n)| (src == 0).then(|| n.clone()));
+        if let Some(local) = &local {
+            self.matches.retain(|&(at, src), name| {
+                let keep = at < cutoff || src == 0 || name != local;
+                changed |= !keep;
+                keep
+            });
+        }
+        if self.pair {
+            let remotes: BTreeSet<_> = self
+                .matches
+                .iter()
+                .filter(|&(&(ms, src), _)| src == 1 && !self.corrections.contains_key(&ms))
+                .map(|(_, n)| n.clone())
+                .collect();
+            if self.participants.len() > 2
+                || remotes.len() > 1
+                || self
+                    .assigned
+                    .as_ref()
+                    .is_some_and(|n| Some(n) == local.as_ref())
+            {
+                self.pair = false;
+                self.assigned = None;
+                changed = true;
+            } else if self.assigned.is_none()
+                && remotes.len() == 1
+                && (local.is_some() || self.participants.len() == 1)
+            {
+                self.assigned = remotes.into_iter().next();
+                changed = true;
             }
         }
         for (&(ms, src), _) in self.lines.range(recent) {
@@ -406,12 +508,11 @@ impl Captions {
             self.tentative.remove(&ms);
             // Invalidate dependent guesses even for an old turn or a closed panel.
             if self.matches.contains_key(&(ms, 1)) {
-                for (&(time, src), _) in self.lines.range((ms, 1)..=(ms.saturating_add(15_000), 1))
+                for (&(time, src), _) in self
+                    .lines
+                    .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
                 {
                     if src == 1 && time != ms {
-                        if self.matches.contains_key(&(time, 1)) {
-                            break;
-                        }
                         self.tentative.remove(&time);
                     }
                 }
@@ -455,6 +556,7 @@ impl Captions {
                     if src == 1 {
                         self.corrections
                             .get(&ms)
+                            .or(self.assigned.as_ref())
                             .or_else(|| self.matches.get(&(ms, src)))
                             .or_else(|| self.tentative.get(&ms))
                             .map(String::as_str)
@@ -482,7 +584,14 @@ impl Captions {
             .iter()
             .map(|((src, _), line)| {
                 let name = if *src == 1 {
-                    if let Some(name) = crate::speakers::by_text(&self.panel, line) {
+                    if let Some(name) = self.assigned.as_deref().or_else(|| {
+                        crate::speakers::by_text(&self.panel, line).filter(|name| {
+                            !self
+                                .matches
+                                .iter()
+                                .any(|(&(_, src), n)| src == 0 && n == *name)
+                        })
+                    }) {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
                         return format!("{} (?) · {}", name, line.trim());
@@ -586,8 +695,13 @@ impl Turns {
                 if text.is_empty() {
                     c.recognition.empty[src] += 1;
                     if let Some(draft) = draft.filter(|t| t.chars().any(char::is_alphanumeric)) {
-                        c.lines
-                            .insert((ms, src), format!("[niepotwierdzone] {}", draft.trim()));
+                        c.lines.insert(
+                            (ms, src),
+                            format!(
+                                "[niepotwierdzone] {}",
+                                draft.trim().replace(['\n', '\r'], " ")
+                            ),
+                        );
                         c.recognition.recovered[src] += 1;
                         c.revision += 1;
                         return Ok(true);
@@ -609,12 +723,12 @@ impl Turns {
 // One detector per source, retained across turns. Use the quietest fifth of
 // the last two seconds as a floor so normal speech cannot raise the old cutoff.
 #[derive(Default)]
-struct Detector {
+pub(crate) struct Detector {
     levels: VecDeque<u16>,
     weak: bool,
 }
 impl Detector {
-    fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
+    pub(crate) fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
         let rms = rms(pcm);
         let mut history: Vec<_> = self.levels.iter().copied().collect();
         let i = history.len() / 5;
@@ -636,7 +750,7 @@ impl Detector {
         speech
     }
 }
-fn rms(pcm: &[i16]) -> f64 {
+pub fn rms(pcm: &[i16]) -> f64 {
     let power = pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
     (power as f64 / pcm.len().max(1) as f64).sqrt()
 }
@@ -659,6 +773,8 @@ fn boost(pcm: &mut [i16], gain: &mut f32) {
 
 #[derive(Default)]
 struct Gate {
+    voiced: u64,
+    end: u64,
     detector: Option<Detector>,
     gain: f32,
     pre: VecDeque<Packet>,
@@ -679,6 +795,10 @@ impl Gate {
             Some(d) => d.speech(&p.pcm, self.start.is_some()),
             None => rms(&p.pcm) > 115.0,
         };
+        self.end = p.ms + p.pcm.len() as u64 / 24;
+        if speech {
+            self.voiced += p.pcm.len() as u64 / 24;
+        }
         self.pre.push_back(p);
         if self.start.is_none() {
             if !speech {
@@ -722,6 +842,7 @@ impl Gate {
         self.silent >= tail || (self.frames >= 220 && self.silent >= 4) || self.frames >= 360
     }
     fn reset(&mut self) {
+        self.voiced = 0;
         self.start = None;
         self.silent = 0;
         self.frames = 0;
@@ -743,6 +864,10 @@ impl Gate {
                 feed.lock().unwrap().sent_ms[source] += 150;
             }
             turns.commits.push_back(start);
+            feed.lock()
+                .unwrap()
+                .spans
+                .insert((start, source), (self.end, self.voiced));
             send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
             feed.lock().unwrap().recognition.commits[source] += 1;
         }
@@ -984,4 +1109,38 @@ pub async fn run(
     {
         feed.lock().unwrap().error = Some("Nie otrzymano końcówki transkrypcji.".into());
     }
+}
+
+pub async fn replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> Result<String> {
+    let mut ws = connect(settings).await.map_err(|e| e.message)?;
+    timeout(Duration::from_secs(30), replay_clip(&mut ws, pcm, sent))
+        .await
+        .map_err(|_| "Upłynął czas oczekiwania na korektę.".to_owned())?
+        .map_err(|e| e.message)
+}
+
+async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult<String> {
+    let audio: Vec<_> = pcm.iter().flat_map(|x| x.to_le_bytes()).collect();
+    send(
+        ws,
+        json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(audio)}),
+    )
+    .await?;
+    *sent = pcm.len() as u64 / 24;
+    send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
+    while let Some(Ok(msg)) = ws.next().await {
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).map_err(|_| "Błędna odpowiedź OpenAI.")?;
+            match v["type"].as_str() {
+                Some("conversation.item.input_audio_transcription.completed") => {
+                    return Ok(v["transcript"].as_str().unwrap_or_default().trim().into());
+                }
+                Some("error" | "conversation.item.input_audio_transcription.failed") => {
+                    return Err(api_error(&v));
+                }
+                _ => {}
+            }
+        }
+    }
+    Err("Przerwano korektę transkrypcji.".into())
 }

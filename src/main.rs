@@ -8,6 +8,7 @@ mod gemini;
 mod live;
 mod notes;
 mod pricing;
+mod quality;
 mod speakers;
 mod store;
 mod teams;
@@ -119,6 +120,7 @@ fn correct_speaker(
     expected: String,
     name: String,
     live: bool,
+    channel: Option<bool>,
 ) -> Result<Option<String>> {
     let dir = store::folder(&app.root, &id)?;
     let slot = app.recording.lock().unwrap();
@@ -127,6 +129,14 @@ fn correct_speaker(
             .as_ref()
             .filter(|s| s.meeting.id == id)
             .ok_or("Nagranie zakończone.")?;
+        if channel.unwrap_or(false) {
+            session
+                .feed
+                .lock()
+                .unwrap()
+                .assign_channel(&dir, name.trim())?;
+            return Ok(None);
+        }
         session
             .feed
             .lock()
@@ -138,7 +148,12 @@ fn correct_speaker(
         return Err("Trwa nagranie lub zapis spotkania.".into());
     }
     let _guard = app.billing.lock().unwrap();
-    store::correct_saved(&dir, index, &expected, name.trim()).map(Some)
+    let original = store::document(&dir)?.transcript;
+    let updated = store::correct_saved(&dir, index, &expected, name.trim())?;
+    if let Err(e) = quality::remember_speaker(&dir, &original, index, &updated) {
+        eprintln!("Zapisano nazwę, ale nie jej historię. {e}");
+    }
+    Ok(Some(updated))
 }
 
 #[tauri::command]
@@ -175,6 +190,7 @@ fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
 }
 
 struct Session {
+    audio_file: String,
     settings: tokio::sync::watch::Sender<live::Settings>,
     additions: tokio::sync::mpsc::UnboundedSender<live::Lanes>,
     recorder: Recorder,
@@ -398,6 +414,7 @@ async fn start(
     settings: live::Settings,
     ids: Vec<String>,
     teams: bool,
+    pair: Option<String>,
     resume: Option<String>,
 ) -> Result<String> {
     {
@@ -435,9 +452,12 @@ async fn start(
             };
             (meeting, live::Feed::default())
         };
+        if let Some(name) = pair {
+            feed.lock().unwrap().set_pair(name.trim())?;
+        }
         let lanes = live::open(&settings, mic, system).await?;
         let (tx, rx) = std::sync::mpsc::sync_channel(240);
-        let recorder = {
+        let (recorder, audio_file) = {
             // A follow-up may have finished during connection. Snapshot its bill
             // under the same lock as update_bill, then activate the new segment.
             let mut slot = app.billing.lock().unwrap();
@@ -462,7 +482,10 @@ async fn start(
                 store::save(&dir, &meeting)?;
             }
             *slot = Some((id.clone(), report));
-            recorder
+            (
+                recorder,
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+            )
         };
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -470,6 +493,7 @@ async fn start(
         additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
         let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
         *app.recording.lock().unwrap() = Some(Session {
+            audio_file,
             settings,
             additions,
             recorder,
@@ -514,6 +538,7 @@ fn pause(app: State<App>, paused: bool) {
 #[tauri::command]
 async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> {
     let Session {
+        audio_file,
         recorder,
         mut meeting,
         worker,
@@ -536,7 +561,13 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let save = store::save(&dir, &meeting);
         let streamed = worker.await;
         let transcript = live::finish_transcript(&feed, &dir).await;
-        let c = feed.lock().unwrap();
+        let c = std::mem::take(&mut *feed.lock().unwrap());
+        let settings=_settings.borrow().clone();
+        let folder=dir.clone();
+        let (c,quality)=tokio::task::spawn_blocking(move||{
+            let result=quality::capture(&folder,&c,&audio_file,&settings);
+            (c,result)
+        }).await.map_err(|e|e.to_string())?;
         let mut errors: Vec<_> = [
             save.err(),
             transcript,
@@ -557,9 +588,11 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
             }
             errors.extend(report.save(&dir).err());
         }
+        let ready=quality.is_ok();
+        errors.extend(quality.err());
         errors.extend(store::export(&dir).err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates()}))
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready}))
     }
     .await;
     *app.processing.lock().unwrap() = false;
@@ -844,6 +877,7 @@ fn main() {
             open_meeting,
             save_topics,
             correct_speaker,
+            quality_check,
             rename_meeting,
             set_note_selection,
             show_files,
@@ -858,4 +892,89 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Nie udało się uruchomić Minuty");
+}
+
+#[tauri::command]
+async fn quality_check(
+    app: State<'_, App>,
+    id: String,
+    expected: String,
+    action: quality::Action,
+    on_progress: tauri::ipc::Channel<(usize, usize)>,
+) -> Result<serde_json::Value> {
+    let _guard = app
+        .question
+        .try_lock()
+        .map_err(|_| "Trwa przygotowywanie odpowiedzi lub notatki.")?;
+    {
+        let slot = app.recording.lock().unwrap();
+        let mut busy = app.processing.lock().unwrap();
+        if *busy || slot.is_some() {
+            return Err("Trwa nagranie lub zapis.".into());
+        }
+        *busy = true;
+    }
+    let result = async {
+        let dir = store::folder(&app.root, &id)?;
+        let meeting = store::read(&dir)?;
+        let doc = store::document(&dir)?;
+        if doc.transcript != expected {
+            return Err("Transkrypcja zmieniła się. Otwórz spotkanie ponownie.".into());
+        }
+        let mut archive =
+            quality::Archive::load(&dir, &expected, meeting.duration, &meeting.language)?;
+        let before = archive.clone();
+        let old_cost = costs::Report::load(&dir);
+        let mut warning = None;
+        match action {
+            quality::Action::Inspect => {}
+            quality::Action::Repair {
+                settings,
+                latest,
+                id: turn,
+            } => {
+                costs::Report::load_for_update(&dir)?;
+                warning = archive
+                    .repair(
+                        &dir,
+                        settings,
+                        latest,
+                        turn,
+                        |n, count| {
+                            let _ = on_progress.send((n, count));
+                        },
+                        |ms| {
+                            update_bill(&app, &dir, &id, |report| {
+                                report.repair(ms);
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await
+                    .err();
+            }
+            other => archive.edit(other)?,
+        }
+        let _billing = app.billing.lock().unwrap();
+        archive.commit(&dir, &before, &expected)?;
+        if let (Some(prior), Some(current)) = (old_cost, costs::Report::load(&dir))
+            && prior.repair_ms != current.repair_ms
+        {
+            let path = dir.join("Minuta.md");
+            if let Ok(md) = fs::read_to_string(&path)
+                && md.contains(&prior.markdown())
+            {
+                store::replace(
+                    &path,
+                    md.replacen(&prior.markdown(), &current.markdown(), 1),
+                )?;
+            }
+        }
+        let mut view = archive.view();
+        view["warning"] = serde_json::json!(warning);
+        Ok(view)
+    }
+    .await;
+    *app.processing.lock().unwrap() = false;
+    result
 }

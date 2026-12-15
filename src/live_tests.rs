@@ -317,7 +317,7 @@ fn remote_guesses_require_a_recent_match_and_yield_to_corrections() {
     assert!(!c.transcript().contains("(?)"));
     c.insert(2500, 0, "Czy jest dokumentacja");
     assert!(c.transcript().contains("Ja · Czy jest dokumentacja"));
-    assert!(c.transcript().contains("[00:01] Rozmówcy · Tak"));
+    assert!(c.transcript().contains("[00:01] Ewa (?) · Tak"));
     assert!(c.transcript().contains("[00:03] Ewa (?) · Tak"));
     let mut more = panel.clone();
     more.push(row("Jan", "Inne zdanie"));
@@ -551,4 +551,104 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn delayed_remote_recognition_does_not_make_an_echo_the_interviewer() {
+    let mut c = Captions::default();
+    c.set_pair("").unwrap();
+    let text = "Mam komplet testów";
+    c.panel_update(
+        vec![crate::teams::Entry {
+            name: "Ewa".into(),
+            time: "0:00".into(),
+            text: text.into(),
+        }],
+        100,
+    );
+    c.insert(900, 1, text);
+    c.insert(30000, 0, text);
+    c.insert(29900, 1, text);
+    assert_eq!(c.assigned.as_deref(), Some("Ewa"));
+    assert!(c.matches.contains_key(&(900, 1)));
+    assert!(!c.matches.contains_key(&(30000, 0)));
+    let mut delayed = Captions::default();
+    delayed.panel_update(c.panel.clone(), 100);
+    delayed.insert(1200, 0, text);
+    delayed.insert(1050, 1, text);
+    assert!(delayed.matches.contains_key(&(1050, 1)));
+    assert!(!delayed.matches.contains_key(&(1200, 0)));
+}
+
+#[test]
+fn pair_names_the_channel_without_echoes_and_reverts_on_third_participant() {
+    let mut c = Captions::default();
+    c.set_pair("").unwrap();
+    let row = |name: &str, text: &str| crate::teams::Entry {
+        name: name.into(),
+        text: text.into(),
+        time: "0:00".into(),
+    };
+    let mut panel = vec![
+        row("Adam", "Do jakich problemów pasuje dziedziczenie"),
+        row("Ewa", "Stosuję wzorzec strategii"),
+    ];
+    c.panel_update(panel.clone(), 1000);
+    c.insert(1000, 0, "Do jakich problemów pasuje dziedziczenie");
+    c.insert(2000, 1, "Do jakich problemów");
+    assert!(!c.transcript().contains("Adam ·"));
+    panel[0].time = "0:02".into();
+    assert!(!c.panel_update(panel.clone(), 2100));
+    c.insert(3000, 1, "Stosuję wzorzec strategii");
+    c.insert(55000, 1, "Tak");
+    assert!(c.transcript().contains("[00:02] Ewa ·"));
+    assert!(c.transcript().ends_with("Ewa · Tak"));
+    c.corrections.insert(2000, "Ręcznie".into());
+    panel.push(row("Jan", "Podaj proszę przykład"));
+    c.panel_update(panel, 56000);
+    c.insert(57000, 1, "Podaj proszę przykład");
+    assert!(c.transcript().contains("Ręcznie ·"));
+    assert!(c.transcript().ends_with("Jan · Podaj proszę przykład"));
+    assert!(!c.pair);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("_scratch")
+        .join(format!(
+            "manual-pair-{}",
+            chrono::Utc::now().timestamp_micros()
+        ));
+    std::fs::create_dir(&dir).unwrap();
+    c.assign_channel(&dir, "Ewa").unwrap();
+    c.insert(58000, 1, "Podaj proszę przykład");
+    assert!(c.transcript().ends_with("Ewa · Podaj proszę przykład"));
+    assert!(c.transcript().contains("Ręcznie ·"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn repair_replays_one_clip_and_accounts_for_audio() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for expected in ["input_audio_buffer.append", "input_audio_buffer.commit"] {
+            let value: Value =
+                serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(value["type"], expected);
+            if let Some(data) = value["audio"].as_str() {
+                assert_eq!(STANDARD.decode(data).unwrap().len(), 48000);
+            }
+        }
+        ws.send(Message::text(json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"Zwraca całą tabelę."}).to_string())).await.unwrap();
+    });
+    let (mut socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    let mut sent = 0;
+    assert_eq!(
+        replay_clip(&mut socket, &vec![12; 24000], &mut sent)
+            .await
+            .unwrap(),
+        "Zwraca całą tabelę."
+    );
+    assert_eq!(sent, 1000);
+    server.await.unwrap();
 }

@@ -1,0 +1,930 @@
+//! Persistent alignment between transcript lines and the actual recording clock.
+use crate::{
+    live::{self, Captions, Settings},
+    store::{self, Result},
+};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Turn {
+    pub start: u64,
+    pub end: u64,
+    pub source: usize,
+    offset: u64,
+    file: String,
+    voiced: u64,
+    pub line: String,
+    manual: bool,
+    repaired: bool,
+    estimated: bool,
+    #[serde(default)]
+    remote: Option<String>,
+}
+impl Turn {
+    fn parts(&self) -> Option<(&str, &str)> {
+        self.line.split_once("] ")?.1.split_once(" · ")
+    }
+    fn speaker(&self) -> &str {
+        self.parts().map_or(
+            if self.source == 0 {
+                "Ja"
+            } else {
+                self.remote.as_deref().unwrap_or("Rozmówcy")
+            },
+            |p| p.0,
+        )
+    }
+    fn text(&self) -> &str {
+        self.parts().map_or("", |p| p.1)
+    }
+    fn format_line(&self, name: &str, text: &str) -> String {
+        format!(
+            "[{:02}:{:02}] {name} · {text}",
+            self.start / 60000,
+            self.start / 1000 % 60
+        )
+    }
+    fn rename(&mut self, name: &str) {
+        if !self.manual && self.source == 1 && self.parts().is_some() {
+            self.line = self.format_line(name, self.text());
+            self.manual = true;
+        }
+    }
+    fn issue(&self, languages: &[String]) -> Option<&'static str> {
+        if self.repaired {
+            return None;
+        }
+        let text = self.text();
+        if unexpected(text, languages) {
+            Some("alfabet")
+        } else if text.starts_with("[niepotwierdzone]") {
+            Some("niepotwierdzone")
+        } else if self.voiced >= 650 && self.line.is_empty() {
+            Some("brak tekstu")
+        } else if self.voiced >= 3000 && text.split_whitespace().count() as u64 * 1500 < self.voiced
+        {
+            Some("krótki wynik")
+        } else {
+            None
+        }
+    }
+    fn clip(&self, dir: &Path) -> Result<Vec<i16>> {
+        let valid = self.file == "audio.wav"
+            || self
+                .file
+                .strip_prefix("audio-")
+                .and_then(|v| v.strip_suffix(".wav"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !valid || self.source > 1 || self.end <= self.start || self.start < self.offset {
+            return Err("Brak zakresu nagrania.".into());
+        }
+        let mut wav = hound::WavReader::open(dir.join(&self.file)).map_err(|e| e.to_string())?;
+        let spec = wav.spec();
+        let channels = spec.channels as usize;
+        if !(1..=2).contains(&channels) || spec.sample_rate != 24000 || spec.bits_per_sample != 16 {
+            return Err("Nieobsługiwany format nagrania.".into());
+        }
+        let start = (self.start - self.offset).saturating_mul(24);
+        if start >= u64::from(wav.duration()) {
+            return Err("Fragment poza nagraniem.".into());
+        }
+        wav.seek(start as u32).map_err(|e| e.to_string())?;
+        let samples = (self.end - self.start).min(30000) as usize * 24;
+        wav.samples::<i16>()
+            .skip(self.source % channels)
+            .step_by(channels)
+            .take(samples)
+            .collect::<hound::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn unexpected(text: &str, languages: &[String]) -> bool {
+    if languages.is_empty() {
+        return false;
+    }
+    text.chars().any(|c| {
+        let codes = match c {
+            '\u{0400}'..='\u{052f}' => "ru uk be bg mk sr kk ky mn tg uz az bs",
+            '\u{0370}'..='\u{03ff}' => "el",
+            '\u{0590}'..='\u{05ff}' => "he yi",
+            '\u{0600}'..='\u{06ff}' => "ar fa ur ps sd",
+            '\u{3040}'..='\u{30ff}' => "ja",
+            '\u{4e00}'..='\u{9fff}' => "zh ja ko yue cmn",
+            '\u{ac00}'..='\u{d7af}' => "ko",
+            _ => return false,
+        };
+        c.is_alphabetic()
+            && !languages.iter().any(|l| {
+                codes
+                    .split_whitespace()
+                    .any(|code| l.split('-').next() == Some(code))
+            })
+    })
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Sheet {
+    turns: Vec<Turn>,
+    crlf: bool,
+    trailing: bool,
+}
+impl Sheet {
+    fn render(&self) -> String {
+        let sep = if self.crlf { "\r\n" } else { "\n" };
+        let mut output = self
+            .turns
+            .iter()
+            .filter(|t| !t.line.is_empty())
+            .map(|t| t.line.as_str())
+            .collect::<Vec<_>>()
+            .join(sep);
+        if self.trailing {
+            output.push_str(sep)
+        }
+        output
+    }
+    fn legacy(dir: &Path, text: &str, duration: u64) -> Self {
+        let mut rows = Vec::new();
+        let mut end = duration;
+        for line in text.lines().rev() {
+            let start = parse_time(line).unwrap_or(end);
+            let source = usize::from(
+                !line
+                    .split_once("] ")
+                    .is_some_and(|(_, body)| body.starts_with("Ja · ")),
+            );
+            rows.push(Turn {
+                start,
+                end,
+                source,
+                // Legacy files cannot distinguish confirmed names from edits.
+                manual: source == 1
+                    && line
+                        .split_once("] ")
+                        .and_then(|(_, s)| s.split_once(" · "))
+                        .is_some_and(|(name, _)| name != "Rozmówcy" && !name.ends_with(" (?)")),
+                line: line.to_string(),
+                file: "audio.wav".into(),
+                estimated: true,
+                ..Turn::default()
+            });
+            end = start;
+        }
+        rows.reverse();
+        let mut files = vec![(0, "audio.wav".to_owned())];
+        let mut parts: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name().to_str()?.to_owned();
+                let n = file
+                    .strip_prefix("audio-")?
+                    .strip_suffix(".wav")?
+                    .parse::<u64>()
+                    .ok()?;
+                Some((n, file))
+            })
+            .collect();
+        parts.sort();
+        for (_, file) in parts {
+            let (offset, previous) = files.last().unwrap();
+            let Ok(wav) = hound::WavReader::open(dir.join(previous)) else {
+                break;
+            };
+            files.push((offset + u64::from(wav.duration()) / 24, file));
+        }
+        let mut gaps = Vec::new();
+        for row in &mut rows {
+            let (offset, file) = files
+                .iter()
+                .rev()
+                .find(|(offset, _)| *offset <= row.start)
+                .unwrap();
+            row.offset = *offset;
+            row.file = file.clone();
+            // Legacy mono has only second-resolution starts. Look for an
+            // additional phrase past a likely split in unusually long turns.
+            if row.end.saturating_sub(row.start) > 18500
+                && let Ok(pcm) = row.clip(dir)
+            {
+                let mut quiet = 0;
+                let mut split = 18000;
+                for (i, frame) in pcm.as_chunks::<1200>().0.iter().take(360).enumerate() {
+                    quiet = if live::rms(frame) > 115.0 {
+                        0
+                    } else {
+                        quiet + 1
+                    };
+                    if i >= 219 && quiet >= 4 {
+                        split = (i + 1) as u64 * 50;
+                        break;
+                    }
+                }
+                let mut gap = row.clone();
+                gap.line.clear();
+                gap.start += split;
+                gap.end = gap.end.min(row.start + pcm.len() as u64 / 24);
+                gap.remote = Some(row.speaker().to_owned());
+                gap.voiced = pcm
+                    .as_chunks::<1200>()
+                    .0
+                    .iter()
+                    .skip(split as usize / 50)
+                    .filter(|frame| live::rms(*frame) > 115.0)
+                    .count() as u64
+                    * 50;
+                if gap.voiced >= 1000 {
+                    row.end = gap.start;
+                    gaps.push(gap);
+                }
+            }
+        }
+        rows.extend(gaps);
+        rows.sort_by_key(|r| r.start);
+        Self {
+            turns: rows,
+            crlf: text.contains("\r\n"),
+            trailing: text.ends_with('\n'),
+        }
+    }
+}
+fn parse_time(line: &str) -> Option<u64> {
+    let (m, s) = line
+        .strip_prefix('[')?
+        .split_once("] ")?
+        .0
+        .split_once(':')?;
+    m.parse::<u64>()
+        .ok()?
+        .checked_mul(60000)?
+        .checked_add(s.parse::<u64>().ok()?.checked_mul(1000)?)
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Archive {
+    sheet: Sheet,
+    undo: Option<Sheet>,
+    languages: Vec<String>,
+    latest: String,
+    model: String,
+}
+impl Archive {
+    pub fn load(dir: &Path, text: &str, duration: u64, language: &str) -> Result<Self> {
+        let mut data: Self = match fs::read(dir.join("quality.json")) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("quality.json: {e}"))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                sheet: Sheet::legacy(dir, text, duration),
+                languages: language
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                ..Self::default()
+            },
+            Err(e) => return Err(e.to_string()),
+        };
+        // A per-line correction or an external edit remains authoritative.
+        if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
+            let mut lines = text.lines();
+            for turn in data.sheet.turns.iter_mut().filter(|t| !t.line.is_empty()) {
+                let next = lines.next().ok_or("Zmieniła się liczba wypowiedzi.")?;
+                if turn.line != next {
+                    if parse_time(next) != Some(turn.start / 1000 * 1000) {
+                        return Err("Zmieniono czasy transkrypcji.".into());
+                    }
+                    turn.manual = true;
+                    turn.repaired =
+                        turn.text() != next.split_once(" · ").map_or("", |p| p.1) || turn.repaired;
+                    turn.line = next.into();
+                }
+            }
+            data.undo = None;
+            // A previous stop may have saved the resumed transcript but
+            // failed to index the additional WAV. Preserve the known prefix.
+            let tail = lines.collect::<Vec<_>>().join("\n");
+            if !tail.is_empty() {
+                let extra = Sheet::legacy(dir, &tail, duration);
+                data.sheet.turns.extend(extra.turns);
+                data.sheet.trailing = text.ends_with('\n');
+            }
+            if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
+                return Err("Zmieniono układ transkrypcji. Zachowano oryginał.".into());
+            }
+        }
+        Ok(data)
+    }
+    fn save(&self, dir: &Path) -> Result<()> {
+        store::replace(
+            &dir.join("quality.json"),
+            serde_json::to_vec(self).map_err(|e| e.to_string())?,
+        )
+    }
+    pub fn view(&self) -> serde_json::Value {
+        let mut unknown = 0;
+        let mut issues = 0;
+        let mut rows = Vec::new();
+        for (id, t) in self.sheet.turns.iter().enumerate() {
+            let issue = t.issue(&self.languages);
+            let unnamed = t.source == 1
+                && !t.line.is_empty()
+                && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"));
+            if issue.is_none() && t.line.is_empty() {
+                continue;
+            }
+            unknown += usize::from(unnamed);
+            issues += usize::from(issue.is_some());
+            rows.push(serde_json::json!({
+                "id":id,"start":t.start,"end":t.end,"source":t.source,
+                "speaker":t.speaker(),"text":t.text(),"issue":issue,"unknown":unnamed,
+                "manual":t.manual,"estimated":t.estimated,"repaired":t.repaired
+            }));
+        }
+        serde_json::json!({"rows":rows,"issues":issues,"unknown":unknown,"undo":self.undo.is_some()})
+    }
+}
+
+pub fn remember_speaker(dir: &Path, original: &str, index: usize, updated: &str) -> Result<()> {
+    let m = store::read(dir)?;
+    let mut archive = Archive::load(dir, original, m.duration, &m.language)?;
+    let turn = archive
+        .sheet
+        .turns
+        .iter_mut()
+        .filter(|t| !t.line.is_empty())
+        .nth(index)
+        .ok_or("Brak wypowiedzi.")?;
+    turn.line = updated
+        .lines()
+        .nth(index)
+        .ok_or("Brak korekty.")?
+        .to_owned();
+    turn.manual = true;
+    archive.undo = None;
+    archive.save(dir)
+}
+
+pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Result<()> {
+    let mut archive = Archive::load(dir, &c.prefix, c.offset_ms, &settings.languages.join(","))?;
+    let text = c.transcript();
+    let mut lines = text.lines().skip(c.prefix.lines().count());
+    let mut spans = c.spans.clone();
+    for &key in c.lines.keys() {
+        spans.entry(key).or_insert((key.0 + 50, 0));
+    }
+    for ((start, source), (end, voiced)) in spans {
+        let line = if c.lines.contains_key(&(start, source)) {
+            lines.next().ok_or("Brak wiersza wypowiedzi.")?.to_owned()
+        } else {
+            String::new()
+        };
+        archive.sheet.turns.push(Turn {
+            start: c.offset_ms + start,
+            end: c.offset_ms + end,
+            source,
+            voiced,
+            remote: c.assigned.clone(),
+            line,
+            manual: source == 1 && c.corrections.contains_key(&start),
+            offset: c.offset_ms,
+            file: file.into(),
+            estimated: settings.model.starts_with("gemini"),
+            ..Turn::default()
+        });
+    }
+    archive.sheet.trailing = text.ends_with('\n');
+    if settings.model.starts_with("gpt-") {
+        add_gaps(dir, file, c, &mut archive.sheet)?;
+    }
+    if archive.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
+        return Err("Nie udało się dopasować czasów nagrania.".into());
+    }
+    archive.latest = file.into();
+    archive.languages = settings.languages.clone();
+    archive.model = settings.model.clone();
+    archive.undo = None;
+    archive.save(dir)
+}
+
+// Independently check the local WAV for speech skipped during disconnection,
+// queue overflow or shutdown. Only uncovered intervals need to be decoded.
+fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<()> {
+    let wav = hound::WavReader::open(dir.join(file)).map_err(|e| e.to_string())?;
+    let end = c.offset_ms + u64::from(wav.duration()) / 24;
+    let mut added = Vec::new();
+    for source in 0..2 {
+        let mut cursor = c.offset_ms;
+        let intervals = sheet
+            .turns
+            .iter()
+            .filter(|t| t.file == file && t.source == source)
+            .map(|t| (t.start, t.end))
+            .chain([(end, end)]);
+        for (start, stop) in intervals {
+            while cursor + 1000 <= start {
+                let mut gap = Turn {
+                    start: cursor,
+                    end: start.min(cursor + 15000),
+                    source,
+                    offset: c.offset_ms,
+                    file: file.into(),
+                    remote: c.assigned.clone(),
+                    ..Turn::default()
+                };
+                cursor = gap.end;
+                let pcm = gap.clip(dir)?;
+                if let Some((first, last, voiced)) = speech_range(&pcm)
+                    && voiced >= 1000
+                {
+                    gap.voiced = voiced;
+                    gap.end = gap.start + last;
+                    gap.start += first;
+                    added.push(gap);
+                }
+            }
+            cursor = cursor.max(stop);
+        }
+    }
+    sheet.turns.extend(added);
+    sheet.turns.sort_by_key(|t| t.start);
+    Ok(())
+}
+
+// Steady hum can exceed the normal speech threshold for minutes.
+// Check for changing energy within the voiced frames themselves.
+fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
+    let mut detector = live::Detector::default();
+    let mut first = None;
+    let (mut last, mut voiced) = (0, 0);
+    let (mut low, mut high) = (f64::MAX, 0.0_f64);
+    for (i, frame) in pcm.as_chunks::<1200>().0.iter().enumerate() {
+        if detector.speech(frame, false) {
+            let level = live::rms(frame);
+            low = low.min(level);
+            high = high.max(level);
+            first.get_or_insert(i as u64 * 50);
+            last = i as u64 * 50 + 50;
+            voiced += 50;
+        }
+    }
+    (high >= low * 1.6).then_some((first?, last, voiced))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Action {
+    Inspect,
+    Channel {
+        name: String,
+    },
+    Undo,
+    Repair {
+        settings: Settings,
+        latest: bool,
+        id: Option<usize>,
+    },
+    Edit {
+        id: usize,
+        text: String,
+    },
+    Speakers {
+        matches: Vec<(usize, String)>,
+    },
+    Insert {
+        start: u64,
+        name: String,
+        text: String,
+    },
+}
+
+impl Archive {
+    pub fn edit(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Undo => {
+                self.sheet = self.undo.take().ok_or("Brak zmian do cofnięcia.")?;
+            }
+            Action::Channel { name } => {
+                store::validate_speaker(name.trim())?;
+                for t in &mut self.sheet.turns {
+                    if t.source == 1 && t.line.is_empty() {
+                        t.remote = Some(name.trim().to_owned());
+                    }
+                    if t.source == 1 && t.parts().is_some() && !t.manual {
+                        t.line = t.format_line(name.trim(), t.text());
+                    }
+                }
+            }
+            Action::Speakers { matches } => {
+                for (id, name) in matches {
+                    store::validate_speaker(name.trim())?;
+                    let t = self.sheet.turns.get_mut(id).ok_or("Brak wypowiedzi.")?;
+                    if t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)") {
+                        t.rename(name.trim());
+                    }
+                }
+            }
+            Action::Edit { id, text } => {
+                let t = self.sheet.turns.get_mut(id).ok_or("Brak wypowiedzi.")?;
+                let text = clean(&text)?;
+                t.line = t.format_line(t.speaker(), &text);
+                t.repaired = true;
+            }
+            Action::Insert { start, name, text } => {
+                if name != "Ja" {
+                    store::validate_speaker(name.trim())?;
+                }
+                let source = usize::from(name != "Ja");
+                // Fill the aligned gap in place so the next automatic pass
+                // does not insert a second answer for this audio.
+                if let Some(turn) = self.sheet.turns.iter_mut().find(|t| {
+                    t.source == source && t.line.is_empty() && t.start <= start && start < t.end
+                }) {
+                    turn.line = turn.format_line(name.trim(), &clean(&text)?);
+                    turn.manual = true;
+                    turn.repaired = true;
+                    return Ok(());
+                }
+                let mut t = Turn {
+                    start,
+                    end: start,
+                    manual: true,
+                    repaired: true,
+                    source,
+                    ..Turn::default()
+                };
+                t.line = t.format_line(name.trim(), &clean(&text)?);
+                let idx = self.sheet.turns.partition_point(|t| t.start <= start);
+                self.sheet.turns.insert(idx, t);
+            }
+            _ => return Err("Nieznana korekta.".into()),
+        }
+        Ok(())
+    }
+
+    pub async fn repair(
+        &mut self,
+        dir: &Path,
+        mut settings: Settings,
+        latest: bool,
+        id: Option<usize>,
+        mut progress: impl FnMut(usize, usize),
+        mut bill: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if latest
+            && !matches!(
+                self.model.as_str(),
+                "gpt-live-transcribe" | "gpt-transcribe"
+            )
+        {
+            return Ok(());
+        }
+        settings.languages = self.languages.clone();
+        settings.model = "gpt-transcribe".into();
+        settings.polish_context = true;
+        settings.context = store::read(dir)?.context;
+        let targets: Vec<_> = self
+            .sheet
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                (!latest || t.file == self.latest)
+                    && id.map_or_else(|| t.issue(&self.languages).is_some(), |n| n == *i)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for (n, &i) in targets.iter().enumerate() {
+            progress(n + 1, targets.len());
+            let turns = &self.sheet.turns;
+            let turn = &turns[i];
+            let mut range = turn.clone();
+            let same =
+                |t: &&Turn| t.file == turn.file && (t.source == turn.source || turn.estimated);
+            let before = turns[..i].iter().rev().find(same);
+            let after = turns[i + 1..].iter().find(same);
+            // Never prepend the previous answer to the new transcript.
+            range.start = turn
+                .start
+                .saturating_sub(2000)
+                .max(turn.offset)
+                .max(before.map_or(0, |t| t.end))
+                .min(turn.start);
+            range.end = turn
+                .end
+                .saturating_add(2000)
+                .min(after.map_or(u64::MAX, |t| t.start))
+                .max(turn.end);
+            if turn.end <= turn.start {
+                continue;
+            }
+            let pcm = range.clip(dir)?;
+            if pcm.len() < 3600 || (turn.line.is_empty() && speech_range(&pcm).is_none()) {
+                continue;
+            }
+            let mut s = settings.clone();
+            if let Some(previous) = before {
+                s.context.push_str("\nPoprzednia wypowiedź: ");
+                s.context.extend(previous.text().chars().take(350));
+            }
+            let mut sent = 0;
+            let result = live::replay(&s, &pcm, &mut sent).await;
+            if sent > 0 {
+                bill(sent)?
+            }
+            let replacement = result?;
+            if !acceptable(turn, &replacement, &self.languages) {
+                continue;
+            }
+            let t = &mut self.sheet.turns[i];
+            t.line = t.format_line(t.speaker(), &clean(&replacement)?);
+            t.repaired = true;
+        }
+        Ok(())
+    }
+    pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        let new = self.sheet.render();
+        if self.sheet == before.sheet {
+            return Ok(());
+        }
+        let path = store::transcript_path(dir)?;
+        if store::document(dir)?.transcript != old {
+            return Err("Transkrypcja zmieniła się. Otwórz spotkanie ponownie.".into());
+        }
+        if self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet) {
+            self.undo = Some(before.sheet.clone());
+        }
+        if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
+            return self.save(dir);
+        }
+        let export = dir.join("Minuta.md");
+        let markdown = match fs::read_to_string(&export) {
+            Ok(md) => {
+                let lf = if md.contains("\r\n") { "\r\n" } else { "\n" };
+                let section = |body: &str| {
+                    format!(
+                        "## Transkrypcja{lf}{lf}{}{lf}",
+                        body.replace("\r\n", "\n").replace('\n', lf)
+                    )
+                };
+                let prefix = if old.is_empty() {
+                    &md
+                } else {
+                    md.strip_suffix(&section(old))
+                        .ok_or("Zmieniono transkrypcję w Minuta.md. Zachowano obie wersje.")?
+                };
+                Some((
+                    md.clone(),
+                    if new.is_empty() {
+                        prefix.to_owned()
+                    } else {
+                        format!("{prefix}{}", section(&new))
+                    },
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let original = dir.join("transcript-original.txt");
+        if !original.try_exists().map_err(|e| e.to_string())? {
+            use std::io::Write;
+            fs::File::create_new(original)
+                .and_then(|mut f| f.write_all(old.as_bytes()))
+                .map_err(|e| e.to_string())?;
+        }
+        store::replace(&path, &new)?;
+        if let Some((_, md)) = &markdown
+            && let Err(e) = store::replace(&export, md)
+        {
+            store::replace(&path, old)?;
+            return Err(e);
+        }
+        if let Err(e) = self.save(dir) {
+            store::replace(&path, old)?;
+            if let Some((old, _)) = markdown {
+                store::replace(&export, old)?
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+fn clean(text: &str) -> Result<String> {
+    let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.is_empty() {
+        Err("Wpisz wypowiedź.".into())
+    } else {
+        Ok(value)
+    }
+}
+fn acceptable(turn: &Turn, value: &str, languages: &[String]) -> bool {
+    if !value.chars().any(char::is_alphanumeric)
+        || unexpected(value, languages)
+        || value.trim() == turn.text()
+    {
+        return false;
+    }
+    let old = turn.text().trim_start_matches("[niepotwierdzone] ");
+    let words = value.split_whitespace().count();
+    if turn.line.is_empty() && words < 2 {
+        return false;
+    }
+    if turn.issue(languages) == Some("krótki wynik") && words <= old.split_whitespace().count() {
+        return false;
+    }
+    words * 2 >= old.split_whitespace().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> std::path::PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_scratch")
+            .join(format!(
+                "quality-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+    #[test]
+    fn legacy_review_preserves_manual_text_and_undo_across_reopen() {
+        let dir = fixture();
+        let text = "[00:01] Ja · Dzień dobry\n[00:02] Rozmówcy · Врата в цалом tabele";
+        let md = format!("Nagłówek\n## Transkrypcja\n\n{text}\n");
+        fs::write(dir.join("transcript.txt"), text).unwrap();
+        fs::write(dir.join("Minuta.md"), &md).unwrap();
+        let mut archive = Archive::load(&dir, text, 12000, "pl, en").unwrap();
+        let named = text.replace("Rozmówcy", "Jan");
+        let mut older = Archive::load(&dir, &named, 12000, "pl").unwrap();
+        older.edit(Action::Channel { name: "Ewa".into() }).unwrap();
+        assert_eq!(older.sheet.render(), named);
+        let before = archive.clone();
+        assert_eq!(archive.view()["issues"], 1);
+        assert!(acceptable(
+            &archive.sheet.turns[1],
+            "Zwraca całą tabelę",
+            &archive.languages
+        ));
+        assert!(!acceptable(
+            &archive.sheet.turns[1],
+            "Врата в цалом",
+            &archive.languages
+        ));
+        assert!(!unexpected("Привіт", &["uk".into()]));
+        archive
+            .edit(Action::Channel { name: "Jan".into() })
+            .unwrap();
+        archive.commit(&dir, &before, text).unwrap();
+        let new = store::document(&dir).unwrap().transcript;
+        assert_eq!(new, text.replace("Rozmówcy", "Jan"));
+        assert_eq!(
+            fs::read_to_string(dir.join("transcript-original.txt")).unwrap(),
+            text
+        );
+        let mut loaded = Archive::load(&dir, &new, 12000, "pl").unwrap();
+        let appended = format!("{new}\n[00:13] Ja · Wznowienie");
+        let longer = Archive::load(&dir, &appended, 15000, "pl").unwrap();
+        assert_eq!(longer.sheet.render(), appended);
+        assert!(longer.undo.is_none());
+        let before = loaded.clone();
+        loaded.edit(Action::Undo).unwrap();
+        loaded.commit(&dir, &before, &new).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("Minuta.md")).unwrap(), md);
+        assert_eq!(store::document(&dir).unwrap().transcript, text);
+        fs::write(dir.join("Minuta.md"), md.replace("tabele", "dane")).unwrap();
+        let before = loaded.clone();
+        loaded
+            .edit(Action::Edit {
+                id: 1,
+                text: "Zwraca całą tabelę".into(),
+            })
+            .unwrap();
+        assert!(loaded.commit(&dir, &before, text).is_err());
+        assert_eq!(store::document(&dir).unwrap().transcript, text);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn resumed_session_recovers_missing_turn_from_correct_side() {
+        let dir = fixture();
+        let file = "audio-0002.wav";
+        let mut wav = hound::WavWriter::create(
+            dir.join(file),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 24000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..48000 {
+            wav.write_sample(33i16).unwrap();
+            wav.write_sample(if i < 2400 { -600i16 } else { -200i16 })
+                .unwrap();
+        }
+        wav.finalize().unwrap();
+        let feed = Captions::resume("[00:01] Ja · Test".into(), 65000);
+        let mut c = feed.lock().unwrap();
+        c.set_pair("Ewa").unwrap();
+        c.spans.insert((150, 1), (1900, 1100));
+        c.spans.insert((0, 0), (100, 0));
+        c.lines.insert((0, 0), "Co dalej?".into());
+        let settings:Settings=serde_json::from_value(serde_json::json!({"model":"gpt-live-transcribe","account":"work","languages":["pl","en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+        capture(&dir, &c, file, &settings).unwrap();
+        let mut a = Archive::load(&dir, &c.transcript(), 67000, "pl").unwrap();
+        assert_eq!(a.view()["issues"], 1);
+        let t = &a.sheet.turns[2];
+        assert_eq!(t.start, 65150);
+        assert_eq!(t.clip(&dir).unwrap(), vec![-200; 42000]);
+        let mut imported = a.clone();
+        imported
+            .edit(Action::Insert {
+                start: 65150,
+                name: "Ewa".into(),
+                text: "Odpowiedź z Teams".into(),
+            })
+            .unwrap();
+        assert_eq!(imported.view()["issues"], 0);
+        assert_eq!(imported.sheet.turns.len(), 3);
+        assert_eq!(imported.sheet.turns[2].end, 66900);
+        a.edit(Action::Edit {
+            id: 2,
+            text: "Odpowiedź".into(),
+        })
+        .unwrap();
+        assert!(a.sheet.render().ends_with("[01:05] Ewa · Odpowiedź"));
+        let mut missed = Sheet::default();
+        assert!(speech_range(&vec![200; 24000]).is_none());
+        assert!(!acceptable(&Turn::default(), "Dziękuję.", &a.languages));
+        add_gaps(&dir, file, &c, &mut missed).unwrap();
+        assert_eq!(missed.turns.len(), 1);
+        assert_eq!(missed.turns[0].source, 1);
+        assert_eq!(missed.turns[0].start, 65000);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    #[ignore = "requires MINUTA_TEST_ARCHIVE"]
+    fn inspect_archive() {
+        let dir = std::path::PathBuf::from(std::env::var("MINUTA_TEST_ARCHIVE").unwrap());
+        let doc = store::document(&dir).unwrap();
+        let m = store::read(&dir).unwrap();
+        let data = Archive::load(&dir, &doc.transcript, m.duration, &m.language).unwrap();
+        assert_eq!(data.sheet.render(), doc.transcript);
+        let view = data.view();
+        println!("issues={} unknown={}", view["issues"], view["unknown"]);
+        for t in data
+            .sheet
+            .turns
+            .iter()
+            .filter(|t| t.issue(&data.languages).is_some())
+        {
+            if t.line.is_empty() {
+                println!("gap {}..{} ms", t.start, t.end)
+            }
+            if t.end > t.start {
+                assert!(!t.clip(&dir).unwrap().is_empty());
+            }
+        }
+    }
+    #[test]
+    fn metadata_only_change_and_undo_survive_reopening() {
+        let dir = fixture();
+        let mut a = Archive::default();
+        a.sheet.turns.push(Turn {
+            source: 1,
+            voiced: 3000,
+            ..Turn::default()
+        });
+        let before = a.clone();
+        a.edit(Action::Channel { name: "Jan".into() }).unwrap();
+        a.commit(&dir, &before, "").unwrap();
+        let mut b = Archive::load(&dir, "", 0, "pl").unwrap();
+        assert_eq!(b.sheet.turns[0].speaker(), "Jan");
+        b.edit(Action::Undo).unwrap();
+        b.commit(&dir, &a, "").unwrap();
+        let restored = Archive::load(&dir, "", 0, "pl").unwrap();
+        assert_eq!(restored.sheet.turns[0].speaker(), "Rozmówcy");
+        assert!(restored.undo.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn billing_keeps_corrections_across_resume() {
+        let mut report = crate::costs::Report::new("gpt-live-transcribe");
+        report.audio([60000, 0]);
+        report.repair(60000);
+        report.resume("whisper");
+        report.audio([12000, 0]);
+        report.repair(60000);
+        report.resume("gpt-live-transcribe");
+        report.audio([60000, 0]);
+        assert!((report.audio_usd.unwrap() - 0.043).abs() < 0.00001);
+    }
+}

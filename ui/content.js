@@ -79,13 +79,21 @@ function editSpeaker(index,expected,speaker){
   const dialog=$('speakerEditor'),input=$('speakerName');
   $('speakerTurn').textContent=expected;
   $('speakerError').textContent='';
+  $('speakerChannel').checked=false;
   input.value=speaker.replace(/ \(\?\)$/,'');
   $('cancelSpeaker').onclick=()=>dialog.close();
   $('unknownSpeaker').onclick=()=>{input.value='Rozmówcy';input.select();};
   $('speakerForm').onsubmit=e=>{
     e.preventDefault();
     serial(async()=>{
-      const text=await invoke('correct_speaker',{id:active,index,expected,name:input.value,live:recording});
+      const channel=$('speakerChannel').checked;
+      if(channel && !recording){
+        await qualityCommand({kind:'channel',name:input.value},doc.transcript,$('speakerError'));
+        display(await invoke('open_meeting',{id:active}),true);
+        dialog.close();
+        return;
+      }
+      const text=await invoke('correct_speaker',{id:active,index,expected,name:input.value,live:recording,channel});
       if(!recording){
         doc.transcript=text;
         renderTranscript($('text'),text);

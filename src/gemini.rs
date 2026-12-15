@@ -210,6 +210,10 @@ impl Audio {
             // Buffered finals may arrive together while capture is paused.
             // Each source needs distinct millisecond keys in the shared feed.
             self.latest = self.latest.max(ms.saturating_add(1));
+            feed.lock()
+                .unwrap()
+                .spans
+                .insert((ms, source), (self.latest + 50, 0));
             self.interim = false;
             self.finalized = true;
             live::complete_with_language(
