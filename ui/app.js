@@ -437,6 +437,7 @@ function update(mode,force=false){
     automatic && left>0?localize('In ')+(left>=60?Math.floor(left/60)+':'+pad(left%60):left+' s'):'';
   if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
+  if(mode==='hint'&&!force&&now<retryAnalysisAt)return;
   if(!force && (!automatic || (time<next && !(mode==='hint'&&urgentHint))))return;
   const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
   seen[mode]=revision;

@@ -133,5 +133,7 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   assert.equal(hintRecords('{"checks":[]}').valid,true);
   assert.equal(hintRecords('{"text":').valid,false);
   assert.equal(readAnalysis('{"phase":"waiting","changes":[]}').phase,'waiting');
+  assert.equal(readAnalysis('Analysis: {"phase":"Discussion","changes":[]} Done.').phase,'discussion');
+  assert.equal(readAnalysis('{"phase":"waiting"'),null);
   assert.equal(readAnalysis('[]'),null);
 });

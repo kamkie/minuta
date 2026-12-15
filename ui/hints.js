@@ -4,8 +4,10 @@ const kindLabels={
   reply:localize('Reply'),ask:localize('Ask'),clarify:localize('Clarify'),revisit:localize('Revisit'),
   challenge:localize('Challenge'),suggest:localize('Suggest'),remind:localize('Remind')
 };
+let analysisMisses=0,retryAnalysisAt=0;
 let urgentHint=false,suggestions=[],showReason=false,undoDismiss=null,priority='',lastAnalysis=0;
 function resetHints(){
+  analysisMisses=retryAnalysisAt=0;
   suggestions=[];undoDismiss=null;priority='';showReason=false;lastAnalysis=0;urgentHint=false;
   $('undoHint').hidden=$('reason').hidden=true;
   $('hintsTitle').textContent=localize('Hints');
@@ -101,7 +103,15 @@ function sharedContext(){
   const {role,purpose,focus,phase}=memory;
   return {goal:meetingGoal(),topics:topics.slice(),context:{role,purpose,focus,phase}};
 }
+class InvalidAnalysis extends Error {}
 function hintFailure(error){
+  if(error instanceof InvalidAnalysis && analysisMisses<3 && recording && +$('hintTime').value){
+    // One rejected promise can have both a prefetch and a foreground caller.
+    // Count at the decoder, and leave the cursor on the first unprocessed turn.
+    seen.hint=seen.memory=-1;
+    retryAnalysisAt=performance.now()+5000*analysisMisses;
+    return;
+  }
   failed.add('hint');
   warn(String(error)+localize(' Check your settings, then retry manually.'));
 }
@@ -141,9 +151,12 @@ async function analyzeTurns(id,version,turns,wait){
     const ms=Math.round(performance.now()-start);
     await recordSample(id,'memory',model,wait,ms,ms);
     if(active!==id||goalRevision!==version)return;
-    let result;
-    try{result=readAnalysis(reply.text);}catch{}
-    if(!result)throw Error(localize('Could not read conversation analysis.'));
+    const result=readAnalysis(reply.text);
+    if(!result){
+      analysisMisses++;
+      throw new InvalidAnalysis(localize('Could not read conversation analysis.'));
+    }
+    analysisMisses=retryAnalysisAt=0;
     const merged=mergeAnalysis(memory,topics,extra.topics,batch,result,extra.goal);
     topics=merged.topics;
     memory=merged.memory;
@@ -162,7 +175,7 @@ function analyzeNewTurns(wait){
 }
 function prefetchMemory(){
   if(!+$('hintTime').value || paused || failed.has('hint') || pending.has('hint') || pending.has('memory'))return;
-  if(seen.memory===revision || performance.now()-lastAnalysis<5000)return;
+  if(seen.memory===revision || performance.now()<retryAnalysisAt || performance.now()-lastAnalysis<5000)return;
   seen.memory=revision;
   analyzeNewTurns(Math.max(0,elapsed-(waitingSince.hint??elapsed))).catch(hintFailure);
 }

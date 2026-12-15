@@ -56,7 +56,11 @@ function turnBatch(turns,cursor){
   return {start,end,firstNew:turns[start].index,turns:turns.slice(Math.max(0,start-3),end),cursor:next};
 }
 function readAnalysis(raw){
-  const result=JSON.parse(raw.trim().replace(/^\x60{3}(?:json)?\s*/i,'').replace(/\s*\x60{3}$/,''));
+  const start=raw.indexOf('{'),end=raw.lastIndexOf('}');
+  if(start<0||end<=start)return null;
+  let result;
+  try{result=JSON.parse(raw.slice(start,end+1));}catch{return null;}
+  result.phase=textField(result.phase).toLowerCase();
   if(!['discussion','tangent','listening','waiting','return'].includes(result?.phase) || !Array.isArray(result.changes))return null;
   return result;
 }

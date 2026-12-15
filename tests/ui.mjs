@@ -130,6 +130,10 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           if(args.request.mode==='memory'){
+            if(window.badAnalysis){
+              window.badAnalysis=false;
+              return {text:'{"phase":"discu'};
+            }
             const changes=[
               {title:'Testy integracyjne',state:'answered',turn:1,quote:'po testach',known:'Po testach.'},
               {title:'Decyzja o wydaniu',state:'open',turn:0,quote:'Can we ship on Friday?',intent:'Potwierdzić termin.',gaps:['Kto zatwierdzi termin?']},
@@ -953,6 +957,24 @@ try {
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.guidance.priority),savedTopics.topics[0].id);
   assert.match(await page.locator('#hint .idea').first().textContent(),/wycofania zmian/);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='memory').length),1);
+  // A malformed prefetch keeps the last good checkpoint. Advance the retry
+  // clock without sleeping and let the normal scheduling path catch up.
+  assert.deepEqual(await page.evaluate(async()=>{
+    window.badAnalysis=true;
+    memory.cursor=memory.cursor.slice(0,1);
+    lastAnalysis=-5000;
+    seen.memory=-1;
+    prefetchMemory();
+    await pending.get('memory').catch(()=>{});
+    const result=[failed.has('hint'),retryAnalysisAt>performance.now(),memory.cursor.length];
+    prefetchMemory();
+    result.push(pending.has('memory'));
+    retryAnalysisAt=0;
+    lastAnalysis=-5000;
+    prefetchMemory();
+    await pending.get('memory');
+    return [...result,memory.cursor.length,analysisMisses];
+  }),[false,true,1,false,2,0]);
   await close();
   await page.evaluate(()=>renderTranscript(document.getElementById('captions'),transcript));
   await page.locator('#captions .speakerEdit').first().click();
