@@ -197,7 +197,8 @@ function topicArray(raw){
 function applyTopicChanges(raw,before,context){
   if(!raw || topicsError)return;
   let changed=false,added=false;
-  const turns=context.split('\n').map(line=>line.split(' · ')).filter(parts=>parts.length>1);
+  // The byte window can start halfway through a speaker's turn.
+  const turns=context.split('\n').map(line=>/^\[\d{2,}:\d{2}\] (.+?) · (.+)$/.exec(line)).filter(Boolean);
   for(const change of topicArray(raw)){
     const title=typeof change?.title==='string'?change.title.trim():'';
     const key=hintKey(title);
@@ -210,8 +211,7 @@ function applyTopicChanges(raw,before,context){
     const detail=typeof change.detail==='string'?Array.from(change.detail.trim()).slice(0,360).join(''):'';
     if(!hintKey(quote) || quote.length>600 || (!detail && change.status==='open'))continue;
     const needMine=!prior && !meetingGoal();
-    if(!turns.some(([speaker,...words])=>
-      (!needMine || /(?:^|\] )Ja$/.test(speaker)) && words.join(' · ').includes(quote)))continue;
+    if(!turns.some(([,speaker,words])=>(!needMine || speaker==='Ja') && words.includes(quote)))continue;
     if(prior){
       if(prior.status===change.status && prior.detail===detail && prior.quote===quote)continue;
       topics=topics.map(t=>t===prior?{...t,status:change.status,detail,quote}:t);

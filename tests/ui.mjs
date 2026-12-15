@@ -383,6 +383,7 @@ try {
   await page.evaluate(()=>{
     const change={title:'Kto czeka?',status:'open',quote:'Nate czeka nad wodą.',detail:'Nie wiadomo dlaczego.'};
     applyTopicChanges(JSON.stringify([change]),[], '[00:01] Rozmówcy · Nate czeka nad wodą.');
+    applyTopicChanges(JSON.stringify([change]),[], '01] Ja · Nate czeka nad wodą.');
   });
   assert.equal(await el('topicList').textContent(),'');
   assert.deepEqual(await page.evaluate(()=>{
