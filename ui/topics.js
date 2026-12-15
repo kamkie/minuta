@@ -207,8 +207,8 @@ function applyTopicChanges(raw,before,context){
     // A user may have changed or removed this item during generation.
     if(topics.find(match)!==prior || (prior && prior.status!=='open'))continue;
     const quote=typeof change.quote==='string'?change.quote.trim():'';
-    const detail=typeof change.detail==='string'?change.detail.trim():'';
-    if(!hintKey(quote) || quote.length>600 || !detail || detail.length>360)continue;
+    const detail=typeof change.detail==='string'?Array.from(change.detail.trim()).slice(0,360).join(''):'';
+    if(!hintKey(quote) || quote.length>600 || (!detail && change.status==='open'))continue;
     const needMine=!prior && !meetingGoal();
     if(!turns.some(([speaker,...words])=>
       (!needMine || /(?:^|\] )Ja$/.test(speaker)) && words.join(' · ').includes(quote)))continue;

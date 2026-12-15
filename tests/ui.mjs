@@ -393,6 +393,11 @@ try {
     applyTopicChanges(JSON.stringify([{...change,detail:'Znamy bazę, brakuje przykładu.',quote:answer}]),topics.slice(),'[00:02] Adam · '+answer);
     return topics;
   }),[{title:'Indeksy',status:'open',quote:'Znam PostgreSQL.',detail:'Znamy bazę, brakuje przykładu.'}]);
+  await page.evaluate(()=>{
+    const quote='Dodałem indeks na kolumnie status.';
+    applyTopicChanges(JSON.stringify([{title:'Indeksy',status:'covered',quote}]),topics.slice(),'[00:03] Adam · '+quote);
+  });
+  assert.equal(await el('topicList').locator('select').inputValue(),'covered');
   await el('topicList').locator('button').click();
   const goal='Ustalić, czy możemy wdrożyć w piątek.';
   await el('meetingGoal').fill(goal);
