@@ -203,6 +203,8 @@ try {
   await el('installUpdate').click();
   await page.waitForFunction(()=>window.finishUpdate);
   assert(await el('installUpdate').isDisabled());
+  await page.evaluate(()=>window.explainClose());
+  assert.match(await el('updateMessage').textContent(),/Trwa aktualizacja/);
   await close();
   await close();
   assert(await el('updatePanel').isVisible());
