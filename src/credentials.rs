@@ -27,7 +27,7 @@ pub fn load(provider: &str, account: &str) -> Result<Option<String>> {
                 Err("Nie udało się odczytać klucza z Windows.".into())
             };
         }
-        let cred = &*ptr;
+        let cred = ptr.as_ref().ok_or("Windows nie zwrócił danych klucza.")?;
         let key = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
             None
         } else {
