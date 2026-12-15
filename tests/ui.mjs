@@ -129,9 +129,9 @@ try {
           return {text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu i ustalili, kto odpowiada za plan wycofania zmian.\nTOPICS: '+JSON.stringify([
             {title:'Testy integracyjne',status:'covered',quote:'po testach'},
             {title:'Plan wycofania',status:'open'},
-            {title:'Warunek wdrożenia',status:'covered',quote:'zrobimy deploy po testach'},
+            {title:'Warunek wdrożenia',status:'covered',quote:'Dopiero po testach.'},
             {title:'Samodzielne projektowanie indeksów',status:'covered',quote:'Utworzyłam indeks'}
-          ]),question_index:null};
+          ]),hint_context:transcript+'\n[00:07] Ja · Dopiero po testach.',question_index:null};
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
         case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions(),topics:await window.readTestTopics()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};

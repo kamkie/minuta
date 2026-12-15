@@ -389,7 +389,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     }
     showAnswer(visible);
   };
-  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title})=>{
+  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title,hint_context})=>{
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
@@ -398,7 +398,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     if(mode==='hint'){
       const [suggestion,changes]=splitHint(answer);
       answer=suggestion;
-      await applyTopicChanges(changes,before,context.slice(-6000));
+      await applyTopicChanges(changes,before,hint_context||'');
     }
     if(mode==='summary'){
       summary=answer;
