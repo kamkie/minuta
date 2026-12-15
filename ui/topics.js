@@ -2,14 +2,23 @@
 
 const topicLabels={open:'Do dopytania',covered:'Omówione',deferred:'Odłożone'};
 let topics=[],topicsError='',savingTopics=Promise.resolve(),sources=[];
+let prepared=null;
 
-function resetTopics(data={}){
+function openTopics(data){
+  if(!active && data)prepared={topics,sources,draft:$('newTopic').value};
+  if(!data){
+    if(!active)return;
+    data=prepared||{};
+    prepared=null;
+  }
   topics=data.topics||[];
   topicsError=data.topics_error||'';
-  $('newTopic').value='';
+  $('newTopic').value=data.draft||'';
   $('topicMessage').textContent=topicsError?'Nie udało się odczytać topics.json. '+topicsError:'';
   $('topicForm').hidden=!!topicsError;
-  clearSources();
+  sources=data.sources||[];
+  $('sourceMessage').textContent='';
+  renderSources();
   renderTopics();
 }
 

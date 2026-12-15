@@ -82,7 +82,7 @@ Zmiana przez model na **Omówione** lub **Odłożone** wymaga cytatu obecnego w 
 
 **Dodaj pliki** otwiera okno wyboru plików TXT, MD i CSV w UTF-8. Minuta lokalnie porównuje słowa z pytania lub otwartych tematów i ostatnich wypowiedzi z wierszami tych plików. Model podpowiedzi lub pytań dostaje do czterech fragmentów po 600 znaków z nazwą pliku i numerem wiersza. Przy braku dopasowań dostaje początki plików. Dodatkowy kontekst zwiększa liczbę tokenów. Użyj **Odłącz**, aby usunąć plik z kolejnych wywołań.
 
-Załączniki pozostają w pamięci do zakończenia nagrania, otwarcia innego zapisu lub zamknięcia aplikacji. Do pytań w historii możesz wybrać pliki ponownie. Treści wykorzystane w odpowiedziach i tematach mogą trafić do zapisu spotkania.
+Przed nagraniem możesz zajrzeć do historii. **Nowe spotkanie** przywróci przygotowane tematy i pliki z pamięci aplikacji. Zakończenie nagrania lub zamknięcie aplikacji odłącza pliki. Do pytań w historii możesz wybrać je ponownie dla bieżącego widoku. Treści wykorzystane w odpowiedziach i tematach mogą trafić do zapisu spotkania.
 
 ## Pytania i powrót do spotkania
 

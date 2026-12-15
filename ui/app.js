@@ -116,8 +116,8 @@ async function refresh() {
       await savingTopics;
       const data = await invoke('open_meeting', {id:m.id});
       suggestedTitle='';
+      openTopics(data);
       active = m.id;
-      resetTopics(data);
       showResult();
       display(data);
     }).catch(warn);
@@ -228,7 +228,7 @@ function display(data, full=false) {
   else add('p','Podsumowanie AI · Minuta.md');
 }
 async function fresh() {
-  resetTopics();
+  openTopics();
   resetQuestions();
   doc=null;
   if(billDetails && $('costPanel').open)closePanel($('costPanel'));
