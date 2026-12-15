@@ -20,7 +20,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros","time","net","sync","rt-multi-thread","process","io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = { version = "0.3", features = ["sink"] }
-base64 = "0.22"
+base64 = "0.23"
 reqwest = { version = "0.13", default-features = false, features = ["json","native-tls","query"] }
 
 [profile.release]
