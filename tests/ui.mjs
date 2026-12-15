@@ -399,6 +399,8 @@ try {
     applyTopicChanges(JSON.stringify([{title:'Indeksy',status:'covered',quote}]),topics.slice(),'[00:03] Adam · '+quote);
   });
   assert.equal(await el('topicList').locator('select').inputValue(),'covered');
+  await el('topicList').locator('select').selectOption('open');
+  assert.equal(await el('topicList').locator('blockquote').count(),0);
   await el('topicList').locator('button').click();
   const goal='Ustalić, czy możemy wdrożyć w piątek.';
   await el('meetingGoal').fill(goal);

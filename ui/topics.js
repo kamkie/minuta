@@ -68,7 +68,7 @@ function renderTopics(){
     for(const [key,label] of Object.entries(topicLabels))select.add(new Option(label,key));
     select.className=select.value=item.status;
     select.onchange=()=>{
-      topics=topics.map(t=>t===item?{...t,status:select.value,detail:''}:t);
+      topics=topics.map(t=>t===item?{title:t.title,status:select.value}:t);
       saveTopics();
     };
     const remove=button(localize('Remove'),()=>{
