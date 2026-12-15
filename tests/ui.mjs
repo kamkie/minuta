@@ -189,7 +189,13 @@ try {
   await page.getByText('Pobierz 0.6.0').waitFor();
   assert.equal(await checks(),3);
   assert(await el('updatePanel').isHidden());
+  await page.evaluate(()=>{window.release={error:'Brak połączenia.'};window.checkLater();});
   await el('updates').click();
+  await page.getByText(/Brak połączenia/).waitFor();
+  assert.equal(await el('updateLabel').textContent(),'Pobierz 0.6.0');
+  assert(await el('installUpdate').isEnabled());
+  await page.evaluate(()=>window.release={available:'0.6.0'});
+  await el('checkUpdate').click();
   assert.equal(await el('currentVersion').textContent(),'Minuta 0.5.1');
   assert(!await page.evaluate(()=>window.calls.some(c=>c.command==='install_update')));
   await el('openReleases').click();

@@ -30,8 +30,7 @@ function bindUpdates(){
         ?'Minuta pobierze i sprawdzi nowy program, a następnie uruchomi się ponownie. Zapisane spotkania i ustawienia pozostaną na miejscu. Niezapisane szkice zostaną utracone.'
         :'Masz aktualną wersję. Minuta sprawdza GitHuba przy uruchomieniu i co 6 godzin.';
     }catch(error){
-      showVersion(null);
-      message.textContent=String(error);
+      message.textContent=String(error)+(version?' Przed instalacją ponownie sprawdzę dostępność tej wersji.':'');
     }finally{
       checking=false;
       $('checkUpdate').disabled=install.disabled=false;
