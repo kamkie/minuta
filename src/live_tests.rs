@@ -572,6 +572,12 @@ fn delayed_remote_recognition_does_not_make_an_echo_the_interviewer() {
     assert_eq!(c.assigned.as_deref(), Some("Ewa"));
     assert!(c.matches.contains_key(&(900, 1)));
     assert!(!c.matches.contains_key(&(30000, 0)));
+    let mut delayed = Captions::default();
+    delayed.panel_update(c.panel.clone(), 100);
+    delayed.insert(1200, 0, text);
+    delayed.insert(1050, 1, text);
+    assert!(delayed.matches.contains_key(&(1050, 1)));
+    assert!(!delayed.matches.contains_key(&(1200, 0)));
 }
 
 #[test]

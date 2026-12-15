@@ -406,7 +406,7 @@ impl Captions {
             if key.1 == 1 {
                 if self
                     .matches
-                    .iter()
+                    .range(..key)
                     .rev()
                     .find(|&(&(_, src), _)| src == 0)
                     .is_some_and(|(_, local)| local == name)
