@@ -132,20 +132,41 @@ function requirementsFor(question,context){
 
 // Keep even a split metadata marker out of the streamed suggestion.
 function splitHint(text,streaming=false){
-  const marker=/(?:^|\n)\s*TOPICS:/i.exec(text);
-  if(marker)return [text.slice(0,marker.index).trim(),text.slice(marker.index+marker[0].length).trim()];
-  const end=text.lastIndexOf('\n')+1;
-  if(streaming && 'TOPICS:'.startsWith(text.slice(end).trim().toUpperCase()))return [text.slice(0,end)];
+  const marker=/(?:^|\s)[*_#~-]*\bTOPICS[*_]*\s*:/i.exec(text);
+  if(marker){
+    const rest=text.slice(marker.index+marker[0].length);
+    if(streaming || /^[\s*_\x60]*(?:json\s*)?\[/i.test(rest)){
+      return [text.slice(0,marker.index).trim(),rest];
+    }
+  }
+  if(streaming){
+    const tail=/(?:^|\s)[*_#~-]*(\w{0,6})$/.exec(text);
+    if(tail && 'TOPICS'.startsWith(tail[1].toUpperCase()))return [text.slice(0,tail.index)];
+  }
   return [text];
+}
+
+function topicArray(raw){
+  const start=raw.indexOf('[');
+  if(start<0)return [];
+  let quoted=false,depth=0;
+  for(let i=start;i<raw.length;i++){
+    const ch=raw[i];
+    if(quoted && ch==='\\'){i++;continue;}
+    if(ch==='"')quoted=!quoted;
+    if(quoted)continue;
+    if(ch==='[')depth++;
+    if(ch===']' && --depth===0){
+      try{return JSON.parse(raw.slice(start,i+1));}catch{return [];}
+    }
+  }
+  return [];
 }
 
 function applyTopicChanges(raw,before,context){
   if(!raw || topicsError)return;
-  let changes;
-  try {changes=JSON.parse(raw);}catch{return;}
-  if(!Array.isArray(changes))return;
   let changed=false;
-  for(const change of changes){
+  for(const change of topicArray(raw)){
     const title=typeof change?.title==='string'?change.title.trim():'';
     const key=hintKey(title);
     if(!key || title.length>180 || typeof change.status!=='string' || !Object.hasOwn(topicLabels,change.status))continue;

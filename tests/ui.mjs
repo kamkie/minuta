@@ -265,6 +265,10 @@ try {
   await el('applyAudio').click();
   await page.screenshot({path:'target/home.png'});
   await el('prepareTopics').click();
+  assert.deepEqual(await page.evaluate(()=>{
+    const [hint,changes]=splitHint('Pytanie? **TOPICS:** \x60\x60\x60json\n[{"title":"[SQL]","status":"open"}]\n\x60\x60\x60\nKoniec');
+    return [hint,topicArray(changes),splitHint('Pytanie? **TOP',true)[0],topicArray('[{')];
+  }),['Pytanie?',[{title:'[SQL]',status:'open'}],'Pytanie?',[]]);
   await el('careerFiles').setInputFiles({name:'ścieżka.md',mimeType:'text/markdown',buffer:Buffer.from('Budowanie zespołu\nProjektowanie indeksów SQL')});
   await el('careerSources').getByText('ścieżka.md').waitFor();
   for(const name of ['Samodzielne projektowanie indeksów','Testy integracyjne']){
