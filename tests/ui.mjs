@@ -918,6 +918,8 @@ try {
   await el('hintNow').click();
   await page.waitForFunction(()=>window.releaseHint);
   await el('meetingGoal').fill('Ustalić koszt.');
+  await page.evaluate(()=>savingTopics);
+  assert.equal(savedTopics.goal,'Ustalić koszt.');
   await page.evaluate(()=>{window.releaseHint();return pending.get('hint');});
   assert.doesNotMatch(await el('hint').textContent(),/Stara/);
   assert.doesNotMatch(await el('topicList').textContent(),/Nieaktualne/);

@@ -83,13 +83,13 @@ function renderTopics(){
 function bindTopics(){
   $('meetingGoal').oninput=()=>{
     goalRevision++;
+    saveTopics(false);
     if(recording){
       recentHints=[];
       $('hint').classList.add('placeholder');
       $('hint').textContent=localize('Listening for a useful moment to speak.');
     }
   };
-  $('meetingGoal').onchange=()=>saveTopics(false);
   $('topicForm').onsubmit=e=>{
     e.preventDefault();
     const title=$('newTopic').value.trim();
