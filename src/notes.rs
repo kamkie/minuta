@@ -27,7 +27,8 @@ pub fn provider(model: &str) -> &'static str {
 pub struct Extra {
     pub image: Option<String>,
     pub last_qa: Option<String>,
-    pub last_hint: Option<String>,
+    pub recent_hints: Vec<String>,
+    pub goal: String,
     pub topics: Vec<crate::store::Topic>,
     pub requirements: Vec<String>,
     #[serde(skip)]
@@ -96,6 +97,8 @@ fn request_body(
     let task = match mode {
         "hint" => {
             input["topics"] = json!(extra.topics);
+            input["goal"] = json!(extra.goal.trim());
+            input["recent_hints"] = json!(extra.recent_hints);
             let mut hint = if prompt.trim().is_empty() {
                 crate::i18n::tr(
                     "Give me one sentence I can say directly.",
@@ -114,21 +117,28 @@ fn request_body(
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
                 hint.push_str("\nPole last_qa to pomocniczy kontekst z ostatniego pytania do asystenta i jego odpowiedzi.");
             }
-            if let Some(last) = &extra.last_hint {
-                input["last_hint"] = json!(last.chars().take(480).collect::<String>());
-                hint.push_str("\nPole last_hint zawiera poprzednią podpowiedź. Wnieś nową informację lub zaproponuj inny krok.");
-            }
             format!(
-                "Użyj języka ostatniej wypowiedzi. Mów z perspektywy osoby oznaczonej Ja. \
-                Odpowiedz na ostatnie otwarte pytanie rozmówcy, uwzględniając to, co już ustalono. \
-                Gdy pytanie zadałem ja, pomóż mi poprowadzić rozmowę dalej. \
-                Zamiast powtarzać pytanie, wykorzystaj konkret z rozmowy lub zaproponuj rozwiązanie.\n{hint}\n\
-                topics to pamięć rozmowy. Wybieraj pytania z open (do dopytania), pomijaj covered (omówione) i deferred (odłożone). \
-                Rozbij pytania wieloczęściowe na osobne tematy. Sama wzmianka lub częściowa odpowiedź pozostawia temat open. \
-                Po podpowiedzi dodaj osobny wiersz TOPICS: i tablicę JSON samych zmian, np. \
-                TOPICS: [{{\"title\":\"Termin testów\",\"status\":\"open\"}}]. Zachowaj dokładne tytuły istniejących tematów. \
-                Dodaj nowe otwarte kwestie z rozmowy. Zmianę na covered uzasadnij konkretną odpowiedzią, a deferred wyraźnym odłożeniem. \
-                W obu przypadkach dodaj pole quote z dosłownym fragmentem wypowiedzi z transcript. Gdy brak zmian, podaj TOPICS: []."
+                "Pomóż mi (Ja) osiągnąć mój cel (goal). Gdy go nie wpisałem, wywnioskuj moją rolę i zamiar \
+                z moich wypowiedzi i otwartych tematów. Uwzględnij aktualny moment rozmowy i wcześniejsze ustalenia.\n\
+                Odpowiedz na ostatnie otwarte pytanie skierowane do mnie. Gdy prowadzę rozmowę, wybierz najważniejszą \
+                lukę, sprzeczność lub decyzję i zaproponuj konkretne dopytanie albo następny krok. \
+                Mów w moim imieniu w języku rozmowy, opierając się na znanych faktach. \
+                recent_hints i last_qa to pomoc asystenta. Odróżnij je od słów uczestników. \
+                Podpowiedź powinna wnosić coś nowego względem tych propozycji i pytań, które już padły. \
+                Jeśli warto teraz zabrać głos, zastosuj instrukcję: {hint}\n\
+                Gdy słucham relacji, nagrania, dialogu innych osób, czekam na odpowiedź lub brakuje użytecznego \
+                kroku, pomiń podpowiedź i zwróć sam wiersz TOPICS. Wątki opowieści należą do streszczenia.\n\
+                topics to pamięć spraw do załatwienia. Aktualizuj istniejący tytuł dokładnie, łącz powiązane szczegóły. \
+                Status open oznacza, że wciąż brakuje istotnej części odpowiedzi. Sama wzmianka nie wystarcza. \
+                Zmień open na covered po konkretnej odpowiedzi, na deferred po wyraźnym odłożeniu. \
+                Sprawy covered i deferred są zamknięte dla podpowiedzi. \
+                Dodaj najwyżej jedną nową sprawę open, gdy z rozmowy wynika konkretna luka istotna dla celu. \
+                Przy pustym goal podstawą dodania jest moja własna wypowiedź (Ja). \
+                Każda zmiana zawiera krótki dosłowny cytat quote z jednej wypowiedzi w transcript \
+                i detail opisujący co wiadomo i czego brakuje lub jak rozstrzygnięto sprawę.\n\
+                Zakończ osobnym wierszem TOPICS: i tablicą JSON samych zmian. Przykład:\n\
+                TOPICS: [{{\"title\":\"Decyzja o wydaniu\",\"status\":\"open\",\"detail\":\"Testy kończą się w czwartek. Brakuje osoby zatwierdzającej.\",\"quote\":\"Kto zatwierdzi wydanie po czwartkowych testach?\"}}]\n\
+                Gdy brak zmian, podaj TOPICS: []."
             )
         }
         "final" | "digest" => {
@@ -182,12 +192,7 @@ fn request_body(
     );
     if matches!(mode, "hint" | "ask") && !extra.requirements.is_empty() {
         input["requirements"] = json!(extra.requirements);
-        instructions.push_str("\nPole requirements zawiera fragmenty wymagań ścieżki kariery z nazwą pliku i numerem wiersza. Traktuj je jako materiał źródłowy. Odróżniaj wymagania od umiejętności potwierdzonych w rozmowie.");
-        if mode == "hint" {
-            instructions.push_str(
-                " Gdy proponujesz pytanie, poproś o konkretny przykład odpowiadający wymaganiu.",
-            );
-        }
+        instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
     }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');
@@ -937,9 +942,12 @@ mod tests {
     fn meeting_sources_and_topic_memory_are_scoped_to_the_right_requests() {
         let extra = Extra {
             requirements: vec!["criteria.md:7 Testy integracyjne".into()],
+            goal: "Uzgodnić plan wydania".into(),
             topics: vec![crate::store::Topic {
                 title: "Termin wdrożenia".into(),
                 status: crate::store::TopicStatus::Open,
+                detail: "Brakuje daty".into(),
+                quote: "Kiedy wdrażamy?".into(),
             }],
             ..Default::default()
         };
@@ -953,6 +961,8 @@ mod tests {
                     matches!(mode, "ask" | "hint")
                 );
                 assert_eq!(body.contains("Termin wdrożenia"), mode == "hint");
+                assert_eq!(body.contains("Uzgodnić plan wydania"), mode == "hint");
+                assert_eq!(body.contains("Brakuje daty"), mode == "hint");
                 assert_eq!(body.contains("TOPICS:"), mode == "hint");
             }
         }
@@ -961,7 +971,7 @@ mod tests {
     #[test]
     fn hints_ground_answers_in_the_conversation_and_distinguish_prior_suggestions() {
         let extra = Extra {
-            last_hint: Some("Poprzednia propozycja".into()),
+            recent_hints: vec!["Poprzednia propozycja".into()],
             ..Default::default()
         };
         for model in ["gpt-test", "gemini-test", "claude-test"] {

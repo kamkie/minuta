@@ -28,7 +28,7 @@
     <button id="toolHint" class="liveAI" aria-label="Hint" aria-controls="hint" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg></button>
     <button id="toolSummary" class="liveAI" aria-label="Live notes" aria-controls="summary" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h17"/></svg></button>
     <hr class="liveOnly">
-    <button id="toolTopics" data-panel="topicsPanel" aria-label="Topics and requirements"><svg viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l2 2 5-5M8 17h8"/></svg></button>
+    <button id="toolTopics" data-panel="topicsPanel" aria-label="Meeting goal and topics"><svg viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l2 2 5-5M8 17h8"/></svg></button>
     <button id="toolModels" data-panel="modelsPanel" aria-label="Models and account"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></button>
     <button id="toolTerms" data-panel="termsPanel" aria-label="Languages and vocabulary"><svg viewBox="0 0 24 24"><path d="M12 6q-5-3-10-2v15q5-1 10 2 5-3 10-2V4q-5-1-10 2Zm0 0v15M5 9l4 1M5 13l4 1"/></svg></button>
     <button id="toolPrompts" data-panel="promptsPanel" aria-label="Prompts"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg></button>
@@ -86,7 +86,7 @@
           <button class="quick" id="modelQuick"><svg><use href="#wave"/></svg><span>Models and account<small id="modelTag"></small></span><b>›</b></button>
           <button class="quick" id="languageQuick"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Languages and vocabulary<small id="termsTag"></small></span><b>›</b></button>
         </div>
-        <button id="prepareTopics" class="quiet">Topics and career requirements ›</button>
+        <button id="prepareTopics" class="quiet">Meeting goal and topics ›</button>
         <p id="notice"></p>
         <button id="configure" hidden>Choose an account and models</button>
       </div>
@@ -200,21 +200,23 @@
   <section id="dock" aria-label="Side panels" hidden>
     <div id="panels">
   <dialog id="topicsPanel" aria-labelledby="topicsTitle">
-    <header><h2 id="topicsTitle">Topics and requirements</h2><button aria-label="Close topics" data-close>×</button></header>
-    <h3>Career paths</h3>
-    <small>Choose UTF-8 TXT, MD or CSV files. Minuta searches them locally and sends relevant excerpts to the hint and question models during this meeting.</small>
-    <input id="careerFiles" type="file" multiple hidden accept=".txt,.md,.csv">
-    <button id="addCareerFiles" class="quiet">＋ Add files</button>
-    <div id="careerSources"></div>
-    <small id="sourceMessage" role="status"></small>
+    <header><h2 id="topicsTitle">Meeting goal and topics</h2><button aria-label="Close topics" data-close>×</button></header>
+    <label for="meetingGoal">My goal (optional)</label>
+    <textarea id="meetingGoal" rows="2" maxlength="600" placeholder="What do you want to achieve? What’s your role?"></textarea>
+    <small>Hints use your goal and the conversation. Leave this blank to follow the discussion.</small>
     <h3 id="topicCount">Meeting topics</h3>
-    <small>Hints update this list. You can change each topic’s status.</small>
     <form id="topicForm" class="row">
       <input id="newTopic" placeholder="What would you like to follow up on?" aria-label="New topic" maxlength="180" required autocomplete="off">
       <button>Add</button>
     </form>
     <small id="topicMessage" role="status"></small>
     <div id="topicList"></div>
+    <h3>Reference files</h3>
+    <small>Choose UTF-8 TXT, MD or CSV files. Minuta searches them locally and sends relevant excerpts to the hint and question models during this meeting.</small>
+    <input id="careerFiles" type="file" multiple hidden accept=".txt,.md,.csv">
+    <button id="addCareerFiles" class="quiet">＋ Add files</button>
+    <div id="careerSources"></div>
+    <small id="sourceMessage" role="status"></small>
   </dialog>
   <dialog id="manualPanel" aria-labelledby="manualTitle">
     <header><h2 id="manualTitle">My notes</h2><button aria-label="Close notes" data-close>×</button></header>

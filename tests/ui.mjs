@@ -15,7 +15,7 @@ try {
   const page=await browser.newPage({viewport:{width:1100,height:820},colorScheme:'dark'});
   const failures=[];
   const saved=[];
-  let savedTopics=[];
+  let savedTopics={topics:[],goal:''};
   await page.exposeFunction('saveTestTopics',items=>{savedTopics=items;});
   await page.exposeFunction('readTestTopics',()=>savedTopics);
   let title='Spotkanie 14.12 · 12:00';
@@ -81,8 +81,8 @@ try {
         case 'vocabulary':return;
         case 'start':window.resumed=!!args.resume;return id;
         case 'save_topics':
-          if(args.topics.length===4 && !window.finishSave)await new Promise(resolve=>window.finishSave=resolve);
-          return window.saveTestTopics(args.topics);
+          if(args.memory.topics.length===4 && !window.finishSave)await new Promise(resolve=>window.finishSave=resolve);
+          return window.saveTestTopics(args.memory);
         case 'correct_speaker':
           if(transcript.split('\n')[args.index]!==args.expected)throw Error('wrong turn');
           transcript=transcript.replace(/^\[00:02\] .*? · /,'[00:02] '+args.name+' · ');
@@ -130,6 +130,15 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           await new Promise(resolve=>setTimeout(resolve,120));
+          if(window.holdHint){
+            onDelta.onmessage('Stara sugestia');
+            await new Promise(resolve=>window.releaseHint=resolve);
+            return {text:'Stara sugestia\nTOPICS: [{"title":"Nieaktualne","status":"open","detail":"Stara sprawa","quote":"po testach"}]',hint_context:transcript};
+          }
+          if(window.quietHint){
+            for(const chunk of ['TO','PICS',': ','[]'])onDelta.onmessage(chunk);
+            return {text:'TOPICS: []',hint_context:transcript};
+          }
           if(window.repeatQuestion){
             onDelta.onmessage('Can we ship');
             onDelta.onmessage(' on Friday?');
@@ -140,10 +149,10 @@ try {
           if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
           await new Promise(resolve=>setTimeout(resolve,140));
           return {text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu i ustalili, kto odpowiada za plan wycofania zmian.\nTOPICS: '+JSON.stringify([
-            {title:'Testy integracyjne',status:'covered',quote:'po testach'},
-            {title:'Plan wycofania',status:'open'},
-            {title:'Warunek wdrożenia',status:'covered',quote:'Dopiero po testach.'},
-            {title:'Samodzielne projektowanie indeksów',status:'covered',quote:'Utworzyłam indeks'}
+            {title:'Testy integracyjne',status:'covered',quote:'po testach',detail:'Po testach.'},
+            {title:'Decyzja o wydaniu',status:'open',quote:'Can we ship on Friday?',detail:'Piątek jest propozycją. Kto zatwierdzi termin?'},
+            {title:'Warunek wdrożenia',status:'covered',quote:'Dopiero po testach.',detail:'Wdrożenie po testach.'},
+            {title:'Plan wycofania',status:'covered',quote:'Cofniemy zmiany',detail:'Przygotowany.'}
           ]),hint_context:transcript+'\n[00:07] Ja · Dopiero po testach.',question_index:null};
         case 'pause':return;
         case 'quality_check':{
@@ -155,7 +164,7 @@ try {
           return {rows,issues:1,unknown:1,undo:true};
         }
         case 'stop':done=true;return {quality:true,error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
-        case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions(),topics:await window.readTestTopics()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
+        case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions(),...await window.readTestTopics()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
         case 'spending':return [{id,title:'Release plan',duration:15000,costs},{id:'20261101120000000',title:'Budżet',duration:45000,costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
       }
@@ -370,9 +379,26 @@ try {
     const [hint,changes]=splitHint('Pytanie? **TOPICS:** \x60\x60\x60json\n[{"title":"[SQL]","status":"open"}]\n\x60\x60\x60\nKoniec');
     return [hint,topicArray(changes),splitHint('Pytanie? **TOP',true)[0],topicArray('[{')];
   }),['Pytanie?',[{title:'[SQL]',status:'open'}],'Pytanie?',[]]);
-  await el('careerFiles').setInputFiles({name:'ścieżka.md',mimeType:'text/markdown',buffer:Buffer.from('Budowanie zespołu\nProjektowanie indeksów SQL')});
-  await el('careerSources').getByText('ścieżka.md').waitFor();
-  for(const name of ['Samodzielne projektowanie indeksów','Testy integracyjne']){
+  // Overheard dialogue alone does not establish my agenda.
+  await page.evaluate(()=>{
+    const change={title:'Kto czeka?',status:'open',quote:'Nate czeka nad wodą.',detail:'Nie wiadomo dlaczego.'};
+    applyTopicChanges(JSON.stringify([change]),[], '[00:01] Rozmówcy · Nate czeka nad wodą.');
+  });
+  assert.equal(await el('topicList').textContent(),'');
+  assert.deepEqual(await page.evaluate(()=>{
+    const quote='Jakie indeksy sam projektowałeś?';
+    const change={title:'Indeksy',status:'open',quote,detail:'Brak przykładu.'};
+    applyTopicChanges(JSON.stringify([change,{...change,title:'Bazy',quote:'indeksy'}]),[], '[00:01] Ja · '+quote);
+    const answer='Znam PostgreSQL.';
+    applyTopicChanges(JSON.stringify([{...change,detail:'Znamy bazę, brakuje przykładu.',quote:answer}]),topics.slice(),'[00:02] Adam · '+answer);
+    return topics;
+  }),[{title:'Indeksy',status:'open',quote:'Znam PostgreSQL.',detail:'Znamy bazę, brakuje przykładu.'}]);
+  await el('topicList').locator('button').click();
+  const goal='Ustalić, czy możemy wdrożyć w piątek.';
+  await el('meetingGoal').fill(goal);
+  await el('careerFiles').setInputFiles({name:'plan.md',mimeType:'text/markdown',buffer:Buffer.from('Budowanie zespołu\nProcedura wycofania zmian')});
+  await el('careerSources').getByText('plan.md').waitFor();
+  for(const name of ['Plan wycofania','Warunek wdrożenia','Testy integracyjne']){
     await el('newTopic').fill(name);
     await el('newTopic').press('Enter');
   }
@@ -395,10 +421,15 @@ try {
   assert.doesNotMatch(await el('hint').textContent(),/TOPICS/);
   await page.waitForFunction(()=>window.finishSave);
   await page.evaluate(()=>{window.finishSave();return savingTopics;});
-  assert.deepEqual(savedTopics.map(t=>t.status),['open','deferred','open','covered']);
+  assert.deepEqual(savedTopics.topics.map(t=>t.status),['open','covered','deferred','open']);
+  assert.equal(savedTopics.goal,goal);
+  assert.match(await el('topicList').innerText(),/Kto zatwierdzi termin/);
+  await el('topicList').locator('details summary').first().click();
+  assert.match(await el('topicList').innerText(),/Can we ship on Friday/);
   const firstHint=await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='hint').args.request);
-  assert.deepEqual(firstHint.extra.requirements,['ścieżka.md:2 · Projektowanie indeksów SQL']);
-  assert.equal(firstHint.extra.topics.length,2);
+  assert.deepEqual(firstHint.extra.requirements,['plan.md:2 · Procedura wycofania zmian']);
+  assert.equal(firstHint.extra.topics.length,3);
+  assert.equal(firstHint.extra.goal,goal);
   await page.screenshot({path:'target/topics.png'});
   await close();
   assert.match(await el('captions').innerText(),/deploy/);
@@ -843,9 +874,10 @@ try {
   assert(requests.filter(r=>r.mode==='ask').every(r=>r.prompt==='Odpowiedz w dwóch zdaniach.'));
   assert.equal(requests.filter(r=>r.extra?.image).length,1);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
-  assert.match(requests.findLast(r=>r.mode==='hint').extra.last_hint,/wycofania zmian/);
-  assert.deepEqual(requests.findLast(r=>r.mode==='hint').extra.topics.map(t=>t.status),['open','deferred','open','covered']);
-  assert(!requests.findLast(r=>r.mode==='hint').extra.last_hint.includes('TOPICS'));
+  const memory=requests.findLast(r=>r.mode==='hint').extra;
+  assert.match(memory.recent_hints[0],/wycofania zmian/);
+  assert.deepEqual(memory.topics.map(t=>t.status),['open','covered','deferred','open']);
+  assert(!memory.recent_hints[0].includes('TOPICS'));
   assert(!requests.find(r=>r.mode==='summary').extra);
   assert.equal(requests.find(r=>r.mode==='summary').model,'gemini-4-neon');
   assert.equal(requests.find(r=>r.mode==='hint').model,'claude-haiku-5-5');
@@ -878,7 +910,23 @@ try {
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
-  await page.waitForFunction(()=>document.querySelector('#hint').textContent==='Brak nowej podpowiedzi.');
+  await page.evaluate(()=>pending.get('hint'));
+  assert.equal(await el('hint').textContent(),'Na razie nie ma nic do dodania.');
+  await close();
+  await tool('topics').click();
+  await page.evaluate(()=>window.holdHint=true);
+  await el('hintNow').click();
+  await page.waitForFunction(()=>window.releaseHint);
+  await el('meetingGoal').fill('Ustalić koszt.');
+  await page.evaluate(()=>{window.releaseHint();return pending.get('hint');});
+  assert.doesNotMatch(await el('hint').textContent(),/Stara/);
+  assert.doesNotMatch(await el('topicList').textContent(),/Nieaktualne/);
+  await el('meetingGoal').fill(goal);
+  await page.evaluate(()=>{window.holdHint=false;window.quietHint=true;});
+  await el('hintNow').click();
+  await page.evaluate(()=>pending.get('hint'));
+  assert.equal(await el('hint').textContent(),'Na razie nie ma nic do dodania.');
+  assert.deepEqual(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.recent_hints),[]);
   await close();
   await page.evaluate(()=>renderTranscript(document.getElementById('captions'),transcript));
   await page.locator('#captions .speakerEdit').first().click();
@@ -1023,7 +1071,8 @@ try {
   await page.screenshot({path:'target/reopened.png'});
   await el('list').getByText('Release plan',{exact:false}).first().click();
   await tool('topics').click();
-  assert.equal(await el('topicList').locator('select').nth(1).inputValue(),'deferred');
+  assert.equal(await el('topicList').locator('select').last().inputValue(),'deferred');
+  assert.equal(await el('meetingGoal').inputValue(),goal);
   assert.equal(await el('careerSources').textContent(),'');
   await close();
   await el('questionsTab').click();
@@ -1109,7 +1158,8 @@ try {
   assert.match(await el('text').innerText(),/Friday/);
   await el('resume').click();
   await el('meetings').waitFor({state:'hidden'});
-  assert.equal(await el('topicList').locator('select').nth(3).inputValue(),'covered');
+  assert.equal(await el('topicList').locator('select').nth(2).inputValue(),'covered');
+  assert.equal(await el('meetingGoal').inputValue(),goal);
   await liveDivider.waitFor();
   const restoredShare=await hintShare();
   assert(Math.abs(restoredShare-.25)<.01,'Restored hint height: '+restoredShare);
@@ -1127,6 +1177,8 @@ try {
   await el('new').click();
   await el('prepareTopics').click();
   assert.equal(await el('careerSources').textContent(),'');
+  assert.equal(await el('meetingGoal').inputValue(),'');
+  await el('meetingGoal').fill('Uzgodnić budżet');
   await el('newTopic').fill('Następna rozmowa');
   await el('newTopic').press('Enter');
   await el('careerFiles').setInputFiles({name:'kryteria.txt',mimeType:'text/plain',buffer:Buffer.from('Planowanie')});
@@ -1139,6 +1191,7 @@ try {
   await el('new').click();
   await el('record').waitFor();
   assert.match(await el('topicList').textContent(),/Następna rozmowa/);
+  assert.equal(await el('meetingGoal').inputValue(),'Uzgodnić budżet');
   assert.match(await el('careerSources').textContent(),/kryteria.txt/);
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();

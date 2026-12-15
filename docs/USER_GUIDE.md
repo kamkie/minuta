@@ -67,9 +67,13 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
-### Topics and requirements
+### Meeting goal and topics
 
-Open **Topics and requirements** before or during a call. Add each question separately. Hints can mark a topic **Covered** or **Deferred** when supported by a quote from the recent transcript. An incomplete answer should keep it **Open**. You can change the status manually. Topics are saved from the start of recording.
+Open **Meeting goal and topics** before or during a call. Optionally describe your role and what you want to achieve, such as “I’m coordinating the release. Find out if we can ship on Friday.” Minuta saves the goal and topics with the recording and sends them to the hint model. You can change the goal as the conversation moves on.
+
+Hints can suggest a reply, flag a gap in an answer, or stay quiet. For example, if the team has agreed on a test date but still needs a decision, the hint might ask who can approve the release. When you are listening to a story, **Nothing to add right now** is a normal result.
+
+Add your own topics at any time. Each hint can add one new **Open** topic. Without a goal, a new automatic topic needs a quote from your side of the conversation. Partial answers keep a topic open. Select **Transcript excerpt** to check the evidence behind an update. A concrete answer can mark a topic **Covered**, and an explicit postponement can mark it **Deferred**. You can override the status or reopen the topic.
 
 **Add files** accepts UTF-8 TXT, MD, and CSV files. Minuta searches them locally and sends up to four excerpts of 600 characters each, including filenames and line numbers, to hint and question models. If nothing matches, it uses the start of the files. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
 

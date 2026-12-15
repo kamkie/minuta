@@ -159,6 +159,10 @@ progress { margin:0; min-width:0; flex:1 }
 #speakerTurn { max-height:35vh; overflow:auto; overflow-wrap:anywhere; line-height:1.55 }
 #prepareTopics { align-self:flex-start; padding-left:0 }
 #topicsPanel small { line-height:1.5 }
+#meetingGoal { display:block; min-height:68px; height:76px; margin:7px 0; padding:10px; background:var(--field); border-radius:9px }
+#topicList details { margin:5px 0; padding:0; border:0; color:var(--muted); font-size:12px; background:transparent }
+#topicList summary { padding:2px 0; color:var(--accent) }
+#topicList blockquote { margin:6px 0; padding-left:9px; border-left:2px solid var(--line) }
 #topicsPanel :is(input,select) { min-width:0; margin:0 }
 #topicForm { margin:12px 0 }
 #topicsPanel .row button { padding:9px 10px }

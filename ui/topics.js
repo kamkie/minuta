@@ -3,9 +3,11 @@
 const topicLabels={open:localize('Open'),covered:localize('Covered'),deferred:localize('Deferred')};
 let topics=[],topicsError='',savingTopics=Promise.resolve(),sources=[];
 let prepared=null;
+let goalRevision=0;
+const meetingGoal=()=>$('meetingGoal').value.trim();
 
 function openTopics(data){
-  if(!active && data)prepared={topics,sources,draft:$('newTopic').value};
+  if(!active && data)prepared={topics,sources,goal:meetingGoal(),draft:$('newTopic').value};
   if(!data){
     if(!active)return;
     data=prepared||{};
@@ -13,6 +15,9 @@ function openTopics(data){
   }
   topics=data.topics||[];
   topicsError=data.topics_error||'';
+  $('meetingGoal').value=data.goal||'';
+  $('meetingGoal').disabled=!!topicsError;
+  goalRevision++;
   $('newTopic').value=data.draft||'';
   $('topicMessage').textContent=topicsError?localize('Could not read topics.json. ')+topicsError:'';
   $('topicForm').hidden=!!topicsError;
@@ -29,11 +34,11 @@ function clearSources(){
   renderSources();
 }
 
-function saveTopics(){
-  renderTopics();
+function saveTopics(render=true){
+  if(render)renderTopics();
   if(!active || topicsError)return;
-  const id=active, snapshot=topics.slice();
-  savingTopics=savingTopics.then(()=>invoke('save_topics',{id,topics:snapshot})).then(()=>{
+  const id=active, memory={topics:topics.slice(),goal:meetingGoal()};
+  savingTopics=savingTopics.then(()=>invoke('save_topics',{id,memory})).then(()=>{
     if(active===id)$('topicMessage').textContent='';
   }).catch(e=>{
     if(active===id)$('topicMessage').textContent=localize('Could not save topics. ')+e;
@@ -45,10 +50,17 @@ function saveTopics(){
 function renderTopics(){
   const count=topics.filter(t=>t.status==='open').length;
   $('topicCount').textContent=topics.length?localize('Open · ')+count+localize(' of ')+topics.length:localize('Meeting topics');
-  $('toolTopics').setAttribute('aria-label',localize('Topics and requirements')+(count?' · '+count+localize(' open'):''));
+  $('toolTopics').setAttribute('aria-label',localize('Meeting goal and topics')+(count?' · '+count+localize(' open'):''));
   $('topicList').replaceChildren();
-  for(const item of topics){
-    const section=line($('topicList'),'section',item.title);
+  for(const item of topics.slice().sort((a,b)=>(b.status==='open')-(a.status==='open'))){
+    const section=line($('topicList'),'section','');
+    line(section,'strong',item.title);
+    if(item.detail)line(section,'small',item.detail);
+    if(item.quote){
+      const evidence=line(section,'details','');
+      line(evidence,'summary',localize('Transcript excerpt'));
+      line(evidence,'blockquote',item.quote);
+    }
     const row=line(section,'div','');
     row.className='row';
     const select=line(row,'select','');
@@ -56,7 +68,7 @@ function renderTopics(){
     for(const [key,label] of Object.entries(topicLabels))select.add(new Option(label,key));
     select.className=select.value=item.status;
     select.onchange=()=>{
-      topics=topics.map(t=>t===item?{...t,status:select.value}:t);
+      topics=topics.map(t=>t===item?{...t,status:select.value,detail:''}:t);
       saveTopics();
     };
     const remove=button(localize('Remove'),()=>{
@@ -69,6 +81,15 @@ function renderTopics(){
 }
 
 function bindTopics(){
+  $('meetingGoal').oninput=()=>{
+    goalRevision++;
+    if(recording){
+      recentHints=[];
+      $('hint').classList.add('placeholder');
+      $('hint').textContent=localize('Listening for a useful moment to speak.');
+    }
+  };
+  $('meetingGoal').onchange=()=>saveTopics(false);
   $('topicForm').onsubmit=e=>{
     e.preventDefault();
     const title=$('newTopic').value.trim();
@@ -128,7 +149,7 @@ function terms(text){
 
 function requirementsFor(question,context){
   if(!sources.length)return [];
-  const focus=terms(question || topics.filter(t=>t.status==='open').map(t=>t.title).join(' '));
+  const focus=terms(question || [meetingGoal(),...topics.filter(t=>t.status==='open').map(t=>t.title)].join(' '));
   const recent=terms(context.slice(-1400));
   const ranked=sources.flatMap(s=>s.rows).map(row=>{
     let score=0;
@@ -175,7 +196,8 @@ function topicArray(raw){
 
 function applyTopicChanges(raw,before,context){
   if(!raw || topicsError)return;
-  let changed=false;
+  let changed=false,added=false;
+  const turns=context.split('\n').map(line=>line.split(' · ')).filter(parts=>parts.length>1);
   for(const change of topicArray(raw)){
     const title=typeof change?.title==='string'?change.title.trim():'';
     const key=hintKey(title);
@@ -184,14 +206,19 @@ function applyTopicChanges(raw,before,context){
     const prior=before.find(match);
     // A user may have changed or removed this item during generation.
     if(topics.find(match)!==prior || (prior && prior.status!=='open'))continue;
-    if(change.status==='open'){
-      if(prior)continue;
-      topics.push({title,status:'open'});
+    const quote=typeof change.quote==='string'?change.quote.trim():'';
+    const detail=typeof change.detail==='string'?change.detail.trim():'';
+    if(!hintKey(quote) || quote.length>600 || !detail || detail.length>360)continue;
+    const needMine=!prior && !meetingGoal();
+    if(!turns.some(([speaker,...words])=>
+      (!needMine || /(?:^|\] )Ja$/.test(speaker)) && words.join(' · ').includes(quote)))continue;
+    if(prior){
+      if(prior.status===change.status && prior.detail===detail && prior.quote===quote)continue;
+      topics=topics.map(t=>t===prior?{...t,status:change.status,detail,quote}:t);
     }else{
-      const quote=change.quote;
-      if(typeof quote!=='string' || !quote.trim() || !context.includes(quote))continue;
-      if(prior)topics=topics.map(t=>t===prior?{...t,status:change.status}:t);
-      else topics.push({title,status:change.status});
+      if(added || change.status!=='open' || topics.some(t=>t.quote===quote))continue;
+      topics.push({title,status:'open',detail,quote});
+      added=true;
     }
     changed=true;
   }

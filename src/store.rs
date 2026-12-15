@@ -59,6 +59,10 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
 pub struct Topic {
     pub title: String,
     pub status: TopicStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,15 +73,28 @@ pub enum TopicStatus {
     Deferred,
 }
 
-pub fn topics(dir: &Path) -> Result<Vec<Topic>> {
+#[derive(Default, Serialize, Deserialize)]
+pub struct MeetingTopics {
+    pub goal: String,
+    pub topics: Vec<Topic>,
+}
+
+pub fn topics(dir: &Path) -> Result<MeetingTopics> {
     match fs::read(dir.join("topics.json")) {
+        // Earlier meetings saved the list directly.
+        Ok(bytes) if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') => {
+            Ok(MeetingTopics {
+                goal: String::new(),
+                topics: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            })
+        }
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MeetingTopics::default()),
         Err(e) => Err(message(e)),
     }
 }
 
-pub fn save_topics(dir: &Path, topics: &[Topic]) -> Result<()> {
+pub fn save_topics(dir: &Path, topics: &MeetingTopics) -> Result<()> {
     replace(
         &dir.join("topics.json"),
         serde_json::to_vec_pretty(topics).map_err(|e| e.to_string())?,
@@ -694,19 +711,23 @@ mod tests {
             .join("_scratch")
             .join(format!("topics-{}", chrono::Utc::now().timestamp_micros()));
         fs::create_dir(&dir).unwrap();
-        assert!(topics(&dir).unwrap().is_empty());
-        save_topics(
-            &dir,
-            &[Topic {
-                title: "Testy".into(),
-                status: TopicStatus::Deferred,
-            }],
+        assert!(topics(&dir).unwrap().topics.is_empty());
+        fs::write(
+            dir.join("topics.json"),
+            r#"[{"title":"Testy","status":"deferred"}]"#,
         )
         .unwrap();
-        assert!(matches!(
-            topics(&dir).unwrap()[0].status,
-            TopicStatus::Deferred
-        ));
+        let mut memory = topics(&dir).unwrap();
+        assert!(memory.goal.is_empty() && memory.topics[0].detail.is_empty());
+        memory.goal = "Plan wydania".into();
+        memory.topics[0].detail = "Termin ustalimy jutro".into();
+        memory.topics[0].quote = "Wróćmy do tego jutro".into();
+        save_topics(&dir, &memory).unwrap();
+        let loaded = topics(&dir).unwrap();
+        assert_eq!(loaded.goal, memory.goal);
+        assert_eq!(loaded.topics[0].detail, memory.topics[0].detail);
+        assert_eq!(loaded.topics[0].quote, memory.topics[0].quote);
+        assert!(matches!(loaded.topics[0].status, TopicStatus::Deferred));
         let expected = "[00:02] Ewa (?) · Cześć!";
         let original = format!("[00:01] Ja · Hej\n{expected}\n{expected}");
         recover_transcript(&dir, &original).unwrap();

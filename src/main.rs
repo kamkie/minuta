@@ -88,7 +88,8 @@ struct SavedMeeting {
     document: Document,
     questions: Vec<store::Question>,
     questions_error: Option<String>,
-    topics: Vec<store::Topic>,
+    #[serde(flatten)]
+    topics: store::MeetingTopics,
     topics_error: Option<String>,
 }
 
@@ -101,7 +102,7 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
     };
     let (topics, topics_error) = match store::topics(&dir) {
         Ok(items) => (items, None),
-        Err(e) => (Vec::new(), Some(e)),
+        Err(e) => (store::MeetingTopics::default(), Some(e)),
     };
     Ok(SavedMeeting {
         topics,
@@ -113,10 +114,10 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
 }
 
 #[tauri::command]
-fn save_topics(app: State<App>, id: String, topics: Vec<store::Topic>) -> Result<()> {
+fn save_topics(app: State<App>, id: String, memory: store::MeetingTopics) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
-    store::save_topics(&dir, &topics)
+    store::save_topics(&dir, &memory)
 }
 
 #[tauri::command]

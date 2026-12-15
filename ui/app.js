@@ -255,7 +255,7 @@ async function fresh() {
   await refresh();
 }
 
-let revision=0, transcript='', summary='', lastError='', lastQA='', lastHint='';
+let revision=0, transcript='', summary='', lastError='', lastQA='', recentHints=[];
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
@@ -351,22 +351,22 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   if(asking && image)req.extra={image};
   const context=after?doc.transcript:transcript;
   const before=mode==='hint'?topics.slice():[];
+  const focusVersion=goalRevision;
+  const stale=()=>active!==id || (mode==='hint' && focusVersion!==goalRevision);
   if(asking || mode==='hint'){
     const requirements=requirementsFor(question,context);
     if(requirements.length)req.extra={...req.extra,requirements};
   }
   const echoes=[];
   if(mode==='hint'){
-    req.extra={...req.extra,topics:before};
+    req.extra={...req.extra,topics:before,goal:meetingGoal(),
+      recent_hints:recentHints.map(h=>Array.from(h).slice(0,480).join(''))};
     echoes.push(...recentQuestions(transcript));
     if(isOn('useQA') && lastQA){
       req.extra.last_qa=lastQA;
       echoes.push(hintKey(lastQA.split('\n')[0].slice(localize('Question: ').length)));
     }
-    if(lastHint){
-      req.extra={...req.extra,last_hint:Array.from(lastHint).slice(0,480).join('')};
-      echoes.push(hintKey(lastHint));
-    }
+    echoes.push(...recentHints.map(hintKey));
   }
   const box=asking?(retry?.box||beginQuestion(question,image)):$(mode);
   if(retry)box.textContent=localize('Retrying question…');
@@ -386,7 +386,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   const start=started[mode]=performance.now();
   const duration=()=>Math.round(performance.now()-start);
   onDelta.onmessage=part=>{
-    if(finished || active!==id)return;
+    if(finished || stale())return;
     if(task==='final'){
       $('text').textContent=part;
       return;
@@ -407,7 +407,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   };
   const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title,hint_context})=>{
     finished=true;
-    if (active!==id) return;
+    if (stale()) return;
     const total_ms=duration();
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
@@ -424,9 +424,9 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     if(first===null && mode!=='summary')box.scrollTop=0;
     if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
       box.classList.add('placeholder');
-      box.textContent=localize('No new hint.');
+      box.textContent=localize('Nothing to add right now.');
     }else{
-      if(mode==='hint')lastHint=answer;
+      if(mode==='hint')recentHints=[...recentHints.slice(-3),answer];
       showAnswer(answer);
     }
     if(asking && !after)finishLiveQuestion(box,question_index,question,answer);
@@ -441,7 +441,8 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       if(active===id)failedQuestion(box,req,image,String(e));
       return false;
     }
-    if(first!==null && active===id){
+    if(stale())return;
+    if(first!==null){
       box.classList.toggle('placeholder',wasEmpty);
       box.replaceChildren(...previous);
     }
@@ -541,7 +542,7 @@ async function startMeeting(resume=null){
       pair:isOn('pair')?$('pairName').value.trim():null,teams:isOn('teams'),ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),localize('Start recording'));}
   recording=true; paused=false; revision=0;
-  if(!old && topics.length)await saveTopics();
+  if(!old && (topics.length || meetingGoal()))await saveTopics();
   showDuringRecording=false;
   $('liveName').textContent=old?.title||$('title').value.trim()||localize('New meeting');
   $('liveName').title=$('liveName').textContent;
@@ -549,7 +550,8 @@ async function startMeeting(resume=null){
   $('studio').hidden=false;
   $('result').hidden=true;
   $('liveCost').hidden=true;
-  transcript=summary=lastError=lastQA=lastHint=suggestedTitle='';
+  transcript=summary=lastError=lastQA=suggestedTitle='';
+  recentHints=[];
   clearPhoto();
   $('preview').turn=null;
   $('follow').hidden=true;
@@ -564,7 +566,7 @@ async function startMeeting(resume=null){
     $(mode+'Stats').disabled=true;
   }
   $('hint').classList.add('placeholder');
-  $('hint').textContent=+$('hintTime').value?localize('A hint will appear here after the first turn.'):localize('Select “Get hint” for a suggestion.');
+  $('hint').textContent=+$('hintTime').value?localize('Listening for a useful moment to speak.'):localize('Select “Get hint” for a suggestion.');
   $('summary').textContent=localize('Decisions, tasks and open questions will appear here.');
   for(const id of ['captions','preview','answer']) $(id).textContent='';
   $('question').value='';
