@@ -689,13 +689,13 @@ function followupCost(costs){
   return costs.tasks.reduce((sum,t)=>sum+(t.mode==='followup'?t.usd:0),0);
 }
 function billValues(box,costs,ms){
-  const partial=costs.missing || costs.audio_usd==null;
+  const partial=costs.partial_audio || costs.missing || costs.audio_usd==null;
   const unpriced=costs.missing && !costs.llm_usd;
   const total=(costs.audio_usd||0)+costs.llm_usd;
   const liveTotal=Math.max(0,total-followupCost(costs));
   let index=0;
   for(const [name,value] of [
-    ['Transkrypcja',amount(costs.audio_usd)],
+    [costs.partial_audio?'Część transkrypcji':'Transkrypcja',amount(costs.audio_usd)],
     ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
     [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)],
     [partial?'Stawka częściowa':'Średnio',partial&&!liveTotal?'—':hourly(liveTotal,ms)]
@@ -813,6 +813,7 @@ action('spending',async()=>{
     const total={audio_usd:0,llm_usd:0,missing:0,tasks:reports.flatMap(b=>b.tasks)};
     for(const bill of reports){
       total.audio_usd+=bill.audio_usd||0;
+      if(bill.partial_audio)total.partial_audio=true;
       total.llm_usd+=bill.llm_usd;
       total.missing+=bill.missing+Number(bill.audio_usd==null);
     }

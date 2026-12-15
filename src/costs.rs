@@ -21,6 +21,8 @@ pub struct Report {
     pub audio_usd: Option<f64>,
     #[serde(default)]
     pub repair_ms: u64,
+    #[serde(default)]
+    pub partial_audio: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio_segments: Vec<AudioSegment>,
     pub llm_usd: f64,
@@ -136,7 +138,7 @@ impl Report {
             segment.usd = Some(segment.usd.unwrap_or_default() + price);
         }
         if self.audio_usd.is_none() {
-            self.missing += 1;
+            self.partial_audio = true;
         }
         self.audio_usd = Some(self.audio_usd.unwrap_or_default() + price);
     }
@@ -221,10 +223,15 @@ impl Report {
             format!("{:.6} USD", self.llm_usd)
         };
         let total = self.audio_usd.unwrap_or_default() + self.llm_usd;
-        let label = if self.audio_usd.is_none() || self.missing > 0 {
+        let label = if self.partial_audio || self.audio_usd.is_none() || self.missing > 0 {
             "Suma częściowa"
         } else {
             "Razem"
+        };
+        let audio = if self.partial_audio {
+            format!("{audio} (część audio bez wyceny)")
+        } else {
+            audio
         };
         let correction = if self.repair_ms == 0 {
             String::new()
@@ -272,6 +279,15 @@ mod tests {
         assert_eq!(r.tasks[0].calls, 1);
         assert_eq!(r.llm_usd, 0.01);
         assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn repairs_preserve_an_unknown_audio_rate() {
+        let mut r = Report::new("unknown");
+        r.repair(60000);
+        assert_eq!(r.missing, 0);
+        assert!(r.markdown().contains("Suma częściowa"));
+        assert!(r.markdown().contains("część audio bez wyceny"));
     }
 
     #[test]
