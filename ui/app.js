@@ -113,8 +113,10 @@ async function refresh() {
     item.append(when);
     item.onclick = () => serial(async () => {
       warn('');
+      await savingTopics;
       const data = await invoke('open_meeting', {id:m.id});
       suggestedTitle='';
+      openTopics(data);
       active = m.id;
       showResult();
       display(data);
@@ -226,6 +228,7 @@ function display(data, full=false) {
   else add('p','Podsumowanie AI · Minuta.md');
 }
 async function fresh() {
+  openTopics();
   resetQuestions();
   doc=null;
   if(billDetails && $('costPanel').open)closePanel($('costPanel'));
@@ -293,6 +296,7 @@ async function initialize(){
   }
   $('toggleMetrics').onclick=()=>$('showMetrics').click();
   bindPreferences();
+  bindTopics();
   bindScroll();
   bindQuestions();
   bindPromptEditors();
@@ -329,11 +333,18 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     if(!retry)selectReply(null);
   }
   if(asking && image)req.extra={image};
+  const context=after?doc.transcript:transcript;
+  const before=mode==='hint'?topics.slice():[];
+  if(asking || mode==='hint'){
+    const requirements=requirementsFor(question,context);
+    if(requirements.length)req.extra={...req.extra,requirements};
+  }
   const echoes=[];
   if(mode==='hint'){
+    req.extra={...req.extra,topics:before};
     echoes.push(...recentQuestions(transcript));
     if(isOn('useQA') && lastQA){
-      req.extra={last_qa:lastQA};
+      req.extra.last_qa=lastQA;
       echoes.push(hintKey(lastQA.split('\n')[0].slice('Pytanie: '.length)));
     }
     if(lastHint){
@@ -365,9 +376,10 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       return;
     }
     partial+=part;
-    if(!partial.trim())return;
+    const visible=mode==='hint'?splitHint(partial,true)[0]:partial;
+    if(!visible.trim())return;
     if(mode==='hint'){
-      const key=hintKey(partial);
+      const key=hintKey(visible);
       if(echoes.some(text=>text.startsWith(key)))return;
     }
     if(first===null){
@@ -375,21 +387,26 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       button.classList.remove('busy');
       box.scrollTop=0;
     }
-    showAnswer(partial);
+    showAnswer(visible);
   };
-  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title})=>{
+  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title,hint_context})=>{
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
+    if(mode==='hint'){
+      const [suggestion,changes]=splitHint(answer);
+      answer=suggestion;
+      applyTopicChanges(changes,before,hint_context||'');
+    }
     if(mode==='summary'){
       summary=answer;
       if(suggested_title)suggestedTitle=suggested_title;
     }
     if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
-    if(mode==='hint' && echoes.includes(hintKey(answer))){
+    if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
       box.classList.add('placeholder');
       box.textContent='Brak nowej podpowiedzi.';
     }else{
@@ -506,6 +523,7 @@ async function startMeeting(resume=null){
       teams:isOn('teams'),ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
+  if(!old && topics.length)await saveTopics();
   showDuringRecording=false;
   $('liveName').textContent=old?.title||$('title').value.trim()||'Nowe spotkanie';
   $('liveName').title=$('liveName').textContent;
@@ -562,6 +580,7 @@ action('pause',()=>serial(async()=>{
 }));
 action('stop',()=>serial(async()=>{
   clearInterval(interval);
+  clearSources();
   clearPhoto();
   if($('qaPanel').open)closePanel($('qaPanel'));
   if($('manualPanel').open)closePanel($('manualPanel'));
@@ -579,6 +598,7 @@ action('stop',()=>serial(async()=>{
   await refresh();
   showResult();
   await Promise.allSettled([...pending.values()]);
+  await savingTopics;
   let data=await invoke('open_meeting',{id:active});
   lastQA='';
   $('answer').replaceChildren();

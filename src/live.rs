@@ -253,7 +253,10 @@ pub struct Captions {
     pub sent_ms: [u64; 2],
     pub recognition: crate::costs::Recognition,
     lines: BTreeMap<(u64, usize), String>,
-    speakers: BTreeMap<u64, String>,
+    matches: BTreeMap<(u64, usize), String>,
+    corrections: BTreeMap<u64, String>,
+    tentative: BTreeMap<u64, String>,
+    panel_ms: u64,
     pub panel: Vec<crate::teams::Entry>,
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
@@ -280,16 +283,16 @@ impl Captions {
         if line.is_empty() {
             return;
         }
-        if src == 1
-            && let Some(name) = crate::speakers::by_text(&self.panel, line)
-        {
-            self.speakers.insert(ms, name.to_owned());
-        }
         self.discovery.observe_with_language(line, language);
         self.lines.insert((ms, src), line.to_owned());
+        if !self.panel.is_empty() {
+            self.matches.remove(&(ms, src));
+            self.align(ms);
+        }
         self.revision += 1;
     }
     fn panel_update(&mut self, rows: Vec<crate::teams::Entry>, now_ms: u64) -> bool {
+        self.panel_ms = now_ms;
         if rows == self.panel {
             return false;
         }
@@ -297,20 +300,126 @@ impl Captions {
         if self.panel.is_empty() {
             return false;
         }
-        let mut changed = false;
-        for (&(ms, src), text) in self.lines.range((now_ms.saturating_sub(18000), 0)..) {
-            if src == 1
-                && !self.speakers.contains_key(&ms)
-                && let Some(name) = crate::speakers::by_text(&self.panel, text)
-            {
-                self.speakers.insert(ms, name.to_string());
-                changed = true;
-            }
-        }
+        let changed = self.align(now_ms);
         if changed {
             self.revision += 1;
         }
         changed
+    }
+    // Teams also displays our own microphone. Establish the remote identity
+    // from a matched output turn, and account for every visible name.
+    fn candidate(&self, ms: u64) -> Option<&str> {
+        let (&(at, _), name) = self
+            .matches
+            .range((ms.saturating_sub(15_000), 1)..=(ms, 1))
+            .rev()
+            .find(|&(&(_, src), _)| src == 1)?;
+        if self.corrections.contains_key(&at) {
+            return None;
+        }
+        // The microphone user can be silent for the entire remote answer.
+        let local = self
+            .matches
+            .range(..=(ms, 0))
+            .rev()
+            .find_map(|(&(_, src), speaker)| (src == 0).then_some(speaker));
+        for (&(time, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
+            if src == 1 {
+                if self.corrections.contains_key(&time) {
+                    continue;
+                }
+                if other != name {
+                    return None;
+                }
+            } else if other == name || Some(other) != local {
+                return None;
+            }
+        }
+        self.panel
+            .iter()
+            .any(|row| row.name == *name)
+            .then_some(name.as_str())
+            .filter(|_| {
+                self.panel
+                    .iter()
+                    .all(|row| row.name == *name || Some(&row.name) == local)
+            })
+    }
+
+    fn align(&mut self, now: u64) -> bool {
+        let recent = (now.saturating_sub(18_000), 0)..;
+        let mut changed = false;
+        for (&key, text) in self.lines.range(recent.clone()) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.matches.entry(key)
+                && let Some(name) = crate::speakers::by_text(&self.panel, text)
+            {
+                slot.insert(name.to_owned());
+                changed |= key.1 == 1;
+            }
+        }
+        for (&(ms, src), _) in self.lines.range(recent) {
+            if src != 1 {
+                continue;
+            }
+            let guess = if self.matches.contains_key(&(ms, 1)) || self.corrections.contains_key(&ms)
+            {
+                None
+            } else {
+                self.candidate(ms).map(|name| format!("{name} (?)"))
+            };
+            if self.tentative.get(&ms) != guess.as_ref() {
+                changed = true;
+                if let Some(name) = guess {
+                    self.tentative.insert(ms, name);
+                } else {
+                    self.tentative.remove(&ms);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn correct(
+        &mut self,
+        dir: &std::path::Path,
+        index: usize,
+        expected: &str,
+        name: &str,
+    ) -> Result<()> {
+        let mut updated = self.transcript();
+        crate::store::relabel(&mut updated, index, expected, name)?;
+        let before = self.prefix.lines().count();
+        if index < before {
+            crate::store::relabel(&mut self.prefix, index, expected, name)?;
+        } else {
+            let mut row = before;
+            let (&(ms, _), _) = self
+                .lines
+                .iter()
+                .find(|&(&(_, src), text)| {
+                    let found = row == index && src == 1;
+                    row += text.split('\n').count();
+                    found
+                })
+                .ok_or("Wypowiedź uległa zmianie.")?;
+            self.corrections.insert(ms, name.to_owned());
+            self.tentative.remove(&ms);
+            // Invalidate dependent guesses even for an old turn or a closed panel.
+            if self.matches.contains_key(&(ms, 1)) {
+                for (&(time, src), _) in self.lines.range((ms, 1)..=(ms.saturating_add(15_000), 1))
+                {
+                    if src == 1 && time != ms {
+                        if self.matches.contains_key(&(time, 1)) {
+                            break;
+                        }
+                        self.tentative.remove(&time);
+                    }
+                }
+            }
+        }
+        self.revision += 1;
+        self.checkpoint(dir);
+        Ok(())
     }
     // Keep recognizing while e.g. an editor temporarily locks the export.
     // Every snapshot contains all committed turns, including earlier failed writes.
@@ -344,8 +453,10 @@ impl Captions {
                     stamp / 60000,
                     stamp / 1000 % 60,
                     if src == 1 {
-                        self.speakers
+                        self.corrections
                             .get(&ms)
+                            .or_else(|| self.matches.get(&(ms, src)))
+                            .or_else(|| self.tentative.get(&ms))
                             .map(String::as_str)
                             .unwrap_or(LABELS[src])
                     } else {
@@ -371,7 +482,13 @@ impl Captions {
             .iter()
             .map(|((src, _), line)| {
                 let name = if *src == 1 {
-                    crate::speakers::by_text(&self.panel, line).unwrap_or(LABELS[*src])
+                    if let Some(name) = crate::speakers::by_text(&self.panel, line) {
+                        name
+                    } else if let Some(name) = self.candidate(self.panel_ms) {
+                        return format!("{} (?) · {}", name, line.trim());
+                    } else {
+                        LABELS[*src]
+                    }
                 } else {
                     LABELS[*src]
                 };

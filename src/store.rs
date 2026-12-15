@@ -46,6 +46,101 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
     )
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Topic {
+    pub title: String,
+    pub status: TopicStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TopicStatus {
+    Open,
+    Covered,
+    Deferred,
+}
+
+pub fn topics(dir: &Path) -> Result<Vec<Topic>> {
+    match fs::read(dir.join("topics.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(message(e)),
+    }
+}
+
+pub fn save_topics(dir: &Path, topics: &[Topic]) -> Result<()> {
+    replace(
+        &dir.join("topics.json"),
+        serde_json::to_vec_pretty(topics).map_err(|e| e.to_string())?,
+    )
+}
+
+pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.chars().count() > 100
+        || name.chars().any(char::is_control)
+        || name.contains('·')
+        || name == "Ja"
+        || name.ends_with("(?)")
+    {
+        return Err("Podaj nazwę rozmówcy w jednym wierszu.".into());
+    }
+    let line = text
+        .lines()
+        .nth(index)
+        .filter(|line| *line == expected.trim_end_matches('\r'))
+        .ok_or("Wypowiedź uległa zmianie. Wybierz ją ponownie.")?;
+    let (stamp, rest) = line.split_once("] ").ok_or("Brak czasu wypowiedzi.")?;
+    let (old, _) = rest
+        .split_once(" · ")
+        .filter(|(old, _)| *old != "Ja" && stamp.starts_with('['))
+        .ok_or("Wybierz wypowiedź rozmówcy.")?;
+    let start = text
+        .split_inclusive('\n')
+        .take(index)
+        .map(str::len)
+        .sum::<usize>()
+        + stamp.len()
+        + 2;
+    text.replace_range(start..start + old.len(), name);
+    Ok(())
+}
+
+pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Result<String> {
+    let path = transcript_path(dir)?;
+    let old = fs::read_to_string(&path).map_err(message)?;
+    let mut new = old.clone();
+    relabel(&mut new, index, expected, name)?;
+    let export = dir.join("Minuta.md");
+    let markdown = match fs::read_to_string(&export) {
+        Ok(mut md) => {
+            let (header, turns) = md
+                .rsplit_once("## Transkrypcja")
+                .ok_or("Brak transkrypcji w Minuta.md.")?;
+            let offset = header.len() + "## Transkrypcja".len();
+            let mut turns = turns.to_owned();
+            if !turns.starts_with("\n\n") && !turns.starts_with("\r\n\r\n") {
+                return Err("Zmieniono nagłówek transkrypcji w Minuta.md.".into());
+            }
+            relabel(&mut turns, index + 2, expected, name).map_err(|_| {
+                "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian."
+            })?;
+            md.replace_range(offset.., &turns);
+            Some(md)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(message(e)),
+    };
+    replace(&path, &new)?;
+    if let Some(md) = markdown
+        && let Err(e) = replace(&export, md)
+    {
+        replace(&path, old)?;
+        return Err(e);
+    }
+    Ok(new)
+}
+
 pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
@@ -422,6 +517,49 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn topics_and_corrections_survive_reopening_recovered_transcripts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_scratch")
+            .join(format!("topics-{}", chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&dir).unwrap();
+        assert!(topics(&dir).unwrap().is_empty());
+        save_topics(
+            &dir,
+            &[Topic {
+                title: "Testy".into(),
+                status: TopicStatus::Deferred,
+            }],
+        )
+        .unwrap();
+        assert!(matches!(
+            topics(&dir).unwrap()[0].status,
+            TopicStatus::Deferred
+        ));
+        let expected = "[00:02] Ewa (?) · Cześć!";
+        let original = format!("[00:01] Ja · Hej\n{expected}\n{expected}");
+        recover_transcript(&dir, &original).unwrap();
+        let path = dir.join("Minuta.md");
+        let md = format!("Własny tekst\n## Transkrypcja\n\n{original}\n").replace('\n', "\r\n");
+        fs::write(&path, &md).unwrap();
+        assert!(correct_saved(&dir, 1, expected, "Jan\nAdam").is_err());
+        assert!(correct_saved(&dir, 0, "[00:01] Ja · Hej", "Jan").is_err());
+        assert_eq!(
+            correct_saved(&dir, 1, expected, "Jan").unwrap(),
+            original.replacen("Ewa (?)", "Jan", 1)
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            md.replacen("Ewa (?)", "Jan", 1)
+        );
+        assert!(correct_saved(&dir, 1, expected, "Ela").is_err());
+        fs::write(&path, md.replace("Cześć!", "Witaj!")).unwrap();
+        let error = correct_saved(&dir, 2, expected, "Ela").unwrap_err();
+        assert!(error.contains("Minuta.md"));
+        assert!(document(&dir).unwrap().transcript.ends_with(expected));
+        assert!(document(&dir).unwrap().transcript.contains("Jan · Cześć!"));
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn only_selected_answers_reach_the_export_and_manual_edits_survive() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

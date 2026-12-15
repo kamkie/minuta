@@ -198,7 +198,7 @@ function bindPanels(){
     $('savedCost').ariaExpanded=String(costsOpen && billDetails && !recording);
   }
   const shortcuts=Object.entries({
-    historyQA:'toolQA', editPrompts:'toolPrompts', sound:'toolAudio', menuKeys:'toolKeys',
+    historyQA:'toolQA', editPrompts:'toolPrompts', sound:'toolAudio', menuKeys:'toolKeys', prepareTopics:'toolTopics',
     sourceQuick:'toolAudio', modelQuick:'toolModels', languageQuick:'toolTerms', manageTerms:'toolTerms'
   }).map(([alias,id])=>{
     const entry=$(alias),tool=$(id);
@@ -294,7 +294,7 @@ function bindPanels(){
     save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
-    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open)return;
+    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open||$('speakerEditor').open)return;
     if(dock.hidden)return;
     const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
     e.preventDefault();

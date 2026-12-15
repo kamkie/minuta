@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','content.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  if(!['index.html','app.js','preferences.js','content.js','topics.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
@@ -15,6 +15,9 @@ try {
   const page=await browser.newPage({viewport:{width:1100,height:820},colorScheme:'dark'});
   const failures=[];
   const saved=[];
+  let savedTopics=[];
+  await page.exposeFunction('saveTestTopics',items=>{savedTopics=items;});
+  await page.exposeFunction('readTestTopics',()=>savedTopics);
   let title='Spotkanie 14.12 · 12:00';
   await page.exposeFunction('meetingTitle',()=>title);
   await page.exposeFunction('setMeetingTitle',name=>{title=name;});
@@ -28,7 +31,7 @@ try {
   page.setDefaultTimeout(4500);
   await page.addInitScript(()=>{
     const id='20261214120000999';
-    const transcript='[00:02] Ewa · Can we ship on Friday?\n[00:06] Ja · Jasne, zrobimy deploy po testach.';
+    let transcript='[00:02] Ewa · Can we ship on Friday?\n[00:06] Ja · Jasne, zrobimy deploy po testach.';
     let summary='',done=false;
     const costs={speech:'gpt-live-transcribe',audio_ms:[3500,8500],audio_usd:0.0034,llm_usd:0.005,missing:0,
       recognition:{commits:[3,4],empty:[1,0],recovered:[1,0]},
@@ -66,6 +69,13 @@ try {
         case 'switch_audio':
         case 'vocabulary':return;
         case 'start':window.resumed=!!args.resume;return id;
+        case 'save_topics':
+          if(args.topics.length===4 && !window.finishSave)await new Promise(resolve=>window.finishSave=resolve);
+          return window.saveTestTopics(args.topics);
+        case 'correct_speaker':
+          if(transcript.split('\n')[args.index]!==args.expected)throw Error('wrong turn');
+          transcript=transcript.replace(/^\[00:02\] .*? · /,'[00:02] '+args.name+' · ');
+          return args.live?null:transcript;
         case 'meter':if(window.resumed)return {costs,speaker:'',revision:0,text:null,preview:'',levels:[0,0],ms:17500};
           return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:window.audioTime??12500,
           suggestions:args.revision?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
@@ -115,12 +125,18 @@ try {
             return {text:'**Can we ship on Friday?**',question_index:null};
           }
           onDelta.onmessage('Proponuję');
+          onDelta.onmessage('\nTOP');
           if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
           await new Promise(resolve=>setTimeout(resolve,140));
-          return {text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu i ustalili, kto odpowiada za plan wycofania zmian.',question_index:null};
+          return {text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu i ustalili, kto odpowiada za plan wycofania zmian.\nTOPICS: '+JSON.stringify([
+            {title:'Testy integracyjne',status:'covered',quote:'po testach'},
+            {title:'Plan wycofania',status:'open'},
+            {title:'Warunek wdrożenia',status:'covered',quote:'Dopiero po testach.'},
+            {title:'Samodzielne projektowanie indeksów',status:'covered',quote:'Utworzyłam indeks'}
+          ]),hint_context:transcript+'\n[00:07] Ja · Dopiero po testach.',question_index:null};
         case 'pause':return;
         case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
-        case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
+        case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions(),topics:await window.readTestTopics()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
         case 'spending':return [{id,title:'Release plan',duration:15000,costs},{id:'20261101120000000',title:'Budżet',duration:45000,costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
       }
@@ -250,13 +266,40 @@ try {
   await page.screenshot({path:'target/audio.png'});
   await el('applyAudio').click();
   await page.screenshot({path:'target/home.png'});
+  await el('prepareTopics').click();
+  const prose='We should cover two topics: pricing and rollout.';
+  assert.deepEqual(await page.evaluate(text=>[
+    splitHint(text,true)[0],splitHint(text+'\nTOPICS: []')[0]
+  ],prose),[prose,prose]);
+  assert.deepEqual(await page.evaluate(()=>{
+    const [hint,changes]=splitHint('Pytanie? **TOPICS:** \x60\x60\x60json\n[{"title":"[SQL]","status":"open"}]\n\x60\x60\x60\nKoniec');
+    return [hint,topicArray(changes),splitHint('Pytanie? **TOP',true)[0],topicArray('[{')];
+  }),['Pytanie?',[{title:'[SQL]',status:'open'}],'Pytanie?',[]]);
+  await el('careerFiles').setInputFiles({name:'ścieżka.md',mimeType:'text/markdown',buffer:Buffer.from('Budowanie zespołu\nProjektowanie indeksów SQL')});
+  await el('careerSources').getByText('ścieżka.md').waitFor();
+  for(const name of ['Samodzielne projektowanie indeksów','Testy integracyjne']){
+    await el('newTopic').fill(name);
+    await el('newTopic').press('Enter');
+  }
+  await close();
   await el('record').click();
   assert.deepEqual(await page.evaluate(()=>recentQuestions('[00:01] Ja · Dobra. Kiedy start? Kto decyduje?')),['kiedy start','kto decyduje']);
   assert.match(await el('hintPrompt').inputValue(),/konkretną odpowiedź/);
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('Proponuję'));
   assert.equal(await el('hint').textContent(),'Proponuję');
+  await tool('topics').click();
+  await el('topicList').locator('select').last().selectOption('deferred');
   await page.evaluate(()=>window.finishHint());
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('decyzję'));
+  assert.doesNotMatch(await el('hint').textContent(),/TOPICS/);
+  await page.waitForFunction(()=>window.finishSave);
+  await page.evaluate(()=>{window.finishSave();return savingTopics;});
+  assert.deepEqual(savedTopics.map(t=>t.status),['open','deferred','open','covered']);
+  const firstHint=await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='hint').args.request);
+  assert.deepEqual(firstHint.extra.requirements,['ścieżka.md:2 · Projektowanie indeksów SQL']);
+  assert.equal(firstHint.extra.topics.length,2);
+  await page.screenshot({path:'target/topics.png'});
+  await close();
   assert.match(await el('captions').innerText(),/deploy/);
   assert.match(await el('preview').innerText(),/rollback/);
   assert.equal(await page.locator('#captions time').first().textContent(),'00:02');
@@ -392,7 +435,8 @@ try {
   await el('promptsPanel').locator('[data-close]').click();
   assert.equal(await el('editPrompts').getAttribute('aria-expanded'),'false');
   await el('editPrompts').click();
-  await el('hintTime').selectOption('5');
+  // Keep the next request manual regardless of how long the layout checks take.
+  await el('hintTime').selectOption('0');
   assert.equal(await page.locator('#prompts details').count(),4);
   for(const [task,model] of Object.entries({hint:'claude-haiku-5-5',ask:'gpt-6.1-terra',summary:'gemini-4-neon',final:'claude-opus-5-5'})){
     assert.equal(await promptSection(task).locator('summary small').innerText(),model);
@@ -400,7 +444,7 @@ try {
   await page.screenshot({path:'target/prompts-four.png'});
   await expandPrompt('summary');
   assert.equal(await el('summaryNext').textContent(),'Za 2:48');
-  assert.equal(await el('timing').textContent(),'5 s / 3 min');
+  assert.equal(await el('timing').textContent(),'ręcznie / 3 min');
   await page.screenshot({path:'target/note-frequency.png'});
   await el('summaryTime').selectOption('40');
   await el('summaryPrompt').fill('Krótka notatka robocza');
@@ -484,7 +528,7 @@ try {
   assert(await el('languageSearch').isVisible());
   assert(await page.evaluate(()=>{
     const buttons=[...document.querySelectorAll('#rail [data-panel]')].filter(e=>e.dataset.panel!=='audioPanel'&&!e.classList.contains('liveOnly')&&!e.classList.contains('liveAI')).map(e=>e.getBoundingClientRect());
-    return buttons.length===5 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
+    return buttons.length===6 && buttons.every((b,i)=>!i || b.top>=buttons[i-1].bottom);
   }));
   await tool('prompts').click();
   assert(!await el('hintPrompt').isVisible());
@@ -699,6 +743,8 @@ try {
   assert.equal(requests.filter(r=>r.extra?.image).length,1);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_hint,/wycofania zmian/);
+  assert.deepEqual(requests.findLast(r=>r.mode==='hint').extra.topics.map(t=>t.status),['open','deferred','open','covered']);
+  assert(!requests.findLast(r=>r.mode==='hint').extra.last_hint.includes('TOPICS'));
   assert(!requests.find(r=>r.mode==='summary').extra);
   assert.equal(requests.find(r=>r.mode==='summary').model,'gemini-4-neon');
   assert.equal(requests.find(r=>r.mode==='hint').model,'claude-haiku-5-5');
@@ -726,14 +772,22 @@ try {
   assert.equal(calls.filter(c=>c.args?.request?.mode==='summary').length,1);
   await el('editPrompts').click();
   await el('useQA').click();
+  await el('hintTime').selectOption('5');
   await page.evaluate(()=>window.repeatQuestion=true);
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
   await page.waitForFunction(()=>document.querySelector('#hint').textContent==='Brak nowej podpowiedzi.');
   await close();
+  await page.evaluate(()=>renderTranscript(document.getElementById('captions'),transcript));
+  await page.locator('#captions .speakerEdit').first().click();
+  await el('speakerName').fill('Jan');
+  await el('speakerName').press('Enter');
+  await el('speakerEditor').waitFor({state:'hidden'});
+  assert(await page.evaluate(()=>window.calls.findLast(c=>c.command==='correct_speaker').args.live));
   await el('stop').click();
   await el('saveTitle').waitFor();
+  assert.equal(await el('careerSources').textContent(),'');
   const finals=await page.evaluate(()=>window.calls.filter(c=>c.args?.request?.mode==='final'));
   assert.equal(finals.length,1);
   assert.equal(finals[0].args.request.model,'claude-opus-5-5');
@@ -801,6 +855,13 @@ try {
   assert(await el('meetings').isVisible());
   assert(await el('answer').isHidden());
   assert.match(await el('text').innerText(),/Friday/);
+  await page.locator('#text .speakerEdit').click();
+  assert.equal(await el('speakerName').inputValue(),'Jan');
+  await el('speakerName').fill('Ewa');
+  assert(await el('speakerEditor').evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await page.screenshot({path:'target/speaker-editor.png'});
+  await el('speakerEditor').getByRole('button',{name:'Zapisz'}).click();
+  await el('text').getByText('Ewa',{exact:true}).waitFor();
   assert.equal(await el('text').evaluate(e=>e.scrollTop),0);
   await el('text').evaluate(e=>renderTranscript(e,e.innerText.repeat(120)));
   await checkReading();
@@ -843,6 +904,10 @@ try {
   assert.match(await el('list').ariaSnapshot(),/Release plan/);
   await page.screenshot({path:'target/reopened.png'});
   await el('list').getByText('Release plan',{exact:false}).first().click();
+  await tool('topics').click();
+  assert.equal(await el('topicList').locator('select').nth(1).inputValue(),'deferred');
+  assert.equal(await el('careerSources').textContent(),'');
+  await close();
   await el('questionsTab').click();
   assert.equal(await page.locator('#savedAnswers section').count(),2);
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='assist')),false);
@@ -909,10 +974,16 @@ try {
   await close();
   await el('question').fill('Nie wysyłaj do innego spotkania');
   await el('list').getByText('Archiwum',{exact:false}).first().click();
+  assert.equal(await el('topicList').textContent(),'');
   await el('questionsTab').click();
   assert.equal(await el('question').inputValue(),'');
   assert.equal(await el('answer').textContent(),'');
   assert(await el('noQuestions').isVisible());
+  await el('new').click();
+  await el('prepareTopics').click();
+  await el('careerFiles').setInputFiles({name:'tymczasowe.txt',mimeType:'text/plain',buffer:Buffer.from('Projekt')});
+  await el('careerSources').getByText('tymczasowe.txt').waitFor();
+  await close();
   await el('list').getByText('Release plan',{exact:false}).first().click();
   await el('questionsTab').click();
   assert.equal(await page.locator('#savedAnswers section').count(),3);
@@ -920,6 +991,7 @@ try {
   assert.match(await el('text').innerText(),/Friday/);
   await el('resume').click();
   await el('meetings').waitFor({state:'hidden'});
+  assert.equal(await el('topicList').locator('select').nth(3).inputValue(),'covered');
   await liveDivider.waitFor();
   const restoredShare=await hintShare();
   assert(Math.abs(restoredShare-.25)<.01,'Restored hint height: '+restoredShare);
@@ -935,6 +1007,21 @@ try {
   assert.equal(await el('saveTitle').inputValue(),'Release plan');
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='rename_meeting')),false);
   await el('new').click();
+  await el('prepareTopics').click();
+  assert.equal(await el('careerSources').textContent(),'');
+  await el('newTopic').fill('Następna rozmowa');
+  await el('newTopic').press('Enter');
+  await el('careerFiles').setInputFiles({name:'kryteria.txt',mimeType:'text/plain',buffer:Buffer.from('Planowanie')});
+  await el('careerSources').getByText('kryteria.txt').waitFor();
+  await close();
+  await el('list').getByText('Archiwum',{exact:false}).first().click();
+  await el('result').waitFor();
+  assert.equal(await el('topicList').textContent(),'');
+  assert.equal(await el('careerSources').textContent(),'');
+  await el('new').click();
+  await el('record').waitFor();
+  assert.match(await el('topicList').textContent(),/Następna rozmowa/);
+  assert.match(await el('careerSources').textContent(),/kryteria.txt/);
   await page.setViewportSize({width:760,height:600});
   await el('record').waitFor();
   assert.equal(await el('themeDark').getAttribute('aria-pressed'),'true');

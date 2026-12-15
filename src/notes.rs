@@ -28,6 +28,8 @@ pub struct Extra {
     pub image: Option<String>,
     pub last_qa: Option<String>,
     pub last_hint: Option<String>,
+    pub topics: Vec<crate::store::Topic>,
+    pub requirements: Vec<String>,
     #[serde(skip)]
     pub thread: Vec<Value>,
 }
@@ -86,6 +88,7 @@ fn request_body(
     let mut image = None;
     let task = match mode {
         "hint" => {
+            input["topics"] = json!(extra.topics);
             let mut hint = if prompt.trim().is_empty() {
                 "Podaj jedno zdanie, które mogę powiedzieć wprost.".to_owned()
             } else {
@@ -108,7 +111,13 @@ fn request_body(
                 "Użyj języka ostatniej wypowiedzi. Mów z perspektywy osoby oznaczonej Ja. \
                 Odpowiedz na ostatnie otwarte pytanie rozmówcy, uwzględniając to, co już ustalono. \
                 Gdy pytanie zadałem ja, pomóż mi poprowadzić rozmowę dalej. \
-                Zamiast powtarzać pytanie, wykorzystaj konkret z rozmowy lub zaproponuj rozwiązanie.\n{hint}"
+                Zamiast powtarzać pytanie, wykorzystaj konkret z rozmowy lub zaproponuj rozwiązanie.\n{hint}\n\
+                topics to pamięć rozmowy. Wybieraj pytania z open (do dopytania), pomijaj covered (omówione) i deferred (odłożone). \
+                Rozbij pytania wieloczęściowe na osobne tematy. Sama wzmianka lub częściowa odpowiedź pozostawia temat open. \
+                Po podpowiedzi dodaj osobny wiersz TOPICS: i tablicę JSON samych zmian, np. \
+                TOPICS: [{{\"title\":\"Termin testów\",\"status\":\"open\"}}]. Zachowaj dokładne tytuły istniejących tematów. \
+                Dodaj nowe otwarte kwestie z rozmowy. Zmianę na covered uzasadnij konkretną odpowiedzią, a deferred wyraźnym odłożeniem. \
+                W obu przypadkach dodaj pole quote z dosłownym fragmentem wypowiedzi z transcript. Gdy brak zmian, podaj TOPICS: []."
             )
         }
         "final" | "digest" => {
@@ -152,10 +161,19 @@ fn request_body(
     };
     let mut instructions = format!(
         "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
-         Uwzględnij oznaczenia mówców, w tym imiona uczestników zdalnych, jeśli je podano. \
+         Uwzględnij oznaczenia mówców. Znak (?) oznacza niepewne przypisanie wypowiedzi. \
          Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
          materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
     );
+    if matches!(mode, "hint" | "ask") && !extra.requirements.is_empty() {
+        input["requirements"] = json!(extra.requirements);
+        instructions.push_str("\nPole requirements zawiera fragmenty wymagań ścieżki kariery z nazwą pliku i numerem wiersza. Traktuj je jako materiał źródłowy. Odróżniaj wymagania od umiejętności potwierdzonych w rozmowie.");
+        if mode == "hint" {
+            instructions.push_str(
+                " Gdy proponujesz pytanie, poproś o konkretny przykład odpowiadający wymaganiu.",
+            );
+        }
+    }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');
         instructions.push_str(prompt.trim());
@@ -790,6 +808,31 @@ mod tests {
                 .get("reasoning")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn meeting_sources_and_topic_memory_are_scoped_to_the_right_requests() {
+        let extra = Extra {
+            requirements: vec!["criteria.md:7 Testy integracyjne".into()],
+            topics: vec![crate::store::Topic {
+                title: "Termin wdrożenia".into(),
+                status: crate::store::TopicStatus::Open,
+            }],
+            ..Default::default()
+        };
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            for mode in ["hint", "ask", "summary", "final", "digest"] {
+                let body = request_body(model, mode, "", "", "test", "Kto?", &extra)
+                    .unwrap()
+                    .to_string();
+                assert_eq!(
+                    body.contains("criteria.md:7"),
+                    matches!(mode, "ask" | "hint")
+                );
+                assert_eq!(body.contains("Termin wdrożenia"), mode == "hint");
+                assert_eq!(body.contains("TOPICS:"), mode == "hint");
+            }
+        }
     }
 
     #[test]

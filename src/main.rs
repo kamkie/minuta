@@ -80,6 +80,8 @@ struct SavedMeeting {
     document: Document,
     questions: Vec<store::Question>,
     questions_error: Option<String>,
+    topics: Vec<store::Topic>,
+    topics_error: Option<String>,
 }
 
 #[tauri::command]
@@ -89,11 +91,54 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
         Ok(items) => (items, None),
         Err(e) => (Vec::new(), Some(e)),
     };
+    let (topics, topics_error) = match store::topics(&dir) {
+        Ok(items) => (items, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     Ok(SavedMeeting {
+        topics,
+        topics_error,
         document: store::document(&dir)?,
         questions,
         questions_error,
     })
+}
+
+#[tauri::command]
+fn save_topics(app: State<App>, id: String, topics: Vec<store::Topic>) -> Result<()> {
+    let dir = store::folder(&app.root, &id)?;
+    let _guard = app.billing.lock().unwrap();
+    store::save_topics(&dir, &topics)
+}
+
+#[tauri::command]
+fn correct_speaker(
+    app: State<App>,
+    id: String,
+    index: usize,
+    expected: String,
+    name: String,
+    live: bool,
+) -> Result<Option<String>> {
+    let dir = store::folder(&app.root, &id)?;
+    let slot = app.recording.lock().unwrap();
+    if live {
+        let session = slot
+            .as_ref()
+            .filter(|s| s.meeting.id == id)
+            .ok_or("Nagranie zakończone.")?;
+        session
+            .feed
+            .lock()
+            .unwrap()
+            .correct(&dir, index, &expected, name.trim())?;
+        return Ok(None);
+    }
+    if slot.is_some() || *app.processing.lock().unwrap() {
+        return Err("Trwa nagranie lub zapis spotkania.".into());
+    }
+    let _guard = app.billing.lock().unwrap();
+    store::correct_saved(&dir, index, &expected, name.trim()).map(Some)
 }
 
 #[tauri::command]
@@ -574,6 +619,7 @@ fn record_timing(
 #[derive(serde::Serialize)]
 struct AssistReply {
     text: String,
+    hint_context: Option<String>,
     question_index: Option<usize>,
     suggested_title: Option<String>,
 }
@@ -641,6 +687,7 @@ async fn assist(
         store::export(&dir)?;
         return Ok(AssistReply {
             text,
+            hint_context: None,
             question_index: None,
             suggested_title,
         });
@@ -719,6 +766,7 @@ async fn assist(
         Ok(())
     })?;
     save_answer?;
+    let hint_context = (task == "hint").then(|| text.to_owned());
     let response = reply.text.map(|mut text| {
         let suggested_title = if task == "summary" {
             notes::take_title(&mut text)
@@ -727,6 +775,7 @@ async fn assist(
         };
         AssistReply {
             text,
+            hint_context,
             question_index,
             suggested_title,
         }
@@ -793,6 +842,8 @@ fn main() {
             history,
             spending,
             open_meeting,
+            save_topics,
+            correct_speaker,
             rename_meeting,
             set_note_selection,
             show_files,
