@@ -299,6 +299,14 @@ impl Archive {
                 }
             }
             data.undo = None;
+            // A previous stop may have saved the resumed transcript but
+            // failed to index the additional WAV. Preserve the known prefix.
+            let tail = lines.collect::<Vec<_>>().join("\n");
+            if !tail.is_empty() {
+                let extra = Sheet::legacy(dir, &tail, duration);
+                data.sheet.turns.extend(extra.turns);
+                data.sheet.trailing = text.ends_with('\n');
+            }
             if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
                 return Err("Zmieniono układ transkrypcji. Zachowano oryginał.".into());
             }
@@ -768,6 +776,10 @@ mod tests {
             text
         );
         let mut loaded = Archive::load(&dir, &new, 12000, "pl").unwrap();
+        let appended = format!("{new}\n[00:13] Ja · Wznowienie");
+        let longer = Archive::load(&dir, &appended, 15000, "pl").unwrap();
+        assert_eq!(longer.sheet.render(), appended);
+        assert!(longer.undo.is_none());
         let before = loaded.clone();
         loaded.edit(Action::Undo).unwrap();
         loaded.commit(&dir, &before, &new).unwrap();

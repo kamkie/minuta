@@ -150,8 +150,9 @@ fn correct_speaker(
     let _guard = app.billing.lock().unwrap();
     let original = store::document(&dir)?.transcript;
     let updated = store::correct_saved(&dir, index, &expected, name.trim())?;
-    quality::remember_speaker(&dir, &original, index, &updated)
-        .map_err(|e| format!("Zapisano nazwę, ale nie jej historię. {e}"))?;
+    if let Err(e) = quality::remember_speaker(&dir, &original, index, &updated) {
+        eprintln!("Zapisano nazwę, ale nie jej historię. {e}");
+    }
     Ok(Some(updated))
 }
 
