@@ -7,6 +7,7 @@ document.documentElement.lang=uiLanguageCode;
 // English is the source language. Translate the initial markup before any meeting
 // content is loaded. Later, only explicitly marked interface strings are localized.
 const polishStrings={
+  "Finish recording or wait for the current task, then change the interface language.": "Zakończ nagranie lub poczekaj na ukończenie bieżącej operacji i ponownie zmień język interfejsu.",
   "Minuta panels": "Panele Minuty",
   "My notes": "Moje notatki",
   "Questions": "Pytania",
@@ -521,7 +522,11 @@ function bindLanguage(){
   };
   choice.onchange=()=>$('applyLanguage').disabled=choice.value===uiLanguageCode;
   dialog.onclose=async()=>{
-    if(dialog.returnValue!=='apply'||locked||recording||pending.size)return;
+    if(dialog.returnValue!=='apply')return;
+    if(locked||recording||pending.size){
+      warn(localize('Finish recording or wait for the current task, then change the interface language.'));
+      return;
+    }
     await serial(async()=>{
       await savingTopics;
       localStorage.setItem('uiLanguage',choice.value);
