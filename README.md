@@ -44,6 +44,8 @@ W historii otwórz **Jakość**. Możesz poprawić wszystkie wskazane fragmenty,
 
 **Porównaj z Teams** czyta lokalnie DOCX, VTT lub TXT w formacie `[00:03:12] Imię: wypowiedź`. Minuta dopasowuje wspólne frazy i szacuje przesunięcie nagrań. **Uzupełnij mówców** stosuje dopasowane nazwy przy niepewnych etykietach. Możliwe braki są propozycjami. Sprawdź treść i czas przed dodaniem zdania, bo dłuższe akapity i błędy rozpoznawania mogą powodować różnice. Dodane zdania wchodzą do transkrypcji używanej przy kolejnej analizie.
 
+W archiwach bez danych o korektach zmiana całego kanału uzupełnia tylko etykiety „Rozmówcy” i nazwy ze znakiem zapytania. Pozostałe nazwiska mogły być wpisane ręcznie.
+
 ## Uczenie słownika i języków
 
 Konto prywatne, służbowe i tryb bez konta mają osobne słowniki i listy języków. Po aktualizacji wybierz właściwy profil i użyj przycisku **Przenieś poprzedni wspólny słownik i języki do tego profilu**. Import jest jednorazowy. Transkrypcja Gemini otrzymuje pierwsze 1000 pojęć w kolejności dodania.

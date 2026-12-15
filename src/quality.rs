@@ -159,6 +159,12 @@ impl Sheet {
                 start,
                 end,
                 source,
+                // Legacy files cannot distinguish confirmed names from edits.
+                manual: source == 1
+                    && line
+                        .split_once("] ")
+                        .and_then(|(_, s)| s.split_once(" · "))
+                        .is_some_and(|(name, _)| name != "Rozmówcy" && !name.ends_with(" (?)")),
                 line: line.to_string(),
                 file: "audio.wav".into(),
                 estimated: true,
@@ -752,6 +758,10 @@ mod tests {
         fs::write(dir.join("transcript.txt"), text).unwrap();
         fs::write(dir.join("Minuta.md"), &md).unwrap();
         let mut archive = Archive::load(&dir, text, 12000, "pl, en").unwrap();
+        let named = text.replace("Rozmówcy", "Jan");
+        let mut older = Archive::load(&dir, &named, 12000, "pl").unwrap();
+        older.edit(Action::Channel { name: "Ewa".into() }).unwrap();
+        assert_eq!(older.sheet.render(), named);
         let before = archive.clone();
         assert_eq!(archive.view()["issues"], 1);
         assert!(acceptable(
