@@ -155,7 +155,11 @@ pub fn transcript_heading(markdown: &str) -> Option<TranscriptSection> {
         let language = [Language::English, Language::Polish]
             .into_iter()
             .find(|lang| heading.trim_end_matches('\r') == lang.heading())?;
-        let body = markdown.len() - rest.strip_prefix(eol)?.len();
+        let turns = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
+        let body = markdown.len() - turns.len();
         Some(TranscriptSection {
             start,
             body,
@@ -645,6 +649,18 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn insert_answers_before_a_compact_transcript_in_either_language() {
+        for heading in ["## Transcript", "## Transkrypcja"] {
+            let body = format!("{heading}\n[00:02] Ewa · Test\n");
+            let md = format!("Intro\r\n{body}");
+            let patched = patch_answers(md, "", "Answer\n\n").unwrap();
+            assert_eq!(patched, format!("Intro\r\nAnswer\n\n{body}"));
+            let section = transcript_heading(&patched).unwrap();
+            assert_eq!(&patched[section.body..], "[00:02] Ewa · Test\n");
+        }
+    }
+
     #[test]
     fn english_speaker_edits_keep_the_archive_and_spoken_words_intact() {
         let dir = tempfile::tempdir().unwrap();
