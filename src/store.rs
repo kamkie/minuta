@@ -132,22 +132,37 @@ pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> R
     Ok(())
 }
 
-// Preserve the language of an existing export when editing an archived meeting.
-fn transcript_heading(markdown: &str) -> Option<(usize, Language)> {
-    let eol = if markdown.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    [Language::English, Language::Polish]
-        .into_iter()
-        .filter_map(|lang| {
-            let heading = lang.heading();
-            markdown
-                .rfind(&format!("{eol}{heading}{eol}{eol}"))
-                .map(|pos| (pos + eol.len(), lang))
+// A manually edited summary can have different line endings than the generated transcript.
+pub struct TranscriptSection {
+    pub start: usize,
+    pub body: usize,
+    pub language: Language,
+    pub eol: &'static str,
+}
+
+pub fn transcript_heading(markdown: &str) -> Option<TranscriptSection> {
+    markdown.rmatch_indices("## ").find_map(|(start, _)| {
+        if start > 0 && !markdown[..start].ends_with('\n') {
+            return None;
+        }
+        let section = &markdown[start..];
+        let (heading, rest) = section.split_once('\n')?;
+        let eol = if heading.ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let language = [Language::English, Language::Polish]
+            .into_iter()
+            .find(|lang| heading.trim_end_matches('\r') == lang.heading())?;
+        let body = markdown.len() - rest.strip_prefix(eol)?.len();
+        Some(TranscriptSection {
+            start,
+            body,
+            language,
+            eol,
         })
-        .max_by_key(|(pos, _)| *pos)
+    })
 }
 
 pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Result<String> {
@@ -158,16 +173,23 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
     let export = dir.join("Minuta.md");
     let markdown = match fs::read_to_string(&export) {
         Ok(mut md) => {
-            let (position, language) = transcript_heading(&md).ok_or(crate::i18n::tr(
+            let section = transcript_heading(&md).ok_or(crate::i18n::tr(
                 "No transcript in Minuta.md.",
                 "Brak transkrypcji w Minuta.md.",
             ))?;
-            let offset = position + language.heading().len();
-            let mut turns = md[offset..].to_owned();
-            relabel(&mut turns, index + 2, &language.transcript(expected), language.speaker(name)).map_err(|_| {
-                crate::i18n::tr("The turn in Minuta.md differs from the transcript. Both files are unchanged.", "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.")
-            })?;
-            md.replace_range(offset.., &turns);
+            let mut turns = md[section.body..].to_owned();
+            let conflict = crate::i18n::tr(
+                "The turn in Minuta.md differs from the transcript. Both files are unchanged.",
+                "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.",
+            );
+            relabel(
+                &mut turns,
+                index,
+                &section.language.transcript(expected),
+                section.language.speaker(name),
+            )
+            .map_err(|_| conflict)?;
+            md.replace_range(section.body.., &turns);
             Some(md)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -480,7 +502,16 @@ fn answer_section(entries: &[Question], lang: Language) -> String {
 
 // Patch only the generated answers, preserving any edits made outside this section.
 fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
-    let eol = if markdown.contains("\r\n") {
+    let transcript = transcript_heading(&markdown);
+    let eol = if let Some((_, tail)) = markdown.split_once(NOTE_START) {
+        if tail.starts_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    } else if let Some(section) = &transcript {
+        section.eol
+    } else if markdown.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
@@ -493,8 +524,8 @@ fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
         }
         return Ok(markdown.replacen(&old, &new, 1));
     }
-    if let Some((position, _)) = transcript_heading(&markdown) {
-        markdown.insert_str(position, &new);
+    if let Some(section) = transcript {
+        markdown.insert_str(section.start, &new);
     } else if !new.is_empty() {
         markdown.push_str(&format!("{eol}{eol}{new}"));
     }
@@ -548,7 +579,7 @@ pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bo
                     return Some(Language::English);
                 }
             }
-            transcript_heading(md).map(|(_, lang)| lang)
+            transcript_heading(md).map(|section| section.language)
         })
         .unwrap_or_else(i18n::current);
     let old = answer_section(&entries, lang);
@@ -620,7 +651,7 @@ mod tests {
         let dir = dir.path();
         let raw = "[00:01] Ja · Ja · test\r\n[00:02] Rozmówcy · [niepotwierdzone] Rozmówcy";
         fs::write(dir.join("transcript.txt"), raw).unwrap();
-        let md = "## My notes\r\n\r\nJa\r\n\r\n## Transcript\r\n\r\n[00:01] Me · Ja · test\r\n[00:02] Others · [unconfirmed] Rozmówcy\r\n";
+        let md = "## My notes\r\n\r\nJa\r\n\r\n## Transcript\n\n[00:01] Me · Ja · test\n[00:02] Others · [unconfirmed] Rozmówcy\n";
         fs::write(dir.join("Minuta.md"), md).unwrap();
         let updated = correct_saved(dir, 1, raw.lines().nth(1).unwrap(), "Ewa").unwrap();
         assert_eq!(updated, raw.replacen("Rozmówcy", "Ewa", 1));

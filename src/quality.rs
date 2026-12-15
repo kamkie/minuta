@@ -708,40 +708,41 @@ impl Archive {
         let export = dir.join("Minuta.md");
         let markdown = match fs::read_to_string(&export) {
             Ok(md) => {
-                let lf = if md.contains("\r\n") { "\r\n" } else { "\n" };
-                let section = |lang: crate::i18n::Language, body: &str| {
-                    format!(
-                        "{}{lf}{lf}{}{lf}",
-                        lang.heading(),
-                        lang.transcript(body)
-                            .replace("\r\n", "\n")
-                            .replace('\n', lf)
-                    )
-                };
-                let (prefix, lang) = if old.is_empty() {
-                    (md.as_str(), crate::i18n::current())
+                let section = store::transcript_heading(&md);
+                let mut updated = md.clone();
+                let (lang, lf) = if old.is_empty() {
+                    let lf = if md.contains("\r\n") { "\r\n" } else { "\n" };
+                    let lang = crate::i18n::current();
+                    updated.push_str(&format!("{}{lf}{lf}", lang.heading()));
+                    (lang, lf)
                 } else {
-                    use crate::i18n::Language;
                     let conflict = crate::i18n::tr(
                         "The transcript in Minuta.md has changed. Both versions have been preserved.",
                         "Zmieniono transkrypcję w Minuta.md. Zachowano obie wersje.",
                     );
-                    [Language::English, Language::Polish]
-                        .into_iter()
-                        .find_map(|lang| {
-                            md.strip_suffix(&section(lang, old))
-                                .map(|prefix| (prefix, lang))
-                        })
-                        .ok_or(conflict)?
-                };
-                Some((
-                    md.clone(),
-                    if new.is_empty() {
-                        prefix.to_owned()
+                    let section = section.ok_or(conflict)?;
+                    let lang = section.language;
+                    let previous = lang.transcript(old).replace("\r\n", "\n");
+                    if md[section.body..].replace("\r\n", "\n") != format!("{previous}\n") {
+                        return Err(conflict.into());
+                    }
+                    updated.truncate(if new.is_empty() {
+                        section.start
                     } else {
-                        format!("{prefix}{}", section(lang, &new))
-                    },
-                ))
+                        section.body
+                    });
+                    (lang, section.eol)
+                };
+                if !new.is_empty() {
+                    updated.push_str(
+                        &lang
+                            .transcript(&new)
+                            .replace("\r\n", "\n")
+                            .replace('\n', lf),
+                    );
+                    updated.push_str(lf);
+                }
+                Some((md, updated))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
@@ -814,7 +815,7 @@ mod tests {
     fn legacy_review_preserves_manual_text_and_undo_across_reopen() {
         let dir = fixture();
         let text = "[00:01] Ja · Dzień dobry\n[00:02] Rozmówcy · Врата в цалом tabele";
-        let md = format!("Nagłówek\n## Transkrypcja\n\n{text}\n");
+        let md = format!("Nagłówek\r\n## Transkrypcja\n\n{text}\n");
         fs::write(dir.join("transcript.txt"), text).unwrap();
         fs::write(dir.join("Minuta.md"), &md).unwrap();
         let mut archive = Archive::load(&dir, text, 12000, "pl, en").unwrap();
