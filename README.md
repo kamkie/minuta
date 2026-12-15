@@ -140,6 +140,7 @@ Windows x64, Rust stable MSVC, Visual Studio Build Tools z C++ i Windows SDK, We
 
 ```powershell
 ./prepare.ps1 -WithWhisper
+cargo fmt --all --check
 cargo test --locked --release
 cargo clippy --locked --release --all-targets -- -D warnings
 ./tests/speech.ps1
@@ -149,3 +150,27 @@ npm test
 ```
 
 Flaga `-WithWhisper` pobiera binaria whisper.cpp i model small q5_1 z weryfikacją SHA-256. Można je dodać później przez `./whisper.ps1`. Przy przenoszeniu programu zachowaj katalog `whisper` obok EXE. Test polskiej mowy wymaga głosu SAPI w Windows. Test UI Automation otwiera syntetyczny panel Win32. Testy korzystają z lokalnych serwerów i symulacji komunikacji z dostawcami.
+
+## Kontrole na GitHubie
+
+Dependabot co tydzień sprawdza zależności Cargo, npm i GitHub Actions. [CI](https://github.com/kamkie/minuta/actions/workflows/ci.yml) uruchamia się dla pull requestów, zmian na `main` i tagów wydań. Sprawdza formatowanie i ostrzeżenia Clippy, uruchamia testy Rust na Windows oraz Playwright w Chromium i buduje EXE. CodeQL analizuje Rust, JavaScript i workflow GitHub Actions. Testy oznaczone `#[ignore]`, w tym test polskiej mowy, uruchamia się osobno.
+
+## Wydanie na GitHubie
+
+1. Ustaw tę samą wersję w `Cargo.toml` i `tauri.conf.json`. Uruchom `cargo check`, aby odświeżyć `Cargo.lock`. Uwzględnij te zmiany w pull requeście.
+2. Po scaleniu oznacz wybrany commit z `main` tagiem `vMAJOR.MINOR.PATCH`. Przykład dla wersji 0.5.0 w aktualnym `origin/main`:
+
+   ```powershell
+   git fetch origin
+   git tag -a v0.5.0 origin/main -m "Minuta 0.5.0"
+   git push origin refs/tags/v0.5.0
+   ```
+
+3. CI porówna tag z wersją aplikacji i ponownie wykona kontrole. Po ich pomyślnym zakończeniu opublikuje [wydanie](https://github.com/kamkie/minuta/releases) z automatycznym opisem zmian, plikiem `Minuta-0.5.0.exe` dla Windows x64 i sumą `.sha256`. Opcjonalny Whisper można doinstalować skryptem `./whisper.ps1` po umieszczeniu EXE w `dist`.
+
+Po pobraniu obu plików do jednego katalogu sprawdź sumę w PowerShell. Wynik `True` oznacza zgodność.
+
+```powershell
+$exe = 'Minuta-0.5.0.exe'
+(Get-FileHash $exe -Algorithm SHA256).Hash -eq ((Get-Content "$exe.sha256") -split ' ')[0]
+```
