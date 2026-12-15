@@ -561,7 +561,13 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         let save = store::save(&dir, &meeting);
         let streamed = worker.await;
         let transcript = live::finish_transcript(&feed, &dir).await;
-        let c = feed.lock().unwrap();
+        let c = std::mem::take(&mut *feed.lock().unwrap());
+        let settings=_settings.borrow().clone();
+        let folder=dir.clone();
+        let (c,quality)=tokio::task::spawn_blocking(move||{
+            let result=quality::capture(&folder,&c,&audio_file,&settings);
+            (c,result)
+        }).await.map_err(|e|e.to_string())?;
         let mut errors: Vec<_> = [
             save.err(),
             transcript,
@@ -582,7 +588,6 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
             }
             errors.extend(report.save(&dir).err());
         }
-        let quality = quality::capture(&dir,&c,&audio_file,&_settings.borrow());
         let ready=quality.is_ok();
         errors.extend(quality.err());
         errors.extend(store::export(&dir).err());
