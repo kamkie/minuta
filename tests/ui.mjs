@@ -198,6 +198,7 @@ try {
   await page.waitForFunction(()=>window.finishUpdate);
   assert(await el('installUpdate').isDisabled());
   await close();
+  await close();
   assert(await el('updatePanel').isVisible());
   assert.deepEqual(await page.evaluate(()=>window.calls.filter(c=>c.command==='install_update').map(c=>c.args)),[{version:'0.6.0'}]);
   await page.evaluate(()=>window.finishUpdate());

@@ -6,6 +6,7 @@ function bindUpdates(){
 
   function setInstalling(value){
     installing=value;
+    dialog.setAttribute('closedby',value?'none':'closerequest');
     for(const button of dialog.querySelectorAll('button'))button.disabled=value;
   }
   function showVersion(next){
@@ -38,6 +39,10 @@ function bindUpdates(){
   }
   $('updates').onclick=()=>dialog.showModal();
   $('closeUpdate').onclick=()=>dialog.close();
+  // Older WebView2 builds may ignore closedby and force-close after a second Escape.
+  document.addEventListener('keydown',e=>{
+    if(installing && e.key==='Escape')e.preventDefault();
+  });
   dialog.oncancel=e=>{if(installing)e.preventDefault();};
   $('checkUpdate').onclick=check;
   $('openReleases').onclick=()=>invoke('open_releases').catch(e=>{message.textContent=String(e);});
