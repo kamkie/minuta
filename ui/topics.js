@@ -84,8 +84,7 @@ function bindTopics(){
   $('meetingGoal').oninput=()=>{
     goalRevision++;
     saveTopics(false);
-    if(recording){
-      recentHints=[];
+    if(recording && pending.has('hint')){
       $('hint').classList.add('placeholder');
       $('hint').textContent=localize('Listening for a useful moment to speak.');
     }

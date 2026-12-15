@@ -941,7 +941,7 @@ try {
   await el('hintNow').click();
   await page.evaluate(()=>pending.get('hint'));
   assert.equal(await el('hint').textContent(),'Na razie nie ma nic do dodania.');
-  assert.deepEqual(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.recent_hints),[]);
+  assert.deepEqual(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.recent_hints),memory.recent_hints);
   await close();
   await page.evaluate(()=>renderTranscript(document.getElementById('captions'),transcript));
   await page.locator('#captions .speakerEdit').first().click();
