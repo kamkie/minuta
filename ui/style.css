@@ -663,3 +663,29 @@ main { container-type:inline-size }
   :hover::-webkit-scrollbar-thumb { background-color:color-mix(in srgb,var(--accent) 72%,transparent) }
   ::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active { background-color:var(--accent); border-width:1px }
 }
+
+#qualityPanel { width:min(720px,94vw); height:fit-content; margin:auto; border:1px solid var(--line); border-radius:18px; max-height:94vh; padding:22px; overflow:auto }
+#qualityPanel[aria-busy] :is(button,input,select) { pointer-events:none; opacity:.65 }
+#qualityPanel[open] { display:flex; flex-direction:column; gap:10px }
+#qualityPanel header { margin:0; padding:0; justify-content:space-between }
+#qualityPanel h2 { font-size:20px; margin:0 }
+#qualityClose { font-size:22px; padding:2px 8px }
+#qualityCounts { display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
+#qualityCounts button { display:grid; justify-items:start; justify-content:start; text-align:left; color:inherit; border:1px solid var(--line); padding:10px 14px; gap:4px }
+#qualityCounts button[aria-pressed=true] { border-color:var(--accent); background:var(--soft) }
+#qualityCounts b { font-size:22px; color:var(--accent) }
+#qualityCounts span { color:var(--muted); font-weight:500 }
+.qualityActions { display:flex; flex-wrap:wrap; gap:6px; align-items:center }
+.qualityActions button { padding:8px 10px; font-size:13px }
+#qualityPanel select { margin:0 0 0 auto; width:auto; padding:7px; font-size:13px }
+#qualityRows { overflow:auto; min-height:110px; border-top:1px solid var(--line); overflow-wrap:anywhere; scrollbar-gutter:stable }
+#qualityRows section { padding:13px 10px; border-bottom:1px solid var(--line) }
+#qualityRows p { margin:6px 0; line-height:1.55; color:inherit }
+#qualityRows b { font-size:12px; color:var(--muted) }
+#qualityRows textarea { width:100%; min-height:90px; margin:10px 0 }
+#qualityRows section>button { display:inline-block }
+#qualityRows .quiet { padding:5px 8px }
+#qualityStatus { color:var(--accent); margin:0 }
+#qualityStatus:empty { display:none }
+#speakerForm label:has(input) { margin-top:12px }
+#result .tabs { flex-wrap:wrap }

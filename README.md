@@ -28,9 +28,21 @@ W **Kosztach i czasach odpowiedzi** sekcja **Transkrypcja** pokazuje dla każdeg
 
 W desktopowym Teams otwórz panel transkrypcji podczas rozmowy. Minuta próbuje odczytać ostatnie widoczne wpisy przez Windows UI Automation. Rozpoznaje polskie i angielskie etykiety okna rozmowy. Wskaźnik Teams pokazuje ostatniego mówcę z panelu. Aplikacja porównuje lokalnie słowa ostatnich wypowiedzi z panelem i uzupełnia nazwę w pasujących fragmentach. Nazwy trafiają też do podsumowania i historii.
 
-Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Jeśli Minuta dopasowała do dźwięku komputera jedną osobę, przez 15 sekund od dopasowanej wypowiedzi może oznaczyć kolejną jako **Ewa (?)**. Znak zapytania oznacza przypuszczenie. Minuta potrzebuje aktywnego panelu z tą osobą, a pozostałe widoczne nazwisko musi pasować do mikrofonu. Rozpoznanie kilku zdalnych mówców w ostatnich 18 sekundach wyłącza przypuszczenia. Późniejsze dopasowanie słów może zastąpić przypuszczenie.
+Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Jeśli Minuta dopasowała do dźwięku komputera jedną osobę, w oknie 15 sekund przed i po dopasowaniu może oznaczyć sąsiednią wypowiedź jako **Ewa (?)**. Znak zapytania oznacza przypuszczenie. Minuta potrzebuje aktywnego panelu z tą osobą, a pozostałe widoczne nazwisko musi pasować do mikrofonu. Rozpoznanie kilku zdalnych mówców w ostatnich 18 sekundach wyłącza przypuszczenia. Późniejsze dopasowanie słów może zastąpić przypuszczenie.
 
 Kliknij podkreśloną nazwę lub **Rozmówcy** w transkrypcji na żywo albo w historii. Wpisz nazwę i wybierz **Zapisz**. Możesz też wybrać **Rozmówcy**, aby przywrócić etykietę ogólną. Korekta dotyczy jednej wypowiedzi i ma pierwszeństwo przed Teams. Po zapisaniu spotkania zmienia transkrypcję i jej kopię w Minuta.md. Wcześniejsze podsumowania i odpowiedzi pozostają bez zmian. W ustawieniach modeli możesz wyłączyć odczyt Teams.
+
+## Kontrola jakości transkrypcji
+
+W **Modele i konto** włącz **Rozmowa 1:1** przed rozmową. Wpisz nazwę osoby z komputera lub zostaw pole puste, aby rozpoznać ją z Teams. Po dopasowaniu Minuta uzupełni wcześniejsze fragmenty bieżącego nagrania. Po wykryciu trzeciej osoby lub kilku zdalnych mówców powróci do dopasowywania pojedynczych wypowiedzi. Ustawienie dotyczy jednej sesji. Możesz też kliknąć rozmówcę i zaznaczyć **Cały kanał komputera** podczas nagrania lub w historii. W historii zmiana obejmuje również poprzednie części spotkania. Ręczne korekty pojedynczych nazw mają pierwszeństwo.
+
+Nowe pliki WAV mają dwa kanały (lewy mikrofon, prawy komputer) i zajmują około 346 MB na godzinę. `quality.json` zapisuje źródło, plik, czas początku i końca, aktywność mowy oraz tekst. Dla Gemini czasy są szacowane na podstawie odbioru napisów. Starsze nagrania mono zachowują wspólny dźwięk. Minuta szacuje przedziały z czasów w tekście i szuka dodatkowej mowy w długich przerwach.
+
+Po zakończeniu nagrania OpenAI opcja **Popraw transkrypcję przed notatką** jest domyślnie włączona. Minuta sprawdza ostatnią część spotkania. Szuka nietypowego alfabetu, niepotwierdzonych i krótkich wyników oraz mowy bez tekstu. Wybrane fragmenty z zapasem do dwóch sekund po obu stronach, kontekst spotkania, poprzednia wypowiedź i słownik trafiają do OpenAI `gpt-transcribe` na wybranym koncie. Czas dodatkowego audio widać w kosztach. Pusty wynik lub nadal nieoczekiwany alfabet pozostawia tekst do sprawdzenia. Automatyczna korekta omija nagrania Whisper i Gemini.
+
+W historii otwórz **Jakość**. Możesz poprawić wszystkie wskazane fragmenty, ponowić jedną wypowiedź przez OpenAI, edytować tekst lokalnie i cofnąć ostatnią operację jakości. Pierwszą wersję sprzed korekty zachowuje `transcript-original.txt`. Po zmianach możesz ponownie wygenerować pełną notatkę. Przy ustawionym polskim i angielskim nowe języki używające cyrylicy trafiają do sugestii również przy automatycznym uczeniu.
+
+**Porównaj z Teams** czyta lokalnie DOCX, VTT lub TXT w formacie `[00:03:12] Imię: wypowiedź`. Minuta dopasowuje wspólne frazy i szacuje przesunięcie nagrań. **Uzupełnij mówców** stosuje dopasowane nazwy przy niepewnych etykietach. Możliwe braki są propozycjami. Sprawdź treść i czas przed dodaniem zdania, bo dłuższe akapity i błędy rozpoznawania mogą powodować różnice. Dodane zdania wchodzą do transkrypcji używanej przy kolejnej analizie.
 
 ## Uczenie słownika i języków
 

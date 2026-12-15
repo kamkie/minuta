@@ -19,6 +19,8 @@ pub struct Report {
     pub speech: String,
     pub audio_ms: [u64; 2],
     pub audio_usd: Option<f64>,
+    #[serde(default)]
+    pub repair_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio_segments: Vec<AudioSegment>,
     pub llm_usd: f64,
@@ -127,6 +129,17 @@ impl Report {
             self.audio_usd = usd;
         }
     }
+    pub fn repair(&mut self, ms: u64) {
+        self.repair_ms += ms;
+        let price = ms as f64 / 60000.0 * 0.0045;
+        if let Some(segment) = self.audio_segments.last_mut() {
+            segment.usd = Some(segment.usd.unwrap_or_default() + price);
+        }
+        if self.audio_usd.is_none() {
+            self.missing += 1;
+        }
+        self.audio_usd = Some(self.audio_usd.unwrap_or_default() + price);
+    }
     pub fn add(&mut self, mode: &str, model: &str, charge: Charge) {
         let index = self
             .tasks
@@ -213,8 +226,16 @@ impl Report {
         } else {
             "Razem"
         };
+        let correction = if self.repair_ms == 0 {
+            String::new()
+        } else {
+            format!(
+                "- W tym korekta (gpt-transcribe) — {:.6} USD\n",
+                self.repair_ms as f64 / 60000.0 * 0.0045
+            )
+        };
         format!(
-            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n- Analiza — {llm}\n- {label} — {total:.6} USD\n\n",
+            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}- Analiza — {llm}\n- {label} — {total:.6} USD\n\n",
             self.speech
         )
     }

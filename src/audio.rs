@@ -25,7 +25,7 @@ pub struct Packet {
 }
 
 const SPEC: hound::WavSpec = hound::WavSpec {
-    channels: 1,
+    channels: 2,
     sample_rate: RATE,
     bits_per_sample: 16,
     sample_format: hound::SampleFormat::Int,
@@ -491,7 +491,8 @@ fn save(
         }
         checkpoint += samples.len();
         for [mic, system] in samples {
-            wav.write_sample(pcm16(mic + system))?;
+            wav.write_sample(pcm16(mic))?;
+            wav.write_sample(pcm16(system))?;
         }
         if checkpoint >= RATE as usize * 5 {
             wav.flush()?;
@@ -587,7 +588,11 @@ mod tests {
         let wav = hound::WavReader::new(bytes).unwrap();
         assert_eq!(wav.spec(), SPEC);
         assert_eq!(wav.duration(), 240);
-        assert!(wav.into_samples::<i16>().all(|v| v.unwrap() == 16384));
+        assert!(
+            wav.into_samples::<i16>()
+                .enumerate()
+                .all(|(i, v)| v.unwrap() == [16384, 0][i % 2])
+        );
     }
 
     #[test]
@@ -632,7 +637,11 @@ mod tests {
             let wav = hound::WavReader::new(bytes).unwrap();
             assert_eq!(wav.spec().sample_rate, 24_000);
             assert_eq!(wav.duration(), 3600);
-            assert!(wav.into_samples::<i16>().all(|v| v.unwrap() == 8192));
+            assert!(
+                wav.into_samples::<i16>()
+                    .enumerate()
+                    .all(|(i, v)| v.unwrap() == [24575, -16384][i % 2])
+            );
             if let Some(rx) = receiver {
                 assert_eq!(rx.try_iter().count(), 1);
             }

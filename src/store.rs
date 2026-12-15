@@ -75,7 +75,7 @@ pub fn save_topics(dir: &Path, topics: &[Topic]) -> Result<()> {
     )
 }
 
-pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> Result<()> {
+pub fn validate_speaker(name: &str) -> Result<()> {
     if name.is_empty()
         || name.chars().count() > 100
         || name.chars().any(char::is_control)
@@ -85,6 +85,10 @@ pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> R
     {
         return Err("Podaj nazwę rozmówcy w jednym wierszu.".into());
     }
+    Ok(())
+}
+pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> Result<()> {
+    validate_speaker(name)?;
     let line = text
         .lines()
         .nth(index)

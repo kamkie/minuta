@@ -9,6 +9,7 @@
   <script defer src="preferences.js"></script>
   <script defer src="content.js"></script>
   <script defer src="topics.js"></script>
+  <script defer src="quality.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -105,7 +106,7 @@
       </form>
       <div class="row resultActions"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button><button id="resume" title="Kontynuuj nagrywanie w tym samym spotkaniu"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></svg>Wznów</button></div>
       <button id="savedCost" class="bill" aria-controls="costPanel" hidden></button>
-      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button><button id="questionsTab">Pytania</button></div>
+      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button><button id="questionsTab">Pytania</button><button id="quality" title="Kontrola jakości transkrypcji">Jakość</button></div>
       <section id="savedQA" hidden>
         <p id="noQuestions">Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.</p>
         <div id="savedAnswers"></div>
@@ -118,6 +119,28 @@
       <article id="text" tabindex="0" aria-label="Treść spotkania"></article>
     </section>
   </main>
+  <dialog id="qualityPanel" aria-labelledby="qualityTitle">
+    <header><h2 id="qualityTitle">Kontrola jakości</h2><button class="quiet" id="qualityClose" aria-label="Zamknij kontrolę jakości">×</button></header>
+    <div id="qualityCounts"></div>
+    <div class="qualityActions">
+      <button id="repair">Popraw automatycznie</button>
+      <button id="undoQuality" class="quiet">Cofnij zmianę</button>
+      <button id="rebuildNote" class="quiet">Utwórz ponownie notatkę</button>
+    </div>
+    <small>Poprawianie audio wysyła wybrane fragmenty do OpenAI · gpt-transcribe. Zmiany tekstu i mówców pozostawiają wcześniejszą notatkę bez zmian.</small>
+    <div class="qualityActions">
+      <button id="importTeams" class="quiet">Porównaj z Teams</button>
+      <input id="teamsFile" type="file" accept=".docx,.vtt,.txt" hidden>
+      <button id="applyTeams" hidden></button>
+      <select id="qualityFilter" aria-label="Pokaż wypowiedzi">
+        <option value="issues">Do sprawdzenia</option><option value="unknown">Niepewni mówcy</option>
+        <option value="repaired">Poprawione</option><option value="all">Wszystkie</option>
+        <option value="teams">Porównanie Teams</option>
+      </select>
+    </div>
+    <small role="status" id="qualityStatus"></small>
+    <div id="qualityRows" tabindex="0"></div>
+  </dialog>
   <dialog id="speakerEditor" aria-labelledby="speakerTitle">
     <form id="speakerForm">
       <h2 id="speakerTitle">Kto to powiedział?</h2>
@@ -125,6 +148,7 @@
       <label for="speakerName">Rozmówca</label>
       <input id="speakerName" maxlength="100" required autocomplete="off">
       <div class="row"><button id="unknownSpeaker" type="button" class="quiet">Rozmówcy</button><button type="button" id="cancelSpeaker" class="quiet">Anuluj</button><button>Zapisz</button></div>
+      <label><input id="speakerChannel" type="checkbox"> Cały kanał komputera (1:1) poza ręcznymi korektami</label>
       <small id="speakerError" role="alert"></small>
     </form>
   </dialog>
@@ -219,6 +243,12 @@
       </div>
       <button type="button" class="quiet device" id="teams" aria-pressed="true">Nazwy mówców z panelu transkrypcji Teams</button>
       <p>Otwórz transkrypcję w oknie spotkania Teams. Przy braku dopasowania zobaczysz „Ja” i „Rozmówcy”.</p>
+      <button id="pair" class="quiet device" type="button" aria-pressed="false">Rozmowa 1:1</button>
+      <label id="pairLabel" hidden>Rozmówca z komputera<input id="pairName" placeholder="Wykryj z Teams" maxlength="100"></label>
+      <div id="repairSettings">
+        <button id="autoRepair" class="quiet device" type="button" aria-pressed="true">Popraw transkrypcję przed notatką</button>
+        <small>Po nagraniu OpenAI ponownie rozpozna podejrzane fragmenty. Dodatkowy koszt ok. 0,0045 USD/min poprawianego audio.</small>
+      </div>
       <h3>Analiza rozmowy</h3>
       <button type="button" class="quiet device" id="analysis" aria-pressed="true">Podpowiedzi, pytania i podsumowania</button>
       <div id="analysisSettings">

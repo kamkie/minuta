@@ -191,6 +191,10 @@ pub async fn stream(
             Err(_) => false, // Pause: transcribe the pending phrase without waiting for resume.
         };
         if let Some((ms, pcm)) = turn.finish() {
+            feed.lock()
+                .unwrap()
+                .spans
+                .insert((ms, source), (ms + pcm.len() as u64 / 24, 0));
             let audio = wav(&pcm).map_err(|e| format!("Błąd przygotowania audio: {e}"))?;
             let s = settings.borrow().clone();
             let prompt = format!("{} {}", s.keywords.join(", "), s.context);

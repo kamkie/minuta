@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','content.js','topics.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  if(!['index.html','app.js','preferences.js','content.js','topics.js','quality.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
@@ -39,7 +39,7 @@ try {
              {mode:'summary',model:'gemini-4-neon',usd:0.004,missing:0,calls:1,input:1000,cached:0,output:67}]};
     window.calls=[];
     window.__TAURI__={core:{Channel:class {},invoke:async (command,args)=>{
-      const {onDelta,...plain}=args||{};
+      const {onDelta,onProgress,...plain}=args||{};
       if(command!=='meter') window.calls.push(structuredClone({command,args:plain}));
       switch(command){
         case 'teams_test':
@@ -135,7 +135,15 @@ try {
             {title:'Samodzielne projektowanie indeksów',status:'covered',quote:'Utworzyłam indeks'}
           ]),hint_context:transcript+'\n[00:07] Ja · Dopiero po testach.',question_index:null};
         case 'pause':return;
-        case 'stop':done=true;return {error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
+        case 'quality_check':{
+          if(args.expected!==transcript)throw Error('wrong snapshot');
+          if(args.action.kind==='repair')onProgress.onmessage([1,1]);
+          const rows=[{id:0,start:2000,end:5800,source:1,text:'Can we ship on Friday?',speaker:'Rozmówcy',unknown:true},
+            {id:1,start:6000,end:9300,source:0,text:'Jasne, zrobimy deploy po testach.',speaker:'Ja'},
+            {id:2,start:9500,end:14100,source:1,text:'Врата w tabeli',speaker:'Ewa',issue:'alfabet'}];
+          return {rows,issues:1,unknown:1,undo:true};
+        }
+        case 'stop':done=true;return {quality:true,error:null,suggestions:[{kind:'term',value:'Terraform',confident:true}]};
         case 'open_meeting':return args.id===id?{summary,transcript,costs,questions:await window.readTestQuestions(),topics:await window.readTestTopics()}:{summary:'',transcript:'Inny projekt',costs:null,questions:[]};
         case 'spending':return [{id,title:'Release plan',duration:15000,costs},{id:'20261101120000000',title:'Budżet',duration:45000,costs:{...costs,missing:1}},{id:'20261101100000000',title:'Starsze spotkanie',costs:null}];
         default:throw Error(command);
@@ -813,6 +821,23 @@ try {
   await page.setViewportSize({width:1100,height:820});
   assert.match(await el('list').innerText(),/Plan piątkowego wdrożenia/);
   await page.screenshot({path:'target/save-title.png'});
+  assert(await page.evaluate(()=>window.calls.findIndex(c=>c.command==='quality_check'&&c.args.action.latest) >= 0 &&
+    window.calls.findIndex(c=>c.command==='quality_check')<window.calls.findIndex(c=>c.args?.request?.mode==='final')));
+  await el('quality').click();
+  await el('qualityRows').getByText('Врата w tabeli').waitFor();
+  await page.screenshot({path:'target/quality.png'});
+  await el('teamsFile').setInputFiles({name:'teams.vtt',mimeType:'text/vtt',
+    buffer:Buffer.from('WEBVTT\n\n00:03:05.000 --> 00:03:08.500\n<v Ewa>Can we ship on Friday?</v>\n\n00:03:09.000 --> 00:03:13.000\n<v Adam>Jasne, zrobimy deploy po testach.</v>')});
+  await el('applyTeams').waitFor();
+  assert.match(await el('qualityRows').innerText(),/183 s/);
+  await el('applyTeams').click();
+  await page.waitForFunction(()=>!locked);
+  assert.deepEqual(await page.evaluate(()=>window.calls.findLast(c=>c.command==='quality_check').args.action.matches),[[0,'Ewa']]);
+  await page.setViewportSize({width:760,height:600});
+  await page.screenshot({path:'target/quality-compact.png'});
+  assert(await el('qualityPanel').evaluate(e=>e.scrollWidth===e.clientWidth));
+  await el('qualityClose').click();
+  await page.setViewportSize({width:1100,height:820});
   const savedBar=()=>page.evaluate(()=>['.top','#savedCost','.tabs'].map(sel=>document.querySelector(sel).getBoundingClientRect().top));
   const checkReading=async()=>{
     const before=await savedBar();
@@ -1250,6 +1275,12 @@ try {
   });
   assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
   assert(await el('importTerms').isHidden());
+  await page.evaluate(()=>{
+    dict.language=['pl','en'];
+    $('langMode').value='auto';
+    discover([{kind:'language',value:'uk',confident:true}]);
+  });
+  assert(!await page.evaluate(()=>settings().languages.includes('uk')));
   assert.deepEqual(failures,[]);
   console.log('OK: background catalogs, profile isolation, key refresh, cached fallback, settings, captions, AI, audio switching, pause, stop, history and compact layout');
 } finally { await browser.close();server.close(); }

@@ -49,10 +49,10 @@ function controls() {
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
   syncMeetings();
-  for(const id of ['account','stt','teams','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
   for(const id of [...modelIds,'finalSummary'])$(id).disabled=locked;
   $('record').disabled = locked || !!needs() || !selected.length;
-  for (const id of ['pause','stop','brief','full','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
+  for (const id of ['pause','stop','brief','full','quality','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
   for(const id of ['rename','saveTitle','cancelTitle','suggestTitle'])$(id).disabled=locked;
@@ -248,7 +248,7 @@ const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
-const preferences=['account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['autoRepair','account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 const speechKeywords=()=>$('stt').value.startsWith('gemini-')?dict.term.slice(0,1000):dict.term;
 function settings() {
@@ -258,6 +258,7 @@ function settings() {
 }
 function labels(){
   renderSettings();
+  $('repairSettings').hidden=!$('stt').value.startsWith('gpt-');
   document.body.classList.toggle('showMetrics',isOn('showMetrics'));
   $('toggleMetrics').setAttribute('aria-pressed',String(isOn('showMetrics')));
   $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('questionModel').value||'Wybierz model'].join(' · ');
@@ -520,7 +521,7 @@ async function startMeeting(resume=null){
   $('record').textContent='Uruchamianie…';
   try {
     active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
-      teams:isOn('teams'),ids:selected});
+      pair:isOn('pair')?$('pairName').value.trim():null,teams:isOn('teams'),ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
   recording=true; paused=false; revision=0;
   if(!old && topics.length)await saveTopics();
@@ -585,10 +586,11 @@ action('stop',()=>serial(async()=>{
   if($('qaPanel').open)closePanel($('qaPanel'));
   if($('manualPanel').open)closePanel($('manualPanel'));
   $('stop').textContent='Zapisywanie…';
-  let failure;
+  let failure,check;
   try {
     const result=await invoke('stop',{manual:$('manual').value});
     failure=result?.error;
+    check=result?.quality && isOn('autoRepair') && $('stt').value.startsWith('gpt-');
     recording=false;
     if(result?.suggestions)discover(result.suggestions);
   }
@@ -600,6 +602,16 @@ action('stop',()=>serial(async()=>{
   await Promise.allSettled([...pending.values()]);
   await savingTopics;
   let data=await invoke('open_meeting',{id:active});
+  if(check){
+    try{
+      const result=await qualityCommand({kind:'repair',settings:settings(),latest:true},data.transcript,$('text'));
+      if(result.warning)failure=[failure,result.warning].filter(Boolean).join(' ');
+      data=await invoke('open_meeting',{id:active});
+    }catch(error){failure=[failure,error].filter(Boolean).join(' ');}
+  }
+  $('pairName').value='';
+  $('pair').ariaPressed='false';
+  $('pairLabel').hidden=true;
   lastQA='';
   $('answer').replaceChildren();
   if(isOn('analysis') && isOn('finalSummary') && data.transcript.trim() &&
@@ -617,6 +629,11 @@ action('stop',()=>serial(async()=>{
   if(failure) warn(failure);
 }));
 action('new',()=>serial(fresh));
+action('pair',()=>{
+  $('pair').ariaPressed=String(!isOn('pair'));
+  $('pairLabel').hidden=!isOn('pair');
+});
+bindQuality();
 action('brief',()=>display(doc));
 action('full',()=>display(doc,true));
 action('questionsTab',showQuestions);
@@ -699,7 +716,7 @@ function renderBill(target,costs,ms){
   if(target.id==='liveCost')$('hintStats').disabled=$('summaryStats').disabled=false;
   selectedBill=costs;
   billDuration=ms;
-  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs.tasks,costs.missing,costs.recognition]);
+  const key=JSON.stringify([active,target.id,Math.floor(ms/1000),costs.tasks,costs.missing,costs.recognition,costs.repair_ms]);
   if(key===billKey)return;
   billKey=key;
   billValues(target,costs,ms);
@@ -745,6 +762,7 @@ function showBill(){
   }
   line(content,'h3','Transkrypcja');
   line(content,'strong',costs.speech);
+  if(costs.repair_ms)line(content,'p','W tym korekta · gpt-transcribe · '+seconds(costs.repair_ms)+' · '+amount(costs.repair_ms/60000*0.0045));
   if(costs.recognition){
     const {commits,empty,recovered}=costs.recognition;
     line(content,'p','Rozpoznawanie'+(costs.audio_segments?.length?' · ostatnia część':''));
