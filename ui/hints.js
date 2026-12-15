@@ -116,11 +116,17 @@ async function recordSample(id,mode,model,wait,first,total){
 async function analyzeTurns(id,version,turns,wait){
   if(!turns.length)return;
   const initial=turnBatch(turns,memory.cursor);
-  if(initial && initial.start<listOf(memory.cursor).length || listOf(memory.cursor).length>turns.length){
-    topics=reconcileEvidence(topics,turns);
-    memory.reviews=memory.reviews.filter(r=>evidencePresent(r.evidence,turns)&&evidencePresent(r.asked,turns));
-    memory.cursor=memory.cursor.slice(0,initial?.start??turns.length);
-    clearHintDisplay();
+  const refreshed=reconcileEvidence(topics,turns);
+  const reviews=reconcileEvidence(memory.reviews,turns).filter(t=>t.evidence);
+  const edited=(initial?.start??turns.length)<listOf(memory.cursor).length;
+  if(edited||refreshed.some((t,i)=>t!==topics[i])||reviews.length!==memory.reviews.length||
+     reviews.some((t,i)=>t!==memory.reviews[i])){
+    topics=refreshed;
+    memory.reviews=reviews;
+    if(edited){
+      memory.cursor=memory.cursor.slice(0,initial?.start??turns.length);
+      clearHintDisplay();
+    }
     saveTopics();
   }
   for(let batch=initial;batch;batch=turnBatch(turns,memory.cursor)){

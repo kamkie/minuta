@@ -34,11 +34,11 @@ function meetingTurns(text){
   return turns;
 }
 
-// Compare turn fingerprints on resume and reprocess from the first edit,
-// not from the start of the meeting when Teams changes a recent label.
+// Teams can rename every remote turn when participants change. Only the
+// microphone channel, timestamp and words determine the analysis cursor.
 function turnHash(t){
   let hash=2166136261;
-  const s=t.time+' '+t.speaker+' · '+t.text;
+  const s=t.time+(t.speaker==='Ja'?' mic ':' remote ')+t.text;
   for(let j=0;j<s.length;j++)hash=Math.imul(hash^s.charCodeAt(j),16777619);
   return hash;
 }
@@ -65,17 +65,24 @@ function evidenceAt(batch,index,quote){
   if(!turn || !hintKey(quote) || !turn.text.includes(quote))return null;
   return {index:turn.index,time:turn.time,speaker:turn.speaker,quote};
 }
-function evidencePresent(e,turns){
-  if(!e)return true;
-  return turns.some(t=>t.time===e.time && t.speaker===e.speaker && t.text.includes(e.quote));
-}
-// A correction can invalidate a previously verified answer. Keep manual decisions.
+// Refresh display attribution without changing what was answered. If words
+// were corrected, drop invalid automatic evidence and preserve a manual status.
 function reconcileEvidence(items,turns){
+  function refresh(e){
+    if(!e)return e;
+    const matches=t=>t && t.time===e.time && (t.speaker==='Ja')===(e.speaker==='Ja') && t.text.includes(e.quote);
+    const turn=matches(turns[e.index])?turns[e.index]:turns.find(matches);
+    if(!turn)return null;
+    return e.index===turn.index&&e.speaker===turn.speaker?e:{...e,index:turn.index,speaker:turn.speaker};
+  }
   return items.map(t=>{
-    if(evidencePresent(t.evidence,turns)&&evidencePresent(t.asked,turns)&&evidencePresent(t.question,turns))return t;
-    const clean={id:t.id,title:t.title,intent:t.intent,status:t.manual?t.status:'open',manual:t.manual};
-    if(evidencePresent(t.question,turns))clean.question=t.question;
-    return clean;
+    const evidence=refresh(t.evidence),asked=refresh(t.asked),question=refresh(t.question);
+    if(evidence===t.evidence && asked===t.asked && question===t.question)return t;
+    if(evidence===null||asked===null||question===null){
+      return {id:t.id,title:t.title,intent:t.intent,question:question||undefined,
+        status:t.manual?t.status:'open',manual:t.manual};
+    }
+    return {...t,evidence,asked,question};
   });
 }
 function topicFromTitle(title){

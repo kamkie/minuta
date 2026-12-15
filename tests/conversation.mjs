@@ -84,7 +84,7 @@ test('manual changes win during both passes, ungrounded changes are dropped',()=
 test('resume skips old turns and a correction reopens stale automatic evidence only',()=>{
   const snapshot=JSON.parse(JSON.stringify(batch.cursor));
   assert.equal(turnBatch(turns,snapshot),null);
-  const corrected=meetingTurns(transcript.replace('Adam','Ewa'));
+  const corrected=meetingTurns(transcript.replace('PostgreSQL','MySQL'));
   assert.equal(turnBatch(corrected,snapshot).start,1);
   const initial=apply([answer('Schema')]).memory.reviews[0];
   assert.equal(reconcileEvidence([initial],corrected)[0].status,'open');
@@ -97,6 +97,23 @@ test('resume skips old turns and a correction reopens stale automatic evidence o
     cursor=b.cursor;
   }
   assert.equal(count,long.length);
+});
+
+test('Teams bulk relabels preserve the cursor and refresh existing evidence',()=>{
+  const text=transcript+'\n[50:00] Adam · I also use MySQL.';
+  const base=turnBatch(meetingTurns(text),null);
+  const candidate=apply([answer('Database products')]).memory.reviews[0];
+  const saved=[candidate,{...candidate,id:'mysql',evidence:{index:2,time:'50:00',speaker:'Adam',quote:'MySQL'}}];
+  for(const name of ['Rozmówcy','Ewa (?)','Ewa']){
+    const relabelled=meetingTurns(text.replaceAll('Adam',name));
+    assert.equal(turnBatch(relabelled,base.cursor),null);
+    const items=reconcileEvidence(saved,relabelled);
+    assert(items.every(t=>t.status==='covered' && t.evidence.speaker===name));
+    assert.equal(items[0].asked.speaker,'Ja');
+    assert.equal(items[0].known,candidate.known);
+    const appended=meetingTurns(text.replaceAll('Adam',name)+'\n[50:02] Ja · OK.');
+    assert.equal(turnBatch(appended,base.cursor).start,3);
+  }
 });
 
 test('streamed hints are complete, distinct, linked and ranked',()=>{
