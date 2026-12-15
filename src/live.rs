@@ -281,7 +281,8 @@ impl Captions {
     }
     pub fn assign_channel(&mut self, dir: &std::path::Path, name: &str) -> Result<()> {
         self.set_pair(name)?;
-        self.pair = self.assigned.is_some();
+        // A deliberate channel edit overrides automatic pairing.
+        self.pair = false;
         self.revision += 1;
         self.checkpoint(dir);
         self.flush(dir)

@@ -604,6 +604,18 @@ fn pair_names_the_channel_without_echoes_and_reverts_on_third_participant() {
     assert!(c.transcript().contains("Ręcznie ·"));
     assert!(c.transcript().ends_with("Jan · Podaj proszę przykład"));
     assert!(!c.pair);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("_scratch")
+        .join(format!(
+            "manual-pair-{}",
+            chrono::Utc::now().timestamp_micros()
+        ));
+    std::fs::create_dir(&dir).unwrap();
+    c.assign_channel(&dir, "Ewa").unwrap();
+    c.insert(58000, 1, "Podaj proszę przykład");
+    assert!(c.transcript().ends_with("Ewa · Podaj proszę przykład"));
+    assert!(c.transcript().contains("Ręcznie ·"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
