@@ -10,6 +10,7 @@
   <script defer src="content.js"></script>
   <script defer src="topics.js"></script>
   <script defer src="quality.js"></script>
+  <script defer src="updates.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -43,6 +44,10 @@
     <button id="menuKeys" class="quiet" aria-expanded="false" aria-controls="keysPanel"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg>Klucze API</button>
     <button id="spending" class="quiet" aria-controls="costPanel"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg>Koszty API</button>
     <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
+    <button id="updates" class="quiet" aria-haspopup="dialog" aria-controls="updatePanel">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+      <span id="updateLabel" aria-live="polite">Aktualizacje</span>
+    </button>
   </aside>
   <main>
     <div class="row top">
@@ -119,6 +124,16 @@
       <article id="text" tabindex="0" aria-label="Treść spotkania"></article>
     </section>
   </main>
+  <dialog id="updatePanel" aria-labelledby="updateTitle" aria-describedby="updateMessage">
+    <header id="updateTitle">Aktualizacje<button class="quiet" id="closeUpdate" aria-label="Zamknij aktualizacje">×</button></header>
+    <div class="row"><small id="currentVersion"></small><span id="newVersion" hidden></span></div>
+    <p role="status" id="updateMessage"></p>
+    <button id="installUpdate" hidden>Aktualizuj i uruchom ponownie</button>
+    <div class="row">
+      <button id="checkUpdate" class="quiet">Sprawdź ponownie</button>
+      <button id="openReleases" class="quiet">Wydania na GitHubie <span aria-hidden="true">↗</span></button>
+    </div>
+  </dialog>
   <dialog id="qualityPanel" aria-labelledby="qualityTitle">
     <header><h2 id="qualityTitle">Kontrola jakości</h2><button class="quiet" id="qualityClose" aria-label="Zamknij kontrolę jakości">×</button></header>
     <div id="qualityCounts"></div>

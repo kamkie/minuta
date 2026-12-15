@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','content.js','topics.js','quality.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  if(!['index.html','app.js','preferences.js','content.js','topics.js','quality.js','updates.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
@@ -38,10 +38,20 @@ try {
       tasks:[{mode:'hint',model:'claude-haiku-5-5',usd:0.001,missing:0,calls:2,input:5000,cached:0,output:1000,reasoning:300},
              {mode:'summary',model:'gemini-4-neon',usd:0.004,missing:0,calls:1,input:1000,cached:0,output:67}]};
     window.calls=[];
+    const interval=window.setInterval.bind(window);
+    window.setInterval=(callback,ms,...args)=>{
+      if(ms===6*60*60*1000)window.checkLater=callback;
+      return interval(callback,ms,...args);
+    };
     window.__TAURI__={core:{Channel:class {},invoke:async (command,args)=>{
       const {onDelta,onProgress,...plain}=args||{};
       if(command!=='meter') window.calls.push(structuredClone({command,args:plain}));
       switch(command){
+        case 'check_update':return {current:'0.5.1',...window.release};
+        case 'open_releases':return;
+        case 'install_update':
+          await new Promise(resolve=>window.finishUpdate=resolve);
+          throw Error('Nie zgadza się suma SHA-256.');
         case 'teams_test':
           if(args.action==='stop')return null;
           if(!window.panel)return {status:'no_panel',windows:1,rows:[]};
@@ -165,6 +175,35 @@ try {
   assert.equal(await el('finalSummary').getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert(await el('record').isEnabled());
+  const checks=()=>page.evaluate(()=>window.calls.filter(c=>c.command==='check_update').length);
+  assert.equal(await checks(),1);
+  assert(await el('updatePanel').isHidden());
+  await el('updates').click();
+  assert.match(await el('updateMessage').textContent(),/aktualną wersję/);
+  assert(await el('installUpdate').isHidden());
+  await page.evaluate(()=>window.release={error:'Brak połączenia.'});
+  await el('checkUpdate').click();
+  await page.getByText('Brak połączenia.').waitFor();
+  await close();
+  await page.evaluate(()=>{window.release={available:'0.6.0'};window.checkLater();});
+  await page.getByText('Pobierz 0.6.0').waitFor();
+  assert.equal(await checks(),3);
+  assert(await el('updatePanel').isHidden());
+  await el('updates').click();
+  assert.equal(await el('currentVersion').textContent(),'Minuta 0.5.1');
+  assert(!await page.evaluate(()=>window.calls.some(c=>c.command==='install_update')));
+  await el('openReleases').click();
+  assert(await page.evaluate(()=>window.calls.some(c=>c.command==='open_releases')));
+  await el('installUpdate').click();
+  await page.waitForFunction(()=>window.finishUpdate);
+  assert(await el('installUpdate').isDisabled());
+  await close();
+  assert(await el('updatePanel').isVisible());
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(c=>c.command==='install_update').map(c=>c.args)),[{version:'0.6.0'}]);
+  await page.evaluate(()=>window.finishUpdate());
+  await page.getByText('Nie zgadza się suma SHA-256.').waitFor();
+  assert(await el('installUpdate').isEnabled());
+  await el('closeUpdate').click();
   const before=await page.evaluate(()=>window.calls.length);
   await el('testTeams').click();
   await page.getByText('Nie widzę panelu transkrypcji').waitFor();
@@ -291,6 +330,11 @@ try {
   }
   await close();
   await el('record').click();
+  await page.waitForFunction(()=>recording);
+  assert(await el('updates').isDisabled());
+  const beforeCheck=await checks();
+  await page.evaluate(()=>window.checkLater());
+  assert.equal(await checks(),beforeCheck);
   assert.deepEqual(await page.evaluate(()=>recentQuestions('[00:01] Ja · Dobra. Kiedy start? Kto decyduje?')),['kiedy start','kto decyduje']);
   assert.match(await el('hintPrompt').inputValue(),/konkretną odpowiedź/);
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('Proponuję'));

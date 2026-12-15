@@ -689,3 +689,14 @@ main { container-type:inline-size }
 #qualityStatus:empty { display:none }
 #speakerForm label:has(input) { margin-top:12px }
 #result .tabs { flex-wrap:wrap }
+#updates { justify-content:flex-start; font-size:13px; padding-block:9px; color:var(--muted) }
+#updates.available,#newVersion { background:var(--soft); color:var(--accent) }
+#updates.available::after { content:""; width:7px; height:7px; margin-left:auto; background:currentColor; border-radius:50% }
+#updatePanel { margin:auto; width:min(440px,92vw); height:fit-content; border:1px solid var(--line); border-radius:18px; padding-bottom:16px }
+#closeUpdate { font-size:22px; width:34px; height:34px; padding:0; color:var(--muted) }
+#currentVersion { font-size:14px; color:var(--muted) }
+#newVersion { padding:4px 10px; font-size:13px; border-radius:12px; font-weight:600 }
+#updateMessage { line-height:1.55; margin:16px 0 }
+#installUpdate { width:100%; margin-bottom:12px }
+#updatePanel .row:last-child { justify-content:space-between; border-top:1px solid var(--line); padding-top:10px }
+#updatePanel .row button { padding:8px 6px; font-size:13px; gap:4px }

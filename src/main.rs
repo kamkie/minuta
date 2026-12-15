@@ -12,6 +12,7 @@ mod quality;
 mod speakers;
 mod store;
 mod teams;
+mod updates;
 mod whisper;
 
 use audio::Recorder;
@@ -866,6 +867,9 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::install_update,
+            updates::open_releases,
             teams_test,
             devices,
             switch_audio,

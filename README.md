@@ -4,7 +4,7 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 
 ## Pierwsze spotkanie
 
-1. Otwórz plik EXE z folderu `dist`. Po aktualizacji zamknij poprzednią wersję. Minuta działa w jednej instancji.
+1. Pobierz EXE z [najnowszego wydania](https://github.com/kamkie/minuta/releases/latest) lub otwórz plik z folderu `dist`. Minuta działa w jednej instancji.
 2. W **Modele i konto** wybierz profil, model transkrypcji i modele analizy. Ikony słońca i księżyca obok ustawień zmieniają motyw.
 3. W **Dźwięk** wybierz mikrofony i wyjścia, na których słychać rozmówców. Przycisk **Zastosuj** przełącza zestaw również w trakcie spotkania. WASAPI przechwytuje wszystkie aplikacje grające na wybranych wyjściach. Domyślne urządzenie wybrane też z nazwy liczy się w miksie raz. Użycie słuchawek ogranicza echo.
 4. W **Języki i słownik** wyszukaj języki po polsku, angielsku lub kodzie. Dodaj nazwy produktów i skróty. Wpisy oddzielaj przecinkami. Początkowa para to polski i angielski.
@@ -13,6 +13,16 @@ Asystent spotkań na Windows x64, napisany w Tauri 2 i Rust. Wyświetla napisy p
 Między podpowiedzią a notatką na żywo znajduje się uchwyt. Przeciągnij go albo użyj strzałek w górę i w dół po wybraniu go klawiszem Tab. Minuta zapamiętuje podział. Dwuklik przywraca 30% wysokości dla podpowiedzi i 70% dla notatki. W niskim oknie oba panele zachowują minimalną wysokość.
 
 Po rozpoczęciu nagrania lista spotkań po lewej się zwija. Po prawej możesz mieć otwarte dwa panele. Ponowne kliknięcie ikony zamyka panel. **Ustawienia** chowają i przywracają zestaw paneli. Jeśli po jego schowaniu klikniesz ikonę narzędzia, otworzy się tylko wybrany panel. Ikona wykresu pokazuje koszty bieżącego lub wybranego spotkania, a **Koszty API** po lewej otwierają zestawienie zbiorcze.
+
+## Aktualizacje
+
+Od wersji 0.5.1 Minuta przy starcie i co 6 godzin sprawdza w tle najnowsze stabilne wydanie na GitHubie. Pomija okresowe sprawdzanie podczas nagrywania i zapisu. Zapytanie zawiera wersję aplikacji. Treść spotkań i klucze API pozostają poza zapytaniem.
+
+Na dole listy spotkań wybierz **Aktualizacje** lub **Pobierz** z numerem nowej wersji. Możesz sprawdzić wydania ręcznie i otworzyć ich opis na GitHubie. Po zakończeniu spotkania wybierz **Aktualizuj i uruchom ponownie**. Restart zamknie niezapisane szkice.
+
+Minuta pobierze EXE i porówna rozmiar oraz sumę SHA-256 z metadanymi pliku na GitHubie. Podmieni uruchomiony plik pod tą samą nazwą, nawet jeśli zawiera ona poprzedni numer wersji. Bieżącą wersję widać w tytule okna. Program zachowa kopię poprzedniego EXE obok aplikacji jako `Minuta-<wersja>-<identyfikator>.bak`. Aby do niej wrócić, zamknij Minutę i zmień rozszerzenie kopii na `.exe`. Zapisane spotkania, ustawienia i folder `whisper` pozostają na miejscu.
+
+Jeśli używasz wersji 0.5.0 lub starszej albo folder aplikacji jest tylko do odczytu, pobierz nowe wydanie ręcznie i uruchom je po zamknięciu poprzedniej wersji.
 
 ## Cicha mowa i rozmowy wielojęzyczne
 
@@ -158,19 +168,20 @@ Dependabot co tydzień sprawdza zależności Cargo, npm i GitHub Actions. [CI](h
 ## Wydanie na GitHubie
 
 1. Ustaw tę samą wersję w `Cargo.toml` i `tauri.conf.json`. Uruchom `cargo check`, aby odświeżyć `Cargo.lock`. Uwzględnij te zmiany w pull requeście.
-2. Po scaleniu oznacz wybrany commit z `main` tagiem `vMAJOR.MINOR.PATCH`. Przykład dla wersji 0.5.0 w aktualnym `origin/main`:
+2. Po scaleniu oznacz wybrany commit z `main` tagiem `vMAJOR.MINOR.PATCH`. Poniższe polecenia pobierają numer wersji z wybranego commita.
 
    ```powershell
    git fetch origin
-   git tag -a v0.5.0 origin/main -m "Minuta 0.5.0"
-   git push origin refs/tags/v0.5.0
+   $commit = git rev-parse origin/main
+   $version = (git show "${commit}:tauri.conf.json" | ConvertFrom-Json).version
+   git tag -a "v$version" $commit -m "Minuta $version" && git push origin "refs/tags/v$version"
    ```
 
-3. CI porówna tag z wersją aplikacji i ponownie wykona kontrole. Po ich pomyślnym zakończeniu opublikuje [wydanie](https://github.com/kamkie/minuta/releases) z automatycznym opisem zmian, plikiem `Minuta-0.5.0.exe` dla Windows x64 i sumą `.sha256`. Opcjonalny Whisper można doinstalować skryptem `./whisper.ps1` po umieszczeniu EXE w `dist`.
+3. CI porówna tag z wersją aplikacji i ponownie wykona kontrole. Po ich pomyślnym zakończeniu opublikuje [wydanie](https://github.com/kamkie/minuta/releases) z automatycznym opisem zmian, plikiem `Minuta-<wersja>.exe` dla Windows x64 i sumą `.sha256`. Opcjonalny Whisper można doinstalować skryptem `./whisper.ps1` po umieszczeniu EXE w `dist`.
 
 Po pobraniu obu plików do jednego katalogu sprawdź sumę w PowerShell. Wynik `True` oznacza zgodność.
 
 ```powershell
-$exe = 'Minuta-0.5.0.exe'
+$exe = 'Minuta-0.5.1.exe'
 (Get-FileHash $exe -Algorithm SHA256).Hash -eq ((Get-Content "$exe.sha256") -split ' ')[0]
 ```

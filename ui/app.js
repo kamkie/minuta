@@ -55,6 +55,7 @@ function controls() {
   for (const id of ['pause','stop','brief','full','quality','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
+  $('updates').disabled = locked || recording;
   for(const id of ['rename','saveTitle','cancelTitle','suggestTitle'])$(id).disabled=locked;
   $('confirmTitle').disabled=locked || !$('saveTitle').value.trim();
   for (const item of $('list').children) item.disabled = locked || recording;
@@ -890,4 +891,5 @@ $('diagnostics').onclose=()=>{
   showTest({status:'starting'});
   invoke('teams_test',{action:'stop',phrase:''}).catch(warn);
 };
+bindUpdates();
 serial(initialize).catch(warn);
