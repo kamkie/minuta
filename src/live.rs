@@ -723,12 +723,12 @@ impl Turns {
 // One detector per source, retained across turns. Use the quietest fifth of
 // the last two seconds as a floor so normal speech cannot raise the old cutoff.
 #[derive(Default)]
-struct Detector {
+pub(crate) struct Detector {
     levels: VecDeque<u16>,
     weak: bool,
 }
 impl Detector {
-    fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
+    pub(crate) fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
         let rms = rms(pcm);
         let mut history: Vec<_> = self.levels.iter().copied().collect();
         let i = history.len() / 5;

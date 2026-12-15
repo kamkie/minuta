@@ -424,18 +424,12 @@ fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<(
                 };
                 cursor = gap.end;
                 let pcm = gap.clip(dir)?;
-                let mut first = None;
-                let mut last = 0;
-                for (i, frame) in pcm.as_chunks::<1200>().0.iter().enumerate() {
-                    if live::rms(frame) > 115.0 {
-                        first.get_or_insert(i as u64 * 50);
-                        last = i as u64 * 50 + 50;
-                        gap.voiced += 50;
-                    }
-                }
-                if gap.voiced >= 1000 {
+                if let Some((first, last, voiced)) = speech_range(&pcm)
+                    && voiced >= 1000
+                {
+                    gap.voiced = voiced;
                     gap.end = gap.start + last;
-                    gap.start += first.unwrap_or(0);
+                    gap.start += first;
                     added.push(gap);
                 }
             }
@@ -445,6 +439,26 @@ fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<(
     sheet.turns.extend(added);
     sheet.turns.sort_by_key(|t| t.start);
     Ok(())
+}
+
+// Steady hum can exceed the normal speech threshold for minutes.
+// Check for changing energy within the voiced frames themselves.
+fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
+    let mut detector = live::Detector::default();
+    let mut first = None;
+    let (mut last, mut voiced) = (0, 0);
+    let (mut low, mut high) = (f64::MAX, 0.0_f64);
+    for (i, frame) in pcm.as_chunks::<1200>().0.iter().enumerate() {
+        if detector.speech(frame, false) {
+            let level = live::rms(frame);
+            low = low.min(level);
+            high = high.max(level);
+            first.get_or_insert(i as u64 * 50);
+            last = i as u64 * 50 + 50;
+            voiced += 50;
+        }
+    }
+    (high >= low * 1.6).then_some((first?, last, voiced))
 }
 
 #[derive(Deserialize)]
@@ -595,7 +609,7 @@ impl Archive {
                 continue;
             }
             let pcm = range.clip(dir)?;
-            if pcm.len() < 3600 {
+            if pcm.len() < 3600 || (turn.line.is_empty() && speech_range(&pcm).is_none()) {
                 continue;
             }
             let mut s = settings.clone();
@@ -699,6 +713,9 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String]) -> bool {
     }
     let old = turn.text().trim_start_matches("[niepotwierdzone] ");
     let words = value.split_whitespace().count();
+    if turn.line.is_empty() && words < 2 {
+        return false;
+    }
     if turn.issue(languages) == Some("krótki wynik") && words <= old.split_whitespace().count() {
         return false;
     }
@@ -782,9 +799,10 @@ mod tests {
             },
         )
         .unwrap();
-        for _ in 0..48000 {
+        for i in 0..48000 {
             wav.write_sample(33i16).unwrap();
-            wav.write_sample(-200i16).unwrap();
+            wav.write_sample(if i < 2400 { -600i16 } else { -200i16 })
+                .unwrap();
         }
         wav.finalize().unwrap();
         let feed = Captions::resume("[00:01] Ja · Test".into(), 65000);
@@ -818,6 +836,8 @@ mod tests {
         .unwrap();
         assert!(a.sheet.render().ends_with("[01:05] Ewa · Odpowiedź"));
         let mut missed = Sheet::default();
+        assert!(speech_range(&vec![200; 24000]).is_none());
+        assert!(!acceptable(&Turn::default(), "Dziękuję.", &a.languages));
         add_gaps(&dir, file, &c, &mut missed).unwrap();
         assert_eq!(missed.turns.len(), 1);
         assert_eq!(missed.turns[0].source, 1);
