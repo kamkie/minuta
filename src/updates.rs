@@ -73,6 +73,7 @@ fn client() -> Result<Client> {
         .user_agent(concat!("Minuta/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|_| NETWORK.into())
 }
@@ -130,7 +131,6 @@ impl Update {
         let url = format!("{RELEASES}/download/v{0}/Minuta-{0}.exe", self.version);
         let mut response = client
             .get(url)
-            .timeout(Duration::from_secs(120))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
