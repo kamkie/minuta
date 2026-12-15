@@ -134,6 +134,7 @@ impl Update {
         let url = format!("{RELEASES}/download/v{0}/Minuta-{0}.exe", self.version);
         let mut response = client
             .get(url)
+            .timeout(Duration::from_secs(600))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
