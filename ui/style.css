@@ -126,7 +126,7 @@ progress { margin:0; min-width:0; flex:1 }
 #answer .noteAction[aria-pressed=true] { background:var(--soft) }
 #liveAnswers,#savedAnswers { min-height:0; overflow:auto; overflow-anchor:none; scrollbar-width:thin; overscroll-behavior:contain }
 #liveAnswers { flex:1 }
-#liveAnswers #answer:empty::before { content:"O co chcesz zapytać? Możesz też wkleić zrzut ekranu."; color:var(--muted) }
+#liveAnswers #answer:empty::before { content:attr(data-empty); color:var(--muted) }
 #qaCount { color:var(--accent); font-size:12px; vertical-align:middle }
 #qaCount:not(:empty) { padding:2px 6px; border-radius:6px; background:var(--soft) }
 #panels #expandQA { padding:6px 9px; font-size:12px }
@@ -700,3 +700,8 @@ main { container-type:inline-size }
 #installUpdate { width:100%; margin-bottom:12px }
 #updatePanel .row:last-child { justify-content:space-between; border-top:1px solid var(--line); padding-top:10px }
 #updatePanel .row button { padding:8px 6px; font-size:13px; gap:4px }
+#uiLanguage { margin-left:auto; padding:6px; border:1px solid var(--line); font-size:12px; letter-spacing:.04em }
+#languagePanel { margin:auto; padding-top:16px; height:fit-content; width:min(400px,90vw); border:1px solid var(--line); border-radius:18px }
+#languagePanel p { line-height:1.55; color:var(--muted) }
+#languagePanel form { display:block; margin:0 }
+#languagePanel h2 { font-size:20px; margin:6px 0 16px }

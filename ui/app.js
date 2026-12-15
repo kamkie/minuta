@@ -1,10 +1,14 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
-const dateFormat = new Intl.DateTimeFormat('pl-PL', {weekday:'long', day:'numeric', month:'long'});
+const dateFormat = new Intl.DateTimeFormat(uiLocale, {weekday:'long', day:'numeric', month:'long'});
 const pad = n => String(n).padStart(2, '0');
 const clock = ms => [Math.floor(ms/3600000), Math.floor(ms/60000)%60, Math.floor(ms/1000)%60].map(pad).join(':');
-const stamp = id => id.slice(6,8)+'.'+id.slice(4,6)+'.'+id.slice(0,4)+' · '+id.slice(8,10)+':'+id.slice(10,12);
+function stamp(id){
+  const date=uiLanguageCode==='pl'?id.slice(6,8)+'.'+id.slice(4,6)+'.'+id.slice(0,4)
+    :id.slice(0,4)+'-'+id.slice(4,6)+'-'+id.slice(6,8);
+  return date+' · '+id.slice(8,10)+':'+id.slice(10,12);
+}
 let active = null, recording = false, paused = false, locked = false;
 let meetings = [], doc = null, interval, polling = false;
 const peaks = Array(92).fill(0);
@@ -18,7 +22,7 @@ function syncMeetings(){
   const visible=(recording?showDuringRecording:showMeetings) && !crowded();
   $('meetings').hidden=!visible;
   $('toggleMeetings').setAttribute('aria-expanded',String(visible));
-  $('toggleMeetings').title=visible?'Zwiń listę spotkań':'Pokaż listę spotkań';
+  $('toggleMeetings').title=visible?localize('Hide meeting list'):localize('Show meeting list');
 }
 $('toggleMeetings').onclick=()=>{
   const visible=$('meetings').hidden;
@@ -37,10 +41,10 @@ function warn(message) {
 }
 window.explainClose = () => {
   if($('updatePanel').open && $('closeUpdate').disabled){
-    $('updateMessage').textContent='Trwa aktualizacja. Minuta uruchomi się ponownie po jej zakończeniu.';
+    $('updateMessage').textContent=localize('Updating Minuta. The app will restart when the update finishes.');
     return;
   }
-  warn(recording ? 'Najpierw zakończ nagranie.' : pending.has('ask')?'Trwa zapisywanie odpowiedzi.':'Poczekaj na zakończenie zapisu spotkania i notatki.');
+  warn(recording ? localize('Stop recording first.') : pending.has('ask')?localize('Saving the answer.'):localize('Wait for the meeting and notes to finish saving.'));
 };
 function action(id, fn) {
   $(id).onclick = async () => {
@@ -62,11 +66,12 @@ function controls() {
   $('new').disabled = locked || recording;
   $('testTeams').disabled = locked || recording;
   $('updates').disabled = locked || recording;
+  $('uiLanguage').disabled = locked || recording || pending.size>0;
   for(const id of ['rename','saveTitle','cancelTitle','suggestTitle'])$(id).disabled=locked;
   $('confirmTitle').disabled=locked || !$('saveTitle').value.trim();
   for (const item of $('list').children) item.disabled = locked || recording;
-  $('pause').textContent = paused ? 'Wznów' : 'Wstrzymaj';
-  $('state').textContent = paused ? 'Wstrzymano' : recording ? 'Nagrywanie' : 'Gotowe do nagrania';
+  $('pause').textContent = paused ? localize('Resume') : localize('Pause');
+  $('state').textContent = paused ? localize('Paused') : recording ? localize('Recording') : localize('Ready to record');
   $('studio').classList.toggle('recording', recording && !paused);
 }
 async function serial(fn) {
@@ -107,7 +112,7 @@ async function refresh() {
   $('list').replaceChildren();
   if (!meetings.length) {
     const p = document.createElement('p');
-    p.textContent = 'Tutaj znajdziesz swoje nagrania i notatki.';
+    p.textContent = localize('Your recordings and notes will appear here.');
     $('list').append(p);
   }
   for (const m of meetings) {
@@ -153,7 +158,7 @@ function editTitle(){
   titleChoices=titleSuggestions(doc);
   $('saveTitle').value=current;
   $('suggestTitle').hidden=!titleChoices.some(s=>s!==current);
-  $('titleStatus').textContent=current===suggestedTitle?'Tytuł z podsumowania':'Spotkanie zapisane';
+  $('titleStatus').textContent=current===suggestedTitle?localize('Title from summary'):localize('Meeting saved');
   $('resultTitle').hidden=true;
   $('titleForm').hidden=false;
   $('confirmTitle').disabled=locked || !current;
@@ -176,7 +181,7 @@ $('saveTitle').onkeydown=e=>{
 $('suggestTitle').onclick=()=>{
   const field=$('saveTitle');
   field.value=titleChoices[(titleChoices.indexOf(field.value)+1)%titleChoices.length];
-  $('titleStatus').textContent='Propozycja z podsumowania';
+  $('titleStatus').textContent=localize('Suggested from summary');
   $('confirmTitle').disabled=false;
   field.select();
 };
@@ -197,10 +202,10 @@ function showResult() {
   const m = meetings.find(m=>m.id===active);
   $('studio').hidden = true; $('result').hidden = false;
   $('date').textContent = stamp(active);
-  $('name').title=$('name').textContent=m?.title || 'Spotkanie';
+  $('name').title=$('name').textContent=m?.title || localize('Meeting');
   $('duration').textContent = clock(m?.duration || 0);
   $('text').className = 'busy';
-  $('text').textContent = 'Kończę zapis spotkania…';
+  $('text').textContent = localize('Finishing the save…');
   for (const [i,item] of Array.from($('list').children).entries()) item.classList.toggle('active', meetings[i]?.id === active);
 }
 function display(data, full=false) {
@@ -208,7 +213,7 @@ function display(data, full=false) {
   $('savedQA').hidden=true;
   $('text').hidden=false;
   $('questionsTab').classList.remove('active');
-  $('questionsTab').textContent='Pytania'+(data.questions?.length?' · '+data.questions.length:'');
+  $('questionsTab').textContent=localize('Questions')+(data.questions?.length?' · '+data.questions.length:'');
   renderBill($('savedCost'),data.costs,meetings.find(m=>m.id===active)?.duration);
   $('brief').classList.toggle('active', !full);
   $('full').classList.toggle('active', full);
@@ -218,7 +223,7 @@ function display(data, full=false) {
   text.replaceChildren();
   if (full) {
     text.className='turns';
-    renderTranscript(text,data.transcript || 'Brak transkrypcji.');
+    renderTranscript(text,data.transcript || localize('No transcript.'));
     return;
   }
   const add = (tag,str) => {
@@ -227,12 +232,12 @@ function display(data, full=false) {
     text.append(element);
   };
   const manual = meetings.find(m=>m.id===active)?.manual;
-  if (manual) { add('h2','Moje notatki'); add('div',manual); }
+  if (manual) { add('h2',localize('My notes')); add('div',manual); }
   appendSummary(text,data.summary);
   displaySelected(line(text,'section',''),data.questions||[]);
-  if (!data.transcript) add('p','Brak transkrypcji. Nagranie znajdziesz w plikach spotkania.');
-  else if (!data.summary) add('p','Brak podsumowania. Otwórz transkrypcję.');
-  else add('p','Podsumowanie AI · Minuta.md');
+  if (!data.transcript) add('p',localize('No transcript. Find the recording in the meeting files.'));
+  else if (!data.summary) add('p',localize('No summary. Open the transcript.'));
+  else add('p',localize('AI summary · Minuta.md'));
 }
 async function fresh() {
   openTopics();
@@ -254,7 +259,7 @@ let revision=0, transcript='', summary='', lastError='', lastQA='', lastHint='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
-const seconds=ms=>(ms/1000).toLocaleString('pl-PL',{maximumFractionDigits:2})+' s';
+const seconds=ms=>(ms/1000).toLocaleString(uiLocale,{maximumFractionDigits:2})+' s';
 const preferences=['autoRepair','account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
 
 const speechKeywords=()=>$('stt').value.startsWith('gemini-')?dict.term.slice(0,1000):dict.term;
@@ -268,12 +273,14 @@ function labels(){
   $('repairSettings').hidden=!$('stt').value.startsWith('gpt-');
   document.body.classList.toggle('showMetrics',isOn('showMetrics'));
   $('toggleMetrics').setAttribute('aria-pressed',String(isOn('showMetrics')));
-  $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:'Wybierz konto',$('questionModel').value||'Wybierz model'].join(' · ');
-  const timing = id=>+$(id).value ? $(id).selectedOptions[0].textContent.replace(/^Co /,'') : 'ręcznie';
+  $('qaModel').textContent=[$('account').value?$('account').selectedOptions[0].textContent:localize('Choose an account'),$('questionModel').value||localize('Choose a model')].join(' · ');
+  const timing = id=>+$(id).value ? $(id).selectedOptions[0].textContent.replace(/^(Co|Every) /,'') : localize('manual');
   $('timing').textContent = timing('hintTime')+' / '+timing('summaryTime');
   controls();
 }
 async function initialize(){
+  await invoke('set_ui_language',{language:uiLanguageCode});
+  $('answer').dataset.empty=localize('What would you like to ask? You can also paste a screenshot.');
   keys=await invoke('accounts');
   $('askPrompt').defaultValue=$('askEditor').defaultValue;
   if(localStorage.getItem('finalSummary')===null){
@@ -288,13 +295,14 @@ async function initialize(){
     const value=localStorage.getItem(id);
     const field=$(id);
     const toggle=field.hasAttribute('aria-pressed');
-    if(value!==null){
+    if(value!==null && !(id.endsWith('Prompt') && isDefaultPrompt(field,value))){
       if(toggle)field.ariaPressed=String(value==='true');
       else field.value=value;
     }
     field.addEventListener(toggle?'click':'input',()=>{
       if(toggle)field.ariaPressed=String(!isOn(id));
-      localStorage.setItem(id,toggle?field.ariaPressed:field.value);
+      if(id.endsWith('Prompt') && field.value===field.defaultValue)localStorage.removeItem(id);
+      else localStorage.setItem(id,toggle?field.ariaPressed:field.value);
       labels();
     });
   }
@@ -353,7 +361,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     echoes.push(...recentQuestions(transcript));
     if(isOn('useQA') && lastQA){
       req.extra.last_qa=lastQA;
-      echoes.push(hintKey(lastQA.split('\n')[0].slice('Pytanie: '.length)));
+      echoes.push(hintKey(lastQA.split('\n')[0].slice(localize('Question: ').length)));
     }
     if(lastHint){
       req.extra={...req.extra,last_hint:Array.from(lastHint).slice(0,480).join('')};
@@ -361,7 +369,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     }
   }
   const box=asking?(retry?.box||beginQuestion(question,image)):$(mode);
-  if(retry)box.textContent='Ponawiam pytanie…';
+  if(retry)box.textContent=localize('Retrying question…');
   const wasEmpty=box.classList.contains('placeholder');
   const previous=Array.from(box.childNodes);
   button.disabled=true;
@@ -412,11 +420,11 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       summary=answer;
       if(suggested_title)suggestedTitle=suggested_title;
     }
-    if(asking && !after)lastQA='Pytanie: '+Array.from(question).slice(0,350).join('')+'\nOdpowiedź: '+Array.from(answer).slice(0,1100).join('');
+    if(asking && !after)lastQA=localize('Question: ')+Array.from(question).slice(0,350).join('')+localize('\nAnswer: ')+Array.from(answer).slice(0,1100).join('');
     if(first===null && mode!=='summary')box.scrollTop=0;
     if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
       box.classList.add('placeholder');
-      box.textContent='Brak nowej podpowiedzi.';
+      box.textContent=localize('No new hint.');
     }else{
       if(mode==='hint')lastHint=answer;
       showAnswer(answer);
@@ -426,7 +434,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     failed.delete(mode);
     try {
       await invoke('record_timing',{id,mode:after?'followup':task,model:req.model,sample:{wait_ms,first_ms,total_ms}});
-    } catch(e){warn('Nie udało się zapisać czasu odpowiedzi. '+e);}
+    } catch(e){warn(localize('Could not save response time. ')+e);}
   }).catch(e=>{
     finished=true;
     if(asking){
@@ -438,19 +446,21 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       box.replaceChildren(...previous);
     }
     failed.add(mode);
-    if (active===id) warn(task==='final'?'Nie udało się przygotować podsumowania końcowego. '+e:String(e)+' Po poprawieniu ustawień ponów ręcznie.');
+    if (active===id) warn(task==='final'?localize('Could not generate the final summary. ')+e:String(e)+localize(' Check your settings, then retry manually.'));
   }).finally(()=>{
     button.classList.remove('busy');
     delete started[mode];
     button.disabled=false;
     pending.delete(mode);
+    $('uiLanguage').disabled=locked||recording||pending.size>0;
   });
   pending.set(mode,work);
+  $('uiLanguage').disabled=true;
   return work;
 }
 function update(mode,force=false){
   if (!recording || locked || !transcript) {
-    if(force) warn('Poczekaj na pierwszą pełną wypowiedź.');
+    if(force) warn(localize('Wait for the first complete turn.'));
     return;
   }
   const now=performance.now(), cadence=Number($(mode+'Time').value);
@@ -459,11 +469,11 @@ function update(mode,force=false){
   const dirty=seen[mode]!==revision;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
-  const label=lastTotal[mode]!=null?(lastTotal[mode]/1000).toFixed(2).replace('.',',')+' s':'—';
+  const label=lastTotal[mode]!=null?(lastTotal[mode]/1000).toLocaleString(uiLocale,{minimumFractionDigits:2,maximumFractionDigits:2})+' s':'—';
   if(stats.textContent!==label)stats.textContent=label;
   const left=Math.ceil((next-time)/1000);
   const remaining=started[mode]!=null?Math.floor((now-started[mode])/1000)+' s…':
-    automatic && left>0?'Za '+(left>=60?Math.floor(left/60)+':'+pad(left%60):left+' s'):'';
+    automatic && left>0?localize('In ')+(left>=60?Math.floor(left/60)+':'+pad(left%60):left+' s'):'';
   if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
   if(!force && (!automatic || time<next)) return;
@@ -487,10 +497,10 @@ async function poll(){
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
     if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
-    const speaker=info.speaker?'Teams · '+info.speaker:(isOn('teams')?'Ja / Rozmówcy':'');
+    const speaker=info.speaker?'Teams · '+info.speaker:(isOn('teams')?localize('Me / Others'):'');
     if($('speaker').textContent!==speaker){
       $('speaker').textContent=speaker;
-      $('speaker').title=info.speaker?'Ostatni mówca widoczny w panelu Teams':'Brak aktywnego panelu transkrypcji Teams';
+      $('speaker').title=info.speaker?localize('Last speaker visible in the Teams panel'):localize('No active Teams transcript panel');
     }
     if(info.suggestions)discover(info.suggestions);
     const scroll=$('scroll');
@@ -501,7 +511,7 @@ async function poll(){
       transcript=info.text;
       renderTranscript($('captions'),transcript);
     }
-    const preview=info.preview || (transcript?'':'Czekam na pierwszą wypowiedź…');
+    const preview=info.preview || (transcript?'':localize('Waiting for the first turn…'));
     const changed=$('preview').turn!==preview;
     if(changed){
       $('preview').turn=preview;
@@ -519,21 +529,21 @@ async function startMeeting(resume=null){
   if(resume && (!old || !doc))return;
   if(resume && (needs() || !selected.length)){
     if(!selected.length)await openAudio();else openPanel('modelsPanel');
-    return warn(needs()||'Wybierz źródło dźwięku.');
+    return warn(needs()||localize('Choose an audio source.'));
   }
   $('picker').close();
   if($('costPanel').open)closePanel($('costPanel'));
   const config=settings();
   if(old)config.context=old.context||'';
-  $('record').textContent='Uruchamianie…';
+  $('record').textContent=localize('Starting…');
   try {
     active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
       pair:isOn('pair')?$('pairName').value.trim():null,teams:isOn('teams'),ids:selected});
-  } finally {$('record').replaceChildren(document.createElement('i'),'Rozpocznij nagrywanie');}
+  } finally {$('record').replaceChildren(document.createElement('i'),localize('Start recording'));}
   recording=true; paused=false; revision=0;
   if(!old && topics.length)await saveTopics();
   showDuringRecording=false;
-  $('liveName').textContent=old?.title||$('title').value.trim()||'Nowe spotkanie';
+  $('liveName').textContent=old?.title||$('title').value.trim()||localize('New meeting');
   $('liveName').title=$('liveName').textContent;
   resetQuestions();
   $('studio').hidden=false;
@@ -554,8 +564,8 @@ async function startMeeting(resume=null){
     $(mode+'Stats').disabled=true;
   }
   $('hint').classList.add('placeholder');
-  $('hint').textContent=+$('hintTime').value?'Po pierwszej wypowiedzi pojawi się tu sugestia.':'Kliknij „Podpowiedz”, aby uzyskać sugestię.';
-  $('summary').textContent='Tutaj zbiorę decyzje, zadania i otwarte pytania.';
+  $('hint').textContent=+$('hintTime').value?localize('A hint will appear here after the first turn.'):localize('Select “Get hint” for a suggestion.');
+  $('summary').textContent=localize('Decisions, tasks and open questions will appear here.');
   for(const id of ['captions','preview','answer']) $(id).textContent='';
   $('question').value='';
   $('speaker').textContent='';
@@ -573,7 +583,7 @@ async function startMeeting(resume=null){
     }
     renderQuestions(doc.questions||[],false);
     const last=doc.questions?.findLast(q=>q.answer);
-    if(last)lastQA='Pytanie: '+last.question.slice(0,350)+'\nOdpowiedź: '+last.answer.slice(0,1100);
+    if(last)lastQA=localize('Question: ')+last.question.slice(0,350)+localize('\nAnswer: ')+last.answer.slice(0,1100);
     requestAnimationFrame(()=>$('scroll').scrollTop=$('scroll').scrollHeight);
   }
   resetDiscovery();
@@ -592,7 +602,7 @@ action('stop',()=>serial(async()=>{
   clearPhoto();
   if($('qaPanel').open)closePanel($('qaPanel'));
   if($('manualPanel').open)closePanel($('manualPanel'));
-  $('stop').textContent='Zapisywanie…';
+  $('stop').textContent=localize('Saving…');
   let failure,check;
   try {
     const result=await invoke('stop',{manual:$('manual').value});
@@ -603,7 +613,7 @@ action('stop',()=>serial(async()=>{
   }
   catch(e){ failure=String(e); }
   recording=paused=false;
-  $('stop').replaceChildren(document.createElement('i'),'Zakończ');
+  $('stop').replaceChildren(document.createElement('i'),localize('Stop'));
   await refresh();
   showResult();
   await Promise.allSettled([...pending.values()]);
@@ -623,7 +633,7 @@ action('stop',()=>serial(async()=>{
   $('answer').replaceChildren();
   if(isOn('analysis') && isOn('finalSummary') && data.transcript.trim() &&
      (revision || data.transcript!==transcript)) {
-    $('text').textContent='Przygotowuję pełną notatkę ze spotkania…';
+    $('text').textContent=localize('Preparing full meeting notes…');
     await request('final');
   }
   data=await invoke('open_meeting',{id:active});
@@ -657,17 +667,17 @@ function sendQuestion(question,image,retry=null){
   if(locked || (!recording && !after) || pending.has('ask'))return;
   if(!isOn('analysis')){
     openPanel('modelsPanel');
-    return warn('Włącz analizę w panelu Modele i konto, aby wysłać pytanie do API.');
+    return warn(localize('Enable analysis in Models and account to send questions to the API.'));
   }
-  if(preparing)return warn('Trwa przygotowanie zdjęcia.');
-  if(!question)return warn('Wpisz pytanie.');
-  if(!after && !transcript && !image)return warn('Poczekaj na pierwszą pełną wypowiedź lub dodaj zdjęcie.');
+  if(preparing)return warn(localize('Preparing the image.'));
+  if(!question)return warn(localize('Enter a question.'));
+  if(!after && !transcript && !image)return warn(localize('Wait for the first complete turn or add an image.'));
   if(after){
     if(doc.questions_error)return warn(doc.questions_error);
-    if(!doc.transcript && !doc.summary && !doc.questions?.some(x=>x.answer) && !image)return warn('Brak treści spotkania. Dodaj zdjęcie do pytania.');
+    if(!doc.transcript && !doc.summary && !doc.questions?.some(x=>x.answer) && !image)return warn(localize('No meeting content. Add an image to your question.'));
     if(!$('account').value || !$('questionModel').value){
       openPanel('modelsPanel');
-      return warn('Wybierz konto i model dla pytań.');
+      return warn(localize('Choose an account and a model for questions.'));
     }
   }
   warn('');
@@ -681,8 +691,8 @@ function sendQuestion(question,image,retry=null){
     showQuestions();
   }).catch(warn);
 }
-const usdFormat=new Intl.NumberFormat('pl-PL',{minimumFractionDigits:4,maximumFractionDigits:6});
-const amount=usd=>usd==null?'brak stawki':usdFormat.format(usd)+' USD';
+const usdFormat=new Intl.NumberFormat(uiLocale,{minimumFractionDigits:4,maximumFractionDigits:6});
+const amount=usd=>usd==null?localize('rate unavailable'):usdFormat.format(usd)+' USD';
 function line(parent,tagName,text){
   const node=document.createElement(tagName);
   node.textContent=text;
@@ -690,7 +700,7 @@ function line(parent,tagName,text){
   return node;
 }
 function hourly(total,ms){
-  return ms>0 && total!=null?(total*3600000/ms).toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:3})+' USD/h':'—';
+  return ms>0 && total!=null?(total*3600000/ms).toLocaleString(uiLocale,{minimumFractionDigits:2,maximumFractionDigits:3})+' USD/h':'—';
 }
 function followupCost(costs){
   return costs.tasks.reduce((sum,t)=>sum+(t.mode==='followup'?t.usd:0),0);
@@ -702,10 +712,10 @@ function billValues(box,costs,ms){
   const liveTotal=Math.max(0,total-followupCost(costs));
   let index=0;
   for(const [name,value] of [
-    [costs.partial_audio?'Część transkrypcji':'Transkrypcja',amount(costs.audio_usd)],
-    ['LLM',unpriced?'brak wyceny':amount(costs.llm_usd)],
-    [partial?'Suma częściowa':'Razem ≈',partial&&!total?'brak wyceny':amount(total)],
-    [partial?'Stawka częściowa':'Średnio',partial&&!liveTotal?'—':hourly(liveTotal,ms)]
+    [costs.partial_audio?localize('Transcript segment'):localize('Transcript'),amount(costs.audio_usd)],
+    ['LLM',unpriced?localize('unpriced'):amount(costs.llm_usd)],
+    [partial?localize('Partial total'):localize('Total ≈'),partial&&!total?localize('unpriced'):amount(total)],
+    [partial?localize('Partial rate'):localize('Average'),partial&&!liveTotal?'—':hourly(liveTotal,ms)]
   ]){
     const item=box.children[index++]||line(box,'span',name+' ');
     if(item.firstChild.data!==name+' ')item.firstChild.data=name+' ';
@@ -736,63 +746,63 @@ function showTiming(row,t){
     const tr=line(table,'tr','');
     values.forEach((value,i)=>line(tr,i===0||heading?'th':'td',value));
   }
-  cells(['','Czekanie','Pierwszy tekst','Całość'],true);
+  cells(['',localize('Wait'),localize('First text'),localize('Total')],true);
   const sample=(name,wait,first,total)=>cells([name,wait==null?'—':seconds(wait),seconds(first),seconds(total)]);
-  sample('Ostatnia',t.last.wait_ms,t.last.first_ms,t.last.total_ms);
-  sample('Średnia',t.auto?t.wait_ms/t.auto:null,t.first_ms/t.count,t.total_ms/t.count);
-  line(row,'small','Pomiary: '+t.count+' · Najdłużej do pierwszego tekstu: '+seconds(t.max_first_ms));
+  sample(localize('Last'),t.last.wait_ms,t.last.first_ms,t.last.total_ms);
+  sample(localize('Average time'),t.auto?t.wait_ms/t.auto:null,t.first_ms/t.count,t.total_ms/t.count);
+  line(row,'small',localize('Samples: ')+t.count+localize(' · Longest time to first text: ')+seconds(t.max_first_ms));
 }
 function showBill(){
   const costs=selectedBill;
   const content=$('costContent');
   const scroll=$('costPanel').scrollTop;
   content.replaceChildren();
-  line(content,'h3','To spotkanie · '+clock(billDuration||0)+' bez pauz');
+  line(content,'h3',localize('This meeting · ')+clock(billDuration||0)+localize(' excluding pauses'));
   billValues(line(content,'div',''),costs,billDuration);
   const later=followupCost(costs);
   const liveLLM=Math.max(0,costs.llm_usd-later);
-  line(content,'p','Transkrypcja · '+hourly(costs.audio_usd,billDuration)+'   |   Analiza · '+hourly(costs.missing&&!liveLLM?null:liveLLM,billDuration));
-  if(later)line(content,'p','Pytania po spotkaniu · '+amount(later)+'. Wliczone w sumę, pominięte w stawce godzinowej.');
-  line(content,'h3','Analiza rozmowy');
-  line(content,'p','Czekanie liczę od pierwszej nowej wypowiedzi w transkrypcji do automatycznego wywołania. Czasy pierwszego tekstu i całej odpowiedzi liczę od wywołania.');
-  if(!costs.tasks.length)line(content,'p','Brak odpowiedzi modelu.');
-  const modes={hint:'Podpowiedzi',summary:'Notatka na żywo',final:'Podsumowanie końcowe',ask:'Pytania na żywo',followup:'Pytania po spotkaniu'};
+  line(content,'p',localize('Transcription · ')+hourly(costs.audio_usd,billDuration)+localize('   |   Analysis · ')+hourly(costs.missing&&!liveLLM?null:liveLLM,billDuration));
+  if(later)line(content,'p',localize('Post-meeting questions · ')+amount(later)+localize('. Included in the total, excluded from the hourly rate.'));
+  line(content,'h3',localize('Meeting analysis'));
+  line(content,'p',localize('Wait time runs from the first new turn to the automatic request. Time to first text and total response time start at the request.'));
+  if(!costs.tasks.length)line(content,'p',localize('No model responses.'));
+  const modes={hint:localize('Hints'),summary:localize('Live notes'),final:localize('Final summary'),ask:localize('Live questions'),followup:localize('Post-meeting questions')};
   for(const task of costs.tasks){
     const row=line(content,'section','');
     row.dataset.mode=task.mode;
     const top=line(row,'div','');top.className='row';
     line(top,'strong',(modes[task.mode]||task.mode)+' × '+task.calls);
-    line(top,'b',task.missing===task.calls?'brak wyceny':amount(task.usd));
+    line(top,'b',task.missing===task.calls?localize('unpriced'):amount(task.usd));
     line(row,'small',task.model+(task.missing===task.calls||task.mode==='followup'?'':' · '+hourly(task.usd,billDuration)));
     showTiming(row,task.timing);
-    line(row,'p','Tokeny wejścia '+task.input+' (w tym z pamięci '+task.cached+') · wyjścia '+task.output+(task.reasoning?' (w tym rozumowanie '+task.reasoning+')':''));
+    line(row,'p',localize('Input tokens ')+task.input+localize(' (including cached ')+task.cached+localize(') · output ')+task.output+(task.reasoning?localize(' (including reasoning ')+task.reasoning+')':''));
   }
-  line(content,'h3','Transkrypcja');
-  line(content,'strong',costs.speech);
-  if(costs.repair_ms)line(content,'p','W tym korekta · gpt-transcribe · '+seconds(costs.repair_ms)+' · '+amount(costs.repair_ms/60000*0.0045));
+  line(content,'h3',localize('Transcript'));
+  line(content,'strong',costs.speech==='Brak wcześniejszych danych'?localize('No earlier data'):costs.speech);
+  if(costs.repair_ms)line(content,'p',localize('Including repair · gpt-transcribe · ')+seconds(costs.repair_ms)+' · '+amount(costs.repair_ms/60000*0.0045));
   if(costs.recognition){
     const {commits,empty,recovered}=costs.recognition;
-    line(content,'p','Rozpoznawanie'+(costs.audio_segments?.length?' · ostatnia część':''));
-    ['Mikrofon','Komputer'].forEach((source,i)=>{
-      if(commits[i])line(content,'small',source+' · wysłane frazy '+commits[i]+' · puste wyniki '+empty[i]+' · zachowane z podglądu '+recovered[i]);
+    line(content,'p',localize('Recognition')+(costs.audio_segments?.length?localize(' · latest segment'):''));
+    [localize('Microphone'),localize('Computer')].forEach((source,i)=>{
+      if(commits[i])line(content,'small',source+localize(' · phrases sent ')+commits[i]+localize(' · empty results ')+empty[i]+localize(' · recovered from preview ')+recovered[i]);
     });
   }
   if(costs.audio_segments?.length){
-    costs.audio_segments.forEach((s,i)=>line(content,'p','Część '+(i+1)+' · '+s.model+' · '+amount(s.usd)+' · Mikrofon '+seconds(s.ms[0])+' · Komputer '+seconds(s.ms[1])));
-  } else if(costs.speech==='whisper')line(content,'p','Przetwarzanie lokalne · 0 USD');
+    costs.audio_segments.forEach((s,i)=>line(content,'p',localize('Segment ')+(i+1)+' · '+s.model+' · '+amount(s.usd)+localize(' · Microphone ')+seconds(s.ms[0])+localize(' · Computer ')+seconds(s.ms[1])));
+  } else if(costs.speech==='whisper')line(content,'p',localize('Local processing · USD 0'));
   else {
     const lanes=line(content,'div','');lanes.className='lanes';
-    ['Mikrofon','Komputer'].forEach((source,i)=>line(line(lanes,'span',source+' · wysłano'),'b',seconds(costs.audio_ms[i])));
-    line(content,'p','Paski pokazują bieżący poziom sygnału. Czas wynika z liczby wysłanych próbek. '+(costs.speech.startsWith('gemini-')?
-      'Gemini otrzymuje także ciszę, więc oba czasy mogą być podobne.':'Minuta pomija dłuższą ciszę, zachowując krótki zapas przed i po dźwięku.'));
+    [localize('Microphone'),localize('Computer')].forEach((source,i)=>line(line(lanes,'span',source+localize(' · sent')),'b',seconds(costs.audio_ms[i])));
+    line(content,'p',localize('Bars show current audio levels. Duration is based on the number of samples sent. ')+(costs.speech.startsWith('gemini-')?
+      localize('Gemini also receives silence, so both times can be similar.'):localize('Minuta skips extended silence and keeps a short buffer before and after speech.')));
   }
-  if(costs.missing)line(content,'p','Brak danych o zużyciu lub stawki dla '+costs.missing+' wywołań. Suma ich nie obejmuje.');
+  if(costs.missing)line(content,'p',localize('No usage or rate data for ')+costs.missing+localize(' requests. They are excluded from the total.'));
   $('costPanel').scrollTop=scroll;
 }
 for(const id of ['liveCost','savedCost','hintStats','summaryStats'])action(id,()=>{
   if(billDetails && !id.endsWith('Stats') && hideIfVisible('costPanel'))return;
   billDetails=true;
-  $('costTitle').textContent='Koszty i czasy odpowiedzi';
+  $('costTitle').textContent=localize('Costs and response times');
   $('periodLabel').hidden=true;
   showBill();
   openPanel('costPanel');
@@ -807,9 +817,9 @@ action('spending',async()=>{
   const history=await invoke('spending');
   const period=$('period');
   billDetails=false;
-  $('costTitle').textContent='Koszty API';
+  $('costTitle').textContent=localize('API costs');
   $('periodLabel').hidden=false;
-  period.replaceChildren(new Option('Wszystkie spotkania',''));
+  period.replaceChildren(new Option(localize('All meetings'),''));
   for(const month of new Set(history.map(m=>m.id.slice(0,6)))){
     period.add(new Option(month.slice(4)+'.'+month.slice(0,4),month));
   }
@@ -826,39 +836,39 @@ action('spending',async()=>{
     }
     const duration=rows.reduce((sum,m)=>sum+(m.costs?m.duration:0),0);
     if(reports.length)billValues(line(box,'div',''),total,duration);
-    line(box,'p','Spotkania z wyceną: '+reports.length+' z '+rows.length+'. Starsze spotkania bez danych pomijam.');
-    if(total.missing)line(box,'p','W sumie pominięto pozycje bez wyceny.');
+    line(box,'p',localize('Priced meetings: ')+reports.length+localize(' of ')+rows.length+localize('. Older meetings without data are excluded.'));
+    if(total.missing)line(box,'p',localize('The total excludes unpriced items.'));
     for(const {title,id,costs,duration} of rows){
       const item=line(box,'section','');
       line(item,'strong',title);
       line(item,'small',stamp(id));
       if(costs)billValues(line(item,'div',''),costs,duration);
-      else line(item,'small','Brak danych o kosztach');
+      else line(item,'small',localize('No cost data'));
     }
   };
   period.onchange();openPanel('costPanel');
 });
 
 const probeStates={
-  starting:['Sprawdzam Teams…',''],
-  no_window:['Brak widocznego okna Teams','Otwórz desktopowy Teams i przywróć okno rozmowy.'],
-  no_call:['Widzę Teams, ale nie widzę rozmowy','Sprawdź, czy widać okno spotkania z przyciskiem opuszczenia rozmowy.'],
-  no_panel:['Nie widzę panelu transkrypcji','W oknie rozmowy wybierz „Pokaż transkrypcję”.'],
-  empty:['Panel widoczny · brak wypowiedzi','Poczekaj na pierwsze słowa w panelu.'],
-  unrecognized:['Panel widoczny · brak przypisania','Nie udało się rozpoznać nazwiska i wypowiedzi. Sprawdź, czy widzisz oba w Teams.'],
-  active:['Panel widoczny · ostatni mówca',''],
-  stale:['Panel widoczny · brak nowych wypowiedzi','Ostatnie wpisy poniżej. Minuta czeka na świeże dane.'],
-  ambiguous:['Kilka otwartych paneli','Zostaw widoczny panel tylko w jednej rozmowie.'],
-  error:['Błąd odczytu UI Automation','Sprawdź, czy okno Teams odpowiada.']
+  starting:[localize('Checking Teams…'),''],
+  no_window:[localize('No visible Teams window'),localize('Open Teams for desktop and restore the meeting window.')],
+  no_call:[localize('Teams is visible, but no meeting was found'),localize('Check that the meeting window and Leave button are visible.')],
+  no_panel:[localize('Transcript panel not found'),localize('Choose “Show transcript” in the meeting window.')],
+  empty:[localize('Panel visible · no speech'),localize('Wait for the first words to appear in the panel.')],
+  unrecognized:[localize('Panel visible · no match'),localize('Could not identify a name and a turn. Check that both are visible in Teams.')],
+  active:[localize('Panel visible · latest speaker'),''],
+  stale:[localize('Panel visible · no new speech'),localize('Latest entries below. Waiting for new data.')],
+  ambiguous:[localize('Multiple panels open'),localize('Leave the transcript visible in just one meeting.')],
+  error:[localize('UI Automation read error'),localize('Check whether Teams is responding.')]
 };
 function showTest(data){
   const {status,rows=[],windows=0,age_ms=0,read_ms=0}=data;
   const [title,note]=probeStates[status]||probeStates.error;
   $('testStatus').textContent=title;
-  $('testWindows').textContent='Widoczne okna · '+windows;
+  $('testWindows').textContent=localize('Visible windows · ')+windows;
   $('testCard').classList.toggle('accent',status==='active');
   $('testName').textContent=status==='active'?rows.at(-1)?.name||'':note;
-  $('testAge').textContent=(rows.length?'Ostatnia zmiana '+Math.floor(age_ms/1000)+' s temu · ':'')+'Odczyt '+Math.floor(read_ms/1000)+' s temu';
+  $('testAge').textContent=(rows.length?localize('Last change ')+Math.floor(age_ms/1000)+localize(' s ago · '):'')+localize('Read ')+Math.floor(read_ms/1000)+localize(' s ago');
   const box=$('testRows');
   box.replaceChildren(...rows.slice().reverse().map(row=>{
     const item=document.createElement('div');
@@ -868,8 +878,8 @@ function showTest(data){
     item.append(name,text);
     return item;
   }));
-  if(!rows.length) box.textContent='Czekam na dane z Teams.';
-  $('testMatch').textContent=!$('testPhrase').value.trim()?'':data.matched?'Dopasowanie · '+data.matched:'Brak pewnego dopasowania · Rozmówcy';
+  if(!rows.length) box.textContent=localize('Waiting for Teams data.');
+  $('testMatch').textContent=!$('testPhrase').value.trim()?'':data.matched?localize('Match · ')+data.matched:localize('No reliable match · Others');
 }
 let probeId=0,probeTimer;
 action('testTeams',async()=>{
@@ -897,5 +907,5 @@ $('diagnostics').onclose=()=>{
   showTest({status:'starting'});
   invoke('teams_test',{action:'stop',phrase:''}).catch(warn);
 };
-bindUpdates();
-serial(initialize).catch(warn);
+bindLanguage();
+serial(initialize).catch(warn).finally(bindUpdates);

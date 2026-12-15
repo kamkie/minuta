@@ -77,17 +77,25 @@ impl Turn {
                 .and_then(|v| v.strip_suffix(".wav"))
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         if !valid || self.source > 1 || self.end <= self.start || self.start < self.offset {
-            return Err("Brak zakresu nagrania.".into());
+            return Err(
+                crate::i18n::tr("Missing recording range.", "Brak zakresu nagrania.").into(),
+            );
         }
         let mut wav = hound::WavReader::open(dir.join(&self.file)).map_err(|e| e.to_string())?;
         let spec = wav.spec();
         let channels = spec.channels as usize;
         if !(1..=2).contains(&channels) || spec.sample_rate != 24000 || spec.bits_per_sample != 16 {
-            return Err("Nieobsługiwany format nagrania.".into());
+            return Err(crate::i18n::tr(
+                "Unsupported recording format.",
+                "Nieobsługiwany format nagrania.",
+            )
+            .into());
         }
         let start = (self.start - self.offset).saturating_mul(24);
         if start >= u64::from(wav.duration()) {
-            return Err("Fragment poza nagraniem.".into());
+            return Err(
+                crate::i18n::tr("Outside the recording.", "Fragment poza nagraniem.").into(),
+            );
         }
         wav.seek(start as u32).map_err(|e| e.to_string())?;
         let samples = (self.end - self.start).min(30000) as usize * 24;
@@ -293,10 +301,17 @@ impl Archive {
         if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
             let mut lines = text.lines();
             for turn in data.sheet.turns.iter_mut().filter(|t| !t.line.is_empty()) {
-                let next = lines.next().ok_or("Zmieniła się liczba wypowiedzi.")?;
+                let next = lines.next().ok_or(crate::i18n::tr(
+                    "The number of turns has changed.",
+                    "Zmieniła się liczba wypowiedzi.",
+                ))?;
                 if turn.line != next {
                     if parse_time(next) != Some(turn.start / 1000 * 1000) {
-                        return Err("Zmieniono czasy transkrypcji.".into());
+                        return Err(crate::i18n::tr(
+                            "Transcript timestamps have changed.",
+                            "Zmieniono czasy transkrypcji.",
+                        )
+                        .into());
                     }
                     turn.manual = true;
                     turn.repaired =
@@ -314,7 +329,11 @@ impl Archive {
                 data.sheet.trailing = text.ends_with('\n');
             }
             if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
-                return Err("Zmieniono układ transkrypcji. Zachowano oryginał.".into());
+                return Err(crate::i18n::tr(
+                    "Transcript structure changed. The original was preserved.",
+                    "Zmieniono układ transkrypcji. Zachowano oryginał.",
+                )
+                .into());
             }
         }
         Ok(data)
@@ -358,11 +377,11 @@ pub fn remember_speaker(dir: &Path, original: &str, index: usize, updated: &str)
         .iter_mut()
         .filter(|t| !t.line.is_empty())
         .nth(index)
-        .ok_or("Brak wypowiedzi.")?;
+        .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
     turn.line = updated
         .lines()
         .nth(index)
-        .ok_or("Brak korekty.")?
+        .ok_or(crate::i18n::tr("No correction.", "Brak korekty."))?
         .to_owned();
     turn.manual = true;
     archive.undo = None;
@@ -379,7 +398,13 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     }
     for ((start, source), (end, voiced)) in spans {
         let line = if c.lines.contains_key(&(start, source)) {
-            lines.next().ok_or("Brak wiersza wypowiedzi.")?.to_owned()
+            lines
+                .next()
+                .ok_or(crate::i18n::tr(
+                    "Missing transcript line.",
+                    "Brak wiersza wypowiedzi.",
+                ))?
+                .to_owned()
         } else {
             String::new()
         };
@@ -402,7 +427,11 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
         add_gaps(dir, file, c, &mut archive.sheet)?;
     }
     if archive.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
-        return Err("Nie udało się dopasować czasów nagrania.".into());
+        return Err(crate::i18n::tr(
+            "Could not align recording timestamps.",
+            "Nie udało się dopasować czasów nagrania.",
+        )
+        .into());
     }
     archive.latest = file.into();
     archive.languages = settings.languages.clone();
@@ -506,7 +535,10 @@ impl Archive {
     pub fn edit(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Undo => {
-                self.sheet = self.undo.take().ok_or("Brak zmian do cofnięcia.")?;
+                self.sheet = self.undo.take().ok_or(crate::i18n::tr(
+                    "Nothing to undo.",
+                    "Brak zmian do cofnięcia.",
+                ))?;
             }
             Action::Channel { name } => {
                 store::validate_speaker(name.trim())?;
@@ -522,14 +554,22 @@ impl Archive {
             Action::Speakers { matches } => {
                 for (id, name) in matches {
                     store::validate_speaker(name.trim())?;
-                    let t = self.sheet.turns.get_mut(id).ok_or("Brak wypowiedzi.")?;
+                    let t = self
+                        .sheet
+                        .turns
+                        .get_mut(id)
+                        .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
                     if t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)") {
                         t.rename(name.trim());
                     }
                 }
             }
             Action::Edit { id, text } => {
-                let t = self.sheet.turns.get_mut(id).ok_or("Brak wypowiedzi.")?;
+                let t = self
+                    .sheet
+                    .turns
+                    .get_mut(id)
+                    .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
                 let text = clean(&text)?;
                 t.line = t.format_line(t.speaker(), &text);
                 t.repaired = true;
@@ -561,7 +601,7 @@ impl Archive {
                 let idx = self.sheet.turns.partition_point(|t| t.start <= start);
                 self.sheet.turns.insert(idx, t);
             }
-            _ => return Err("Nieznana korekta.".into()),
+            _ => return Err(crate::i18n::tr("Unknown correction.", "Nieznana korekta.").into()),
         }
         Ok(())
     }
@@ -653,7 +693,11 @@ impl Archive {
         }
         let path = store::transcript_path(dir)?;
         if store::document(dir)?.transcript != old {
-            return Err("Transkrypcja zmieniła się. Otwórz spotkanie ponownie.".into());
+            return Err(crate::i18n::tr(
+                "The transcript has changed. Reopen the meeting.",
+                "Transkrypcja zmieniła się. Otwórz spotkanie ponownie.",
+            )
+            .into());
         }
         if self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet) {
             self.undo = Some(before.sheet.clone());
@@ -665,24 +709,37 @@ impl Archive {
         let markdown = match fs::read_to_string(&export) {
             Ok(md) => {
                 let lf = if md.contains("\r\n") { "\r\n" } else { "\n" };
-                let section = |body: &str| {
+                let section = |lang: crate::i18n::Language, body: &str| {
                     format!(
-                        "## Transkrypcja{lf}{lf}{}{lf}",
-                        body.replace("\r\n", "\n").replace('\n', lf)
+                        "{}{lf}{lf}{}{lf}",
+                        lang.heading(),
+                        lang.transcript(body)
+                            .replace("\r\n", "\n")
+                            .replace('\n', lf)
                     )
                 };
-                let prefix = if old.is_empty() {
-                    &md
+                let (prefix, lang) = if old.is_empty() {
+                    (md.as_str(), crate::i18n::current())
                 } else {
-                    md.strip_suffix(&section(old))
-                        .ok_or("Zmieniono transkrypcję w Minuta.md. Zachowano obie wersje.")?
+                    use crate::i18n::Language;
+                    let conflict = crate::i18n::tr(
+                        "The transcript in Minuta.md has changed. Both versions have been preserved.",
+                        "Zmieniono transkrypcję w Minuta.md. Zachowano obie wersje.",
+                    );
+                    [Language::English, Language::Polish]
+                        .into_iter()
+                        .find_map(|lang| {
+                            md.strip_suffix(&section(lang, old))
+                                .map(|prefix| (prefix, lang))
+                        })
+                        .ok_or(conflict)?
                 };
                 Some((
                     md.clone(),
                     if new.is_empty() {
                         prefix.to_owned()
                     } else {
-                        format!("{prefix}{}", section(&new))
+                        format!("{prefix}{}", section(lang, &new))
                     },
                 ))
             }
@@ -716,7 +773,7 @@ impl Archive {
 fn clean(text: &str) -> Result<String> {
     let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if value.is_empty() {
-        Err("Wpisz wypowiedź.".into())
+        Err(crate::i18n::tr("Enter the spoken text.", "Wpisz wypowiedź.").into())
     } else {
         Ok(value)
     }

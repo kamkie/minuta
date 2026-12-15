@@ -1,0 +1,94 @@
+# Contributing to Minuta
+
+[Home](README.md) · [User guide](docs/USER_GUIDE.md) · [Continuous integration](https://github.com/kamkie/minuta/actions/workflows/ci.yml)
+
+## Build on Windows
+
+Minuta is a Windows x64 desktop application. The Rust binary embeds the files in [ui/](ui/) through Tauri 2. There is no separate frontend build.
+
+Install Rust stable with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, WebView2, and PowerShell 7. The UI tests also use Node.js and Chromium. CI uses Node.js 24.
+
+```powershell
+git clone https://github.com/kamkie/minuta.git
+Set-Location minuta
+rustup component add clippy rustfmt
+cargo run --locked
+```
+
+Close any running Minuta instance before launching another build. The single-instance plugin focuses the existing window. Rerun Cargo after changing UI assets. [build.rs](build.rs) tracks the UI directory.
+
+To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minuta-<version>.exe`. The script also refreshes `dist/Minuta.exe` when that copy is not running. Use `./prepare.ps1 -WithWhisper` to include the optional local speech runtime and model in `dist/whisper`. [whisper.ps1](whisper.ps1) checks both downloads against pinned SHA-256 values.
+
+## Find the relevant code
+
+| Area | Entry points |
+| --- | --- |
+| App state, recording lifecycle, commands | [main.rs](src/main.rs), [tauri.conf.json](tauri.conf.json) |
+| Capture, mixing, speech providers | [audio.rs](src/audio.rs), [live.rs](src/live.rs), [gemini.rs](src/gemini.rs), [whisper.rs](src/whisper.rs) |
+| Windows integration | [credentials.rs](src/credentials.rs), [teams.rs](src/teams.rs), [speakers.rs](src/speakers.rs) |
+| Transcript review, vocabulary, exports | [quality.rs](src/quality.rs), [discovery.rs](src/discovery.rs), [store.rs](src/store.rs) |
+| Model requests, usage and estimates | [notes.rs](src/notes.rs), [costs.rs](src/costs.rs), [pricing.rs](src/pricing.rs) |
+| Interface and preferences | [index.html](ui/index.html), [app.js](ui/app.js), [preferences.js](ui/preferences.js), [style.css](ui/style.css) |
+| Rendering and interactions | [content.js](ui/content.js), [topics.js](ui/topics.js), [quality.js](ui/quality.js) |
+| Portable updates | [updates.rs](src/updates.rs), [updates.js](ui/updates.js) |
+
+### Localization and archive compatibility
+
+English is the source language. [ui/i18n.js](ui/i18n.js) applies the Polish catalog to the initial markup and accessible labels before meeting content loads. Wrap dynamic interface strings with `localize()` and add a Polish translation. Use `uiLocale` for locale-specific formatting. Keep user text, model output, IDs, and protocol values separate from UI labels.
+
+The webview remembers the interface choice in `uiLanguage` and sends it to the native layer during initialization. [src/i18n.rs](src/i18n.rs) provides `tr` for native messages and `localized_format!` for checked formatting. The interface locale is independent of the speech settings.
+
+The archive directory remains `%LOCALAPPDATA%\io.github.kamkie.minuta\Spotkania`. The raw transcript uses stable speaker tokens such as `Ja` and `Rozmówcy` to match entries in `quality.json`. The UI and English Markdown export present them as **Me** and **Others**. Existing exports can have Polish or English headings. When changing the export, test edits to both formats, including Windows line endings and user-edited sections.
+
+## Test a change
+
+Run the following commands at the repository root in PowerShell 7.
+
+```powershell
+New-Item -ItemType Directory -Force _scratch, target | Out-Null
+cargo fmt --all --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+npm ci
+npx playwright install chromium
+npm test
+```
+
+The Rust suite includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [tests/ui.mjs](tests/ui.mjs) starts a loopback server and supplies simulated Tauri commands to Playwright. It writes screenshots to `target/`. Set `MINUTA_TEST_BROWSER` to a local Chromium executable to use that browser instead.
+
+### Optional checks
+
+| Command | What it exercises |
+| --- | --- |
+| `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |
+| `cargo test --locked --release updates::tests::public_release -- --ignored --nocapture` | Downloads the latest public GitHub EXE and checks its metadata and SHA-256 without installing it. |
+
+Other ignored tests have their own prerequisites, including provider credentials or a local meeting archive. Check the individual test before running it.
+
+## Submit a pull request
+
+Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Cargo and npm both use committed lockfiles.
+
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and release tags. It checks matching Cargo and Tauri versions, formatting and Clippy, runs Rust tests on Windows and Playwright on Linux, and scans Rust, JavaScript, and Actions with CodeQL. The Windows job uploads the EXE and checksum as the `windows-x64` artifact. [Dependabot](.github/dependabot.yml) checks Cargo, npm, and GitHub Actions weekly.
+
+## Publish a release
+
+1. Set the same version in [Cargo.toml](Cargo.toml) and [tauri.conf.json](tauri.conf.json). Run `cargo check` to refresh [Cargo.lock](Cargo.lock). Include all three in the PR.
+2. After merging, select the commit to release. This PowerShell 7 example uses the fetched tip of `main`. Pushing the tag starts publication.
+
+   ```powershell
+   git fetch origin
+   $commit = git rev-parse origin/main
+   $version = (git show "${commit}:tauri.conf.json" | ConvertFrom-Json).version
+   git tag -a "v$version" $commit -m "Minuta $version" && git push origin "refs/tags/v$version"
+   ```
+
+3. Follow the [tag run](https://github.com/kamkie/minuta/actions/workflows/ci.yml). The workflow checks the `vMAJOR.MINOR.PATCH` tag against the app version and verifies that the tag still points to the tested commit. After all checks pass it publishes the built EXE, checksum, and generated release notes on [GitHub Releases](https://github.com/kamkie/minuta/releases).
+4. Download both files to the same folder and check the hash. With `$version` from the previous step, the following expression returns `True` for a match.
+
+   ```powershell
+   $exe = "Minuta-$version.exe"
+   (Get-FileHash $exe -Algorithm SHA256).Hash -eq ((Get-Content "$exe.sha256") -split ' ')[0]
+   ```
+
+The updater looks for a stable release named `v<version>` with a `Minuta-<version>.exe` asset. It checks the asset’s size and the SHA-256 digest returned by GitHub. The separate checksum file supports manual verification.

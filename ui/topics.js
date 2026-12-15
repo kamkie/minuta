@@ -1,6 +1,6 @@
 'use strict';
 
-const topicLabels={open:'Do dopytania',covered:'Omówione',deferred:'Odłożone'};
+const topicLabels={open:localize('Open'),covered:localize('Covered'),deferred:localize('Deferred')};
 let topics=[],topicsError='',savingTopics=Promise.resolve(),sources=[];
 let prepared=null;
 
@@ -14,7 +14,7 @@ function openTopics(data){
   topics=data.topics||[];
   topicsError=data.topics_error||'';
   $('newTopic').value=data.draft||'';
-  $('topicMessage').textContent=topicsError?'Nie udało się odczytać topics.json. '+topicsError:'';
+  $('topicMessage').textContent=topicsError?localize('Could not read topics.json. ')+topicsError:'';
   $('topicForm').hidden=!!topicsError;
   sources=data.sources||[];
   $('sourceMessage').textContent='';
@@ -36,34 +36,34 @@ function saveTopics(){
   savingTopics=savingTopics.then(()=>invoke('save_topics',{id,topics:snapshot})).then(()=>{
     if(active===id)$('topicMessage').textContent='';
   }).catch(e=>{
-    if(active===id)$('topicMessage').textContent='Nie zapisano tematów. '+e;
-    warn('Nie zapisano tematów. '+e);
+    if(active===id)$('topicMessage').textContent=localize('Could not save topics. ')+e;
+    warn(localize('Could not save topics. ')+e);
   });
   return savingTopics;
 }
 
 function renderTopics(){
   const count=topics.filter(t=>t.status==='open').length;
-  $('topicCount').textContent=topics.length?'Do dopytania · '+count+' z '+topics.length:'Tematy spotkania';
-  $('toolTopics').setAttribute('aria-label','Tematy i wymagania'+(count?' · '+count+' do dopytania':''));
+  $('topicCount').textContent=topics.length?localize('Open · ')+count+localize(' of ')+topics.length:localize('Meeting topics');
+  $('toolTopics').setAttribute('aria-label',localize('Topics and requirements')+(count?' · '+count+localize(' open'):''));
   $('topicList').replaceChildren();
   for(const item of topics){
     const section=line($('topicList'),'section',item.title);
     const row=line(section,'div','');
     row.className='row';
     const select=line(row,'select','');
-    select.setAttribute('aria-label','Status · '+item.title);
+    select.setAttribute('aria-label',localize('Status · ')+item.title);
     for(const [key,label] of Object.entries(topicLabels))select.add(new Option(label,key));
     select.className=select.value=item.status;
     select.onchange=()=>{
       topics=topics.map(t=>t===item?{...t,status:select.value}:t);
       saveTopics();
     };
-    const remove=button('Usuń',()=>{
+    const remove=button(localize('Remove'),()=>{
       topics=topics.filter(t=>t!==item);
       saveTopics();
     },'quiet');
-    remove.setAttribute('aria-label','Usuń temat · '+item.title);
+    remove.setAttribute('aria-label',localize('Remove topic · ')+item.title);
     row.append(remove);
   }
 }
@@ -88,9 +88,9 @@ function bindTopics(){
     const errors=[];
     for(const file of files){
       try{
-        if(!/\.(txt|md|csv)$/i.test(file.name))throw Error('Wybierz TXT, MD lub CSV.');
+        if(!/\.(txt|md|csv)$/i.test(file.name))throw Error(localize('Choose TXT, MD or CSV.'));
         const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
-        if(!text.trim() || text.includes('\0'))throw Error('Brak czytelnego tekstu.');
+        if(!text.trim() || text.includes('\0'))throw Error(localize('No readable text.'));
         if(target!==sources)return;
         const rows=text.split(/\r\n?|\n/).flatMap((line,i)=>
           (line.trim().match(/.{1,600}/gu)||[]).map(part=>({
@@ -112,7 +112,7 @@ function renderSources(){
     const row=line($('careerSources'),'div','');
     row.className='row';
     line(row,'span',source.name);
-    row.append(button('Odłącz',()=>{
+    row.append(button(localize('Detach'),()=>{
       sources.splice(sources.indexOf(source),1);
       renderSources();
     },'quiet'));

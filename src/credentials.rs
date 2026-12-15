@@ -8,7 +8,7 @@ fn target(provider: &str, account: &str) -> Result<Vec<u16>> {
     if !matches!(provider, "openai" | "gemini" | "claude")
         || !matches!(account, "personal" | "work")
     {
-        return Err("Nieznany profil API.".into());
+        return Err(crate::i18n::tr("Unknown API profile.", "Nieznany profil API.").into());
     }
     Ok(format!("Minuta/{provider}/{account}\0")
         .encode_utf16()
@@ -24,10 +24,17 @@ pub fn load(provider: &str, account: &str) -> Result<Option<String>> {
             return if e.code() == ERROR_NOT_FOUND.to_hresult() {
                 Ok(None)
             } else {
-                Err("Nie udało się odczytać klucza z Windows.".into())
+                Err(crate::i18n::tr(
+                    "Could not read the key from Windows.",
+                    "Nie udało się odczytać klucza z Windows.",
+                )
+                .into())
             };
         }
-        let cred = ptr.as_ref().ok_or("Windows nie zwrócił danych klucza.")?;
+        let cred = ptr.as_ref().ok_or(crate::i18n::tr(
+            "Windows returned no credential data.",
+            "Windows nie zwrócił danych klucza.",
+        ))?;
         let key = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
             None
         } else {
@@ -47,7 +54,7 @@ pub fn save_key(provider: String, account: String, value: String) -> Result<()> 
     let mut name = target(&provider, &account)?;
     let mut blob = value.trim().as_bytes().to_vec();
     if blob.is_empty() || blob.len() > 2560 || !blob.iter().all(u8::is_ascii_graphic) {
-        return Err("Niepoprawny format klucza.".into());
+        return Err(crate::i18n::tr("Invalid key format.", "Niepoprawny format klucza.").into());
     }
     let mut user: Vec<u16> = account.encode_utf16().chain([0]).collect();
     let cred = CREDENTIALW {
@@ -60,9 +67,18 @@ pub fn save_key(provider: String, account: String, value: String) -> Result<()> 
         ..Default::default()
     };
     // All buffers outlive this synchronous call.
-    unsafe { CredWriteW(&cred, 0) }.map_err(|_| "Windows nie zapisał klucza.")?;
+    unsafe { CredWriteW(&cred, 0) }.map_err(|_| {
+        crate::i18n::tr(
+            "Windows could not save the key.",
+            "Windows nie zapisał klucza.",
+        )
+    })?;
     if load(&provider, &account)?.as_deref() != Some(value.trim()) {
-        return Err("Nie potwierdzono zapisu klucza.".into());
+        return Err(crate::i18n::tr(
+            "Could not verify the saved key.",
+            "Nie potwierdzono zapisu klucza.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -70,8 +86,13 @@ pub fn save_key(provider: String, account: String, value: String) -> Result<()> 
 #[tauri::command]
 pub fn forget_key(provider: String, account: String) -> Result<()> {
     let name = target(&provider, &account)?;
-    unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) }
-        .map_err(|_| "Nie udało się usunąć klucza z Windows.".into())
+    unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) }.map_err(|_| {
+        crate::i18n::tr(
+            "Could not remove the key from Windows.",
+            "Nie udało się usunąć klucza z Windows.",
+        )
+        .into()
+    })
 }
 
 #[cfg(test)]

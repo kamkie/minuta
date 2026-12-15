@@ -45,10 +45,14 @@ fn physical(host: &cpal::Host) -> HashMap<String, cpal::Device> {
 
 pub fn devices() -> Vec<(String, String, bool)> {
     let mut list = vec![
-        ("default-mic".into(), "Domyślny mikrofon".into(), true),
+        (
+            "default-mic".into(),
+            crate::i18n::tr("Default microphone", "Domyślny mikrofon").into(),
+            true,
+        ),
         (
             "default-output".into(),
-            "Domyślne wyjście dźwięku".into(),
+            crate::i18n::tr("Default audio output", "Domyślne wyjście dźwięku").into(),
             false,
         ),
     ];
@@ -66,16 +70,20 @@ pub fn devices() -> Vec<(String, String, bool)> {
 
 fn resolve(ids: Vec<String>, defaults: [Option<String>; 2]) -> Result<HashSet<String>, String> {
     if ids.is_empty() {
-        return Err("Wybierz źródło dźwięku.".into());
+        return Err(crate::i18n::tr("Choose an audio source.", "Wybierz źródło dźwięku.").into());
     }
     ids.into_iter()
         .map(|id| match id.as_str() {
-            "default-mic" => defaults[0]
-                .clone()
-                .ok_or_else(|| "Brak domyślnego mikrofonu.".into()),
-            "default-output" => defaults[1]
-                .clone()
-                .ok_or_else(|| "Brak domyślnego wyjścia dźwięku.".into()),
+            "default-mic" => defaults[0].clone().ok_or_else(|| {
+                crate::i18n::tr("No default microphone.", "Brak domyślnego mikrofonu.").into()
+            }),
+            "default-output" => defaults[1].clone().ok_or_else(|| {
+                crate::i18n::tr(
+                    "No default audio output.",
+                    "Brak domyślnego wyjścia dźwięku.",
+                )
+                .into()
+            }),
             _ => Ok(id),
         })
         .collect()
@@ -94,7 +102,10 @@ impl Capture {
     fn open(device: &cpal::Device, key: usize, mix: Shared) -> Result<Self, String> {
         // An input stream on a WASAPI render endpoint enables loopback.
         let index = usize::from(!device.supports_input());
-        let label = ["Mikrofon", "Dźwięk systemu"][index];
+        let label = [
+            crate::i18n::tr("Microphone", "Mikrofon"),
+            crate::i18n::tr("System audio", "Dźwięk systemu"),
+        ][index];
         let error = DeviceError::default();
         let explain = |e| format!("{label}: {e}");
         let config = if index == 0 {
@@ -111,7 +122,13 @@ impl Capture {
             SampleFormat::I64 => input::<i64>,
             SampleFormat::F32 => input::<f32>,
             SampleFormat::F64 => input::<f64>,
-            _ => return Err(format!("{label}: nieobsługiwany format dźwięku.")),
+            _ => {
+                return Err(localized_format!(
+                    crate::i18n::current(),
+                    "{label}: unsupported audio format.",
+                    "{label}: nieobsługiwany format dźwięku."
+                ));
+            }
         };
         let stream =
             open(device, config.into(), key, label, mix, error.clone()).map_err(explain)?;
@@ -142,8 +159,13 @@ impl Recorder {
             writer: None,
         };
         recorder.select(ids)?;
-        let file =
-            File::create_new(path).map_err(|e| format!("Nie można utworzyć nagrania: {e}"))?;
+        let file = File::create_new(path).map_err(|e| {
+            localized_format!(
+                crate::i18n::current(),
+                "Could not create the recording: {e}",
+                "Nie można utworzyć nagrania: {e}"
+            )
+        })?;
         let wav = hound::WavWriter::new(BufWriter::new(file), SPEC).map_err(write_error)?;
         let state = recorder.mix.clone();
         let writer = thread::Builder::new()
@@ -154,7 +176,13 @@ impl Recorder {
                     message
                 })
             })
-            .map_err(|e| format!("Nie można rozpocząć zapisu: {e}"))?;
+            .map_err(|e| {
+                localized_format!(
+                    crate::i18n::current(),
+                    "Could not start writing the recording: {e}",
+                    "Nie można rozpocząć zapisu: {e}"
+                )
+            })?;
         recorder.writer = Some(writer);
         recorder.pause(false);
         Ok(recorder)
@@ -167,7 +195,11 @@ impl Recorder {
         let wanted = resolve(ids, defaults)?;
         let available = physical(&host);
         if !wanted.iter().all(|id| available.contains_key(id)) {
-            return Err("Nie znaleziono wybranego urządzenia audio.".into());
+            return Err(crate::i18n::tr(
+                "The selected audio device was not found.",
+                "Nie znaleziono wybranego urządzenia audio.",
+            )
+            .into());
         }
 
         // Staged streams are inaudible until their keys enter the mixer together.
@@ -236,9 +268,9 @@ impl Recorder {
             self.pause(true);
             self.mix.lock().unwrap().done = true;
             self.streams.clear();
-            writer
-                .join()
-                .map_err(|_| "Przerwano zapis nagrania.".to_string())??;
+            writer.join().map_err(|_| {
+                crate::i18n::tr("Recording interrupted.", "Przerwano zapis nagrania.").to_string()
+            })??;
         }
         Ok(())
     }
@@ -402,7 +434,13 @@ impl Mix {
             return;
         }
         if end - self.written > RATE as usize * 5 {
-            self.error = Some("Zapis nagrania nie nadąża za dźwiękiem.".into());
+            self.error = Some(
+                crate::i18n::tr(
+                    "Writing the recording cannot keep up with the audio.",
+                    "Zapis nagrania nie nadąża za dźwiękiem.",
+                )
+                .into(),
+            );
             return;
         }
         self.pending
@@ -462,7 +500,11 @@ fn transmit(
 }
 
 fn write_error(e: hound::Error) -> String {
-    format!("Błąd zapisu nagrania: {e}")
+    localized_format!(
+        crate::i18n::current(),
+        "Could not write the recording: {e}",
+        "Błąd zapisu nagrania: {e}"
+    )
 }
 
 fn save(
@@ -486,7 +528,11 @@ fn save(
         }
         if !transmit(&tx, enabled, first, &samples) {
             mix.lock().unwrap().error.get_or_insert_with(|| {
-                "Pominięto część dźwięku w transkrypcji. Nagranie WAV jest nadal zapisywane.".into()
+                crate::i18n::tr(
+                    "Some audio was skipped in the transcript. WAV recording continues.",
+                    "Pominięto część dźwięku w transkrypcji. Nagranie WAV jest nadal zapisywane.",
+                )
+                .into()
             });
         }
         checkpoint += samples.len();

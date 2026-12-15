@@ -52,12 +52,12 @@ pub fn provider_key(provider: &str, account: &str) -> Result<String> {
         "gemini" => "GEMINI_API_KEY",
         "claude" => "ANTHROPIC_API_KEY",
         "openai" => "OPENAI_API_KEY",
-        _ => return Err("Nieznany dostawca.".into()),
+        _ => return Err(crate::i18n::tr("Unknown provider.", "Nieznany dostawca.").into()),
     };
     let suffix = match account {
         "personal" => "PERSONAL",
         "work" => "WORK",
-        _ => return Err("Wybierz konto API.".into()),
+        _ => return Err(crate::i18n::tr("Select an API account.", "Wybierz konto API.").into()),
     };
     let name = format!("{prefix}_{suffix}");
     if let Some(value) = crate::credentials::load(provider, account)? {
@@ -72,18 +72,30 @@ pub fn provider_key(provider: &str, account: &str) -> Result<String> {
                 None
             }
         })
-        .ok_or_else(|| format!("Brak zmiennej {name} w Windows."))
+        .ok_or_else(|| {
+            localized_format!(
+                crate::i18n::current(),
+                "The Windows environment variable {name} is missing.",
+                "Brak zmiennej {name} w Windows."
+            )
+        })
 }
 
 fn session(s: &Settings) -> Result<Value> {
     if !matches!(s.model.as_str(), "gpt-live-transcribe" | "gpt-transcribe") {
-        return Err("Nieobsługiwany model mowy.".into());
+        return Err(
+            crate::i18n::tr("Unsupported speech model.", "Nieobsługiwany model mowy.").into(),
+        );
     }
     if s.keywords
         .iter()
         .any(|k| k.contains(['<', '>', '\r', '\n']))
     {
-        return Err("Usuń nawiasy ostre i znaki nowej linii ze słownika.".into());
+        return Err(crate::i18n::tr(
+            "Remove angle brackets and line breaks from the vocabulary.",
+            "Usuń nawiasy ostre i znaki nowej linii ze słownika.",
+        )
+        .into());
     }
     let mut t = json!({"model":s.model});
     if s.model == "gpt-live-transcribe" {
@@ -179,8 +191,18 @@ async fn send(ws: &mut Socket, v: Value) -> LaneResult<()> {
         ws.send(Message::Text(v.to_string().into())),
     )
     .await
-    .map_err(|_| LaneError::transient("Przekroczono czas wysyłania audio."))?
-    .map_err(|_| LaneError::transient("Utracono połączenie z OpenAI."))
+    .map_err(|_| {
+        LaneError::transient(crate::i18n::tr(
+            "Audio upload timed out.",
+            "Przekroczono czas wysyłania audio.",
+        ))
+    })?
+    .map_err(|_| {
+        LaneError::transient(crate::i18n::tr(
+            "Lost the connection to OpenAI.",
+            "Utracono połączenie z OpenAI.",
+        ))
+    })
 }
 async fn connect(s: &Settings) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
@@ -189,10 +211,12 @@ async fn connect(s: &Settings) -> LaneResult<Socket> {
     let config = session(s)?;
     let mut req = ENDPOINT
         .into_client_request()
-        .map_err(|_| "Błąd adresu API.")?;
+        .map_err(|_| crate::i18n::tr("Invalid API address.", "Błąd adresu API."))?;
     let mut auth = format!("Bearer {}", key(&s.account)?.trim())
         .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-        .map_err(|_| "Błędny format klucza OpenAI.")?;
+        .map_err(|_| {
+            crate::i18n::tr("Invalid OpenAI key format.", "Błędny format klucza OpenAI.")
+        })?;
     auth.set_sensitive(true);
     req.headers_mut().insert("Authorization", auth);
     let handshake = async {
@@ -201,12 +225,17 @@ async fn connect(s: &Settings) -> LaneResult<Socket> {
                 r.status().as_u16(),
                 format!("OpenAI Realtime • HTTP {}", r.status()),
             ),
-            _ => LaneError::transient("Nie udało się połączyć z OpenAI Realtime."),
+            _ => LaneError::transient(crate::i18n::tr(
+                "Could not connect to OpenAI Realtime.",
+                "Nie udało się połączyć z OpenAI Realtime.",
+            )),
         })?;
         send(&mut ws, config).await?;
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(t) = msg {
-                let v: Value = serde_json::from_str(&t).map_err(|_| "Błędna odpowiedź OpenAI.")?;
+                let v: Value = serde_json::from_str(&t).map_err(|_| {
+                    crate::i18n::tr("Invalid response from OpenAI.", "Błędna odpowiedź OpenAI.")
+                })?;
                 match v["type"].as_str() {
                     Some("session.updated" | "transcription_session.updated") => return Ok(ws),
                     Some("error") => return Err(api_error(&v)),
@@ -214,11 +243,19 @@ async fn connect(s: &Settings) -> LaneResult<Socket> {
                 }
             }
         }
-        Err(LaneError::transient("OpenAI zamknęło sesję."))
+        Err(LaneError::transient(crate::i18n::tr(
+            "OpenAI closed the session.",
+            "OpenAI zamknęło sesję.",
+        )))
     };
     timeout(Duration::from_secs(15), handshake)
         .await
-        .map_err(|_| LaneError::transient("OpenAI nie odpowiada."))?
+        .map_err(|_| {
+            LaneError::transient(crate::i18n::tr(
+                "OpenAI is not responding.",
+                "OpenAI nie odpowiada.",
+            ))
+        })?
 }
 
 pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
@@ -503,7 +540,10 @@ impl Captions {
                     row += text.split('\n').count();
                     found
                 })
-                .ok_or("Wypowiedź uległa zmianie.")?;
+                .ok_or(crate::i18n::tr(
+                    "The turn has changed.",
+                    "Wypowiedź uległa zmianie.",
+                ))?;
             self.corrections.insert(ms, name.to_owned());
             self.tentative.remove(&ms);
             // Invalidate dependent guesses even for an old turn or a closed panel.
@@ -528,7 +568,13 @@ impl Captions {
         self.write_error = crate::store::transcript_path(dir)
             .and_then(|path| crate::store::replace(&path, self.transcript()))
             .err()
-            .map(|e| format!("Nie zapisano transkrypcji. Ponowię zapis. {e}"));
+            .map(|e| {
+                localized_format!(
+                    crate::i18n::current(),
+                    "Could not save the transcript. Retrying. {e}",
+                    "Nie zapisano transkrypcji. Ponowię zapis. {e}"
+                )
+            });
     }
 
     pub fn warning(&self) -> Option<String> {
@@ -619,8 +665,16 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
     }
     let text = feed.lock().unwrap().transcript();
     Some(match crate::store::recover_transcript(dir, &text) {
-        Ok(name) => format!("Plik transkrypcji był zablokowany. Zapisano pełny tekst w {name}."),
-        Err(e) => format!("Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"),
+        Ok(name) => localized_format!(
+            crate::i18n::current(),
+            "The transcript was locked. The full text was saved to {name}.",
+            "Plik transkrypcji był zablokowany. Zapisano pełny tekst w {name}."
+        ),
+        Err(e) => localized_format!(
+            crate::i18n::current(),
+            "Could not save the full transcript or a backup. {e}",
+            "Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"
+        ),
     })
 }
 
@@ -928,18 +982,18 @@ async fn stream(
             _=heartbeat.tick()=>{
                 if last_response.elapsed()>Duration::from_secs(50)
                     || !matches!(timeout(Duration::from_secs(5),ws.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){
-                    return Err(LaneError::transient("Utracono połączenie z OpenAI."))
+                    return Err(LaneError::transient(crate::i18n::tr("Lost the connection to OpenAI.", "Utracono połączenie z OpenAI.")))
                 }
             }
             msg=ws.next()=>{
                 last_response=Instant::now();
                 match msg{
                     Some(Ok(Message::Text(text)))=>{
-                        let v:Value=serde_json::from_str(&text).map_err(|_|"Uszkodzony komunikat Realtime.")?;
+                        let v:Value=serde_json::from_str(&text).map_err(|_|crate::i18n::tr("Invalid Realtime message.", "Uszkodzony komunikat Realtime."))?;
                         let mut c=feed.lock().unwrap();
                         if updating && v["type"]=="error"{
                             updating=false;
-                            c.error=Some(format!("Nie zastosowano zmian języka lub słownika. {}",code(&v)));
+                            c.error=Some(localized_format!(crate::i18n::current(), "Could not apply language or vocabulary changes. {}", "Nie zastosowano zmian języka lub słownika. {}",code(&v)));
                             continue
                         }
                         if v["type"]=="session.updated" || v["type"]=="transcription_session.updated"{updating=false;}
@@ -947,7 +1001,7 @@ async fn stream(
                             c.checkpoint(dir);
                         }
                     }
-                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err(LaneError::transient("Rozłączono sesję transkrypcji.")),
+                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err(LaneError::transient(crate::i18n::tr("Transcription session disconnected.", "Rozłączono sesję transkrypcji."))),
                     _=>{}
                 }
             }
@@ -1056,8 +1110,13 @@ pub async fn run(
                             };
                             final_attempt = packets.is_closed();
                             ws = next;
-                            f.lock().unwrap().error =
-                                Some("Połączono ponownie. W zapisie może być przerwa.".into());
+                            f.lock().unwrap().error = Some(
+                                crate::i18n::tr(
+                                    "Reconnected. The transcript may have a gap.",
+                                    "Połączono ponownie. W zapisie może być przerwa.",
+                                )
+                                .into(),
+                            );
                         }
                     } else if let Err(e) =
                         crate::whisper::stream(i, &mut packets, &f, &dir, s).await
@@ -1085,8 +1144,13 @@ pub async fn run(
                     if let Some(tx) = &senders[p.source]
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
-                        feed.lock().unwrap().error =
-                            Some("Sieć nie nadąża. W transkrypcji może być luka.".into());
+                        feed.lock().unwrap().error = Some(
+                            crate::i18n::tr(
+                                "Slow connection. The transcript may have a gap.",
+                                "Sieć nie nadąża. W transkrypcji może być luka.",
+                            )
+                            .into(),
+                        );
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1100,14 +1164,22 @@ pub async fn run(
     if timeout(Duration::from_secs(if offline { 60 } else { 15 }), async {
         while let Some(result) = jobs.join_next().await {
             if result.is_err() {
-                feed.lock().unwrap().error = Some("Przerwano transkrypcję.".into());
+                feed.lock().unwrap().error = Some(
+                    crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.").into(),
+                );
             }
         }
     })
     .await
     .is_err()
     {
-        feed.lock().unwrap().error = Some("Nie otrzymano końcówki transkrypcji.".into());
+        feed.lock().unwrap().error = Some(
+            crate::i18n::tr(
+                "The end of the transcript was not received.",
+                "Nie otrzymano końcówki transkrypcji.",
+            )
+            .into(),
+        );
     }
 }
 
@@ -1115,7 +1187,13 @@ pub async fn replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> Result<
     let mut ws = connect(settings).await.map_err(|e| e.message)?;
     timeout(Duration::from_secs(30), replay_clip(&mut ws, pcm, sent))
         .await
-        .map_err(|_| "Upłynął czas oczekiwania na korektę.".to_owned())?
+        .map_err(|_| {
+            crate::i18n::tr(
+                "Transcript repair timed out.",
+                "Upłynął czas oczekiwania na korektę.",
+            )
+            .to_owned()
+        })?
         .map_err(|e| e.message)
 }
 
@@ -1130,7 +1208,9 @@ async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult
     send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
     while let Some(Ok(msg)) = ws.next().await {
         if let Message::Text(t) = msg {
-            let v: Value = serde_json::from_str(&t).map_err(|_| "Błędna odpowiedź OpenAI.")?;
+            let v: Value = serde_json::from_str(&t).map_err(|_| {
+                crate::i18n::tr("Invalid response from OpenAI.", "Błędna odpowiedź OpenAI.")
+            })?;
             match v["type"].as_str() {
                 Some("conversation.item.input_audio_transcription.completed") => {
                     return Ok(v["transcript"].as_str().unwrap_or_default().trim().into());
@@ -1142,5 +1222,9 @@ async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult
             }
         }
     }
-    Err("Przerwano korektę transkrypcji.".into())
+    Err(crate::i18n::tr(
+        "Transcript repair interrupted.",
+        "Przerwano korektę transkrypcji.",
+    )
+    .into())
 }

@@ -7,11 +7,11 @@ let keys={},devices=[], selected=[], activeSuggestions=[], lastAdded=[];
 const ignored=new Set();
 const dict={language:[],term:[]};
 const vocabularyKeys=new Set();
-const termOrder=new Intl.Collator('pl',{numeric:true,sensitivity:'base'});
+const termOrder=new Intl.Collator(uiLocale,{numeric:true,sensitivity:'base'});
 const languageCodes='pl en de fr es it uk cs sk nl pt da sv no fi ru zh ja ko ar he hi tr bg hr sr sl hu ro el et lv lt id vi th af am az be bn bs ca cy eu fa ga gl gu hy is ka kk km kn lo mk ml mn mr ms mt my ne pa ps si sq sw ta te ur uz yue zh-cn zh-tw zh-hk'.split(' ');
 const polish=new Intl.DisplayNames(['pl'],{type:'language',fallback:'none'});
 const english=new Intl.DisplayNames(['en'],{type:'language',fallback:'none'});
-function label(code,locale=polish){
+function label(code,locale=uiLanguageCode==='pl'?polish:english){
   try {return locale.of(code)||code;} catch {return code;}
 }
 const normalize=s=>s.toLowerCase().replaceAll('ł','l').normalize('NFD').replace(/\p{M}/gu,'');
@@ -69,9 +69,9 @@ function divider(above,below){
   bar.className='divider';
   bar.tabIndex=0;
   bar.setAttribute('role','separator');
-  bar.setAttribute('aria-label','Podział wysokości paneli');
+  bar.setAttribute('aria-label',localize('Resize panels'));
   bar.setAttribute('aria-controls',above.id+' '+below.id);
-  bar.title='Przeciągnij, aby zmienić wysokość. Dwuklik wyrównuje panele.';
+  bar.title=localize('Drag to resize. Double-click to make both panels equal.');
   // Split only the space remaining above each panel's minimum height.
   const weight=p=>Number(p.style.getPropertyValue('--weight'))||100;
   const ratio=()=>weight(above)/(weight(above)+weight(below));
@@ -132,7 +132,7 @@ function bindLiveDivider(){
     bar.ariaValueMin=String(Math.round(min));
     bar.ariaValueMax=String(Math.round(max));
     bar.ariaValueNow=String(Math.round(value));
-    bar.ariaValueText='Podpowiedź '+Math.round(value)+'%, notatka '+Math.round(100-value)+'%';
+    bar.ariaValueText=localize('Hint ')+Math.round(value)+localize('%, notes ')+Math.round(100-value)+'%';
   }
   function set(value){
     share=value;
@@ -179,7 +179,7 @@ function bindPanels(){
     syncMeetings();
     $('settings').setAttribute('aria-expanded',String(!dock.hidden && settingsVisible()));
     const questions=!dock.hidden && $('qaPanel').open;
-    $('historyQA').title=questions?'Schowaj pytania':'Napisz pytanie';
+    $('historyQA').title=questions?localize('Hide questions'):localize('Ask a question');
     $('historyQA').setAttribute('aria-label',$('historyQA').title);
     $('historyQA').querySelector('span').textContent=$('historyQA').title;
     const pair=questions && !!panels.querySelector('dialog[open]:not(#qaPanel,#picker)');
@@ -294,7 +294,7 @@ function bindPanels(){
     save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
-    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open)return;
+    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open||$('languagePanel').open)return;
     if(dock.hidden)return;
     const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
     e.preventDefault();
@@ -315,13 +315,13 @@ function keyForms(){
     const state=keys[profile]?.[i]||'';
     const box=document.createElement('form');
     const heading=document.createElement('strong');
-    heading.textContent=names[p]+' · '+(state||'brak klucza');
+    heading.textContent=names[p]+' · '+(state||localize('no key'));
     const field=document.createElement('input');
     field.type='password'; field.autocomplete='new-password';
-    field.placeholder='Wklej klucz '+names[p];
+    field.placeholder=localize('Paste key for ')+names[p];
     field.title=keyNames[i]+'_'+profile.toUpperCase();
-    field.setAttribute('aria-label','Klucz '+names[p]);
-    const submit=button('Zapisz',null);submit.type='submit';
+    field.setAttribute('aria-label',localize('Key for ')+names[p]);
+    const submit=button(localize('Save'),null);submit.type='submit';
     const change=async cmd=>{
       const value=field.value.trim();
       field.value='';
@@ -329,13 +329,13 @@ function keyForms(){
         await invoke(cmd,{account:profile,provider:p,...(cmd==='save_key'?{value}:{})});
         keys=await invoke('accounts');
         invalidateCatalog(profile,p);
-        $('keyMessage').textContent=cmd==='save_key'?'Zapisano w Windows.':'Usunięto zapisany klucz.';
+        $('keyMessage').textContent=cmd==='save_key'?localize('Saved in Windows.'):localize('Saved key removed.');
         keyForms();labels();
       }catch(e){$('keyMessage').textContent=String(e);}
     };
     box.onsubmit=e=>{e.preventDefault();if(field.value.trim())change('save_key');};
     box.append(heading,field,submit);
-    if(state==='Windows') box.append(button('Usuń',()=>change('forget_key'),'quiet'));
+    if(state==='Windows') box.append(button(localize('Remove'),()=>change('forget_key'),'quiet'));
     $('keyForms').append(box);
   });
 }
@@ -373,31 +373,31 @@ const activeModels=()=>modelIds.filter(id=>id!=='finalModel'||isOn('finalSummary
 function needs(){
   const stt=$('stt').value;
   const profile=$('account').value;
-  if(profile && isOn('analysis') && !configured(profile).length)return 'Brak klucza API.';
+  if(profile && isOn('analysis') && !configured(profile).length)return localize('Missing API key.');
   const models=[stt];
   if(isOn('analysis')) models.push(...activeModels());
-  if(models.includes(''))return !$('account').value?'Wybierz konto API.':catalogBusy()?'Pobieranie modeli…':'Wybierz modele analizy.';
+  if(models.includes(''))return !$('account').value?localize('Choose an API account.'):catalogBusy()?localize('Loading models…'):localize('Choose analysis models.');
   const cloud=[...new Set(models.map(provider).filter(p=>p!=='whisper'))];
-  if(stt==='whisper' && !keys.whisper)return 'Brak plików Whisper. Uruchom whisper.ps1.';
-  if(cloud.length && !profile)return 'Wybierz konto API.';
+  if(stt==='whisper' && !keys.whisper)return localize('Whisper files missing. Run whisper.ps1.');
+  if(cloud.length && !profile)return localize('Choose an API account.');
   const missing=cloud.filter(p=>!keys[profile]?.[providers.indexOf(p)]);
-  return missing.length?'Brak klucza API · '+missing.map(p=>names[p]).join(', '):'';
+  return missing.length?localize('Missing API key · ')+missing.map(p=>names[p]).join(', '):'';
 }
 function renderSettings(){
   for(const id of modelIds){
     const model=$(id).value;
-    $(id).textContent=model?names[provider(model)]+' · '+model:'Wybierz model';
+    $(id).textContent=model?names[provider(model)]+' · '+model:localize('Choose a model');
   }
   for(const section of $('prompts').querySelectorAll('details')){
     const label=section.querySelector('summary small');
-    const name=$(modelFields[section.dataset.task]).value||'Wybierz model w ustawieniach';
+    const name=$(modelFields[section.dataset.task]).value||localize('Choose a model in settings');
     label.title=label.textContent=name;
   }
   const model=$('stt').value, offline=model==='whisper', ai=isOn('analysis');
   $('geminiTermsLimit').hidden=!model.startsWith('gemini-') || dict.term.length<=1000;
   const account=$('account').selectedOptions[0]?.textContent;
-  $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:' · lokalnie');
-  $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||'Wykryj')+' · Pojęcia: '+dict.term.length;
+  $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:localize(' · local'));
+  $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||localize('Detect'))+localize(' · Terms: ')+dict.term.length;
   $('delay').disabled=model!=='gpt-live-transcribe'||recording||locked;
   $('delayHelp').hidden=model!=='gpt-live-transcribe';
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
@@ -407,15 +407,15 @@ function renderSettings(){
   const reason=needs();
   $('apiHelp').textContent=reason;
   $('configure').hidden=!reason;
-  $('configure').textContent=reason.startsWith('Brak klucza API')?'Ustaw klucz API':reason+' Otwórz ustawienia';
-  const analysisNames=new Intl.ListFormat('pl').format([...new Set(activeModels().filter(Boolean).map(id=>names[provider(id)]))]);
-  $('notice').textContent=(offline?'Whisper przetwarza audio lokalnie. ':'Dźwięk trafia do '+names[provider(model)]+'. ')+
-    (ai && analysisNames?'Transkrypcja i prompty trafiają do '+analysisNames+'. ':'')+
-    (ai && isOn('finalSummary')?'Pełna notatka uwzględnia też Twoje notatki, słownik i zaznaczone pytania lub odpowiedzi. ':'')+
-    (!offline||ai?'API jest płatne. ':'')+'Poinformuj uczestników o nagrywaniu.';
+  $('configure').textContent=reason.startsWith(localize('Missing API key'))?localize('Set API key'):reason+localize(' Open settings');
+  const analysisNames=new Intl.ListFormat(uiLocale).format([...new Set(activeModels().filter(Boolean).map(id=>names[provider(id)]))]);
+  $('notice').textContent=(offline?localize('Whisper processes audio locally. '):localize('Audio is sent to ')+names[provider(model)]+'. ')+
+    (ai && analysisNames?localize('Transcripts and prompts are sent to ')+analysisNames+'. ':'')+
+    (ai && isOn('finalSummary')?localize('Full notes also include your own notes, vocabulary and selected questions or answers. '):'')+
+    (!offline||ai?localize('API usage incurs charges. '):'')+localize('Let participants know you are recording.');
   $('sourceCount').textContent=selected.length;
-  const chosen=selected.map(id=>devices.find(d=>d[0]===id)?.[1]||'Odłączone urządzenie');
-  $('sourceTag').textContent=chosen.join(' · ')||'Wybierz urządzenia';
+  const chosen=selected.map(id=>devices.find(d=>d[0]===id)?.[1]||localize('Disconnected device'));
+  $('sourceTag').textContent=chosen.join(' · ')||localize('Choose devices');
   document.body.classList.toggle('no-ai',!ai);
 }
 async function enumerate(){
@@ -432,7 +432,7 @@ async function enumerate(){
       box.append(choice);
     }
   }
-  $('audioError').textContent=selected.some(id=>!devices.some(d=>d[0]===id))?'Urządzenie odłączone. Wybierz dostępne źródła.':'';
+  $('audioError').textContent=selected.some(id=>!devices.some(d=>d[0]===id))?localize('Device disconnected. Choose available sources.'):'';
   labels();
 }
 async function openAudio(){
@@ -441,7 +441,7 @@ async function openAudio(){
 }
 async function applyAudio(){
   const ids=Array.from(document.querySelectorAll('#audioPanel .device[aria-pressed=true]'),el=>el.value);
-  if(!ids.length){$('audioError').textContent='Wybierz przynajmniej jedno urządzenie.';return;}
+  if(!ids.length){$('audioError').textContent=localize('Choose at least one device.');return;}
   $('applyAudio').disabled=true;
   try {
     if(recording) await invoke('switch_audio',{id:active,ids});
@@ -512,13 +512,13 @@ function filterTerms(resetScroll=false){
   $('termCount').textContent=query?matches+' / '+total:String(total);
   const empty=list.lastElementChild;
   empty.hidden=matches!==0;
-  if(!matches)empty.textContent=total?'Brak pasujących pojęć.':'Słownik jest pusty.';
+  if(!matches)empty.textContent=total?localize('No matching terms.'):localize('Vocabulary is empty.');
   if(resetScroll)list.scrollTop=0;
 }
 function renderVocabulary(){
   $('languages').replaceChildren(...dict.language.map(value=>{
     const b=button(tag('language',value)+' ×',()=>removeEntry('language',value),'chip');
-    b.title='Usuń · '+value;return b;
+    b.title=localize('Remove · ')+value;return b;
   }));
   // Sorting affects only the view. Keep the provider's vocabulary and its order intact.
   const list=$('keywords'), rows=document.createDocumentFragment();
@@ -527,8 +527,8 @@ function renderVocabulary(){
     row.dataset.search=normalize(value);
     line(row,'span',value);
     const remove=button('×',()=>removeEntry('term',value),'quiet');
-    remove.title='Usuń ze słownika · '+value;
-    remove.setAttribute('aria-label','Usuń pojęcie '+value);
+    remove.title=localize('Remove from vocabulary · ')+value;
+    remove.setAttribute('aria-label',localize('Remove term ')+value);
     row.append(remove);
   }
   line(rows,'li','').className='termEmpty';
@@ -562,29 +562,29 @@ function renderSuggestions(){
     box.signature=signature;
     box.replaceChildren();
     for(const {kind,value} of lastAdded.slice(0,id==='suggestions'?(candidates.length?0:1):4)){
-      box.append(button('Dodano '+tag(kind,value)+' · Cofnij',()=>removeEntry(kind,value),'chip undo'));
+      box.append(button(localize('Added ')+tag(kind,value)+localize(' · Undo'),()=>removeEntry(kind,value),'chip undo'));
     }
     for(const {kind,value} of candidates.slice(0,limit)){
       const item=document.createElement('span');item.className='suggest';
       const name=tag(kind,value);
       const label=line(item,'span','');
       label.className='suggestLabel';
-      line(label,'span',kind==='language'?'Dodać język?':'Dodać do słownika?');
+      line(label,'span',kind==='language'?localize('Add language?'):localize('Add to vocabulary?'));
       line(label,'strong',name).title=name;
-      const add=button('Dodaj',()=>{
+      const add=button(localize('Add'),()=>{
         if(addEntry(kind,value)){
           lastAdded=[{kind,value},...lastAdded].slice(0,4);
           vocabularyChanged();
         }
       },'addTerm');
-      const skip=button('Pomiń',()=>{ignored.add(identity(kind,value));renderSuggestions();});
-      add.setAttribute('aria-label','Dodaj '+name);
-      skip.setAttribute('aria-label','Pomiń '+name);
+      const skip=button(localize('Skip'),()=>{ignored.add(identity(kind,value));renderSuggestions();});
+      add.setAttribute('aria-label',localize('Add ')+name);
+      skip.setAttribute('aria-label',localize('Skip ')+name);
       item.append(add,skip);
       box.append(item);
     }
   }
-  $('manageTerms').textContent=candidates.length>1?'Słownik (+'+(candidates.length-1)+') ›':'Słownik ›';
+  $('manageTerms').textContent=candidates.length>1?localize('Vocabulary (+')+(candidates.length-1)+') ›':localize('Vocabulary ›');
 }
 function resetDiscovery(){
   ignored.clear();activeSuggestions=[];lastAdded=[];renderSuggestions();
@@ -592,7 +592,7 @@ function resetDiscovery(){
 let focusIndex=0;
 function listLanguages(){
   const search=$('languageSearch'),box=$('choices'), q=normalize(search.value.trim());
-  const choices=languageCodes.filter(c=>!dict.language.includes(c)&&[c,label(c),label(c,english)].some(s=>normalize(s).includes(q)));
+  const choices=languageCodes.filter(c=>!dict.language.includes(c)&&[c,label(c,polish),label(c,english)].some(s=>normalize(s).includes(q)));
   choices.sort((a,b)=>Number(b===q)-Number(a===q));
   focusIndex=0;
   box.replaceChildren(...choices.map((code,i)=>{
@@ -605,7 +605,7 @@ function listLanguages(){
     return opt;
   }));
   box.hidden=false;search.setAttribute('aria-expanded','true');
-  if(!choices.length)box.textContent='Brak pasujących języków';
+  if(!choices.length)box.textContent=localize('No matching languages');
   box.scrollTop=0;
 }
 function hideLanguages(){
@@ -629,7 +629,7 @@ function bindPreferences(){
   };
   document.querySelectorAll('[data-close]').forEach(btn=>btn.onclick=()=>closePanel(btn.closest('dialog')));
   $('diagnostics').onclick=e=>{if(e.target===$('diagnostics')&&e.clientX<$('diagnostics').getBoundingClientRect().left)$('diagnostics').close();};
-  $('configure').onclick=()=>openPanel(needs().startsWith('Brak klucza API')?'keysPanel':'modelsPanel');
+  $('configure').onclick=()=>openPanel(needs().startsWith(localize('Missing API key'))?'keysPanel':'modelsPanel');
   $('toKeys').onclick=()=>openPanel('keysPanel');
   $('polishContext').addEventListener('click',vocabularyChanged);
   $('keyAccount').onchange=keyForms;
@@ -798,8 +798,8 @@ function bindModelPicker(){
       const heading=document.createElement('h3');
       heading.textContent=names[service];
       const state=document.createElement('span');
-      const saved=new Date(data.time).toLocaleString('pl-PL',{dateStyle:'short',timeStyle:'short'});
-      state.textContent=matches.length+' · '+((loading||error)?'z pamięci · ':'')+saved;
+      const saved=new Date(data.time).toLocaleString(uiLocale,{dateStyle:'short',timeStyle:'short'});
+      state.textContent=matches.length+' · '+((loading||error)?localize('cached · '):'')+saved;
       heading.append(state);list.append(heading);
       for(const id of matches){
         if(id===query)exact=true;
@@ -815,20 +815,20 @@ function bindModelPicker(){
     }
     const status=$('catalogStatus');
     status.classList.toggle('error',errors.length>0);
-    status.textContent=!services.length?(profile?'Ustaw klucz API dla tego konta.':'Wybierz konto API.'):
-      [busy?'Pobieranie w tle…':'Modele z API · '+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
+    status.textContent=!services.length?(profile?localize('Set an API key for this account.'):localize('Choose an API account.')):
+      [busy?localize('Loading in the background…'):localize('Models from API · ')+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
     refresh.disabled=busy||!services.length;
     if(needle==='whisper'){
-      line(list,'p','Whisper służy wyłącznie do transkrypcji.','empty');
+      line(list,'p',localize('Whisper is for transcription only.'),'empty');
     }else if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
-      const custom=button('Użyj własnego ID · '+query,()=>choose(query),'modelOption manual');
+      const custom=button(localize('Use custom ID · ')+query,()=>choose(query),'modelOption manual');
       list.append(custom);
     }
     if(!services.length && profile){
-      list.append(button('Ustaw klucz API',()=>{dialog.close();openPanel('keysPanel');}));
+      list.append(button(localize('Set API key'),()=>{dialog.close();openPanel('keysPanel');}));
     }else if(!results && !list.childElementCount){
       const msg=document.createElement('p');msg.className='empty';
-      msg.textContent=busy?'Czekam na listę modeli…':!profile?'Wybierz profil w ustawieniach modeli.':'Brak pasujących modeli. Możesz wpisać własny identyfikator.';
+      msg.textContent=busy?localize('Waiting for models…'):!profile?localize('Choose a profile in model settings.'):localize('No matching models. Enter a custom model ID.');
       list.append(msg);
     }
     list.scrollTop=scroll;
@@ -843,7 +843,7 @@ function bindModelPicker(){
       const filters=$('catalogFilters');
       filters.replaceChildren();
       if(configured(profile).length>1)for(const service of ['',...configured(profile)]){
-        const tab=button(names[service]||'Wszystkie',()=>{
+        const tab=button(names[service]||localize('All'),()=>{
           filter=service;
           for(const node of filters.children)node.setAttribute('aria-pressed',String(node===tab));
           draw();

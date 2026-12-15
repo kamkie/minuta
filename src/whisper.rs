@@ -21,7 +21,10 @@ fn runtime() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe
         .parent()
-        .ok_or("Brak folderu aplikacji.")?
+        .ok_or(crate::i18n::tr(
+            "App folder not found.",
+            "Brak folderu aplikacji.",
+        ))?
         .join("whisper");
     for name in [
         "whisper-cli.exe",
@@ -31,7 +34,9 @@ fn runtime() -> Result<PathBuf> {
         "ggml-base.dll",
     ] {
         if !root.join(name).is_file() {
-            return Err(format!(
+            return Err(localized_format!(
+                crate::i18n::current(),
+                "Missing whisper/{name}. Run whisper.ps1.",
                 "Brakuje pliku whisper/{name}. Uruchom whisper.ps1."
             ));
         }
@@ -142,23 +147,39 @@ async fn recognize(root: &Path, audio: &[u8], lang: &str, prompt: &str) -> Resul
             .arg(prompt.trim().chars().take(500).collect::<String>());
     }
     let task = async {
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Nie można uruchomić Whisper: {e}"))?;
-        let mut pipe = child.stdin.take().ok_or("Brak wejścia audio Whisper.")?;
+        let mut child = cmd.spawn().map_err(|e| {
+            localized_format!(
+                crate::i18n::current(),
+                "Could not start Whisper: {e}",
+                "Nie można uruchomić Whisper: {e}"
+            )
+        })?;
+        let mut pipe = child.stdin.take().ok_or(crate::i18n::tr(
+            "Whisper has no audio input.",
+            "Brak wejścia audio Whisper.",
+        ))?;
         let write = async move {
             pipe.write_all(audio).await?;
             pipe.shutdown().await
         };
-        let (_, output) = tokio::try_join!(write, child.wait_with_output())
-            .map_err(|e| format!("Błąd komunikacji z Whisper: {e}"))?;
+        let (_, output) = tokio::try_join!(write, child.wait_with_output()).map_err(|e| {
+            localized_format!(
+                crate::i18n::current(),
+                "Whisper communication error: {e}",
+                "Błąd komunikacji z Whisper: {e}"
+            )
+        })?;
         // Some CLI input errors are reported only on stderr with a zero exit code.
         if !output.status.success()
             || String::from_utf8_lossy(&output.stderr)
                 .lines()
                 .any(|s| s.starts_with("error:"))
         {
-            return Err("Whisper nie rozpoznał nagrania. Sprawdź model i język.".into());
+            return Err(crate::i18n::tr(
+                "Whisper could not transcribe the recording. Check the model and language.",
+                "Whisper nie rozpoznał nagrania. Sprawdź model i język.",
+            )
+            .into());
         }
         Ok(String::from_utf8_lossy(&output.stdout)
             .split_whitespace()
@@ -167,7 +188,7 @@ async fn recognize(root: &Path, audio: &[u8], lang: &str, prompt: &str) -> Resul
     };
     timeout(Duration::from_secs(45), task)
         .await
-        .map_err(|_| "Whisper nie odpowiada.")?
+        .map_err(|_| crate::i18n::tr("Whisper is not responding.", "Whisper nie odpowiada."))?
 }
 
 pub async fn stream(
@@ -195,7 +216,13 @@ pub async fn stream(
                 .unwrap()
                 .spans
                 .insert((ms, source), (ms + pcm.len() as u64 / 24, 0));
-            let audio = wav(&pcm).map_err(|e| format!("Błąd przygotowania audio: {e}"))?;
+            let audio = wav(&pcm).map_err(|e| {
+                localized_format!(
+                    crate::i18n::current(),
+                    "Audio preparation error: {e}",
+                    "Błąd przygotowania audio: {e}"
+                )
+            })?;
             let s = settings.borrow().clone();
             let prompt = format!("{} {}", s.keywords.join(", "), s.context);
             match recognize(&root, &audio, language(&s.languages), &prompt).await {

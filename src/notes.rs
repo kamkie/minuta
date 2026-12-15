@@ -38,18 +38,21 @@ const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QA_CHARS: usize = 1500;
 
 fn validate_jpeg(data: &str) -> Result<(), String> {
-    const SIZE_ERROR: &str = "Obraz przekracza limit 4 MiB.";
+    let size_error = crate::i18n::tr(
+        "Image exceeds the 4 MiB limit.",
+        "Obraz przekracza limit 4 MiB.",
+    );
     if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-        return Err(SIZE_ERROR.into());
+        return Err(size_error.into());
     }
     let bytes = STANDARD
         .decode(data)
-        .map_err(|_| "Nieprawidłowe dane obrazu.")?;
+        .map_err(|_| crate::i18n::tr("Invalid image data.", "Nieprawidłowe dane obrazu."))?;
     if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(SIZE_ERROR.into());
+        return Err(size_error.into());
     }
     if !bytes.starts_with(&[0xff, 0xd8, 0xff]) || !bytes.ends_with(&[0xff, 0xd9]) {
-        return Err("Oczekiwano obrazu JPEG.".into());
+        return Err(crate::i18n::tr("Expected a JPEG image.", "Oczekiwano obrazu JPEG.").into());
     }
     Ok(())
 }
@@ -79,10 +82,14 @@ fn request_body(
     extra: &Extra,
 ) -> Result<Value, String> {
     if model.trim().eq_ignore_ascii_case("whisper") {
-        return Err("Whisper służy wyłącznie do transkrypcji.".into());
+        return Err(crate::i18n::tr(
+            "Whisper is for transcription only.",
+            "Whisper służy wyłącznie do transkrypcji.",
+        )
+        .into());
     }
     if model.trim().is_empty() {
-        return Err("Wybierz model odpowiedzi.".into());
+        return Err(crate::i18n::tr("Select an answer model.", "Wybierz model odpowiedzi.").into());
     }
     let mut input = json!({"previous": previous, "transcript": transcript});
     let mut image = None;
@@ -90,7 +97,11 @@ fn request_body(
         "hint" => {
             input["topics"] = json!(extra.topics);
             let mut hint = if prompt.trim().is_empty() {
-                "Podaj jedno zdanie, które mogę powiedzieć wprost.".to_owned()
+                crate::i18n::tr(
+                    "Give me one sentence I can say directly.",
+                    "Podaj jedno zdanie, które mogę powiedzieć wprost.",
+                )
+                .to_owned()
             } else {
                 prompt.trim().to_owned()
             };
@@ -137,7 +148,7 @@ fn request_body(
         }
         "summary" => format!(
             "Zaktualizuj poprzednie podsumowanie i zwróć całość w zwięzłym Markdown \
-            w głównym języku rozmowy. Uwzględnij decyzje, zadania z podanymi osobami i terminami \
+            w języku wskazanym w instrukcji użytkownika lub, jeśli go nie wskazano, w głównym języku rozmowy. Uwzględnij decyzje, zadania z podanymi osobami i terminami \
             oraz otwarte pytania. Zachowaj aktualne ustalenia i uwzględnij późniejsze korekty.\n{}\n\
             Przed podsumowaniem wypisz jeden wiersz TITLE: i po spacji konkretny tytuł spotkania \
             w języku podsumowania (3–8 słów, zwykły tekst). W następnym wierszu zacznij podsumowanie.",
@@ -156,8 +167,12 @@ fn request_body(
                 "Odpowiedz zwięźle na pytanie z pola question w jego języku, uwzględniając przebieg spotkania.".into()
             }
         }
-        "ask" => return Err("Wpisz pytanie.".into()),
-        _ => return Err("Nieznany tryb asystenta.".into()),
+        "ask" => return Err(crate::i18n::tr("Enter a question.", "Wpisz pytanie.").into()),
+        _ => {
+            return Err(
+                crate::i18n::tr("Unknown assistant mode.", "Nieznany tryb asystenta.").into(),
+            );
+        }
     };
     let mut instructions = format!(
         "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
@@ -189,7 +204,11 @@ fn request_body(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
             {
-                return Err("Nieprawidłowa nazwa modelu Gemini.".into());
+                return Err(crate::i18n::tr(
+                    "Invalid Gemini model name.",
+                    "Nieprawidłowa nazwa modelu Gemini.",
+                )
+                .into());
             }
             let mut parts = vec![json!({"text":input})];
             if let Some(data) = image {
@@ -249,7 +268,7 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
     let google = service == "gemini";
     let rows = body[if google { "models" } else { "data" }]
         .as_array()
-        .ok_or("Brak listy modeli.")?;
+        .ok_or(crate::i18n::tr("No model list.", "Brak listy modeli."))?;
     let ids = rows
         .iter()
         .filter_map(|row| {
@@ -304,9 +323,12 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
 #[tauri::command]
 pub async fn list_models(service: String, account: String) -> Result<Vec<String>, String> {
     let key = crate::live::provider_key(&service, &account)?;
-    let client = CLIENT
-        .as_ref()
-        .map_err(|_| "Nie można uruchomić klienta API.")?;
+    let client = CLIENT.as_ref().map_err(|_| {
+        crate::i18n::tr(
+            "Could not start the API client.",
+            "Nie można uruchomić klienta API.",
+        )
+    })?;
     let mut ids = std::collections::BTreeSet::new();
     let mut cursor = None;
     loop {
@@ -323,7 +345,7 @@ pub async fn list_models(service: String, account: String) -> Result<Vec<String>
             "openai" => client
                 .get("https://api.openai.com/v1/models")
                 .bearer_auth(key.trim()),
-            _ => return Err("Nieznany dostawca.".into()),
+            _ => return Err(crate::i18n::tr("Unknown provider.", "Nieznany dostawca.").into()),
         };
         if let Some(ref token) = cursor {
             req = req.query(&[(
@@ -339,21 +361,30 @@ pub async fn list_models(service: String, account: String) -> Result<Vec<String>
             .timeout(Duration::from_secs(12))
             .send()
             .await
-            .map_err(|_| "Błąd połączenia z katalogiem modeli.")?;
+            .map_err(|_| {
+                crate::i18n::tr(
+                    "Could not connect to the model catalog.",
+                    "Błąd połączenia z katalogiem modeli.",
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status()));
         }
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_| "Błędna odpowiedź katalogu.")?;
+        let body: Value = response.json().await.map_err(|_| {
+            crate::i18n::tr(
+                "Invalid response from the model catalog.",
+                "Błędna odpowiedź katalogu.",
+            )
+        })?;
         let (page, next) = model_page(&service, &body)?;
         ids.extend(page);
         if next.is_none() {
             break;
         }
         if next == cursor {
-            return Err("Powtórzona strona katalogu.".into());
+            return Err(
+                crate::i18n::tr("Duplicate catalog page.", "Powtórzona strona katalogu.").into(),
+            );
         }
         cursor = next;
     }
@@ -374,11 +405,18 @@ fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, Stri
         "gemini" => {
             let candidate = &body["candidates"][0];
             if candidate["finishReason"] != "STOP" && !truncated {
-                return Err("Gemini nie zwróciło pełnej odpowiedzi.".into());
+                return Err(crate::i18n::tr(
+                    "Gemini returned an incomplete response.",
+                    "Gemini nie zwróciło pełnej odpowiedzi.",
+                )
+                .into());
             }
             for part in candidate["content"]["parts"]
                 .as_array()
-                .ok_or("Brak wyniku Gemini.")?
+                .ok_or(crate::i18n::tr(
+                    "No result from Gemini.",
+                    "Brak wyniku Gemini.",
+                ))?
             {
                 if part["thought"] != true
                     && let Some(text) = part["text"].as_str()
@@ -389,9 +427,16 @@ fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, Stri
         }
         "claude" => {
             if body["stop_reason"] != "end_turn" && !truncated {
-                return Err("Claude nie zwrócił pełnej odpowiedzi.".into());
+                return Err(crate::i18n::tr(
+                    "Claude returned an incomplete response.",
+                    "Claude nie zwrócił pełnej odpowiedzi.",
+                )
+                .into());
             }
-            for part in body["content"].as_array().ok_or("Brak wyniku Claude.")? {
+            for part in body["content"].as_array().ok_or(crate::i18n::tr(
+                "No result from Claude.",
+                "Brak wyniku Claude.",
+            ))? {
                 if part["type"] == "text"
                     && let Some(text) = part["text"].as_str()
                 {
@@ -401,10 +446,17 @@ fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, Stri
         }
         _ => {
             if body["status"] != "completed" {
-                return Err("OpenAI nie zakończyło generowania odpowiedzi.".into());
+                return Err(crate::i18n::tr(
+                    "OpenAI did not finish generating the response.",
+                    "OpenAI nie zakończyło generowania odpowiedzi.",
+                )
+                .into());
             }
 
-            for item in body["output"].as_array().ok_or("Brak wyniku OpenAI.")? {
+            for item in body["output"].as_array().ok_or(crate::i18n::tr(
+                "No result from OpenAI.",
+                "Brak wyniku OpenAI.",
+            ))? {
                 if item["type"] == "message"
                     && let Some(content) = item["content"].as_array()
                 {
@@ -421,14 +473,20 @@ fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, Stri
     }
     let text = parts.join("\n");
     if text.trim().is_empty() {
-        return Err(format!("Brak tekstu w odpowiedzi API ({service})."));
+        return Err(localized_format!(
+            crate::i18n::current(),
+            "No text in the API response ({service}).",
+            "Brak tekstu w odpowiedzi API ({service})."
+        ));
     }
     let mut text = text.trim().to_owned();
     if truncated {
         let title = take_title(&mut text)
             .map(|t| format!("TITLE: {t}\n"))
             .unwrap_or_default();
-        text = format!(
+        text = localized_format!(
+            crate::i18n::current(),
+            "{title}**Incomplete notes. The model reached its response length limit.**\n\n{text}",
             "{title}**Notatka niepełna. Model osiągnął limit długości odpowiedzi.**\n\n{text}"
         );
     }
@@ -460,8 +518,9 @@ impl OpenAiEvents {
                 self.data.extend_from_slice(data);
                 self.data.push(b'\n');
             } else if line.is_empty() && !self.data.is_empty() {
-                let mut event: Value = serde_json::from_slice(&self.data)
-                    .map_err(|_| "Nieprawidłowe zdarzenie OpenAI.")?;
+                let mut event: Value = serde_json::from_slice(&self.data).map_err(|_| {
+                    crate::i18n::tr("Invalid OpenAI event.", "Nieprawidłowe zdarzenie OpenAI.")
+                })?;
                 self.data.clear();
                 match event["type"].as_str() {
                     Some("response.output_text.delta") => {
@@ -474,9 +533,19 @@ impl OpenAiEvents {
                         if event["response"].is_object() {
                             return Ok(Some(event["response"].take()));
                         }
-                        return Err("Brak końcowej odpowiedzi OpenAI.".into());
+                        return Err(crate::i18n::tr(
+                            "No final response from OpenAI.",
+                            "Brak końcowej odpowiedzi OpenAI.",
+                        )
+                        .into());
                     }
-                    Some("error") => return Err("Błąd strumienia OpenAI.".into()),
+                    Some("error") => {
+                        return Err(crate::i18n::tr(
+                            "OpenAI stream error.",
+                            "Błąd strumienia OpenAI.",
+                        )
+                        .into());
+                    }
                     _ => {}
                 }
             }
@@ -493,14 +562,28 @@ async fn stream_response(
     let mut events = OpenAiEvents::default();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
         .await
-        .map_err(|_| "OpenAI nie przesyła dalszej części odpowiedzi.")?
-        .map_err(|_| "Przerwano połączenie z OpenAI.")?
+        .map_err(|_| {
+            crate::i18n::tr(
+                "OpenAI stopped sending the response.",
+                "OpenAI nie przesyła dalszej części odpowiedzi.",
+            )
+        })?
+        .map_err(|_| {
+            crate::i18n::tr(
+                "Lost the connection to OpenAI.",
+                "Przerwano połączenie z OpenAI.",
+            )
+        })?
     {
         if let Some(result) = events.push(&chunk, &on_delta)? {
             return Ok(result);
         }
     }
-    Err("Strumień OpenAI zakończył się bez pełnej odpowiedzi.".into())
+    Err(crate::i18n::tr(
+        "The OpenAI stream ended without a complete response.",
+        "Strumień OpenAI zakończył się bez pełnej odpowiedzi.",
+    )
+    .into())
 }
 
 #[derive(Debug)]
@@ -518,7 +601,7 @@ impl From<String> for Failure {
 impl Failure {
     pub fn message(self) -> String {
         match self {
-            Self::TooLong => "Przekroczono limit kontekstu. Skróć instrukcję lub wybierz model z większym kontekstem.".into(),
+            Self::TooLong => crate::i18n::tr("Context limit exceeded. Shorten the instructions or select a model with a larger context window.", "Przekroczono limit kontekstu. Skróć instrukcję lub wybierz model z większym kontekstem.").into(),
             Self::Other(message) => message,
         }
     }
@@ -600,12 +683,21 @@ pub async fn ask(
     };
     let key = key.trim();
     if key.is_empty() {
-        return Err(format!("Brak klucza API {name}.").into());
+        return Err(localized_format!(
+            crate::i18n::current(),
+            "Missing API key for {name}.",
+            "Brak klucza API {name}."
+        )
+        .into());
     }
     let body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-    let client = CLIENT
-        .as_ref()
-        .map_err(|_| format!("Nie udało się uruchomić klienta {name}."))?;
+    let client = CLIENT.as_ref().map_err(|_| {
+        localized_format!(
+            crate::i18n::current(),
+            "Could not start the {name} client.",
+            "Nie udało się uruchomić klienta {name}."
+        )
+    })?;
     let request = match service {
         "gemini" => client
             .post(format!(
@@ -628,9 +720,17 @@ pub async fn ask(
     };
     let response = request.json(&body).send().await.map_err(|e| {
         if e.is_timeout() {
-            format!("Przekroczono czas oczekiwania na {name}.")
+            localized_format!(
+                crate::i18n::current(),
+                "{name} timed out.",
+                "Przekroczono czas oczekiwania na {name}."
+            )
         } else {
-            format!("Nie udało się połączyć z {name}.")
+            localized_format!(
+                crate::i18n::current(),
+                "Could not connect to {name}.",
+                "Nie udało się połączyć z {name}."
+            )
         }
     })?;
     if !response.status().is_success() {
@@ -641,21 +741,44 @@ pub async fn ask(
             return Err(Failure::TooLong);
         }
         return Err(match status {
-            400 => format!("Sprawdź klucz API, model i długość kontekstu w {name}."),
-            401 => format!("Odrzucono klucz API {name}."),
-            403 | 404 => format!("Sprawdź nazwę modelu i uprawnienia projektu {name}."),
-            429 => format!("Osiągnięto limit żądań lub wydatków w {name}."),
-            code => format!("Błąd {name} (HTTP {code})."),
+            400 => localized_format!(
+                crate::i18n::current(),
+                "Check the {name} API key, model and context length.",
+                "Sprawdź klucz API, model i długość kontekstu w {name}."
+            ),
+            401 => localized_format!(
+                crate::i18n::current(),
+                "{name} rejected the API key.",
+                "Odrzucono klucz API {name}."
+            ),
+            403 | 404 => localized_format!(
+                crate::i18n::current(),
+                "Check the model name and {name} project permissions.",
+                "Sprawdź nazwę modelu i uprawnienia projektu {name}."
+            ),
+            429 => localized_format!(
+                crate::i18n::current(),
+                "{name} request or spending limit reached.",
+                "Osiągnięto limit żądań lub wydatków w {name}."
+            ),
+            code => localized_format!(
+                crate::i18n::current(),
+                "{name} error (HTTP {code}).",
+                "Błąd {name} (HTTP {code})."
+            ),
         }
         .into());
     }
     let result = if body["stream"] == true {
         stream_response(response, on_delta).await?
     } else {
-        response
-            .json()
-            .await
-            .map_err(|_| format!("Nieprawidłowa odpowiedź {name}."))?
+        response.json().await.map_err(|_| {
+            localized_format!(
+                crate::i18n::current(),
+                "Invalid response from {name}.",
+                "Nieprawidłowa odpowiedź {name}."
+            )
+        })?
     };
     Ok(Reply {
         charge: crate::pricing::price(model, &result),
@@ -1162,7 +1285,7 @@ mod tests {
             assert!(response_text(service, &result, "digest").is_err());
             assert!(response_text(service, &result, "ask").is_err());
             let note = response_text(service, &result, "final").unwrap();
-            assert!(note.starts_with("**Notatka niepełna") && note.ends_with("Hola"));
+            assert!(note.starts_with("**Incomplete notes") && note.ends_with("Hola"));
         }
         let body = |mode| {
             request_body(

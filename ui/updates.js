@@ -12,25 +12,25 @@ function bindUpdates(){
   function showVersion(next){
     version=next;
     $('updates').classList.toggle('available',!!version);
-    $('updateLabel').textContent=version?'Pobierz '+version:'Aktualizacje';
+    $('updateLabel').textContent=version?localize('Download ')+version:localize('Updates');
     $('newVersion').hidden=install.hidden=!version;
-    $('newVersion').textContent=version?'Dostępna '+version:'';
+    $('newVersion').textContent=version?localize('Available ')+version:'';
   }
   async function check(){
     if(checking || installing || recording || locked)return;
     checking=true;
     $('checkUpdate').disabled=install.disabled=true;
-    message.textContent='Sprawdzam wydania na GitHubie…';
+    message.textContent=localize('Checking GitHub releases…');
     try {
       const {current,available,error}=await invoke('check_update');
       $('currentVersion').textContent='Minuta '+current;
       if(error)throw error;
       showVersion(available);
       message.textContent=version
-        ?'Minuta pobierze i sprawdzi nowy program, a następnie uruchomi się ponownie. Zapisane spotkania i ustawienia pozostaną na miejscu. Niezapisane szkice zostaną utracone.'
-        :'Masz aktualną wersję. Minuta sprawdza GitHuba przy uruchomieniu i co 6 godzin.';
+        ?localize('Minuta will download and verify the update, then restart. Your saved meetings and settings will stay in place. Unsaved drafts will be lost.')
+        :localize('You’re up to date. Minuta checks GitHub at startup and every 6 hours.');
     }catch(error){
-      message.textContent=String(error)+(version?' Przed instalacją ponownie sprawdzę dostępność tej wersji.':'');
+      message.textContent=String(error)+(version?localize(' Minuta will check this version again before installing.'):'');
     }finally{
       checking=false;
       $('checkUpdate').disabled=install.disabled=false;
@@ -48,15 +48,15 @@ function bindUpdates(){
   install.onclick=async()=>{
     if(installing || checking || !version || recording || locked)return;
     if(pending.size){
-      message.textContent='Poczekaj na zakończenie odpowiedzi lub notatki.';
+      message.textContent=localize('Wait for the answer or notes to finish.');
       return;
     }
     setInstalling(true);
-    message.textContent='Pobieram wersję '+version+' i sprawdzam sumę SHA-256…';
+    message.textContent=localize('Downloading version ')+version+localize(' and checking SHA-256…');
     try{
       await savingTopics;
       await invoke('install_update',{version});
-      message.textContent='Uruchamiam ponownie Minutę…';
+      message.textContent=localize('Restarting Minuta…');
     }catch(error){
       message.textContent=String(error);
       setInstalling(false);

@@ -10,8 +10,18 @@ use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/kamkie/minuta/releases/latest";
 const RELEASES: &str = "https://github.com/kamkie/minuta/releases";
-const NETWORK: &str = "Nie udało się połączyć z GitHubem. Sprawdź połączenie i spróbuj ponownie.";
-const INVALID: &str = "Brak poprawnego pliku aktualizacji w wydaniu na GitHubie.";
+fn network() -> &'static str {
+    crate::i18n::tr(
+        "Could not connect to GitHub. Check your connection and try again.",
+        "Nie udało się połączyć z GitHubem. Sprawdź połączenie i spróbuj ponownie.",
+    )
+}
+fn invalid() -> &'static str {
+    crate::i18n::tr(
+        "This GitHub release has no valid update file.",
+        "Brak poprawnego pliku aktualizacji w wydaniu na GitHubie.",
+    )
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -39,11 +49,11 @@ impl Release {
         if self.draft || self.prerelease {
             return Ok(None);
         }
-        let version = self.tag_name.strip_prefix('v').ok_or(INVALID)?;
-        let parsed = Version::parse(version).map_err(|_| INVALID)?;
+        let version = self.tag_name.strip_prefix('v').ok_or(invalid())?;
+        let parsed = Version::parse(version).map_err(|_| invalid())?;
         if !parsed.pre.is_empty()
             || !parsed.build.is_empty()
-            || parsed <= Version::parse(current).map_err(|_| INVALID)?
+            || parsed <= Version::parse(current).map_err(|_| invalid())?
         {
             return Ok(None);
         }
@@ -52,13 +62,13 @@ impl Release {
             .assets
             .into_iter()
             .find(|a| a.name == name)
-            .ok_or(INVALID)?;
-        let digest = asset.digest.ok_or(INVALID)?;
-        let hash = digest.strip_prefix("sha256:").ok_or(INVALID)?;
+            .ok_or(invalid())?;
+        let digest = asset.digest.ok_or(invalid())?;
+        let hash = digest.strip_prefix("sha256:").ok_or(invalid())?;
         let mut digest = [0; 32];
-        hex::decode_to_slice(hash, &mut digest).map_err(|_| INVALID)?;
+        hex::decode_to_slice(hash, &mut digest).map_err(|_| invalid())?;
         if !(1..=128 * 1024 * 1024).contains(&asset.size) {
-            return Err(INVALID.into());
+            return Err(invalid().into());
         }
         Ok(Some(Update {
             version: version.into(),
@@ -75,7 +85,7 @@ fn client() -> Result<Client> {
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(30))
         .build()
-        .map_err(|_| NETWORK.into())
+        .map_err(|_| network().into())
 }
 
 async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
@@ -84,19 +94,23 @@ async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|_| NETWORK)?;
+        .map_err(|_| network())?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if matches!(response.status().as_u16(), 403 | 429) {
-        return Err("GitHub ograniczył liczbę zapytań. Spróbuj ponownie później.".into());
+        return Err(crate::i18n::tr(
+            "GitHub rate limit reached. Try again later.",
+            "GitHub ograniczył liczbę zapytań. Spróbuj ponownie później.",
+        )
+        .into());
     }
     response
         .error_for_status()
-        .map_err(|_| NETWORK)?
+        .map_err(|_| network())?
         .json::<Release>()
         .await
-        .map_err(|_| INVALID)?
+        .map_err(|_| invalid())?
         .newer(current)
 }
 
@@ -114,7 +128,12 @@ pub fn open_releases() -> Result<()> {
     Command::new("explorer.exe")
         .arg(RELEASES)
         .spawn()
-        .map_err(|_| "Nie udało się otworzyć strony wydań.")?;
+        .map_err(|_| {
+            crate::i18n::tr(
+                "Could not open the releases page.",
+                "Nie udało się otworzyć strony wydań.",
+            )
+        })?;
     Ok(())
 }
 
@@ -124,7 +143,11 @@ impl Update {
             || !bytes.starts_with(b"MZ")
             || Sha256::digest(bytes).as_slice() != self.digest
         {
-            return Err("Nie zgadza się rozmiar lub suma SHA-256 pobranego programu.".into());
+            return Err(crate::i18n::tr(
+                "The downloaded file size or SHA-256 checksum does not match.",
+                "Nie zgadza się rozmiar lub suma SHA-256 pobranego programu.",
+            )
+            .into());
         }
         Ok(())
     }
@@ -138,11 +161,11 @@ impl Update {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| NETWORK)?;
+            .map_err(|_| network())?;
         let mut bytes = Vec::with_capacity(self.size);
-        while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| network())? {
             if chunk.len() > self.size - bytes.len() {
-                return Err(INVALID.into());
+                return Err(invalid().into());
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -158,16 +181,26 @@ fn move_file(from: &Path, to: &Path) -> windows::core::Result<()> {
 
 fn replace(exe: &Path, staged: tempfile::TempPath) -> Result<()> {
     let backup = staged.with_extension("bak");
-    move_file(exe, &backup)
-        .map_err(|_| "Nie można zmienić nazwy programu. Sprawdź uprawnienia do folderu.")?;
+    move_file(exe, &backup).map_err(|_| {
+        crate::i18n::tr(
+            "Could not rename the app. Check folder permissions.",
+            "Nie można zmienić nazwy programu. Sprawdź uprawnienia do folderu.",
+        )
+    })?;
     if staged.persist_noclobber(exe).is_err() {
         move_file(&backup, exe).map_err(|_| {
-            format!(
+            localized_format!(
+                crate::i18n::current(),
+                "Could not restore the app. The previous version is in {}.",
                 "Nie można przywrócić programu. Poprzednia wersja jest w pliku {}.",
                 backup.display()
             )
         })?;
-        return Err("Nie udało się podmienić pliku. Przywrócono poprzednią wersję.".into());
+        return Err(crate::i18n::tr(
+            "Could not replace the file. The previous version has been restored.",
+            "Nie udało się podmienić pliku. Przywrócono poprzednią wersję.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -177,35 +210,55 @@ async fn install(handle: &AppHandle, version: &str) -> Result<()> {
     let update = latest(&client, CURRENT)
         .await?
         .filter(|u| u.version == version)
-        .ok_or("Wydanie zmieniło się. Sprawdź aktualizacje ponownie.")?;
+        .ok_or(crate::i18n::tr(
+            "The release has changed. Check for updates again.",
+            "Wydanie zmieniło się. Sprawdź aktualizacje ponownie.",
+        ))?;
     let exe = tauri::process::current_binary(&handle.env()).map_err(|e| e.to_string())?;
-    let folder = exe.parent().ok_or("Brak folderu programu.")?;
+    let folder = exe.parent().ok_or(crate::i18n::tr(
+        "App folder not found.",
+        "Brak folderu programu.",
+    ))?;
     let bytes = update.download(&client).await?;
     let mut staged = tempfile::Builder::new()
         .prefix(&format!("Minuta-{CURRENT}-"))
         .suffix(".tmp")
         .tempfile_in(folder)
-        .map_err(
-            |_| "Nie można zapisać aktualizacji w folderze programu. Pobierz EXE z GitHuba.",
-        )?;
+        .map_err(|_| {
+            crate::i18n::tr(
+                "Cannot write to the app folder. Download the EXE from GitHub.",
+                "Nie można zapisać aktualizacji w folderze programu. Pobierz EXE z GitHuba.",
+            )
+        })?;
     staged
         .write_all(&bytes)
         .and_then(|_| staged.as_file().sync_all())
-        .map_err(|_| "Nie udało się zapisać aktualizacji. Sprawdź wolne miejsce.")?;
+        .map_err(|_| {
+            crate::i18n::tr(
+                "Could not save the update. Check your free disk space.",
+                "Nie udało się zapisać aktualizacji. Sprawdź wolne miejsce.",
+            )
+        })?;
     replace(&exe, staged.into_temp_path())
 }
 
 #[tauri::command]
 pub async fn install_update(app: State<'_, App>, handle: AppHandle, version: String) -> Result<()> {
-    let _guard = app
-        .question
-        .try_lock()
-        .map_err(|_| "Poczekaj na zakończenie odpowiedzi lub notatki.")?;
+    let _guard = app.question.try_lock().map_err(|_| {
+        crate::i18n::tr(
+            "Wait for the answer or notes to finish.",
+            "Poczekaj na zakończenie odpowiedzi lub notatki.",
+        )
+    })?;
     {
         let recording = app.recording.lock().unwrap();
         let mut busy = app.processing.lock().unwrap();
         if recording.is_some() || *busy {
-            return Err("Zakończ nagranie i poczekaj na zapis spotkania.".into());
+            return Err(crate::i18n::tr(
+                "Stop recording and wait for the meeting to finish saving.",
+                "Zakończ nagranie i poczekaj na zapis spotkania.",
+            )
+            .into());
         }
         *busy = true;
     }

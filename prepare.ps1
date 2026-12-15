@@ -3,7 +3,7 @@ param([switch]$WithWhisper)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 cargo build --locked --release
-if ($LASTEXITCODE -ne 0) { throw 'Kompilacja nie powiodła się' }
+if ($LASTEXITCODE -ne 0) { throw 'Minuta build failed.' }
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 $version = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version
 $dest = "dist/Minuta-$version.exe"

@@ -1,11 +1,12 @@
 <!doctype html>
-<html lang="pl" class="dark">
+<html lang="en" class="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Minuta</title>
   <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
+  <script defer src="i18n.js"></script>
   <script defer src="preferences.js"></script>
   <script defer src="content.js"></script>
   <script defer src="topics.js"></script>
@@ -21,136 +22,149 @@
     <symbol id="pc" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
     <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3m-4 5v2"/></symbol>
   </svg>
-  <div id="rail" role="group" aria-label="Panele Minuty">
-    <button id="toolNotes" class="liveOnly" data-panel="manualPanel" aria-label="Moje notatki"><svg viewBox="0 0 24 24"><path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/></svg></button>
-    <button id="toolQA" class="liveAI" data-panel="qaPanel" aria-label="Pytania"><svg viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.5M12 15v.1"/></svg></button>
-    <button id="toolHint" class="liveAI" aria-label="Podpowiedź" aria-controls="hint" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg></button>
-    <button id="toolSummary" class="liveAI" aria-label="Notatka na żywo" aria-controls="summary" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h17"/></svg></button>
+  <div id="rail" role="group" aria-label="Minuta panels">
+    <button id="toolNotes" class="liveOnly" data-panel="manualPanel" aria-label="My notes"><svg viewBox="0 0 24 24"><path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/></svg></button>
+    <button id="toolQA" class="liveAI" data-panel="qaPanel" aria-label="Questions"><svg viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.5M12 15v.1"/></svg></button>
+    <button id="toolHint" class="liveAI" aria-label="Hint" aria-controls="hint" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg></button>
+    <button id="toolSummary" class="liveAI" aria-label="Live notes" aria-controls="summary" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h17"/></svg></button>
     <hr class="liveOnly">
-    <button id="toolTopics" data-panel="topicsPanel" aria-label="Tematy i wymagania"><svg viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l2 2 5-5M8 17h8"/></svg></button>
-    <button id="toolModels" data-panel="modelsPanel" aria-label="Modele i konto"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></button>
-    <button id="toolTerms" data-panel="termsPanel" aria-label="Języki i słownik"><svg viewBox="0 0 24 24"><path d="M12 6q-5-3-10-2v15q5-1 10 2 5-3 10-2V4q-5-1-10 2Zm0 0v15M5 9l4 1M5 13l4 1"/></svg></button>
-    <button id="toolPrompts" data-panel="promptsPanel" aria-label="Prompty"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg></button>
-    <button id="toolAudio" data-panel="audioPanel" aria-label="Dźwięk"><svg><use href="#mic"/></svg></button>
-    <button id="toolCosts" data-panel="costPanel" aria-label="Koszty i czasy odpowiedzi"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg></button>
-    <button id="toolKeys" data-panel="keysPanel" aria-label="Klucze API"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg></button>
+    <button id="toolTopics" data-panel="topicsPanel" aria-label="Topics and requirements"><svg viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l2 2 5-5M8 17h8"/></svg></button>
+    <button id="toolModels" data-panel="modelsPanel" aria-label="Models and account"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></button>
+    <button id="toolTerms" data-panel="termsPanel" aria-label="Languages and vocabulary"><svg viewBox="0 0 24 24"><path d="M12 6q-5-3-10-2v15q5-1 10 2 5-3 10-2V4q-5-1-10 2Zm0 0v15M5 9l4 1M5 13l4 1"/></svg></button>
+    <button id="toolPrompts" data-panel="promptsPanel" aria-label="Prompts"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg></button>
+    <button id="toolAudio" data-panel="audioPanel" aria-label="Audio"><svg><use href="#mic"/></svg></button>
+    <button id="toolCosts" data-panel="costPanel" aria-label="Costs and response times"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg></button>
+    <button id="toolKeys" data-panel="keysPanel" aria-label="API keys"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg></button>
   </div>
   <aside id="meetings">
-    <header><span><svg><use href="#wave"/></svg></span>Minuta</header>
-    <button id="new"><b>＋</b> Nowe spotkanie</button>
+    <header><span><svg><use href="#wave"/></svg></span>Minuta
+      <button id="uiLanguage" class="quiet" title="Interface language" aria-label="Interface language" aria-haspopup="dialog" aria-controls="languagePanel">EN</button>
+    </header>
+    <button id="new"><b>＋</b> New meeting</button>
     <button id="testTeams" class="quiet"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>Test Teams</button>
-    <h3>Ostatnie spotkania</h3>
+    <h3>Recent meetings</h3>
     <nav id="list"></nav>
-    <button id="menuKeys" class="quiet" aria-expanded="false" aria-controls="keysPanel"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg>Klucze API</button>
-    <button id="spending" class="quiet" aria-controls="costPanel"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg>Koszty API</button>
-    <button id="all" class="quiet"><svg><use href="#folder"/></svg>Folder spotkań</button>
+    <button id="menuKeys" class="quiet" aria-expanded="false" aria-controls="keysPanel"><svg viewBox="0 0 24 24"><circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/></svg>API keys</button>
+    <button id="spending" class="quiet" aria-controls="costPanel"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/></svg>API costs</button>
+    <button id="all" class="quiet"><svg><use href="#folder"/></svg>Meetings folder</button>
     <button id="updates" class="quiet" aria-haspopup="dialog" aria-controls="updatePanel">
       <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-      <span id="updateLabel" aria-live="polite">Aktualizacje</span>
+      <span id="updateLabel" aria-live="polite">Updates</span>
     </button>
   </aside>
   <main>
     <div class="row top">
-      <button class="quiet" id="toggleMeetings" aria-controls="meetings" aria-expanded="true" aria-label="Lista spotkań" title="Zwiń listę spotkań"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16M5 8h1m-1 4h1"/></svg></button>
+      <button class="quiet" id="toggleMeetings" aria-controls="meetings" aria-expanded="true" aria-label="Meeting list" title="Hide meeting list"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16M5 8h1m-1 4h1"/></svg></button>
       <span id="date"></span>
       <strong id="liveName"></strong>
-      <button class="quiet" id="historyQA" aria-controls="qaPanel" aria-expanded="false" title="Napisz pytanie"><svg viewBox="0 0 24 24"><path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/></svg><span>Napisz pytanie</span></button>
-      <button class="quiet" id="toggleMetrics" aria-label="Metryki" title="Pokaż lub ukryj koszty, czasy i poziomy dźwięku"><svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><span>Metryki</span></button>
-      <button class="quiet" id="editPrompts" aria-label="Prompty" title="Prompty"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg>Prompty</button>
-      <button class="quiet" id="sound" aria-label="Dźwięk" title="Dźwięk"><svg><use href="#mic"/></svg>Dźwięk <b id="sourceCount"></b></button>
-      <button class="quiet" id="settings" aria-label="Ustawienia" title="Ustawienia"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Ustawienia</button>
-      <div id="theme" role="group" aria-label="Motyw">
-        <button id="themeLight" class="quiet" aria-label="Jasny motyw" title="Jasny motyw"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button>
-        <button id="themeDark" class="quiet" aria-label="Ciemny motyw" title="Ciemny motyw"><svg viewBox="0 0 24 24"><path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/></svg></button>
+      <button class="quiet" id="historyQA" aria-controls="qaPanel" aria-expanded="false" title="Ask a question"><svg viewBox="0 0 24 24"><path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/></svg><span>Ask a question</span></button>
+      <button class="quiet" id="toggleMetrics" aria-label="Metrics" title="Show or hide costs, response times and audio levels"><svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><span>Metrics</span></button>
+      <button class="quiet" id="editPrompts" aria-label="Prompts" title="Prompts"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg>Prompts</button>
+      <button class="quiet" id="sound" aria-label="Audio" title="Audio"><svg><use href="#mic"/></svg>Audio <b id="sourceCount"></b></button>
+      <button class="quiet" id="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Settings</button>
+      <div id="theme" role="group" aria-label="Theme">
+        <button id="themeLight" class="quiet" aria-label="Light theme" title="Light theme"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button>
+        <button id="themeDark" class="quiet" aria-label="Dark theme" title="Dark theme"><svg viewBox="0 0 24 24"><path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/></svg></button>
       </div>
     </div>
     <div id="alert" role="alert" hidden></div>
     <section id="studio">
-      <input id="title" type="text" maxlength="100" placeholder="Nowe spotkanie" aria-label="Tytuł spotkania">
+      <input id="title" type="text" maxlength="100" placeholder="New meeting" aria-label="Meeting title">
       <div class="deck">
-        <div class="row"><span id="state">Gotowe do nagrania</span><strong id="clock">00:00:00</strong></div>
+        <div class="row"><span id="state">Ready to record</span><strong id="clock">00:00:00</strong></div>
         <canvas id="signal" aria-hidden="true"></canvas>
         <div class="actions">
-          <button id="record"><i></i>Rozpocznij nagrywanie</button>
-          <button id="pause" hidden>Wstrzymaj</button>
-          <button id="stop" hidden><i></i>Zakończ</button>
+          <button id="record"><i></i>Start recording</button>
+          <button id="pause" hidden>Pause</button>
+          <button id="stop" hidden><i></i>Stop</button>
         </div>
       </div>
       <div id="setup">
-        <h3>Przed spotkaniem</h3>
+        <h3>Before the meeting</h3>
         <div class="inputs">
-          <button class="quick" id="sourceQuick"><svg><use href="#mic"/></svg><span>Dźwięk<small id="sourceTag"></small></span><b>›</b></button>
-          <button class="quick" id="modelQuick"><svg><use href="#wave"/></svg><span>Modele i konto<small id="modelTag"></small></span><b>›</b></button>
-          <button class="quick" id="languageQuick"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Języki i słownik<small id="termsTag"></small></span><b>›</b></button>
+          <button class="quick" id="sourceQuick"><svg><use href="#mic"/></svg><span>Audio<small id="sourceTag"></small></span><b>›</b></button>
+          <button class="quick" id="modelQuick"><svg><use href="#wave"/></svg><span>Models and account<small id="modelTag"></small></span><b>›</b></button>
+          <button class="quick" id="languageQuick"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Languages and vocabulary<small id="termsTag"></small></span><b>›</b></button>
         </div>
-        <button id="prepareTopics" class="quiet">Tematy i wymagania ścieżki kariery ›</button>
+        <button id="prepareTopics" class="quiet">Topics and career requirements ›</button>
         <p id="notice"></p>
-        <button id="configure" hidden>Wybierz konto i modele</button>
+        <button id="configure" hidden>Choose an account and models</button>
       </div>
       <div id="live" hidden>
-        <div class="levels"><label>Mikrofon <progress id="m1" max="1" value="0"></progress></label><label>Komputer <progress id="m2" max="1" value="0"></progress></label></div>
+        <div class="levels"><label>Microphone <progress id="m1" max="1" value="0"></progress></label><label>Computer <progress id="m2" max="1" value="0"></progress></label></div>
         <button id="liveCost" class="bill" aria-controls="costPanel" hidden></button>
         <div class="panes">
-          <section class="pane" id="transcriptPane"><div class="row"><h3>Transkrypcja na żywo</h3><button id="follow" hidden>↓ Na żywo</button><span id="speaker"></span></div><div id="scroll" class="turns"><div id="captions"></div><div id="preview"></div></div>
-            <div id="learning"><div id="suggestions"></div><button id="manageTerms" class="quiet">Słownik ›</button></div>
+          <section class="pane" id="transcriptPane"><div class="row"><h3>Live transcript</h3><button id="follow" hidden>↓ Live</button><span id="speaker"></span></div><div id="scroll" class="turns"><div id="captions"></div><div id="preview"></div></div>
+            <div id="learning"><div id="suggestions"></div><button id="manageTerms" class="quiet">Vocabulary ›</button></div>
           </section>
           <section class="right">
-            <div class="pane accent"><div class="row"><h3>Podpowiedź</h3><button class="stats" id="hintStats" title="Czas ostatniej pełnej odpowiedzi · szczegóły pomiarów">—</button><span class="countdown" id="hintNext"></span><button id="hintNow">Podpowiedz</button></div><div id="hint" aria-live="polite"></div></div>
-            <div id="liveDivider" role="separator" aria-label="Podział podpowiedzi i notatki" aria-controls="hint summary" aria-orientation="horizontal" tabindex="0" title="Przeciągnij, aby zmienić proporcje. Dwuklik przywraca 30% na podpowiedź."></div>
-            <div class="pane"><div class="row"><h3>Notatka na żywo</h3><button class="stats" id="summaryStats" title="Czas ostatniej pełnej odpowiedzi · szczegóły pomiarów">—</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Odśwież</button></div><div id="summary"></div></div>
+            <div class="pane accent"><div class="row"><h3>Hint</h3><button class="stats" id="hintStats" title="Last full response time · measurement details">—</button><span class="countdown" id="hintNext"></span><button id="hintNow">Get hint</button></div><div id="hint" aria-live="polite"></div></div>
+            <div id="liveDivider" role="separator" aria-label="Resize hint and live notes" aria-controls="hint summary" aria-orientation="horizontal" tabindex="0" title="Drag to resize. Double-click to give the hint 30% of the space."></div>
+            <div class="pane"><div class="row"><h3>Live notes</h3><button class="stats" id="summaryStats" title="Last full response time · measurement details">—</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Refresh</button></div><div id="summary"></div></div>
           </section>
         </div>
       </div>
     </section>
     <section id="result" hidden>
-      <div id="resultTitle" class="row"><h1 id="name"></h1><button id="rename" class="quiet" title="Zmień tytuł" aria-label="Zmień tytuł"><svg viewBox="0 0 24 24"><path d="m15 6 3 3M5 15 17 3l4 4L9 19l-5 1Z"/></svg></button></div>
+      <div id="resultTitle" class="row"><h1 id="name"></h1><button id="rename" class="quiet" title="Rename meeting" aria-label="Rename meeting"><svg viewBox="0 0 24 24"><path d="m15 6 3 3M5 15 17 3l4 4L9 19l-5 1Z"/></svg></button></div>
       <form id="titleForm" hidden>
-        <label for="saveTitle">Tytuł spotkania</label>
-        <div class="row"><input id="saveTitle" type="text" maxlength="100" required autocomplete="off"><button type="button" id="suggestTitle" class="quiet" title="Zaproponuj inny tytuł" aria-label="Zaproponuj inny tytuł"><svg viewBox="0 0 24 24"><path d="m10 5 2.5 6L19 13l-6.5 2.5L10 22l-2.5-6.5L1 13l6.5-2ZM19 2v6m-3-3h6"/></svg></button></div>
-        <div class="row"><small id="titleStatus" role="status"></small><button type="button" id="cancelTitle" class="quiet">Anuluj</button><button id="confirmTitle">Zapisz</button></div>
+        <label for="saveTitle">Meeting title</label>
+        <div class="row"><input id="saveTitle" type="text" maxlength="100" required autocomplete="off"><button type="button" id="suggestTitle" class="quiet" title="Suggest another title" aria-label="Suggest another title"><svg viewBox="0 0 24 24"><path d="m10 5 2.5 6L19 13l-6.5 2.5L10 22l-2.5-6.5L1 13l6.5-2ZM19 2v6m-3-3h6"/></svg></button></div>
+        <div class="row"><small id="titleStatus" role="status"></small><button type="button" id="cancelTitle" class="quiet">Cancel</button><button id="confirmTitle">Save</button></div>
       </form>
-      <div class="row resultActions"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Pliki spotkania</button><button id="resume" title="Kontynuuj nagrywanie w tym samym spotkaniu"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></svg>Wznów</button></div>
+      <div class="row resultActions"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Meeting files</button><button id="resume" title="Continue recording this meeting"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></svg>Resume</button></div>
       <button id="savedCost" class="bill" aria-controls="costPanel" hidden></button>
-      <div class="tabs"><button id="brief">Notatka</button><button id="full">Transkrypcja</button><button id="questionsTab">Pytania</button><button id="quality" title="Kontrola jakości transkrypcji">Jakość</button></div>
+      <div class="tabs"><button id="brief">Notes</button><button id="full">Transcript</button><button id="questionsTab">Questions</button><button id="quality" title="Transcript quality">Quality</button></div>
       <section id="savedQA" hidden>
-        <p id="noQuestions">Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania.</p>
+        <p id="noQuestions">No saved questions yet. Ask about this meeting.</p>
         <div id="savedAnswers"></div>
         <div id="savedComposer">
-          <p id="analysisOff" hidden>Analiza jest wyłączona. Aby zadać pytanie przez API, włącz ją w panelu Modele i konto.</p>
-          <div class="row"><b>Dopytaj o spotkanie</b><button id="qaModel" class="quiet" title="Zmień konto lub model"></button></div>
-          <button id="replyTo" title="Usuń odniesienie do odpowiedzi" hidden></button>
+          <p id="analysisOff" hidden>Analysis is off. Enable it in Models and account to ask questions via the API.</p>
+          <div class="row"><b>Ask about this meeting</b><button id="qaModel" class="quiet" title="Change account or model"></button></div>
+          <button id="replyTo" title="Remove reply reference" hidden></button>
         </div>
       </section>
-      <article id="text" tabindex="0" aria-label="Treść spotkania"></article>
+      <article id="text" tabindex="0" aria-label="Meeting content"></article>
     </section>
   </main>
+  <dialog id="languagePanel" aria-labelledby="languageHeading">
+    <form method="dialog">
+      <h2 id="languageHeading">Interface language</h2>
+      <select id="languageChoice" aria-labelledby="languageHeading">
+        <option value="en" lang="en">English</option>
+        <option value="pl" lang="pl">Polski</option>
+      </select>
+      <p>Reloading will discard unsaved drafts. Your transcription languages will stay the same.</p>
+      <div class="row"><button class="quiet" value="cancel">Cancel</button><button id="applyLanguage" value="apply">Apply and reload</button></div>
+    </form>
+  </dialog>
   <dialog id="updatePanel" aria-labelledby="updateTitle" aria-describedby="updateMessage">
-    <header id="updateTitle">Aktualizacje<button class="quiet" id="closeUpdate" aria-label="Zamknij aktualizacje">×</button></header>
+    <header id="updateTitle">Updates<button class="quiet" id="closeUpdate" aria-label="Close updates">×</button></header>
     <div class="row"><small id="currentVersion"></small><span id="newVersion" hidden></span></div>
     <p role="status" id="updateMessage"></p>
-    <button id="installUpdate" hidden>Aktualizuj i uruchom ponownie</button>
+    <button id="installUpdate" hidden>Update and restart</button>
     <div class="row">
-      <button id="checkUpdate" class="quiet">Sprawdź ponownie</button>
-      <button id="openReleases" class="quiet">Wydania na GitHubie <span aria-hidden="true">↗</span></button>
+      <button id="checkUpdate" class="quiet">Check again</button>
+      <button id="openReleases" class="quiet">GitHub releases <span aria-hidden="true">↗</span></button>
     </div>
   </dialog>
   <dialog id="qualityPanel" aria-labelledby="qualityTitle">
-    <header><h2 id="qualityTitle">Kontrola jakości</h2><button class="quiet" id="qualityClose" aria-label="Zamknij kontrolę jakości">×</button></header>
+    <header><h2 id="qualityTitle">Quality review</h2><button class="quiet" id="qualityClose" aria-label="Close quality review">×</button></header>
     <div id="qualityCounts"></div>
     <div class="qualityActions">
-      <button id="repair">Popraw automatycznie</button>
-      <button id="undoQuality" class="quiet">Cofnij zmianę</button>
-      <button id="rebuildNote" class="quiet">Utwórz ponownie notatkę</button>
+      <button id="repair">Fix automatically</button>
+      <button id="undoQuality" class="quiet">Undo change</button>
+      <button id="rebuildNote" class="quiet">Regenerate notes</button>
     </div>
-    <small>Poprawianie audio wysyła wybrane fragmenty do OpenAI · gpt-transcribe. Zmiany tekstu i mówców pozostawiają wcześniejszą notatkę bez zmian.</small>
+    <small>Audio repair sends selected clips to OpenAI gpt-transcribe. Text and speaker edits leave existing notes unchanged.</small>
     <div class="qualityActions">
-      <button id="importTeams" class="quiet">Porównaj z Teams</button>
+      <button id="importTeams" class="quiet">Compare with Teams</button>
       <input id="teamsFile" type="file" accept=".docx,.vtt,.txt" hidden>
       <button id="applyTeams" hidden></button>
-      <select id="qualityFilter" aria-label="Pokaż wypowiedzi">
-        <option value="issues">Do sprawdzenia</option><option value="unknown">Niepewni mówcy</option>
-        <option value="repaired">Poprawione</option><option value="all">Wszystkie</option>
-        <option value="teams">Porównanie Teams</option>
+      <select id="qualityFilter" aria-label="Show turns">
+        <option value="issues">Needs review</option><option value="unknown">Uncertain speakers</option>
+        <option value="repaired">Corrected</option><option value="all">All</option>
+        <option value="teams">Teams comparison</option>
       </select>
     </div>
     <small role="status" id="qualityStatus"></small>
@@ -158,198 +172,198 @@
   </dialog>
   <dialog id="speakerEditor" aria-labelledby="speakerTitle">
     <form id="speakerForm">
-      <h2 id="speakerTitle">Kto to powiedział?</h2>
+      <h2 id="speakerTitle">Who said this?</h2>
       <p id="speakerTurn"></p>
-      <label for="speakerName">Rozmówca</label>
+      <label for="speakerName">Speaker</label>
       <input id="speakerName" maxlength="100" required autocomplete="off">
-      <div class="row"><button id="unknownSpeaker" type="button" class="quiet">Rozmówcy</button><button type="button" id="cancelSpeaker" class="quiet">Anuluj</button><button>Zapisz</button></div>
-      <label><input id="speakerChannel" type="checkbox"> Cały kanał komputera (1:1) poza ręcznymi korektami</label>
+      <div class="row"><button id="unknownSpeaker" type="button" class="quiet">Others</button><button type="button" id="cancelSpeaker" class="quiet">Cancel</button><button>Save</button></div>
+      <label><input id="speakerChannel" type="checkbox"> Apply to all computer audio (1:1), keeping manual edits</label>
       <small id="speakerError" role="alert"></small>
     </form>
   </dialog>
   <dialog id="diagnostics" aria-labelledby="testTitle">
-    <header id="testTitle">Test Teams<button aria-label="Zamknij test" data-close>×</button></header>
-    <div class="row"><strong class="localTest">Lokalnie · 0 USD</strong><small id="testWindows"></small></div>
-    <p>W aplikacji Teams otwórz panel transkrypcji i pozostaw okno rozmowy widoczne. Porównaj poniższe wpisy z tym, co widzisz w Teams.</p>
+    <header id="testTitle">Test Teams<button aria-label="Close test" data-close>×</button></header>
+    <div class="row"><strong class="localTest">Local · USD 0</strong><small id="testWindows"></small></div>
+    <p>Open the transcript in Teams and keep the meeting window visible. Compare these entries with the ones in Teams.</p>
     <div class="pane" id="testCard" role="status">
       <h3 id="testStatus"></h3><strong id="testName"></strong><small id="testAge"></small>
     </div>
-    <h3>Ostatnie wpisy z panelu</h3>
+    <h3>Recent entries</h3>
     <div id="testRows"></div>
-    <label for="testPhrase">Sprawdź przypisanie wypowiedzi</label>
-    <input id="testPhrase" placeholder="Wpisz kilka słów z ostatniej wypowiedzi" maxlength="300" autocomplete="off" spellcheck="false">
+    <label for="testPhrase">Check speaker match</label>
+    <input id="testPhrase" placeholder="Type a few words from the last turn" maxlength="300" autocomplete="off" spellcheck="false">
     <div id="testMatch"></div>
-    <p>Test odczytuje widoczny tekst przez UI Automation. Nie nagrywa dźwięku, nie wysyła tekstu do modeli i nie zapisuje historii.</p>
-    <button id="testStop" data-close>Zakończ test</button>
+    <p>This test reads visible text using UI Automation. It does not record audio, send text to models or save history.</p>
+    <button id="testStop" data-close>End test</button>
   </dialog>
-  <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Szerokość paneli" tabindex="0" title="Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić domyślną."></div>
-  <section id="dock" aria-label="Panele boczne" hidden>
+  <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Panel width" tabindex="0" title="Drag to resize. Double-click to restore the default width."></div>
+  <section id="dock" aria-label="Side panels" hidden>
     <div id="panels">
   <dialog id="topicsPanel" aria-labelledby="topicsTitle">
-    <header><h2 id="topicsTitle">Tematy i wymagania</h2><button aria-label="Zamknij tematy" data-close>×</button></header>
-    <h3>Ścieżki kariery</h3>
-    <small>Wybierz pliki TXT, MD lub CSV w UTF-8. Minuta wyszuka wymagania lokalnie i wyśle fragmenty do modeli podpowiedzi i pytań podczas tego spotkania.</small>
+    <header><h2 id="topicsTitle">Topics and requirements</h2><button aria-label="Close topics" data-close>×</button></header>
+    <h3>Career paths</h3>
+    <small>Choose UTF-8 TXT, MD or CSV files. Minuta searches them locally and sends relevant excerpts to the hint and question models during this meeting.</small>
     <input id="careerFiles" type="file" multiple hidden accept=".txt,.md,.csv">
-    <button id="addCareerFiles" class="quiet">＋ Dodaj pliki</button>
+    <button id="addCareerFiles" class="quiet">＋ Add files</button>
     <div id="careerSources"></div>
     <small id="sourceMessage" role="status"></small>
-    <h3 id="topicCount">Tematy spotkania</h3>
-    <small>Podpowiedzi aktualizują listę. Możesz zmienić status każdego tematu.</small>
+    <h3 id="topicCount">Meeting topics</h3>
+    <small>Hints update this list. You can change each topic’s status.</small>
     <form id="topicForm" class="row">
-      <input id="newTopic" placeholder="O co chcesz dopytać?" aria-label="Nowy temat" maxlength="180" required autocomplete="off">
-      <button>Dodaj</button>
+      <input id="newTopic" placeholder="What would you like to follow up on?" aria-label="New topic" maxlength="180" required autocomplete="off">
+      <button>Add</button>
     </form>
     <small id="topicMessage" role="status"></small>
     <div id="topicList"></div>
   </dialog>
   <dialog id="manualPanel" aria-labelledby="manualTitle">
-    <header><h2 id="manualTitle">Moje notatki</h2><button aria-label="Zamknij notatki" data-close>×</button></header>
-    <textarea id="manual" aria-label="Moje notatki" placeholder="Notatki zapiszą się lokalnie razem ze spotkaniem."></textarea>
+    <header><h2 id="manualTitle">My notes</h2><button aria-label="Close notes" data-close>×</button></header>
+    <textarea id="manual" aria-label="My notes" placeholder="Your notes will be saved locally with this meeting."></textarea>
     <div id="pickedLive" hidden></div>
   </dialog>
   <dialog id="qaPanel" aria-labelledby="qaTitle">
-    <header><h2 id="qaTitle">Pytania <span id="qaCount"></span></h2><button id="expandQA" class="quiet" title="Ukryj drugi panel" hidden>Tylko pytania</button><button aria-label="Zamknij pytania" data-close>×</button></header>
+    <header><h2 id="qaTitle">Questions <span id="qaCount"></span></h2><button id="expandQA" class="quiet" title="Hide second panel" hidden>Questions only</button><button aria-label="Close questions" data-close>×</button></header>
     <div id="liveAnswers"><div id="answer" aria-live="polite"></div></div>
     <div id="liveComposer"><form id="questionForm">
       <div id="askInstructions" hidden>
-        <div class="row"><label for="askPrompt">Instrukcja odpowiedzi</label><small>Wszystkie spotkania</small></div>
-        <textarea id="askPrompt" rows="2" placeholder="Np. Odpowiadaj krótko, w punktach."></textarea>
+        <div class="row"><label for="askPrompt">Answer instructions</label><small>All meetings</small></div>
+        <textarea id="askPrompt" rows="2" placeholder="For example, use short bullet points."></textarea>
       </div>
       <div id="questionBox">
-        <textarea id="question" rows="2" placeholder="Zapytaj o rozmowę lub wklej obraz…" aria-label="Pytanie do asystenta"></textarea>
+        <textarea id="question" rows="2" placeholder="Ask about the meeting or paste an image…" aria-label="Question for the assistant"></textarea>
         <div class="row">
           <input type="file" id="photoFile" accept="image/png,image/jpeg,image/webp" hidden>
-          <button type="button" class="quiet" id="attach" title="Dodaj zdjęcie lub wklej je do pola pytania" aria-label="Dodaj zdjęcie"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
-          <button type="button" class="quiet" id="photo" hidden aria-label="Usuń zdjęcie" title="Usuń zdjęcie"><canvas id="thumb" width="72" height="56"></canvas>×</button>
-          <button type="button" class="quiet" id="editAskPrompt" aria-controls="askInstructions" aria-expanded="false" title="Edytuj instrukcję odpowiedzi"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg>Prompt</button>
-          <button id="ask" title="Enter wysyła · Shift+Enter dodaje wiersz">Zapytaj<svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+          <button type="button" class="quiet" id="attach" title="Add an image or paste it into the question field" aria-label="Add image"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 3 5-6 5 5"/></svg></button>
+          <button type="button" class="quiet" id="photo" hidden aria-label="Remove image" title="Remove image"><canvas id="thumb" width="72" height="56"></canvas>×</button>
+          <button type="button" class="quiet" id="editAskPrompt" aria-controls="askInstructions" aria-expanded="false" title="Edit answer instructions"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/></svg>Prompt</button>
+          <button id="ask" title="Enter to send · Shift+Enter for a new line">Ask<svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
         </div>
       </div>
     </form></div>
   </dialog>
   <dialog id="costPanel" aria-labelledby="costTitle">
-    <header><h2 id="costTitle">Koszty i czasy odpowiedzi</h2><button aria-label="Zamknij koszty" data-close>×</button></header>
-    <label id="periodLabel">Okres<select id="period"></select></label>
+    <header><h2 id="costTitle">Costs and response times</h2><button aria-label="Close costs" data-close>×</button></header>
+    <label id="periodLabel">Period<select id="period"></select></label>
     <div id="costContent"></div>
-    <p>Szacunek w USD według standardowych stawek dostawców z 14.12.2026. Nie uwzględnia rabatów, podatków ani darmowych limitów. Czas wysłanego audio sumuję osobno dla mikrofonów i dźwięku komputera. Gemini Live ma stawkę uśrednioną.</p>
+    <p>Estimated USD costs use standard provider rates as of December 14, 2026. Discounts, taxes and free allowances are excluded. Audio time is counted separately for microphones and computer audio. Gemini Live uses an average rate.</p>
   </dialog>
   <dialog id="audioPanel" aria-labelledby="audioTitle">
-    <header><h2 id="audioTitle">Dźwięk</h2><button aria-label="Zamknij dźwięk" data-close>×</button></header>
-    <p>Możesz zaznaczyć kilka urządzeń. Źródła w każdej grupie są miksowane do jednego kanału.</p>
-    <div class="row"><h3>Mikrofony · Ja</h3><button class="quiet" id="reloadAudio">Odśwież</button></div>
+    <header><h2 id="audioTitle">Audio</h2><button aria-label="Close audio settings" data-close>×</button></header>
+    <p>Select one or more devices. Minuta mixes each group into one channel.</p>
+    <div class="row"><h3>Microphones · Me</h3><button class="quiet" id="reloadAudio">Refresh</button></div>
     <div id="microphones"></div>
-    <h3>Dźwięk komputera · Rozmówcy</h3>
+    <h3>Computer audio · Others</h3>
     <div id="outputs"></div>
-    <p>Wybierz wyjście używane w Teams. Do nagrania trafią wszystkie dźwięki z zaznaczonych wyjść.</p>
+    <p>Select the output used by Teams. All sounds on the selected outputs will be recorded.</p>
     <p id="audioError" role="alert"></p>
-    <button id="applyAudio">Zastosuj</button>
+    <button id="applyAudio">Apply</button>
   </dialog>
   <dialog id="modelsPanel" aria-labelledby="modelsTitle" class="setting">
-    <header><h2 id="modelsTitle">Modele i konto</h2><button aria-label="Zamknij modele" data-close>×</button></header>
+    <header><h2 id="modelsTitle">Models and account</h2><button aria-label="Close model settings" data-close>×</button></header>
     <section id="models">
-      <label>Konto API<select id="account"><option value="">Wybierz konto</option><option value="personal">Prywatne</option><option value="work">Służbowe</option></select></label>
-      <label>Transkrypcja<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (po frazie)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · lokalnie, po frazie</option></select></label>
-      <label>Opóźnienie<select id="delay"><option value="minimal">Minimalne</option><option value="low">Małe</option><option value="medium" selected>Średnie</option><option value="high">Duże · więcej kontekstu</option><option value="xhigh">Największe</option></select></label>
-      <small id="delayHelp">Przy zmianach języka zacznij od średniego opóźnienia. Większe daje modelowi więcej kontekstu przed wyświetleniem tekstu.</small>
-      <label id="contextLabel">Kontekst tego spotkania<input id="context" maxlength="800" placeholder="Temat spotkania, projekty, imiona…"></label>
+      <label>API account<select id="account"><option value="">Choose an account</option><option value="personal">Personal</option><option value="work">Work</option></select></label>
+      <label>Transcript<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (per phrase)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · local, per phrase</option></select></label>
+      <label>Latency<select id="delay"><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High · more context</option><option value="xhigh">Highest</option></select></label>
+      <small id="delayHelp">For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.</small>
+      <label id="contextLabel">Meeting context<input id="context" maxlength="800" placeholder="Topic, projects, names…"></label>
       <div id="adaptiveControls">
-        <button type="button" class="quiet device" id="adaptive" aria-pressed="true">Wykrywaj cichą mowę</button>
-        <small>Próg dostosowuje się do tła. Minuta wzmacnia cichy mikrofon dla OpenAI i zostawia więcej czasu na krótkie pauzy. Może to zwiększyć koszt audio.</small>
+        <button type="button" class="quiet device" id="adaptive" aria-pressed="true">Detect quiet speech</button>
+        <small>Minuta adapts the threshold to background noise, boosts quiet microphones for OpenAI and allows longer pauses. This can increase audio costs.</small>
       </div>
-      <button type="button" class="quiet device" id="teams" aria-pressed="true">Nazwy mówców z panelu transkrypcji Teams</button>
-      <p>Otwórz transkrypcję w oknie spotkania Teams. Przy braku dopasowania zobaczysz „Ja” i „Rozmówcy”.</p>
-      <button id="pair" class="quiet device" type="button" aria-pressed="false">Rozmowa 1:1</button>
-      <label id="pairLabel" hidden>Rozmówca z komputera<input id="pairName" placeholder="Wykryj z Teams" maxlength="100"></label>
+      <button type="button" class="quiet device" id="teams" aria-pressed="true">Speaker names from the Teams transcript</button>
+      <p>Open the transcript in your Teams meeting. When no name matches, Minuta shows “Me” and “Others”.</p>
+      <button id="pair" class="quiet device" type="button" aria-pressed="false">One-on-one</button>
+      <label id="pairLabel" hidden>Remote speaker<input id="pairName" placeholder="Detect from Teams" maxlength="100"></label>
       <div id="repairSettings">
-        <button id="autoRepair" class="quiet device" type="button" aria-pressed="true">Popraw transkrypcję przed notatką</button>
-        <small>Po nagraniu OpenAI ponownie rozpozna podejrzane fragmenty. Dodatkowy koszt ok. 0,0045 USD/min poprawianego audio.</small>
+        <button id="autoRepair" class="quiet device" type="button" aria-pressed="true">Repair transcript before generating notes</button>
+        <small>After recording, OpenAI transcribes flagged clips again. This costs about USD 0.0045 per minute of repaired audio.</small>
       </div>
-      <h3>Analiza rozmowy</h3>
-      <button type="button" class="quiet device" id="analysis" aria-pressed="true">Podpowiedzi, pytania i podsumowania</button>
+      <h3>Meeting analysis</h3>
+      <button type="button" class="quiet device" id="analysis" aria-pressed="true">Hints, questions and summaries</button>
       <div id="analysisSettings">
-        <label for="brain">Podpowiedzi</label>
+        <label for="brain">Hints</label>
         <button id="brain" class="modelChoice" aria-haspopup="dialog"></button>
-        <label for="questionModel">Pytania podczas i po spotkaniu</label>
+        <label for="questionModel">Questions during and after meetings</label>
         <button id="questionModel" class="modelChoice" aria-haspopup="dialog"></button>
-        <label for="writer">Notatka na żywo</label>
+        <label for="writer">Live notes</label>
         <button id="writer" class="modelChoice" aria-haspopup="dialog"></button>
-        <label for="finalModel">Podsumowanie końcowe</label>
+        <label for="finalModel">Final summary</label>
         <button id="finalModel" class="modelChoice" aria-haspopup="dialog"></button>
       </div>
-      <p id="apiHelp"></p><button id="toKeys">Ustaw klucze API</button>
+      <p id="apiHelp"></p><button id="toKeys">Set up API keys</button>
     </section>
   </dialog>
   <dialog id="termsPanel" aria-labelledby="termsTitle" class="setting">
-    <header><h2 id="termsTitle">Języki i słownik</h2><button aria-label="Zamknij słownik" data-close>×</button></header>
+    <header><h2 id="termsTitle">Languages and vocabulary</h2><button aria-label="Close vocabulary" data-close>×</button></header>
     <section id="terms">
-      <div class="row"><h3>Języki rozmowy</h3><select id="langMode" aria-label="Wykrywanie języków"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
+      <div class="row"><h3>Spoken languages</h3><select id="langMode" aria-label="Language detection"><option value="auto">Add automatically</option><option value="suggest">Suggest</option><option value="off">Manual only</option></select></div>
       <div id="languages" class="tags"></div>
-      <button type="button" class="quiet device" id="polishContext" aria-pressed="true">Głównie po polsku, ze zmianami na angielski</button>
-      <input type="search" role="combobox" id="languageSearch" aria-controls="choices" aria-expanded="false" aria-label="Szukaj języka" placeholder="Szukaj języka, np. niemiecki lub de" autocomplete="off">
+      <button type="button" class="quiet device" id="polishContext" aria-pressed="true">Mainly Polish with switches to English</button>
+      <input type="search" role="combobox" id="languageSearch" aria-controls="choices" aria-expanded="false" aria-label="Find a language" placeholder="Search for a language, e.g. German or de" autocomplete="off">
       <div id="choices" role="listbox" hidden></div>
-      <div class="row"><h3>Słownik pojęć</h3><select id="termMode" aria-label="Wykrywanie pojęć"><option value="auto">Dodawaj automatycznie</option><option value="suggest">Proponuj</option><option value="off">Tylko ręcznie</option></select></div>
-      <button id="importTerms" hidden>Przenieś poprzedni wspólny słownik i języki do tego profilu</button>
-      <form id="termForm"><input id="termInput" placeholder="Nowe pojęcia, np. Argo CD" aria-label="Dodaj pojęcia" autocomplete="off"><button>Dodaj</button></form>
+      <div class="row"><h3>Vocabulary</h3><select id="termMode" aria-label="Term detection"><option value="auto">Add automatically</option><option value="suggest">Suggest</option><option value="off">Manual only</option></select></div>
+      <button id="importTerms" hidden>Import the previous shared vocabulary and languages into this profile</button>
+      <form id="termForm"><input id="termInput" placeholder="New terms, e.g. Argo CD" aria-label="Add terms" autocomplete="off"><button>Add</button></form>
       <div id="termLibrary">
         <div id="termFilter">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-          <input type="search" id="termSearch" placeholder="Szukaj w słowniku…" aria-label="Szukaj w słowniku" aria-controls="keywords" autocomplete="off" spellcheck="false">
+          <input type="search" id="termSearch" placeholder="Search vocabulary…" aria-label="Search vocabulary" aria-controls="keywords" autocomplete="off" spellcheck="false">
           <span id="termCount" role="status"></span>
         </div>
-        <p id="geminiTermsLimit" hidden>Transkrypcja Gemini korzysta z pierwszych 1000 dodanych pojęć. Pozostałe są nadal w słowniku.</p>
-        <ul id="keywords" aria-label="Zapisane pojęcia"></ul>
+        <p id="geminiTermsLimit" hidden>Gemini transcription uses the first 1,000 terms added. The remaining terms stay in your vocabulary.</p>
+        <ul id="keywords" aria-label="Saved terms"></ul>
       </div>
-      <p>Po dwóch osobnych wypowiedziach pewne rozpoznania trafią do ustawień automatycznie. Pozostałe propozycje możesz zaakceptować w trakcie rozmowy. Ustawienia są pamiętane po zamknięciu aplikacji.</p>
+      <p>Minuta automatically adds high-confidence matches after two separate turns. You can accept other suggestions during the meeting. Settings persist between sessions.</p>
       <div id="moreSuggestions"></div>
     </section>
   </dialog>
   <dialog id="promptsPanel" aria-labelledby="promptsTitle" class="setting">
-    <header><h2 id="promptsTitle">Prompty</h2><small id="timing"></small><button aria-label="Zamknij prompty" data-close>×</button></header>
+    <header><h2 id="promptsTitle">Prompts</h2><small id="timing"></small><button aria-label="Close prompts" data-close>×</button></header>
       <section id="prompts">
-        <button type="button" class="quiet device" id="showMetrics" aria-pressed="false">Pokazuj na żywo koszty, czasy i poziomy dźwięku</button>
+        <button type="button" class="quiet device" id="showMetrics" aria-pressed="false">Show live costs, response times and audio levels</button>
         <details data-task="hint" open>
-          <summary>Podpowiedzi<small></small></summary>
-          <div class="row"><label for="hintTime">Częstotliwość</label><select id="hintTime" aria-label="Częstotliwość podpowiedzi"><option value="3">Co 3 s</option><option value="5">Co 5 s</option><option value="8">Co 8 s</option><option value="15" selected>Co 15 s</option><option value="30">Co 30 s</option><option value="0">Na żądanie</option></select></div>
-          <textarea id="hintPrompt" aria-label="Instrukcja podpowiedzi">Zaproponuj w jednym zdaniu konkretną odpowiedź, którą mogę wypowiedzieć wprost. Gdy brakuje faktów, zaproponuj sposób ich sprawdzenia lub następny krok.</textarea>
-          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
-          <button type="button" class="quiet device" id="useQA" aria-pressed="true">Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach</button>
+          <summary>Hints<small></small></summary>
+          <div class="row"><label for="hintTime">Frequency</label><select id="hintTime" aria-label="Hint frequency"><option value="3">Every 3 s</option><option value="5">Every 5 s</option><option value="8">Every 8 s</option><option value="15" selected>Every 15 s</option><option value="30">Every 30 s</option><option value="0">On demand</option></select></div>
+          <textarea id="hintPrompt" aria-label="Hint instructions">Suggest one specific sentence I can say directly. If facts are missing, suggest how to verify them or what to do next.</textarea>
+          <button class="quiet resetPrompt">Restore defaults</button>
+          <button type="button" class="quiet device" id="useQA" aria-pressed="true">Use the latest question and answer in hints</button>
         </details>
         <details data-task="ask">
-          <summary>Pytania<small></small></summary>
-          <small>Wspólna instrukcja dla pytań podczas spotkania i po nim. Możesz ją też zmienić w panelu pytań.</small>
-          <textarea id="askEditor" aria-label="Instrukcja pytań">Odpowiedz w języku pytania. Zacznij od konkretnej odpowiedzi. Przywołaj istotne wypowiedzi i zaznacz, czego brakuje do rozstrzygnięcia sprawy.</textarea>
-          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+          <summary>Questions<small></small></summary>
+          <small>These instructions apply to questions during and after meetings. You can also edit them in the Questions panel.</small>
+          <textarea id="askEditor" aria-label="Question instructions">Reply in the language of the question. Start with a direct answer. Cite relevant statements and identify any missing facts needed to reach a conclusion.</textarea>
+          <button class="quiet resetPrompt">Restore defaults</button>
         </details>
         <details data-task="summary">
-          <summary>Notatka na żywo<small></small></summary>
-          <div class="row"><label for="summaryTime">Częstotliwość</label><select id="summaryTime" aria-label="Odświeżanie notatki na żywo"><option value="20">Co 20 s</option><option value="40">Co 40 s</option><option value="45">Co 45 s</option><option value="90">Co 90 s</option><option value="120">Co 2 min</option><option value="180" selected>Co 3 min</option><option value="300">Co 5 min</option><option value="600">Co 10 min</option><option value="0">Na żądanie</option></select></div>
-          <textarea id="summaryPrompt" aria-label="Instrukcja notatki na żywo">Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje.</textarea>
-          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+          <summary>Live notes<small></small></summary>
+          <div class="row"><label for="summaryTime">Frequency</label><select id="summaryTime" aria-label="Live notes refresh interval"><option value="20">Every 20 s</option><option value="40">Every 40 s</option><option value="45">Every 45 s</option><option value="90">Every 90 s</option><option value="120">Every 2 min</option><option value="180" selected>Every 3 min</option><option value="300">Every 5 min</option><option value="600">Every 10 min</option><option value="0">On demand</option></select></div>
+          <textarea id="summaryPrompt" aria-label="Live notes instructions">Write in English, preserving technical terms. List decisions, tasks with owners and deadlines, and open questions as bullet points. Omit empty sections.</textarea>
+          <button class="quiet resetPrompt">Restore defaults</button>
         </details>
         <details data-task="final">
-          <summary>Pełna notatka<small></small></summary>
-          <button type="button" class="quiet device" id="finalSummary" aria-pressed="true">Podsumuj przy zakończeniu spotkania</button>
-          <small>Po zakończeniu model dostanie całą transkrypcję, kontekst spotkania, słownik, notatkę na żywo, Twoje notatki i wybrane pytania oraz odpowiedzi. Długa rozmowa może wymagać kilku płatnych wywołań.</small>
-          <textarea id="finalPrompt" aria-label="Instrukcja pełnej notatki">Przygotuj pełną notatkę po polsku, zachowując oryginalne terminy techniczne. Zacznij od krótkiego podsumowania. Opisz najważniejsze tematy, decyzje i ich uzasadnienie. Oddziel propozycje od ustaleń. Wypisz zadania z osobami i terminami, jeśli je podano, oraz otwarte pytania. Uwzględnij późniejsze korekty. Przy kluczowych ustaleniach podaj mówcę i czas wypowiedzi.</textarea>
-          <button class="quiet resetPrompt">Przywróć domyślną instrukcję</button>
+          <summary>Full notes<small></small></summary>
+          <button type="button" class="quiet device" id="finalSummary" aria-pressed="true">Summarize when the meeting ends</button>
+          <small>After the meeting, the model receives the full transcript, context, vocabulary, live notes, your notes and selected questions and answers. Long meetings may require several paid requests.</small>
+          <textarea id="finalPrompt" aria-label="Full notes instructions">Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions.</textarea>
+          <button class="quiet resetPrompt">Restore defaults</button>
         </details>
       </section>
 
   </dialog>
   <dialog id="keysPanel" aria-labelledby="keysTitle" class="setting">
-    <header><h2 id="keysTitle">Klucze API</h2><button aria-label="Zamknij klucze" data-close>×</button></header>
+    <header><h2 id="keysTitle">API keys</h2><button aria-label="Close API keys" data-close>×</button></header>
     <section id="keys">
-      <label>Konto API<select id="keyAccount"><option value="personal">Prywatne</option><option value="work">Służbowe</option></select></label>
-      <p>Minuta zapisuje klucze w Menedżerze poświadczeń Windows. Zapisany klucz ma pierwszeństwo przed zmienną środowiskową.</p>
+      <label>API account<select id="keyAccount"><option value="personal">Personal</option><option value="work">Work</option></select></label>
+      <p>Minuta stores keys in Windows Credential Manager. A saved key takes precedence over an environment variable.</p>
       <div id="keyForms"></div>
       <p id="keyMessage" role="status"></p>
     </section>
   </dialog>
   <dialog id="picker" aria-labelledby="pickTitle">
-    <header><span id="pickTitle"></span><button aria-label="Wróć" data-close>×</button></header>
-    <input id="modelSearch" type="search" aria-label="Szukaj modelu" placeholder="Szukaj modelu lub wpisz ID" autocomplete="off" autofocus>
-    <div class="row"><small id="catalogStatus" role="status"></small><button class="quiet" id="refreshModels">Odśwież</button></div>
-    <div id="catalogFilters" aria-label="Dostawcy"></div>
+    <header><span id="pickTitle"></span><button aria-label="Back" data-close>×</button></header>
+    <input id="modelSearch" type="search" aria-label="Find a model" placeholder="Search or enter a model ID" autocomplete="off" autofocus>
+    <div class="row"><small id="catalogStatus" role="status"></small><button class="quiet" id="refreshModels">Refresh</button></div>
+    <div id="catalogFilters" aria-label="Providers"></div>
     <div id="catalog"></div>
   </dialog>
     </div>
