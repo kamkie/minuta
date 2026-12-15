@@ -122,7 +122,9 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
             if !turns.starts_with("\n\n") && !turns.starts_with("\r\n\r\n") {
                 return Err("Zmieniono nagłówek transkrypcji w Minuta.md.".into());
             }
-            relabel(&mut turns, index + 2, expected, name)?;
+            relabel(&mut turns, index + 2, expected, name).map_err(|_| {
+                "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian."
+            })?;
             md.replace_range(offset.., &turns);
             Some(md)
         }
@@ -551,6 +553,10 @@ mod tests {
             md.replacen("Ewa (?)", "Jan", 1)
         );
         assert!(correct_saved(&dir, 1, expected, "Ela").is_err());
+        fs::write(&path, md.replace("Cześć!", "Witaj!")).unwrap();
+        let error = correct_saved(&dir, 2, expected, "Ela").unwrap_err();
+        assert!(error.contains("Minuta.md"));
+        assert!(document(&dir).unwrap().transcript.ends_with(expected));
         assert!(document(&dir).unwrap().transcript.contains("Jan · Cześć!"));
         fs::remove_dir_all(dir).unwrap();
     }
