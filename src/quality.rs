@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Turn {
     pub start: u64,
     pub end: u64,
@@ -124,7 +124,7 @@ fn unexpected(text: &str, languages: &[String]) -> bool {
     })
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sheet {
     turns: Vec<Turn>,
     crlf: bool,
@@ -648,12 +648,18 @@ impl Archive {
     }
     pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
         let new = self.sheet.render();
-        if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
+        if self.sheet == before.sheet {
             return Ok(());
         }
         let path = store::transcript_path(dir)?;
         if store::document(dir)?.transcript != old {
             return Err("Transkrypcja zmieniła się. Otwórz spotkanie ponownie.".into());
+        }
+        if self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet) {
+            self.undo = Some(before.sheet.clone());
+        }
+        if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
+            return self.save(dir);
         }
         let export = dir.join("Minuta.md");
         let markdown = match fs::read_to_string(&export) {
@@ -683,9 +689,6 @@ impl Archive {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
-        if self.undo.is_some() || before.undo.as_ref().is_none_or(|u| u.render() != new) {
-            self.undo = Some(before.sheet.clone());
-        }
         let original = dir.join("transcript-original.txt");
         if !original.try_exists().map_err(|e| e.to_string())? {
             use std::io::Write;
@@ -890,6 +893,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn metadata_only_change_and_undo_survive_reopening() {
+        let dir = fixture();
+        let mut a = Archive::default();
+        a.sheet.turns.push(Turn {
+            source: 1,
+            voiced: 3000,
+            ..Turn::default()
+        });
+        let before = a.clone();
+        a.edit(Action::Channel { name: "Jan".into() }).unwrap();
+        a.commit(&dir, &before, "").unwrap();
+        let mut b = Archive::load(&dir, "", 0, "pl").unwrap();
+        assert_eq!(b.sheet.turns[0].speaker(), "Jan");
+        b.edit(Action::Undo).unwrap();
+        b.commit(&dir, &a, "").unwrap();
+        let restored = Archive::load(&dir, "", 0, "pl").unwrap();
+        assert_eq!(restored.sheet.turns[0].speaker(), "Rozmówcy");
+        assert!(restored.undo.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn billing_keeps_corrections_across_resume() {
         let mut report = crate::costs::Report::new("gpt-live-transcribe");
