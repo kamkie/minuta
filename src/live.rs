@@ -403,6 +403,15 @@ impl Captions {
                 continue;
             }
             if key.1 == 1 {
+                if self
+                    .matches
+                    .iter()
+                    .rev()
+                    .find(|&(&(_, src), _)| src == 0)
+                    .is_some_and(|(_, local)| local == name)
+                {
+                    continue;
+                }
                 seen.insert(name.to_owned());
             }
             if let std::collections::btree_map::Entry::Vacant(slot) = self.matches.entry(key) {

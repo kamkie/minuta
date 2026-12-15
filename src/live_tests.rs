@@ -591,6 +591,8 @@ fn pair_names_the_channel_without_echoes_and_reverts_on_third_participant() {
     c.insert(1000, 0, "Do jakich problemów pasuje dziedziczenie");
     c.insert(2000, 1, "Do jakich problemów");
     assert!(!c.transcript().contains("Adam ·"));
+    panel[0].time = "0:02".into();
+    assert!(!c.panel_update(panel.clone(), 2100));
     c.insert(3000, 1, "Stosuję wzorzec strategii");
     c.insert(55000, 1, "Tak");
     assert!(c.transcript().contains("[00:02] Ewa ·"));
