@@ -341,7 +341,13 @@ fn remote_guesses_require_a_recent_match_and_yield_to_corrections() {
     assert!(c.transcript().contains("Jan · Tak"));
     c.insert(21000, 1, "Tak");
     assert!(c.transcript().ends_with("Rozmówcy · Tak"));
-    c.panel_update(vec![row("Ola", "Nowe zadanie zespołu")], 31000);
+    c.panel_update(
+        vec![
+            row("Adam", "Czy jest dokumentacja"),
+            row("Ola", "Nowe zadanie zespołu"),
+        ],
+        31000,
+    );
     c.insert(31000, 1, "Nowe zadanie zespołu");
     c.insert(32000, 1, "Tak");
     assert!(c.transcript().ends_with("Ola (?) · Tak"));

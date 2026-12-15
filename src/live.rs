@@ -317,7 +317,12 @@ impl Captions {
         if self.corrections.contains_key(&at) {
             return None;
         }
-        let mut local = None;
+        // The microphone user can be silent for the entire remote answer.
+        let local = self
+            .matches
+            .range(..=(ms, 0))
+            .rev()
+            .find_map(|(&(_, src), speaker)| (src == 0).then_some(speaker));
         for (&(time, src), other) in self.matches.range((ms.saturating_sub(18_000), 0)..=(ms, 1)) {
             if src == 1 {
                 if self.corrections.contains_key(&time) {
@@ -326,7 +331,7 @@ impl Captions {
                 if other != name {
                     return None;
                 }
-            } else if other == name || local.replace(other).is_some_and(|s| s != other) {
+            } else if other == name || Some(other) != local {
                 return None;
             }
         }
