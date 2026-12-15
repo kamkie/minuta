@@ -401,7 +401,8 @@ impl Captions {
             self.tentative.remove(&ms);
             // Invalidate dependent guesses even for an old turn or a closed panel.
             if self.matches.contains_key(&(ms, 1)) {
-                for (&(time, src), _) in self.lines.range((ms, 1)..=(ms.saturating_add(15_000), 1)) {
+                for (&(time, src), _) in self.lines.range((ms, 1)..=(ms.saturating_add(15_000), 1))
+                {
                     if src == 1 && time != ms {
                         if self.matches.contains_key(&(time, 1)) {
                             break;
