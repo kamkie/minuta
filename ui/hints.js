@@ -104,12 +104,13 @@ function sharedContext(){
   return {goal:meetingGoal(),topics:topics.slice(),context:{role,purpose,focus,phase}};
 }
 class InvalidAnalysis extends Error {}
-function hintFailure(error){
+function hintFailure(error,manual=false){
   if(error instanceof InvalidAnalysis && analysisMisses<3 && recording && +$('hintTime').value){
     // One rejected promise can have both a prefetch and a foreground caller.
     // Count at the decoder, and leave the cursor on the first unprocessed turn.
     seen.hint=seen.memory=-1;
     retryAnalysisAt=performance.now()+5000*analysisMisses;
+    if(manual)warn(error.message);
     return;
   }
   failed.add('hint');
@@ -257,7 +258,8 @@ function requestHints(wait,finishing=false){
   $('hintNow').disabled=true;
   const reword=wait===null && suggestions.length>0 && !priority && !finishing;
   urgentHint=false;
-  const work=generateHints(id,version,wait,reword,finishing).catch(hintFailure).finally(()=>{
+  const manual=wait===null&&!finishing;
+  const work=generateHints(id,version,wait,reword,finishing).catch(error=>hintFailure(error,manual)).finally(()=>{
     $('hintNow').classList.remove('busy');
     $('hintNow').disabled=false;
     delete started.hint;

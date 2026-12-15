@@ -975,6 +975,16 @@ try {
     await pending.get('memory');
     return [...result,memory.cursor.length,analysisMisses];
   }),[false,true,1,false,2,0]);
+  await page.evaluate(()=>{window.badAnalysis=true;memory.cursor=memory.cursor.slice(0,1);});
+  await el('hintNow').click();
+  await page.evaluate(()=>pending.get('hint'));
+  assert(await el('alert').isVisible());
+  assert.match(await el('alert').textContent(),/Nie udało się odczytać analizy rozmowy/);
+  assert.equal(await page.evaluate(()=>memory.cursor.length),1);
+  await el('hintNow').click();
+  await page.evaluate(()=>pending.get('hint'));
+  assert(await el('alert').isHidden());
+  assert.equal(await page.evaluate(()=>memory.cursor.length),2);
   await close();
   await page.evaluate(()=>renderTranscript(document.getElementById('captions'),transcript));
   await page.locator('#captions .speakerEdit').first().click();
