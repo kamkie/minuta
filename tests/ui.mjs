@@ -267,6 +267,10 @@ try {
   await el('applyAudio').click();
   await page.screenshot({path:'target/home.png'});
   await el('prepareTopics').click();
+  const prose='We should cover two topics: pricing and rollout.';
+  assert.deepEqual(await page.evaluate(text=>[
+    splitHint(text,true)[0],splitHint(text+'\nTOPICS: []')[0]
+  ],prose),[prose,prose]);
   assert.deepEqual(await page.evaluate(()=>{
     const [hint,changes]=splitHint('Pytanie? **TOPICS:** \x60\x60\x60json\n[{"title":"[SQL]","status":"open"}]\n\x60\x60\x60\nKoniec');
     return [hint,topicArray(changes),splitHint('Pytanie? **TOP',true)[0],topicArray('[{')];

@@ -142,10 +142,10 @@ function requirementsFor(question,context){
 
 // Keep even a split metadata marker out of the streamed suggestion.
 function splitHint(text,streaming=false){
-  const marker=/(?:^|\s)[*_#~-]*\bTOPICS[*_]*\s*:/i.exec(text);
-  if(marker){
+  for(const marker of text.matchAll(/(?:^|\s)[*_#~-]*\bTOPICS[*_]*\s*:/gi)){
     const rest=text.slice(marker.index+marker[0].length);
-    if(streaming || /^[\s*_\x60]*(?:json\s*)?\[/i.test(rest)){
+    const pending=streaming && /^[\s*_\x60]*(?:j|js|jso|json)?\s*$/i.test(rest);
+    if(pending || /^[\s*_\x60]*(?:json\s*)?\[/i.test(rest)){
       return [text.slice(0,marker.index).trim(),rest];
     }
   }
