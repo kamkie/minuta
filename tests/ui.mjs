@@ -69,7 +69,9 @@ try {
         case 'switch_audio':
         case 'vocabulary':return;
         case 'start':window.resumed=!!args.resume;return id;
-        case 'save_topics':return window.saveTestTopics(args.topics);
+        case 'save_topics':
+          if(args.topics.length===4 && !window.finishSave)await new Promise(resolve=>window.finishSave=resolve);
+          return window.saveTestTopics(args.topics);
         case 'correct_speaker':
           if(transcript.split('\n')[args.index]!==args.expected)throw Error('wrong turn');
           transcript=transcript.replace(/^\[00:02\] .*? · /,'[00:02] '+args.name+' · ');
@@ -286,6 +288,8 @@ try {
   await page.evaluate(()=>window.finishHint());
   await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('decyzję'));
   assert.doesNotMatch(await el('hint').textContent(),/TOPICS/);
+  await page.waitForFunction(()=>window.finishSave);
+  await page.evaluate(()=>{window.finishSave();return savingTopics;});
   assert.deepEqual(savedTopics.map(t=>t.status),['open','deferred','open','covered']);
   const firstHint=await page.evaluate(()=>window.calls.find(c=>c.args?.request?.mode==='hint').args.request);
   assert.deepEqual(firstHint.extra.requirements,['ścieżka.md:2 · Projektowanie indeksów SQL']);

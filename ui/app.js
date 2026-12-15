@@ -398,7 +398,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     if(mode==='hint'){
       const [suggestion,changes]=splitHint(answer);
       answer=suggestion;
-      await applyTopicChanges(changes,before,hint_context||'');
+      applyTopicChanges(changes,before,hint_context||'');
     }
     if(mode==='summary'){
       summary=answer;
@@ -598,6 +598,7 @@ action('stop',()=>serial(async()=>{
   await refresh();
   showResult();
   await Promise.allSettled([...pending.values()]);
+  await savingTopics;
   let data=await invoke('open_meeting',{id:active});
   lastQA='';
   $('answer').replaceChildren();
