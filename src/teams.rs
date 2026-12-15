@@ -370,8 +370,9 @@ impl Reader {
                     let mut lines = vec![];
                     for j in (len - 96).max(0)..len {
                         let text = texts.GetElement(j)?;
-                        let class = text.CachedClassName()?.to_string().to_ascii_lowercase();
-                        let value = text.CachedName()?.to_string();
+                        let class =
+                            String::from_utf16_lossy(&text.CachedClassName()?).to_ascii_lowercase();
+                        let value = String::from_utf16_lossy(&text.CachedName()?);
                         for line in value.lines().map(str::trim).filter(|s| !s.is_empty()) {
                             lines.push((
                                 line.to_owned(),
@@ -730,7 +731,7 @@ mod tests {
                     30,
                     190,
                 )?;
-                for (y, line) in [(20, name), (50, w!("13:02")), (80, w!("Test"))] {
+                for (y, line) in [(20, name), (50, w!("13:02")), (80, w!("Cześć 👋"))] {
                     child(panel, w!("STATIC"), line, WINDOW_STYLE(0), 0, y, 24)?;
                 }
             }
@@ -747,7 +748,7 @@ mod tests {
                             w!("13:02"),
                         )?)?,
                         2 => {
-                            for line in [w!("Ewa"), w!("Test")] {
+                            for line in [w!("Ewa"), w!("Cześć 👋")] {
                                 DestroyWindow(FindWindowExW(
                                     Some(transcript),
                                     None,
@@ -785,7 +786,7 @@ mod tests {
         assert_eq!(
             results?,
             vec![
-                (Status::Active, parse(&lines(&["Ewa", "13:02", "Test"]))),
+                (Status::Active, parse(&lines(&["Ewa", "13:02", "Cześć 👋"]))),
                 (Status::Unrecognized, vec![]),
                 (Status::Empty, vec![]),
                 (Status::NoPanel, vec![]),
