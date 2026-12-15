@@ -173,6 +173,7 @@ try {
   await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await el('record').innerText(),'Start recording');
+  assert.deepEqual(await page.evaluate(()=>['Ja','Me','Rozmówcy','Others'].map(speakerLabel)),['Me','Me (remote)','Others','Others (remote)']);
   assert.equal(await el('toolAudio').getAttribute('aria-label'),'Audio');
   assert.match(await el('finalPrompt').inputValue(),/in English/);
   const spoken=await page.evaluate(()=>settings().languages);

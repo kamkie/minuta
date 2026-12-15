@@ -39,6 +39,8 @@ impl Language {
         match (self, name) {
             (Self::English, "Ja") => "Me",
             (Self::English, "Rozmówcy") => "Others",
+            (Self::English, "Me") => "Me (remote)",
+            (Self::English, "Others") => "Others (remote)",
             _ => name,
         }
     }
@@ -71,6 +73,16 @@ impl Language {
         }
         result
     }
+}
+
+#[test]
+fn remote_names_remain_distinct_from_generic_labels() {
+    let raw = "[00:01] Ja · Hi\n[00:02] Me · Hello\n[00:03] Others · Test";
+    assert_eq!(Language::Polish.transcript(raw), raw);
+    assert_eq!(
+        Language::English.transcript(raw),
+        "[00:01] Me · Hi\n[00:02] Me (remote) · Hello\n[00:03] Others (remote) · Test"
+    );
 }
 
 pub fn tr(en: &'static str, pl: &'static str) -> &'static str {

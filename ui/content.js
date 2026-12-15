@@ -51,6 +51,7 @@ function appendSummary(parent,source){
 function speakerLabel(name){
   if(name==='Ja')return localize('Me');
   if(name==='Rozmówcy')return localize('Others');
+  if(uiLanguageCode==='en' && (name==='Me'||name==='Others'))return name+' (remote)';
   return name;
 }
 function turnText(text){
@@ -89,14 +90,17 @@ function editSpeaker(index,expected,speaker){
   $('speakerTurn').textContent=expected.replace('] '+speaker+' · ','] '+speakerLabel(speaker)+' · ');
   $('speakerError').textContent='';
   $('speakerChannel').checked=false;
-  input.value=speakerLabel(speaker.replace(/ \(\?\)$/,''));
+  const original=speaker.replace(/ \(\?\)$/,'');
+  input.value=original==='Rozmówcy'?localize('Others'):original;
+  let generic=original==='Rozmówcy';
+  input.oninput=()=>{generic=false;};
   $('cancelSpeaker').onclick=()=>dialog.close();
-  $('unknownSpeaker').onclick=()=>{input.value=localize('Others');input.select();};
+  $('unknownSpeaker').onclick=()=>{generic=true;input.value=localize('Others');input.select();};
   $('speakerForm').onsubmit=e=>{
     e.preventDefault();
     serial(async()=>{
       const channel=$('speakerChannel').checked;
-      const name=input.value.trim()===localize('Others')?'Rozmówcy':input.value;
+      const name=generic?'Rozmówcy':input.value;
       if(channel && !recording){
         await qualityCommand({kind:'channel',name},doc.transcript,$('speakerError'));
         display(await invoke('open_meeting',{id:active}),true);
