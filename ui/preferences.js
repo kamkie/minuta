@@ -112,7 +112,7 @@ function syncDividers(){
 }
 function bindLiveDivider(){
   const bar=$('liveDivider'), column=bar.parentElement;
-  const initial=30;
+  const initial=55;
   const saved=Number(localStorage.getItem('hintShare'));
   let share=saved>0 && saved<100?saved:initial;
   function bounds(){
@@ -339,7 +339,7 @@ function keyForms(){
     $('keyForms').append(box);
   });
 }
-const modelFields={hint:'brain',ask:'questionModel',summary:'writer',final:'finalModel'};
+const modelFields={memory:'memoryModel',hint:'brain',ask:'questionModel',summary:'writer',final:'finalModel'};
 const modelIds=Object.values(modelFields);
 function bindPromptEditors(){
   const ask=$('askPrompt'),editor=$('askEditor');
@@ -707,6 +707,8 @@ function loadProfile(){
     const saved=account?localStorage.getItem(key)||'':'';
     $(id).value=saved.trim().toLowerCase()==='whisper'?'':saved;
   }
+  // Start with the same provider as the user's existing hint model.
+  if(!$('memoryModel').value)$('memoryModel').value=$('brain').value;
   // Split previously shared choices once per profile, before catalog suggestions.
   const migrated=choiceKey(account,'split');
   if(account && !localStorage.getItem(migrated)){

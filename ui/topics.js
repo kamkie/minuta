@@ -1,26 +1,37 @@
 'use strict';
 
-const topicLabels={open:localize('Open'),covered:localize('Covered'),deferred:localize('Deferred')};
+const topicLabels={open:localize('Open'),covered:localize('Covered'),deferred:localize('Later')};
+let memory=restoreConversation(),selectedTopic='',undoEdit=null;
+const expandedGroups=new Set();
 let topics=[],topicsError='',savingTopics=Promise.resolve(),sources=[];
 let prepared=null;
 let goalRevision=0;
 const meetingGoal=()=>$('meetingGoal').value.trim();
 
 function openTopics(data){
-  if(!active && data)prepared={topics,sources,goal:meetingGoal(),draft:$('newTopic').value};
+  if(!active && data)prepared={topics,sources,memory,goal:meetingGoal(),draft:$('newTopic').value};
   if(!data){
     if(!active)return;
     data=prepared||{};
     prepared=null;
   }
-  topics=data.topics||[];
+  topics=(data.topics||[]).map(t=>t.id?t:{...t,id:crypto.randomUUID()});
+  memory=restoreConversation(data.memory);
+  expandedGroups.clear();
+  selectedTopic='';
+  undoEdit=null;
+  resetHints();
   topicsError=data.topics_error||'';
   $('meetingGoal').value=data.goal||'';
   $('meetingGoal').disabled=!!topicsError;
   goalRevision++;
   $('newTopic').value=data.draft||'';
   $('topicMessage').textContent=topicsError?localize('Could not read topics.json. ')+topicsError:'';
-  $('topicForm').hidden=!!topicsError;
+  $('topicForm').hidden=true;
+  $('editGoal').disabled=$('addToggle').disabled=!!topicsError;
+  $('addToggle').ariaExpanded='false';
+  $('refs').open=false;
+  setGoalEditor(false);
   sources=data.sources||[];
   $('sourceMessage').textContent='';
   renderSources();
@@ -37,8 +48,8 @@ function clearSources(){
 function saveTopics(render=true){
   if(render)renderTopics();
   if(!active || topicsError)return;
-  const id=active, memory={topics:topics.slice(),goal:meetingGoal()};
-  savingTopics=savingTopics.then(()=>invoke('save_topics',{id,memory})).then(()=>{
+  const id=active, snapshot={topics:topics.slice(),goal:meetingGoal(),memory:{...memory}};
+  savingTopics=savingTopics.then(()=>invoke('save_topics',{id,memory:snapshot})).then(()=>{
     if(active===id)$('topicMessage').textContent='';
   }).catch(e=>{
     if(active===id)$('topicMessage').textContent=localize('Could not save topics. ')+e;
@@ -47,58 +58,179 @@ function saveTopics(render=true){
   return savingTopics;
 }
 
-function renderTopics(){
-  const count=topics.filter(t=>t.status==='open').length;
-  $('topicCount').textContent=topics.length?localize('Open · ')+count+localize(' of ')+topics.length:localize('Meeting topics');
-  $('toolTopics').setAttribute('aria-label',localize('Meeting goal and topics')+(count?' · '+count+localize(' open'):''));
-  $('topicList').replaceChildren();
-  for(const item of topics.slice().sort((a,b)=>(b.status==='open')-(a.status==='open'))){
-    const section=line($('topicList'),'section','');
-    line(section,'strong',item.title);
-    if(item.detail)line(section,'small',item.detail);
-    if(item.quote){
-      const evidence=line(section,'details','');
-      line(evidence,'summary',localize('Transcript excerpt'));
-      line(evidence,'blockquote',item.quote);
-    }
-    const row=line(section,'div','');
-    row.className='row';
-    const select=line(row,'select','');
-    select.setAttribute('aria-label',localize('Status · ')+item.title);
-    for(const [key,label] of Object.entries(topicLabels))select.add(new Option(label,key));
-    select.className=select.value=item.status;
-    select.onchange=()=>{
-      topics=topics.map(t=>t===item?{title:t.title,status:select.value}:t);
-      saveTopics();
-    };
-    const remove=button(localize('Remove'),()=>{
-      topics=topics.filter(t=>t!==item);
-      saveTopics();
-    },'quiet');
-    remove.setAttribute('aria-label',localize('Remove topic · ')+item.title);
-    row.append(remove);
+const hintIcons={
+  reply:'M9 5 3 11l6 6M3 11h10q8 0 8 9',
+  ask:'M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.5M12 15v.1',
+  revisit:'M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l3 2',
+  check:'m4 12 5 5L20 6',
+  clarify:'M9 3H4v5m11-5h5v5M4 16v5h5m6 0h5v-5M8 12h8M12 8v8',
+  challenge:'M12 3 2 21h20ZM12 10v4m0 3v.1',
+  suggest:'M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4',
+  remind:'M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3ZM10 21h4',
+  clock:'M12 3a9 9 0 1 0 .01 0M12 7v5l4 2',
+  close:'m6 6 12 12M6 18 18 6',
+  right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',
+  pin:'m14 3 7 7-3 1-4 4v4l-9-9h4l4-4zM3 21l6-6',
+};
+function hintIcon(name){
+  const ns='http://www.w3.org/2000/svg',s=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+  s.setAttribute('viewBox','0 0 24 24');s.setAttribute('aria-hidden','true');path.setAttribute('d',hintIcons[name]);s.append(path);return s;
+}
+function make(parent,tag,style,content){
+  const n=document.createElement(tag);if(style)n.className=style;
+  if(content!=null)n.textContent=content;parent.append(n);return n;
+}
+function control(parent,style,text,label,fn,symbol){
+  const b=make(parent,'button',style,text);b.type='button';
+  if(symbol)b.prepend(hintIcon(symbol));
+  if(label){b.setAttribute('aria-label',label);b.title=label}
+  b.onclick=fn;return b;
+}
+function setGoalEditor(editing){
+  $('editGoal').ariaExpanded=String(editing);
+  $('editGoal').textContent=editing?localize('Done'):localize('Change');
+  $('meetingGoal').hidden=!editing;
+  $('goalText').hidden=editing;
+  if(editing)$('meetingGoal').focus();
+}
+function renderGoal(){
+  $('goalTitle').textContent=meetingGoal()?localize('Meeting goal'):localize('Inferred goal');
+  $('goalText').textContent=meetingGoal()||memory.purpose||localize('Follow the conversation');
+  $('goalContext').textContent=[memory.role,memory.focus].filter(Boolean).join(' · ');
+}
+
+function selectTopic(id,fromHint=false){
+  selectedTopic=selectedTopic===id&&!fromHint?'':id;
+  if(fromHint)openPanel('topicsPanel');
+  renderTopics();
+  renderHints();
+  if(fromHint)$('topicList').querySelector('.selected')?.scrollIntoView({block:'nearest'});
+}
+function highlightEvidence(){
+  const target=topics.find(t=>t.id===selectedTopic)?.evidence;
+  for(const row of $('captions').children){
+    row.classList.toggle('linked',!!target && row.turn?.startsWith('['+target.time+'] '+target.speaker+' · ') && row.turn.includes(target.quote));
   }
+}
+function editTopic(item,status){
+  const index=topics.indexOf(item);
+  if(index<0)return;
+  const replacement=status==='removed'?null:{...item,status,manual:true};
+  undoEdit={item,index,replacement,status,pinned:memory.pins.includes(item.id)};
+  if(replacement)topics[index]=replacement;
+  else{
+    topics.splice(index,1);
+    memory.removed=[...new Set([...memory.removed,hintKey(item.title)])];
+  }
+  selectedTopic='';
+  memory.reviews=memory.reviews.filter(r=>r.id!==item.id);
+  syncHintSubjects();
+  saveTopics();
+}
+function undoTopicEdit(){
+  if(!undoEdit)return;
+  const {item,index,replacement,pinned}=undoEdit;
+  undoEdit=null;
+  if(replacement){
+    const at=topics.indexOf(replacement);
+    if(at<0){renderTopics();return;}
+    topics[at]={...item};
+  }else if(!topics.some(t=>hintKey(t.title)===hintKey(item.title))){
+    topics.splice(index,0,{...item});
+    memory.removed=memory.removed.filter(k=>k!==hintKey(item.title));
+  }
+  if(pinned)memory.pins=[...new Set([...memory.pins,item.id])];
+  syncHintSubjects();
+  saveTopics();
+}
+function topicRow(list,t){
+  const open=selectedTopic===t.id,wrap=make(list,'div','titem'+(open?' selected':''));
+  const row=make(wrap,'div','trow');
+  const label=control(row,'labelbutton','',null,()=>selectTopic(t.id),open?'down':'right');
+  label.ariaExpanded=String(open);
+  const body=make(label,'span','',t.title);
+  if(t.detail&&!t.manual)make(body,'small','',t.detail);
+  if(t.status==='open'){
+    control(row,'icon','',localize('Mark covered · ')+t.title,()=>editTopic(t,'covered'),'check');
+    control(row,'icon','',localize('Defer · ')+t.title,()=>editTopic(t,'deferred'),'clock');
+  }else control(row,'icon','',localize('Reopen · ')+t.title,()=>editTopic(t,'open'),'revisit');
+  if(!open)return;
+  const info=make(wrap,'div','tdetail');
+  if(t.intent)make(info,'div','',t.intent);
+  if(t.known && (t.known!==t.detail||t.manual))make(info,'div','',t.known);
+  if(t.manual)make(info,'small','',localize('Status set manually'));
+  const evidence=[t.question,t.asked,t.evidence].filter(Boolean);
+  for(const [index,e] of evidence.entries()){
+    if(evidence.slice(index+1).some(later=>later.index===e.index && later.time===e.time))continue;
+    const q=make(info,'blockquote');
+    make(q,'time','',e.time);q.append(' '+speakerLabel(e.speaker)+' · '+e.quote);
+  }
+  if(!evidence.length && t.quote)make(info,'blockquote','',t.quote);
+  const bar=make(info,'div','buttonbar');
+  if(t.status==='open' && recording && isOn('analysis')){
+    control(bar,'',localize('Bring back'),null,()=>bringBack(t));
+  }else if(t.status!=='open')control(bar,'',localize('Reopen'),null,()=>editTopic(t,'open'));
+  control(bar,'quiet',localize('Remove'),localize('Remove topic · ')+t.title,()=>editTopic(t,'removed'));
+}
+function renderTopics(){
+  renderGoal();
+  const list=$('topicList'),scroll=$('topicsPanel').scrollTop;
+  list.replaceChildren();
+  const open=topics.filter(t=>t.status==='open');
+  $('toolTopics').setAttribute('aria-label',localize('Topics')+' · '+open.length+localize(' open'));
+  make(make(list,'h3','heading',topicLabels.open),'span','',String(open.length));
+  if(!open.length&&!topicsError)make(list,'div','empty',localize('No open topics.'));
+  open.forEach(t=>topicRow(list,t));
+  for(const status of ['deferred','covered']){
+    const group=topics.filter(t=>t.status===status);
+    if(!group.length)continue;
+    const visible=expandedGroups.has(status);
+    const hd=control(list,'foldgroup',topicLabels[status],null,()=>{
+      if(visible)expandedGroups.delete(status);else expandedGroups.add(status);
+      if(group.some(t=>t.id===selectedTopic))selectedTopic='';
+      renderTopics();
+    },visible?'down':'right');
+    hd.ariaExpanded=String(visible);
+    make(hd,'span','',String(group.length));
+    if(visible)group.forEach(t=>topicRow(list,t));
+  }
+  $('feedback').hidden=!undoEdit;
+  if(undoEdit)$('feedback').querySelector('span').textContent=undoEdit.status==='removed'?localize('Topic removed'):topicLabels[undoEdit.status];
+  $('topicsPanel').scrollTop=scroll;
+  highlightEvidence();
 }
 
 function bindTopics(){
+  bindHints();
+  $('undoTopic').onclick=undoTopicEdit;
+  $('editGoal').onclick=()=>setGoalEditor($('meetingGoal').hidden);
   $('meetingGoal').oninput=()=>{
     goalRevision++;
+    memory.purpose='';
+    memory.reviews=[];
+    memory.phase='discussion';
+    renderGoal();
+    clearHintDisplay();
     saveTopics(false);
-    if(recording && pending.has('hint')){
-      $('hint').classList.add('placeholder');
-      $('hint').textContent=localize('Listening for a useful moment to speak.');
-    }
+  };
+  $('addToggle').onclick=()=>{
+    $('topicForm').hidden=!$('topicForm').hidden;
+    $('addToggle').ariaExpanded=String(!$('topicForm').hidden);
+    if(!$('topicForm').hidden)$('newTopic').focus();
   };
   $('topicForm').onsubmit=e=>{
     e.preventDefault();
-    const title=$('newTopic').value.trim();
-    if(!title || topicsError)return;
-    if(!topics.some(t=>hintKey(t.title)===hintKey(title))){
-      topics.push({title,status:'open'});
+    const title=$('newTopic').value.trim(),key=hintKey(title);
+    if(!key||topicsError)return;
+    const found=topics.find(t=>hintKey(t.title)===key);
+    if(!found){
+      undoEdit=null;
+      memory.removed=memory.removed.filter(k=>k!==key);
+      topics.push(topicFromTitle(title));
       saveTopics();
-    }
+    }else if(found.status!=='open')editTopic(found,'open');
     $('newTopic').value='';
-    $('newTopic').focus();
+    $('addToggle').click();
   };
   $('addCareerFiles').onclick=()=>$('careerFiles').click();
   $('careerFiles').onchange=async e=>{
@@ -127,6 +259,7 @@ function bindTopics(){
 }
 
 function renderSources(){
+  $('sourceCountLabel').textContent=sources.map(s=>s.name).join(', ');
   $('careerSources').replaceChildren();
   for(const source of sources){
     const row=line($('careerSources'),'div','');
@@ -148,78 +281,14 @@ function terms(text){
 
 function requirementsFor(question,context){
   if(!sources.length)return [];
-  const focus=terms(question || [meetingGoal(),...topics.filter(t=>t.status==='open').map(t=>t.title)].join(' '));
+  const focus=terms(question || [meetingGoal()||memory.purpose,memory.focus,
+    ...topics.filter(t=>t.status==='open').map(t=>[t.title,t.intent,...(t.gaps||[])].join(' '))].join(' '));
   const recent=terms(context.slice(-1400));
   const ranked=sources.flatMap(s=>s.rows).map(row=>{
     let score=0;
-    for(const word of row.words)score+=focus.has(word)?4:recent.has(word)?1:0;
+    for(const word of row.words)score+=(focus.has(word)?4:0)+(recent.has(word)?2:0);
     return {score,excerpt:row.excerpt};
   }).sort((a,b)=>b.score-a.score);
-  // With no matching words, give the model an introduction from each file.
-  return (ranked[0]?.score?ranked.filter(r=>r.score):sources.map(s=>s.rows[0]))
+  return ranked.filter(r=>r.score)
     .slice(0,4).map(r=>r.excerpt);
-}
-
-// Keep even a split metadata marker out of the streamed suggestion.
-function splitHint(text,streaming=false){
-  for(const marker of text.matchAll(/(?:^|\s)[*_#~-]*\bTOPICS[*_]*\s*:/gi)){
-    const rest=text.slice(marker.index+marker[0].length);
-    const pending=streaming && /^[\s*_\x60]*(?:j|js|jso|json)?\s*$/i.test(rest);
-    if(pending || /^[\s*_\x60]*(?:json\s*)?\[/i.test(rest)){
-      return [text.slice(0,marker.index).trim(),rest];
-    }
-  }
-  if(streaming){
-    const tail=/(?:^|\s)[*_#~-]*(\w{0,6})$/.exec(text);
-    if(tail && 'TOPICS'.startsWith(tail[1].toUpperCase()))return [text.slice(0,tail.index)];
-  }
-  return [text];
-}
-
-function topicArray(raw){
-  const start=raw.indexOf('[');
-  if(start<0)return [];
-  let quoted=false,depth=0;
-  for(let i=start;i<raw.length;i++){
-    const ch=raw[i];
-    if(quoted && ch==='\\'){i++;continue;}
-    if(ch==='"')quoted=!quoted;
-    if(quoted)continue;
-    if(ch==='[')depth++;
-    if(ch===']' && --depth===0){
-      try{return JSON.parse(raw.slice(start,i+1));}catch{return [];}
-    }
-  }
-  return [];
-}
-
-function applyTopicChanges(raw,before,context,allowNew=true){
-  if(!raw || topicsError)return;
-  let changed=false,added=false;
-  // The byte window can start halfway through a speaker's turn.
-  const turns=context.split('\n').map(line=>/^\[\d{2,}:\d{2}\] (.+?) · (.+)$/.exec(line)).filter(Boolean);
-  for(const change of topicArray(raw)){
-    const title=typeof change?.title==='string'?change.title.trim():'';
-    const key=hintKey(title);
-    if(!key || title.length>180 || typeof change.status!=='string' || !Object.hasOwn(topicLabels,change.status))continue;
-    const match=t=>hintKey(t.title)===key;
-    const prior=before.find(match);
-    // A user may have changed or removed this item during generation.
-    if(topics.find(match)!==prior || (prior && prior.status!=='open'))continue;
-    const quote=typeof change.quote==='string'?change.quote.trim():'';
-    const detail=typeof change.detail==='string'?Array.from(change.detail.trim()).slice(0,360).join(''):'';
-    if(!hintKey(quote) || quote.length>600 || (!detail && change.status==='open'))continue;
-    const needMine=!prior && !meetingGoal();
-    if(!turns.some(([,speaker,words])=>(!needMine || speaker==='Ja') && words.includes(quote)))continue;
-    if(prior){
-      if(prior.status===change.status && prior.detail===detail && prior.quote===quote)continue;
-      topics=topics.map(t=>t===prior?{...t,status:change.status,detail,quote}:t);
-    }else{
-      if(!allowNew || added || change.status!=='open' || topics.some(t=>t.quote===quote))continue;
-      topics.push({title,status:'open',detail,quote});
-      added=true;
-    }
-    changed=true;
-  }
-  if(changed)return saveTopics();
 }

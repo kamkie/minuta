@@ -63,6 +63,9 @@ pub struct Topic {
     pub detail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quote: String,
+    // Preserve structured evidence, question and remaining gaps across upgrades.
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +81,8 @@ pub struct MeetingTopics {
     #[serde(default)]
     pub goal: String,
     pub topics: Vec<Topic>,
+    #[serde(default)]
+    pub memory: serde_json::Value,
 }
 
 pub fn topics(dir: &Path) -> Result<MeetingTopics> {
@@ -85,8 +90,8 @@ pub fn topics(dir: &Path) -> Result<MeetingTopics> {
         // Earlier meetings saved the list directly.
         Ok(bytes) if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') => {
             Ok(MeetingTopics {
-                goal: String::new(),
                 topics: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+                ..Default::default()
             })
         }
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
@@ -725,9 +730,15 @@ mod tests {
         memory.goal = "Plan wydania".into();
         memory.topics[0].detail = "Termin ustalimy jutro".into();
         memory.topics[0].quote = "Wróćmy do tego jutro".into();
+        memory.memory = serde_json::json!({"focus":"Wydanie","pins":["id1"]});
+        memory.topics[0]
+            .fields
+            .insert("gaps".into(), serde_json::json!(["Kiedy?"]));
         save_topics(&dir, &memory).unwrap();
         let loaded = topics(&dir).unwrap();
         assert_eq!(loaded.goal, memory.goal);
+        assert_eq!(loaded.memory, memory.memory);
+        assert_eq!(loaded.topics[0].fields, memory.topics[0].fields);
         assert_eq!(loaded.topics[0].detail, memory.topics[0].detail);
         assert_eq!(loaded.topics[0].quote, memory.topics[0].quote);
         assert!(matches!(loaded.topics[0].status, TopicStatus::Deferred));

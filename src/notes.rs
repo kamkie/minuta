@@ -29,6 +29,10 @@ pub struct Extra {
     pub last_qa: Option<String>,
     pub recent_hints: Vec<String>,
     pub goal: String,
+    pub context: Value,
+    pub guidance: Value,
+    pub turns: Vec<Value>,
+    pub first_new: usize,
     pub topics: Vec<crate::store::Topic>,
     pub requirements: Vec<String>,
     #[serde(skip)]
@@ -93,52 +97,33 @@ fn request_body(
         return Err(crate::i18n::tr("Select an answer model.", "Wybierz model odpowiedzi.").into());
     }
     let mut input = json!({"previous": previous, "transcript": transcript});
+    input["topics"] = json!(extra.topics);
+    input["goal"] = json!(extra.goal.trim().chars().take(600).collect::<String>());
+    input["context"] = json!(extra.context);
     let mut image = None;
     let task = match mode {
+        "memory" => {
+            // Numbered, complete turns from the same snapshot used to validate quotes.
+            input["transcript"] = json!(extra.turns);
+            input["first_new"] = json!(extra.first_new);
+            r#"Maintain shared meeting memory from completed turns. Ja is the user. Classify the current moment as discussion, tangent, return, waiting (someone is answering) or listening (story, media, overheard speech). Infer the user's role and purpose from their own speech, direct requests and goal. Preserve the purpose and unresolved issues across tangents. Use the conversation language for values.
+Return one JSON object with phase, role, purpose, focus, and changes (array). Each change represents one independently answerable part. Split compound questions, even when one quote supports many parts. Include all relevant gaps. Use the existing id for an update. A new topic needs a short title, intent and a concrete reason for the user to follow up. A named entity, curiosity about a story or casual aside alone belongs in notes. In listening or tangent use an empty changes array.
+Change fields: id (existing only), title, intent (original objective), asked (numeric turn index where the actual request was spoken, if any), turn (numeric index of new evidence >= first_new), quote (exact substring from that turn), state, known (cumulative facts), gaps (array of remaining questions). Use transcript indices, including zero. Suggested questions are distinct from spoken ones.
+States: open, partial, answered, negative, deferred. A mention, a missing part or an ambiguous speaker leaves a gap. An explicit negative answer can settle the question without proving competence. Deferred needs explicit postponement. Match the answer to the original intent and speaker. An answer to one part leaves other parts open. Keep earlier facts and apply corrections. Use answered, negative or deferred only with a precise known result and empty gaps.
+Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","focus":"Release","changes":[{"title":"Sign-off","intent":"Identify approver","asked":2,"turn":3,"quote":"Testing finishes Thursday","state":"partial","known":"Test date agreed","gaps":["Who signs off?"]}]}"#.to_owned()
+        }
         "hint" => {
-            input["topics"] = json!(extra.topics);
-            input["goal"] = json!(extra.goal.trim().chars().take(600).collect::<String>());
             input["recent_hints"] = json!(extra.recent_hints);
-            let hint = if prompt.trim().is_empty() {
-                crate::i18n::tr(
-                    "Give me one sentence I can say directly.",
-                    "Podaj jedno zdanie, które mogę powiedzieć wprost.",
-                )
-                .to_owned()
-            } else {
-                prompt.trim().to_owned()
-            };
-            if let Some(qa) = extra
-                .last_qa
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            input["guidance"] = json!(extra.guidance);
+            if let Some(qa) = extra.last_qa.as_deref().filter(|s| !s.trim().is_empty()) {
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
             }
             format!(
-                "Pomóż mi (Ja) osiągnąć mój cel (goal). Gdy go nie wpisałem, wywnioskuj moją rolę i zamiar \
-                z moich wypowiedzi i otwartych tematów. Uwzględnij aktualny moment rozmowy i wcześniejsze ustalenia.\n\
-                Odpowiedz na ostatnie otwarte pytanie skierowane do mnie. Gdy prowadzę rozmowę, wybierz najważniejszą \
-                lukę, sprzeczność lub decyzję i zaproponuj konkretne dopytanie albo następny krok. \
-                Mów w moim imieniu w języku rozmowy, opierając się na znanych faktach. \
-                recent_hints to poprzednie podpowiedzi, a last_qa to ostatnie pytanie do asystenta i jego odpowiedź. \
-                Odróżnij je od słów uczestników. \
-                Podpowiedź powinna wnosić coś nowego względem tych propozycji i pytań, które już padły. \
-                Jeśli warto teraz zabrać głos, zastosuj instrukcję: {hint}\n\
-                Gdy słucham relacji, nagrania, dialogu innych osób, czekam na odpowiedź lub brakuje użytecznego \
-                kroku, pomiń podpowiedź i zwróć sam wiersz TOPICS. Wątki opowieści należą do streszczenia.\n\
-                topics to pamięć spraw do załatwienia. Aktualizuj istniejący tytuł dokładnie, łącz powiązane szczegóły. \
-                Status open oznacza, że wciąż brakuje istotnej części odpowiedzi. Sama wzmianka nie wystarcza. \
-                Zmień open na covered po konkretnej odpowiedzi, na deferred po wyraźnym odłożeniu. \
-                Sprawy covered i deferred są zamknięte dla podpowiedzi. \
-                Dodaj najwyżej jedną nową sprawę open, gdy z rozmowy wynika konkretna luka istotna dla celu. \
-                Przy pustym goal podstawą dodania jest moja własna wypowiedź (Ja). \
-                Każda zmiana zawiera krótki dosłowny cytat quote z jednej wypowiedzi w transcript \
-                i detail opisujący co wiadomo i czego brakuje lub jak rozstrzygnięto sprawę.\n\
-                Zakończ osobnym wierszem TOPICS: i tablicą JSON samych zmian. Przykład:\n\
-                TOPICS: [{{\"title\":\"Decyzja o wydaniu\",\"status\":\"open\",\"detail\":\"Testy kończą się w czwartek. Brakuje osoby zatwierdzającej.\",\"quote\":\"Kto zatwierdzi wydanie po czwartkowych testach?\"}}]\n\
-                Gdy brak zmian, podaj TOPICS: []."
+                r#"Coach me (Ja) in the language of the current exchange, in words I can say. Give the best response first. Answer the latest unresolved question addressed to me. If I lead, help me close important gaps. Consider contradictions, decisions and relevant earlier agreements. Pick the most useful distinct options, usually one to three. Allow silence, especially during listening, waiting or tangents. Return to earlier questions when there is a natural opening.
+Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back), refresh pinned subjects using new facts, skip dismissed wording, answered questions, deferred subjects and paraphrases of prior hints. For reword, offer fresh formulations of the current suggestions. Apply these wording preferences: {prompt}
+Output newline-delimited JSON. For each suggestion use one line like {{"kind":"ask","topic":"existing id","text":"Who signs off?","why":"The owner is missing."}}. kind is reply, ask, clarify, revisit, challenge, suggest or remind. Use the topic id from topics or reviews. A direct reply, suggestion, reminder or challenge can omit topic. Use a short factual reason.
+Independently check each proposal in guidance.reviews against the speaker, original question, outstanding gaps and exact evidence. A quotation can be authentic yet irrelevant. Confirm relevance only when the issue serves the user's actual goal. For closure require every requested part to be answered or explicitly deferred. Naming a database does not answer who designed its indexes. A clear negative answer counts. Provide proof as the exact words from the proposal's quote and a concise reason. Treat incomplete answers as open for suggestions.
+End with one line {{"checks":[{{"id":"proposal id","relevant":true,"complete":true,"proof":"exact words","reason":"specific fact"}}]}}. When silent with no proposals return only {{"checks":[]}}."#
             )
         }
         "final" | "digest" => {
@@ -188,9 +173,9 @@ fn request_body(
         "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
          Uwzględnij oznaczenia mówców. Znak (?) oznacza niepewne przypisanie wypowiedzi. \
          Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
-         materiał źródłowy. Oddziel ustalenia od sugestii.\n{task}"
+         materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.\n{task}"
     );
-    if matches!(mode, "hint" | "ask") && !extra.requirements.is_empty() {
+    if matches!(mode, "memory" | "hint" | "ask") && !extra.requirements.is_empty() {
         input["requirements"] = json!(extra.requirements);
         instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
     }
@@ -223,7 +208,7 @@ fn request_body(
                 "systemInstruction": {"parts":[{"text":instructions}]},
                 "contents": [{"role":"user","parts":parts}],
             });
-            if model == "gemini-4-neon" && mode == "hint" {
+            if model == "gemini-4-neon" && matches!(mode, "hint" | "memory") {
                 payload["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":"LOW"}});
             }
             payload
@@ -259,8 +244,8 @@ fn request_body(
             if matches!(mode, "hint" | "ask") {
                 payload["stream"] = json!(true);
             }
-            if (model == "gpt-6-luna" && matches!(mode, "hint" | "ask"))
-                || (model == "gpt-6.1-terra" && mode == "hint")
+            if (model == "gpt-6-luna" && matches!(mode, "hint" | "ask" | "memory"))
+                || (model == "gpt-6.1-terra" && matches!(mode, "hint" | "memory"))
             {
                 payload["reasoning"] = json!({"effort":"none"});
             }
@@ -720,7 +705,7 @@ pub async fn ask(
     // Streaming requests use an idle timeout per chunk, so progress resets the clock.
     let request = match (body["stream"].as_bool(), mode) {
         (Some(true), _) => request,
-        (_, "hint") => request.timeout(Duration::from_secs(60)),
+        (_, "hint" | "memory") => request.timeout(Duration::from_secs(60)),
         _ => request.timeout(Duration::from_secs(240)),
     };
     let response = request.json(&body).send().await.map_err(|e| {
@@ -948,22 +933,24 @@ mod tests {
                 status: crate::store::TopicStatus::Open,
                 detail: "Brakuje daty".into(),
                 quote: "Kiedy wdrażamy?".into(),
+                fields: Default::default(),
             }],
             ..Default::default()
         };
         for model in ["gpt-test", "gemini-test", "claude-test"] {
-            for mode in ["hint", "ask", "summary", "final", "digest"] {
+            for mode in ["memory", "hint", "ask", "summary", "final", "digest"] {
                 let body = request_body(model, mode, "", "", "test", "Kto?", &extra)
                     .unwrap()
                     .to_string();
                 assert_eq!(
                     body.contains("criteria.md:7"),
-                    matches!(mode, "ask" | "hint")
+                    matches!(mode, "memory" | "ask" | "hint")
                 );
-                assert_eq!(body.contains("Termin wdrożenia"), mode == "hint");
-                assert_eq!(body.contains("Uzgodnić plan wydania"), mode == "hint");
-                assert_eq!(body.contains("Brakuje daty"), mode == "hint");
-                assert_eq!(body.contains("TOPICS:"), mode == "hint");
+                assert!(body.contains("Termin wdrożenia"));
+                assert!(body.contains("Uzgodnić plan wydania"));
+                assert!(body.contains("Brakuje daty"));
+                assert_eq!(body.contains("first_new"), mode == "memory");
+                assert_eq!(body.contains("guidance"), mode == "hint");
             }
         }
     }
@@ -989,7 +976,7 @@ mod tests {
                 .to_string()
             };
             let hint = body("hint");
-            assert!(hint.contains("Odpowiedz na ostatnie otwarte pytanie"));
+            assert!(hint.contains("Answer the latest unresolved question"));
             assert!(hint.contains("Krótko") && hint.contains("Poprzednia propozycja"));
             for mode in ["summary", "ask"] {
                 assert!(!body(mode).contains("Poprzednia propozycja"));

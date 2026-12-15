@@ -9,7 +9,9 @@
   <script defer src="i18n.js"></script>
   <script defer src="preferences.js"></script>
   <script defer src="content.js"></script>
+  <script defer src="conversation.js"></script>
   <script defer src="topics.js"></script>
+  <script defer src="hints.js"></script>
   <script defer src="quality.js"></script>
   <script defer src="updates.js"></script>
   <script defer src="app.js"></script>
@@ -98,9 +100,9 @@
             <div id="learning"><div id="suggestions"></div><button id="manageTerms" class="quiet">Vocabulary ›</button></div>
           </section>
           <section class="right">
-            <div class="pane accent"><div class="row"><h3>Hint</h3><button class="stats" id="hintStats" title="Last full response time · measurement details">—</button><span class="countdown" id="hintNext"></span><button id="hintNow">Get hint</button></div><div id="hint" aria-live="polite"></div></div>
-            <div id="liveDivider" role="separator" aria-label="Resize hint and live notes" aria-controls="hint summary" aria-orientation="horizontal" tabindex="0" title="Drag to resize. Double-click to give the hint 30% of the space."></div>
-            <div class="pane"><div class="row"><h3>Live notes</h3><button class="stats" id="summaryStats" title="Last full response time · measurement details">—</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Refresh</button></div><div id="summary"></div></div>
+            <div class="pane accent" id="advice"><div class="row"><h3 id="hintsTitle">Hints</h3><button class="stats" id="hintStats" title="Last full response time · measurement details">—</button><span class="countdown" id="hintNext"></span><div class="hintActions"><button id="undoHint" hidden>Undo dismiss</button><button id="reason" aria-pressed="false" hidden>Why?</button><button id="hintNow">Get hint</button></div></div><div id="hint" aria-live="polite"></div></div>
+            <div id="liveDivider" role="separator" aria-label="Resize hint and live notes" aria-controls="hint summary" aria-orientation="horizontal" tabindex="0" title="Drag to resize. Double-click to give hints 55% of the space."></div>
+            <div class="pane"><div class="row"><h3>Live notes</h3><button class="stats" id="summaryStats" title="Last full response time · measurement details">—</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Refresh</button><button id="collapseNotes" aria-expanded="true" aria-controls="summary">Collapse</button></div><div id="summary"></div></div>
           </section>
         </div>
       </div>
@@ -200,23 +202,28 @@
   <section id="dock" aria-label="Side panels" hidden>
     <div id="panels">
   <dialog id="topicsPanel" aria-labelledby="topicsTitle">
-    <header><h2 id="topicsTitle">Meeting goal and topics</h2><button aria-label="Close topics" data-close>×</button></header>
-    <label for="meetingGoal">My goal (optional)</label>
-    <textarea id="meetingGoal" rows="2" maxlength="600" placeholder="What do you want to achieve? What’s your role?"></textarea>
-    <small>Hints use your goal and the conversation. Leave this blank to follow the discussion.</small>
-    <h3 id="topicCount">Meeting topics</h3>
-    <form id="topicForm" class="row">
+    <header><h2 id="topicsTitle">Topics</h2><button id="addToggle" class="quiet" aria-expanded="false">＋ Add topic</button><button aria-label="Close topics" data-close>×</button></header>
+    <form id="topicForm" class="row" hidden>
       <input id="newTopic" placeholder="What would you like to follow up on?" aria-label="New topic" maxlength="180" required autocomplete="off">
       <button>Add</button>
     </form>
     <small id="topicMessage" role="status"></small>
+    <div class="goalbox">
+      <div class="goalTop"><h3 id="goalTitle">Meeting goal</h3><button id="editGoal" class="quiet" aria-expanded="false">Change</button></div>
+      <div id="goalText"></div>
+      <textarea id="meetingGoal" rows="2" maxlength="600" aria-label="My goal (optional)" placeholder="What do you want to achieve? What’s your role?" hidden></textarea>
+      <small id="goalContext"></small>
+    </div>
     <div id="topicList"></div>
-    <h3>Reference files</h3>
+    <div id="feedback" role="status" hidden><span></span><button class="quiet" id="undoTopic">Undo</button></div>
+    <details id="refs">
+    <summary>Reference files <span id="sourceCountLabel"></span></summary>
     <small>Choose UTF-8 TXT, MD or CSV files. Minuta searches them locally and sends relevant excerpts to the hint and question models during this meeting.</small>
     <input id="careerFiles" type="file" multiple hidden accept=".txt,.md,.csv">
     <button id="addCareerFiles" class="quiet">＋ Add files</button>
     <div id="careerSources"></div>
     <small id="sourceMessage" role="status"></small>
+    </details>
   </dialog>
   <dialog id="manualPanel" aria-labelledby="manualTitle">
     <header><h2 id="manualTitle">My notes</h2><button aria-label="Close notes" data-close>×</button></header>
@@ -283,6 +290,9 @@
       <h3>Meeting analysis</h3>
       <button type="button" class="quiet device" id="analysis" aria-pressed="true">Hints, questions and summaries</button>
       <div id="analysisSettings">
+        <label for="memoryModel">Conversation analysis</label>
+        <button id="memoryModel" class="modelChoice" aria-haspopup="dialog"></button>
+        <small>Analysis reads new turns before hints. Both models incur charges. On demand runs both manually.</small>
         <label for="brain">Hints</label>
         <button id="brain" class="modelChoice" aria-haspopup="dialog"></button>
         <label for="questionModel">Questions during and after meetings</label>
@@ -326,7 +336,7 @@
         <details data-task="hint" open>
           <summary>Hints<small></small></summary>
           <div class="row"><label for="hintTime">Frequency</label><select id="hintTime" aria-label="Hint frequency"><option value="3">Every 3 s</option><option value="5">Every 5 s</option><option value="8">Every 8 s</option><option value="15" selected>Every 15 s</option><option value="30">Every 30 s</option><option value="0">On demand</option></select></div>
-          <textarea id="hintPrompt" aria-label="Hint instructions">Suggest one specific sentence I can say directly. If facts are missing, suggest how to verify them or what to do next.</textarea>
+          <textarea id="hintPrompt" aria-label="Hint instructions">Give concise, distinct suggestions I can say directly. Prioritize a reply, then gaps and useful follow-ups.</textarea>
           <button class="quiet resetPrompt">Restore defaults</button>
           <button type="button" class="quiet device" id="useQA" aria-pressed="true">Use the latest question and answer in hints</button>
         </details>

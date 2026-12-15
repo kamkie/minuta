@@ -690,7 +690,6 @@ fn record_timing(
 #[derive(serde::Serialize)]
 struct AssistReply {
     text: String,
-    hint_context: Option<String>,
     question_index: Option<usize>,
     suggested_title: Option<String>,
 }
@@ -730,6 +729,7 @@ async fn assist(
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
             let (app, dir, id) = (&app, &dir, &id);
+            let extra = &request.extra;
             let (key, model, prompt) = (&key, &request.model, &request.prompt);
             if mode == "digest" {
                 let _ = on_delta.send(
@@ -749,7 +749,7 @@ async fn assist(
                     &previous,
                     &part,
                     "",
-                    &notes::Extra::default(),
+                    extra,
                     |_| {},
                 )
                 .await?;
@@ -767,7 +767,6 @@ async fn assist(
         store::export(&dir)?;
         return Ok(AssistReply {
             text,
-            hint_context: None,
             question_index: None,
             suggested_title,
         });
@@ -857,7 +856,6 @@ async fn assist(
         Ok(())
     })?;
     save_answer?;
-    let hint_context = (task == "hint").then(|| text.to_owned());
     let response = reply.text.map(|mut text| {
         let suggested_title = if task == "summary" {
             notes::take_title(&mut text)
@@ -866,12 +864,11 @@ async fn assist(
         };
         AssistReply {
             text,
-            hint_context,
             question_index,
             suggested_title,
         }
     });
-    if after {
+    if after || matches!(task, "hint" | "memory") {
         return response;
     }
     if task == "summary"

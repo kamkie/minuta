@@ -255,7 +255,7 @@ async function fresh() {
   await refresh();
 }
 
-let revision=0, transcript='', summary='', lastError='', lastQA='', recentHints=[];
+let revision=0, transcript='', summary='', lastError='', lastQA='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
@@ -320,15 +320,6 @@ async function initialize(){
   await fresh();
 }
 
-function hintKey(text){
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
-}
-function recentQuestions(text){
-  return text.slice(-6000).split('\n').flatMap(line=>{
-    const speech=line.slice(line.indexOf('·')+1);
-    return speech.match(/[^.!?]+\?/g)||[];
-  }).map(hintKey).filter(Boolean);
-}
 function request(task,question='',wait_ms=null,image=null,retry=null){
   const mode=task==='final'?'summary':task;
   const after=mode==='ask' && archivedQuestions();
@@ -348,25 +339,10 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     req.after=true;
     if(!retry)selectReply(null);
   }
-  if(asking && image)req.extra={image};
-  const context=after?doc.transcript:transcript;
-  const before=mode==='hint'?topics.slice():[];
-  const focusVersion=goalRevision;
-  const stale=()=>active!==id || (mode==='hint' && focusVersion!==goalRevision);
-  if(asking || mode==='hint'){
-    const requirements=requirementsFor(question,context);
-    if(requirements.length)req.extra={...req.extra,requirements};
-  }
-  const echoes=[];
-  if(mode==='hint'){
-    req.extra={...req.extra,topics:before,goal:meetingGoal(),
-      recent_hints:recentHints.map(h=>Array.from(h).slice(0,480).join(''))};
-    echoes.push(...recentQuestions(transcript));
-    if(isOn('useQA') && lastQA){
-      req.extra.last_qa=lastQA;
-      echoes.push(hintKey(lastQA.split('\n')[0].slice(localize('Question: ').length)));
-    }
-    echoes.push(...recentHints.map(hintKey));
+  req.extra=sharedContext();
+  if(asking){
+    if(image)req.extra.image=image;
+    req.extra.requirements=requirementsFor(question,after?doc.transcript:transcript);
   }
   const box=asking?(retry?.box||beginQuestion(question,image)):$(mode);
   if(retry)box.textContent=localize('Retrying question…');
@@ -386,51 +362,33 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   const start=started[mode]=performance.now();
   const duration=()=>Math.round(performance.now()-start);
   onDelta.onmessage=part=>{
-    if(finished || stale())return;
+    if(finished || active!==id)return;
     if(task==='final'){
       $('text').textContent=part;
       return;
     }
     partial+=part;
-    const visible=mode==='hint'?splitHint(partial,true)[0]:partial;
-    if(!visible.trim())return;
-    if(mode==='hint'){
-      const key=hintKey(visible);
-      if(echoes.some(text=>text.startsWith(key)))return;
-    }
+    if(!partial.trim())return;
     if(first===null){
       first=duration();
       button.classList.remove('busy');
       box.scrollTop=0;
     }
-    showAnswer(visible);
+    showAnswer(partial);
   };
-  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title,hint_context})=>{
+  const work=invoke('assist',{id,request:req,onDelta}).then(async ({text:answer,question_index,suggested_title})=>{
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
-    if(mode==='hint'){
-      const [suggestion,changes]=splitHint(answer);
-      answer=suggestion;
-      applyTopicChanges(changes,before,hint_context||'',!stale());
-    }
     if(mode==='summary'){
       summary=answer;
       if(suggested_title)suggestedTitle=suggested_title;
     }
     if(asking && !after)lastQA=localize('Question: ')+Array.from(question).slice(0,350).join('')+localize('\nAnswer: ')+Array.from(answer).slice(0,1100).join('');
-    if(!stale()){
-      if(first===null && mode!=='summary')box.scrollTop=0;
-      if(mode==='hint' && (!answer || echoes.includes(hintKey(answer)))){
-        box.classList.add('placeholder');
-        box.textContent=localize('Nothing to add right now.');
-      }else{
-        if(mode==='hint')recentHints=[...recentHints.slice(-3),answer];
-        showAnswer(answer);
-      }
-    }
+    if(first===null && mode!=='summary')box.scrollTop=0;
+    showAnswer(answer);
     if(asking && !after)finishLiveQuestion(box,question_index,question,answer);
     button.classList.remove('busy');
     failed.delete(mode);
@@ -443,7 +401,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
       if(active===id)failedQuestion(box,req,image,String(e));
       return false;
     }
-    if(stale())return;
+    if(active!==id)return;
     if(first!==null){
       box.classList.toggle('placeholder',wasEmpty);
       box.replaceChildren(...previous);
@@ -479,12 +437,12 @@ function update(mode,force=false){
     automatic && left>0?localize('In ')+(left>=60?Math.floor(left/60)+':'+pad(left%60):left+' s'):'';
   if($(mode+'Next').textContent!==remaining)$(mode+'Next').textContent=remaining;
   if(pending.has(mode)) return;
-  if(!force && (!automatic || time<next)) return;
+  if(!force && (!automatic || (time<next && !(mode==='hint'&&urgentHint))))return;
   const wait=force?null:Math.max(0,elapsed-(waitingSince[mode]??elapsed));
   seen[mode]=revision;
   lastStart[mode]=time;
   waitingSince[mode]=null;
-  return request(mode,'',wait);
+  return mode==='hint'?requestHints(wait):request(mode,'',wait);
 }
 async function poll(){
   if (polling || locked || !recording) return;
@@ -511,8 +469,11 @@ async function poll(){
     if(info.text!==null){
       for(const mode of ['hint','summary'])waitingSince[mode]??=elapsed;
       revision=info.revision;
+      const last=info.text.trimEnd().split('\n').at(-1);
+      if(info.text!==transcript && /[?？]$/.test(last) && !last.includes('] Ja · '))urgentHint=true;
       transcript=info.text;
       renderTranscript($('captions'),transcript);
+      if(selectedTopic)highlightEvidence();
     }
     const preview=info.preview || (transcript?'':localize('Waiting for the first turn…'));
     const changed=$('preview').turn!==preview;
@@ -522,7 +483,7 @@ async function poll(){
     }
     if(follow && (changed || info.text!==null))scroll.scrollTop=scroll.scrollHeight;
     $('follow').hidden=nearEnd(scroll);
-    if(isOn('analysis')){update('hint'); update('summary');}
+    if(isOn('analysis')){update('hint');prefetchMemory();update('summary');}
   } catch(e){warn(e);}
   finally{polling=false;}
 }
@@ -553,7 +514,9 @@ async function startMeeting(resume=null){
   $('result').hidden=true;
   $('liveCost').hidden=true;
   transcript=summary=lastError=lastQA=suggestedTitle='';
-  recentHints=[];
+  resetHints();
+  renderTopics();
+  seen.memory=0;
   clearPhoto();
   $('preview').turn=null;
   $('follow').hidden=true;
@@ -617,6 +580,7 @@ action('stop',()=>serial(async()=>{
   }
   catch(e){ failure=String(e); }
   recording=paused=false;
+  renderTopics();
   $('stop').replaceChildren(document.createElement('i'),localize('Stop'));
   await refresh();
   showResult();
@@ -629,6 +593,11 @@ action('stop',()=>serial(async()=>{
       if(result.warning)failure=[failure,result.warning].filter(Boolean).join(' ');
       data=await invoke('open_meeting',{id:active});
     }catch(error){failure=[failure,error].filter(Boolean).join(' ');}
+  }
+  if(isOn('analysis') && +$('hintTime').value && !failed.has('hint') && revision && data.transcript.trim()){
+    transcript=data.transcript;
+    await requestHints(null,true);
+    await savingTopics;
   }
   $('pairName').value='';
   $('pair').ariaPressed='false';
@@ -770,7 +739,7 @@ function showBill(){
   line(content,'h3',localize('Meeting analysis'));
   line(content,'p',localize('Wait time runs from the first new turn to the automatic request. Time to first text and total response time start at the request.'));
   if(!costs.tasks.length)line(content,'p',localize('No model responses.'));
-  const modes={hint:localize('Hints'),summary:localize('Live notes'),final:localize('Final summary'),ask:localize('Live questions'),followup:localize('Post-meeting questions')};
+  const modes={memory:localize('Conversation analysis'),hint:localize('Hints'),summary:localize('Live notes'),final:localize('Final summary'),ask:localize('Live questions'),followup:localize('Post-meeting questions')};
   for(const task of costs.tasks){
     const row=line(content,'section','');
     row.dataset.mode=task.mode;
