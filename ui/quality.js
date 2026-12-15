@@ -2,7 +2,7 @@
 
 async function qualityCommand(action,expected,status){
   const onProgress=new window.__TAURI__.core.Channel();
-  onProgress.onmessage=([n,count])=>status.textContent='Poprawiam transkrypcję · '+n+' z '+count;
+  onProgress.onmessage=([n,count])=>status.textContent=localize('Repairing transcript · ')+n+localize(' of ')+count;
   return invoke('quality_check',{id:active,expected,action,onProgress});
 }
 
@@ -13,7 +13,7 @@ async function teamsDocument(file){
   const view=new DataView(bytes.buffer);
   const u32=i=>view.getUint32(i,true),u16=i=>view.getUint16(i,true);
   const decoder=new TextDecoder();
-  const invalid=Error('Nie można odczytać dokumentu Teams.');
+  const invalid=Error(localize('Could not read the Teams document.'));
   let end=bytes.length-22;
   while(end>=0 && end>=bytes.length-65557 && u32(end)!==0x06054b50)end--;
   if(end<0 || u32(end)!==0x06054b50)throw invalid;
@@ -79,7 +79,7 @@ async function teamsRows(file){
     }
   }
   rows=rows.filter(r=>Number.isFinite(r.start) && r.text.trim());
-  if(!rows.length)throw Error('Nie znaleziono wypowiedzi Teams. Wybierz eksport DOCX, VTT lub TXT z czasami.');
+  if(!rows.length)throw Error(localize('No Teams turns found. Choose a timestamped DOCX, VTT or TXT export.'));
   return rows;
 }
 
@@ -174,7 +174,7 @@ function bindQuality(){
     const counts=$('qualityCounts');
     counts.replaceChildren();
     const repaired=audit.rows.filter(r=>r.repaired).length;
-    for(const [number,label,key] of [[audit.issues,'Do sprawdzenia','issues'],[audit.unknown,'Niepewni mówcy','unknown'],[repaired,'Poprawione','repaired']]){
+    for(const [number,label,key] of [[audit.issues,localize('Needs review'),'issues'],[audit.unknown,localize('Uncertain speakers'),'unknown'],[repaired,localize('Corrected'),'repaired']]){
       const b=button('',()=>{filter.value=key;render();},'quiet');
       line(b,'b',number);line(b,'span',label);
       b.ariaPressed=String(key===filter.value);
@@ -185,46 +185,47 @@ function bindQuality(){
     $('undoQuality').disabled=!audit.undo;
     $('rebuildNote').disabled=!isOn('analysis')||!doc.transcript.trim();
     $('applyTeams').hidden=!comparison?.matches.length;
-    $('applyTeams').textContent='Uzupełnij mówców · '+(comparison?.matches.length||0);
+    $('applyTeams').textContent=localize('Fill in speakers · ')+(comparison?.matches.length||0);
     const compare=filter.value==='teams';
     if(compare && comparison){
-      line(box,'p','Dopasowano '+comparison.byId.size+' wypowiedzi · przesunięcie Teams '+(comparison.offset/1000)+' s. Sprawdź możliwe braki przed dodaniem.');
+      line(box,'p',localize('Matched ')+comparison.byId.size+localize(' turns · Teams offset ')+(comparison.offset/1000)+localize(' s. Check possible gaps before adding turns.'));
       for(const gap of comparison.gaps){
         const card=line(box,'section','');
-        line(card,'b',clock(gap.start)+' · '+gap.name+' · tylko w Teams?');
+        line(card,'b',clock(gap.start)+' · '+speakerLabel(gap.name)+localize(' · only in Teams?'));
         const field=line(card,'textarea','');
         field.value=gap.text;
-        field.setAttribute('aria-label','Propozycja z Teams');
-        card.append(button('Dodaj wypowiedź',()=>change({kind:'insert',name:gap.name,start:gap.start,text:field.value}),'quiet'));
+        field.setAttribute('aria-label',localize('Suggested by Teams'));
+        card.append(button(localize('Add turn'),()=>change({kind:'insert',name:gap.name,start:gap.start,text:field.value}),'quiet'));
       }
     }
     for(const t of audit.rows){
       const team=comparison?.byId.get(t.id);
       if(!({issues:t.issue,unknown:t.unknown,all:true,teams:team,repaired:t.repaired})[filter.value])continue;
       const card=line(box,'section','');
-      line(card,'b',clock(t.start)+' · '+t.speaker+(t.issue?' · '+t.issue:'')+(t.estimated?' · czas przybliżony':''));
-      line(card,'p',t.text||'Brak tekstu');
+      const issue={alfabet:'unexpected script',niepotwierdzone:'unconfirmed','brak tekstu':'missing text','krótki wynik':'short result'}[t.issue];
+      line(card,'b',clock(t.start)+' · '+speakerLabel(t.speaker)+(t.issue?' · '+localize(issue||t.issue):'')+(t.estimated?localize(' · approximate time'):''));
+      line(card,'p',turnText(t.text||localize('No text')));
       if(compare)line(card,'small','Teams · '+team.speaker+' · '+team.text);
       const actions=line(card,'div','');
       actions.className='qualityActions';
-      if(t.end>t.start)actions.append(button('Rozpoznaj ponownie',()=>change({kind:'repair',settings:settings(),id:t.id,latest:false}),'quiet'));
-      actions.append(button('Edytuj tekst',()=>{
+      if(t.end>t.start)actions.append(button(localize('Transcribe again'),()=>change({kind:'repair',settings:settings(),id:t.id,latest:false}),'quiet'));
+      actions.append(button(localize('Edit text'),()=>{
         const field=line(card,'textarea','');
         field.value=t.text;
-        field.setAttribute('aria-label','Tekst wypowiedzi');
+        field.setAttribute('aria-label',localize('Turn text'));
         actions.hidden=true;
-        card.append(button('Zapisz',()=>change({kind:'edit',id:t.id,text:field.value})),button('Anuluj',render,'quiet'));
+        card.append(button(localize('Save'),()=>change({kind:'edit',id:t.id,text:field.value})),button(localize('Cancel'),render,'quiet'));
         field.focus();
       },'quiet'));
     }
-    if(!box.children.length)line(box,'p',compare?'Wybierz plik Teams.':'Brak wypowiedzi w tym widoku.');
+    if(!box.children.length)line(box,'p',compare?localize('Choose a Teams file.'):localize('No turns in this view.'));
   }
   const change=action=>run(async()=>{
     audit=await qualityCommand(action,doc.transcript,status);
     if(action.kind!=='inspect')display(await invoke('open_meeting',{id:active}),true);
     comparison=teams?compareTeams(audit.rows,teams):null;
     if(action.kind==='inspect')filter.value=audit.issues?'issues':audit.unknown?'unknown':'all';
-    status.textContent=audit.warning||(action.kind==='inspect'?'':'Zakończono. Sprawdź aktualne wyniki.');
+    status.textContent=audit.warning||(action.kind==='inspect'?'':localize('Done. Review the updated results.'));
     render();
   });
   action('quality',()=>{
@@ -240,7 +241,7 @@ function bindQuality(){
   $('repair').onclick=()=>change({kind:'repair',settings:settings(),latest:false});
   $('undoQuality').onclick=()=>change({kind:'undo'});
   $('rebuildNote').onclick=()=>run(async()=>{
-    status.textContent='Przygotowuję notatkę…';
+    status.textContent=localize('Preparing notes…');
     await request('final');
     display(await invoke('open_meeting',{id:active}));
     dialog.close();

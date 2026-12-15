@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -19,13 +20,21 @@ pub struct Meeting {
 
 pub fn folder(root: &Path, id: &str) -> Result<PathBuf> {
     if id.len() != 17 || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("Niepoprawny identyfikator spotkania.".into());
+        return Err(crate::i18n::tr(
+            "Invalid meeting ID.",
+            "Niepoprawny identyfikator spotkania.",
+        )
+        .into());
     }
     Ok(root.join(id))
 }
 
 fn message(e: io::Error) -> String {
-    format!("Błąd pliku spotkania. {e}")
+    localized_format!(
+        crate::i18n::current(),
+        "Meeting file error. {e}",
+        "Błąd pliku spotkania. {e}"
+    )
 }
 
 pub fn read(dir: &Path) -> Result<Meeting> {
@@ -83,7 +92,11 @@ pub fn validate_speaker(name: &str) -> Result<()> {
         || name == "Ja"
         || name.ends_with("(?)")
     {
-        return Err("Podaj nazwę rozmówcy w jednym wierszu.".into());
+        return Err(crate::i18n::tr(
+            "Enter the speaker’s name on one line.",
+            "Podaj nazwę rozmówcy w jednym wierszu.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -93,12 +106,21 @@ pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> R
         .lines()
         .nth(index)
         .filter(|line| *line == expected.trim_end_matches('\r'))
-        .ok_or("Wypowiedź uległa zmianie. Wybierz ją ponownie.")?;
-    let (stamp, rest) = line.split_once("] ").ok_or("Brak czasu wypowiedzi.")?;
+        .ok_or(crate::i18n::tr(
+            "This turn has changed. Select it again.",
+            "Wypowiedź uległa zmianie. Wybierz ją ponownie.",
+        ))?;
+    let (stamp, rest) = line.split_once("] ").ok_or(crate::i18n::tr(
+        "Missing timestamp.",
+        "Brak czasu wypowiedzi.",
+    ))?;
     let (old, _) = rest
         .split_once(" · ")
         .filter(|(old, _)| *old != "Ja" && stamp.starts_with('['))
-        .ok_or("Wybierz wypowiedź rozmówcy.")?;
+        .ok_or(crate::i18n::tr(
+            "Select another speaker’s turn.",
+            "Wybierz wypowiedź rozmówcy.",
+        ))?;
     let start = text
         .split_inclusive('\n')
         .take(index)
@@ -110,6 +132,43 @@ pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> R
     Ok(())
 }
 
+// A manually edited summary can have different line endings than the generated transcript.
+pub struct TranscriptSection {
+    pub start: usize,
+    pub body: usize,
+    pub language: Language,
+    pub eol: &'static str,
+}
+
+pub fn transcript_heading(markdown: &str) -> Option<TranscriptSection> {
+    markdown.rmatch_indices("## ").find_map(|(start, _)| {
+        if start > 0 && !markdown[..start].ends_with('\n') {
+            return None;
+        }
+        let section = &markdown[start..];
+        let (heading, rest) = section.split_once('\n')?;
+        let eol = if heading.ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let language = [Language::English, Language::Polish]
+            .into_iter()
+            .find(|lang| heading.trim_end_matches('\r') == lang.heading())?;
+        let turns = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
+        let body = markdown.len() - turns.len();
+        Some(TranscriptSection {
+            start,
+            body,
+            language,
+            eol,
+        })
+    })
+}
+
 pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Result<String> {
     let path = transcript_path(dir)?;
     let old = fs::read_to_string(&path).map_err(message)?;
@@ -118,18 +177,23 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
     let export = dir.join("Minuta.md");
     let markdown = match fs::read_to_string(&export) {
         Ok(mut md) => {
-            let (header, turns) = md
-                .rsplit_once("## Transkrypcja")
-                .ok_or("Brak transkrypcji w Minuta.md.")?;
-            let offset = header.len() + "## Transkrypcja".len();
-            let mut turns = turns.to_owned();
-            if !turns.starts_with("\n\n") && !turns.starts_with("\r\n\r\n") {
-                return Err("Zmieniono nagłówek transkrypcji w Minuta.md.".into());
-            }
-            relabel(&mut turns, index + 2, expected, name).map_err(|_| {
-                "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian."
-            })?;
-            md.replace_range(offset.., &turns);
+            let section = transcript_heading(&md).ok_or(crate::i18n::tr(
+                "No transcript in Minuta.md.",
+                "Brak transkrypcji w Minuta.md.",
+            ))?;
+            let mut turns = md[section.body..].to_owned();
+            let conflict = crate::i18n::tr(
+                "The turn in Minuta.md differs from the transcript. Both files are unchanged.",
+                "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.",
+            );
+            relabel(
+                &mut turns,
+                index,
+                &section.language.transcript(expected),
+                section.language.speaker(name),
+            )
+            .map_err(|_| conflict)?;
+            md.replace_range(section.body.., &turns);
             Some(md)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -148,7 +212,11 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
 pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
-        return Err("Podaj tytuł w jednym wierszu, do 100 znaków.".into());
+        return Err(crate::i18n::tr(
+            "Enter a single-line title of up to 100 characters.",
+            "Podaj tytuł w jednym wierszu, do 100 znaków.",
+        )
+        .into());
     }
     let mut meeting = read(dir)?;
     if title == meeting.title {
@@ -161,7 +229,10 @@ pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
             let rest = markdown
                 .strip_prefix(&format!("# {}", meeting.title))
                 .filter(|s| s.is_empty() || s.starts_with('\n') || s.starts_with("\r\n"))
-                .ok_or("Nagłówek Minuta.md zmieniono poza aplikacją. Tytuł pozostał bez zmian.")?;
+                .ok_or(crate::i18n::tr(
+                    "The heading in Minuta.md was edited outside Minuta. The title is unchanged.",
+                    "Nagłówek Minuta.md zmieniono poza aplikacją. Tytuł pozostał bez zmian.",
+                ))?;
             Some(format!("# {title}{rest}"))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -211,7 +282,11 @@ pub fn questions(dir: &Path) -> Result<Vec<Question>> {
     match fs::read(dir.join("questions.json")) {
         Ok(bytes) => {
             let mut entries: Vec<Question> = serde_json::from_slice(&bytes).map_err(|_| {
-                "Nie można odczytać historii pytań z pliku questions.json.".to_owned()
+                crate::i18n::tr(
+                    "Could not read question history from questions.json.",
+                    "Nie można odczytać historii pytań z pliku questions.json.",
+                )
+                .to_owned()
             })?;
             // Legacy history is append-only, so the existing reply index is stable.
             for (index, entry) in entries.iter_mut().enumerate() {
@@ -246,7 +321,11 @@ pub fn reserve_question(entries: &mut Vec<Question>, question: Question) -> Resu
             || entry.reply_to != question.reply_to
             || entry.image != question.image
         {
-            return Err("Pytanie ma już odpowiedź lub uległo zmianie.".into());
+            return Err(crate::i18n::tr(
+                "The question has already been answered or has changed.",
+                "Pytanie ma już odpowiedź lub uległo zmianie.",
+            )
+            .into());
         }
         entry.model = question.model;
         entry.after = question.after;
@@ -264,7 +343,11 @@ pub fn question_context(
     if let Some(i) = reply_to
         && entries.get(i).and_then(|q| q.answer.as_ref()).is_none()
     {
-        return Err("Nie znaleziono wskazanej odpowiedzi w tym spotkaniu.".into());
+        return Err(crate::i18n::tr(
+            "Could not find that answer in this meeting.",
+            "Nie znaleziono wskazanej odpowiedzi w tym spotkaniu.",
+        )
+        .into());
     }
     let mut context = Vec::new();
     let mut remaining = 12000;
@@ -321,9 +404,10 @@ pub fn transcript_path(dir: &Path) -> Result<PathBuf> {
 }
 
 pub fn recover_transcript(dir: &Path, text: &str) -> Result<String> {
-    let n = latest_recovery(dir)?
-        .checked_add(1)
-        .ok_or("Brak wolnej nazwy kopii.")?;
+    let n = latest_recovery(dir)?.checked_add(1).ok_or(crate::i18n::tr(
+        "No available backup filename.",
+        "Brak wolnej nazwy kopii.",
+    ))?;
     let name = format!("transcript.recovered-{n}.txt");
     replace(&dir.join(&name), text)?;
     Ok(name)
@@ -378,7 +462,7 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
     Ok(material)
 }
 
-fn answer_section(entries: &[Question]) -> String {
+fn answer_section(entries: &[Question], lang: Language) -> String {
     let questions = entries
         .iter()
         .filter(|q| q.question_in_note)
@@ -401,10 +485,18 @@ fn answer_section(entries: &[Question]) -> String {
         .collect::<Vec<_>>();
     let mut sections = Vec::new();
     if !questions.is_empty() {
-        sections.push(format!("## Wybrane pytania\n\n{}", questions.join("\n")));
+        sections.push(format!(
+            "## {}\n\n{}",
+            lang.text("Selected questions", "Wybrane pytania"),
+            questions.join("\n")
+        ));
     }
     if !answers.is_empty() {
-        sections.push(format!("## Wybrane odpowiedzi\n\n{}", answers.join("\n\n")));
+        sections.push(format!(
+            "## {}\n\n{}",
+            lang.text("Selected answers", "Wybrane odpowiedzi"),
+            answers.join("\n\n")
+        ));
     }
     if sections.is_empty() {
         return String::new();
@@ -414,7 +506,16 @@ fn answer_section(entries: &[Question]) -> String {
 
 // Patch only the generated answers, preserving any edits made outside this section.
 fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
-    let eol = if markdown.contains("\r\n") {
+    let transcript = transcript_heading(&markdown);
+    let eol = if let Some((_, tail)) = markdown.split_once(NOTE_START) {
+        if tail.starts_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    } else if let Some(section) = &transcript {
+        section.eol
+    } else if markdown.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
@@ -423,12 +524,12 @@ fn patch_answers(mut markdown: String, old: &str, new: &str) -> Result<String> {
     if markdown.contains(NOTE_START) || markdown.contains(NOTE_END) {
         let old = old.replace('\n', eol);
         if old.is_empty() || !markdown.contains(&old) {
-            return Err("Sekcja pytań i odpowiedzi w Minuta.md została zmieniona ręcznie. Zachowałem jej treść.".into());
+            return Err(crate::i18n::tr("The questions and answers in Minuta.md were edited manually. Your edits have been preserved.", "Sekcja pytań i odpowiedzi w Minuta.md została zmieniona ręcznie. Zachowałem jej treść.").into());
         }
         return Ok(markdown.replacen(&old, &new, 1));
     }
-    if let Some(position) = markdown.rfind(&format!("{eol}## Transkrypcja{eol}")) {
-        markdown.insert_str(position + eol.len(), &new);
+    if let Some(section) = transcript {
+        markdown.insert_str(section.start, &new);
     } else if !new.is_empty() {
         markdown.push_str(&format!("{eol}{eol}{new}"));
     }
@@ -451,26 +552,53 @@ impl NotePart {
     }
 }
 
+pub fn export_language(md: &str) -> Option<Language> {
+    if let Some((_, section)) = md.split_once(NOTE_START) {
+        let heading = section.trim_start();
+        if heading.starts_with("## Wybrane ") {
+            return Some(Language::Polish);
+        }
+        if heading.starts_with("## Selected ") {
+            return Some(Language::English);
+        }
+    }
+    if let Some(section) = transcript_heading(md) {
+        return Some(section.language);
+    }
+    md.lines().find_map(|line| match line {
+        "## Estimated API cost" | "## My notes" => Some(Language::English),
+        "## Szacowany koszt API" | "## Moje notatki" => Some(Language::Polish),
+        _ => None,
+    })
+}
+
 pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bool) -> Result<()> {
     let mut entries = questions(dir)?;
-    let entry = entries
-        .get_mut(index)
-        .ok_or("Brak pytania w tym spotkaniu.")?;
+    let entry = entries.get_mut(index).ok_or(crate::i18n::tr(
+        "No such question in this meeting.",
+        "Brak pytania w tym spotkaniu.",
+    ))?;
     let content = match part {
         NotePart::Answer => entry.answer.as_deref().unwrap_or_default(),
         NotePart::Question => &entry.question,
     };
     if content.trim().is_empty() {
-        return Err("Brak treści do dodania.".into());
+        return Err(crate::i18n::tr("No content to add.", "Brak treści do dodania.").into());
     }
     if *part.flag(entry) == selected {
         return Ok(());
     }
-    let old = answer_section(&entries);
-    *part.flag(&mut entries[index]) = selected;
     let path = dir.join("Minuta.md");
-    let new = answer_section(&entries);
-    let markdown = match fs::read_to_string(&path) {
+    let saved = fs::read_to_string(&path);
+    let lang = saved
+        .as_deref()
+        .ok()
+        .and_then(export_language)
+        .unwrap_or_else(i18n::current);
+    let old = answer_section(&entries, lang);
+    *part.flag(&mut entries[index]) = selected;
+    let new = answer_section(&entries, lang);
+    let markdown = match saved {
         Ok(text) => patch_answers(text, &old, &new)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => render_export(dir, &document(dir)?, &new)?,
         Err(e) => return Err(message(e)),
@@ -485,35 +613,44 @@ pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bo
 }
 
 fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
+    let lang = i18n::current();
     let m = read(dir)?;
     let date = chrono::NaiveDateTime::parse_from_str(&m.id, "%Y%m%d%H%M%S%3f")
         .map_err(|e| e.to_string())?;
     let mut text = format!(
         "# {}\n\n{} · {} min {} s\n\n",
         m.title,
-        date.format("%d.%m.%Y %H:%M"),
+        date.format(lang.text("%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M")),
         m.duration / 60000,
         m.duration / 1000 % 60
     );
     if let Some(report) = &doc.costs {
-        text.push_str(&report.markdown());
+        text.push_str(&report.markdown(lang));
     }
     if !m.manual.trim().is_empty() {
-        text.push_str(&format!("## Moje notatki\n\n{}\n\n", m.manual.trim()));
+        text.push_str(&format!(
+            "## {}\n\n{}\n\n",
+            lang.text("My notes", "Moje notatki"),
+            m.manual.trim()
+        ));
     }
     if !doc.summary.is_empty() {
         text.push_str(&format!("{}\n\n", doc.summary));
     }
     text.push_str(answers);
     if !doc.transcript.is_empty() {
-        text.push_str(&format!("## Transkrypcja\n\n{}\n", doc.transcript));
+        text.push_str(&format!(
+            "{}\n\n{}\n",
+            lang.heading(),
+            lang.transcript(&doc.transcript)
+        ));
     }
     Ok(text)
 }
 
 pub fn export(dir: &Path) -> Result<Document> {
     let doc = document(dir)?;
-    let section = answer_section(&questions(dir)?);
+    let section = answer_section(&questions(dir)?, i18n::current());
     replace(&dir.join("Minuta.md"), render_export(dir, &doc, &section)?)?;
     Ok(doc)
 }
@@ -521,6 +658,36 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn insert_answers_before_a_compact_transcript_in_either_language() {
+        for heading in ["## Transcript", "## Transkrypcja"] {
+            let body = format!("{heading}\n[00:02] Ewa · Test\n");
+            let md = format!("Intro\r\n{body}");
+            let patched = patch_answers(md, "", "Answer\n\n").unwrap();
+            assert_eq!(patched, format!("Intro\r\nAnswer\n\n{body}"));
+            let section = transcript_heading(&patched).unwrap();
+            assert_eq!(&patched[section.body..], "[00:02] Ewa · Test\n");
+        }
+    }
+
+    #[test]
+    fn english_speaker_edits_keep_the_archive_and_spoken_words_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let raw = "[00:01] Ja · Ja · test\r\n[00:02] Rozmówcy · [niepotwierdzone] Rozmówcy";
+        fs::write(dir.join("transcript.txt"), raw).unwrap();
+        let md = "## My notes\r\n\r\nJa\r\n\r\n## Transcript\n\n[00:01] Me · Ja · test\n[00:02] Others · [unconfirmed] Rozmówcy\n";
+        fs::write(dir.join("Minuta.md"), md).unwrap();
+        let updated = correct_saved(dir, 1, raw.lines().nth(1).unwrap(), "Ewa").unwrap();
+        assert_eq!(updated, raw.replacen("Rozmówcy", "Ewa", 1));
+        assert_eq!(
+            fs::read_to_string(dir.join("Minuta.md")).unwrap(),
+            md.replace("Others", "Ewa")
+        );
+        correct_saved(dir, 1, updated.lines().nth(1).unwrap(), "Rozmówcy").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("Minuta.md")).unwrap(), md);
+    }
+
     #[test]
     fn topics_and_corrections_survive_reopening_recovered_transcripts() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -612,7 +779,7 @@ mod tests {
         assert_eq!(read(), "# Plan wdrożenia po edycji\nTekst");
         export(&dir).unwrap();
         assert!(read().starts_with("# Plan wdrożenia\n"));
-        assert!(!read().contains("Wybrane odpowiedzi"));
+        assert!(!read().contains("Selected answers"));
         let set_answer_in_note = |dir: &Path, index, selected| {
             set_note_selection(dir, index, NotePart::Answer, selected)
         };
@@ -621,6 +788,17 @@ mod tests {
         set_answer_in_note(&dir, 0, true).unwrap();
         set_answer_in_note(&dir, 0, true).unwrap();
         assert_eq!(read().matches("Pierwsza").count(), 1);
+        assert!(read().contains("## Selected answers"));
+        let english = read();
+        let polish = english
+            .replace("## Selected answers", "## Wybrane odpowiedzi")
+            .replace("## Transcript", "## Transkrypcja");
+        fs::write(&note, &polish).unwrap();
+        set_note_selection(&dir, 0, NotePart::Question, true).unwrap();
+        assert!(read().contains("## Wybrane pytania"));
+        set_note_selection(&dir, 0, NotePart::Question, false).unwrap();
+        assert_eq!(read(), polish);
+        fs::write(&note, english).unwrap();
         assert!(!read().contains("Prywatne pytanie") && !read().contains("Druga odpowiedź"));
         set_note_selection(&dir, 0, NotePart::Question, true).unwrap();
         assert!(read().contains("Prywatne pytanie") && read().contains("Pierwsza"));
@@ -638,7 +816,7 @@ mod tests {
         set_answer_in_note(&dir, 1, false).unwrap();
         assert_eq!(read(), custom);
         set_answer_in_note(&dir, 0, false).unwrap();
-        assert!(!read().contains("Wybrane odpowiedzi"));
+        assert!(!read().contains("Selected answers"));
         assert!(!questions(&dir).unwrap()[0].in_note);
         set_note_selection(&dir, 1, NotePart::Question, true).unwrap();
         assert!(read().contains("Co jeszcze?") && !read().contains("Druga odpowiedź"));
@@ -664,7 +842,7 @@ mod tests {
         assert!(!material.contains("Prywatne pytanie") && !material.contains("Druga odpowiedź"));
         set_answer_in_note(&dir, 0, false).unwrap();
         set_note_selection(&dir, 1, NotePart::Question, false).unwrap();
-        assert!(!read().contains("Wybrane pytania"));
+        assert!(!read().contains("Selected questions"));
         assert!(questions(&dir).unwrap()[0].answer.is_some());
         for name in [
             "meeting.json",

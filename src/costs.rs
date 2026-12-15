@@ -174,10 +174,17 @@ impl Report {
             .tasks
             .iter_mut()
             .find(|t| t.mode == mode && t.model == model && t.timing.count < t.calls)
-            .ok_or("Brak pasującego wywołania.")?;
+            .ok_or(crate::i18n::tr(
+                "No matching request.",
+                "Brak pasującego wywołania.",
+            ))?;
         let timing = &mut task.timing;
         if sample.first_ms > sample.total_ms {
-            return Err("Nieprawidłowy czas odpowiedzi.".into());
+            return Err(crate::i18n::tr(
+                "Invalid response time.",
+                "Nieprawidłowy czas odpowiedzi.",
+            )
+            .into());
         }
         if let Some(wait) = sample.wait_ms {
             timing.auto += 1;
@@ -201,49 +208,77 @@ impl Report {
     }
     pub fn load_for_update(dir: &Path) -> Result<Self> {
         match std::fs::read(dir.join("costs.json")) {
-            Ok(data) => serde_json::from_slice(&data)
-                .map_err(|_| "Nie można odczytać zapisanego raportu kosztów.".to_owned()),
+            Ok(data) => serde_json::from_slice(&data).map_err(|_| {
+                crate::i18n::tr(
+                    "Could not read the saved cost report.",
+                    "Nie można odczytać zapisanego raportu kosztów.",
+                )
+                .to_owned()
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                speech: "Brak wcześniejszych danych".into(),
+                speech: "no_earlier_data".into(),
                 ..Default::default()
             }),
             Err(e) => Err(e.to_string()),
         }
     }
-    pub fn markdown(&self) -> String {
-        let audio = self
-            .audio_usd
-            .map_or_else(|| "brak stawki".into(), |v| format!("{v:.6} USD"));
+    pub fn markdown(&self, lang: crate::i18n::Language) -> String {
+        let speech = self
+            .speech
+            .split(" + ")
+            .map(|model| match model {
+                "no_earlier_data" | "Brak wcześniejszych danych" | "No earlier data" => {
+                    lang.text("No earlier data", "Brak wcześniejszych danych")
+                }
+                model => model,
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let audio = self.audio_usd.map_or_else(
+            || lang.text("rate unavailable", "brak stawki").into(),
+            |v| format!("{v:.6} USD"),
+        );
         let llm = if self.missing > 0 {
-            format!(
+            localized_format!(
+                lang,
+                "{:.6} USD ({} unpriced requests)",
                 "{:.6} USD (bez wyceny dla {} wywołań)",
-                self.llm_usd, self.missing
+                self.llm_usd,
+                self.missing
             )
         } else {
             format!("{:.6} USD", self.llm_usd)
         };
         let total = self.audio_usd.unwrap_or_default() + self.llm_usd;
         let label = if self.partial_audio || self.audio_usd.is_none() || self.missing > 0 {
-            "Suma częściowa"
+            lang.text("Partial total", "Suma częściowa")
         } else {
-            "Razem"
+            lang.text("Total", "Razem")
         };
         let audio = if self.partial_audio {
-            format!("{audio} (część audio bez wyceny)")
+            localized_format!(
+                lang,
+                "{audio} (some audio unpriced)",
+                "{audio} (część audio bez wyceny)"
+            )
         } else {
             audio
         };
         let correction = if self.repair_ms == 0 {
             String::new()
         } else {
-            format!(
+            localized_format!(
+                lang,
+                "- Including repair (gpt-transcribe) — {:.6} USD\n",
                 "- W tym korekta (gpt-transcribe) — {:.6} USD\n",
                 self.repair_ms as f64 / 60000.0 * 0.0045
             )
         };
-        format!(
+        localized_format!(
+            lang,
+            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}- Analysis — {llm}\n- {label} — {total:.6} USD\n\n",
             "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}- Analiza — {llm}\n- {label} — {total:.6} USD\n\n",
-            self.speech
+            speech
         )
     }
 }
@@ -251,6 +286,26 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_history_uses_the_export_language_even_after_resume() {
+        use crate::i18n::Language;
+        let dir = tempfile::tempdir().unwrap();
+        let mut report = Report::load_for_update(dir.path()).unwrap();
+        assert_eq!(report.speech, "no_earlier_data");
+        report.resume("whisper");
+        assert!(
+            report
+                .markdown(Language::Polish)
+                .contains("Brak wcześniejszych danych + whisper")
+        );
+        report.speech = "Brak wcześniejszych danych + whisper".into();
+        assert!(
+            report
+                .markdown(Language::English)
+                .contains("No earlier data + whisper")
+        );
+    }
+
     #[test]
     fn resume_preserves_saved_rates_tasks_and_repeated_meter_reads() {
         let mut r = Report::new("gpt-live-transcribe");
@@ -286,8 +341,14 @@ mod tests {
         let mut r = Report::new("unknown");
         r.repair(60000);
         assert_eq!(r.missing, 0);
-        assert!(r.markdown().contains("Suma częściowa"));
-        assert!(r.markdown().contains("część audio bez wyceny"));
+        assert!(
+            r.markdown(crate::i18n::Language::English)
+                .contains("Partial total")
+        );
+        assert!(
+            r.markdown(crate::i18n::Language::Polish)
+                .contains("część audio bez wyceny")
+        );
     }
 
     #[test]
@@ -372,6 +433,10 @@ mod tests {
         assert_eq!(saved.tasks[0].input, 400);
         assert_eq!(saved.tasks[0].reasoning, 30);
         assert_eq!(saved.missing, 1);
-        assert!(saved.markdown().contains("Suma częściowa — 0.015000 USD"));
+        assert!(
+            saved
+                .markdown(crate::i18n::Language::Polish)
+                .contains("Suma częściowa — 0.015000 USD")
+        );
     }
 }

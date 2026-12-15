@@ -7,7 +7,7 @@ function Get-VerifiedDownload($Url, $Path, $Sha256) {
     if ((Test-Path -LiteralPath $Path) -and (Get-FileHash $Path).Hash -eq $Sha256) { return }
     & curl.exe -fsSL --connect-timeout 20 --max-time 900 -o "$Path.partial" $Url
     if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$Path.partial").Hash -ne $Sha256) {
-        throw "Błąd pobierania lub niezgodna suma SHA256 pliku $Path"
+        throw "Download failed or SHA-256 mismatch for $Path"
     }
     [IO.File]::Move("$Path.partial", $Path, $true)
 }

@@ -537,7 +537,8 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     crate::store::replace(&dir.join("summary.md"), "## Decyzje\nStart").unwrap();
     crate::store::export(&dir).unwrap();
     let file = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
-    assert!(file.contains("Razem — 0.000207 USD"));
+    assert!(file.contains("Total — 0.000207 USD"));
+    assert!(file.contains("## Transcript\n\n[00:04] Others · Mamy green light."));
     assert!(
         file.contains("Notatka") && file.contains("green light") && file.contains("## Decyzje")
     );

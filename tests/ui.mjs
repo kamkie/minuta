@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 
 const server=createServer(async (req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
-  if(!['index.html','app.js','preferences.js','content.js','topics.js','quality.js','updates.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
+  if(!['index.html','app.js','i18n.js','preferences.js','content.js','topics.js','quality.js','updates.js','theme.js','style.css'].includes(name)){res.writeHead(404).end();return}
   res.setHeader('Content-Type',(name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html')+'; charset=utf-8');
   res.end(await readFile('ui/'+name));
 });
@@ -47,6 +47,7 @@ try {
       const {onDelta,onProgress,...plain}=args||{};
       if(command!=='meter') window.calls.push(structuredClone({command,args:plain}));
       switch(command){
+        case 'set_ui_language':window.nativeLanguage=args.language;return;
         case 'check_update':return {current:'0.5.1',...window.release};
         case 'open_releases':return;
         case 'install_update':
@@ -73,7 +74,7 @@ try {
           await window.setMeetingTitle(args.title);return;
         case 'history':return done || (await window.readTestQuestions()).length?
           [{id,title:await window.meetingTitle(),duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
-        case 'devices':return [['default-mic','Domyślny mikrofon',true],['mic2','Mikrofon USB',true],['default-output','Domyślne wyjście',false],['abc','Headset',false]];
+        case 'devices':return [['default-mic',window.nativeLanguage==='pl'?'Domyślny mikrofon':'Default microphone',true],['mic2','Mikrofon USB',true],['default-output',window.nativeLanguage==='pl'?'Domyślne wyjście':'Default audio output',false],['abc','Headset',false]];
         case 'save_key':
         case 'forget_key':
         case 'switch_audio':
@@ -169,6 +170,44 @@ try {
   };
   const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
+  await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
+  assert.equal(await page.locator('html').getAttribute('lang'),'en');
+  assert.equal(await el('record').innerText(),'Start recording');
+  assert.deepEqual(await page.evaluate(()=>['Ja','Me','Rozmówcy','Others'].map(speakerLabel)),['Me','Me (remote)','Others','Others (remote)']);
+  assert.equal(await el('toolAudio').getAttribute('aria-label'),'Audio');
+  assert.match(await el('finalPrompt').inputValue(),/in English/);
+  const spoken=await page.evaluate(()=>settings().languages);
+  await el('languageQuick').click();
+  await el('languageSearch').fill('niemiecki');
+  await page.getByText('German',{exact:false}).first().waitFor();
+  await el('termsPanel').locator('[data-close]').click();
+  assert.equal(await page.evaluate(()=>{
+    const box=document.createElement('div');
+    renderTranscript(box,'[00:02] Ja · Nowe spotkanie\n[00:04] Rozmówcy · [niepotwierdzone] Hello');
+    return box.textContent;
+  }),'00:02 Me Nowe spotkanie00:04 Others [unconfirmed] Hello');
+  await el('updates').click();
+  await page.getByText(/You’re up to date/).waitFor();
+  await close();
+  await page.evaluate(()=>localStorage.setItem('finalPrompt','Keep custom instructions'));
+  await el('uiLanguage').click();
+  await el('languageChoice').selectOption('pl');
+  await el('applyLanguage').click();
+  await page.waitForFunction(()=>window.nativeLanguage==='pl' && !locked);
+  assert.equal(await el('finalPrompt').inputValue(),'Keep custom instructions');
+  assert.equal(await el('toolAudio').getAttribute('aria-label'),'Dźwięk');
+  assert.deepEqual(await page.evaluate(()=>settings().languages),spoken);
+  assert.match(await el('summaryPrompt').inputValue(),/po polsku/);
+  await page.evaluate(()=>localStorage.setItem('summaryPrompt',$('summaryPrompt').defaultValue));
+  await el('uiLanguage').click();
+  await el('languageChoice').selectOption('en');
+  await el('applyLanguage').click();
+  await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
+  assert.match(await el('summaryPrompt').inputValue(),/in English/);
+  assert.equal(await el('finalPrompt').inputValue(),'Keep custom instructions');
+  await page.evaluate(()=>localStorage.setItem('uiLanguage','pl'));
+  await page.evaluate(()=>localStorage.removeItem('finalPrompt'));
+  await page.reload();
   await page.waitForSelector('#outputs button[value=abc]',{state:'attached'});
   assert.equal(await el('account').inputValue(),'personal');
   assert.equal(await el('summaryTime').inputValue(),'180');
@@ -340,6 +379,7 @@ try {
   await close();
   await el('record').click();
   await page.waitForFunction(()=>recording);
+  assert(await el('uiLanguage').isDisabled());
   assert(await el('updates').isDisabled());
   const beforeCheck=await checks();
   await page.evaluate(()=>window.checkLater());
@@ -1220,6 +1260,7 @@ try {
   // Simulate a profile from before the model split, then drive the recorder clock.
   await page.evaluate(()=>{
     localStorage.clear();
+    localStorage.setItem('uiLanguage','pl');
     localStorage.setItem('model.personal.brain','gpt-6.1-terra');
     localStorage.setItem('model.personal.writer','gemini-4-neon');
     localStorage.setItem('summaryTime','45');
@@ -1308,6 +1349,7 @@ try {
   assert.deepEqual(await noteCalls(),['summary','final','final']);
   await page.evaluate(()=>{
     localStorage.clear();
+    localStorage.setItem('uiLanguage','pl');
     localStorage.setItem('account','work');
     localStorage.setItem('languages','pl, de');
     localStorage.setItem('keywords','LegacyTerm');

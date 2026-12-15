@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod audio;
 mod costs;
 mod credentials;
@@ -39,14 +41,18 @@ fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_j
         }
         "start" => {
             if app.recording.lock().unwrap().is_some() || *app.processing.lock().unwrap() {
-                return Err("Najpierw zakończ nagranie.".into());
+                return Err(
+                    crate::i18n::tr("Stop recording first.", "Najpierw zakończ nagranie.").into(),
+                );
             }
             *probe = Some(teams::watch());
         }
         "poll" => {}
-        _ => return Err("Nieznany tryb testu.".into()),
+        _ => return Err(crate::i18n::tr("Unknown test mode.", "Nieznany tryb testu.").into()),
     }
-    let watcher = probe.as_ref().ok_or("Test zakończony.")?;
+    let watcher = probe
+        .as_ref()
+        .ok_or(crate::i18n::tr("Test ended.", "Test zakończony."))?;
     let mut data = watcher.diagnostics();
     if !phrase.trim().is_empty() {
         let rows = watcher.snapshot();
@@ -129,7 +135,7 @@ fn correct_speaker(
         let session = slot
             .as_ref()
             .filter(|s| s.meeting.id == id)
-            .ok_or("Nagranie zakończone.")?;
+            .ok_or(crate::i18n::tr("Recording ended.", "Nagranie zakończone."))?;
         if channel.unwrap_or(false) {
             session
                 .feed
@@ -146,13 +152,17 @@ fn correct_speaker(
         return Ok(None);
     }
     if slot.is_some() || *app.processing.lock().unwrap() {
-        return Err("Trwa nagranie lub zapis spotkania.".into());
+        return Err(crate::i18n::tr(
+            "Recording or saving a meeting.",
+            "Trwa nagranie lub zapis spotkania.",
+        )
+        .into());
     }
     let _guard = app.billing.lock().unwrap();
     let original = store::document(&dir)?.transcript;
     let updated = store::correct_saved(&dir, index, &expected, name.trim())?;
     if let Err(e) = quality::remember_speaker(&dir, &original, index, &updated) {
-        eprintln!("Zapisano nazwę, ale nie jej historię. {e}");
+        eprintln!("Could not save speaker name history: {e}");
     }
     Ok(Some(updated))
 }
@@ -220,14 +230,14 @@ fn groups(ids: &[String]) -> Result<[bool; 2]> {
     let devices = audio::devices();
     let mut enabled = [false; 2];
     for id in ids {
-        let (_, _, mic) = devices
-            .iter()
-            .find(|d| d.0 == *id)
-            .ok_or("Urządzenie odłączone. Odśwież listę.")?;
+        let (_, _, mic) = devices.iter().find(|d| d.0 == *id).ok_or(crate::i18n::tr(
+            "Device disconnected. Refresh the list.",
+            "Urządzenie odłączone. Odśwież listę.",
+        ))?;
         enabled[usize::from(!mic)] = true;
     }
     if ids.is_empty() {
-        return Err("Wybierz źródło dźwięku.".into());
+        return Err(crate::i18n::tr("Choose an audio source.", "Wybierz źródło dźwięku.").into());
     }
     Ok(enabled)
 }
@@ -240,7 +250,7 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
         let s = slot
             .as_ref()
             .filter(|s| s.meeting.id == id)
-            .ok_or("Spotkanie zakończone.")?;
+            .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
         (
             s.feed.lock().unwrap().connected,
             s.settings.borrow().clone(),
@@ -251,7 +261,7 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
     let s = slot
         .as_mut()
         .filter(|s| s.meeting.id == id)
-        .ok_or("Spotkanie zakończone.")?;
+        .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
     s.recorder.select(ids)?;
     let mut c = s.feed.lock().unwrap();
     let mut lanes = lanes;
@@ -262,7 +272,7 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
     }
     s.additions
         .send(lanes)
-        .map_err(|_| "Zakończono transkrypcję.")?;
+        .map_err(|_| crate::i18n::tr("Transcription finished.", "Zakończono transkrypcję."))?;
     c.connected = enabled;
     Ok(())
 }
@@ -279,7 +289,7 @@ fn vocabulary(
     let s = slot
         .as_mut()
         .filter(|s| s.meeting.id == id)
-        .ok_or("Spotkanie zakończone.")?;
+        .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
     s.meeting.language = languages.join(", ");
     s.settings.send_if_modified(|current| {
         if current.languages == languages
@@ -299,7 +309,11 @@ fn vocabulary(
 fn previous(dir: &std::path::Path, id: &str) -> Result<(Meeting, live::Feed)> {
     let meeting = store::read(dir)?;
     if meeting.id != id {
-        return Err("Identyfikator spotkania nie pasuje do folderu.".into());
+        return Err(crate::i18n::tr(
+            "The meeting ID does not match the folder.",
+            "Identyfikator spotkania nie pasuje do folderu.",
+        )
+        .into());
     }
     let doc = store::document(dir)?;
     costs::Report::load_for_update(dir)?;
@@ -327,11 +341,21 @@ fn next_segment(dir: &std::path::Path) -> Result<PathBuf> {
             use std::io::Write;
             fs::File::create_new(backup)
                 .and_then(|mut file| file.write_all(bytes))
-                .map_err(|e| format!("Nie można zapisać kopii Minuta.md: {e}"))?;
+                .map_err(|e| {
+                    localized_format!(
+                        crate::i18n::current(),
+                        "Could not back up Minuta.md: {e}",
+                        "Nie można zapisać kopii Minuta.md: {e}"
+                    )
+                })?;
         }
         return Ok(audio);
     }
-    Err("Brak wolnej nazwy nagrania.".into())
+    Err(crate::i18n::tr(
+        "No recording filename available.",
+        "Brak wolnej nazwy nagrania.",
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -421,12 +445,16 @@ async fn start(
     {
         let probe = app.probe.lock().unwrap();
         if probe.is_some() {
-            return Err("Zamknij test Teams przed nagraniem.".into());
+            return Err(crate::i18n::tr(
+                "Close the Teams test before recording.",
+                "Zamknij test Teams przed nagraniem.",
+            )
+            .into());
         }
         let slot = app.recording.lock().unwrap();
         let mut busy = app.processing.lock().unwrap();
         if *busy || slot.is_some() {
-            return Err("Spotkanie w toku.".into());
+            return Err(crate::i18n::tr("Meeting in progress.", "Spotkanie w toku.").into());
         }
         *busy = true;
     }
@@ -442,7 +470,11 @@ async fn start(
             let meeting = Meeting {
                 id: id.clone(),
                 title: if title.trim().is_empty() {
-                    now.format("Spotkanie %d.%m · %H:%M").to_string()
+                    now.format(crate::i18n::tr(
+                        "Meeting %Y-%m-%d · %H:%M",
+                        "Spotkanie %d.%m · %H:%M",
+                    ))
+                    .to_string()
                 } else {
                     title.trim().to_owned()
                 },
@@ -491,7 +523,9 @@ async fn start(
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         feed.lock().unwrap().connected = [mic, system];
-        additions.send(lanes).map_err(|_| "Brak sesji audio.")?;
+        additions
+            .send(lanes)
+            .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
         let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
         *app.recording.lock().unwrap() = Some(Session {
             audio_file,
@@ -549,7 +583,9 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
         ..
     } = {
         let mut slot = app.recording.lock().unwrap();
-        let s = slot.take().ok_or("Brak nagrania.")?;
+        let s = slot
+            .take()
+            .ok_or(crate::i18n::tr("No recording.", "Brak nagrania."))?;
         *app.processing.lock().unwrap() = true;
         s
     };
@@ -575,7 +611,7 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
             audio.err(),
             streamed
                 .err()
-                .map(|_| "Przerwano zapis transkrypcji.".to_string()),
+                .map(|_| crate::i18n::tr("Transcript save interrupted.", "Przerwano zapis transkrypcji.").to_string()),
             c.error.clone(),
         ]
         .into_iter()
@@ -668,11 +704,12 @@ async fn assist(
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
     let _guard = if asking || request.mode == "final" {
-        Some(
-            app.question
-                .try_lock()
-                .map_err(|_| "Trwa przygotowywanie odpowiedzi lub pełnej notatki.")?,
-        )
+        Some(app.question.try_lock().map_err(|_| {
+            crate::i18n::tr(
+                "Preparing an answer or full notes.",
+                "Trwa przygotowywanie odpowiedzi lub pełnej notatki.",
+            )
+        })?)
     } else {
         None
     };
@@ -685,14 +722,22 @@ async fn assist(
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
     if request.mode == "final" {
         if doc.transcript.trim().is_empty() {
-            return Err("Brak transkrypcji spotkania.".into());
+            return Err(
+                crate::i18n::tr("No meeting transcript.", "Brak transkrypcji spotkania.").into(),
+            );
         }
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
             let (app, dir, id) = (&app, &dir, &id);
             let (key, model, prompt) = (&key, &request.model, &request.prompt);
             if mode == "digest" {
-                let _ = on_delta.send("Opracowuję kolejną część długiego spotkania…".into());
+                let _ = on_delta.send(
+                    crate::i18n::tr(
+                        "Processing the next part of this long meeting…",
+                        "Opracowuję kolejną część długiego spotkania…",
+                    )
+                    .into(),
+                );
             }
             async move {
                 let reply = notes::ask(
@@ -746,7 +791,11 @@ async fn assist(
             && request.extra.thread.is_empty()
             && request.previous.trim().is_empty()
         {
-            return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
+            return Err(crate::i18n::tr(
+                "No speech to analyze yet.",
+                "Jeszcze nie ma wypowiedzi do analizy.",
+            )
+            .into());
         }
         let entry = store::Question {
             request_id: request.request_id,
@@ -764,7 +813,11 @@ async fn assist(
         store::save_questions(&dir, &questions)?;
         Some(index)
     } else if text.trim().is_empty() {
-        return Err("Jeszcze nie ma wypowiedzi do analizy.".into());
+        return Err(crate::i18n::tr(
+            "No speech to analyze yet.",
+            "Jeszcze nie ma wypowiedzi do analizy.",
+        )
+        .into());
     } else {
         None
     };
@@ -788,7 +841,10 @@ async fn assist(
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
-        let entry = questions.get_mut(index).ok_or("Nie znaleziono pytania.")?;
+        let entry = questions.get_mut(index).ok_or(crate::i18n::tr(
+            "Question not found.",
+            "Nie znaleziono pytania.",
+        ))?;
         entry.answer = Some(answer.clone());
         store::save_questions(&dir, &questions)
     } else {
@@ -867,6 +923,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            i18n::set_ui_language,
             updates::check_update,
             updates::install_update,
             updates::open_releases,
@@ -895,7 +952,7 @@ fn main() {
             assist
         ])
         .run(tauri::generate_context!())
-        .expect("Nie udało się uruchomić Minuty");
+        .expect("Could not start Minuta");
 }
 
 #[tauri::command]
@@ -906,15 +963,21 @@ async fn quality_check(
     action: quality::Action,
     on_progress: tauri::ipc::Channel<(usize, usize)>,
 ) -> Result<serde_json::Value> {
-    let _guard = app
-        .question
-        .try_lock()
-        .map_err(|_| "Trwa przygotowywanie odpowiedzi lub notatki.")?;
+    let _guard = app.question.try_lock().map_err(|_| {
+        crate::i18n::tr(
+            "Preparing an answer or notes.",
+            "Trwa przygotowywanie odpowiedzi lub notatki.",
+        )
+    })?;
     {
         let slot = app.recording.lock().unwrap();
         let mut busy = app.processing.lock().unwrap();
         if *busy || slot.is_some() {
-            return Err("Trwa nagranie lub zapis.".into());
+            return Err(crate::i18n::tr(
+                "Recording or saving in progress.",
+                "Trwa nagranie lub zapis.",
+            )
+            .into());
         }
         *busy = true;
     }
@@ -923,7 +986,11 @@ async fn quality_check(
         let meeting = store::read(&dir)?;
         let doc = store::document(&dir)?;
         if doc.transcript != expected {
-            return Err("Transkrypcja zmieniła się. Otwórz spotkanie ponownie.".into());
+            return Err(crate::i18n::tr(
+                "The transcript has changed. Reopen the meeting.",
+                "Transkrypcja zmieniła się. Otwórz spotkanie ponownie.",
+            )
+            .into());
         }
         let mut archive =
             quality::Archive::load(&dir, &expected, meeting.duration, &meeting.language)?;
@@ -966,11 +1033,13 @@ async fn quality_check(
         {
             let path = dir.join("Minuta.md");
             if let Ok(md) = fs::read_to_string(&path)
-                && md.contains(&prior.markdown())
+                && let Some(lang) = [i18n::Language::English, i18n::Language::Polish]
+                    .into_iter()
+                    .find(|lang| md.contains(&prior.markdown(*lang)))
             {
                 store::replace(
                     &path,
-                    md.replacen(&prior.markdown(), &current.markdown(), 1),
+                    md.replacen(&prior.markdown(lang), &current.markdown(lang), 1),
                 )?;
             }
         }
