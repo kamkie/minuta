@@ -99,7 +99,7 @@ fn request_body(
             input["topics"] = json!(extra.topics);
             input["goal"] = json!(extra.goal.trim());
             input["recent_hints"] = json!(extra.recent_hints);
-            let mut hint = if prompt.trim().is_empty() {
+            let hint = if prompt.trim().is_empty() {
                 crate::i18n::tr(
                     "Give me one sentence I can say directly.",
                     "Podaj jedno zdanie, które mogę powiedzieć wprost.",
@@ -115,7 +115,6 @@ fn request_body(
                 .filter(|s| !s.is_empty())
             {
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
-                hint.push_str("\nPole last_qa to pomocniczy kontekst z ostatniego pytania do asystenta i jego odpowiedzi.");
             }
             format!(
                 "Pomóż mi (Ja) osiągnąć mój cel (goal). Gdy go nie wpisałem, wywnioskuj moją rolę i zamiar \
@@ -123,7 +122,8 @@ fn request_body(
                 Odpowiedz na ostatnie otwarte pytanie skierowane do mnie. Gdy prowadzę rozmowę, wybierz najważniejszą \
                 lukę, sprzeczność lub decyzję i zaproponuj konkretne dopytanie albo następny krok. \
                 Mów w moim imieniu w języku rozmowy, opierając się na znanych faktach. \
-                recent_hints i last_qa to pomoc asystenta. Odróżnij je od słów uczestników. \
+                recent_hints to poprzednie podpowiedzi, a last_qa to ostatnie pytanie do asystenta i jego odpowiedź. \
+                Odróżnij je od słów uczestników. \
                 Podpowiedź powinna wnosić coś nowego względem tych propozycji i pytań, które już padły. \
                 Jeśli warto teraz zabrać głos, zastosuj instrukcję: {hint}\n\
                 Gdy słucham relacji, nagrania, dialogu innych osób, czekam na odpowiedź lub brakuje użytecznego \
