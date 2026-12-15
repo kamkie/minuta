@@ -510,12 +510,23 @@ impl Archive {
                 if name != "Ja" {
                     store::validate_speaker(name.trim())?;
                 }
+                let source = usize::from(name != "Ja");
+                // Fill the aligned gap in place so the next automatic pass
+                // does not insert a second answer for this audio.
+                if let Some(turn) = self.sheet.turns.iter_mut().find(|t| {
+                    t.source == source && t.line.is_empty() && t.start <= start && start < t.end
+                }) {
+                    turn.line = turn.format_line(name.trim(), &clean(&text)?);
+                    turn.manual = true;
+                    turn.repaired = true;
+                    return Ok(());
+                }
                 let mut t = Turn {
                     start,
                     end: start,
                     manual: true,
                     repaired: true,
-                    source: usize::from(name != "Ja"),
+                    source,
                     ..Turn::default()
                 };
                 t.line = t.format_line(name.trim(), &clean(&text)?);
@@ -789,6 +800,17 @@ mod tests {
         let t = &a.sheet.turns[2];
         assert_eq!(t.start, 65150);
         assert_eq!(t.clip(&dir).unwrap(), vec![-200; 42000]);
+        let mut imported = a.clone();
+        imported
+            .edit(Action::Insert {
+                start: 65150,
+                name: "Ewa".into(),
+                text: "Odpowiedź z Teams".into(),
+            })
+            .unwrap();
+        assert_eq!(imported.view()["issues"], 0);
+        assert_eq!(imported.sheet.turns.len(), 3);
+        assert_eq!(imported.sheet.turns[2].end, 66900);
         a.edit(Action::Edit {
             id: 2,
             text: "Odpowiedź".into(),
