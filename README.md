@@ -28,7 +28,9 @@ W **Kosztach i czasach odpowiedzi** sekcja **Transkrypcja** pokazuje dla każdeg
 
 W desktopowym Teams otwórz panel transkrypcji podczas rozmowy. Minuta próbuje odczytać ostatnie widoczne wpisy przez Windows UI Automation. Rozpoznaje polskie i angielskie etykiety okna rozmowy. Wskaźnik Teams pokazuje ostatniego mówcę z panelu. Aplikacja porównuje lokalnie słowa ostatnich wypowiedzi z panelem i uzupełnia nazwę w pasujących fragmentach. Nazwy trafiają też do podsumowania i historii.
 
-Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Zostają przy zdaniach krótkich lub niejednoznacznych, po zamknięciu panelu, przy zminimalizowanym Teams i gdy Windows nie udostępnia tekstu. Nazwy przypisane wcześniej pozostają w zapisie. W ustawieniach modeli możesz wyłączyć odczyt Teams.
+Domyślne etykiety to **Ja** dla mikrofonów i **Rozmówcy** dla wyjść. Jeśli Minuta dopasowała do dźwięku komputera jedną osobę, przez 15 sekund od dopasowanej wypowiedzi może oznaczyć kolejną jako **Ewa (?)**. Znak zapytania oznacza przypuszczenie. Minuta potrzebuje aktywnego panelu z tą osobą, a pozostałe widoczne nazwisko musi pasować do mikrofonu. Rozpoznanie kilku zdalnych mówców w tej części nagrania wyłącza przypuszczenia. Późniejsze dopasowanie słów może zastąpić przypuszczenie.
+
+Kliknij podkreśloną nazwę lub **Rozmówcy** w transkrypcji na żywo albo w historii. Wpisz nazwę i wybierz **Zapisz**. Możesz też wybrać **Rozmówcy**, aby przywrócić etykietę ogólną. Korekta dotyczy jednej wypowiedzi i ma pierwszeństwo przed Teams. Po zapisaniu spotkania zmienia transkrypcję i jej kopię w Minuta.md. Wcześniejsze podsumowania i odpowiedzi pozostają bez zmian. W ustawieniach modeli możesz wyłączyć odczyt Teams.
 
 ## Uczenie słownika i języków
 
@@ -71,6 +73,16 @@ Możesz skrócić interwał podpowiedzi do 5 lub 3 sekund, co przy częstych wyp
 W **Ustawienia → Klucze API** wpisz klucz dostawcy do profilu prywatnego lub służbowego. Zapisany klucz znajduje się w Menedżerze poświadczeń Windows pod nazwą `Minuta/<dostawca>/<profil>`. Ma pierwszeństwo przed zmiennymi środowiskowymi `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` z końcówką `_PERSONAL` lub `_WORK`. Dla prywatnych Gemini i Claude działają również zmienne bez końcówki. Usunięcie klucza z ustawień pozostawia zmienne środowiskowe bez zmian.
 
 Domyślna podpowiedź proponuje gotową wypowiedź. Minuta przekazuje modelowi do 480 znaków poprzedniej podpowiedzi i lokalnie sprawdza, czy nowa propozycja powtarza pytanie lub poprzednią podpowiedź. W takim przypadku wyświetla „Brak nowej podpowiedzi”.
+
+## Tematy i wymagania
+
+Przed nagraniem kliknij **Tematy i wymagania ścieżki kariery** lub otwórz panel ikoną podkładki na prawym pasku. Wpisz osobno kwestie, które chcesz poruszyć. Podpowiedzi przekazują modelowi także listę tematów i w tym samym wywołaniu proszą o jej aktualizację. Częściowa odpowiedź powinna zostawić temat **Do dopytania**. Na przykład podanie nazw baz danych pozostawia otwarte pytanie o samodzielne tworzenie indeksów.
+
+Zmiana przez model na **Omówione** lub **Odłożone** wymaga cytatu obecnego w ostatnim fragmencie transkrypcji. Ocenę modelu możesz poprawić ręcznie. Przywróć **Do dopytania**, aby wrócić do tematu. Minuta zapisuje listę od rozpoczęcia nagrania w pliku `topics.json` danego spotkania i wczytuje ją po otwarciu historii oraz wznowieniu.
+
+**Dodaj pliki** otwiera okno wyboru plików TXT, MD i CSV w UTF-8. Minuta lokalnie porównuje słowa z pytania lub otwartych tematów i ostatnich wypowiedzi z wierszami tych plików. Model podpowiedzi lub pytań dostaje do czterech fragmentów po 600 znaków z nazwą pliku i numerem wiersza. Przy braku dopasowań dostaje początki plików. Dodatkowy kontekst zwiększa liczbę tokenów. Użyj **Odłącz**, aby usunąć plik z kolejnych wywołań.
+
+Załączniki pozostają w pamięci do zakończenia nagrania, otwarcia innego zapisu lub zamknięcia aplikacji. Do pytań w historii możesz wybrać pliki ponownie. Treści wykorzystane w odpowiedziach i tematach mogą trafić do zapisu spotkania.
 
 ## Pytania i powrót do spotkania
 

@@ -1,0 +1,168 @@
+'use strict';
+
+const topicLabels={open:'Do dopytania',covered:'Omówione',deferred:'Odłożone'};
+let topics=[],topicsError='',savingTopics=Promise.resolve(),sources=[];
+
+function resetTopics(data={}){
+  topics=data.topics||[];
+  topicsError=data.topics_error||'';
+  $('newTopic').value='';
+  $('topicMessage').textContent=topicsError?'Nie udało się odczytać topics.json. '+topicsError:'';
+  $('topicForm').hidden=!!topicsError;
+  clearSources();
+  renderTopics();
+}
+
+function clearSources(){
+  sources=[];
+  $('sourceMessage').textContent='';
+  renderSources();
+}
+
+function saveTopics(){
+  renderTopics();
+  if(!active || topicsError)return;
+  const id=active, snapshot=topics.slice();
+  savingTopics=savingTopics.then(()=>invoke('save_topics',{id,topics:snapshot})).then(()=>{
+    if(active===id)$('topicMessage').textContent='';
+  }).catch(e=>{
+    if(active===id)$('topicMessage').textContent='Nie zapisano tematów. '+e;
+    warn('Nie zapisano tematów. '+e);
+  });
+  return savingTopics;
+}
+
+function renderTopics(){
+  const count=topics.filter(t=>t.status==='open').length;
+  $('topicCount').textContent=topics.length?'Do dopytania · '+count+' z '+topics.length:'Tematy spotkania';
+  $('toolTopics').setAttribute('aria-label','Tematy i wymagania'+(count?' · '+count+' do dopytania':''));
+  $('topicList').replaceChildren();
+  for(const item of topics){
+    const section=line($('topicList'),'section',item.title);
+    const row=line(section,'div','');
+    row.className='row';
+    const select=line(row,'select','');
+    select.setAttribute('aria-label','Status · '+item.title);
+    for(const [key,label] of Object.entries(topicLabels))select.add(new Option(label,key));
+    select.className=select.value=item.status;
+    select.onchange=()=>{
+      topics=topics.map(t=>t===item?{...t,status:select.value}:t);
+      saveTopics();
+    };
+    const remove=button('Usuń',()=>{
+      topics=topics.filter(t=>t!==item);
+      saveTopics();
+    },'quiet');
+    remove.setAttribute('aria-label','Usuń temat · '+item.title);
+    row.append(remove);
+  }
+}
+
+function bindTopics(){
+  $('topicForm').onsubmit=e=>{
+    e.preventDefault();
+    const title=$('newTopic').value.trim();
+    if(!title || topicsError)return;
+    if(!topics.some(t=>hintKey(t.title)===hintKey(title))){
+      topics.push({title,status:'open'});
+      saveTopics();
+    }
+    $('newTopic').value='';
+    $('newTopic').focus();
+  };
+  $('addCareerFiles').onclick=()=>$('careerFiles').click();
+  $('careerFiles').onchange=async e=>{
+    const target=sources;
+    const files=[...e.target.files];
+    e.target.value='';
+    const errors=[];
+    for(const file of files){
+      try{
+        if(!/\.(txt|md|csv)$/i.test(file.name))throw Error('Wybierz TXT, MD lub CSV.');
+        const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+        if(!text.trim() || text.includes('\0'))throw Error('Brak czytelnego tekstu.');
+        if(target!==sources)return;
+        const rows=text.split(/\r\n?|\n/).flatMap((line,i)=>
+          (line.trim().match(/.{1,600}/gu)||[]).map(part=>({
+            excerpt:file.name+':'+(i+1)+' · '+part, words:terms(part)
+          })));
+        if(rows.length)target.push({name:file.name,rows});
+      }catch(error){errors.push(file.name+' · '+error.message);}
+    }
+    if(target===sources){
+      $('sourceMessage').textContent=errors.join(' ');
+      renderSources();
+    }
+  };
+}
+
+function renderSources(){
+  $('careerSources').replaceChildren();
+  for(const source of sources){
+    const row=line($('careerSources'),'div','');
+    row.className='row';
+    line(row,'span',source.name);
+    row.append(button('Odłącz',()=>{
+      sources.splice(sources.indexOf(source),1);
+      renderSources();
+    },'quiet'));
+  }
+}
+
+function terms(text){
+  // Match common inflections while retaining short technical names.
+  return new Set((normalize(text).match(/[\p{L}\d+#]{2,}/gu)||[])
+    .filter(w=>!/^(\d+|jak|czy|the|and|dla|jest|oraz|sie|tak|nie|ja|to|na|do|po|co|od|rozmowcy)$/.test(w))
+    .map(w=>w.slice(0,5)));
+}
+
+function requirementsFor(question,context){
+  if(!sources.length)return [];
+  const focus=terms(question || topics.filter(t=>t.status==='open').map(t=>t.title).join(' '));
+  const recent=terms(context.slice(-1400));
+  const ranked=sources.flatMap(s=>s.rows).map(row=>{
+    let score=0;
+    for(const word of row.words)score+=focus.has(word)?4:recent.has(word)?1:0;
+    return {score,excerpt:row.excerpt};
+  }).sort((a,b)=>b.score-a.score);
+  // With no matching words, give the model an introduction from each file.
+  return (ranked[0]?.score?ranked.filter(r=>r.score):sources.map(s=>s.rows[0]))
+    .slice(0,4).map(r=>r.excerpt);
+}
+
+// Keep even a split metadata marker out of the streamed suggestion.
+function splitHint(text,streaming=false){
+  const marker=/(?:^|\n)\s*TOPICS:/i.exec(text);
+  if(marker)return [text.slice(0,marker.index).trim(),text.slice(marker.index+marker[0].length).trim()];
+  const end=text.lastIndexOf('\n')+1;
+  if(streaming && 'TOPICS:'.startsWith(text.slice(end).trim().toUpperCase()))return [text.slice(0,end)];
+  return [text];
+}
+
+function applyTopicChanges(raw,before,context){
+  if(!raw || topicsError)return;
+  let changes;
+  try {changes=JSON.parse(raw);}catch{return;}
+  if(!Array.isArray(changes))return;
+  let changed=false;
+  for(const change of changes){
+    const title=typeof change?.title==='string'?change.title.trim():'';
+    const key=hintKey(title);
+    if(!key || title.length>180 || typeof change.status!=='string' || !Object.hasOwn(topicLabels,change.status))continue;
+    const match=t=>hintKey(t.title)===key;
+    const prior=before.find(match);
+    // A user may have changed or removed this item during generation.
+    if(topics.find(match)!==prior || (prior && prior.status!=='open'))continue;
+    if(change.status==='open'){
+      if(prior)continue;
+      topics.push({title,status:'open'});
+    }else{
+      const quote=change.quote;
+      if(typeof quote!=='string' || !quote.trim() || !context.includes(quote))continue;
+      if(prior)topics=topics.map(t=>t===prior?{...t,status:change.status}:t);
+      else topics.push({title,status:change.status});
+    }
+    changed=true;
+  }
+  if(changed)return saveTopics();
+}

@@ -56,15 +56,45 @@ function renderTranscript(box,source,preview=false){
     if(!row)row=line(box,'div','');
     row.turn=raw;
     row.replaceChildren();
-    const parts=/^(?:\[(\d+:\d\d)\] )?(.+?) · (.*)$/.exec(raw);
+    const parts=/^(?:\[(\d+:\d\d)\] )?(.+?) · (.*)$/.exec(raw.replace(/\r$/,''));
     if(!parts){row.textContent=raw;continue;}
     const [,time,speaker,text]=parts;
     if(time){line(row,'time',time);row.append(' ');}
     if(preview){line(row,'small','Teraz');row.append(' ');}
-    line(row,'b',speaker).className=speaker==='Ja'?'self':'remote';
+    const label=line(row,'b',speaker);
+    label.className=speaker==='Ja'?'self':'remote';
+    if(time && !preview && speaker!=='Ja'){
+      const tentative=speaker.endsWith(' (?)');
+      const edit=button(speaker,()=>editSpeaker(i,raw,speaker),'quiet speakerEdit');
+      edit.title=(tentative?'Prawdopodobny mówca. ':'')+'Zmień rozmówcę';
+      edit.setAttribute('aria-label',speaker+' · '+edit.title);
+      label.replaceChildren(edit);
+    }
     row.append(' '+text);
   }
   while(box.childElementCount>rows.length)box.lastElementChild.remove();
+}
+function editSpeaker(index,expected,speaker){
+  if(locked)return;
+  const dialog=$('speakerEditor'),input=$('speakerName');
+  $('speakerTurn').textContent=expected;
+  $('speakerError').textContent='';
+  input.value=speaker.replace(/ \(\?\)$/,'');
+  $('cancelSpeaker').onclick=()=>dialog.close();
+  $('unknownSpeaker').onclick=()=>{input.value='Rozmówcy';input.select();};
+  $('speakerForm').onsubmit=e=>{
+    e.preventDefault();
+    serial(async()=>{
+      const text=await invoke('correct_speaker',{id:active,index,expected,name:input.value,live:recording});
+      if(!recording){
+        doc.transcript=text;
+        renderTranscript($('text'),text);
+      }
+      dialog.close();
+    }).catch(error=>$('speakerError').textContent=error);
+  };
+  dialog.showModal();
+  input.select();
 }
 function nearEnd(box){
   return box.scrollHeight-box.scrollTop-box.clientHeight<3;

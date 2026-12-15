@@ -153,6 +153,22 @@ progress { margin:0; min-width:0; flex:1 }
 .turns b { margin-right:8px; color:var(--accent); font-size:13px }
 .turns b.remote { color:#007e78 }
 .dark .turns b.remote { color:#47e8cc }
+.turns .speakerEdit { display:inline; color:inherit; font:inherit; padding:0; border-radius:2px; text-decoration:underline dotted; text-underline-offset:3px }
+#speakerEditor { margin:auto; width:min(440px,90vw); height:fit-content; border:1px solid var(--line); border-radius:18px }
+#speakerForm { display:block }
+#speakerTurn { max-height:35vh; overflow:auto; overflow-wrap:anywhere; line-height:1.55 }
+#prepareTopics { align-self:flex-start; padding-left:0 }
+#topicsPanel small { line-height:1.5 }
+#topicsPanel :is(input,select) { min-width:0; margin:0 }
+#topicForm { margin:12px 0 }
+#topicsPanel .row button { padding:9px 10px }
+#topicsPanel #topicList section { padding:10px 0; border-top:1px solid var(--line) }
+#topicsPanel :is(section,.row span) { overflow-wrap:anywhere }
+#topicList .row { margin-top:6px }
+#topicsPanel .row .quiet { padding:6px; font-size:12px }
+#topicList select.open { color:var(--accent); font-weight:600 }
+#careerSources .row { background:var(--field); padding:4px 8px; border-radius:7px; margin-bottom:5px }
+#topicMessage,#sourceMessage { margin-bottom:8px }
 #captions>div,#preview>div { margin-bottom:5px; padding:1px 5px; border-left:2px solid transparent }
 #preview>div { border-color:var(--accent); background:var(--soft); border-radius:4px }
 #preview small { color:var(--accent); font-weight:600 }

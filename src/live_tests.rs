@@ -299,6 +299,54 @@ fn compare_detection_on_wav() {
 }
 
 #[test]
+fn remote_guesses_require_a_recent_match_and_yield_to_corrections() {
+    let row = |name: &str, text: &str| crate::teams::Entry {
+        name: name.into(),
+        text: text.into(),
+        time: "0:05".into(),
+    };
+    let panel = vec![
+        row("Ewa", "Mamy pełny plan testów"),
+        row("Adam", "Czy jest dokumentacja"),
+    ];
+    let mut c = Captions::default();
+    c.panel_update(panel.clone(), 1000);
+    c.insert(1000, 1, "Tak");
+    c.insert(2000, 1, "Mamy pełny plan testów");
+    c.insert(3000, 1, "Tak");
+    assert!(!c.transcript().contains("(?)"));
+    c.insert(2500, 0, "Czy jest dokumentacja");
+    assert!(c.transcript().contains("Ja · Czy jest dokumentacja"));
+    assert!(c.transcript().contains("[00:01] Rozmówcy · Tak"));
+    assert!(c.transcript().contains("[00:03] Ewa (?) · Tak"));
+    let mut more = panel.clone();
+    more.push(row("Jan", "Inne zdanie"));
+    c.panel_update(more, 4000);
+    assert!(!c.transcript().contains("(?)"));
+    c.panel_update(panel.clone(), 5000);
+    c.insert(5500, 1, "Gotowe do wdrożenia");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("_scratch")
+        .join(format!(
+            "corrections-{}",
+            chrono::Utc::now().timestamp_micros()
+        ));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(c.correct(&dir, 3, "[00:03] Ewa · Tak", "Jan").is_err());
+    c.correct(&dir, 3, "[00:03] Ewa (?) · Tak", "Jan").unwrap();
+    let mut updated = panel;
+    updated.push(row("Ewa", "Gotowe do wdrożenia"));
+    c.panel_update(updated, 6000);
+    assert!(c.transcript().contains("Ewa · Gotowe do wdrożenia"));
+    assert!(c.transcript().contains("Jan · Tak"));
+    c.insert(21000, 1, "Tak");
+    assert!(c.transcript().ends_with("Rozmówcy · Tak"));
+    let saved = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
+    assert!(saved.contains("Jan · Tak"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn teams_panel_closing_keeps_old_names_and_restores_default_labels() {
     let mut c = Captions::default();
     c.insert(1000, 1, "We can ship on Friday");
