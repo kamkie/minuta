@@ -97,7 +97,7 @@ fn request_body(
     let task = match mode {
         "hint" => {
             input["topics"] = json!(extra.topics);
-            input["goal"] = json!(extra.goal.trim());
+            input["goal"] = json!(extra.goal.trim().chars().take(600).collect::<String>());
             input["recent_hints"] = json!(extra.recent_hints);
             let hint = if prompt.trim().is_empty() {
                 crate::i18n::tr(

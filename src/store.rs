@@ -75,6 +75,7 @@ pub enum TopicStatus {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct MeetingTopics {
+    #[serde(default)]
     pub goal: String,
     pub topics: Vec<Topic>,
 }
@@ -712,6 +713,8 @@ mod tests {
             .join(format!("topics-{}", chrono::Utc::now().timestamp_micros()));
         fs::create_dir(&dir).unwrap();
         assert!(topics(&dir).unwrap().topics.is_empty());
+        fs::write(dir.join("topics.json"), r#"{"topics":[]}"#).unwrap();
+        assert!(topics(&dir).unwrap().goal.is_empty());
         fs::write(
             dir.join("topics.json"),
             r#"[{"title":"Testy","status":"deferred"}]"#,
