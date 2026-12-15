@@ -85,6 +85,9 @@ async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
         .send()
         .await
         .map_err(|_| NETWORK)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if matches!(response.status().as_u16(), 403 | 429) {
         return Err("GitHub ograniczył liczbę zapytań. Spróbuj ponownie później.".into());
     }
