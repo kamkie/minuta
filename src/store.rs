@@ -552,6 +552,26 @@ impl NotePart {
     }
 }
 
+pub fn export_language(md: &str) -> Option<Language> {
+    if let Some((_, section)) = md.split_once(NOTE_START) {
+        let heading = section.trim_start();
+        if heading.starts_with("## Wybrane ") {
+            return Some(Language::Polish);
+        }
+        if heading.starts_with("## Selected ") {
+            return Some(Language::English);
+        }
+    }
+    if let Some(section) = transcript_heading(md) {
+        return Some(section.language);
+    }
+    md.lines().find_map(|line| match line {
+        "## Estimated API cost" | "## My notes" => Some(Language::English),
+        "## Szacowany koszt API" | "## Moje notatki" => Some(Language::Polish),
+        _ => None,
+    })
+}
+
 pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bool) -> Result<()> {
     let mut entries = questions(dir)?;
     let entry = entries.get_mut(index).ok_or(crate::i18n::tr(
@@ -573,18 +593,7 @@ pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bo
     let lang = saved
         .as_deref()
         .ok()
-        .and_then(|md| {
-            if let Some((_, section)) = md.split_once(NOTE_START) {
-                let heading = section.trim_start();
-                if heading.starts_with("## Wybrane ") {
-                    return Some(Language::Polish);
-                }
-                if heading.starts_with("## Selected ") {
-                    return Some(Language::English);
-                }
-            }
-            transcript_heading(md).map(|section| section.language)
-        })
+        .and_then(export_language)
         .unwrap_or_else(i18n::current);
     let old = answer_section(&entries, lang);
     *part.flag(&mut entries[index]) = selected;

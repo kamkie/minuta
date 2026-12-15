@@ -712,7 +712,10 @@ impl Archive {
                 let mut updated = md.clone();
                 let (lang, lf) = if old.is_empty() {
                     let lf = if md.contains("\r\n") { "\r\n" } else { "\n" };
-                    let lang = crate::i18n::current();
+                    let lang = store::export_language(&md).unwrap_or_else(crate::i18n::current);
+                    if !md.is_empty() && !md.ends_with('\n') {
+                        updated.push_str(lf);
+                    }
                     updated.push_str(&format!("{}{lf}{lf}", lang.heading()));
                     (lang, lf)
                 } else {
@@ -811,6 +814,25 @@ mod tests {
         fs::create_dir(&path).unwrap();
         path
     }
+    #[test]
+    fn first_turn_uses_the_language_of_an_existing_note() {
+        let dir = fixture();
+        fs::write(dir.join("Minuta.md"), "## Moje notatki\r\n\r\nTest\r\n\r\n").unwrap();
+        let mut archive = Archive::load(&dir, "", 12000, "pl").unwrap();
+        let before = archive.clone();
+        archive
+            .edit(Action::Insert {
+                start: 2000,
+                name: "Ja".into(),
+                text: "OK".into(),
+            })
+            .unwrap();
+        archive.commit(&dir, &before, "").unwrap();
+        let md = fs::read_to_string(dir.join("Minuta.md")).unwrap();
+        assert!(md.contains("## Transkrypcja\r\n\r\n[00:02] Ja · OK"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn legacy_review_preserves_manual_text_and_undo_across_reopen() {
         let dir = fixture();
