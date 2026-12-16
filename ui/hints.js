@@ -58,7 +58,7 @@ function renderHints(){
       if(showReason)make(words,'span','why',h.why||topic?.detail||localize('Current exchange'));
       const pin=control(row,'icon','',(pinned?localize('Unpin · '):localize('Pin · '))+h.text,()=>{
         if(pinned){
-          if(topic?.status==='open')suggestions=[h,...suggestions];
+          if(topics.some(t=>t.id===h.id&&t.status==='open'))suggestions=[h,...suggestions];
           else undoDismiss={hint:h,pinned,index:memory.pins.findIndex(p=>p.text===h.text),unpin:true};
           memory.pins=memory.pins.filter(p=>p.text!==h.text);
           syncHintSubjects();saveTopics(false);
