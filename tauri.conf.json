@@ -1,6 +1,6 @@
 {
   "productName": "Minuta",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "identifier": "io.github.kamkie.minuta",
   "build": { "frontendDist": "ui" },
   "app": {
