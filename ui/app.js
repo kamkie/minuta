@@ -79,7 +79,11 @@ async function serial(fn) {
   locked = true;
   controls();
   try { await fn(); }
-  finally { locked = false; controls(); }
+  finally {
+    locked = false;
+    controls();
+    if(deferredPrices && !recording)void syncPrices(true);
+  }
 }
 
 function wave() {

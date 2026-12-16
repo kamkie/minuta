@@ -701,13 +701,20 @@ async function showPrices(){
     redrawCatalog();
   }catch{priceError=true;}
 }
+let deferredPrices=false;
 async function syncPrices(force){
   const account=$('account').value;
   const cloud=configured(account).length && (isOn('analysis')||$('stt').value!=='whisper');
   if(!cloud||priceBusy||recording||(!force && Date.now()-priceAttempt<hour))return;
   priceBusy=true;
   priceAttempt=Date.now();
-  try{priceError=!await invoke('refresh_prices',{force});}
+  deferredPrices=false;
+  try{
+    const refreshed=await invoke('refresh_prices',{force});
+    deferredPrices=refreshed===null;
+    if(deferredPrices)priceAttempt=0;
+    priceError=refreshed===false;
+  }
   catch{priceError=true;}
   finally{priceBusy=false;void showPrices();redrawCatalog();}
 }

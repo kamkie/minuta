@@ -221,22 +221,22 @@ async fn download() -> Option<Catalog> {
 }
 
 #[tauri::command]
-pub async fn refresh_prices(app: tauri::State<'_, App>, force: bool) -> store::Result<bool> {
+pub async fn refresh_prices(app: tauri::State<'_, App>, force: bool) -> store::Result<Option<bool>> {
     if !force && Utc::now().timestamp() - ACTIVE.read().unwrap().updated < DAY {
-        return Ok(true);
+        return Ok(Some(true));
     }
     let Some(book) = download().await else {
-        return Ok(false);
+        return Ok(Some(false));
     };
     // A recording may have started while downloading. Keep that segment on one price list.
     let recording = app.recording.lock().unwrap();
     if recording.is_some() || *app.processing.lock().unwrap() {
-        return Ok(false);
+        return Ok(None);
     }
     let data = serde_json::to_vec(&book).map_err(|e| e.to_string())?;
     store::replace(&file(&app.root), data)?;
     *ACTIVE.write().unwrap() = book;
-    Ok(true)
+    Ok(Some(true))
 }
 
 #[tauri::command]

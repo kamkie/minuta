@@ -60,7 +60,7 @@ try {
             rows:[{name:'Jan',time:'09:01',text:'When do we ship?'},{name:'Ewa',time:'09:02',text:'Wdrożenie planujemy na piątek.'}],
             matched:!window.stale && args.phrase==='Wdrożenie planujemy'?'Ewa':null};
         case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
-        case 'refresh_prices':return !window.breakGoogle;
+        case 'refresh_prices':return window.deferPrices?null:!window.breakGoogle;
         case 'model_prices':{
           const rates={'gpt-6.3-astra':[8,40],'gpt-6-luna':[0.1,0.5],'gpt-5.4-mini':[0.75,4.5],'gpt-6.1-terra':[1,5],
             'claude-opus-5-5':[4,20],'claude-haiku-5-5':[0.1,0.5],'claude-sonnet-5-5':[2,10],
@@ -333,6 +333,15 @@ try {
   assert.match(await model('gpt-6.2-sol').innerText(),/brak wyceny/);
   assert.equal(await model('gpt-live-transcribe').count(),0);
   assert.match(await el('priceStatus').textContent(),/LiteLLM/);
+  await page.evaluate(async()=>{
+    window.deferPrices=true;
+    await syncPrices(true);
+    window.deferPrices=false;
+  });
+  assert.doesNotMatch(await el('priceStatus').textContent(),/nie powiodło/);
+  assert(await page.evaluate(()=>deferredPrices));
+  await page.evaluate(()=>serial(async()=>{}));
+  assert(!await page.evaluate(()=>deferredPrices));
   await page.screenshot({path:'target/catalog.png'});
   await el('catalogFilters').getByText('Gemini').click();
   assert.equal(await page.locator('[data-model]').count(),3);
