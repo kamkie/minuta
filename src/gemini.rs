@@ -165,7 +165,7 @@ struct Audio {
     finalized: bool,
     quiet_frames: usize,
     turn_frames: usize,
-    awaiting_final: bool,
+    final_grace_frames: usize,
     detector: live::Detector,
     refresh_after: Option<Instant>,
 }
@@ -189,6 +189,7 @@ impl Audio {
     fn push(&mut self, p: Packet) {
         self.active = true;
         self.finalized = false;
+        self.final_grace_frames = self.final_grace_frames.saturating_sub(1);
         let voiced = self.detector.speech(&p.pcm, self.turn_frames > 0);
         self.quiet_frames = if voiced { 0 } else { self.quiet_frames + 1 };
         if voiced || self.turn_frames > 0 {
@@ -242,7 +243,12 @@ impl Audio {
         if self.active {
             self.flush(ws, feed, source).await?;
             send(ws, Message::text(END)).await?;
-            self.awaiting_final = self.turn_frames > 0 || self.interim;
+            // Allow two seconds for late interims. Noise-only turns may never get a final.
+            self.final_grace_frames = if self.turn_frames > 0 || self.interim {
+                40
+            } else {
+                0
+            };
             self.active = false;
             self.turn_frames = 0;
         }
@@ -256,7 +262,8 @@ impl Audio {
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
             let start = *self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
-            if self.interim && !self.awaiting_final && self.turn_frames == 0 && self.active {
+            if self.interim && self.final_grace_frames == 0 && self.turn_frames == 0 && self.active
+            {
                 self.turn_frames = 1;
                 self.quiet_frames = 0;
             }
@@ -277,7 +284,7 @@ impl Audio {
                 .spans
                 .insert((ms, source), (self.latest + 50, 0));
             self.interim = false;
-            self.awaiting_final = false;
+            self.final_grace_frames = 0;
             self.finalized = true;
             self.turn_frames = 0;
             let text = final_text["text"].as_str().unwrap_or_default();
@@ -535,7 +542,7 @@ mod tests {
     fn late_preview_does_not_repeat_a_pause_boundary() {
         let feed = Feed::default();
         let mut a = Audio {
-            awaiting_final: true,
+            final_grace_frames: 40,
             quiet_frames: 8,
             ..Default::default()
         };
@@ -552,6 +559,31 @@ mod tests {
         }
         a.push(packet(800, 2000));
         assert_eq!(a.turn_frames, 1);
+    }
+
+    #[test]
+    fn missing_final_allows_subsequent_low_volume_interims_to_start_a_turn() {
+        let feed = Feed::default();
+        let mut a = Audio {
+            final_grace_frames: 40,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            a.push(packet(i * 50, 0));
+        }
+        a.receive(
+            &json!({"serverContent":{"interimInputTranscription":{"text":"soft speech"}}}),
+            &feed,
+            Path::new("."),
+            1,
+        )
+        .unwrap();
+        assert_eq!(a.turn_frames, 1);
+        assert_eq!(a.boundary(), None);
+        for i in 0..8 {
+            a.push(packet(2000 + i * 50, 0));
+        }
+        assert_eq!(a.boundary(), Some("speech_pause"));
     }
 
     #[test]
