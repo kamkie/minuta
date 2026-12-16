@@ -15,7 +15,9 @@ fn append(dir: &Path, event: Value) -> io::Result<()> {
     let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join("app.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() >= LIMIT) {
-        fs::rename(&path, dir.join("app.log.1"))?;
+        // A viewer may temporarily hold the archive open on Windows.
+        // Keep appending to the current file and retry rotation on the next event.
+        let _ = fs::rename(&path, dir.join("app.log.1"));
     }
     let row = json!({"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
         "version":env!("CARGO_PKG_VERSION"),"event":event});
@@ -156,6 +158,16 @@ pub async fn log_event(app: tauri::State<'_, App>, id: String, event: Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocked_rotation_keeps_the_current_log_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::File::create(&path).unwrap().set_len(LIMIT).unwrap();
+        fs::create_dir(dir.path().join("app.log.1")).unwrap();
+        append(dir.path(), json!({"kind":"stop"})).unwrap();
+        assert!(fs::metadata(path).unwrap().len() > LIMIT);
+    }
+
     #[test]
     fn logs_only_known_metadata_and_rotates() {
         let dir = tempfile::tempdir().unwrap();
