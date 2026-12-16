@@ -124,11 +124,10 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   const parsed=hintRecords(raw+'\n{"ch',true);
   assert.equal(parsed.hints.length,4);
   const state=result.memory;
-  state.pins=[c.id];
-  const rank=(list,prior=[])=>rankHints(list,result.topics,state,prior,recentQuestions(transcript),'');
+  const rank=(list,prior=[])=>rankHints(list,result.topics,state,prior,recentQuestions(transcript).map(text=>({text})),'');
   const shown=rank(parsed.hints);
-  assert.deepEqual(shown.map(h=>h.kind),['revisit','reply','clarify']);
-  state.dismissed=[hintKey('And indexes?')];
+  assert.deepEqual(shown.map(h=>h.kind),['reply','clarify','revisit']);
+  state.dismissed=[{text:hintKey('And indexes?')}];
   assert.equal(rank(parsed.hints,shown).length,2);
   assert.equal(hintRecords('{"checks":[]}').valid,true);
   assert.equal(hintRecords('{"text":').valid,false);
@@ -136,4 +135,30 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   assert.equal(readAnalysis('Analysis: {"phase":"Discussion","changes":[]} Done.').phase,'discussion');
   assert.equal(readAnalysis('{"phase":"waiting"'),null);
   assert.equal(readAnalysis('[]'),null);
+});
+
+test('filter repeated actions across pins, history, dismissals and a stream without silencing a topic',()=>{
+  const {topics,memory}=apply([open('Release')]),id=topics[0].id;
+  const pin={id,kind:'ask',text:'Who signs off?',intent:'release-approver'};
+  const when={id,kind:'ask',text:'When do we ship?',intent:'release-date'};
+  const rollback={id,kind:'ask',text:'Who handles rollback?',intent:'rollback-owner'};
+  memory.pins=[pin];
+  const proposals=[{...pin,text:'Whose approval do we need?',intent:'Release approver'},
+    {kind:'reply',text:'WHO signs off!'},when,{...when,text:'What is the release date?'},rollback,
+    {kind:'suggest',text:'Could you please confirm the budget?'}];
+  const rank=(echoes=[])=>rankHints(proposals,topics,memory,[],echoes,id);
+  assert.deepEqual(rank([{text:'Confirm the budget.'}]),[when,rollback]);
+  memory.dismissed=[{text:'Confirm the budget.'}];
+  assert.deepEqual(rank([{text:'Who can revert?',intent:'rollback-owner'}]),[when]);
+  assert.deepEqual(rankHints([],topics,memory,[when],[],''),[]);
+  assert.deepEqual(memory.pins,[pin]);
+});
+
+test('pin snapshots round-trip and legacy topic pins recover the last known wording',()=>{
+  const h={id:'a',kind:'ask',text:'Who owns the test?',why:'Owner needed',intent:'test-owner'};
+  const second={...h,text:'When is the test?',intent:'test-date'};
+  const state=restoreConversation({pins:[h,second],dismissed:['something else']});
+  assert.deepEqual(restoreConversation(JSON.parse(JSON.stringify(state))).pins,[h,second]);
+  assert.deepEqual(restoreConversation({pins:['a','missing'],history:[h,second]}).pins,[second]);
+  assert.deepEqual(restoreConversation({pins:['a'],history:[h],dismissed:[hintKey(h.text)]}).pins,[]);
 });

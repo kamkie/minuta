@@ -116,7 +116,7 @@ function editTopic(item,status){
   const index=topics.indexOf(item);
   if(index<0)return;
   const replacement=status==='removed'?null:{...item,status,manual:true};
-  undoEdit={item,index,replacement,status,pinned:memory.pins.includes(item.id)};
+  undoEdit={item,index,replacement,status};
   if(replacement)topics[index]=replacement;
   else{
     topics.splice(index,1);
@@ -129,7 +129,7 @@ function editTopic(item,status){
 }
 function undoTopicEdit(){
   if(!undoEdit)return;
-  const {item,index,replacement,pinned}=undoEdit;
+  const {item,index,replacement}=undoEdit;
   undoEdit=null;
   if(replacement){
     const at=topics.indexOf(replacement);
@@ -139,7 +139,6 @@ function undoTopicEdit(){
     topics.splice(index,0,{...item});
     memory.removed=memory.removed.filter(k=>k!==hintKey(item.title));
   }
-  if(pinned)memory.pins=[...new Set([...memory.pins,item.id])];
   syncHintSubjects();
   saveTopics();
 }

@@ -67,13 +67,15 @@ Choose a fast **Conversation analysis** model in **Models and account**. It read
 
 **Prompts** lets you edit wording preferences, include the latest question and answer, and choose a refresh interval. Hints default to every 15 seconds and live notes to every three minutes. A new question or a return to the subject can bring hints forward. Between updates, analysis can run as often as every five seconds when there is new speech. Automatic mode also processes outstanding turns when you stop. Set hints to **On demand** to run both steps manually. When catching up after a long gap, analysis may need multiple requests.
 
-The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. Pin a subject to keep it in focus as facts change. Pinning a standalone suggestion adds a topic. Dismiss hides that wording and leaves the topic open. **New wording** requests alternatives. **Collapse** gives more room to hints in the stacked layout.
+The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
+
+Pin a hint to keep its exact wording at the top until you unpin or dismiss it. You can pin several hints, even on the same topic. Pinning a standalone suggestion adds a topic. Fresh suggestions appear below your pins. Minuta filters repeated suggestions by wording and intent. **New wording** refreshes unpinned hints. Dismissing a hint leaves the topic open, and **Undo** restores the hint and its pin.
 
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
 ### Meeting goal and topics
 
-Open **Meeting goal and topics** before or during a call. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned subjects are saved in the meeting’s local `topics.json`. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
+Open **Meeting goal and topics** before or during a call. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned hints are saved in the meeting’s local `topics.json`. Pins reappear when you resume the meeting. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
 
 **Open** shows unresolved issues first. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
 
