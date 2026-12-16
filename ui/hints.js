@@ -263,7 +263,8 @@ async function generateHints(id,version,wait,reword,finishing){
   if(stale())return;
   const manual=wait===null&&!finishing;
   const requested=manual&&!priority;
-  const listening=isOn('listenHints')&&!finishing&&!priority&&!quietMoment();
+  const listening=!finishing&&!priority&&isOn('listenHints')&&
+    (memory.phase==='listening'||hintPreviewReady(false));
   const invited=requested||listening;
   const quiet=quietMoment()&&!requested;
   const state={manual,finishing,priority:!!priority,phase:memory.phase,listening_enabled:isOn('listenHints')};
