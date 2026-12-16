@@ -440,7 +440,7 @@ function update(mode,force=false){
   const interim=mode==='hint'&&hintPreviewReady(force);
   if (!recording || locked || (!transcript&&!interim)) {
     if(force){
-      if(mode==='hint')logEvent('hint_skipped',{mode,reason:'no_turn',manual:true});
+      if(recording&&!locked&&mode==='hint')logEvent('hint_skipped',{mode,reason:'no_turn',manual:true});
       warn(localize('Wait for the first complete turn.'));
     }
     return;
