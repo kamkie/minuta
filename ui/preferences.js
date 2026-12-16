@@ -705,7 +705,8 @@ let deferredPrices=false;
 async function syncPrices(force){
   const account=$('account').value;
   const cloud=configured(account).length && (isOn('analysis')||$('stt').value!=='whisper');
-  if(!cloud||priceBusy||recording||(!force && Date.now()-priceAttempt<hour))return;
+  const age=Date.now()-priceAttempt;
+  if(!cloud||priceBusy||recording||(!force && age>=0 && age<hour))return;
   priceBusy=true;
   priceAttempt=Date.now();
   deferredPrices=false;
@@ -787,7 +788,8 @@ function suggestDefault(){
 }
 async function fetchModels(account,service,force){
   const data=catalog(account,service);
-  if(data.busy || (!force && Date.now()-data.attempt<hour))return;
+  const age=Date.now()-data.attempt;
+  if(data.busy || (!force && age>=0 && age<hour))return;
   data.busy=true;
   data.attempt=Date.now();
   data.error='';

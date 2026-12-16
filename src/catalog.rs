@@ -120,7 +120,6 @@ impl Catalog {
 
     fn valid(&self) -> bool {
         self.updated > 0
-            && self.updated <= Utc::now().timestamp()
             && !(self.text.is_empty() && self.audio.is_empty())
             && self.text.values().all(|tiers| {
                 tiers.get(&0).is_some_and(Option::is_some)
@@ -130,6 +129,10 @@ impl Catalog {
                     })
             })
             && self.audio.values().all(|&price| price > 0. && price < 60.)
+    }
+
+    fn fresh(&self, now: i64) -> bool {
+        (0..DAY).contains(&(now - self.updated))
     }
 
     fn lookup(&self, model: &str, input: u64) -> Option<Rates> {
@@ -221,8 +224,11 @@ async fn download() -> Option<Catalog> {
 }
 
 #[tauri::command]
-pub async fn refresh_prices(app: tauri::State<'_, App>, force: bool) -> store::Result<Option<bool>> {
-    if !force && Utc::now().timestamp() - ACTIVE.read().unwrap().updated < DAY {
+pub async fn refresh_prices(
+    app: tauri::State<'_, App>,
+    force: bool,
+) -> store::Result<Option<bool>> {
+    if !force && ACTIVE.read().unwrap().fresh(Utc::now().timestamp()) {
         return Ok(Some(true));
     }
     let Some(book) = download().await else {
@@ -296,6 +302,9 @@ mod tests {
         let restored: Catalog =
             serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
         assert!(restored.valid());
+        assert!(restored.fresh(restored.updated));
+        assert!(!restored.fresh(restored.updated - 1));
+        assert!(!restored.fresh(restored.updated + DAY));
         assert_eq!(
             restored.lookup("gpt-new-2026-12-01", 100000),
             Some((2., Some(1.), 8.))
