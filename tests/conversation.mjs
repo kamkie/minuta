@@ -154,6 +154,21 @@ test('filter repeated actions across pins, history, dismissals and a stream with
   assert.deepEqual(memory.pins,[pin]);
 });
 
+test('a natural return can revisit a past intent while a visible pin still wins',()=>{
+  const {topics,memory}=apply([open('Release')]),id=topics[0].id;
+  const prior={id,kind:'ask',text:'Who signs off?',intent:'release-approver'};
+  const next={...prior,text:'Whose approval do we need?'};
+  memory.history=[prior];
+  const rank=h=>rankHints([h],topics,memory,[],[],'');
+  assert.deepEqual(rank(next),[]);
+  assert.equal(rank({...next,kind:'revisit'}).length,1);
+  memory.phase='return';
+  assert.deepEqual(rank(next),[next]);
+  assert.deepEqual(rank(prior),[]);
+  memory.pins=[prior];
+  assert.deepEqual(rank(next),[]);
+});
+
 test('pin snapshots round-trip and legacy topic pins recover the last known wording',()=>{
   const h={id:'a',kind:'ask',text:'Who owns the test?',why:'Owner needed',intent:'test-owner'};
   const second={...h,text:'When is the test?',intent:'test-date'};

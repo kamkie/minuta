@@ -220,7 +220,6 @@ async function generateHints(id,version,wait,reword,finishing){
   const forced=priority;
   const echoes=recentQuestions(transcript).map(text=>({text}));
   if(extra.last_qa)echoes.push({text:lastQA.split('\n')[0].slice(localize('Question: ').length)});
-  if(!reword && !forced)echoes.push(...memory.history);
   const model=$('brain').value,channel=new window.__TAURI__.core.Channel();
   const request={mode:'hint',account:$('account').value,model,prompt:$('hintPrompt').value,
     previous:summary,question:'',extra};
@@ -229,7 +228,7 @@ async function generateHints(id,version,wait,reword,finishing){
   channel.onmessage=part=>{
     if(finished||stale()||finishing)return;
     stream+=part;
-    const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced);
+    const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced,reword);
     if(!preview.length)return;
     if(first===null){first=duration();$('hintNow').classList.remove('busy');}
     suggestions=preview;renderHints();
@@ -242,7 +241,7 @@ async function generateHints(id,version,wait,reword,finishing){
     if(!stale()&&records.valid){
       topics=reviewChanges(memory,topics,extra.topics,records.checks);
       memory.reviews=[];
-      suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced);
+      suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword);
       if(!finishing){
         memory.history=[...memory.history,...suggestions.map(h=>({...h,at:elapsed}))].slice(-60);
       }

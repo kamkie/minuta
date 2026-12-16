@@ -209,16 +209,20 @@ function reviewChanges(memory,items,before,checks){
   }
   return topics;
 }
-function rankHints(proposals,items,memory,previous,echoes,priority){
+function rankHints(proposals,items,memory,previous,echoes,priority,reword=false){
   const open=new Set(items.filter(t=>t.status==='open').map(t=>t.id));
   const order=new Map(previous.map((h,i)=>[h.id||h.kind,i]));
   const silent=['listening','tangent','waiting'].includes(memory.phase);
+  const history=reword||priority?[]:memory.history;
+  const recent=new Set(history.slice(-12).map(h=>hintKey(textField(h.intent,120))).filter(Boolean));
   const hints=proposals.filter(h=>{
     if(silent && !(priority && h.id===priority))return false;
+    if(memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return false;
     return h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind);
   });
   const score=h=>h.id&&h.id===priority?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
-  return distinctHints(hints.sort((a,b)=>score(a)-score(b)),[...memory.pins,...memory.dismissed,...echoes]);
+  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(({text})=>({text}))];
+  return distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
 }
 
 // Run the same reducer in Node replay tests and in the webview.
