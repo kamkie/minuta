@@ -704,7 +704,7 @@ async function showPrices(){
 async function syncPrices(force){
   const account=$('account').value;
   const cloud=configured(account).length && (isOn('analysis')||$('stt').value!=='whisper');
-  if(!cloud||priceBusy||recording||locked||(!force && Date.now()-priceAttempt<hour))return;
+  if(!cloud||priceBusy||recording||(!force && Date.now()-priceAttempt<hour))return;
   priceBusy=true;
   priceAttempt=Date.now();
   try{priceError=!await invoke('refresh_prices',{force});}

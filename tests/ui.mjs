@@ -254,6 +254,7 @@ try {
   assert.equal(await el('summaryTime').inputValue(),'180');
   assert.equal(await el('finalSummary').getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='refresh_prices'&&!c.args.force).length),1);
   assert(await el('record').isEnabled());
   const checks=()=>page.evaluate(()=>window.calls.filter(c=>c.command==='check_update').length);
   assert.equal(await checks(),1);
