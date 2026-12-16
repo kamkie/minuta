@@ -11,7 +11,7 @@ const listOf=v=>Array.isArray(v)?v:[];
 function distinctHints(proposals,blocked){
   const words=new Set(),intents=new Set();
   function add(h){
-    const text=hintKey(h.text).replace(/^(?:(?:can|could|would) you (?:please )?|please |proszę )/,'');
+    const text=hintKey(typeof h==='string'?h:h.text).replace(/^(?:(?:can|could|would) you (?:please )?|please |proszę )/,'');
     const intent=hintKey(textField(h.intent,120));
     const fresh=text && !words.has(text) && !(intent && intents.has(intent));
     words.add(text);
@@ -30,7 +30,7 @@ function recentQuestions(text){
 function restoreConversation(value){
   const m=value||{};
   const history=listOf(m.history).filter(x=>typeof x?.text==='string');
-  const dismissed=listOf(m.dismissed).map(x=>typeof x==='string'?{text:x}:x).filter(x=>typeof x?.text==='string');
+  const dismissed=listOf(m.dismissed).filter(x=>typeof x==='string');
   // Old archives saved only topic IDs. Recover the last wording when available.
   const pins=listOf(m.pins).map(p=>typeof p==='string'?history.findLast(h=>h.id===p):p)
     .filter(h=>hintKinds.includes(h?.kind)&&textField(h.text))
@@ -221,7 +221,7 @@ function rankHints(proposals,items,memory,previous,echoes,priority,reword=false)
     return h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind);
   });
   const score=h=>h.id&&h.id===priority?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
-  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(({text})=>({text}))];
+  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(h=>h.text)];
   return distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
 }
 

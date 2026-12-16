@@ -124,10 +124,10 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   const parsed=hintRecords(raw+'\n{"ch',true);
   assert.equal(parsed.hints.length,4);
   const state=result.memory;
-  const rank=(list,prior=[])=>rankHints(list,result.topics,state,prior,recentQuestions(transcript).map(text=>({text})),'');
+  const rank=(list,prior=[])=>rankHints(list,result.topics,state,prior,recentQuestions(transcript),'');
   const shown=rank(parsed.hints);
   assert.deepEqual(shown.map(h=>h.kind),['reply','clarify','revisit']);
-  state.dismissed=[{text:hintKey('And indexes?')}];
+  state.dismissed=[hintKey('And indexes?')];
   assert.equal(rank(parsed.hints,shown).length,2);
   assert.equal(hintRecords('{"checks":[]}').valid,true);
   assert.equal(hintRecords('{"text":').valid,false);
@@ -148,7 +148,7 @@ test('filter repeated actions across pins, history, dismissals and a stream with
     {kind:'suggest',text:'Could you please confirm the budget?'}];
   const rank=(echoes=[])=>rankHints(proposals,topics,memory,[],echoes,id);
   assert.deepEqual(rank([{text:'Confirm the budget.'}]),[when,rollback]);
-  memory.dismissed=[{text:'Confirm the budget.'}];
+  memory.dismissed=[hintKey('Confirm the budget.')];
   assert.deepEqual(rank([{text:'Who can revert?',intent:'rollback-owner'}]),[when]);
   assert.deepEqual(rankHints([],topics,memory,[when],[],''),[]);
   assert.deepEqual(memory.pins,[pin]);
@@ -163,6 +163,7 @@ test('a natural return can revisit a past intent while a visible pin still wins'
   assert.deepEqual(rank(next),[]);
   assert.equal(rank({...next,kind:'revisit'}).length,1);
   memory.phase='return';
+  memory.dismissed=[hintKey(prior.text)];
   assert.deepEqual(rank(next),[next]);
   assert.deepEqual(rank(prior),[]);
   memory.pins=[prior];

@@ -78,7 +78,7 @@ function renderHints(){
       control(row,'icon','',localize('Dismiss · ')+h.text,()=>{
         const group=pinned?memory.pins:suggestions;
         undoDismiss={hint:h,pinned,index:group.findIndex(item=>item.text===h.text)};
-        memory.dismissed=[...memory.dismissed,{text:h.text,intent:h.intent}];
+        memory.dismissed=[...memory.dismissed,hintKey(h.text)];
         if(pinned)memory.pins=memory.pins.filter(p=>p.text!==h.text);
         else suggestions=suggestions.filter(s=>s.text!==h.text);
         renderHints();saveTopics(false);
@@ -95,7 +95,7 @@ function bindHints(){
   $('undoHint').onclick=()=>{
     if(!undoDismiss)return;
     const {hint,index,pinned}=undoDismiss;
-    memory.dismissed=memory.dismissed.filter(d=>d.text!==hint.text);
+    memory.dismissed=memory.dismissed.filter(d=>d!==hintKey(hint.text));
     if(pinned)memory.pins=memory.pins.toSpliced(index,0,hint);
     else suggestions.splice(index,0,hint);
     undoDismiss=null;syncHintSubjects();saveTopics(false);
@@ -218,8 +218,8 @@ async function generateHints(id,version,wait,reword,finishing){
   }
   const extra=hintInput(reword),prior=suggestions.slice();
   const forced=priority;
-  const echoes=recentQuestions(transcript).map(text=>({text}));
-  if(extra.last_qa)echoes.push({text:lastQA.split('\n')[0].slice(localize('Question: ').length)});
+  const echoes=recentQuestions(transcript);
+  if(extra.last_qa)echoes.push(lastQA.split('\n')[0].slice(localize('Question: ').length));
   const model=$('brain').value,channel=new window.__TAURI__.core.Channel();
   const request={mode:'hint',account:$('account').value,model,prompt:$('hintPrompt').value,
     previous:summary,question:'',extra};
