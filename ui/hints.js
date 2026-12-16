@@ -72,7 +72,13 @@ function renderHints(){
           if(!topics.includes(item))topics.push(item);
           id=item.id;
         }
-        memory.pins=[...memory.pins,{...h,id}];
+        const pin={...h,id};
+        memory.pins=[...memory.pins,pin];
+        // A streamed row may be pinned before final suggestions enter history.
+        if(!memory.history.some(item=>item.text===h.text)){
+          memory.history=[...memory.history,{...pin,at:elapsed}].slice(-60);
+        }
+        if(undoDismiss?.pinned&&!distinctHints([undoDismiss.hint],[pin]).length)undoDismiss=null;
         suggestions=suggestions.filter(s=>s.text!==h.text);
         renderHints();saveTopics(!topic);
       },'pin');

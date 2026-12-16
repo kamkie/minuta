@@ -782,6 +782,7 @@ try {
   await page.evaluate(()=>{window.finishFollowUp();return pending.get('hint');});
   assert.equal(await pinnedRows.count(),2);
   assert.equal(await followUp.count(),1);
+  assert.equal(await page.evaluate(()=>memory.history.filter(h=>h.intent==='rollback-trigger').length),1);
   assert.doesNotMatch(await el('hint').textContent(),/Kto przygotuje/);
   await followUp.locator('.icon').first().click();
   assert.equal(await pinnedRows.count(),1);
