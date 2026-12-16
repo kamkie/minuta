@@ -124,10 +124,9 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   const parsed=hintRecords(raw+'\n{"ch',true);
   assert.equal(parsed.hints.length,4);
   const state=result.memory;
-  state.pins=[c.id];
   const rank=(list,prior=[])=>rankHints(list,result.topics,state,prior,recentQuestions(transcript),'');
   const shown=rank(parsed.hints);
-  assert.deepEqual(shown.map(h=>h.kind),['revisit','reply','clarify']);
+  assert.deepEqual(shown.map(h=>h.kind),['reply','clarify','revisit']);
   state.dismissed=[hintKey('And indexes?')];
   assert.equal(rank(parsed.hints,shown).length,2);
   assert.equal(hintRecords('{"checks":[]}').valid,true);
@@ -136,4 +135,50 @@ test('streamed hints are complete, distinct, linked and ranked',()=>{
   assert.equal(readAnalysis('Analysis: {"phase":"Discussion","changes":[]} Done.').phase,'discussion');
   assert.equal(readAnalysis('{"phase":"waiting"'),null);
   assert.equal(readAnalysis('[]'),null);
+});
+
+test('filter repeated actions across pins, history, dismissals and a stream without silencing a topic',()=>{
+  const {topics,memory}=apply([open('Release')]),id=topics[0].id;
+  const pin={id,kind:'ask',text:'Who signs off?',intent:'release-approver'};
+  const when={id,kind:'ask',text:'When do we ship?',intent:'release-date'};
+  const rollback={id,kind:'ask',text:'Who handles rollback?',intent:'rollback-owner'};
+  memory.pins=[pin];
+  const proposals=[{...pin,text:'Whose approval do we need?',intent:'Release approver'},
+    {kind:'reply',text:'WHO signs off!'},when,{...when,text:'What is the release date?'},rollback,
+    {kind:'suggest',text:'Could you please confirm the budget?'}];
+  const rank=(echoes=[])=>rankHints(proposals,topics,memory,[],echoes,id);
+  assert.deepEqual(rank([{text:'Confirm the budget.'}]),[when,rollback]);
+  memory.dismissed=[hintKey('Confirm the budget.')];
+  assert.deepEqual(rank([{text:'Who can revert?',intent:'rollback-owner'}]),[when]);
+  assert.deepEqual(rankHints([],topics,memory,[when],[],''),[]);
+  assert.deepEqual(memory.pins,[pin]);
+});
+
+test('a natural return can revisit a past intent while a visible pin still wins',()=>{
+  const {topics,memory}=apply([open('Release')]),id=topics[0].id;
+  const prior={id,kind:'ask',text:'Who signs off?',intent:'release-approver'};
+  const next={...prior,text:'Whose approval do we need?'};
+  memory.history=[prior];
+  const rank=h=>rankHints([h],topics,memory,[],[],'');
+  assert.deepEqual(rank(next),[]);
+  assert.equal(rank({...next,kind:'revisit'}).length,1);
+  memory.phase='return';
+  memory.dismissed=[hintKey(prior.text)];
+  assert.deepEqual(rank(next),[next]);
+  assert.deepEqual(rank(prior),[]);
+  memory.pins=[prior];
+  assert.deepEqual(rank(next),[]);
+});
+
+test('pin snapshots round-trip and legacy topic pins recover the last known wording',()=>{
+  const h={id:'a',kind:'ask',text:'Who owns the test?',why:'Owner needed',intent:'test-owner'};
+  const second={...h,text:'When is the test?',intent:'test-date'};
+  const state=restoreConversation({pins:[h,second],dismissed:['something else']});
+  assert.deepEqual(restoreConversation(JSON.parse(JSON.stringify(state))).pins,[h,second]);
+  assert.deepEqual(restoreConversation({pins:['a','missing'],history:[h,second]}).pins,[second]);
+  assert.deepEqual(restoreConversation({pins:['a'],history:[h],dismissed:[hintKey(h.text)]}).pins,[]);
+  const standalone={...h,id:'',kind:'reply',text:'Here is the plan. '.repeat(12).trim()};
+  const items=[{id:'a',title:standalone.text.slice(0,180).trim()}];
+  assert.deepEqual(restoreConversation({pins:['a'],history:[standalone]},items).pins,[{...standalone,id:'a'}]);
+  assert.equal(restoreConversation({pins:['a']},items).pins[0].text,items[0].title);
 });

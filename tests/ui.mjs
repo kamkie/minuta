@@ -158,6 +158,11 @@ try {
           }
           if(window.repeatQuestion)return result({kind:'reply',text:'**Can we ship on Friday?**'});
           const reply={kind:'reply',text:'Proponuję, żebyśmy po testach podjęli decyzję o wdrożeniu.',why:'Klient potrzebuje terminu.'};
+          const trigger={kind:'ask',topic:topics[0]?.id,text:'Kiedy wycofamy zmiany?',intent:'rollback-trigger'};
+          if(guidance.pinned.length){
+            onDelta.onmessage(JSON.stringify(trigger)+'\n');
+            if(!window.finishFollowUp)await new Promise(resolve=>window.finishFollowUp=resolve);
+          }
           onDelta.onmessage(JSON.stringify(reply));
           onDelta.onmessage('\n{"ki');
           if(!window.finishHint)await new Promise(resolve=>window.finishHint=resolve);
@@ -165,7 +170,9 @@ try {
           const date=[...topics,...guidance.reviews].find(t=>t.title==='Decyzja o wydaniu');
           return result(reply,
             {kind:'ask',topic:date?.id,text:'Kto zatwierdzi piątkowy termin?',why:'Brakuje właściciela decyzji.'},
-            {kind:'revisit',topic:topics[0]?.id,text:'Kto odpowiada za plan wycofania zmian?',why:'Plan wymaga uzupełnienia.'});
+            {kind:'revisit',topic:topics[0]?.id,text:guidance.pinned.length?'Kto przygotuje plan wycofania?':'Kto odpowiada za plan wycofania zmian?',
+              intent:'rollback-owner',why:'Plan wymaga uzupełnienia.'},
+            ...(guidance.pinned.length?[trigger]:[]));
         case 'pause':return;
         case 'quality_check':{
           if(args.expected!==transcript)throw Error('wrong snapshot');
@@ -433,16 +440,27 @@ try {
   await el('reason').click();
   await page.locator('#hint .idea').last().locator('.icon').first().click();
   await page.evaluate(()=>savingTopics);
-  assert.deepEqual(savedTopics.memory.pins,[savedTopics.topics[0].id]);
-  await page.locator('#hint .idea').last().locator('.icon').last().click();
+  const pinnedText='Kto odpowiada za plan wycofania zmian?';
+  const pinnedRows=page.locator('#hint .idea:has([aria-pressed=true])');
+  assert.equal(savedTopics.memory.pins[0].id,savedTopics.topics[0].id);
+  assert.equal(savedTopics.memory.pins[0].text,pinnedText);
+  assert((await page.locator('#hint .idea').first().textContent()).includes(pinnedText));
+  await pinnedRows.locator('.icon').last().click();
   assert.equal(await page.locator('#hint .idea').count(),2);
+  assert.equal(await pinnedRows.count(),0);
   await el('undoHint').click();
   assert.equal(await page.locator('#hint .idea').count(),3);
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   await el('collapseNotes').click();
   assert(await el('summary').isHidden());
   await el('collapseNotes').click();
   await page.getByRole('button',{name:'Oznacz jako omówione · Plan wycofania'}).click();
+  assert.equal(await page.locator('#hint .idea').count(),3);
+  assert((await pinnedRows.textContent()).includes(pinnedText));
+  await pinnedRows.locator('.icon').first().click();
   assert.equal(await page.locator('#hint .idea').count(),2);
+  await el('undoHint').click();
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   await el('undoTopic').click();
   await page.evaluate(()=>savingTopics);
   assert.equal(savedTopics.topics[0].status,'open');
@@ -758,6 +776,19 @@ try {
   await page.screenshot({path:'target/selected-live.png'});
   await tool('notes').click();
   await el('hintNow').click();
+  // Pin a streamed row before the final response repeats it alongside a paraphrase.
+  const followUp=page.locator('#hint .idea').filter({hasText:'Kiedy wycofamy zmiany?'});
+  await followUp.locator('.icon').first().click();
+  await page.evaluate(()=>{window.finishFollowUp();return pending.get('hint');});
+  assert.equal(await pinnedRows.count(),2);
+  assert.equal(await followUp.count(),1);
+  assert.equal(await page.evaluate(()=>memory.history.filter(h=>h.intent==='rollback-trigger').length),1);
+  assert.doesNotMatch(await el('hint').textContent(),/Kto przygotuje/);
+  await followUp.locator('.icon').first().click();
+  assert.equal(await pinnedRows.count(),1);
+  assert((await pinnedRows.textContent()).includes(pinnedText));
+  await page.mouse.move(350,150);
+  await page.screenshot({path:'target/pinned-hints.png'});
   await el('question').fill('Jaki jest plan?');
   await el('question').press('Enter');
   await page.waitForFunction(()=>document.querySelectorAll('#answer section').length===2);
@@ -890,6 +921,8 @@ try {
   assert.equal(requests.filter(r=>r.extra?.image).length,1);
   assert.match(requests.findLast(r=>r.mode==='hint').extra.last_qa,/W piątek/);
   const memory=requests.findLast(r=>r.mode==='hint').extra;
+  assert.equal(memory.guidance.pinned[0].text,pinnedText);
+  assert(!memory.guidance.current.some(h=>h.text===pinnedText));
   assert.match(memory.recent_hints.join(' '),/wycofania zmian/);
   assert.deepEqual(memory.topics.map(t=>t.status),['open','covered','deferred','open']);
   assert(!memory.recent_hints[0].includes('TOPICS'));
@@ -922,12 +955,15 @@ try {
   await el('editPrompts').click();
   await el('useQA').click();
   await el('hintTime').selectOption('5');
+  await followUp.locator('.icon').last().click();
+  assert(await el('undoHint').isVisible());
   await page.evaluate(()=>window.repeatQuestion=true);
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
   await page.evaluate(()=>pending.get('hint'));
   assert.doesNotMatch(await el('hint').textContent(),/Can we ship/);
+  assert(await el('undoHint').isHidden());
   assert.match(await el('hint').textContent(),/wycofania zmian/);
   assert.equal(await page.locator('#hint .idea').count(),1);
   await close();
@@ -944,11 +980,13 @@ try {
   assert.doesNotMatch(await el('topicList').textContent(),/Nieaktualne/);
   assert.match(await el('topicList').textContent(),/Plan wymaga uzupełnienia/);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='record_timing' && c.args.mode==='hint').length),4);
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   await el('meetingGoal').fill(goal);
   await page.evaluate(()=>{window.holdHint=false;window.quietHint=true;});
   await el('hintNow').click();
   await page.evaluate(()=>pending.get('hint'));
-  assert.equal(await el('hint').textContent(),'Na razie nie ma nic do dodania.');
+  assert.equal(await page.locator('#hint .idea').count(),1);
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   assert.deepEqual(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.recent_hints.slice(0,3)),memory.recent_hints);
   await page.evaluate(()=>{window.repeatQuestion=false;window.quietHint=false;});
   await el('topicList').locator('.labelbutton').first().click();
@@ -1223,6 +1261,7 @@ try {
   const restoredShare=await hintShare();
   assert(Math.abs(restoredShare-.50)<.01,'Restored hint height: '+restoredShare);
   await page.waitForFunction(()=>document.querySelector('#clock').textContent==='00:00:17');
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   assert.equal(await el('manual').inputValue(),'Notatka');
   assert.match(await el('pickedLive').textContent(),/Start o 10:00/);
   assert.match(await el('captions').innerText(),/Friday/);

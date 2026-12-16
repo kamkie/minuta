@@ -6,21 +6,50 @@ const hintKinds=['reply','ask','clarify','revisit','challenge','suggest','remind
 const textField=(v,n=600)=>typeof v==='string'?Array.from(v.trim()).slice(0,n).join(''):'';
 const hintKey=text=>text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const listOf=v=>Array.isArray(v)?v:[];
+// Compare the action or question, not the broader topic. Older responses and
+// transcript echoes have only text, so always check the wording as well.
+function distinctHints(proposals,blocked){
+  const words=new Set(),intents=new Set();
+  function add(h){
+    const text=hintKey(typeof h==='string'?h:h.text).replace(/^(?:(?:can|could|would) you (?:please )?|please |proszę )/,'');
+    const intent=hintKey(textField(h.intent,120));
+    const fresh=text && !words.has(text) && !(intent && intents.has(intent));
+    words.add(text);
+    if(intent)intents.add(intent);
+    return fresh;
+  }
+  blocked.forEach(add);
+  return proposals.filter(add);
+}
 function recentQuestions(text){
   return text.slice(-6000).split('\n').flatMap(line=>{
     const speech=line.slice(line.indexOf('·')+1);
     return speech.match(/[^.!?]+\?/g)||[];
   }).map(hintKey).filter(Boolean);
 }
-function restoreConversation(value){
+function restoreConversation(value,topics=[]){
   const m=value||{};
+  const history=listOf(m.history).filter(x=>typeof x?.text==='string');
+  const dismissed=listOf(m.dismissed).filter(x=>typeof x==='string');
+  // Old archives saved only topic IDs. Standalone hints got their topic
+  // after entering history, with the first 180 characters as its title.
+  function legacyPin(id){
+    const linked=history.findLast(h=>h.id===id);
+    if(linked)return linked;
+    const title=topics.find(t=>t.id===id)?.title;
+    if(!title)return null;
+    const original=history.findLast(h=>!h.id&&hintKey(textField(h.text,180))===hintKey(title));
+    return original?{...original,id}:{id,kind:'remind',text:title};
+  }
+  const pins=listOf(m.pins).map(p=>typeof p==='string'?legacyPin(p):p)
+    .filter(h=>hintKinds.includes(h?.kind)&&textField(h.text))
+    .map(h=>readHint(h,h.id));
   return {
     purpose:textField(m.purpose),role:textField(m.role),focus:textField(m.focus),
     phase:m.phase||'discussion',cursor:m.cursor||null,
-    dismissed:listOf(m.dismissed).filter(x=>typeof x==='string'),
-    pins:listOf(m.pins).filter(x=>typeof x==='string'),
+    dismissed,pins:distinctHints(pins,dismissed),
     removed:listOf(m.removed).filter(x=>typeof x==='string'),
-    history:listOf(m.history).filter(x=>typeof x?.text==='string'),
+    history,
     reviews:listOf(m.reviews).filter(x=>x?.id&&x?.evidence)
   };
 }
@@ -148,6 +177,9 @@ function mergeAnalysis(memory,items,before,batch,analysis,goal){
   return {memory:state,topics};
 }
 
+function readHint(h,id){
+  return {kind:h.kind,id:textField(id,100),text:textField(h.text),why:textField(h.why),intent:textField(h.intent,120)};
+}
 // Each complete JSON line is independently streamable, including the first reply.
 function hintRecords(raw,streaming=false){
   const rows=raw.split(/\r?\n/);
@@ -162,7 +194,7 @@ function hintRecords(raw,streaming=false){
       valid=true;
     }
     if(hintKinds.includes(r?.kind)&&textField(r.text)){
-      hints.push({kind:r.kind,id:textField(r.topic,100),text:textField(r.text),why:textField(r.why)});
+      hints.push(readHint(r,r.topic));
       valid=true;
     }
   }
@@ -186,29 +218,20 @@ function reviewChanges(memory,items,before,checks){
   }
   return topics;
 }
-function rankHints(proposals,items,memory,previous,echoes,priority){
+function rankHints(proposals,items,memory,previous,echoes,priority,reword=false){
   const open=new Set(items.filter(t=>t.status==='open').map(t=>t.id));
-  const blocked=new Set([...memory.dismissed,...echoes]);
   const order=new Map(previous.map((h,i)=>[h.id||h.kind,i]));
-  const seen=new Set(),hints=[];
   const silent=['listening','tangent','waiting'].includes(memory.phase);
-  for(const h of proposals){
-    const key=hintKey(h.text),subject=h.id||h.kind;
-    if(!key || blocked.has(key)||seen.has(subject))continue;
-    if(h.id && !open.has(h.id))continue;
-    if(silent && !(priority && h.id===priority))continue;
-    if(!h.id && !['reply','suggest','challenge','remind'].includes(h.kind))continue;
-    seen.add(subject);blocked.add(key);hints.push(h);
-  }
-  // A pin follows its subject across rewordings. Retain the last wording only
-  // while its evidence is unchanged and the current conversation still allows it.
-  for(const h of previous){
-    if(!h.id||!memory.pins.includes(h.id)||seen.has(h.id)||blocked.has(hintKey(h.text)))continue;
-    if(silent||!open.has(h.id)||h.evidence!==items.find(t=>t.id===h.id)?.evidence)continue;
-    hints.push(h);
-  }
-  const score=h=>h.id&&h.id===priority?-3:h.id&&memory.pins.includes(h.id)?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
-  return hints.sort((a,b)=>score(a)-score(b)).map(h=>({...h,evidence:items.find(t=>t.id===h.id)?.evidence}));
+  const history=reword||priority?[]:memory.history;
+  const recent=new Set(history.slice(-12).map(h=>hintKey(textField(h.intent,120))).filter(Boolean));
+  const hints=proposals.filter(h=>{
+    if(silent && !(priority && h.id===priority))return false;
+    if(memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return false;
+    return h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind);
+  });
+  const score=h=>h.id&&h.id===priority?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
+  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(h=>h.text)];
+  return distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
 }
 
 // Run the same reducer in Node replay tests and in the webview.

@@ -531,8 +531,11 @@ async function startMeeting(resume=null){
     $(mode+'Stats').textContent='—';
     $(mode+'Stats').disabled=true;
   }
-  $('hint').classList.add('placeholder');
-  $('hint').textContent=+$('hintTime').value?localize('Listening for a useful moment to speak.'):localize('Select “Get hint” for a suggestion.');
+  if(memory.pins.length)renderHints();
+  else{
+    $('hint').classList.add('placeholder');
+    $('hint').textContent=+$('hintTime').value?localize('Listening for a useful moment to speak.'):localize('Select “Get hint” for a suggestion.');
+  }
   $('summary').textContent=localize('Decisions, tasks and open questions will appear here.');
   for(const id of ['captions','preview','answer']) $(id).textContent='';
   $('question').value='';
