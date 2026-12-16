@@ -165,6 +165,7 @@ struct Audio {
     finalized: bool,
     quiet_frames: usize,
     turn_frames: usize,
+    awaiting_final: bool,
     detector: live::Detector,
     refresh_after: Option<Instant>,
 }
@@ -241,6 +242,7 @@ impl Audio {
         if self.active {
             self.flush(ws, feed, source).await?;
             send(ws, Message::text(END)).await?;
+            self.awaiting_final = self.turn_frames > 0 || self.interim;
             self.active = false;
             self.turn_frames = 0;
         }
@@ -254,8 +256,9 @@ impl Audio {
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
             self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
-            if self.interim && self.turn_frames == 0 && self.active {
+            if self.interim && !self.awaiting_final && self.turn_frames == 0 && self.active {
                 self.turn_frames = 1;
+                self.quiet_frames = 0;
             }
             self.finalized = false;
             live::partial(feed, source, text);
@@ -270,6 +273,7 @@ impl Audio {
                 .spans
                 .insert((ms, source), (self.latest + 50, 0));
             self.interim = false;
+            self.awaiting_final = false;
             self.finalized = true;
             self.turn_frames = 0;
             let text = final_text["text"].as_str().unwrap_or_default();
@@ -512,6 +516,29 @@ mod tests {
         let log = std::fs::read_to_string(folder.path().join("app.log")).unwrap();
         assert!(log.contains("speech_recovered"));
         assert!(!log.contains("unfinished"));
+    }
+
+    #[test]
+    fn late_preview_does_not_repeat_a_pause_boundary() {
+        let feed = Feed::default();
+        let mut a = Audio {
+            awaiting_final: true,
+            quiet_frames: 8,
+            ..Default::default()
+        };
+        for i in 0..15 {
+            a.push(packet(i * 50, 0));
+            a.receive(
+                &json!({"serverContent":{"interimInputTranscription":{"text":"tail"}}}),
+                &feed,
+                Path::new("."),
+                1,
+            )
+            .unwrap();
+            assert_eq!(a.boundary(), None);
+        }
+        a.push(packet(800, 2000));
+        assert_eq!(a.turn_frames, 1);
     }
 
     #[test]
