@@ -10,3 +10,4 @@
 *.zip
 *.log
 .idea
+AGENTS.override.md
