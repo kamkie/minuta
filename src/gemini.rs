@@ -1,4 +1,4 @@
-//! Gemini Transcribe Live 1. See https://aistudio.google.com/docs/live-api/live-transcribe
+//! Gemini streaming transcription. See https://aistudio.google.com/docs/live-api/live-transcribe
 use crate::{
     audio::Packet,
     live::{self, Feed, LaneError, LaneResult, Settings, Socket},
@@ -27,7 +27,10 @@ fn lost() -> &'static str {
 const END: &str = r#"{"realtimeInput":{"audioStreamEnd":true}}"#;
 
 fn setup(s: &Settings) -> Result<Value> {
-    if s.model != "gemini-transcribe-live-1" {
+    if !matches!(
+        s.model.as_str(),
+        "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live"
+    ) {
         return Err(crate::i18n::tr(
             "Unsupported Gemini Live model.",
             "Nieobsługiwany model Gemini Live.",
@@ -161,6 +164,8 @@ struct Audio {
     interim: bool,
     finalized: bool,
     quiet_frames: usize,
+    turn_frames: usize,
+    detector: live::Detector,
     refresh_after: Option<Instant>,
 }
 
@@ -183,14 +188,11 @@ impl Audio {
     fn push(&mut self, p: Packet) {
         self.active = true;
         self.finalized = false;
-        // Match the speech threshold used by live::Gate. Continue sending
-        // every sample, including silence, for Gemini's own speech detection.
-        let energy: i64 = p.pcm.iter().map(|&x| i64::from(x).pow(2)).sum();
-        self.quiet_frames = if energy <= 115 * 115 * p.pcm.len() as i64 {
-            self.quiet_frames + 1
-        } else {
-            0
-        };
+        let voiced = self.detector.speech(&p.pcm, self.turn_frames > 0);
+        self.quiet_frames = if voiced { 0 } else { self.quiet_frames + 1 };
+        if voiced || self.turn_frames > 0 {
+            self.turn_frames += 1;
+        }
         self.latest = self.latest.max(p.ms);
         // Integrate over 1.5 source samples per output sample. Each 50 ms
         // packet contains 1200 mono samples, so phase aligns at both ends.
@@ -204,6 +206,22 @@ impl Audio {
                 self.bytes
                     .extend_from_slice(&((value / 3) as i16).to_le_bytes());
             }
+        }
+    }
+
+    // Hybrid VAD. Keep the server's automatic speech detection and request a
+    // final at a pause. For continuous audio prefer a short dip after 10 s,
+    // then flush at 15 s even with music or a speaker who never pauses.
+    fn boundary(&self) -> Option<&'static str> {
+        if self.turn_frames == 0 {
+            return None;
+        }
+        if self.quiet_frames >= 8 || (self.turn_frames >= 200 && self.quiet_frames >= 2) {
+            Some("speech_pause")
+        } else if self.turn_frames >= 300 {
+            Some("speech_limit")
+        } else {
+            None
         }
     }
 
@@ -224,6 +242,7 @@ impl Audio {
             self.flush(ws, feed, source).await?;
             send(ws, Message::text(END)).await?;
             self.active = false;
+            self.turn_frames = 0;
         }
         Ok(())
     }
@@ -235,6 +254,9 @@ impl Audio {
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
             self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
+            if self.interim && self.turn_frames == 0 && self.active {
+                self.turn_frames = 1;
+            }
             self.finalized = false;
             live::partial(feed, source, text);
         }
@@ -249,12 +271,31 @@ impl Audio {
                 .insert((ms, source), (self.latest + 50, 0));
             self.interim = false;
             self.finalized = true;
+            self.turn_frames = 0;
+            let text = final_text["text"].as_str().unwrap_or_default();
+            if text.trim().is_empty()
+                && live::recover_gemini_preview(feed, dir, source, ms, self.latest + 50)
+            {
+                crate::diagnostics::speech(dir, "speech_recovered", source, self.latest, true);
+                return Ok(());
+            }
+            crate::diagnostics::speech(
+                dir,
+                if text.trim().is_empty() {
+                    "speech_empty"
+                } else {
+                    "speech_final"
+                },
+                source,
+                self.latest,
+                false,
+            );
             live::complete_with_language(
                 feed,
                 dir,
                 source,
                 ms,
-                final_text["text"].as_str().unwrap_or_default(),
+                text,
                 final_text["languageCode"].as_str(),
             )?;
         }
@@ -330,7 +371,10 @@ pub async fn stream(
                     let Some(packet) = packet else { break true };
                     last_packet = Instant::now();
                     audio.push(packet);
-                    if audio.bytes.len() >= 3200 { audio.flush(&mut ws,feed,source).await?; }
+                    if let Some(reason)=audio.boundary(){
+                        audio.end(&mut ws,feed,source).await?;
+                        crate::diagnostics::speech(dir,reason,source,audio.latest,audio.interim);
+                    } else if audio.bytes.len() >= 3200 { audio.flush(&mut ws,feed,source).await?; }
                 }
                 _ = sleep_until(last_packet + Duration::from_millis(650)), if audio.active => {
                     audio.end(&mut ws,feed,source).await?;
@@ -350,12 +394,38 @@ pub async fn stream(
                 _ = sleep_until(deadline) => break false,
             }
         };
-        drain(&mut ws, &mut audio, feed, dir, source).await?;
+        crate::diagnostics::speech(
+            dir,
+            if stopped {
+                "speech_stop"
+            } else {
+                "speech_renew"
+            },
+            source,
+            audio.latest,
+            audio.interim,
+        );
+        if let Err(e) = drain(&mut ws, &mut audio, feed, dir, source).await {
+            crate::diagnostics::speech(
+                dir,
+                "speech_drain_failed",
+                source,
+                audio.latest,
+                audio.interim,
+            );
+            if let Some(start) = audio.start
+                && live::recover_gemini_preview(feed, dir, source, start, audio.latest + 50)
+            {
+                crate::diagnostics::speech(dir, "speech_recovered", source, audio.latest, true);
+            }
+            return Err(e);
+        }
         if stopped || (rx.is_closed() && rx.is_empty()) {
             return Ok(());
         }
         let s = settings.borrow_and_update().clone();
         ws = connect(&s).await?;
+        crate::diagnostics::speech(dir, "speech_renewed", source, audio.latest, false);
     }
 }
 
@@ -385,6 +455,13 @@ mod tests {
         assert_eq!(hints["mode"], "VERBATIM");
         assert_eq!(hints["languageCodes"], json!(["pl-PL", "en-US", "en-GB"]));
         assert_eq!(hints["customVocabulary"], json!(["Argo CD"]));
+        s.model = "gemini-3.5-transcribe-live".into();
+        let legacy = setup(&s).unwrap();
+        assert_eq!(
+            legacy["setup"]["model"],
+            "models/gemini-3.5-transcribe-live"
+        );
+        assert_eq!(legacy["setup"]["inputAudioTranscription"], *hints);
         s.keywords = vec!["word".into(); 1001];
         assert!(setup(&s).is_err());
     }
@@ -406,6 +483,151 @@ mod tests {
             ms,
             pcm: vec![sample; 1200],
         }
+    }
+
+    #[test]
+    fn empty_final_keeps_pending_words_for_review() {
+        let mut audio = Audio::default();
+        let feed = Feed::default();
+        let folder = tempfile::tempdir().unwrap();
+        audio.push(packet(600, 1500));
+        audio.receive(&json!({"serverContent":{"interimInputTranscription":{"text":"unfinished sentence"}}}),&feed,folder.path(),1).unwrap();
+        audio.push(packet(1600, 0));
+        audio
+            .receive(
+                &json!({"serverContent":{"inputTranscription":{"text":""}}}),
+                &feed,
+                folder.path(),
+                1,
+            )
+            .unwrap();
+        let captions = feed.lock().unwrap();
+        assert!(captions.preview().is_empty());
+        assert_eq!(captions.spans[&(600, 1)].0, 1650);
+        assert!(
+            captions
+                .transcript()
+                .contains("[niepotwierdzone] unfinished sentence")
+        );
+        let log = std::fs::read_to_string(folder.path().join("app.log")).unwrap();
+        assert!(log.contains("speech_recovered"));
+        assert!(!log.contains("unfinished"));
+    }
+
+    #[test]
+    fn turn_boundaries_prefer_pauses_and_bound_continuous_speech() {
+        let mut a = Audio::default();
+        for i in 0..500 {
+            a.push(packet(i * 50, 0));
+            assert_eq!(a.boundary(), None);
+        }
+        for i in 0..300 {
+            a.push(packet(25000 + i * 50, 2000));
+            assert_eq!(a.boundary(), (i == 299).then_some("speech_limit"));
+        }
+        for (spoken, quiet) in [(25, 8), (202, 2)] {
+            let mut a = Audio::default();
+            for i in 0..spoken {
+                a.push(packet(i * 50, 2000));
+            }
+            for i in 0..quiet {
+                a.push(packet((spoken + i) * 50, 0));
+                assert_eq!(a.boundary(), (i == quiet - 1).then_some("speech_pause"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses a personal Gemini key and a synthetic speech fixture"]
+    async fn synthetic_stream() {
+        let path = std::env::var("MINUTA_SYNTHETIC_WAV").unwrap();
+        let mut wav = hound::WavReader::open(path).unwrap();
+        assert_eq!((wav.spec().channels, wav.spec().sample_rate), (1, 24000));
+        let samples: Vec<_> = wav.samples::<i16>().map(|x| x.unwrap()).collect();
+        assert!(samples.len() >= 24 * 24000);
+        let mut s = config();
+        s.account = "personal".into();
+        s.model = std::env::var("MINUTA_SYNTHETIC_MODEL").unwrap();
+        s.languages = vec!["en".into()];
+        let ws = connect(&s).await.unwrap();
+        let feed = Feed::default();
+        let folder = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::channel(128);
+        let (_updates, settings) = watch::channel(s);
+        let sender = async {
+            let mut clock = tokio::time::interval(Duration::from_millis(50));
+            for (i, chunk) in samples.as_chunks::<1200>().0.iter().take(550).enumerate() {
+                clock.tick().await;
+                if tx
+                    .send(Packet {
+                        source: 1,
+                        ms: i as u64 * 50,
+                        pcm: chunk.to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop(tx);
+        };
+        let (result, ()) = timeout(Duration::from_secs(50), async {
+            tokio::join!(
+                stream(ws, 1, &mut rx, &feed, folder.path(), settings),
+                sender
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let text = feed.lock().unwrap().transcript();
+        println!("{}", text);
+        println!(
+            "{}",
+            std::fs::read_to_string(folder.path().join("app.log")).unwrap()
+        );
+        assert!(text.lines().count() >= 2);
+    }
+
+    #[test]
+    #[ignore = "Replay the computer channel of a local stereo Minuta recording"]
+    fn replay_boundaries() {
+        let path = std::env::var("MINUTA_REPLAY_WAV").unwrap();
+        let mut wav = hound::WavReader::open(path).unwrap();
+        assert_eq!((wav.spec().channels, wav.spec().sample_rate), (2, 24000));
+        let mut a = Audio::default();
+        let mut samples = wav.samples::<i16>().skip(1).step_by(2).map(|s| s.unwrap());
+        let mut elapsed = 0;
+        let mut count = 0;
+        let mut limit = 0;
+        let mut max_frames = 0;
+        loop {
+            let pcm: Vec<_> = samples.by_ref().take(1200).collect();
+            if pcm.len() != 1200 {
+                break;
+            }
+            a.push(Packet {
+                source: 1,
+                ms: elapsed,
+                pcm,
+            });
+            a.bytes.clear();
+            elapsed += 50;
+            max_frames = max_frames.max(a.turn_frames);
+            if let Some(reason) = a.boundary() {
+                count += 1;
+                limit += usize::from(reason == "speech_limit");
+                a.turn_frames = 0;
+                a.active = false;
+            }
+        }
+        println!(
+            "Local replay {elapsed}ms, pauses {}, limits {limit}, longest active stretch {}ms",
+            count - limit,
+            max_frames * 50
+        );
+        assert!(max_frames <= 300);
     }
 
     #[test]
@@ -536,6 +758,10 @@ mod tests {
             "[00:04] Rozmówcy · Mamy czas.\n[00:04] Rozmówcy · Tak."
         );
         assert!(feed.lock().unwrap().preview().is_empty());
+        let log = std::fs::read_to_string(dir.join("app.log")).unwrap();
+        assert!(log.contains("speech_stop"));
+        assert!(!log.contains("Mamy"));
+        std::fs::remove_file(dir.join("app.log")).unwrap();
         std::fs::remove_file(transcript).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

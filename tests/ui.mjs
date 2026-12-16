@@ -71,7 +71,7 @@ try {
           text:Object.fromEntries(args.ids.filter(id=>rates[id]).map(id=>[id,{
             input:rates[id][0],output:rates[id][1],live:id!=='claude-opus-5-5'
           }])),
-          audio:{'gemini-transcribe-live-1':{rate:0.006375,live:true},'gpt-live-transcribe':{rate:0.017,live:true},'gpt-transcribe':{rate:0.0045,live:true}}
+          audio:{'gemini-transcribe-live-1':{rate:0.006375,live:true},'gemini-3.5-transcribe-live':{rate:0.008925,live:true},'gpt-live-transcribe':{rate:0.017,live:true},'gpt-transcribe':{rate:0.0045,live:true}}
           };
         }
         case 'list_models':{
@@ -80,7 +80,7 @@ try {
           return {
             openai:['gpt-6.3-astra','gpt-6-luna','gpt-5.4-mini','gpt-6.2-sol','gpt-6.1-terra','gpt-live-transcribe'],
             claude:['claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5-5'],
-            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-transcribe-live-1']
+            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-transcribe-live-1','gemini-3.5-transcribe-live']
           }[args.service];
         }
         case 'rename_meeting':
@@ -92,6 +92,7 @@ try {
         case 'save_key':
         case 'forget_key':
         case 'switch_audio':
+        case 'log_event':
         case 'vocabulary':return;
         case 'start':window.resumed=!!args.resume;return id;
         case 'save_topics':
@@ -144,6 +145,7 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           if(args.request.mode==='memory'){
+            if(window.lecture)return {text:JSON.stringify({phase:'listening',changes:[]})};
             if(window.badAnalysis){
               window.badAnalysis=false;
               return {text:'{"phase":"discu'};
@@ -160,6 +162,11 @@ try {
           const {topics,guidance}=args.request.extra;
           const checks=guidance.reviews.map(r=>({id:r.id,complete:true,relevant:true,proof:r.quote,reason:r.known||r.intent}));
           const result=(...rows)=>({text:[...rows,{checks}].map(r=>JSON.stringify(r)).join('\n')});
+          if(window.lecture){
+            const hint={kind:'ask',text:window.lecture};
+            onDelta.onmessage(JSON.stringify(hint));
+            return result(hint);
+          }
           if(window.holdHint){
             const stale={kind:'reply',text:'Stara sugestia'};
             onDelta.onmessage(JSON.stringify(stale));
@@ -317,6 +324,9 @@ try {
   await el('account').selectOption('personal');
   await el('stt').selectOption('gpt-transcribe');
   assert(await el('delay').isDisabled());
+  await el('stt').selectOption('gemini-3.5-transcribe-live');
+  assert.match(await el('speechPrice').textContent(),/0,008925.*LiteLLM.*Na liście dostawcy/);
+  assert.equal(await page.evaluate(()=>settings().model),'gemini-3.5-transcribe-live');
   await el('stt').selectOption('gemini-transcribe-live-1');
   assert.match(await el('speechPrice').textContent(),/0,006375.*LiteLLM.*Na liście dostawcy/);
   assert.match(await el('repairPrice').textContent(),/0,0045/);
@@ -333,6 +343,7 @@ try {
   assert.match(await model('claude-opus-5-5').innerText(),/wbudowane/);
   assert.match(await model('gpt-6.2-sol').innerText(),/brak wyceny/);
   assert.equal(await model('gpt-live-transcribe').count(),0);
+  assert.equal(await model('gemini-3.5-transcribe-live').count(),0);
   assert.match(await el('priceStatus').textContent(),/LiteLLM/);
   await page.evaluate(async()=>{
     window.deferPrices=true;
@@ -1535,6 +1546,54 @@ try {
   assert(await el('meetings').isHidden());
   await el('splitter').dblclick();
   assert(await el('meetings').isVisible());
+  // Replay a long, remote-only presentation. Interim captions stay out of topic evidence.
+  await page.evaluate(()=>clearInterval(interval));
+  await page.waitForFunction(()=>!polling);
+  await page.evaluate(async()=>{
+    window.lecture='Co z terminem pilotażu?';
+    memory=restoreConversation();
+    topics=[];
+    resetHints();
+    transcript='[00:02] Rozmówcy · We plan to begin a pilot.';
+    renderTranscript($('captions'),transcript);
+    revision=1;
+    await requestHints(0);
+  });
+  assert.match(await el('hint').textContent(),/Słucham/);
+  const events=()=>page.evaluate(()=>window.calls.filter(c=>c.command==='log_event').map(c=>c.args.event));
+  assert((await events()).some(e=>e.kind==='hint_skipped'&&e.phase==='listening'&&e.reason==='quiet'));
+  await page.evaluate(()=>trackHintPreview('Rozmówcy · We may need another week.'));
+  await el('hintNow').click();
+  await page.evaluate(()=>pending.get('hint'));
+  assert.match(await el('hint').innerText(),/terminem pilotażu/);
+  assert(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.guidance.interim.includes('another week')));
+  assert((await events()).some(e=>e.kind==='hint_finished'&&e.manual&&e.shown===1));
+  await tool('prompts').click();
+  await expandPrompt('hint');
+  await el('hintTime').selectOption('15');
+  assert.equal(await el('listenHints').getAttribute('aria-pressed'),'false');
+  await el('listenHints').click();
+  await page.screenshot({path:'target/listening-hints.png'});
+  await close();
+  const automated=await page.evaluate(async()=>{
+    window.lecture='Kto poprowadzi pilotaż?';
+    const cursor=memory.cursor.slice();
+    elapsed+=16000;
+    trackHintPreview('Rozmówcy · We may need another week and a lead.');
+    lastStart.hint=null;
+    seen.hint=revision;
+    await update('hint');
+    lastStart.hint=null;
+    const repeated=update('hint');
+    return {cursor,after:memory.cursor,repeat:!!repeated,text:$('hint').textContent};
+  });
+  assert.deepEqual(automated.cursor,automated.after);
+  assert.equal(automated.repeat,false);
+  assert.match(automated.text,/Kto poprowadzi/);
+  const timeline=await events();
+  assert(timeline.some(e=>e.kind==='hint_started'&&!e.manual&&e.partial_chars>0));
+  assert.doesNotMatch(JSON.stringify(timeline),/another week|pilotaż|We plan/);
+  await page.evaluate(()=>{$('hintTime').value='0';window.lecture='';});
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.deepEqual(await noteCalls(),['summary','final','final']);

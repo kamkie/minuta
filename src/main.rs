@@ -6,6 +6,7 @@ mod audio;
 mod catalog;
 mod costs;
 mod credentials;
+mod diagnostics;
 mod discovery;
 mod gemini;
 mod live;
@@ -813,7 +814,7 @@ async fn assist(
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
         Some(index)
-    } else if text.trim().is_empty() {
+    } else if text.trim().is_empty() && !(request.mode == "hint" && request.extra.has_interim()) {
         return Err(crate::i18n::tr(
             "No speech to analyze yet.",
             "Jeszcze nie ma wypowiedzi do analizy.",
@@ -950,6 +951,7 @@ fn main() {
             notes::list_models,
             catalog::model_prices,
             catalog::refresh_prices,
+            diagnostics::log_event,
             record_timing,
             assist
         ])

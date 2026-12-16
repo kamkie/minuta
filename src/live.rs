@@ -683,6 +683,38 @@ pub fn partial(feed: &Feed, source: usize, text: &str) {
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
+pub fn recover_gemini_preview(
+    feed: &Feed,
+    dir: &std::path::Path,
+    source: usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    let mut c = feed.lock().unwrap();
+    let Some(text) = c
+        .partial
+        .remove(&(source, String::new()))
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+    else {
+        return false;
+    };
+    let key = (start, source);
+    if c.lines.contains_key(&key) {
+        return false;
+    }
+    c.spans.insert(key, (end.max(start + 50), 0));
+    c.lines.insert(
+        key,
+        format!(
+            "[niepotwierdzone] {}",
+            text.trim().replace(['\n', '\r'], " ")
+        ),
+    );
+    c.revision += 1;
+    c.checkpoint(dir);
+    true
+}
+
 pub fn complete(
     feed: &Feed,
     dir: &std::path::Path,
@@ -1080,6 +1112,19 @@ pub async fn run(
                                 stream(ws, i, &mut packets, &f, &dir, s.clone()).await
                             };
                             let Err(e) = result else { break };
+                            let interim = f
+                                .lock()
+                                .unwrap()
+                                .partial
+                                .keys()
+                                .any(|(source, _)| *source == i);
+                            crate::diagnostics::connection(
+                                &dir,
+                                i,
+                                false,
+                                started.elapsed(),
+                                interim,
+                            );
                             {
                                 let mut c = f.lock().unwrap();
                                 c.partial.retain(|(source, _), _| *source != i);
@@ -1110,6 +1155,7 @@ pub async fn run(
                             };
                             final_attempt = packets.is_closed();
                             ws = next;
+                            crate::diagnostics::connection(&dir, i, true, started.elapsed(), false);
                             f.lock().unwrap().error = Some(
                                 crate::i18n::tr(
                                     "Reconnected. The transcript may have a gap.",

@@ -98,9 +98,11 @@ impl Catalog {
                             positive(row, "input_cost_per_second").map(|v| v * 60.)
                         }
                         // Google's blended estimate assumes 25 audio tokens/sec and 175 text tokens/min.
-                        "gemini-transcribe-live-1" => positive(row, "input_cost_per_audio_token")
-                            .zip(positive(row, "output_cost_per_token"))
-                            .map(|(i, o)| i * 1500. + o * 175.),
+                        "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live" => {
+                            positive(row, "input_cost_per_audio_token")
+                                .zip(positive(row, "output_cost_per_token"))
+                                .map(|(i, o)| i * 1500. + o * 175.)
+                        }
                         _ => None,
                     };
                     if let Some(rate) = rate {
@@ -174,6 +176,7 @@ fn bundled_audio(model: &str) -> Option<f64> {
         "gpt-live-transcribe" => Some(0.017),
         "gpt-transcribe" => Some(ORIGINAL_REPAIR),
         "gemini-transcribe-live-1" => Some(0.0064),
+        "gemini-3.5-transcribe-live" => Some(0.009),
         _ => None,
     }
 }
@@ -263,6 +266,7 @@ pub fn model_prices(ids: Vec<String>) -> Value {
         "gpt-live-transcribe",
         "gpt-transcribe",
         "gemini-transcribe-live-1",
+        "gemini-3.5-transcribe-live",
         "whisper",
     ] {
         let live = book.audio.get(id).copied();
@@ -296,6 +300,7 @@ mod tests {
             "gemini/gemini-text":{"litellm_provider":"gemini","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "claude-fast":{"litellm_provider":"anthropic","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "gpt-transcribe":{"litellm_provider":"openai","mode":"audio_transcription","input_cost_per_second":0.0001},
+            "gemini/gemini-3.5-transcribe-live":{"litellm_provider":"gemini","mode":"audio_transcription","input_cost_per_audio_token":0.0000035,"output_cost_per_token":0.000021},
             "gemini/gemini-transcribe-live-1":{"litellm_provider":"gemini","mode":"audio_transcription","input_cost_per_audio_token":0.0000025,"output_cost_per_token":0.000015}
         });
         let parsed = Catalog::parse(&body, Utc::now().timestamp()).unwrap();
@@ -318,6 +323,7 @@ mod tests {
         assert_eq!(restored.lookup("gpt-6-luna", 0), Some((2., Some(0.01), 8.)));
         assert!((restored.audio["gpt-transcribe"] - 0.006).abs() < 1e-10);
         assert!((restored.audio["gemini-transcribe-live-1"] - 0.006375).abs() < 1e-10);
+        assert!((restored.audio["gemini-3.5-transcribe-live"] - 0.008925).abs() < 1e-10);
         assert!(Catalog::parse(&json!({}), Utc::now().timestamp()).is_none());
         for id in ["gpt-new", "gpt-transcribe"] {
             let partial = json!({ (id): body[id] });
@@ -330,7 +336,7 @@ mod tests {
     async fn public_prices() {
         let book = download().await.unwrap();
         println!("{} text models, audio {:?}", book.text.len(), book.audio);
-        assert_eq!(book.audio.len(), 3);
+        assert_eq!(book.audio.len(), 4);
         for id in ["gpt-6.1-terra", "gemini-4-neon", "claude-haiku-5-5"] {
             for input in [0, 300000] {
                 let price = book.lookup(id, input).expect("missing standard rate");

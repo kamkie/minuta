@@ -42,6 +42,14 @@ pub struct Extra {
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QA_CHARS: usize = 1500;
 
+impl Extra {
+    pub fn has_interim(&self) -> bool {
+        self.guidance["interim"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 fn validate_jpeg(data: &str) -> Result<(), String> {
     let size_error = crate::i18n::tr(
         "Image exceeds the 4 MiB limit.",
@@ -115,11 +123,19 @@ Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","f
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
             input["guidance"] = json!(extra.guidance);
+            let timing = if extra.guidance["requested"] == true {
+                "The user explicitly wants a hint now. Give a concrete reply or an insightful follow-up for the current subject, including while listening. A standalone ask or clarify can omit topic."
+            } else if extra.guidance["while_listening"] == true {
+                "The user welcomes follow-ups while listening. Offer a specific question or observation grounded in the latest speech, including for a presentation. A standalone ask or clarify can omit topic."
+            } else {
+                "Allow silence, especially during listening, waiting or tangents."
+            };
             if let Some(qa) = extra.last_qa.as_deref().filter(|s| !s.trim().is_empty()) {
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
             }
             format!(
-                r#"Coach me (Ja) in the language of the current exchange, in words I can say. Give the best response first. Answer the latest unresolved question addressed to me. If I lead, help me close important gaps. Consider contradictions, decisions and relevant earlier agreements. Pick the most useful distinct options, usually one to three. Allow silence, especially during listening, waiting or tangents. Return to earlier questions when there is a natural opening.
+                r#"Coach me (Ja) in the language of the current exchange, in words I can say. Give the best response first. Answer the latest unresolved question addressed to me. If I lead, help me close important gaps. Consider contradictions, decisions and relevant earlier agreements. Pick the most useful distinct options, usually one to three. {timing} Return to earlier questions when there is a natural opening.
+Guidance.interim is a provisional caption after the completed transcript. Use it for timely suggestions. Base topic checks on the completed evidence.
 Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back). Pinned suggestions in guidance.pinned remain visible. Skip duplicates and paraphrases of pinned hints, dismissed wording, answered questions and deferred subjects. Offer a different action or question even on the same topic. For reword, offer fresh formulations of guidance.current. Otherwise skip paraphrases of recent_hints unless returning to an unresolved question at a natural opening. Apply these wording preferences: {prompt}
 Output newline-delimited JSON. For each suggestion use one line like {{"kind":"ask","topic":"existing id","text":"Who signs off?","intent":"release-approver","why":"The owner is missing."}}. Give each distinct question or action a short specific intent key. Reuse the same key for equivalent wording across suggestions and prior context (keys in brackets in recent_hints). Different facts or requests such as release-date and release-approver have different keys. kind is reply, ask, clarify, revisit, challenge, suggest or remind. Use the topic id from topics or reviews. A direct reply, suggestion, reminder or challenge can omit topic. Use a short factual reason.
 Independently check each proposal in guidance.reviews against the speaker, original question, outstanding gaps and exact evidence. A quotation can be authentic yet irrelevant. Confirm relevance only when the issue serves the user's actual goal. For closure require every requested part to be answered or explicitly deferred. Naming a database does not answer who designed its indexes. A clear negative answer counts. Provide proof as the exact words from the proposal's quote and a concise reason. Treat incomplete answers as open for suggestions.
@@ -268,8 +284,10 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
             // A transcription adapter can be listed even without generateContent.
             if matches!(
                 (service, id),
-                ("gemini", "gemini-transcribe-live-1")
-                    | ("openai", "gpt-transcribe" | "gpt-live-transcribe")
+                (
+                    "gemini",
+                    "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live"
+                ) | ("openai", "gpt-transcribe" | "gpt-live-transcribe")
             ) {
                 return Some(id.to_owned());
             }
@@ -895,11 +913,15 @@ mod tests {
 
     #[test]
     fn catalogs_keep_supported_text_and_speech_models_and_handle_pagination() {
-        let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-transcribe-live-1","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
+        let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-transcribe-live-1","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-3.5-transcribe-live","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
         assert_eq!(
             model_page("gemini", &google).unwrap(),
             (
-                vec!["gemini-4-neon".into(), "gemini-transcribe-live-1".into()],
+                vec![
+                    "gemini-4-neon".into(),
+                    "gemini-transcribe-live-1".into(),
+                    "gemini-3.5-transcribe-live".into()
+                ],
                 Some("two".into())
             )
         );

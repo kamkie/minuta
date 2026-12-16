@@ -16,7 +16,7 @@ In **Models and account**, choose a personal or work profile. Under **API keys**
 
 | Feature | Options |
 | --- | --- |
-| Live partial captions | OpenAI `gpt-live-transcribe` or Gemini Transcribe Live 1 |
+| Live partial captions | OpenAI `gpt-live-transcribe`, Gemini Transcribe Live 1 or Gemini 3.5 Transcribe Live |
 | Transcribe completed phrases | OpenAI `gpt-transcribe` or local Whisper |
 | Conversation analysis, hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
 
@@ -43,6 +43,8 @@ In **Audio**, pick one or more microphones and outputs, then choose **Apply**. M
 
 **Detect quiet speech** adapts to background noise, keeps a short lead-in and allows pauses. It can amplify a quiet microphone up to fourfold for OpenAI without changing the saved audio. Sending more audio can increase costs. For OpenAI live captions, try medium latency when switching languages. Higher latency gives the model more context.
 
+Both Gemini models keep streaming on the same connection when Minuta requests a completed caption. Minuta looks for a 400 ms pause, accepts a shorter pause after 10 seconds, and requests a split after 15 seconds of continuous speech. This can split a sentence. Google controls when the final text arrives. These breaks help hints keep up with long turns, but do not identify different voices.
+
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
 - Each profile and the no-account mode have their own vocabulary. Use **Import** to copy the previous shared list once.
@@ -64,6 +66,8 @@ Start with **New meeting**, optionally enter a title, then select **Start record
 Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore hints to 55% of its column. The dividers also support the arrow keys.
 
 ### Hints and notes
+
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. For automatic follow-ups during a presentation, open **Prompts → Hints**, choose a frequency and enable **Suggest follow-ups while listening**. This option starts off. It also lets automatic hints use a changing provisional caption after 15 seconds. Additional requests can increase API costs. Topic checks still use completed turns.
 
 Choose a fast **Conversation analysis** model in **Models and account**. It reads completed turns in batches and remembers questions, answers, and unresolved parts. The separate **Hints** model checks proposed resolutions against the original question and quoted evidence, then suggests what to say. Both calls are billed. The checks can make mistakes, especially when speaker labels are uncertain.
 
@@ -121,12 +125,14 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
 | Conversation analysis | New transcript turns with recent context, working notes, goal, topics and matching reference excerpts |
-| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer |
+| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual and opt-in listening hints can include the last 2,000 characters of live captions. |
 | Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |
 
 **Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history.
+
+For troubleshooting, open **Meeting files** and read `app.log`. Each line is a timestamped JSON event. Look for `speech_pause` and `speech_limit` when checking Gemini turn boundaries, and `speech_final` for the provider response. For hints, `hint_skipped` records a decision to stay quiet, `hint_empty` means the model returned no suggestions, and `hint_filtered` shows counts rejected by the app. `hint_finished` includes the number displayed. The local log records timing, status codes and counts, omitting transcript text, prompts, model output and keys. Minuta keeps the previous 2 MiB log as `app.log.1`.
 
 Minuta estimates each channel separately using the samples sent to the provider. OpenAI skips long silences. Gemini receives silence too. The Gemini estimate assumes 25 audio tokens per second and 175 output tokens per minute. Whisper runs locally with zero API cost.
 

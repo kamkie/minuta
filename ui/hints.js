@@ -6,14 +6,46 @@ const kindLabels={
 };
 let analysisMisses=0,retryAnalysisAt=0;
 let urgentHint=false,suggestions=[],showReason=false,undoDismiss=null,priority='',lastAnalysis=0;
+let hintPreview='',previewSince=null,usedPreview='',longPreview=false,emptyHint='';
+function trackHintPreview(text){
+  hintPreview=text.trim();
+  if(!hintPreview){
+    if(longPreview && !suggestions.length && !memory.pins.length)renderHints();
+    previewSince=null;usedPreview='';longPreview=false;
+    return;
+  }
+  previewSince??=elapsed;
+  if(!longPreview && elapsed-previewSince>=15000){
+    longPreview=true;
+    logEvent('long_preview',{partial_ms:elapsed-previewSince,partial_chars:hintPreview.length});
+    if(isOn('analysis')&&!suggestions.length&&!memory.pins.length)renderHints();
+  }
+}
+function hintPreviewReady(manual){
+  return !!hintPreview && (manual || (isOn('listenHints') && longPreview && hintPreview!==usedPreview));
+}
+function quietMoment(){
+  return memory.phase==='waiting'||memory.phase==='tangent'||(memory.phase==='listening'&&!isOn('listenHints'));
+}
+function hintPlaceholder(){
+  if(longPreview&&hintPreview&&!isOn('listenHints'))return localize('The speaker is still talking. Select “Get hint” to use the live caption.');
+  if(emptyHint)return emptyHint;
+  if(memory.phase==='waiting')return localize('Waiting for the answer. Select “Get hint” to ask now.');
+  if(memory.phase==='tangent')return localize('The subject changed. Select “Get hint” for a suggestion.');
+  if(memory.phase==='listening'&&!isOn('listenHints'))return localize('Listening. Select “Get hint” for a follow-up.');
+  return localize('Nothing to add right now.');
+}
 function resetHints(){
   analysisMisses=retryAnalysisAt=0;
+  hintPreview=usedPreview=emptyHint='';previewSince=null;longPreview=false;
   suggestions=[];undoDismiss=null;priority='';showReason=false;lastAnalysis=0;urgentHint=false;
   $('undoHint').hidden=$('reason').hidden=true;
   $('hintsTitle').textContent=localize('Hints');
   $('hintNow').textContent=localize('Get hint');
 }
 function clearHintDisplay(){
+  if(suggestions.length)logEvent('hint_cleared',{phase:memory.phase,shown:suggestions.length});
+  emptyHint='';
   suggestions=[];priority='';undoDismiss=null;
   renderHints();
 }
@@ -35,7 +67,7 @@ function renderHints(){
   $('undoHint').textContent=undoDismiss?.unpin?localize('Undo'):localize('Undo dismiss');
   list.classList.toggle('placeholder',!visible.length);
   if(!visible.length){
-    list.textContent=localize('Nothing to add right now.');
+    list.textContent=hintPlaceholder();
     return;
   }
   // Reuse unchanged rows so new suggestions preserve focus and reading position.
@@ -99,6 +131,11 @@ function renderHints(){
   list.scrollTop=scroll;
 }
 function bindHints(){
+  $('listenHints').addEventListener('click',()=>{
+    if(!recording)return;
+    if(memory.phase==='listening'&&isOn('listenHints'))seen.hint=-1;
+    if(!suggestions.length && !memory.pins.length)renderHints();
+  });
   $('reason').onclick=()=>{showReason=!showReason;renderHints();};
   $('undoHint').onclick=()=>{
     if(!undoDismiss)return;
@@ -165,20 +202,26 @@ async function analyzeTurns(id,version,turns,wait){
     extra.requirements=requirementsFor('',batch.turns.map(t=>t.text).join(' '));
     const model=$('memoryModel').value,start=performance.now();
     const request={mode:'memory',account:$('account').value,model,previous:summary,question:'',prompt:'',extra};
-    const reply=await invoke('assist',{id,request,onDelta:new window.__TAURI__.core.Channel()});
+    logEvent('analysis_started',{provider:provider(model),turns:batch.end-batch.start},id);
+    const reply=await invoke('assist',{id,request,onDelta:new window.__TAURI__.core.Channel()}).catch(error=>{
+      logEvent('analysis_failed',{duration_ms:Math.round(performance.now()-start)},id);
+      throw error;
+    });
     const ms=Math.round(performance.now()-start);
     await recordSample(id,'memory',model,wait,ms,ms);
     if(active!==id||goalRevision!==version)return;
     const result=readAnalysis(reply.text);
     if(!result){
       analysisMisses++;
+      logEvent('analysis_invalid',{attempt:analysisMisses,duration_ms:ms},id);
       throw new InvalidAnalysis(localize('Could not read conversation analysis.'));
     }
     analysisMisses=retryAnalysisAt=0;
     const merged=mergeAnalysis(memory,topics,extra.topics,batch,result,extra.goal);
     topics=merged.topics;
     memory=merged.memory;
-    if(['listening','waiting','tangent'].includes(memory.phase)&&!priority)clearHintDisplay();
+    logEvent('analysis_finished',{phase:memory.phase,duration_ms:ms,changes:result.changes.length,topics:topics.length,reviews:memory.reviews.length},id);
+    if(quietMoment()&&!priority)clearHintDisplay();
     if(memory.phase==='return'&&!pending.has('hint'))urgentHint=true;
     saveTopics();
   }
@@ -218,27 +261,44 @@ async function generateHints(id,version,wait,reword,finishing){
   seen.memory=revision;
   await analyzeNewTurns(wait);
   if(stale())return;
-  const quiet=['listening','waiting','tangent'].includes(memory.phase);
+  const manual=wait===null&&!finishing;
+  const requested=manual&&!priority;
+  const listening=isOn('listenHints')&&!finishing&&!priority&&!quietMoment();
+  const invited=requested||listening;
+  const quiet=quietMoment()&&!requested;
+  const state={manual,finishing,priority:!!priority,phase:memory.phase,listening_enabled:isOn('listenHints')};
   if((finishing || (quiet&&!priority))&&!memory.reviews.length){
+    logEvent('hint_skipped',{...state,reason:finishing?'finishing':'quiet'},id);
     if(quiet)clearHintDisplay();
+    usedPreview=hintPreview;
     failed.delete('hint');
     return;
   }
   const extra=hintInput(reword),prior=suggestions.slice();
   const forced=priority;
-  const echoes=recentQuestions(transcript);
+  extra.guidance.requested=requested;
+  extra.guidance.while_listening=listening;
+  if(!finishing && hintPreviewReady(manual)){
+    extra.guidance.interim=Array.from(hintPreview).slice(-2000).join('');
+    usedPreview=hintPreview;
+  }
+  const echoes=recentQuestions(transcript+'\n'+(extra.guidance.interim||''));
   if(extra.last_qa)echoes.push(lastQA.split('\n')[0].slice(localize('Question: ').length));
   const model=$('brain').value,channel=new window.__TAURI__.core.Channel();
   const request={mode:'hint',account:$('account').value,model,prompt:$('hintPrompt').value,
     previous:summary,question:'',extra};
   const start=performance.now(),duration=()=>Math.round(performance.now()-start);
+  logEvent('hint_started',{...state,provider:provider(model),partial_chars:extra.guidance.interim?.length||0,reviews:memory.reviews.length},id);
   let stream='',first=null,finished=false;
   channel.onmessage=part=>{
     if(finished||stale()||finishing)return;
     stream+=part;
-    const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced,reword);
+    const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced,reword,{invited});
     if(!preview.length)return;
-    if(first===null){first=duration();$('hintNow').classList.remove('busy');}
+    if(first===null){
+      first=duration();$('hintNow').classList.remove('busy');
+      logEvent('hint_preview',{duration_ms:first,shown:preview.length},id);
+    }
     if(!undoDismiss?.pinned)undoDismiss=null;
     suggestions=preview;renderHints();
   };
@@ -251,18 +311,23 @@ async function generateHints(id,version,wait,reword,finishing){
       topics=reviewChanges(memory,topics,extra.topics,records.checks);
       memory.reviews=[];
       if(!undoDismiss?.pinned)undoDismiss=null;
-      suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword);
+      const counts={};
+      suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts});
+      const kind=finishing||suggestions.length?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
+      logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown:suggestions.length,pinned:memory.pins.length,duration_ms:total},id);
+      emptyHint=kind==='hint_filtered'&&!quiet?localize('No new suggestions after checking earlier hints and topics.'):'';
       if(!finishing){
         memory.history=[...memory.history,...suggestions.map(h=>({...h,at:elapsed}))].slice(-60);
       }
       lastTotal.hint=total;
       syncHintSubjects();
       saveTopics();
-    }
+    }else logEvent(stale()?'hint_stale':'hint_invalid',{duration_ms:total},id);
     await sample;
     if(!records.valid)throw Error(localize('Could not read hints.'));
     failed.delete('hint');
   }catch(e){
+    if(!finished)logEvent('hint_failed',{duration_ms:duration()},id);
     if(!stale()&&first!==null){
       suggestions=distinctHints(prior,[...memory.pins,...memory.dismissed]);
       syncHintSubjects();
