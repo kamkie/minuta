@@ -7,6 +7,7 @@ const kindLabels={
 let analysisMisses=0,retryAnalysisAt=0;
 let urgentHint=false,suggestions=[],showReason=false,undoDismiss=null,priority='',lastAnalysis=0;
 let hintPreview='',previewSince=null,usedPreview='',longPreview=false,emptyHint='';
+let requestedPhase=null;
 function trackHintPreview(text){
   hintPreview=text.trim();
   if(!hintPreview){
@@ -36,6 +37,7 @@ function hintPlaceholder(){
   return localize('Nothing to add right now.');
 }
 function resetHints(){
+  requestedPhase=null;
   analysisMisses=retryAnalysisAt=0;
   hintPreview=usedPreview=emptyHint='';previewSince=null;longPreview=false;
   suggestions=[];undoDismiss=null;priority='';showReason=false;lastAnalysis=0;urgentHint=false;
@@ -44,6 +46,7 @@ function resetHints(){
   $('hintNow').textContent=localize('Get hint');
 }
 function clearHintDisplay(){
+  requestedPhase=null;
   if(suggestions.length)logEvent('hint_cleared',{phase:memory.phase,shown:suggestions.length});
   emptyHint='';
   suggestions=[];priority='';undoDismiss=null;
@@ -56,6 +59,7 @@ function syncHintSubjects(){
   renderHints();
 }
 function renderHints(){
+  if(!suggestions.length)requestedPhase=null;
   const list=$('hint'),scroll=list.scrollTop;
   const visible=[...memory.pins,...suggestions];
   $('hintsTitle').textContent=localize('Hints')+(visible.length?' · '+visible.length:'');
@@ -221,7 +225,8 @@ async function analyzeTurns(id,version,turns,wait){
     topics=merged.topics;
     memory=merged.memory;
     logEvent('analysis_finished',{phase:memory.phase,duration_ms:ms,changes:result.changes.length,topics:topics.length,reviews:memory.reviews.length},id);
-    if(quietMoment()&&!priority)clearHintDisplay();
+    if(memory.phase!==requestedPhase)requestedPhase=null;
+    if(quietMoment()&&!priority&&!requestedPhase)clearHintDisplay();
     if(memory.phase==='return'&&!pending.has('hint'))urgentHint=true;
     saveTopics();
   }
@@ -270,7 +275,7 @@ async function generateHints(id,version,wait,reword,finishing){
   const state={manual,finishing,priority:!!priority,phase:memory.phase,listening_enabled:isOn('listenHints')};
   if((finishing || (quiet&&!priority))&&!memory.reviews.length){
     logEvent('hint_skipped',{...state,reason:finishing?'finishing':'quiet'},id);
-    if(quiet)clearHintDisplay();
+    if(quiet&&!requestedPhase)clearHintDisplay();
     usedPreview=hintPreview;
     failed.delete('hint');
     return;
@@ -313,12 +318,18 @@ async function generateHints(id,version,wait,reword,finishing){
       memory.reviews=[];
       if(!undoDismiss?.pinned)undoDismiss=null;
       const counts={};
-      suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts});
-      const kind=finishing||suggestions.length?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
-      logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown:suggestions.length,pinned:memory.pins.length,duration_ms:total},id);
+      const fresh=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts});
+      // Quiet automatic passes may still check evidence. Leave explicitly requested
+      // wording visible in the same phase without adding it to history twice.
+      if(!(quiet&&requestedPhase&&!manual&&!finishing)){
+        suggestions=fresh;
+        requestedPhase=requested&&fresh.length?memory.phase:null;
+      }
+      const kind=finishing||fresh.length?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
+      logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown:fresh.length,pinned:memory.pins.length,duration_ms:total},id);
       emptyHint=kind==='hint_filtered'&&!quiet?localize('No new suggestions after checking earlier hints and topics.'):'';
       if(!finishing){
-        memory.history=[...memory.history,...suggestions.map(h=>({...h,at:elapsed}))].slice(-60);
+        memory.history=[...memory.history,...fresh.map(h=>({...h,at:elapsed}))].slice(-60);
       }
       lastTotal.hint=total;
       syncHintSubjects();

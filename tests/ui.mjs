@@ -1568,6 +1568,15 @@ try {
   assert.match(await el('hint').innerText(),/terminem pilotażu/);
   assert(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.guidance.interim.includes('another week')));
   assert((await events()).some(e=>e.kind==='hint_finished'&&e.manual&&e.shown===1));
+  await page.evaluate(async()=>{
+    transcript+='\n[00:20] Rozmówcy · We may need another week.';
+    revision++;
+    await analyzeNewTurns(0);
+    if(!suggestions.length)throw Error('Prefetch removed a manual hint');
+    await requestHints(0);
+    if(memory.history.length!==1)throw Error('Quiet tick duplicated a manual hint');
+  });
+  assert.match(await el('hint').innerText(),/terminem pilotażu/);
   await tool('prompts').click();
   await expandPrompt('hint');
   await el('hintTime').selectOption('15');
