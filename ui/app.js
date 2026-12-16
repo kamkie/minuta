@@ -757,7 +757,8 @@ function showBill(){
   line(content,'h3',localize('Transcript'));
   const speechLabel=model=>['no_earlier_data','Brak wcześniejszych danych','No earlier data'].includes(model)?localize('No earlier data'):model;
   line(content,'strong',costs.speech.split(' + ').map(speechLabel).join(' + '));
-  if(costs.repair_ms)line(content,'p',localize('Including repair · gpt-transcribe · ')+seconds(costs.repair_ms)+' · '+amount(costs.repair_ms/60000*0.0045));
+  // Reports from before catalog refreshes stored only the time at a fixed price.
+  if(costs.repair_ms)line(content,'p',localize('Including repair · gpt-transcribe · ')+seconds(costs.repair_ms)+' · '+amount(costs.repair_usd??costs.repair_ms/60000*0.0045));
   if(costs.recognition){
     const {commits,empty,recovered}=costs.recognition;
     line(content,'p',localize('Recognition')+(costs.audio_segments?.length?localize(' · latest segment'):''));

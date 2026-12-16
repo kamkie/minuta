@@ -254,7 +254,7 @@
     <header><h2 id="costTitle">Costs and response times</h2><button aria-label="Close costs" data-close>×</button></header>
     <label id="periodLabel">Period<select id="period"></select></label>
     <div id="costContent"></div>
-    <p>Estimated USD costs use standard provider rates as of December 14, 2026. Discounts, taxes and free allowances are excluded. Audio time is counted separately for microphones and computer audio. Gemini Live uses an average rate.</p>
+    <p>Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.</p>
   </dialog>
   <dialog id="audioPanel" aria-labelledby="audioTitle">
     <header><h2 id="audioTitle">Audio</h2><button aria-label="Close audio settings" data-close>×</button></header>
@@ -272,6 +272,7 @@
     <section id="models">
       <label>API account<select id="account"><option value="">Choose an account</option><option value="personal">Personal</option><option value="work">Work</option></select></label>
       <label>Transcript<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (per phrase)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="whisper">Whisper · local, per phrase</option></select></label>
+      <small id="speechPrice"></small>
       <label>Latency<select id="delay"><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High · more context</option><option value="xhigh">Highest</option></select></label>
       <small id="delayHelp">For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.</small>
       <label id="contextLabel">Meeting context<input id="context" maxlength="800" placeholder="Topic, projects, names…"></label>
@@ -285,7 +286,7 @@
       <label id="pairLabel" hidden>Remote speaker<input id="pairName" placeholder="Detect from Teams" maxlength="100"></label>
       <div id="repairSettings">
         <button id="autoRepair" class="quiet device" type="button" aria-pressed="true">Repair transcript before generating notes</button>
-        <small>After recording, OpenAI transcribes flagged clips again. This costs about USD 0.0045 per minute of repaired audio.</small>
+        <small id="repairPrice"></small>
       </div>
       <h3>Meeting analysis</h3>
       <button type="button" class="quiet device" id="analysis" aria-pressed="true">Hints, questions and summaries</button>
@@ -375,6 +376,7 @@
     <header><span id="pickTitle"></span><button aria-label="Back" data-close>×</button></header>
     <input id="modelSearch" type="search" aria-label="Find a model" placeholder="Search or enter a model ID" autocomplete="off" autofocus>
     <div class="row"><small id="catalogStatus" role="status"></small><button class="quiet" id="refreshModels">Refresh</button></div>
+    <small id="priceStatus" role="status"></small>
     <div id="catalogFilters" aria-label="Providers"></div>
     <div id="catalog"></div>
   </dialog>

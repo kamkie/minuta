@@ -1,3 +1,4 @@
+use crate::catalog;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +17,7 @@ pub struct Charge {
 // https://developers.openai.com/api/docs/pricing and /api/docs/models/{model}
 // https://aistudio.google.com/docs/pricing
 // https://platform.claude.com/docs/en/about-claude/pricing
-fn rates(model: &str, input: u64) -> Option<(f64, f64, f64)> {
+pub(crate) fn bundled(model: &str, input: u64) -> Option<(f64, f64, f64)> {
     let model = base_model(model);
     let (i, c, o) = match model {
         "gpt-6.3-astra" | "gpt-6.2-astra" => (8., 0.4, 40.),
@@ -84,7 +85,7 @@ fn rates(model: &str, input: u64) -> Option<(f64, f64, f64)> {
 }
 
 // Match dated snapshots without assigning the price of a prefix to an unknown variant.
-fn base_model(id: &str) -> &str {
+pub(crate) fn base_model(id: &str) -> &str {
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if let Some((base, date)) = id.rsplit_once('-')
         && ((id.starts_with("claude-") && date.len() == 8)
@@ -165,7 +166,7 @@ pub fn price(model: &str, body: &Value) -> Charge {
     if raw.is_none() || generated.is_none() || long_writes > writes {
         return charge;
     }
-    if let Some((i, c, o)) = rates(model, input)
+    if let Some((i, c, o)) = catalog::rates(model, input)
         && let Some(ordinary) = input
             .checked_sub(cached)
             .and_then(|v| v.checked_sub(writes))
@@ -199,7 +200,7 @@ mod tests {
         assert_eq!((c.input, c.cached, c.output), (12000, 4000, 1000));
         assert_eq!(c.reasoning, 500);
         assert!((c.usd.unwrap() - 0.002015).abs() < 1e-12);
-        assert_eq!(rates("gpt-6-luna", 272001), Some((0.2, 0.02, 0.75)));
+        assert_eq!(bundled("gpt-6-luna", 272001), Some((0.2, 0.02, 0.75)));
     }
 
     #[test]
@@ -228,7 +229,10 @@ mod tests {
         );
         assert_eq!((c.input, c.cached, c.output), (100200, 100000, 100));
         assert!((c.usd.unwrap() - 0.00538125).abs() < 1e-12);
-        assert_eq!(rates("claude-haiku-4-5-20251001", 10), Some((1., 0.1, 5.)));
+        assert_eq!(
+            bundled("claude-haiku-4-5-20251001", 10),
+            Some((1., 0.1, 5.))
+        );
     }
 
     #[test]

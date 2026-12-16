@@ -20,7 +20,9 @@ In **Models and account**, choose a personal or work profile. Under **API keys**
 | Transcribe completed phrases | OpenAI `gpt-transcribe` or local Whisper |
 | Conversation analysis, hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
 
-Each profile remembers its five analysis models independently. You can change them during a call. With analysis enabled, Minuta refreshes model lists for configured providers in the background on startup, when you first choose a profile, after key changes, and hourly outside recordings. If a refresh fails, the last list is still available. You can enter a model ID manually. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
+Each profile remembers its five analysis models independently. You can change them during a call. Minuta refreshes provider lists on startup, when you first choose a profile, after key changes, and hourly outside recordings. With analysis off it checks only the selected cloud transcription provider. If a refresh fails, the last list is still available. You can enter a model ID manually. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
+
+Open an analysis model picker to compare base input and output prices in USD per million tokens. **Refresh** checks model availability and, outside recordings, prices. The transcript setting shows the selected model’s per-channel rate and whether the provider lists it. Minuta keeps supported recording options available even when an account’s model list is incomplete. New speech protocols require app support.
 
 For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_KEY_PERSONAL`, or `ANTHROPIC_API_KEY_PERSONAL`. Replace `_PERSONAL` with `_WORK` for the work profile. Personal Gemini and Claude profiles can also use unsuffixed variables. Removing a stored key leaves environment variables in place.
 
@@ -126,9 +128,11 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 
 **Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history.
 
-Minuta estimates each audio channel separately using the samples sent to the provider. OpenAI skips long silences. Gemini receives silence too. The app’s built-in estimates per minute are USD 0.017 for GPT Live Transcribe, USD 0.0045 for GPT Transcribe and repairs, USD 0.0064 on average for Gemini Transcribe Live, and zero API cost for local Whisper.
+Minuta estimates each channel separately using the samples sent to the provider. OpenAI skips long silences. Gemini receives silence too. The Gemini estimate assumes 25 audio tokens per second and 175 output tokens per minute. Whisper runs locally with zero API cost.
 
-The estimate uses reported usage and the [built-in rate table](../src/pricing.rs). Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded. Post-meeting questions count toward the total but not the hourly average. Pauses are excluded from recorded time.
+With a configured cloud provider, Minuta checks the public [LiteLLM price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) daily outside recordings. This download from GitHub sends no API keys, model selections or meeting data. Minuta saves the last successful list locally and uses built-in estimates for missing entries where available. Rate changes leave saved charges intact.
+
+Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded. Post-meeting questions count toward the total but not the hourly average. Pauses are excluded from recorded time.
 
 ## Updates
 

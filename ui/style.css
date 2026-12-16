@@ -416,6 +416,8 @@ dialog #analysisSettings .modelChoice {
 #catalog .modelOption:hover,#catalog .modelOption:focus-visible { background:var(--field); outline-offset:-2px }
 #catalog .modelOption[aria-pressed=true] { color:var(--accent); background:var(--soft) }
 #catalog .modelOption span { color:var(--accent); font-size:12px; white-space:nowrap }
+#catalog .modelOption small { color:var(--muted); font-weight:400; margin:0 0 0 auto; text-align:right; font-variant-numeric:tabular-nums; flex-shrink:0; max-width:48% }
+#priceStatus { margin:8px 0 0; line-height:1.45 }
 #catalog .manual { border:1px dashed var(--line); margin-top:12px; color:var(--accent) }
 #catalogFilters { display:flex; flex-wrap:wrap; gap:5px; padding:10px 0 3px }
 #catalogFilters button { background:var(--field); color:var(--muted); font-size:12px; padding:7px 10px }

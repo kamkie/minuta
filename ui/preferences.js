@@ -394,6 +394,7 @@ function renderSettings(){
     label.title=label.textContent=name;
   }
   const model=$('stt').value, offline=model==='whisper', ai=isOn('analysis');
+  renderSpeechPrice(model);
   $('geminiTermsLimit').hidden=!model.startsWith('gemini-') || dict.term.length<=1000;
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:localize(' · local'));
@@ -674,13 +675,50 @@ const configured=account=>providers.filter((_,index)=>keys[account]?.[index]);
 const choiceKey=(account,id)=>'model.'+account+'.'+id;
 const hour=60*60*1000;
 let redrawCatalog=()=>{};
+let prices={updated:0,text:{},audio:{}}, priceBusy=false, priceError=false, priceAttempt=0, priceRequest=0;
+const isSpeech=id=>Array.from($('stt').options).some(option=>option.value===id);
+const usdRate=n=>n.toLocaleString(uiLocale,{maximumSignificantDigits:5});
+function priceSource(){
+  return prices.updated?'LiteLLM · '+new Date(prices.updated*1000).toLocaleDateString(uiLocale):localize('Built-in rates');
+}
+function renderSpeechPrice(id){
+  const rate=prices.audio[id], repair=prices.audio['gpt-transcribe'];
+  const account=$('account').value, service=provider(id);
+  const data=configured(account).includes(service)?catalog(account,service):null;
+  const status=data?.time && !data.error && !data.busy?localize(data.speech.includes(id)?'Listed by provider':'Not listed by provider'):'';
+  $('speechPrice').hidden=!rate||id==='whisper';
+  $('speechPrice').textContent=rate?[usdRate(rate.rate)+' '+localize('USD/min per channel'),rate.live?priceSource():localize('Built-in rates'),status].filter(Boolean).join(' · '):'';
+  $('repairPrice').textContent=localize('After recording, OpenAI transcribes flagged clips again.')+(repair?' '+usdRate(repair.rate)+' USD/min':'');
+}
+async function showPrices(){
+  const account=$('account').value, request=++priceRequest;
+  const ids=configured(account).flatMap(service=>catalog(account,service).ids);
+  try{
+    const result=await invoke('model_prices',{ids});
+    if(request!==priceRequest)return;
+    prices=result;
+    renderSpeechPrice($('stt').value);
+    redrawCatalog();
+  }catch{priceError=true;}
+}
+async function syncPrices(force){
+  const account=$('account').value;
+  const cloud=configured(account).length && (isOn('analysis')||$('stt').value!=='whisper');
+  if(!cloud||priceBusy||recording||locked||(!force && Date.now()-priceAttempt<hour))return;
+  priceBusy=true;
+  priceAttempt=Date.now();
+  try{priceError=!await invoke('refresh_prices',{force});}
+  catch{priceError=true;}
+  finally{priceBusy=false;void showPrices();redrawCatalog();}
+}
 function catalog(account,service){
   const key=catalogKey(account,service);
   if(!catalogEntries.has(key)){
     let cached;
     try{cached=JSON.parse(localStorage.getItem(key));}catch{ /* fetch a fresh copy */ }
     const ids=Array.isArray(cached?.ids)?cached.ids.filter(id=>typeof id==='string' && provider(id)===service):[];
-    catalogEntries.set(key,{ids,time:Number(cached?.time)||0,busy:false,error:'',attempt:0});
+    const speech=Array.isArray(cached?.speech)?cached.speech.filter(isSpeech):[];
+    catalogEntries.set(key,{ids,speech,time:Number(cached?.time)||0,busy:false,error:'',attempt:0});
   }
   return catalogEntries.get(key);
 }
@@ -742,7 +780,7 @@ function suggestDefault(){
 }
 async function fetchModels(account,service,force){
   const data=catalog(account,service);
-  if(data.busy || (!force && (data.error || Date.now()-data.attempt<hour)))return;
+  if(data.busy || (!force && Date.now()-data.attempt<hour))return;
   data.busy=true;
   data.attempt=Date.now();
   data.error='';
@@ -750,24 +788,30 @@ async function fetchModels(account,service,force){
   try{
     const ids=await invoke('list_models',{service,account});
     if(catalogEntries.get(key)!==data)return;
-    data.ids=[...new Set(ids)].sort(compareModels);
+    data.speech=ids.filter(isSpeech);
+    data.ids=[...new Set(ids.filter(id=>!isSpeech(id)))].sort(compareModels);
     data.time=Date.now();
-    try{localStorage.setItem(key,JSON.stringify({ids:data.ids,time:data.time}));}catch{ /* keep in-memory results */ }
+    try{localStorage.setItem(key,JSON.stringify({ids:data.ids,speech:data.speech,time:data.time}));}catch{ /* keep in-memory results */ }
   }catch(e){
     data.error=String(e);
   }finally{
     data.busy=false;
     if(account===$('account').value && catalogEntries.get(key)===data){
       suggestDefault();labels();redrawCatalog();
+      if(!catalogBusy())void showPrices();
     }
   }
 }
 function syncCatalog(force=false){
   const account=$('account').value;
-  if(isOn('analysis') && account){
-    for(const service of configured(account))void fetchModels(account,service,force);
+  if(account){
+    for(const service of configured(account)){
+      if(isOn('analysis')||service===provider($('stt').value))void fetchModels(account,service,force);
+    }
     suggestDefault();
   }
+  void showPrices();
+  void syncPrices(force);
   labels();redrawCatalog();
 }
 function bindModelPicker(){
@@ -807,6 +851,8 @@ function bindModelPicker(){
         if(id===query)exact=true;
         const row=button(id,()=>choose(id),'modelOption');
         row.dataset.model=id;
+        const price=prices.text[id];
+        line(row,'small',price?usdRate(price.input)+' / '+usdRate(price.output)+(price.live?'':' · '+localize('built-in')):localize('unpriced'));
         row.setAttribute('aria-pressed',String(field.value===id));
         if(field.value===id){
           const mark=document.createElement('span');mark.textContent='✓';row.append(mark);
@@ -819,7 +865,8 @@ function bindModelPicker(){
     status.classList.toggle('error',errors.length>0);
     status.textContent=!services.length?(profile?localize('Set an API key for this account.'):localize('Choose an API account.')):
       [busy?localize('Loading in the background…'):localize('Models from API · ')+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
-    refresh.disabled=busy||!services.length;
+    $('priceStatus').textContent=[localize('Base USD per 1M tokens · input / output'),priceBusy?localize('Checking prices…'):priceSource(),priceError&&!priceBusy?localize('Refresh failed'):''].filter(Boolean).join(' · ');
+    refresh.disabled=busy||priceBusy||!services.length;
     if(needle==='whisper'){
       line(list,'p',localize('Whisper is for transcription only.'),'empty');
     }else if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
