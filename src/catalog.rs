@@ -18,7 +18,7 @@ type Rates = (f64, f64, f64); // input, cache read and output USD per million
 #[derive(Default, Serialize, Deserialize)]
 struct Catalog {
     updated: i64,
-    text: BTreeMap<String, BTreeMap<u64, Rates>>,
+    text: BTreeMap<String, BTreeMap<u64, Option<Rates>>>,
     audio: BTreeMap<String, f64>,
 }
 static ACTIVE: LazyLock<RwLock<Catalog>> = LazyLock::new(Default::default);
@@ -27,7 +27,7 @@ fn positive(row: &Value, key: &str) -> Option<f64> {
     row.get(key)?.as_f64().filter(|x| *x > 0. && *x < 1.)
 }
 
-fn tiers(row: &Value) -> Option<BTreeMap<u64, Rates>> {
+fn tiers(row: &Value) -> Option<BTreeMap<u64, Option<Rates>>> {
     let mut prices = BTreeMap::new();
     for key in row.as_object()?.keys() {
         let Some(suffix) = key.strip_prefix("input_cost_per_token") else {
@@ -39,21 +39,34 @@ fn tiers(row: &Value) -> Option<BTreeMap<u64, Rates>> {
             .strip_prefix("_above_")
             .and_then(|s| s.strip_suffix("k_tokens"))
         {
-            size.parse::<u64>().ok()?.checked_mul(1000)?
+            let Some(limit) = size
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(1000))
+                .filter(|n| *n > 0)
+            else {
+                continue;
+            };
+            limit
         } else {
             continue;
         };
-        let input = positive(row, key)?;
-        let output = positive(row, &format!("output_cost_per_token{suffix}"))?;
-        let cache = format!("cache_read_input_token_cost{suffix}");
-        let read = if row.get(&cache).is_some() {
-            positive(row, &cache)?
-        } else {
-            input
+        // Keep a gap at an incomplete threshold so a cheaper tier cannot leak into it.
+        let Some((input, output)) =
+            positive(row, key).zip(positive(row, &format!("output_cost_per_token{suffix}")))
+        else {
+            prices.insert(limit, None);
+            continue;
         };
-        prices.insert(limit, (input * 1e6, read * 1e6, output * 1e6));
+        let cache = format!("cache_read_input_token_cost{suffix}");
+        let read = row[&cache]
+            .as_f64()
+            .filter(|x| (0.0..1.0).contains(x))
+            .unwrap_or(input);
+        prices.insert(limit, Some((input * 1e6, read * 1e6, output * 1e6)));
     }
-    prices.contains_key(&0).then_some(prices)
+    prices.get(&0).copied().flatten()?;
+    Some(prices)
 }
 
 impl Catalog {
@@ -110,10 +123,10 @@ impl Catalog {
             && self.updated <= Utc::now().timestamp()
             && !(self.text.is_empty() && self.audio.is_empty())
             && self.text.values().all(|tiers| {
-                tiers.contains_key(&0)
-                    && tiers
-                        .values()
-                        .all(|&(i, c, o)| [i, c, o].into_iter().all(|n| n > 0. && n < 1e6))
+                tiers.get(&0).is_some_and(Option::is_some)
+                    && tiers.values().flatten().all(|&(i, c, o)| {
+                        [i, o].into_iter().all(|n| n > 0. && n < 1e6) && (0.0..1e6).contains(&c)
+                    })
             })
             && self.audio.values().all(|&price| price > 0. && price < 60.)
     }
@@ -134,7 +147,7 @@ impl Catalog {
         {
             return None;
         }
-        Some(price)
+        price
     }
 }
 
@@ -249,6 +262,14 @@ pub fn model_prices(ids: Vec<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_tier_keeps_base_and_free_cache_reads() {
+        let body = json!({"gpt-example":{"litellm_provider":"openai","mode":"chat","input_cost_per_token":0.000002,"output_cost_per_token":0.000008,"cache_read_input_token_cost":0,"input_cost_per_token_above_100k_tokens":0.000004}});
+        let book = Catalog::parse(&body, Utc::now().timestamp()).unwrap();
+        assert_eq!(book.lookup("gpt-example", 100000), Some((2., 0., 8.)));
+        assert_eq!(book.lookup("gpt-example", 100001), None);
+    }
+
     #[test]
     fn normalizes_direct_rates_and_keeps_thresholds() {
         let body = json!({
