@@ -525,6 +525,7 @@ mod tests {
                 .transcript()
                 .contains("[niepotwierdzone] unfinished sentence")
         );
+        crate::diagnostics::flush();
         let log = std::fs::read_to_string(folder.path().join("app.log")).unwrap();
         assert!(log.contains("speech_recovered"));
         assert!(!log.contains("unfinished"));
@@ -622,6 +623,7 @@ mod tests {
         result.unwrap();
         let text = feed.lock().unwrap().transcript();
         println!("{}", text);
+        crate::diagnostics::flush();
         println!(
             "{}",
             std::fs::read_to_string(folder.path().join("app.log")).unwrap()
@@ -797,6 +799,7 @@ mod tests {
             "[00:04] Rozmówcy · Mamy czas.\n[00:04] Rozmówcy · Tak."
         );
         assert!(feed.lock().unwrap().preview().is_empty());
+        crate::diagnostics::flush();
         let log = std::fs::read_to_string(dir.join("app.log")).unwrap();
         assert!(log.contains("speech_stop"));
         assert!(!log.contains("Mamy"));

@@ -4,23 +4,64 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Write},
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{LazyLock, mpsc},
 };
+use tokio::sync::oneshot;
 
-static WRITER: Mutex<()> = Mutex::new(());
+enum Work {
+    Write(PathBuf, Value, oneshot::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
+}
+
+// One bounded queue serializes rotation and writes without blocking either audio lane.
+static WRITER: LazyLock<mpsc::SyncSender<Work>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::sync_channel(256);
+    let _ = std::thread::Builder::new()
+        .name("minuta-log".into())
+        .spawn(move || {
+            for job in rx {
+                match job {
+                    Work::Write(dir, row, ack) => {
+                        let _ = ack.send(append(&dir, row));
+                    }
+                    #[cfg(test)]
+                    Work::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+    tx
+});
+
+fn queue(dir: &Path, event: Value) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+    let row = json!({"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+        "version":env!("CARGO_PKG_VERSION"),"event":event});
+    let (tx, rx) = oneshot::channel();
+    WRITER
+        .try_send(Work::Write(dir.into(), row, tx))
+        .map_err(|_| io::Error::other("Log queue unavailable"))?;
+    Ok(rx)
+}
+
+#[cfg(test)]
+pub fn flush() {
+    let (tx, rx) = mpsc::channel();
+    WRITER.send(Work::Flush(tx)).unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+}
+
 const LIMIT: u64 = 2 * 1024 * 1024;
 
-fn append(dir: &Path, event: Value) -> io::Result<()> {
-    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+fn append(dir: &Path, row: Value) -> io::Result<()> {
     let path = dir.join("app.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() >= LIMIT) {
         // A viewer may temporarily hold the archive open on Windows.
         // Keep appending to the current file and retry rotation on the next event.
         let _ = fs::rename(&path, dir.join("app.log.1"));
     }
-    let row = json!({"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-        "version":env!("CARGO_PKG_VERSION"),"event":event});
     let mut line = serde_json::to_vec(&row)?;
     line.push(b'\n');
     fs::OpenOptions::new()
@@ -31,7 +72,7 @@ fn append(dir: &Path, event: Value) -> io::Result<()> {
 }
 
 pub fn speech(dir: &Path, event: &'static str, source: usize, ms: u64, interim: bool) {
-    let _ = append(
+    let _ = queue(
         dir,
         json!({"kind":event,"source":source,"ms":ms,"interim":interim}),
     );
@@ -49,7 +90,7 @@ pub fn connection(
     } else {
         "speech_disconnected"
     };
-    let _ = append(
+    let _ = queue(
         dir,
         json!({"kind":kind,"source":source,"session_ms":elapsed.as_millis(),"interim":interim}),
     );
@@ -150,7 +191,11 @@ fn metadata(event: &Value) -> Option<Value> {
 pub async fn log_event(app: tauri::State<'_, App>, id: String, event: Value) -> store::Result<()> {
     let dir = store::folder(&app.root, &id)?;
     if let Some(row) = metadata(&event) {
-        append(&dir, row).map_err(|e| e.to_string())?;
+        queue(&dir, row)
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -181,8 +226,13 @@ mod tests {
         assert!(metadata(&json!({"kind":"PRIVATE"})).is_none());
         let file = dir.path().join("app.log");
         fs::File::create(&file).unwrap().set_len(LIMIT).unwrap();
-        append(dir.path(), row.clone()).unwrap();
+        queue(dir.path(), row.clone())
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
         speech(dir.path(), "speech_renew", 1, 2345, true);
+        flush();
         let text = fs::read_to_string(file).unwrap();
         let lines: Vec<Value> = text
             .lines()
