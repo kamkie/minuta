@@ -301,6 +301,7 @@ pub struct Captions {
     pub panel: Vec<crate::teams::Entry>,
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
+    gemini_preview: [Option<(u64, u64)>; 2],
     pub revision: u64,
     write_error: Option<String>,
     pub error: Option<String>,
@@ -678,8 +679,9 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
     })
 }
 
-pub fn partial(feed: &Feed, source: usize, text: &str) {
+pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64) {
     let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = Some((start, end));
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
@@ -691,6 +693,7 @@ pub fn recover_gemini_preview(
     end: u64,
 ) -> bool {
     let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = None;
     let Some(text) = c
         .partial
         .remove(&(source, String::new()))
@@ -734,6 +737,7 @@ pub fn complete_with_language(
     language: Option<&str>,
 ) -> Result<()> {
     let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
     c.insert_language(ms, source, text.trim(), language);
     c.checkpoint(dir);
@@ -1112,12 +1116,15 @@ pub async fn run(
                                 stream(ws, i, &mut packets, &f, &dir, s.clone()).await
                             };
                             let Err(e) = result else { break };
-                            let interim = f
-                                .lock()
-                                .unwrap()
-                                .partial
-                                .keys()
-                                .any(|(source, _)| *source == i);
+                            let (interim, span) = {
+                                let c = f.lock().unwrap();
+                                (
+                                    c.partial.iter().any(|((source, _), line)| {
+                                        *source == i && !line.trim().is_empty()
+                                    }),
+                                    c.gemini_preview[i],
+                                )
+                            };
                             crate::diagnostics::connection(
                                 &dir,
                                 i,
@@ -1125,6 +1132,13 @@ pub async fn run(
                                 started.elapsed(),
                                 interim,
                             );
+                            // Preserve the last preview on any Gemini failure, including
+                            // failed boundary sends. Record the disconnect before consuming it.
+                            if let Some((start, end)) = span
+                                && recover_gemini_preview(&f, &dir, i, start, end)
+                            {
+                                crate::diagnostics::speech(&dir, "speech_recovered", i, end, true);
+                            }
                             {
                                 let mut c = f.lock().unwrap();
                                 c.partial.retain(|(source, _), _| *source != i);

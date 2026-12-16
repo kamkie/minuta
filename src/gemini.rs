@@ -254,14 +254,14 @@ impl Audio {
         // Live transcripts lack timestamp offsets. Anchor each segment to the
         // recording clock at its first hypothesis, excluding recording pauses.
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
-            self.start.get_or_insert(self.latest);
+            let start = *self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
             if self.interim && !self.awaiting_final && self.turn_frames == 0 && self.active {
                 self.turn_frames = 1;
                 self.quiet_frames = 0;
             }
             self.finalized = false;
-            live::partial(feed, source, text);
+            live::gemini_partial(feed, source, text, start, self.latest + 50);
         }
         if let Some(final_text) = content.get("inputTranscription") {
             let ms = self.start.take().unwrap_or(self.latest);
@@ -417,11 +417,6 @@ pub async fn stream(
                 audio.latest,
                 audio.interim,
             );
-            if let Some(start) = audio.start
-                && live::recover_gemini_preview(feed, dir, source, start, audio.latest + 50)
-            {
-                crate::diagnostics::speech(dir, "speech_recovered", source, audio.latest, true);
-            }
             return Err(e);
         }
         if stopped || (rx.is_closed() && rx.is_empty()) {
