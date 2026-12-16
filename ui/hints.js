@@ -22,7 +22,7 @@ function trackHintPreview(text){
   }
 }
 function hintPreviewReady(manual){
-  return !!hintPreview && (manual || (isOn('listenHints') && longPreview && hintPreview!==usedPreview));
+  return !!hintPreview && (manual || (isOn('listenHints') && !quietMoment() && longPreview && hintPreview!==usedPreview));
 }
 function quietMoment(){
   return memory.phase==='waiting'||memory.phase==='tangent'||(memory.phase==='listening'&&!isOn('listenHints'));

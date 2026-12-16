@@ -1582,6 +1582,11 @@ try {
     trackHintPreview('Rozmówcy · We may need another week and a lead.');
     lastStart.hint=null;
     seen.hint=revision;
+    for(const phase of ['waiting','tangent']){
+      memory.phase=phase;
+      if(update('hint') || !$('hint').textContent.includes('terminem pilotażu'))throw Error('Interim cleared a requested hint');
+    }
+    memory.phase='listening';
     await update('hint');
     lastStart.hint=null;
     const repeated=update('hint');
