@@ -690,6 +690,7 @@ function renderSpeechPrice(id){
   $('speechPrice').textContent=rate?[usdRate(rate.rate)+' '+localize('USD/min per channel'),rate.live?priceSource():localize('Built-in rates'),status].filter(Boolean).join(' · '):'';
   $('repairPrice').textContent=localize('After recording, OpenAI transcribes flagged clips again.')+(repair?' '+usdRate(repair.rate)+' USD/min':'');
 }
+let priceReadError=false;
 async function showPrices(){
   const account=$('account').value, request=++priceRequest;
   const ids=configured(account).flatMap(service=>catalog(account,service).ids);
@@ -697,9 +698,14 @@ async function showPrices(){
     const result=await invoke('model_prices',{ids});
     if(request!==priceRequest)return;
     prices=result;
+    priceReadError=false;
     renderSpeechPrice($('stt').value);
     redrawCatalog();
-  }catch{priceError=true;}
+  }catch{
+    if(request!==priceRequest)return;
+    priceReadError=true;
+    redrawCatalog();
+  }
 }
 let deferredPrices=false;
 async function syncPrices(force){
@@ -874,7 +880,7 @@ function bindModelPicker(){
     status.classList.toggle('error',errors.length>0);
     status.textContent=!services.length?(profile?localize('Set an API key for this account.'):localize('Choose an API account.')):
       [busy?localize('Loading in the background…'):localize('Models from API · ')+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
-    $('priceStatus').textContent=[localize('Base USD per 1M tokens · input / output'),priceBusy?localize('Checking prices…'):priceSource(),priceError&&!priceBusy?localize('Refresh failed'):''].filter(Boolean).join(' · ');
+    $('priceStatus').textContent=[localize('Base USD per 1M tokens · input / output'),priceBusy?localize('Checking prices…'):priceSource(),priceError&&!priceBusy?localize('Refresh failed'):'',priceReadError?localize('Could not read prices.'):''].filter(Boolean).join(' · ');
     refresh.disabled=busy||priceBusy||!services.length;
     if(needle==='whisper'){
       line(list,'p',localize('Whisper is for transcription only.'),'empty');

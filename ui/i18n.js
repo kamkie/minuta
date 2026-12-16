@@ -205,6 +205,7 @@ const polishStrings={
   "After recording, OpenAI transcribes flagged clips again.": "Po nagraniu OpenAI ponownie rozpozna podejrzane fragmenty.",
   "Base USD per 1M tokens · input / output": "USD za 1 mln tokenów · wejście / wyjście",
   "Checking prices…": "Sprawdzam ceny…",
+  "Could not read prices.": "Nie można odczytać cen.",
   "Refresh failed": "Odświeżanie nie powiodło się",
   "Built-in rates": "Stawki wbudowane",
   "built-in": "wbudowane",

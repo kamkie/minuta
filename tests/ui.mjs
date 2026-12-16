@@ -62,6 +62,7 @@ try {
         case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
         case 'refresh_prices':return window.deferPrices?null:!window.breakGoogle;
         case 'model_prices':{
+          if(window.failPriceRead)throw Error('Price lookup unavailable');
           const rates={'gpt-6.3-astra':[8,40],'gpt-6-luna':[0.1,0.5],'gpt-5.4-mini':[0.75,4.5],'gpt-6.1-terra':[1,5],
             'claude-opus-5-5':[4,20],'claude-haiku-5-5':[0.1,0.5],'claude-sonnet-5-5':[2,10],
             'gemini-4-carbon':[4,20],'gemini-4-neon':[3,15],'gemini-4-hydrogen':[1.5,7.5]};
@@ -343,6 +344,10 @@ try {
   await page.evaluate(()=>serial(async()=>{}));
   assert(!await page.evaluate(()=>deferredPrices));
   await page.screenshot({path:'target/catalog.png'});
+  await page.evaluate(async()=>{window.failPriceRead=true;await showPrices();});
+  assert.match(await el('priceStatus').textContent(),/Nie można odczytać cen/);
+  await page.evaluate(async()=>{window.failPriceRead=false;await showPrices();});
+  assert.doesNotMatch(await el('priceStatus').textContent(),/Nie można odczytać cen/);
   await el('catalogFilters').getByText('Gemini').click();
   assert.equal(await page.locator('[data-model]').count(),3);
   await el('catalogFilters').getByText('Wszystkie').click();
