@@ -20,7 +20,7 @@ function clearHintDisplay(){
 function syncHintSubjects(){
   const open=new Set(topics.filter(t=>t.status==='open').map(t=>t.id));
   if(!open.has(priority))priority='';
-  suggestions=suggestions.filter(h=>!h.id||open.has(h.id));
+  suggestions=distinctHints(suggestions.filter(h=>!h.id||open.has(h.id)),memory.pins);
   renderHints();
 }
 function renderHints(){
@@ -32,6 +32,7 @@ function renderHints(){
   $('reason').ariaPressed=String(showReason);
   $('reason').textContent=showReason?localize('Hide context'):localize('Why?');
   $('undoHint').hidden=!undoDismiss;
+  $('undoHint').textContent=undoDismiss?.unpin?localize('Undo'):localize('Undo dismiss');
   list.classList.toggle('placeholder',!visible.length);
   if(!visible.length){
     list.textContent=localize('Nothing to add right now.');
@@ -57,8 +58,9 @@ function renderHints(){
       if(showReason)make(words,'span','why',h.why||topic?.detail||localize('Current exchange'));
       const pin=control(row,'icon','',(pinned?localize('Unpin · '):localize('Pin · '))+h.text,()=>{
         if(pinned){
+          if(topic?.status==='open')suggestions=[h,...suggestions];
+          else undoDismiss={hint:h,pinned,index:memory.pins.findIndex(p=>p.text===h.text),unpin:true};
           memory.pins=memory.pins.filter(p=>p.text!==h.text);
-          suggestions=[h,...suggestions];
           syncHintSubjects();saveTopics(false);
           return;
         }
@@ -94,8 +96,8 @@ function bindHints(){
   $('reason').onclick=()=>{showReason=!showReason;renderHints();};
   $('undoHint').onclick=()=>{
     if(!undoDismiss)return;
-    const {hint,index,pinned}=undoDismiss;
-    memory.dismissed=memory.dismissed.filter(d=>d!==hintKey(hint.text));
+    const {hint,index,pinned,unpin}=undoDismiss;
+    if(!unpin)memory.dismissed=memory.dismissed.filter(d=>d!==hintKey(hint.text));
     if(pinned)memory.pins=memory.pins.toSpliced(index,0,hint);
     else suggestions.splice(index,0,hint);
     undoDismiss=null;syncHintSubjects();saveTopics(false);

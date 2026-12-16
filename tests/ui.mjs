@@ -457,6 +457,10 @@ try {
   await page.getByRole('button',{name:'Oznacz jako omówione · Plan wycofania'}).click();
   assert.equal(await page.locator('#hint .idea').count(),3);
   assert((await pinnedRows.textContent()).includes(pinnedText));
+  await pinnedRows.locator('.icon').first().click();
+  assert.equal(await page.locator('#hint .idea').count(),2);
+  await el('undoHint').click();
+  assert((await pinnedRows.textContent()).includes(pinnedText));
   await el('undoTopic').click();
   await page.evaluate(()=>savingTopics);
   assert.equal(savedTopics.topics[0].status,'open');
