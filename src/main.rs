@@ -3,6 +3,7 @@
 #[macro_use]
 mod i18n;
 mod audio;
+mod catalog;
 mod costs;
 mod credentials;
 mod discovery;
@@ -895,6 +896,7 @@ fn main() {
             }
             let root = app.path().app_local_data_dir()?.join("Spotkania");
             fs::create_dir_all(&root)?;
+            catalog::load(&root);
 
             app.manage(App {
                 root,
@@ -946,6 +948,8 @@ fn main() {
             stop,
             accounts,
             notes::list_models,
+            catalog::model_prices,
+            catalog::refresh_prices,
             record_timing,
             assist
         ])

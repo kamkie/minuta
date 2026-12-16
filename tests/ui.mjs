@@ -60,13 +60,27 @@ try {
             rows:[{name:'Jan',time:'09:01',text:'When do we ship?'},{name:'Ewa',time:'09:02',text:'Wdrożenie planujemy na piątek.'}],
             matched:!window.stale && args.phrase==='Wdrożenie planujemy'?'Ewa':null};
         case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
+        case 'refresh_prices':return window.deferPrices?null:!window.breakGoogle;
+        case 'model_prices':{
+          if(window.failPriceRead)throw Error('Price lookup unavailable');
+          const rates={'gpt-6.3-astra':[8,40],'gpt-6-luna':[0.1,0.5],'gpt-5.4-mini':[0.75,4.5],'gpt-6.1-terra':[1,5],
+            'claude-opus-5-5':[4,20],'claude-haiku-5-5':[0.1,0.5],'claude-sonnet-5-5':[2,10],
+            'gemini-4-carbon':[4,20],'gemini-4-neon':[3,15],'gemini-4-hydrogen':[1.5,7.5]};
+          return {
+          updated:1797455196,
+          text:Object.fromEntries(args.ids.filter(id=>rates[id]).map(id=>[id,{
+            input:rates[id][0],output:rates[id][1],live:id!=='claude-opus-5-5'
+          }])),
+          audio:{'gemini-transcribe-live-1':{rate:0.006375,live:true},'gpt-live-transcribe':{rate:0.017,live:true},'gpt-transcribe':{rate:0.0045,live:true}}
+          };
+        }
         case 'list_models':{
           if(args.account==='work')return ['gpt-work-only'];
           if(args.service==='gemini' && window.breakGoogle)throw Error('HTTP 503');
           return {
-            openai:['gpt-6.3-astra','gpt-6-luna','gpt-5.4-mini','gpt-6.2-sol','gpt-6.1-terra'],
+            openai:['gpt-6.3-astra','gpt-6-luna','gpt-5.4-mini','gpt-6.2-sol','gpt-6.1-terra','gpt-live-transcribe'],
             claude:['claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5-5'],
-            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen']
+            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-transcribe-live-1']
           }[args.service];
         }
         case 'rename_meeting':
@@ -241,6 +255,7 @@ try {
   assert.equal(await el('summaryTime').inputValue(),'180');
   assert.equal(await el('finalSummary').getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='refresh_prices'&&!c.args.force).length),1);
   assert(await el('record').isEnabled());
   const checks=()=>page.evaluate(()=>window.calls.filter(c=>c.command==='check_update').length);
   assert.equal(await checks(),1);
@@ -303,6 +318,8 @@ try {
   await el('stt').selectOption('gpt-transcribe');
   assert(await el('delay').isDisabled());
   await el('stt').selectOption('gemini-transcribe-live-1');
+  assert.match(await el('speechPrice').textContent(),/0,006375.*LiteLLM.*Na liście dostawcy/);
+  assert.match(await el('repairPrice').textContent(),/0,0045/);
   const model=id=>page.locator('[data-model="'+id+'"]');
   assert.equal(await el('brain').getAttribute('value'),'gpt-6-luna');
   await el('brain').click();
@@ -312,13 +329,33 @@ try {
   assert.equal(await page.locator('[data-model]').count(),11);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await model('gpt-5.4-mini').getAttribute('aria-pressed'),'true');
+  assert.match(await model('gpt-5.4-mini').innerText(),/0,75 \/ 4,5/);
+  assert.match(await model('claude-opus-5-5').innerText(),/wbudowane/);
+  assert.match(await model('gpt-6.2-sol').innerText(),/brak wyceny/);
+  assert.equal(await model('gpt-live-transcribe').count(),0);
+  assert.match(await el('priceStatus').textContent(),/LiteLLM/);
+  await page.evaluate(async()=>{
+    window.deferPrices=true;
+    await syncPrices(true);
+    window.deferPrices=false;
+  });
+  assert.doesNotMatch(await el('priceStatus').textContent(),/nie powiodło/);
+  assert(await page.evaluate(()=>deferredPrices));
+  await page.evaluate(()=>serial(async()=>{}));
+  assert(!await page.evaluate(()=>deferredPrices));
   await page.screenshot({path:'target/catalog.png'});
+  await page.evaluate(async()=>{window.failPriceRead=true;await showPrices();});
+  assert.match(await el('priceStatus').textContent(),/Nie można odczytać cen/);
+  await page.evaluate(async()=>{window.failPriceRead=false;await showPrices();});
+  assert.doesNotMatch(await el('priceStatus').textContent(),/Nie można odczytać cen/);
   await el('catalogFilters').getByText('Gemini').click();
   assert.equal(await page.locator('[data-model]').count(),3);
   await el('catalogFilters').getByText('Wszystkie').click();
   await page.evaluate(()=>window.breakGoogle=true);
   await el('refreshModels').click();
   await page.getByText(/HTTP 503/).waitFor();
+  assert.match(await el('priceStatus').textContent(),/LiteLLM.*nie powiodło/);
+  assert(await page.evaluate(()=>window.calls.some(c=>c.command==='refresh_prices'&&c.args.force)));
   assert(await model('gemini-4-neon').isVisible());
   await page.evaluate(()=>window.breakGoogle=false);
   await el('modelSearch').fill('haiku');

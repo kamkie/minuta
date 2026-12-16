@@ -262,6 +262,17 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
     let ids = rows
         .iter()
         .filter_map(|row| {
+            let id = row[if google { "name" } else { "id" }]
+                .as_str()?
+                .trim_start_matches("models/");
+            // A transcription adapter can be listed even without generateContent.
+            if matches!(
+                (service, id),
+                ("gemini", "gemini-transcribe-live-1")
+                    | ("openai", "gpt-transcribe" | "gpt-live-transcribe")
+            ) {
+                return Some(id.to_owned());
+            }
             if google
                 && row["supportedGenerationMethods"]
                     .as_array()
@@ -269,9 +280,6 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
             {
                 return None;
             }
-            let id = row[if google { "name" } else { "id" }]
-                .as_str()?
-                .trim_start_matches("models/");
             let supported = match service {
                 "openai" => {
                     id.starts_with("gpt-")
@@ -882,18 +890,24 @@ mod tests {
         let ids = list_models(service.clone(), profile).await.unwrap();
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|id| provider(id) == service));
-        println!("{} analysis models", ids.len());
+        println!("{} models", ids.len());
     }
 
     #[test]
-    fn catalogs_keep_text_models_and_handle_pagination() {
-        let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
+    fn catalogs_keep_supported_text_and_speech_models_and_handle_pagination() {
+        let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-transcribe-live-1","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
         assert_eq!(
             model_page("gemini", &google).unwrap(),
-            (vec!["gemini-4-neon".into()], Some("two".into()))
+            (
+                vec!["gemini-4-neon".into(), "gemini-transcribe-live-1".into()],
+                Some("two".into())
+            )
         );
         let openai = json!({"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-live-transcribe"},{"id":"gpt-image-2"}]});
-        assert_eq!(model_page("openai", &openai).unwrap().0, ["gpt-6.3-astra"]);
+        assert_eq!(
+            model_page("openai", &openai).unwrap().0,
+            ["gpt-6.3-astra", "gpt-live-transcribe"]
+        );
         let claude = json!({"data":[{"id":"claude-opus-5-5"}],"has_more":true,"last_id":"last"});
         assert_eq!(
             model_page("claude", &claude).unwrap().1.as_deref(),

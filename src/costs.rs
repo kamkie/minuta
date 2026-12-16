@@ -22,6 +22,8 @@ pub struct Report {
     #[serde(default)]
     pub repair_ms: u64,
     #[serde(default)]
+    pub repair_usd: Option<f64>,
+    #[serde(default)]
     pub partial_audio: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio_segments: Vec<AudioSegment>,
@@ -107,19 +109,11 @@ impl Report {
     }
 
     pub fn audio(&mut self, ms: [u64; 2]) {
-        // Duration pricing for OpenAI and published blended estimate for
-        // Gemini Transcribe Live (audio input + typical text output), 2026-12-14.
         let current = self.audio_segments.last_mut();
         let model = current
             .as_ref()
             .map_or(self.speech.as_str(), |s| s.model.as_str());
-        let rate = match model {
-            "whisper" => Some(0.0),
-            "gpt-live-transcribe" => Some(0.017),
-            "gpt-transcribe" => Some(0.0045),
-            "gemini-transcribe-live-1" => Some(0.0064),
-            _ => None,
-        };
+        let rate = crate::catalog::audio_rate(model);
         let usd = rate.map(|per_minute| ms.iter().sum::<u64>() as f64 / 60_000.0 * per_minute);
         if let Some(segment) = current {
             segment.ms = ms;
@@ -132,8 +126,10 @@ impl Report {
         }
     }
     pub fn repair(&mut self, ms: u64) {
+        let previous = self.repair_total();
         self.repair_ms += ms;
-        let price = ms as f64 / 60000.0 * 0.0045;
+        let price = ms as f64 / 60000.0 * crate::catalog::repair_rate();
+        self.repair_usd = Some(previous + price);
         if let Some(segment) = self.audio_segments.last_mut() {
             segment.usd = Some(segment.usd.unwrap_or_default() + price);
         }
@@ -141,6 +137,11 @@ impl Report {
             self.partial_audio = true;
         }
         self.audio_usd = Some(self.audio_usd.unwrap_or_default() + price);
+    }
+    fn repair_total(&self) -> f64 {
+        // Earlier reports stored only milliseconds at the original fixed price.
+        self.repair_usd
+            .unwrap_or(self.repair_ms as f64 / 60000.0 * crate::catalog::ORIGINAL_REPAIR)
     }
     pub fn add(&mut self, mode: &str, model: &str, charge: Charge) {
         let index = self
@@ -271,7 +272,7 @@ impl Report {
                 lang,
                 "- Including repair (gpt-transcribe) — {:.6} USD\n",
                 "- W tym korekta (gpt-transcribe) — {:.6} USD\n",
-                self.repair_ms as f64 / 60000.0 * 0.0045
+                self.repair_total()
             )
         };
         localized_format!(
@@ -334,6 +335,20 @@ mod tests {
         assert_eq!(r.tasks[0].calls, 1);
         assert_eq!(r.llm_usd, 0.01);
         assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn repair_total_carries_historical_charges_into_new_repairs() {
+        let mut r = Report::new("gpt-transcribe");
+        r.repair_ms = 60000;
+        assert_eq!(r.repair_total(), 0.0045);
+        r.repair_usd = Some(0.01);
+        r.repair(60000);
+        assert!((r.repair_total() - 0.0145).abs() < 1e-10);
+        assert!(
+            r.markdown(crate::i18n::Language::English)
+                .contains("0.014500 USD")
+        );
     }
 
     #[test]
