@@ -14,7 +14,7 @@ const URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 pub const ORIGINAL_REPAIR: f64 = 0.0045;
 const DAY: i64 = 86400;
-type Rates = (f64, f64, f64); // input, cache read and output USD per million
+type Rates = (f64, Option<f64>, f64); // input, cache read and output USD per million
 #[derive(Default, Serialize, Deserialize)]
 struct Catalog {
     updated: i64,
@@ -62,8 +62,8 @@ fn tiers(row: &Value) -> Option<BTreeMap<u64, Option<Rates>>> {
         let read = row[&cache]
             .as_f64()
             .filter(|x| (0.0..1.0).contains(x))
-            .unwrap_or(input);
-        prices.insert(limit, Some((input * 1e6, read * 1e6, output * 1e6)));
+            .map(|n| n * 1e6);
+        prices.insert(limit, Some((input * 1e6, read, output * 1e6)));
     }
     prices.get(&0).copied().flatten()?;
     Some(prices)
@@ -125,7 +125,8 @@ impl Catalog {
             && self.text.values().all(|tiers| {
                 tiers.get(&0).is_some_and(Option::is_some)
                     && tiers.values().flatten().all(|&(i, c, o)| {
-                        [i, o].into_iter().all(|n| n > 0. && n < 1e6) && (0.0..1e6).contains(&c)
+                        [i, o].into_iter().all(|n| n > 0. && n < 1e6)
+                            && c.is_none_or(|v| (0.0..1e6).contains(&v))
                     })
             })
             && self.audio.values().all(|&price| price > 0. && price < 60.)
@@ -147,7 +148,12 @@ impl Catalog {
         {
             return None;
         }
-        price
+        let (i, c, o) = price?;
+        Some((
+            i,
+            c.or_else(|| pricing::bundled(base, input).map(|p| p.1)),
+            o,
+        ))
     }
 }
 
@@ -156,7 +162,7 @@ pub fn rates(model: &str, input: u64) -> Option<Rates> {
         .read()
         .unwrap()
         .lookup(model, input)
-        .or_else(|| pricing::bundled(model, input))
+        .or_else(|| pricing::bundled(model, input).map(|(i, c, o)| (i, Some(c), o)))
 }
 
 fn bundled_audio(model: &str) -> Option<f64> {
@@ -239,7 +245,10 @@ pub fn model_prices(ids: Vec<String>) -> Value {
     let mut text = BTreeMap::new();
     for id in ids {
         let live = book.lookup(&id, 0);
-        if let Some((i, _, o)) = live.or_else(|| pricing::bundled(&id, 0)) {
+        let display = live
+            .map(|(i, _, o)| (i, o))
+            .or_else(|| pricing::bundled(&id, 0).map(|(i, _, o)| (i, o)));
+        if let Some((i, o)) = display {
             text.insert(id, json!({"input":i,"output":o,"live":live.is_some()}));
         }
     }
@@ -266,7 +275,7 @@ mod tests {
     fn incomplete_tier_keeps_base_and_free_cache_reads() {
         let body = json!({"gpt-example":{"litellm_provider":"openai","mode":"chat","input_cost_per_token":0.000002,"output_cost_per_token":0.000008,"cache_read_input_token_cost":0,"input_cost_per_token_above_100k_tokens":0.000004}});
         let book = Catalog::parse(&body, Utc::now().timestamp()).unwrap();
-        assert_eq!(book.lookup("gpt-example", 100000), Some((2., 0., 8.)));
+        assert_eq!(book.lookup("gpt-example", 100000), Some((2., Some(0.), 8.)));
         assert_eq!(book.lookup("gpt-example", 100001), None);
     }
 
@@ -277,6 +286,7 @@ mod tests {
                 "input_cost_per_token_above_100k_tokens_batches":0.000002,
                 "input_cost_per_token_above_100k_tokens":0.000004,"output_cost_per_token_above_100k_tokens":0.000016,"cache_read_input_token_cost_above_100k_tokens":0.000002},
             "gpt-bad":{"litellm_provider":"openai","mode":"chat","input_cost_per_token":-1,"output_cost_per_token":0.000008},
+            "gpt-6-luna":{"litellm_provider":"openai","mode":"chat","input_cost_per_token":0.000002,"output_cost_per_token":0.000008},
             "gemini/gemini-text":{"litellm_provider":"gemini","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "claude-fast":{"litellm_provider":"anthropic","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "gpt-transcribe":{"litellm_provider":"openai","mode":"audio_transcription","input_cost_per_second":0.0001},
@@ -288,11 +298,15 @@ mod tests {
         assert!(restored.valid());
         assert_eq!(
             restored.lookup("gpt-new-2026-12-01", 100000),
-            Some((2., 1., 8.))
+            Some((2., Some(1.), 8.))
         );
-        assert_eq!(restored.lookup("gpt-new", 100001), Some((4., 2., 16.)));
+        assert_eq!(
+            restored.lookup("gpt-new", 100001),
+            Some((4., Some(2.), 16.))
+        );
         assert_eq!(restored.lookup("gpt-bad", 0), None);
-        assert_eq!(restored.lookup("gemini-text", 0), Some((1., 1., 3.)));
+        assert_eq!(restored.lookup("gemini-text", 0), Some((1., None, 3.)));
+        assert_eq!(restored.lookup("gpt-6-luna", 0), Some((2., Some(0.01), 8.)));
         assert!((restored.audio["gpt-transcribe"] - 0.006).abs() < 1e-10);
         assert!((restored.audio["gemini-transcribe-live-1"] - 0.006375).abs() < 1e-10);
         assert!(Catalog::parse(&json!({}), Utc::now().timestamp()).is_none());

@@ -167,6 +167,7 @@ pub fn price(model: &str, body: &Value) -> Charge {
         return charge;
     }
     if let Some((i, c, o)) = catalog::rates(model, input)
+        && let Some(c) = if cached == 0 { Some(0.) } else { c }
         && let Some(ordinary) = input
             .checked_sub(cached)
             .and_then(|v| v.checked_sub(writes))
