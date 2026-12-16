@@ -231,6 +231,7 @@ async function generateHints(id,version,wait,reword,finishing){
     const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced,reword);
     if(!preview.length)return;
     if(first===null){first=duration();$('hintNow').classList.remove('busy');}
+    if(!undoDismiss?.pinned)undoDismiss=null;
     suggestions=preview;renderHints();
   };
   try{
@@ -241,6 +242,7 @@ async function generateHints(id,version,wait,reword,finishing){
     if(!stale()&&records.valid){
       topics=reviewChanges(memory,topics,extra.topics,records.checks);
       memory.reviews=[];
+      if(!undoDismiss?.pinned)undoDismiss=null;
       suggestions=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword);
       if(!finishing){
         memory.history=[...memory.history,...suggestions.map(h=>({...h,at:elapsed}))].slice(-60);

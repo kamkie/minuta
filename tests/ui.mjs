@@ -950,12 +950,15 @@ try {
   await el('editPrompts').click();
   await el('useQA').click();
   await el('hintTime').selectOption('5');
+  await followUp.locator('.icon').last().click();
+  assert(await el('undoHint').isVisible());
   await page.evaluate(()=>window.repeatQuestion=true);
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
   await page.evaluate(()=>pending.get('hint'));
   assert.doesNotMatch(await el('hint').textContent(),/Can we ship/);
+  assert(await el('undoHint').isHidden());
   assert.match(await el('hint').textContent(),/wycofania zmian/);
   assert.equal(await page.locator('#hint .idea').count(),1);
   await close();
