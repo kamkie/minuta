@@ -27,12 +27,21 @@ function recentQuestions(text){
     return speech.match(/[^.!?]+\?/g)||[];
   }).map(hintKey).filter(Boolean);
 }
-function restoreConversation(value){
+function restoreConversation(value,topics=[]){
   const m=value||{};
   const history=listOf(m.history).filter(x=>typeof x?.text==='string');
   const dismissed=listOf(m.dismissed).filter(x=>typeof x==='string');
-  // Old archives saved only topic IDs. Recover the last wording when available.
-  const pins=listOf(m.pins).map(p=>typeof p==='string'?history.findLast(h=>h.id===p):p)
+  // Old archives saved only topic IDs. Standalone hints got their topic
+  // after entering history, with the first 180 characters as its title.
+  function legacyPin(id){
+    const linked=history.findLast(h=>h.id===id);
+    if(linked)return linked;
+    const title=topics.find(t=>t.id===id)?.title;
+    if(!title)return null;
+    const original=history.findLast(h=>!h.id&&hintKey(textField(h.text,180))===hintKey(title));
+    return original?{...original,id}:{id,kind:'remind',text:title};
+  }
+  const pins=listOf(m.pins).map(p=>typeof p==='string'?legacyPin(p):p)
     .filter(h=>hintKinds.includes(h?.kind)&&textField(h.text))
     .map(h=>readHint(h,h.id));
   return {

@@ -177,4 +177,8 @@ test('pin snapshots round-trip and legacy topic pins recover the last known word
   assert.deepEqual(restoreConversation(JSON.parse(JSON.stringify(state))).pins,[h,second]);
   assert.deepEqual(restoreConversation({pins:['a','missing'],history:[h,second]}).pins,[second]);
   assert.deepEqual(restoreConversation({pins:['a'],history:[h],dismissed:[hintKey(h.text)]}).pins,[]);
+  const standalone={...h,id:'',kind:'reply',text:'Here is the plan. '.repeat(12).trim()};
+  const items=[{id:'a',title:standalone.text.slice(0,180).trim()}];
+  assert.deepEqual(restoreConversation({pins:['a'],history:[standalone]},items).pins,[{...standalone,id:'a'}]);
+  assert.equal(restoreConversation({pins:['a']},items).pins[0].text,items[0].title);
 });

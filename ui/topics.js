@@ -16,7 +16,7 @@ function openTopics(data){
     prepared=null;
   }
   topics=(data.topics||[]).map(t=>t.id?t:{...t,id:crypto.randomUUID()});
-  memory=restoreConversation(data.memory);
+  memory=restoreConversation(data.memory,topics);
   expandedGroups.clear();
   selectedTopic='';
   undoEdit=null;
