@@ -685,6 +685,13 @@ pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
+pub fn gemini_timestamp(c: &Captions, source: usize, mut ms: u64) -> u64 {
+    while c.lines.contains_key(&(ms, source)) {
+        ms += 1;
+    }
+    ms
+}
+
 pub fn recover_gemini_preview(
     feed: &Feed,
     dir: &std::path::Path,
@@ -693,6 +700,7 @@ pub fn recover_gemini_preview(
     end: u64,
 ) -> bool {
     let mut c = feed.lock().unwrap();
+    let start = gemini_timestamp(&c, source, start);
     c.gemini_preview[source] = None;
     let Some(text) = c
         .partial
@@ -702,9 +710,6 @@ pub fn recover_gemini_preview(
         return false;
     };
     let key = (start, source);
-    if c.lines.contains_key(&key) {
-        return false;
-    }
     c.spans.insert(key, (end.max(start + 50), 0));
     c.lines.insert(
         key,

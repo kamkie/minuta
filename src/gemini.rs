@@ -264,7 +264,11 @@ impl Audio {
             live::gemini_partial(feed, source, text, start, self.latest + 50);
         }
         if let Some(final_text) = content.get("inputTranscription") {
-            let ms = self.start.take().unwrap_or(self.latest);
+            let ms = live::gemini_timestamp(
+                &feed.lock().unwrap(),
+                source,
+                self.start.take().unwrap_or(self.latest),
+            );
             // Buffered finals may arrive together while capture is paused.
             // Each source needs distinct millisecond keys in the shared feed.
             self.latest = self.latest.max(ms.saturating_add(1));
@@ -482,6 +486,19 @@ mod tests {
             ms,
             pcm: vec![sample; 1200],
         }
+    }
+
+    #[test]
+    fn recovery_preserves_a_completed_caption_at_the_same_timestamp() {
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        live::complete(&feed, dir.path(), 1, 500, "first").unwrap();
+        live::gemini_partial(&feed, 1, "second", 500, 650);
+        assert!(live::recover_gemini_preview(&feed, dir.path(), 1, 500, 650));
+        let c = feed.lock().unwrap();
+        assert_eq!(c.lines[&(500, 1)], "first");
+        assert_eq!(c.lines[&(501, 1)], "[niepotwierdzone] second");
+        assert!(c.preview().is_empty());
     }
 
     #[test]
