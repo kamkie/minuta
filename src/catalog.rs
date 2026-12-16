@@ -108,16 +108,13 @@ impl Catalog {
     fn valid(&self) -> bool {
         self.updated > 0
             && self.updated <= Utc::now().timestamp()
-            && ["gpt-", "gemini-", "claude-"]
-                .iter()
-                .all(|prefix| self.text.keys().any(|id| id.starts_with(prefix)))
+            && !(self.text.is_empty() && self.audio.is_empty())
             && self.text.values().all(|tiers| {
                 tiers.contains_key(&0)
                     && tiers
                         .values()
                         .all(|&(i, c, o)| [i, c, o].into_iter().all(|n| n > 0. && n < 1e6))
             })
-            && !self.audio.is_empty()
             && self.audio.values().all(|&price| price > 0. && price < 60.)
     }
 
@@ -278,6 +275,10 @@ mod tests {
         assert!((restored.audio["gpt-transcribe"] - 0.006).abs() < 1e-10);
         assert!((restored.audio["gemini-transcribe-live-1"] - 0.006375).abs() < 1e-10);
         assert!(Catalog::parse(&json!({}), Utc::now().timestamp()).is_none());
+        for id in ["gpt-new", "gpt-transcribe"] {
+            let partial = json!({ (id): body[id] });
+            assert!(Catalog::parse(&partial, Utc::now().timestamp()).is_some());
+        }
     }
 
     #[tokio::test]
