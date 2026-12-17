@@ -8,22 +8,28 @@ let analysisMisses=0,retryAnalysisAt=0;
 let urgentHint=false,suggestions=[],showReason=false,undoDismiss=null,priority='',lastAnalysis=0;
 let hintPreview='',previewSince=null,usedPreview='',longPreview=false,emptyHint='';
 let requestedPhase=null;
-let streamed=[],reading=null,heldMs=0;
+let streamed=[],reading=null,heldMs=0,stoppingHints=false;
 const hintTimeNow=()=> (reading?.at??elapsed)-heldMs;
 function pauseHints(){
-  if(reading||!recording||locked||!$('hint').querySelector('.idea'))return;
-  const {promise,resolve}=Promise.withResolvers();
-  reading={at:elapsed,promise,resolve};
+  if(reading||!recording||locked||stoppingHints||!$('hint').querySelector('.idea'))return;
+  reading={at:elapsed,addressed:new Set(),publish:null};
   $('advice').classList.add('reading');
   $('hintNext').textContent=localize('Paused');
 }
 function resumeHints(){
   if(!reading)return;
   heldMs+=Math.max(0,elapsed-reading.at);
-  reading.resolve();
+  const {addressed,publish}=reading;
   reading=null;
   $('advice').classList.remove('reading');
   $('hintNext').textContent='';
+  if(addressed.size)suggestions=suggestions.filter(h=>!addressed.has(h));
+  if(publish)publish();
+  else if(addressed.size)renderHints();
+}
+function stopHints(){
+  stoppingHints=true;
+  resumeHints();
 }
 function tickHints(){
   if(reading)return;
@@ -94,7 +100,9 @@ function hintPlaceholder(){
   return localize('Nothing to add right now.');
 }
 function resetHints(){
+  if(reading)reading.publish=null;
   resumeHints();
+  stoppingHints=false;
   streamed=[];heldMs=0;
   $('hintArchive').close();
   requestedPhase=null;
@@ -106,6 +114,7 @@ function resetHints(){
   $('hintNow').textContent=localize('Get hint');
 }
 function clearHintDisplay(){
+  if(reading)reading.publish=null;
   streamed=[];
   requestedPhase=null;
   if(suggestions.length)logEvent('hint_cleared',{phase:memory.phase,shown:suggestions.length});
@@ -292,7 +301,7 @@ async function analyzeTurns(id,version,turns,wait){
     const extra=sharedContext();
     extra.first_new=batch.firstNew;
     extra.turns=batch.turns;
-    const standalone=suggestions.filter(h=>!h.id);
+    const standalone=suggestions.filter(h=>!h.id&&!reading?.addressed.has(h));
     extra.active_hints=standalone.map(({text,intent},index)=>({index,text,intent}));
     extra.requirements=requirementsFor('',batch.turns.map(t=>t.text).join(' '));
     const model=$('memoryModel').value,start=performance.now();
@@ -313,14 +322,14 @@ async function analyzeTurns(id,version,turns,wait){
     }
     analysisMisses=retryAnalysisAt=0;
     const addressed=addressedHints(standalone,batch,result.addressed);
-    if(addressed.size && reading)await reading.promise;
-    if(active!==id||goalRevision!==version)return;
     const merged=mergeAnalysis(memory,topics,extra.topics,batch,result,extra.goal);
     topics=merged.topics;
     memory=merged.memory;
     logEvent('analysis_finished',{phase:memory.phase,duration_ms:ms,changes:result.changes.length,topics:topics.length,reviews:memory.reviews.length},id);
     if(memory.phase!==requestedPhase)requestedPhase=null;
-    if(addressed.size){
+    if(reading){
+      for(const h of addressed)reading.addressed.add(h);
+    }else if(addressed.size){
       suggestions=suggestions.filter(h=>!addressed.has(h));
       renderHints();
     }
@@ -366,8 +375,11 @@ async function generateHints(id,version,wait,reword,finishing){
   await analyzeNewTurns(wait);
   if(stale())return;
   const manual=wait===null&&!finishing;
-  if(!manual&&!finishing&&reading)await reading.promise;
-  if(stale()||(!finishing&&!recording))return;
+  if(!finishing&&(stoppingHints||!recording))return;
+  if(!manual&&!finishing&&reading){
+    seen.hint=-1;
+    return;
+  }
   const requested=manual&&!priority;
   const listening=!finishing&&!priority&&isOn('listenHints')&&
     (memory.phase==='listening'||hintPreviewReady(false));
@@ -418,35 +430,42 @@ async function generateHints(id,version,wait,reword,finishing){
     finished=true;
     const total=duration(),records=hintRecords(reply.text);
     const sample=recordSample(id,'hint',model,wait,first??total,total);
-    if(reading)await reading.promise;
     if(!stale()&&records.valid){
       topics=reviewChanges(memory,topics,extra.topics,records.checks);
       memory.reviews=[];
-      if(!undoDismiss?.pinned)undoDismiss=null;
-      const counts={};
-      const fresh=finishing||keepManual||!recording?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts,refresh:true});
-      let shown=0;
-      if(!keepManual&&!finishing&&recording){
-        const merged=mergeHints(suggestions,prior,fresh,hintTimeNow());
-        suggestions=merged.next;
-        shown=merged.shown;
-        if(merged.added.length)addHistory(merged.added);
-        requestedPhase=requested&&suggestions.length?memory.phase:null;
-      }
-      streamed=[];
-      const kind=finishing||shown?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
-      logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown,pinned:memory.pins.length,duration_ms:total},id);
-      emptyHint=kind==='hint_filtered'&&!quiet?localize('No new suggestions after checking earlier hints and topics.'):'';
       lastTotal.hint=total;
-      syncHintSubjects();
-      saveTopics();
+      // Only presentation waits for the reader. Complete the request and
+      // save topic evidence immediately so later turns can still be analyzed.
+      const publish=()=>{
+        if(stale())return;
+        if(!undoDismiss?.pinned)undoDismiss=null;
+        const counts={};
+        let shown=0;
+        if(!keepManual&&!finishing&&recording&&!stoppingHints){
+          const fresh=rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts,refresh:true});
+          const merged=mergeHints(suggestions,prior,fresh,hintTimeNow());
+          suggestions=merged.next;
+          shown=merged.shown;
+          if(merged.added.length)addHistory(merged.added);
+          requestedPhase=requested&&suggestions.length?memory.phase:null;
+        }
+        streamed=[];
+        const kind=finishing||shown?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
+        logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown,pinned:memory.pins.length,duration_ms:total},id);
+        emptyHint=kind==='hint_filtered'&&!quiet?localize('No new suggestions after checking earlier hints and topics.'):'';
+        syncHintSubjects();
+        saveTopics();
+      };
+      if(reading&&!finishing){
+        reading.publish=publish;
+        saveTopics();
+      }else publish();
     }else logEvent(stale()?'hint_stale':'hint_invalid',{duration_ms:total},id);
     await sample;
     if(!records.valid)throw Error(localize('Could not read hints.'));
     failed.delete('hint');
   }catch(e){
     if(!finished)logEvent('hint_failed',{duration_ms:duration()},id);
-    if(reading)await reading.promise;
     if(!stale()&&first!==null){
       streamed=[];
       syncHintSubjects();
@@ -456,6 +475,7 @@ async function generateHints(id,version,wait,reword,finishing){
 }
 function requestHints(wait,finishing=false){
   if(pending.has('hint'))return pending.get('hint');
+  if(wait===null)resumeHints();
   const id=active,version=goalRevision;
   started.hint=performance.now();
   $('hintNow').classList.add('busy');

@@ -1745,6 +1745,7 @@ try {
   await page.waitForFunction(()=>!!reading);
   await page.evaluate(()=>{window.releaseBatch();elapsed+=160000;tickHints();});
   await page.waitForFunction(()=>window.batchReady);
+  await page.waitForFunction(()=>!pending.has('hint'));
   assert.match(await el('hint').textContent(),/Ustalmy/);
   assert.doesNotMatch(await el('hint').textContent(),/Ewa|przegląd/);
   assert.deepEqual(await timers(),['228 s','58 s']);
@@ -1771,15 +1772,17 @@ try {
     lastStart.hint=null;
     return !!reading&&!update('hint');
   }));
-  await page.mouse.move(15,15);
   await page.evaluate(async()=>{
-    elapsed+=37000;
-    tickHints();
     window.addressed=[{index:0,turn:2,quote:'Ewa leads the tests'}];
     transcript+='\n[00:30] Rozmówcy · Ewa leads the tests.';
     revision++;
     await analyzeNewTurns(0);
+    if(memory.cursor.length!==3||!reading)throw Error('Hover blocked conversation analysis');
   });
+  assert.match(await el('hint').textContent(),/Ewa/);
+  await page.mouse.move(15,15);
+  assert.doesNotMatch(await el('hint').textContent(),/Ewa/);
+  await page.evaluate(()=>{elapsed+=37000;tickHints();});
   assert.deepEqual(await timers(),['61 s']);
   assert.match(await el('hint').textContent(),/przegląd/);
   await el('hintHistory').click();

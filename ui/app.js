@@ -615,7 +615,7 @@ action('pause',()=>serial(async()=>{
 }));
 action('stop',()=>serial(async()=>{
   clearInterval(interval);
-  resumeHints();
+  stopHints();
   clearSources();
   clearPhoto();
   if($('qaPanel').open)closePanel($('qaPanel'));
