@@ -401,14 +401,15 @@ fn profile_startup() {
     for _ in 0..3 {
         let start = Instant::now();
         let _ = account_status();
-        let accounts = start.elapsed();
+        let lookup_time = start.elapsed();
+        let start = Instant::now();
         let devices = audio::devices().len();
-        let audio = start.elapsed();
+        let device_time = start.elapsed();
+        let start = Instant::now();
         let meetings = store::list(&root).unwrap().len();
-        let history = start.elapsed() - audio;
+        let list_time = start.elapsed();
         println!(
-            "accounts {accounts:?}, devices ({devices}) {:?}, history ({meetings}) {history:?}",
-            audio - accounts
+            "accounts {lookup_time:?}, devices ({devices}) {device_time:?}, history ({meetings}) {list_time:?}"
         );
     }
 }
