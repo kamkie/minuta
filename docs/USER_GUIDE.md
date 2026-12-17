@@ -87,7 +87,7 @@ Choose a fast **Conversation analysis** model in **Models and account**. It read
 
 The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
 
-Each unpinned hint has a progress bar and seconds remaining. **Hover over the hints** to pause automatic refresh and the timers while you read. Move away to see pending changes. Recording continues. The refresh frequency controls when Minuta checks for suggestions. A check can update one hint in place and add another alongside it. An empty response leaves current hints in place.
+Hints appear one below another at every panel width. Each unpinned hint has a progress bar and seconds remaining. **Hover over the hints** to pause automatic refresh and the timers while you read. Move away to see pending changes. Recording continues. The refresh frequency controls when Minuta checks for suggestions. A check can update one hint in place and add another to the list. An empty response leaves current hints in place.
 
 The hint model chooses the lifetime by importance. Low priority gets 60–119 seconds, normal gets 120–179 seconds and high gets 180–600 seconds. The default is two minutes. Hints can disappear sooner when their topic closes or the conversation addresses them. The conversation analysis model checks standalone suggestions against new transcript evidence.
 

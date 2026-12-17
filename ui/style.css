@@ -807,12 +807,6 @@ html[lang=en] #hint .idea .say { grid-template-columns:78px minmax(0,1fr) }
 #pastHints article div { margin:0 }
 #pastHints small { margin:0 0 4px; font-size:12px; font-weight:600; color:var(--accent); font-variant-numeric:tabular-nums }
 #pastHints p { margin:5px 0 0; font-size:13px; color:var(--muted) }
-@container (min-width:460px){
-  #hint:has(.idea + .idea) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 18px; align-content:start }
-  #hint .idea:has([aria-pressed=true]),#hint .idea:last-child:nth-child(odd of .idea:not(:has([aria-pressed=true]))) { grid-column:1/-1 }
-  #hint .idea:first-child:not(:has([aria-pressed=true])) + .idea { border-top:0 }
-  html[lang] #hint .idea .say { grid-template-columns:minmax(0,1fr); gap:3px }
-}
 
 #topicsPanel #topicList .empty { color:var(--muted) }
 #topicsPanel #refs summary span { color:var(--muted) }

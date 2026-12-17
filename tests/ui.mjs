@@ -1769,8 +1769,10 @@ try {
   });
   if(await el('qaPanel').isVisible())await el('historyQA').click();
   await page.setViewportSize({width:1320,height:940});
-  const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>row.getBoundingClientRect().x));
-  assert(cards[1]>cards[0]);
+  const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>row.getBoundingClientRect().toJSON()));
+  assert.equal(cards.length,3);
+  assert(cards[0].width>460);
+  assert(cards.every((card,i)=>card.x===cards[0].x && (!i || card.top>=cards[i-1].bottom)));
   await page.screenshot({path:'target/hint-timers.png'});
   await page.locator('#hint .idea').last().hover();
   assert(await page.evaluate(()=>{
