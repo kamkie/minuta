@@ -40,7 +40,8 @@ def identify(samples):
     if centers:
         scores = np.dot(centers, vector)
         best = int(scores.argmax())
-        if scores[best] >= 0.48:
+        # A lower cosine cutoff reduces duplicate identities on short replies.
+        if scores[best] >= 0.44:
             if len(scores) > 1 and scores[best] - np.partition(scores, -2)[-2] < 0.06:
                 return 0
             mean = centers[best] * 0.8 + vector * 0.2
