@@ -61,6 +61,7 @@ The Rust suite includes local WebSocket servers, a synthetic Win32 panel for Tea
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |
+| `./tests/voices.ps1 -HomeDir ./dist` | Replays alternating UK and US English SAPI voices at real speed through Whisper and local speaker detection. Prepare both runtimes in the same folder using `./whisper.ps1` and `./pyannote.ps1`. See [local speaker detection](docs/USER_GUIDE.md#local-speaker-detection-experimental). |
 | `cargo test --locked --release updates::tests::public_release -- --ignored --nocapture` | Downloads the latest public GitHub EXE and checks its metadata and SHA-256 without installing it. |
 
 Other ignored tests have their own prerequisites, including provider credentials or a local meeting archive. Check the individual test before running it.

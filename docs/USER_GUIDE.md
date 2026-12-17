@@ -36,6 +36,16 @@ For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_K
 
 Whisper returns text after each phrase. Mixed-language speech can be harder to recognize. You can combine local transcription with cloud analysis if you want to send text to a model.
 
+### Local speaker detection (experimental)
+
+In **Models and account**, **Local speaker detection · pyannote** gives different voices in computer audio tentative labels such as **Speaker 1 (?)**. Select a computer output in **Audio**. The microphone stays **Me**. Detection starts with the first computer audio and runs alongside OpenAI, Gemini or Whisper. The live transcript header shows the number of voices detected. Click a speaker label to correct that turn. Manual names, one-on-one assignments and Teams matches take priority.
+
+The local worker checks a rolling ten seconds of audio every two seconds, with one second of extra context. Labels can arrive after the text. A transcript turn gets one label at most. Brief responses, overlap or multiple speakers in one turn may remain **Others**. A voice can get a different number later. Resuming starts fresh voice matching.
+
+For setup, install Python 3.12 x64 with the Windows Python launcher. From the source folder in PowerShell 7, run `./pyannote.ps1 -Destination 'D:\Apps\Minuta\pyannote'`, using the actual folder beside your EXE. Restart Minuta. The switch starts on when the runtime is present. If detection fails, transcription continues and the header reports **pyannote unavailable**.
+
+The [pyannote segmentation model](https://huggingface.co/pyannote/segmentation-3.0) and WeSpeaker voice comparisons run on the CPU using local ONNX models from [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/c-api/html/speaker_diarization.html). Voice comparisons stay in memory for the recording. The labels become part of the transcript, including text sent to your selected analysis models. Your existing transcription and audio storage settings still apply.
+
 ### Audio and languages
 
 In **Audio**, pick one or more microphones and outputs, then choose **Apply**. Minuta mixes the microphones into **Me** and the outputs into **Others**. Selecting the default device and the same device by name captures it once. You can switch devices during a call. Headphones help prevent echo.

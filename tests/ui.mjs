@@ -59,7 +59,7 @@ try {
           return {status:window.stale?'stale':'active',windows:1,read_ms:300,age_ms:window.stale?16000:300,
             rows:[{name:'Jan',time:'09:01',text:'When do we ship?'},{name:'Ewa',time:'09:02',text:'Wdrożenie planujemy na piątek.'}],
             matched:!window.stale && args.phrase==='Wdrożenie planujemy'?'Ewa':null};
-        case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true};
+        case 'accounts':return {personal:['Windows','ENV','Windows'],work:['ENV','',''],whisper:true,voices:window.nativeLanguage==='pl'};
         case 'refresh_prices':return window.deferPrices?null:!window.breakGoogle;
         case 'model_prices':{
           if(window.failPriceRead)throw Error('Price lookup unavailable');
@@ -102,7 +102,11 @@ try {
           if(transcript.split('\n')[args.index]!==args.expected)throw Error('wrong turn');
           transcript=transcript.replace(/^\[00:02\] .*? · /,'[00:02] '+args.name+' · ');
           return args.live?null:transcript;
-        case 'meter':if(window.resumed)return {costs,speaker:'',revision:0,text:null,preview:'',levels:[0,0],ms:17500};
+        case 'meter':
+          if(window.voiceDemo)return {costs,voices:window.voiceDemo,voiceCount:2,voiceRevision:1,revision:args.revision,
+            text:args.voiceRevision===1?null:'[00:02] Mówca 1 (?) · Kiedy zaczynamy testy?\n[00:06] Mówca 2 (?) · W piątek.\n[00:09] Ja · Dziękuję.',
+            preview:'',levels:[0.1,0.2],ms:12500};
+          if(window.resumed)return {costs,speaker:'',revision:0,text:null,preview:'',levels:[0,0],ms:17500};
           return {costs,speaker:'Ewa',revision:window.advance?3:2,text:args.revision===(window.advance?3:2)?null:transcript,preview:'Rozmówcy · What about rollback…',levels:[0.1,0.2],ms:window.audioTime??12500,
           suggestions:args.revision?null:[{kind:'language',value:'de',confident:true},{kind:'term',value:'Kubernetes',confident:true},{kind:'term',value:'GUI',confident:false},{kind:'term',value:'GitOps',confident:false}]};
         case 'record_timing':{
@@ -223,6 +227,8 @@ try {
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await el('record').innerText(),'Start recording');
+  assert(await el('voices').isDisabled());
+  assert.equal(await page.evaluate(()=>settings().voices),false);
   assert.deepEqual(await page.evaluate(()=>['Ja','Me','Rozmówcy','Others'].map(speakerLabel)),['Me','Me (remote)','Others','Others (remote)']);
   assert.equal(await el('toolAudio').getAttribute('aria-label'),'Audio');
   assert.match(await el('finalPrompt').inputValue(),/in English/);
@@ -323,6 +329,10 @@ try {
   await el('account').selectOption('');
   assert(await el('record').isDisabled());
   await el('account').selectOption('personal');
+  assert.equal(await el('voices').getAttribute('aria-pressed'),'true');
+  await el('voices').click();
+  assert.equal(await page.evaluate(()=>settings().voices),false);
+  await el('voices').click();
   assert.equal(await el('stt').locator('option').count(),5);
   assert.equal(await el('stt').locator('optgroup').first().getAttribute('label'),'Polecane');
   await el('browseModels').click();
@@ -1019,6 +1029,7 @@ try {
   assert.equal(params.settings.account,'personal');
   assert.equal(params.settings.polish_context,true);
   assert.equal(params.settings.adaptive,true);
+  assert.equal(params.settings.voices,true);
   assert(calls.some(c=>c.command==='vocabulary' && c.args.polishContext===true));
   assert.deepEqual(params.settings.languages,['pl','en','fr']);
   assert.deepEqual(params.settings.keywords,['GitLab','Argo CD']);
@@ -1606,6 +1617,23 @@ try {
   // Replay a long, remote-only presentation. Interim captions stay out of topic evidence.
   await page.evaluate(()=>clearInterval(interval));
   await page.waitForFunction(()=>!polling);
+  const voiceDemo=await page.evaluate(async()=>{
+    const before=revision;
+    window.voiceDemo='ready';
+    await poll();
+    return {before,revision,voiceRevision};
+  });
+  assert.equal(voiceDemo.before,voiceDemo.revision);
+  assert.equal(voiceDemo.voiceRevision,1);
+  assert.match(await el('speaker').innerText(),/pyannote · 2/);
+  assert.match(await el('captions').innerText(),/Mówca 2/);
+  await tool('models').click();
+  assert(await el('voices').isDisabled());
+  await el('voices').evaluate(el=>el.scrollIntoView({block:'center'}));
+  await page.screenshot({path:'target/voices.png'});
+  await close();
+  await page.evaluate(async()=>{window.voiceDemo='failed';await poll();window.voiceDemo='';});
+  assert.match(await el('speaker').innerText(),/niedostępne/);
   await page.evaluate(async()=>{
     window.lecture='Co z terminem pilotażu?';
     memory=restoreConversation();

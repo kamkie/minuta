@@ -60,6 +60,7 @@ function controls() {
   document.body.classList.toggle('running',recording);
   syncMeetings();
   for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && !supportsDelay($('stt').value));
+  $('voices').disabled=recording||locked||!keys.voices;
   for(const id of [...modelIds,'finalSummary'])$(id).disabled=locked;
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','quality','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
@@ -259,12 +260,12 @@ async function fresh() {
   await refresh();
 }
 
-let revision=0, transcript='', summary='', lastError='', lastQA='';
+let revision=0, voiceRevision=0, transcript='', summary='', lastError='', lastQA='';
 const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString(uiLocale,{maximumFractionDigits:2})+' s';
-const preferences=['autoRepair','account','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','listenHints','showMetrics'];
+const preferences=['autoRepair','account','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','voices','langMode','termMode','useQA','listenHints','showMetrics'];
 
 let logWarning=false, meterFailed=false;
 function logEvent(kind,details={},id=active){
@@ -280,7 +281,7 @@ function logEvent(kind,details={},id=active){
 const speechKeywords=()=>$('stt').value.startsWith('gemini-')?dict.term.slice(0,1000):dict.term;
 function settings() {
   return {account:$('account').value, model:$('stt').value, delay:$('delay').value,
-    adaptive:isOn('adaptive'),polish_context:isOn('polishContext'),
+    adaptive:isOn('adaptive'),polish_context:isOn('polishContext'),voices:!!keys.voices&&isOn('voices'),
     keywords:speechKeywords(),languages:dict.language, context:$('context').value};
 }
 function labels(){
@@ -297,6 +298,10 @@ async function initialize(){
   await invoke('set_ui_language',{language:uiLanguageCode});
   $('answer').dataset.empty=localize('What would you like to ask? You can also paste a screenshot.');
   keys=await invoke('accounts');
+  $('voices').ariaPressed=String(!!keys.voices);
+  $('voicesHelp').textContent=localize(keys.voices?
+    'Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority.':
+    'Run pyannote.ps1 to install speaker detection, then restart Minuta.');
   $('askPrompt').defaultValue=$('askEditor').defaultValue;
   if(localStorage.getItem('finalSummary')===null){
     const oldTime=localStorage.getItem('summaryTime');
@@ -304,6 +309,7 @@ async function initialize(){
     if(oldTime==='45')localStorage.removeItem('summaryTime');
   }
   for(const id of preferences){
+    if(id==='voices'&&!keys.voices)continue;
     if(id==='hintPrompt' && localStorage.getItem(id)==='Podpowiedz w jednym zdaniu, co teraz powiedzieć lub o co zapytać.'){
       localStorage.removeItem(id);
     }
@@ -470,7 +476,7 @@ async function poll(){
   if (polling || locked || !recording) return;
   polling=true;
   try {
-    const info=await invoke('meter',{revision});
+    const info=await invoke('meter',{revision,voiceRevision});
     if(!info || !recording || locked) return;
     meterFailed=false;
     const time=clock(info.ms);
@@ -481,20 +487,27 @@ async function poll(){
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
     if(info.error && info.error!==lastError) {lastError=info.error;logEvent('speech_warning');warn(info.error);}
-    const speaker=info.speaker?'Teams · '+info.speaker:(isOn('teams')?localize('Me / Others'):'');
+    const detection=info.voices==='failed'?localize('pyannote unavailable'):
+      info.voices==='starting'?localize('Starting pyannote…'):
+      info.voices==='ready'?'pyannote · '+(info.voiceCount||0):'';
+    const speaker=[detection,info.speaker?'Teams · '+info.speaker:''].filter(Boolean).join(' / ')||
+      (isOn('teams')?localize('Me / Others'):'');
     if($('speaker').textContent!==speaker){
       $('speaker').textContent=speaker;
-      $('speaker').title=info.speaker?localize('Last speaker visible in the Teams panel'):localize('No active Teams transcript panel');
+      $('speaker').title=detection?speaker:info.speaker?localize('Last speaker visible in the Teams panel'):localize('No active Teams transcript panel');
     }
     if(info.suggestions)discover(info.suggestions);
     const scroll=$('scroll');
     const follow=nearEnd(scroll);
     if(info.text!==null){
-      for(const mode of ['hint','summary'])waitingSince[mode]??=elapsed;
-      revision=info.revision;
-      logEvent('transcript',{turns:info.text?info.text.trimEnd().split('\n').length:0});
-      const last=info.text.trimEnd().split('\n').at(-1);
-      if(info.text!==transcript && /[?？]$/.test(last) && !last.includes('] Ja · '))urgentHint=true;
+      voiceRevision=info.voiceRevision||0;
+      if(revision!==info.revision){
+        for(const mode of ['hint','summary'])waitingSince[mode]??=elapsed;
+        revision=info.revision;
+        logEvent('transcript',{turns:info.text?info.text.trimEnd().split('\n').length:0});
+        const last=info.text.trimEnd().split('\n').at(-1);
+        if(info.text!==transcript && /[?？]$/.test(last) && !last.includes('] Ja · '))urgentHint=true;
+      }
       transcript=info.text;
       renderTranscript($('captions'),transcript);
       if(selectedTopic)highlightEvidence();
@@ -533,7 +546,7 @@ async function startMeeting(resume=null){
     active=await invoke('start',{title:old?.title||$('title').value,settings:config,resume,
       pair:isOn('pair')?$('pairName').value.trim():null,teams:isOn('teams'),ids:selected});
   } finally {$('record').replaceChildren(document.createElement('i'),localize('Start recording'));}
-  recording=true; paused=false; revision=0;
+  recording=true; paused=false; revision=voiceRevision=0;
   if(!old && (topics.length || meetingGoal()))await saveTopics();
   showDuringRecording=false;
   $('liveName').textContent=old?.title||$('title').value.trim()||localize('New meeting');

@@ -1,0 +1,414 @@
+//! Optional local speaker labels for the computer channel. The worker receives
+//! PCM and recording-clock timestamps, independently of transcription.
+use crate::{audio::Packet, live::Feed};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+
+fn runtime() -> Option<PathBuf> {
+    let path = crate::runtime_dir("pyannote")?;
+    ["env/Scripts/python.exe", "model.onnx", "embedding.onnx"]
+        .iter()
+        .all(|file| path.join(file).is_file())
+        .then_some(path)
+}
+
+pub fn installed() -> bool {
+    runtime().is_some()
+}
+
+// Ordered non-overlapping intervals. ID zero represents overlap or uncertainty.
+type Span = (u64, u64, usize);
+
+#[derive(Default)]
+pub struct Timeline {
+    pub status: Option<&'static str>,
+    pub revision: u64,
+    pub count: usize,
+    offset: u64,
+    through: u64,
+    spans: Vec<Span>,
+}
+
+impl Timeline {
+    pub fn last_number(&self) -> u64 {
+        self.offset + self.count as u64
+    }
+
+    pub fn resume(prefix: &str) -> Self {
+        // A new worker has fresh centroids. Avoid reusing previous labels.
+        let offset = prefix
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("] ")?;
+                let (speaker, _) = rest.split_once(" · ")?;
+                let name = speaker.strip_suffix(" (?)")?;
+                name.strip_prefix("Speaker ")
+                    .or_else(|| name.strip_prefix("Mówca "))?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or_default();
+        Self {
+            offset: offset.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn label(&self, start: u64, end: u64) -> Option<String> {
+        if end > self.through || end <= start {
+            return None;
+        }
+        let first = self.spans.partition_point(|&(_, b, _)| b <= start);
+        let mut totals = [0_u64; 65];
+        for &(a, b, id) in self.spans[first..].iter().take_while(|&&(a, _, _)| a < end) {
+            totals[id] += b.min(end) - a.max(start);
+        }
+        let voiced = totals.iter().sum::<u64>();
+        let (id, &best) = totals.iter().enumerate().skip(1).max_by_key(|(_, n)| *n)?;
+        // One label per transcription turn. Keep mixed or short turns generic.
+        if best < 550 || best * 10 < voiced * 7 {
+            return None;
+        }
+        Some(format!(
+            "{} {} (?)",
+            crate::i18n::tr("Speaker", "Mówca"),
+            self.offset + id as u64
+        ))
+    }
+
+    fn extend(&mut self, through: u64, spans: Vec<Span>) -> io::Result<()> {
+        let mut last = self.through;
+        if through <= last {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for &(start, end, id) in &spans {
+            if start < last || end <= start || end > through || id > 64 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            last = end;
+        }
+        for span in spans {
+            self.count = self.count.max(span.2);
+            self.spans.push(span);
+        }
+        self.through = through;
+        Ok(())
+    }
+}
+
+fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
+    let mut c = feed.lock().unwrap();
+    let prior = c.voices.through;
+    c.voices.extend(through, spans)?;
+    // A provider can finish before or after diarization. Late captions look
+    // up their own interval during normal rendering. Refresh earlier ones now.
+    if c.lines.keys().any(|&(ms, src)| {
+        src == 1
+            && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
+                end > prior
+                    && end <= through
+                    && c.remote_name(ms).is_none()
+                    && c.voices.label(ms, end).is_some()
+            })
+    }) {
+        c.voices.revision += 1;
+        c.checkpoint(dir);
+    }
+    Ok(())
+}
+
+pub struct Worker {
+    tx: mpsc::Sender<(u64, Vec<i16>)>,
+    task: JoinSet<io::Result<()>>,
+}
+
+impl Worker {
+    pub fn start(feed: &Feed, dir: &Path) -> Self {
+        let (tx, rx) = mpsc::channel(160);
+        let mut task = JoinSet::new();
+        feed.lock().unwrap().voices.status = Some("starting");
+        let (feed, dir) = (feed.clone(), dir.to_owned());
+        task.spawn(async move {
+            let result = run(runtime(), rx, &feed, &dir).await;
+            if let Err(error) = &result {
+                failed(&feed, &dir, error.kind());
+            }
+            result
+        });
+        Self { tx, task }
+    }
+
+    pub fn offer(&self, p: &Packet) {
+        if p.source == 1 && !self.tx.is_closed() {
+            // If inference falls behind, skip these frames only in the worker.
+            // Absolute timestamps reset its window at the next discontinuity.
+            let _ = self.tx.try_send((p.ms, p.pcm.clone()));
+        }
+    }
+
+    pub async fn finish(mut self, feed: &Feed, dir: &Path) {
+        drop(self.tx);
+        // Drain concurrently with transcription. Include the eight seconds
+        // of queued audio and allow extra time for the final model pass.
+        match timeout(Duration::from_secs(12), self.task.join_next()).await {
+            Ok(Some(Ok(_))) => (),
+            Err(_) => {
+                self.task.shutdown().await;
+                crate::diagnostics::speech(
+                    dir,
+                    "voices_incomplete",
+                    1,
+                    feed.lock().unwrap().voices.through,
+                    false,
+                );
+            }
+            _ => failed(feed, dir, io::ErrorKind::Other),
+        }
+    }
+}
+
+fn failed(feed: &Feed, dir: &Path, kind: io::ErrorKind) {
+    let mut c = feed.lock().unwrap();
+    let event = match kind {
+        io::ErrorKind::NotFound => "voices_runtime_missing",
+        io::ErrorKind::TimedOut => "voices_start_timeout",
+        io::ErrorKind::Unsupported => "voices_import_failed",
+        io::ErrorKind::InvalidInput => "voices_model_failed",
+        _ if c.voices.status == Some("ready") => "voices_inference_failed",
+        _ => "voices_start_failed",
+    };
+    c.voices.status = Some("failed");
+    crate::diagnostics::speech(dir, event, 1, c.voices.through, false);
+}
+
+async fn run(
+    root: Option<PathBuf>,
+    mut rx: mpsc::Receiver<(u64, Vec<i16>)>,
+    feed: &Feed,
+    dir: &Path,
+) -> io::Result<()> {
+    let root = root.ok_or(io::ErrorKind::NotFound)?;
+    let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
+    cmd.current_dir(&root)
+        .args(["-I", "-B", "-u", "-c", include_str!("voices.py")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = timeout(Duration::from_secs(45), output.next_line()).await??;
+    match ready.as_deref().map(str::trim) {
+        Some("ready") => (),
+        Some("imports") => return Err(io::ErrorKind::Unsupported.into()),
+        Some("models") => return Err(io::ErrorKind::InvalidInput.into()),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    feed.lock().unwrap().voices.status = Some("ready");
+    crate::diagnostics::speech(dir, "voices_ready", 1, 0, false);
+    let writer = async move {
+        let mut active = false;
+        loop {
+            let mut frame = [0_u8; 2408];
+            match timeout(Duration::from_millis(850), rx.recv()).await {
+                Ok(None) => break,
+                Ok(Some((ms, pcm))) => {
+                    frame[..8].copy_from_slice(&ms.to_le_bytes());
+                    for (dst, sample) in frame[8..].as_chunks_mut::<2>().0.iter_mut().zip(pcm) {
+                        dst.copy_from_slice(&sample.to_le_bytes());
+                    }
+                    active = true;
+                }
+                Err(_) if active => {
+                    frame[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+                    active = false;
+                }
+                Err(_) => continue,
+            }
+            // Only the worker waits on pipe backpressure. Cancelling a partial
+            // frame would corrupt the stream. Stop bounds the entire drain.
+            input.write_all(&frame).await?;
+        }
+        input.shutdown().await
+    };
+    let reader = async {
+        while let Some(line) = output.next_line().await? {
+            let (through, spans) = serde_json::from_str::<(u64, Vec<Span>)>(&line)?;
+            apply(feed, dir, through, spans)?;
+        }
+        if !child.wait().await?.success() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok::<_, io::Error>(())
+    };
+    tokio::try_join!(writer, reader)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::{self, Captions};
+
+    #[test]
+    fn short_mixed_or_overlapping_turns_stay_generic() {
+        let mut t = Timeline::default();
+        t.extend(
+            4000,
+            vec![
+                (0, 1000, 1),
+                (1000, 2000, 2),
+                (2000, 3000, 0),
+                (3000, 4000, 1),
+            ],
+        )
+        .unwrap();
+        assert!(t.label(0, 400).is_none());
+        assert!(t.label(0, 2000).is_none());
+        assert!(t.label(1000, 3000).is_none());
+        assert!(t.label(3000, 4200).is_none());
+        assert!(t.label(2950, 4000).unwrap().ends_with(" 1 (?)"));
+        assert!(t.extend(5000, vec![(3500, 4100, 2)]).is_err());
+        assert!(t.extend(5000, vec![(4000, 4200, 65)]).is_err());
+    }
+
+    #[test]
+    fn labels_align_in_either_order_without_overwriting_other_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let feed = Captions::resume("[00:00] Speaker 3 (?) · Old".into(), 2000);
+        {
+            let mut c = feed.lock().unwrap();
+            c.spans.insert((0, 1), (1500, 0));
+            c.spans.insert((1500, 1), (3000, 0));
+        }
+        live::complete(&feed, path, 0, 0, "Microphone").unwrap();
+        live::complete(&feed, path, 1, 0, "First").unwrap();
+        let revision = feed.lock().unwrap().revision;
+        apply(&feed, path, 3000, vec![(0, 1400, 1), (1600, 2950, 2)]).unwrap();
+        let saved = std::fs::read_to_string(path.join("transcript.txt")).unwrap();
+        assert!(saved.contains(" 4 (?) · First"));
+        assert!(saved.contains("Ja · Microphone"));
+        assert_eq!(feed.lock().unwrap().revision, revision);
+        live::complete(&feed, path, 1, 1500, "Second").unwrap();
+        let mut c = feed.lock().unwrap();
+        assert!(c.transcript().contains(" 5 (?) · Second"));
+        assert_eq!(c.voices.last_number(), 5);
+        c.correct(path, 2, saved.lines().nth(2).unwrap(), "Jan")
+            .unwrap();
+        c.assign_channel(path, "Ewa").unwrap();
+        assert!(c.transcript().contains("Jan · First"));
+        assert!(c.transcript().contains("Ewa · Second"));
+        c.spans.insert((3000, 1), (4500, 0));
+        let before = c.voices.revision;
+        drop(c);
+        live::complete(&feed, path, 1, 3000, "Third").unwrap();
+        apply(&feed, path, 4500, vec![(3000, 4500, 2)]).unwrap();
+        assert_eq!(feed.lock().unwrap().voices.revision, before);
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_leaves_transcription_alone() {
+        let (_tx, rx) = mpsc::channel(1);
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(run(None, rx, &feed, dir.path()).await.is_err());
+        failed(&feed, dir.path(), io::ErrorKind::NotFound);
+        live::complete(&feed, dir.path(), 1, 500, "Still here").unwrap();
+        assert!(
+            feed.lock()
+                .unwrap()
+                .transcript()
+                .contains("Rozmówcy · Still here")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "Uses installed Whisper, pyannote and four alternating synthetic voices from tests/voices.ps1"]
+    async fn live_fixture() {
+        let fixtures = PathBuf::from(std::env::var_os("MINUTA_VOICE_FIXTURE").unwrap());
+        assert!(installed());
+        let settings: live::Settings = serde_json::from_value(serde_json::json!({
+            "account":"","model":"whisper","languages":["en"],"delay":"medium",
+            "keywords":[],"context":"","voices":true
+        }))
+        .unwrap();
+        let lanes = live::open(&settings, false, true).await.unwrap();
+        let (_settings, updates) = tokio::sync::watch::channel(settings);
+        let (additions, receiver) = mpsc::unbounded_channel();
+        additions.send(lanes).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(240);
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        let worker = tokio::spawn(live::run(
+            receiver,
+            rx,
+            feed.clone(),
+            dir.path().to_owned(),
+            updates,
+            false,
+        ));
+        let mut ms = 0;
+        let mut starts = Vec::new();
+        let begin = tokio::time::Instant::now();
+        for i in 0..4 {
+            let mut wav = hound::WavReader::open(fixtures.join(format!("{i}.wav"))).unwrap();
+            assert_eq!(wav.spec().sample_rate, 24000);
+            assert_eq!(wav.spec().channels, 1);
+            let mut audio: Vec<i16> = wav.samples().collect::<hound::Result<_>>().unwrap();
+            audio.resize(audio.len() + 24000, 0);
+            starts.push(ms);
+            for frame in audio.chunks(1200) {
+                tokio::time::sleep_until(begin + Duration::from_millis(ms)).await;
+                let mut pcm = frame.to_vec();
+                pcm.resize(1200, 0);
+                tx.try_send(Packet { source: 1, ms, pcm }).unwrap();
+                ms += 50;
+            }
+        }
+        let live = feed.lock().unwrap().transcript();
+        println!("Before stop at {ms} ms: {live}");
+        drop(tx);
+        timeout(Duration::from_secs(40), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let c = feed.lock().unwrap();
+        println!("After stop at {:?}: {}", begin.elapsed(), c.transcript());
+        assert!(live.contains(" 1 (?)") && live.contains(" 2 (?)"));
+        assert_eq!(c.voices.status, Some("ready"));
+        assert_eq!(c.voices.count, 2);
+        assert!(c.warning().is_none());
+        starts.push(ms);
+        for (i, pair) in starts.windows(2).enumerate() {
+            let id = i % 2 + 1;
+            assert!(c.spans.iter().any(|(&(start, _), &(end, _))| {
+                start + 300 >= pair[0]
+                    && start + 300 < pair[1]
+                    && c.lines.contains_key(&(start, 1))
+                    && c.voices
+                        .label(start, end)
+                        .is_some_and(|s| s.ends_with(&format!(" {id} (?)")))
+            }));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("transcript.txt")).unwrap(),
+            c.transcript()
+        );
+    }
+}

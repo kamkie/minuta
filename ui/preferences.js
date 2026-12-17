@@ -327,7 +327,8 @@ function keyForms(){
       field.value='';
       try{
         await invoke(cmd,{account:profile,provider:p,...(cmd==='save_key'?{value}:{})});
-        keys=await invoke('accounts');
+        // The local worker is detected once per app launch.
+        keys={...await invoke('accounts'),voices:keys.voices};
         invalidateCatalog(profile,p);
         $('keyMessage').textContent=cmd==='save_key'?localize('Saved in Windows.'):localize('Saved key removed.');
         keyForms();labels();

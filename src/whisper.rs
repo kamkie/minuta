@@ -18,14 +18,10 @@ use tokio::{
 };
 
 fn runtime() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe
-        .parent()
-        .ok_or(crate::i18n::tr(
-            "App folder not found.",
-            "Brak folderu aplikacji.",
-        ))?
-        .join("whisper");
+    let root = crate::runtime_dir("whisper").ok_or(crate::i18n::tr(
+        "App folder not found.",
+        "Brak folderu aplikacji.",
+    ))?;
     for name in [
         "whisper-cli.exe",
         "model.bin",

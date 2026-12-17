@@ -132,6 +132,7 @@ fn config() -> Settings {
         keywords: vec!["Argo CD".into()],
         context: "Sprint".into(),
         adaptive: true,
+        voices: false,
         polish_context: true,
     }
 }
