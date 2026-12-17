@@ -189,7 +189,8 @@ function readHint(h,id){
 // Priority bands keep a higher priority useful for longer, even for
 // inconsistent model output. Legacy replies get two minutes.
 function hintLifetime(h){
-  const seconds=Number.isFinite(h.ttl_s)?Math.round(h.ttl_s):null;
+  const raw=typeof h.ttl_s==='string'&&h.ttl_s.trim()?Number(h.ttl_s):h.ttl_s;
+  const seconds=Number.isFinite(raw)?Math.round(raw):null;
   const importance=['low','normal','high'].includes(h.importance)?h.importance:
     seconds===null?'normal':seconds<120?'low':seconds<180?'normal':'high';
   const [min,max]={low:[60,119],normal:[120,179],high:[180,600]}[importance];

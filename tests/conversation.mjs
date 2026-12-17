@@ -201,6 +201,8 @@ test('a natural return can revisit a past intent while a visible pin still wins'
 test('model lifetime bands, legacy defaults and invalid values',()=>{
   assert.deepEqual(hintLifetime({}),{importance:'normal',ttl_s:120});
   assert.equal(hintLifetime({ttl_s:3}).ttl_s,60);
+  assert.equal(hintLifetime({importance:'high',ttl_s:'400'}).ttl_s,400);
+  assert.equal(hintLifetime({ttl_s:' '}).ttl_s,120);
   assert.equal(hintLifetime({importance:'high',ttl_s:12}).ttl_s,180);
   assert.equal(hintLifetime({importance:'low',ttl_s:130}).ttl_s,119);
   assert.equal(hintLifetime({importance:'normal',ttl_s:165.4}).ttl_s,165);
