@@ -569,7 +569,7 @@ fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_js
     Some(serde_json::json!({
         "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
-        "voices":c.voices.status,"voiceCount":c.voices.count,"voiceRevision":c.voices.revision,
+        "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
         "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.transcript())

@@ -41,6 +41,10 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub fn last_number(&self) -> u64 {
+        self.offset + self.count as u64
+    }
+
     pub fn resume(prefix: &str) -> Self {
         // A new worker has fresh centroids. Avoid reusing previous labels.
         let offset = prefix
@@ -289,6 +293,7 @@ mod tests {
         live::complete(&feed, path, 1, 1500, "Second").unwrap();
         let mut c = feed.lock().unwrap();
         assert!(c.transcript().contains(" 5 (?) · Second"));
+        assert_eq!(c.voices.last_number(), 5);
         c.correct(path, 2, saved.lines().nth(2).unwrap(), "Jan")
             .unwrap();
         c.assign_channel(path, "Ewa").unwrap();
