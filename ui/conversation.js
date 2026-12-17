@@ -284,7 +284,9 @@ function rankHints(proposals,items,memory,previous,echoes,priority,reword=false,
   const silent=!options.invited&&['listening','tangent','waiting'].includes(memory.phase);
   const counts=options.counts;
   const reject=reason=>{if(counts)counts[reason]=(counts[reason]||0)+1;return false;};
-  const history=reword||priority?[]:memory.history;
+  // Keep the full searchable archive. Only the recent window participates
+  // in duplicate checks on every streamed line.
+  const history=reword||priority?[]:memory.history.slice(-60);
   const recent=new Set(history.slice(-12).map(h=>hintKey(textField(h.intent,120))).filter(Boolean));
   const hints=proposals.filter(h=>{
     if(silent && !(priority && h.id===priority))return reject('quiet');

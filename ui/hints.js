@@ -195,7 +195,7 @@ function renderHints(){
         const pin=readHint(h,id);
         memory.pins=[...memory.pins,pin];
         // A streamed row may be pinned before final suggestions enter history.
-        if(!memory.history.some(item=>item.text===h.text)){
+        if(streamed.includes(h)){
           addHistory([pin]);
         }
         if(undoDismiss?.pinned&&!distinctHints([undoDismiss.hint],[pin]).length)undoDismiss=null;
