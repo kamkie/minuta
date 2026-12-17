@@ -112,8 +112,17 @@ function wave() {
 }
 new ResizeObserver(wave).observe($('signal'));
 
+let historyRequest=0;
 async function refresh() {
-  meetings = await invoke('history');
+  const request=++historyRequest;
+  let rows;
+  try { rows=await invoke('history'); }
+  catch(error) {
+    if(request===historyRequest)throw error;
+    return;
+  }
+  if(request!==historyRequest)return;
+  meetings = rows;
   $('list').replaceChildren();
   if (!meetings.length) {
     const p = document.createElement('p');
@@ -244,7 +253,7 @@ function display(data, full=false) {
   else if (!data.summary) add('p',localize('No summary. Open the transcript.'));
   else add('p',localize('AI summary · Minuta.md'));
 }
-async function fresh() {
+async function fresh(initialDevices) {
   openTopics();
   resetQuestions();
   doc=null;
@@ -256,8 +265,9 @@ async function fresh() {
   $('clock').textContent = clock(0);
   peaks.fill(0); wave();
   resetDiscovery();
-  await enumerate();
-  await refresh();
+  await enumerate(initialDevices);
+  if(initialDevices)void refresh().catch(warn);
+  else await refresh();
 }
 
 let revision=0, voiceRevision=0, transcript='', summary='', lastError='', lastQA='';
@@ -297,7 +307,8 @@ function labels(){
 async function initialize(){
   await invoke('set_ui_language',{language:uiLanguageCode});
   $('answer').dataset.empty=localize('What would you like to ask? You can also paste a screenshot.');
-  keys=await invoke('accounts');
+  const [accounts,inputs]=await Promise.all([invoke('accounts'),invoke('devices')]);
+  keys=accounts;
   $('voices').ariaPressed=String(!!keys.voices);
   $('voicesHelp').textContent=localize(keys.voices?
     'Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority.':
@@ -338,7 +349,7 @@ async function initialize(){
   bindQuestions();
   bindPromptEditors();
   labels();
-  await fresh();
+  await fresh(inputs);
 }
 
 function request(task,question='',wait_ms=null,image=null,retry=null){
@@ -936,4 +947,6 @@ $('diagnostics').onclose=()=>{
   invoke('teams_test',{action:'stop',phrase:''}).catch(warn);
 };
 bindLanguage();
-serial(initialize).catch(warn).finally(bindUpdates);
+serial(initialize)
+  .then(()=>{void invoke('startup_ready').catch(console.warn);})
+  .catch(warn).finally(bindUpdates);

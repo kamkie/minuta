@@ -21,7 +21,7 @@ mod voices;
 mod whisper;
 
 use audio::Recorder;
-use std::{fs, path::PathBuf, process::Command, sync::Mutex};
+use std::{fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use store::{Document, Meeting, Result};
 use tauri::{Manager, State};
 
@@ -35,6 +35,7 @@ fn runtime_dir(name: &str) -> Option<PathBuf> {
 
 struct App {
     root: PathBuf,
+    launched: Instant,
     probe: Mutex<Option<teams::Watcher>>,
     recording: Mutex<Option<Session>>,
     processing: Mutex<bool>,
@@ -72,14 +73,30 @@ fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_j
     Ok(data)
 }
 
-#[tauri::command]
-fn devices() -> Vec<(String, String, bool)> {
-    audio::devices()
+#[tauri::command(async)]
+fn devices(app: State<App>) -> Vec<(String, String, bool)> {
+    let start = Instant::now();
+    let result = audio::devices();
+    diagnostics::timing(&app.root, "devices", start, Some(result.len()));
+    result
+}
+
+#[tauri::command(async)]
+fn history(app: State<App>) -> Result<Vec<Meeting>> {
+    let start = Instant::now();
+    let result = store::list(&app.root);
+    diagnostics::timing(
+        &app.root,
+        "history",
+        start,
+        result.as_ref().ok().map(Vec::len),
+    );
+    result
 }
 
 #[tauri::command]
-fn history(app: State<App>) -> Result<Vec<Meeting>> {
-    store::list(&app.root)
+fn startup_ready(app: State<App>) {
+    diagnostics::timing(&app.root, "startup_ready", app.launched, None);
 }
 
 #[tauri::command]
@@ -222,8 +239,15 @@ struct Session {
     worker: tokio::task::JoinHandle<()>,
 }
 
-#[tauri::command]
-fn accounts() -> serde_json::Value {
+#[tauri::command(async)]
+fn accounts(app: State<App>) -> serde_json::Value {
+    let start = Instant::now();
+    let result = account_status();
+    diagnostics::timing(&app.root, "accounts", start, None);
+    result
+}
+
+fn account_status() -> serde_json::Value {
     let status = |account: &str| {
         ["openai", "gemini", "claude"].map(|p| {
             if credentials::load(p, account).ok().flatten().is_some() {
@@ -368,6 +392,25 @@ fn next_segment(dir: &std::path::Path) -> Result<PathBuf> {
         "Brak wolnej nazwy nagrania.",
     )
     .into())
+}
+
+#[test]
+#[ignore = "reads local account availability, audio devices and meeting metadata"]
+fn profile_startup() {
+    let root = PathBuf::from(std::env::var_os("MINUTA_TEST_MEETINGS").unwrap());
+    for _ in 0..3 {
+        let start = Instant::now();
+        let _ = account_status();
+        let accounts = start.elapsed();
+        let devices = audio::devices().len();
+        let audio = start.elapsed();
+        let meetings = store::list(&root).unwrap().len();
+        let history = start.elapsed() - audio;
+        println!(
+            "accounts {accounts:?}, devices ({devices}) {:?}, history ({meetings}) {history:?}",
+            audio - accounts
+        );
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +937,7 @@ async fn assist(
 }
 
 fn main() {
+    let launched = Instant::now();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
@@ -901,16 +945,18 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 window.set_title(&format!("Minuta {}", app.package_info().version))?;
             }
             let root = app.path().app_local_data_dir()?.join("Spotkania");
             fs::create_dir_all(&root)?;
             catalog::load(&root);
+            diagnostics::timing(&root, "startup_setup", launched, None);
 
             app.manage(App {
                 root,
+                launched,
                 probe: Mutex::default(),
                 billing: Mutex::default(),
                 question: tokio::sync::Mutex::default(),
@@ -940,6 +986,7 @@ fn main() {
             updates::open_releases,
             teams_test,
             devices,
+            startup_ready,
             switch_audio,
             vocabulary,
             credentials::save_key,

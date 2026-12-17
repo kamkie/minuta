@@ -420,8 +420,8 @@ function renderSettings(){
   $('sourceTag').textContent=chosen.join(' · ')||localize('Choose devices');
   document.body.classList.toggle('no-ai',!ai);
 }
-async function enumerate(){
-  devices=await invoke('devices');
+async function enumerate(initialDevices){
+  devices=initialDevices??await invoke('devices');
   const stored=localStorage.getItem('devices');
   if(!selected.length) selected=stored?JSON.parse(stored):['default-mic','default-output'];
   for(const [id,mic] of [['microphones',true],['outputs',false]]){

@@ -86,7 +86,13 @@ try {
         case 'rename_meeting':
           if(args.id!==id)throw Error('wrong meeting');
           await window.setMeetingTitle(args.title);return;
-        case 'history':return done || (await window.readTestQuestions()).length?
+        case 'startup_ready':return;
+        case 'history':
+          if(!sessionStorage.historyStarted){
+            sessionStorage.historyStarted='1';
+            return new Promise(resolve=>window.releaseHistory=resolve);
+          }
+          return done || (await window.readTestQuestions()).length?
           [{id,title:await window.meetingTitle(),duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
         case 'devices':return [['default-mic',window.nativeLanguage==='pl'?'Domyślny mikrofon':'Default microphone',true],['mic2','Mikrofon USB',true],['default-output',window.nativeLanguage==='pl'?'Domyślne wyjście':'Default audio output',false],['abc','Headset',false]];
         case 'save_key':
@@ -231,6 +237,14 @@ try {
   const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
   await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
+  await page.waitForFunction(()=>window.releaseHistory && window.calls.some(c=>c.command==='startup_ready'));
+  assert(await el('record').isEnabled());
+  assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='open_meeting')),false);
+  await page.evaluate(async()=>{
+    await refresh();
+    window.releaseHistory([{id:'20260101000000000',title:'Stale result'}]);
+  });
+  assert.equal(await page.locator('#list button').count(),0);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await el('record').innerText(),'Start recording');
@@ -1746,6 +1760,20 @@ try {
   });
   await page.waitForFunction(()=>window.releaseBatch);
   const timers=()=>page.locator('#hint .hintTimer').allTextContents();
+  const stackedHints=async count=>{
+    const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>{
+      const {x,top,bottom,width}=row.getBoundingClientRect();
+      const bar=row.querySelector('progress').getBoundingClientRect();
+      const pin=row.querySelector('.icon').getBoundingClientRect();
+      return {x,top,bottom,width,controls:bar.width>0 && bar.right<=pin.left && pin.right<=x+width};
+    }));
+    assert.equal(cards.length,count);
+    assert(cards[0].width>460);
+    assert(cards.every((card,i)=>card.controls && card.x===cards[0].x && (!i || card.top>=cards[i-1].bottom)));
+  };
+  if(await el('qaPanel').isVisible())await el('historyQA').click();
+  await page.setViewportSize({width:2880,height:1050});
+  await stackedHints(2);
   assert.deepEqual(await timers(),['228 s','58 s']);
   await page.locator('#hint .idea').first().hover();
   await page.waitForFunction(()=>!!reading);
@@ -1767,12 +1795,9 @@ try {
     renderTranscript($('captions'),transcript);
     $('preview').replaceChildren();
   });
-  if(await el('qaPanel').isVisible())await el('historyQA').click();
+  await stackedHints(3);
   await page.setViewportSize({width:1320,height:940});
-  const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>row.getBoundingClientRect().toJSON()));
-  assert.equal(cards.length,3);
-  assert(cards[0].width>460);
-  assert(cards.every((card,i)=>card.x===cards[0].x && (!i || card.top>=cards[i-1].bottom)));
+  await stackedHints(3);
   await page.screenshot({path:'target/hint-timers.png'});
   await page.locator('#hint .idea').last().hover();
   assert(await page.evaluate(()=>{
