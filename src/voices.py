@@ -40,8 +40,10 @@ def identify(samples):
     if centers:
         scores = np.dot(centers, vector)
         best = int(scores.argmax())
-        # A lower cosine cutoff reduces duplicate identities on short replies.
-        if scores[best] >= 0.44:
+        # With one voice there is no runner-up for the margin test. Require
+        # stronger evidence before blending a possible second voice into it.
+        threshold = 0.55 if len(centers) == 1 else 0.44
+        if scores[best] >= threshold:
             if len(scores) > 1 and scores[best] - np.partition(scores, -2)[-2] < 0.06:
                 return 0
             mean = centers[best] * 0.8 + vector * 0.2
