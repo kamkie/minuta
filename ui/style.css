@@ -789,6 +789,30 @@ html[lang=en] #hint .idea .say { grid-template-columns:78px minmax(0,1fr) }
 #hint .idea .icon { flex:none }
 #hint .idea button:focus-visible { outline-offset:-2px }
 #hint .idea .say:hover { color:inherit }
+#hintHistory svg { width:16px; height:16px }
+#hint .kind { flex-wrap:wrap }
+#hint .importance { font-size:11px; color:var(--gold) }
+#hint .hintTimer { display:flex; align-items:center; gap:7px; color:var(--muted); font-weight:500; font-size:11px; font-variant-numeric:tabular-nums; margin-top:5px }
+#hint .hintTimer progress { appearance:none; width:min(112px,60%); height:4px; background:transparent; border:0 }
+#hint .hintTimer progress::-webkit-progress-bar { background:var(--line); border-radius:4px }
+#hint .hintTimer progress::-webkit-progress-value { background:var(--accent); border-radius:4px }
+#hint .hintTimer.high progress::-webkit-progress-value { background:var(--gold) }
+#advice.reading .hintTimer::before { content:""; width:3px; height:8px; border-inline:2px solid currentColor }
+#hintArchive { margin:auto; width:min(540px,92vw); height:fit-content; max-height:80vh; border:1px solid var(--line); border-radius:18px; padding:20px }
+#hintArchive[open] { display:flex; flex-direction:column }
+#hintArchive header { flex:none; margin:0 0 12px; padding:0; justify-content:space-between }
+#hintArchive input { flex:none; margin-bottom:8px }
+#pastHints { overflow:auto; min-height:0; font-size:14px; line-height:1.5; overflow-wrap:anywhere; scrollbar-width:thin }
+#pastHints article { padding:12px 8px; border-bottom:1px solid var(--line); margin:0 }
+#pastHints article div { margin:0 }
+#pastHints small { margin:0 0 4px; font-size:12px; font-weight:600; color:var(--accent); font-variant-numeric:tabular-nums }
+#pastHints p { margin:5px 0 0; font-size:13px; color:var(--muted) }
+@container (min-width:460px){
+  #hint:has(.idea + .idea) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 18px; align-content:start }
+  #hint .idea:has([aria-pressed=true]),#hint .idea:last-child:nth-child(odd of .idea:not(:has([aria-pressed=true]))) { grid-column:1/-1 }
+  #hint .idea:first-child:not(:has([aria-pressed=true])) + .idea { border-top:0 }
+  html[lang] #hint .idea .say { grid-template-columns:minmax(0,1fr); gap:3px }
+}
 
 #topicsPanel #topicList .empty { color:var(--muted) }
 #topicsPanel #refs summary span { color:var(--muted) }

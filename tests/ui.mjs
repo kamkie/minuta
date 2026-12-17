@@ -149,6 +149,7 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           if(args.request.mode==='memory'){
+            if(window.addressed)return {text:JSON.stringify({phase:'discussion',changes:[],addressed:window.addressed})};
             if(window.lecture)return {text:JSON.stringify({phase:'listening',changes:[]})};
             if(window.badAnalysis){
               window.badAnalysis=false;
@@ -166,6 +167,12 @@ try {
           const {topics,guidance}=args.request.extra;
           const checks=guidance.reviews.map(r=>({id:r.id,complete:true,relevant:true,proof:r.quote,reason:r.known||r.intent}));
           const result=(...rows)=>({text:[...rows,{checks}].map(r=>JSON.stringify(r)).join('\n')});
+          if(window.hintBatch){
+            if(window.waitToStream)await new Promise(resolve=>window.releaseBatch=resolve);
+            for(const row of window.hintBatch)onDelta.onmessage(JSON.stringify(row)+'\n');
+            window.batchReady=true;
+            return result(...window.hintBatch);
+          }
           if(window.lecture){
             const hint={kind:'ask',text:window.lecture};
             onDelta.onmessage(JSON.stringify(hint));
@@ -861,6 +868,7 @@ try {
   // Pin a streamed row before the final response repeats it alongside a paraphrase.
   const followUp=page.locator('#hint .idea').filter({hasText:'Kiedy wycofamy zmiany?'});
   await followUp.locator('.icon').first().click();
+  await page.mouse.move(350,150);
   await page.evaluate(()=>{window.finishFollowUp();return pending.get('hint');});
   assert.equal(await pinnedRows.count(),2);
   assert.equal(await followUp.count(),1);
@@ -1708,10 +1716,88 @@ try {
   const timeline=await events();
   assert(timeline.some(e=>e.kind==='hint_started'&&!e.manual&&e.partial_chars>0));
   assert.doesNotMatch(JSON.stringify(timeline),/another week|pilotaż|We plan/);
+  // Keep the hovered row and timers stable even when an automatic response
+  // starts before the pointer enters and finishes while the user is reading.
+  await page.mouse.move(10,10);
+  await page.evaluate(async()=>{
+    memory.phase='discussion';
+    resetHints();
+    window.hintBatch=[
+      {kind:'suggest',intent:'lead',text:'Ustalmy, kto poprowadzi testy.',importance:'high',ttl_s:240},
+      {kind:'remind',intent:'budget',text:'Sprawdźmy budżet na dodatkowy tydzień.',importance:'low',ttl_s:70}
+    ];
+    await requestHints(0);
+    elapsed+=12000;
+    tickHints();
+    window.waitToStream=true;
+    window.batchReady=false;
+    window.hintBatch=[
+      {kind:'suggest',intent:'lead',text:'Potwierdźmy, czy Ewa poprowadzi testy.',update:0,importance:'high',ttl_s:210},
+      {kind:'suggest',intent:'schedule',text:'Zaplanujmy przegląd w piątek.'}
+    ];
+    void requestHints(0);
+  });
+  await page.waitForFunction(()=>window.releaseBatch);
+  const timers=()=>page.locator('#hint .hintTimer').allTextContents();
+  assert.deepEqual(await timers(),['228 s','58 s']);
+  await page.locator('#hint .idea').first().hover();
+  await page.waitForFunction(()=>!!reading);
+  await page.evaluate(()=>{window.releaseBatch();elapsed+=160000;tickHints();});
+  await page.waitForFunction(()=>window.batchReady);
+  assert.match(await el('hint').textContent(),/Ustalmy/);
+  assert.doesNotMatch(await el('hint').textContent(),/Ewa|przegląd/);
+  assert.deepEqual(await timers(),['228 s','58 s']);
+  await page.mouse.move(15,15);
+  await page.waitForFunction(()=>!pending.has('hint'));
+  assert.deepEqual(await timers(),['210 s','58 s','120 s']);
+  assert.doesNotMatch(await el('hint').textContent(),/Ustalmy/);
+  assert.match(await el('hint').textContent(),/Ewa/);
+  await page.evaluate(()=>{elapsed+=22000;tickHints();});
+  await page.evaluate(()=>{
+    $('clock').textContent=clock(elapsed);
+    $('speaker').textContent='pyannote · 2';
+    renderTranscript($('captions'),transcript);
+    $('preview').replaceChildren();
+  });
+  if(await el('qaPanel').isVisible())await el('historyQA').click();
+  await page.setViewportSize({width:1320,height:940});
+  const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>row.getBoundingClientRect().x));
+  assert(cards[1]>cards[0]);
+  await page.screenshot({path:'target/hint-timers.png'});
+  await page.locator('#hint .idea').last().hover();
+  assert(await page.evaluate(()=>{
+    seen.hint=-1;
+    lastStart.hint=null;
+    return !!reading&&!update('hint');
+  }));
+  await page.mouse.move(15,15);
+  await page.evaluate(async()=>{
+    elapsed+=37000;
+    tickHints();
+    window.addressed=[{index:0,turn:2,quote:'Ewa leads the tests'}];
+    transcript+='\n[00:30] Rozmówcy · Ewa leads the tests.';
+    revision++;
+    await analyzeNewTurns(0);
+  });
+  assert.deepEqual(await timers(),['61 s']);
+  assert.match(await el('hint').textContent(),/przegląd/);
+  await el('hintHistory').click();
+  await el('hintArchive').waitFor();
+  assert.match(await el('pastHints').innerText(),/Ustalmy/);
+  assert.match(await el('pastHints').innerText(),/budżet/);
+  await page.screenshot({path:'target/hint-history.png'});
+  await el('hintSearch').fill('ewa');
+  assert.equal(await page.locator('#pastHints article').count(),1);
+  await close();
+  await el('hintArchive').waitFor({state:'hidden'});
   await page.evaluate(()=>{$('hintTime').value='0';window.lecture='';});
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.deepEqual(await noteCalls(),['summary','final','final']);
+  await el('savedHintHistory').click();
+  assert.match(await el('pastHints').innerText(),/Ewa/);
+  assert.match(await el('pastHints').innerText(),/budżet/);
+  await close();
   await page.evaluate(()=>{
     localStorage.clear();
     localStorage.setItem('uiLanguage','pl');

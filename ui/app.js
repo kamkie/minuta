@@ -443,6 +443,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   return work;
 }
 function update(mode,force=false){
+  if(mode==='hint'&&reading&&!force)return;
   const interim=mode==='hint'&&hintPreviewReady(force);
   if (!recording || locked || (!transcript&&!interim)) {
     if(force){
@@ -482,6 +483,7 @@ async function poll(){
     const time=clock(info.ms);
     if($('clock').textContent!==time)$('clock').textContent=time;
     elapsed=info.ms;
+    tickHints();
     renderBill($('liveCost'),info.costs,elapsed);
     const [a,b]=info.levels.map(Math.sqrt);
     $('m1').value=a; $('m2').value=b;
@@ -613,6 +615,7 @@ action('pause',()=>serial(async()=>{
 }));
 action('stop',()=>serial(async()=>{
   clearInterval(interval);
+  resumeHints();
   clearSources();
   clearPhoto();
   if($('qaPanel').open)closePanel($('qaPanel'));

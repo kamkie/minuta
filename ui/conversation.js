@@ -182,7 +182,61 @@ function mergeAnalysis(memory,items,before,batch,analysis,goal){
 }
 
 function readHint(h,id){
-  return {kind:h.kind,id:textField(id,100),text:textField(h.text),why:textField(h.why),intent:textField(h.intent,120)};
+  const hint={kind:h.kind,id:textField(id,100),text:textField(h.text),why:textField(h.why),intent:textField(h.intent,120)};
+  if(h.importance!=null||h.ttl_s!=null)Object.assign(hint,hintLifetime(h));
+  return hint;
+}
+// Priority bands keep a higher priority useful for longer, even for
+// inconsistent model output. Legacy replies get two minutes.
+function hintLifetime(h){
+  const seconds=Number.isFinite(h.ttl_s)?Math.round(h.ttl_s):null;
+  const importance=['low','normal','high'].includes(h.importance)?h.importance:
+    seconds===null?'normal':seconds<120?'low':seconds<180?'normal':'high';
+  const [min,max]={low:[60,119],normal:[120,179],high:[180,600]}[importance];
+  return {importance,ttl_s:Math.max(min,Math.min(max,seconds??min))};
+}
+
+function hintTarget(h,current){
+  if(Number.isInteger(h.update))return current[h.update];
+  const intent=hintKey(h.intent||'');
+  return current.find(old=>hintKey(old.text)===hintKey(h.text)||
+    (intent && hintKey(old.intent||'')===intent)) ||
+    current.find(old=>h.id && old.id===h.id && (!intent||!old.intent));
+}
+
+// Keep the request's snapshot separate from the live list. A pin, dismissal
+// or expiry during the request wins over a late replacement.
+function mergeHints(current,snapshot,fresh,now,replace=false){
+  const next=replace?[]:current.slice(),added=[];
+  let shown=0;
+  for(const proposal of fresh){
+    const target=hintTarget(proposal,snapshot);
+    if((target&&!current.includes(target)) || (proposal.update!=null&&!target))continue;
+    const hint={...proposal,...hintLifetime(proposal),started:now};
+    delete hint.update;
+    if(target){
+      hint.id ||= target.id;
+      hint.intent ||= target.intent;
+      if(!proposal.importance && proposal.ttl_s==null)Object.assign(hint,hintLifetime(target));
+    }
+    const index=next.indexOf(target);
+    if(target && !replace && index<0)continue;
+    if(!distinctHints([hint],next.filter(h=>h!==target)).length)continue;
+    if(index>=0)next[index]=hint;
+    else next.push(hint);
+    shown++;
+    if(!target||target.text!==hint.text)added.push(hint);
+  }
+  return {next,added,shown};
+}
+
+function addressedHints(snapshot,batch,updates){
+  const addressed=new Set();
+  for(const update of listOf(updates)){
+    const hint=Number.isInteger(update?.index)&&snapshot[update.index];
+    if(hint && update.turn>=batch.firstNew && evidenceAt(batch,update.turn,textField(update.quote)))addressed.add(hint);
+  }
+  return addressed;
 }
 // Each complete JSON line is independently streamable, including the first reply.
 function hintRecords(raw,streaming=false){
@@ -198,7 +252,9 @@ function hintRecords(raw,streaming=false){
       valid=true;
     }
     if(hintKinds.includes(r?.kind)&&textField(r.text)){
-      hints.push(readHint(r,r.topic));
+      const hint=readHint(r,r.topic);
+      if(Number.isInteger(r.update))hint.update=r.update;
+      hints.push(hint);
       valid=true;
     }
   }
@@ -232,13 +288,16 @@ function rankHints(proposals,items,memory,previous,echoes,priority,reword=false,
   const recent=new Set(history.slice(-12).map(h=>hintKey(textField(h.intent,120))).filter(Boolean));
   const hints=proposals.filter(h=>{
     if(silent && !(priority && h.id===priority))return reject('quiet');
-    if(memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return reject('repeated');
-    const supported=h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind)||
+    const target=options.refresh&&hintTarget(h,previous);
+    if(!target&&memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return reject('repeated');
+    const topic=h.id||target?.id;
+    const supported=topic?open.has(topic):target||['reply','suggest','challenge','remind'].includes(h.kind)||
       (options.invited&&['ask','clarify'].includes(h.kind));
     return supported||reject('inactive');
   });
   const score=h=>h.id&&h.id===priority?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
-  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(h=>h.text)];
+  const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.filter(h=>
+    !options.refresh||!previous.some(old=>old.text===h.text)).map(h=>h.text)];
   const shown=distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
   if(counts)counts.duplicates=hints.length-shown.length;
   return shown;
@@ -247,5 +306,6 @@ function rankHints(proposals,items,memory,previous,echoes,priority,reword=false,
 // Run the same reducer in Node replay tests and in the webview.
 if(typeof module!=='undefined')module.exports={
   restoreConversation,meetingTurns,turnBatch,mergeAnalysis,reviewChanges,
-  reconcileEvidence,readAnalysis,hintRecords,rankHints,hintKey,recentQuestions
+  reconcileEvidence,readAnalysis,hintRecords,rankHints,hintKey,recentQuestions,
+  hintLifetime,hintTarget,mergeHints,addressedHints
 };

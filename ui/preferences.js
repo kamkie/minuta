@@ -294,7 +294,7 @@ function bindPanels(){
     save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
-    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open||$('languagePanel').open)return;
+    if(e.key!=='Escape'||e.defaultPrevented||$('hintArchive').open||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open||$('languagePanel').open)return;
     if(dock.hidden)return;
     const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
     e.preventDefault();

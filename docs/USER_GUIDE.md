@@ -87,7 +87,13 @@ Choose a fast **Conversation analysis** model in **Models and account**. It read
 
 The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
 
-Pin a hint to keep its exact wording at the top until you unpin or dismiss it. You can pin several hints, even on the same topic. Pinning a standalone suggestion adds a topic. Fresh suggestions appear below your pins. Minuta filters repeated suggestions by wording and intent. **New wording** refreshes unpinned hints. Dismissing a hint leaves the topic open, and **Undo** restores the hint and its pin.
+Each unpinned hint has a progress bar and seconds remaining. **Hover over the hints** to pause automatic refresh and the timers while you read. Move away to see pending changes. Recording continues. The refresh frequency controls when Minuta checks for suggestions. A check can update one hint in place and add another alongside it. An empty response leaves current hints in place.
+
+The hint model chooses the lifetime by importance. Low priority gets 60–119 seconds, normal gets 120–179 seconds and high gets 180–600 seconds. The default is two minutes. Hints can disappear sooner when their topic closes or the conversation addresses them. The conversation analysis model checks standalone suggestions against new transcript evidence.
+
+Pin a hint to keep its exact wording at the top until you unpin or dismiss it. You can pin several hints, even on the same topic. Pinning a standalone suggestion adds a topic. **New wording** refreshes unpinned hints. Dismissing a hint leaves the topic open, and **Undo** restores the hint and its pin.
+
+Select the history icon above the live hints or **Hint history** in a saved meeting. Search the meeting’s past suggestions by wording or explanation. The list includes expired and addressed suggestions with their original times. Earlier meetings show the entries retained in their local `topics.json`.
 
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
@@ -136,7 +142,7 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | Feature | What it sends |
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
-| Conversation analysis | New transcript turns with recent context, working notes, goal, topics and matching reference excerpts |
+| Conversation analysis | New transcript turns with recent context, working notes, goal, topics, active standalone hints and matching reference excerpts |
 | Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual hints and automatic listening follow-ups can include the last 2,000 characters of live captions. |
 | Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
