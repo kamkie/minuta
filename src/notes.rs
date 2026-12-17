@@ -28,6 +28,7 @@ pub struct Extra {
     pub image: Option<String>,
     pub last_qa: Option<String>,
     pub recent_hints: Vec<String>,
+    pub active_hints: Vec<Value>,
     pub goal: String,
     pub context: Value,
     pub guidance: Value,
@@ -114,11 +115,13 @@ fn request_body(
             // Numbered, complete turns from the same snapshot used to validate quotes.
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
+            input["active_hints"] = json!(extra.active_hints);
             r#"Maintain shared meeting memory from completed turns. Ja is the user. Classify the current moment as discussion, tangent, return, waiting (someone is answering) or listening (story, media, overheard speech). Infer the user's role and purpose from their own speech, direct requests and goal. Preserve the purpose and unresolved issues across tangents. Use the conversation language for values.
 Return one JSON object with phase, role, purpose, focus, and changes (array). Each change represents one independently answerable part. Split compound questions, even when one quote supports many parts. Include all relevant gaps. Use the existing id for an update. A new topic needs a short title, intent and a concrete reason for the user to follow up. A named entity, curiosity about a story or casual aside alone belongs in notes. In listening or tangent use an empty changes array.
 Change fields: id (existing only), title, intent (original objective), asked (numeric turn index where the actual request was spoken, if any), turn (numeric index of new evidence >= first_new), quote (exact substring from that turn), state, known (cumulative facts), gaps (array of remaining questions). Use transcript indices, including zero. Suggested questions are distinct from spoken ones.
 States: open, partial, answered, negative, deferred. A mention, a missing part or an ambiguous speaker leaves a gap. An explicit negative answer can settle the question without proving competence. Deferred needs explicit postponement. Match the answer to the original intent and speaker. An answer to one part leaves other parts open. Keep earlier facts and apply corrections. Use answered, negative or deferred only with a precise known result and empty gaps.
-Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","focus":"Release","changes":[{"title":"Sign-off","intent":"Identify approver","asked":2,"turn":3,"quote":"Testing finishes Thursday","state":"partial","known":"Test date agreed","gaps":["Who signs off?"]}]}"#.to_owned()
+Also review active_hints, the standalone suggestions still on screen. When a new completed turn answers the question or carries out the suggested action, return its index and the exact evidence in addressed. A mention, a plan to do it later or reading a suggestion aloud leaves it open. Use an empty array when nothing was addressed.
+Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","focus":"Release","addressed":[{"index":0,"turn":3,"quote":"Testing finishes Thursday"}],"changes":[{"title":"Sign-off","intent":"Identify approver","asked":2,"turn":3,"quote":"Testing finishes Thursday","state":"partial","known":"Test date agreed","gaps":["Who signs off?"]}]}"#.to_owned()
         }
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
@@ -136,8 +139,10 @@ Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","f
             format!(
                 r#"Coach me (Ja) in the language of the current exchange, in words I can say. Give the best response first. Answer the latest unresolved question addressed to me. If I lead, help me close important gaps. Consider contradictions, decisions and relevant earlier agreements. Pick the most useful distinct options, usually one to three. {timing} Return to earlier questions when there is a natural opening.
 Guidance.interim is a provisional caption after the completed transcript. Use it for timely suggestions. Base topic checks on the completed evidence.
-Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back). Pinned suggestions in guidance.pinned remain visible. Skip duplicates and paraphrases of pinned hints, dismissed wording, answered questions and deferred subjects. Offer a different action or question even on the same topic. For reword, offer fresh formulations of guidance.current. Otherwise skip paraphrases of recent_hints unless returning to an unresolved question at a natural opening. Apply these wording preferences: {prompt}
-Output newline-delimited JSON. For each suggestion use one line like {{"kind":"ask","topic":"existing id","text":"Who signs off?","intent":"release-approver","why":"The owner is missing."}}. Give each distinct question or action a short specific intent key. Reuse the same key for equivalent wording across suggestions and prior context (keys in brackets in recent_hints). Different facts or requests such as release-date and release-approver have different keys. kind is reply, ask, clarify, revisit, challenge, suggest or remind. Use the topic id from topics or reviews. A direct reply, suggestion, reminder or challenge can omit topic. Use a short factual reason.
+Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back). Pinned suggestions in guidance.pinned remain visible. Skip duplicates and paraphrases of pinned hints, dismissed wording, answered questions and deferred subjects. Apply these wording preferences: {prompt}
+Prefer updating the relevant suggestion in guidance.current as the conversation advances. Set update to that suggestion's numeric index, including zero. For reword, offer fresh formulations. Omitted suggestions keep their remaining time. Renew a timer when new information warrants it. Give distinct issues their own suggestions alongside existing ones, omitting update for new issues. For recent_hints outside the current list, suggest a new angle or revisit unresolved matters at a natural opening.
+Choose importance and lifetime in seconds (ttl_s) for each suggestion. Use low for fleeting details (60–119), normal for ordinary follow-ups (120–179), high for important decisions, risks or commitments (180–600).
+Output newline-delimited JSON. For each suggestion use one line like {{"kind":"ask","topic":"existing id","text":"Who signs off?","intent":"release-approver","why":"The owner is missing.","importance":"high","ttl_s":240}}. Give each distinct question or action a short specific intent key. Reuse the same key for equivalent wording across suggestions and prior context (keys in brackets in recent_hints). Different facts or requests such as release-date and release-approver have different keys. kind is reply, ask, clarify, revisit, challenge, suggest or remind. Use the topic id from topics or reviews. A direct reply, suggestion, reminder or challenge can omit topic. Use a short factual reason.
 Independently check each proposal in guidance.reviews against the speaker, original question, outstanding gaps and exact evidence. A quotation can be authentic yet irrelevant. Confirm relevance only when the issue serves the user's actual goal. For closure require every requested part to be answered or explicitly deferred. Naming a database does not answer who designed its indexes. A clear negative answer counts. Provide proof as the exact words from the proposal's quote and a concise reason. Treat incomplete answers as open for suggestions.
 End with one line {{"checks":[{{"id":"proposal id","relevant":true,"complete":true,"proof":"exact words","reason":"specific fact"}}]}}. When silent with no proposals return only {{"checks":[]}}."#
             )
@@ -1043,6 +1048,9 @@ mod tests {
             };
             let hint = body("hint");
             assert!(hint.contains("Answer the latest unresolved question"));
+            assert!(hint.contains("ttl_s") && hint.contains("guidance.current"));
+            let analysis = body("memory");
+            assert!(analysis.contains("addressed") && analysis.contains("active_hints"));
             assert!(hint.contains("Krótko") && hint.contains("Poprzednia propozycja"));
             for mode in ["summary", "ask"] {
                 assert!(!body(mode).contains("Poprzednia propozycja"));

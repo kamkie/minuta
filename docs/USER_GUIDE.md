@@ -87,7 +87,13 @@ Choose a fast **Conversation analysis** model in **Models and account**. It read
 
 The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
 
-Pin a hint to keep its exact wording at the top until you unpin or dismiss it. You can pin several hints, even on the same topic. Pinning a standalone suggestion adds a topic. Fresh suggestions appear below your pins. Minuta filters repeated suggestions by wording and intent. **New wording** refreshes unpinned hints. Dismissing a hint leaves the topic open, and **Undo** restores the hint and its pin.
+Hints appear one below another at every panel width. Each unpinned hint has a progress bar and seconds remaining. **Hover over the hints** to pause automatic refresh and the timers while you read. Move away to see pending changes. Recording continues. The refresh frequency controls when Minuta checks for suggestions. A check can update one hint in place and add another to the list. An empty response leaves current hints in place.
+
+The hint model chooses the lifetime by importance. Low priority gets 60–119 seconds, normal gets 120–179 seconds and high gets 180–600 seconds. The default is two minutes. Hints can disappear sooner when their topic closes or the conversation addresses them. The conversation analysis model checks standalone suggestions against new transcript evidence.
+
+Pin a hint to keep its exact wording at the top until you unpin or dismiss it. You can pin several hints, even on the same topic. Pinning a standalone suggestion adds a topic. **New wording** refreshes unpinned hints. Dismissing a hint leaves the topic open, and **Undo** restores the hint and its pin.
+
+Select the history icon above the live hints or **Hint history** in a saved meeting. Search the meeting’s past suggestions by wording or explanation. The list includes expired and addressed suggestions with their original times. Earlier meetings show the entries retained in their local `topics.json`.
 
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
@@ -136,7 +142,7 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | Feature | What it sends |
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
-| Conversation analysis | New transcript turns with recent context, working notes, goal, topics and matching reference excerpts |
+| Conversation analysis | New transcript turns with recent context, working notes, goal, topics, active standalone hints and matching reference excerpts |
 | Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual hints and automatic listening follow-ups can include the last 2,000 characters of live captions. |
 | Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
@@ -144,7 +150,9 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 
 **Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history.
 
-For troubleshooting, open **Meeting files** and read `app.log`. Each line is a timestamped JSON event. Look for `speech_pause` and `speech_limit` when checking Gemini turn boundaries, and `speech_final` for the provider response. For hints, `hint_skipped` records a decision to stay quiet, `hint_empty` means the model returned no suggestions, and `hint_filtered` shows counts rejected by the app. `hint_finished` includes the number displayed. The local log records timing, status codes and counts, omitting transcript text, prompts, model output and keys. Minuta keeps the previous 2 MiB log as `app.log.1`.
+For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_setup` and `startup_ready` times both start when Minuta enters its main function. They mark native setup and the point when the interface unlocks. Account checks and audio device detection run in parallel. The meeting list loads in the background. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
+
+For recording issues, open **Meeting files** and read `app.log`. Each line is a timestamped JSON event. Look for `speech_pause` and `speech_limit` when checking Gemini turn boundaries, and `speech_final` for the provider response. For hints, `hint_skipped` records a decision to stay quiet, `hint_empty` means the model returned no suggestions, and `hint_filtered` shows counts rejected by the app. `hint_finished` includes the number displayed. The local logs record timing, status codes and counts, omitting transcript text, prompts, model output and keys. Minuta keeps the previous 2 MiB log as `app.log.1`.
 
 Minuta estimates each channel separately using the samples sent to the provider. OpenAI skips long silences. Gemini receives silence too. The Gemini estimate assumes 25 audio tokens per second and 175 output tokens per minute. Whisper runs locally with zero API cost.
 

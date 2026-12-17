@@ -100,7 +100,20 @@
             <div id="learning"><div id="suggestions"></div><button id="manageTerms" class="quiet">Vocabulary ›</button></div>
           </section>
           <section class="right">
-            <div class="pane accent" id="advice"><div class="row"><h3 id="hintsTitle">Hints</h3><button class="stats" id="hintStats" title="Last full response time · measurement details">—</button><span class="countdown" id="hintNext"></span><div class="hintActions"><button id="undoHint" hidden>Undo dismiss</button><button id="reason" aria-pressed="false" hidden>Why?</button><button id="hintNow">Get hint</button></div></div><div id="hint" aria-live="polite"></div></div>
+            <div class="pane accent" id="advice">
+              <div class="row">
+                <h3 id="hintsTitle">Hints</h3>
+                <button class="stats" id="hintStats" title="Last full response time · measurement details">—</button>
+                <span class="countdown" id="hintNext"></span>
+                <div class="hintActions">
+                  <button id="undoHint" hidden>Undo dismiss</button>
+                  <button id="hintHistory" title="Hint history" aria-label="Hint history" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l4 2"/></svg></button>
+                  <button id="reason" aria-pressed="false" hidden>Why?</button>
+                  <button id="hintNow">Get hint</button>
+                </div>
+              </div>
+              <div id="hint" aria-live="polite"></div>
+            </div>
             <div id="liveDivider" role="separator" aria-label="Resize hint and live notes" aria-controls="hint summary" aria-orientation="horizontal" tabindex="0" title="Drag to resize. Double-click to give hints 55% of the space."></div>
             <div class="pane"><div class="row"><h3>Live notes</h3><button class="stats" id="summaryStats" title="Last full response time · measurement details">—</button><span class="countdown" id="summaryNext"></span><button id="summaryNow">Refresh</button><button id="collapseNotes" aria-expanded="true" aria-controls="summary">Collapse</button></div><div id="summary"></div></div>
           </section>
@@ -116,7 +129,7 @@
       </form>
       <div class="row resultActions"><span id="duration"></span><button class="quiet" id="files"><svg><use href="#folder"/></svg>Meeting files</button><button id="resume" title="Continue recording this meeting"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></svg>Resume</button></div>
       <button id="savedCost" class="bill" aria-controls="costPanel" hidden></button>
-      <div class="tabs"><button id="brief">Notes</button><button id="full">Transcript</button><button id="questionsTab">Questions</button><button id="quality" title="Transcript quality">Quality</button></div>
+      <div class="tabs"><button id="brief">Notes</button><button id="full">Transcript</button><button id="questionsTab">Questions</button><button id="quality" title="Transcript quality">Quality</button><button id="savedHintHistory" aria-haspopup="dialog">Hint history</button></div>
       <section id="savedQA" hidden>
         <p id="noQuestions">No saved questions yet. Ask about this meeting.</p>
         <div id="savedAnswers"></div>
@@ -129,6 +142,11 @@
       <article id="text" tabindex="0" aria-label="Meeting content"></article>
     </section>
   </main>
+  <dialog id="hintArchive" aria-labelledby="hintArchiveTitle">
+    <header id="hintArchiveTitle">Hint history<button class="quiet" id="closeHintArchive" aria-label="Close hint history">×</button></header>
+    <input id="hintSearch" type="search" placeholder="Search hints" aria-label="Search hints" autocomplete="off">
+    <div id="pastHints" tabindex="0"></div>
+  </dialog>
   <dialog id="languagePanel" aria-labelledby="languageHeading">
     <form method="dialog">
       <h2 id="languageHeading">Interface language</h2>

@@ -86,7 +86,13 @@ try {
         case 'rename_meeting':
           if(args.id!==id)throw Error('wrong meeting');
           await window.setMeetingTitle(args.title);return;
-        case 'history':return done || (await window.readTestQuestions()).length?
+        case 'startup_ready':return;
+        case 'history':
+          if(!sessionStorage.historyStarted){
+            sessionStorage.historyStarted='1';
+            return new Promise(resolve=>window.releaseHistory=resolve);
+          }
+          return done || (await window.readTestQuestions()).length?
           [{id,title:await window.meetingTitle(),duration:15000,manual:'Notatka'},{id:'20261101100000000',title:'Archiwum',duration:65000,manual:''}]:[];
         case 'devices':return [['default-mic',window.nativeLanguage==='pl'?'Domyślny mikrofon':'Default microphone',true],['mic2','Mikrofon USB',true],['default-output',window.nativeLanguage==='pl'?'Domyślne wyjście':'Default audio output',false],['abc','Headset',false]];
         case 'save_key':
@@ -149,6 +155,7 @@ try {
             return save('## Termin\nW piątek.\n\n**Przed wdrożeniem**\n* **Testy** na dwóch urządzeniach.\n* Przegląd *planu* wycofania zmian.\n\n## Kolejne kroki\n1. Zapisz wyniki.\n2. Ustal, kto zatwierdza wdrożenie.\n');
           }
           if(args.request.mode==='memory'){
+            if(window.addressed)return {text:JSON.stringify({phase:'discussion',changes:[],addressed:window.addressed})};
             if(window.lecture)return {text:JSON.stringify({phase:'listening',changes:[]})};
             if(window.badAnalysis){
               window.badAnalysis=false;
@@ -166,6 +173,12 @@ try {
           const {topics,guidance}=args.request.extra;
           const checks=guidance.reviews.map(r=>({id:r.id,complete:true,relevant:true,proof:r.quote,reason:r.known||r.intent}));
           const result=(...rows)=>({text:[...rows,{checks}].map(r=>JSON.stringify(r)).join('\n')});
+          if(window.hintBatch){
+            if(window.waitToStream)await new Promise(resolve=>window.releaseBatch=resolve);
+            for(const row of window.hintBatch)onDelta.onmessage(JSON.stringify(row)+'\n');
+            window.batchReady=true;
+            return result(...window.hintBatch);
+          }
           if(window.lecture){
             const hint={kind:'ask',text:window.lecture};
             onDelta.onmessage(JSON.stringify(hint));
@@ -224,6 +237,14 @@ try {
   const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
   await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
+  await page.waitForFunction(()=>window.releaseHistory && window.calls.some(c=>c.command==='startup_ready'));
+  assert(await el('record').isEnabled());
+  assert.equal(await page.evaluate(()=>window.calls.some(c=>c.command==='open_meeting')),false);
+  await page.evaluate(async()=>{
+    await refresh();
+    window.releaseHistory([{id:'20260101000000000',title:'Stale result'}]);
+  });
+  assert.equal(await page.locator('#list button').count(),0);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await el('record').innerText(),'Start recording');
@@ -861,6 +882,7 @@ try {
   // Pin a streamed row before the final response repeats it alongside a paraphrase.
   const followUp=page.locator('#hint .idea').filter({hasText:'Kiedy wycofamy zmiany?'});
   await followUp.locator('.icon').first().click();
+  await page.mouse.move(350,150);
   await page.evaluate(()=>{window.finishFollowUp();return pending.get('hint');});
   assert.equal(await pinnedRows.count(),2);
   assert.equal(await followUp.count(),1);
@@ -1041,6 +1063,7 @@ try {
   await followUp.locator('.icon').last().click();
   assert(await el('undoHint').isVisible());
   await page.evaluate(()=>window.repeatQuestion=true);
+  const beforeReword=await page.locator('#hint .idea .say').allTextContents();
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
@@ -1048,7 +1071,7 @@ try {
   assert.doesNotMatch(await el('hint').textContent(),/Can we ship/);
   assert(await el('undoHint').isHidden());
   assert.match(await el('hint').textContent(),/wycofania zmian/);
-  assert.equal(await page.locator('#hint .idea').count(),1);
+  assert.deepEqual(await page.locator('#hint .idea .say').allTextContents(),beforeReword);
   await close();
   await tool('topics').click();
   await page.evaluate(()=>window.holdHint=true);
@@ -1625,6 +1648,12 @@ try {
   });
   assert.equal(voiceDemo.before,voiceDemo.revision);
   assert.equal(voiceDemo.voiceRevision,1);
+  await page.evaluate(()=>{
+    streamed=[{kind:'reply',text:'Short preview',started:hintTimeNow()-61000,ttl_s:60}];
+    renderHints();
+    tickHints();
+    if(streamed.length||$('hint').querySelector('.hintTimer'))throw Error('Expired preview remained');
+  });
   assert.match(await el('speaker').innerText(),/pyannote · 2/);
   assert.match(await el('captions').innerText(),/Mówca 2/);
   await tool('models').click();
@@ -1708,10 +1737,115 @@ try {
   const timeline=await events();
   assert(timeline.some(e=>e.kind==='hint_started'&&!e.manual&&e.partial_chars>0));
   assert.doesNotMatch(JSON.stringify(timeline),/another week|pilotaż|We plan/);
+  // Keep the hovered row and timers stable even when an automatic response
+  // starts before the pointer enters and finishes while the user is reading.
+  await page.mouse.move(10,10);
+  await page.evaluate(async()=>{
+    memory.phase='discussion';
+    resetHints();
+    window.hintBatch=[
+      {kind:'suggest',intent:'lead',text:'Ustalmy, kto poprowadzi testy.',importance:'high',ttl_s:240},
+      {kind:'remind',intent:'budget',text:'Sprawdźmy budżet na dodatkowy tydzień.',importance:'low',ttl_s:70}
+    ];
+    await requestHints(0);
+    elapsed+=12000;
+    tickHints();
+    window.waitToStream=true;
+    window.batchReady=false;
+    window.hintBatch=[
+      {kind:'suggest',intent:'lead',text:'Potwierdźmy, czy Ewa poprowadzi testy.',update:0,importance:'high',ttl_s:210},
+      {kind:'suggest',intent:'schedule',text:'Zaplanujmy przegląd w piątek.'}
+    ];
+    void requestHints(0);
+  });
+  await page.waitForFunction(()=>window.releaseBatch);
+  const timers=()=>page.locator('#hint .hintTimer').allTextContents();
+  const stackedHints=async count=>{
+    const cards=await page.locator('#hint .idea').evaluateAll(rows=>rows.map(row=>{
+      const {x,top,bottom,width}=row.getBoundingClientRect();
+      const bar=row.querySelector('progress').getBoundingClientRect();
+      const pin=row.querySelector('.icon').getBoundingClientRect();
+      return {x,top,bottom,width,controls:bar.width>0 && bar.right<=pin.left && pin.right<=x+width};
+    }));
+    assert.equal(cards.length,count);
+    assert(cards[0].width>460);
+    assert(cards.every((card,i)=>card.controls && card.x===cards[0].x && (!i || card.top>=cards[i-1].bottom)));
+  };
+  if(await el('qaPanel').isVisible())await el('historyQA').click();
+  await page.setViewportSize({width:2880,height:1050});
+  await stackedHints(2);
+  assert.deepEqual(await timers(),['228 s','58 s']);
+  await page.locator('#hint .idea').first().hover();
+  await page.waitForFunction(()=>!!reading);
+  await page.evaluate(()=>{window.releaseBatch();elapsed+=160000;tickHints();});
+  await page.waitForFunction(()=>window.batchReady);
+  await page.waitForFunction(()=>!pending.has('hint'));
+  assert.match(await el('hint').textContent(),/Ustalmy/);
+  assert.doesNotMatch(await el('hint').textContent(),/Ewa|przegląd/);
+  assert.deepEqual(await timers(),['228 s','58 s']);
+  await page.mouse.move(15,15);
+  await page.waitForFunction(()=>!pending.has('hint'));
+  assert.deepEqual(await timers(),['210 s','58 s','120 s']);
+  assert.doesNotMatch(await el('hint').textContent(),/Ustalmy/);
+  assert.match(await el('hint').textContent(),/Ewa/);
+  await page.evaluate(()=>{elapsed+=22000;tickHints();});
+  await page.evaluate(()=>{
+    $('clock').textContent=clock(elapsed);
+    $('speaker').textContent='pyannote · 2';
+    renderTranscript($('captions'),transcript);
+    $('preview').replaceChildren();
+  });
+  await stackedHints(3);
+  await page.setViewportSize({width:1320,height:940});
+  await stackedHints(3);
+  await page.screenshot({path:'target/hint-timers.png'});
+  await page.locator('#hint .idea').last().hover();
+  assert(await page.evaluate(()=>{
+    seen.hint=-1;
+    lastStart.hint=null;
+    return !!reading&&!update('hint');
+  }));
+  await page.evaluate(async()=>{
+    window.addressed=[{index:0,turn:2,quote:'Ewa leads the tests'}];
+    transcript+='\n[00:30] Rozmówcy · Ewa leads the tests.';
+    revision++;
+    await analyzeNewTurns(0);
+    if(memory.cursor.length!==3||!reading)throw Error('Hover blocked conversation analysis');
+  });
+  assert.match(await el('hint').textContent(),/Ewa/);
+  await page.mouse.move(15,15);
+  assert.doesNotMatch(await el('hint').textContent(),/Ewa/);
+  await page.evaluate(()=>{elapsed+=37000;tickHints();});
+  assert.deepEqual(await timers(),['61 s']);
+  assert.match(await el('hint').textContent(),/przegląd/);
+  await el('hintHistory').click();
+  await el('hintArchive').waitFor();
+  assert.match(await el('pastHints').innerText(),/Ustalmy/);
+  assert.match(await el('pastHints').innerText(),/budżet/);
+  await page.screenshot({path:'target/hint-history.png'});
+  await el('hintSearch').fill('ewa');
+  assert.equal(await page.locator('#pastHints article').count(),1);
+  await close();
+  await el('hintArchive').waitFor({state:'hidden'});
+  const dismissLast=page.locator('#hint .idea .icon').last();
+  await dismissLast.hover();
+  assert(await page.evaluate(()=>!!reading));
+  await dismissLast.click();
+  assert(await page.evaluate(async()=>{
+    if(reading||suggestions.length)return false;
+    window.waitToStream=false;
+    window.hintBatch=[{kind:'suggest',text:'Ustalmy kolejny krok.'}];
+    await update('hint');
+    return suggestions[0]?.text==='Ustalmy kolejny krok.';
+  }));
   await page.evaluate(()=>{$('hintTime').value='0';window.lecture='';});
   await el('stop').click();
   await el('saveTitle').waitFor();
   assert.deepEqual(await noteCalls(),['summary','final','final']);
+  await el('savedHintHistory').click();
+  assert.match(await el('pastHints').innerText(),/Ewa/);
+  assert.match(await el('pastHints').innerText(),/budżet/);
+  await close();
   await page.evaluate(()=>{
     localStorage.clear();
     localStorage.setItem('uiLanguage','pl');

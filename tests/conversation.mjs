@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import conversation from '../ui/conversation.js';
 const {restoreConversation,meetingTurns,turnBatch,mergeAnalysis,reviewChanges,
-  reconcileEvidence,readAnalysis,hintRecords,rankHints,hintKey,recentQuestions}=conversation;
+  reconcileEvidence,readAnalysis,hintRecords,rankHints,hintKey,recentQuestions,
+  hintLifetime,mergeHints,addressedHints}=conversation;
 
 const question='Which databases do you use? Who designed the schema and the indexes?';
 const transcript='[49:43] Ja · '+question+'\n[49:59] Adam · I use PostgreSQL.';
@@ -195,6 +196,50 @@ test('a natural return can revisit a past intent while a visible pin still wins'
   assert.deepEqual(rank(prior),[]);
   memory.pins=[prior];
   assert.deepEqual(rank(next),[]);
+});
+
+test('model lifetime bands, legacy defaults and invalid values',()=>{
+  assert.deepEqual(hintLifetime({}),{importance:'normal',ttl_s:120});
+  assert.equal(hintLifetime({ttl_s:3}).ttl_s,60);
+  assert.equal(hintLifetime({importance:'high',ttl_s:'400'}).ttl_s,400);
+  assert.equal(hintLifetime({ttl_s:' '}).ttl_s,120);
+  assert.equal(hintLifetime({importance:'high',ttl_s:12}).ttl_s,180);
+  assert.equal(hintLifetime({importance:'low',ttl_s:130}).ttl_s,119);
+  assert.equal(hintLifetime({importance:'normal',ttl_s:165.4}).ttl_s,165);
+  assert.equal(hintLifetime({ttl_s:1e10}).ttl_s,600);
+  assert.equal(hintLifetime({importance:'unlikely',ttl_s:'x'}).ttl_s,120);
+});
+
+test('a refresh keeps its slot, leaves other timers alone and respects a concurrent dismissal',()=>{
+  const first={kind:'suggest',intent:'owner',text:'Choose a lead.',importance:'high',ttl_s:240,started:0};
+  const second={kind:'suggest',intent:'scope',text:'Define the scope.',started:1};
+  const snapshot=[first,second];
+  const memory=restoreConversation({history:snapshot});
+  const raw='{"kind":"suggest","update":0,"intent":"owner","text":"Pick an owner."}\n'+
+    '{"kind":"remind","text":"Schedule a review.","importance":"low","ttl_s":70}';
+  const fresh=rankHints(hintRecords(raw).hints,[],memory,snapshot,[],'',false,{refresh:true});
+  const {next,added}=mergeHints(snapshot,snapshot,fresh,1000);
+  assert.deepEqual(next.map(h=>h.text),['Pick an owner.',second.text,'Schedule a review.']);
+  assert.equal(next[0].ttl_s,240);
+  assert.equal(next[0].started,1000);
+  assert.equal(next[1],second);
+  assert.equal(next[2].ttl_s,70);
+  assert.equal(added.length,2);
+  assert.deepEqual(mergeHints([second],snapshot,fresh,2000).next.map(h=>h.text),[second.text,'Schedule a review.']);
+  const renewed=mergeHints(next,next,[{...first,text:next[0].text}],3000);
+  assert.equal(renewed.next.length,3);
+  assert.equal(renewed.added.length,0);
+  assert.equal(renewed.next[0].started,3000);
+  assert.deepEqual(mergeHints(next,next,[],5000).next,next);
+});
+
+test('standalone hints need a valid index and evidence from a new turn to retire',()=>{
+  const h={kind:'reply',text:'Ask about the owner.'};
+  const data={firstNew:1,turns:[{index:0,text:'Who owns this?'},{index:1,text:'Anna owns the tests.'}]};
+  const update={index:0,turn:1,quote:'Anna owns the tests'};
+  assert.deepEqual([...addressedHints([h],data,[update])],[h]);
+  assert.equal(addressedHints([h],data,[null,{...update,index:5},{...update,quote:'fake'},
+    {...update,turn:0,quote:'Who owns'}]).size,0);
 });
 
 test('pin snapshots round-trip and legacy topic pins recover the last known wording',()=>{

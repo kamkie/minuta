@@ -1,4 +1,4 @@
-//! Per-meeting diagnostics. Store timings, counters and fixed event codes only.
+//! Application and meeting diagnostics. Store timings, counters and fixed event codes only.
 use crate::{App, store};
 use serde_json::{Value, json};
 use std::{
@@ -44,6 +44,15 @@ fn queue(dir: &Path, event: Value) -> io::Result<oneshot::Receiver<io::Result<()
         .try_send(Work::Write(dir.into(), row, tx))
         .map_err(|_| io::Error::other("Log queue unavailable"))?;
     Ok(rx)
+}
+
+pub fn timing(root: &Path, kind: &'static str, start: std::time::Instant, count: Option<usize>) {
+    if let Some(dir) = root.parent() {
+        let _ = queue(
+            dir,
+            json!({"kind":kind,"duration_ms":start.elapsed().as_millis(),"count":count}),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +212,20 @@ pub async fn log_event(app: tauri::State<'_, App>, id: String, event: Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_timings_live_outside_the_meeting_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Spotkania");
+        timing(&root, "history", std::time::Instant::now(), Some(4));
+        flush();
+        let row: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("app.log")).unwrap()).unwrap();
+        assert_eq!(row["event"]["kind"], "history");
+        assert_eq!(row["event"]["count"], 4);
+        assert!(row["event"]["duration_ms"].is_u64());
+        assert!(!root.exists());
+    }
+
     #[test]
     fn blocked_rotation_keeps_the_current_log_writable() {
         let dir = tempfile::tempdir().unwrap();

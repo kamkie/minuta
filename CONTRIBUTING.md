@@ -66,6 +66,8 @@ The Rust suite includes local WebSocket servers, a synthetic Win32 panel for Tea
 
 Other ignored tests have their own prerequisites, including provider credentials or a local meeting archive. Check the individual test before running it.
 
+To time local account checks, audio enumeration and meeting metadata reads separately, set `MINUTA_TEST_MEETINGS` to the directory containing the meeting folders, and `MINUTA_TEST_HOME` to the Minuta installation folder. Run `cargo test --locked --release profile_startup -- --ignored --nocapture`. Compare with the [application log](docs/USER_GUIDE.md) for elapsed startup times including window creation.
+
 To check discovery, set `MINUTA_CATALOG_PROFILE` to `personal` or `work` and `MINUTA_CATALOG_SERVICE` to `openai`, `gemini` or `claude`. Run `cargo test --locked --release configured_catalog -- --ignored --nocapture`. The `configured_transcription_sessions` test uses the same profile to open each listed OpenAI transcription session and closes it before sending audio.
 
 To replay only the local turn detector, set `MINUTA_REPLAY_WAV` to a stereo 24 kHz Minuta recording and run `cargo test --locked --release gemini::tests::replay_boundaries -- --ignored --nocapture`. The output gives counts and durations. For a live Gemini test, `gemini::tests::synthetic_stream` sends up to 27.5 seconds of a generated 24 kHz mono PCM16 speech fixture (`MINUTA_SYNTHETIC_WAV`) using the personal Gemini profile. Set `MINUTA_SYNTHETIC_MODEL` to `gemini-transcribe-live-1` or `gemini-3.5-transcribe-live`. This test uses the API and can incur charges.

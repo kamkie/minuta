@@ -294,7 +294,7 @@ function bindPanels(){
     save(resize(Number(bar.getAttribute('aria-valuenow'))+(e.key==='ArrowLeft'?20:-20)));
   };
   document.addEventListener('keydown',e=>{
-    if(e.key!=='Escape'||e.defaultPrevented||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open||$('languagePanel').open)return;
+    if(e.key!=='Escape'||e.defaultPrevented||$('hintArchive').open||$('diagnostics').open||$('speakerEditor').open||$('updatePanel').open||$('languagePanel').open)return;
     if(dock.hidden)return;
     const panel=panelHistory.findLast(p=>p.open && p.offsetHeight);
     e.preventDefault();
@@ -420,8 +420,8 @@ function renderSettings(){
   $('sourceTag').textContent=chosen.join(' · ')||localize('Choose devices');
   document.body.classList.toggle('no-ai',!ai);
 }
-async function enumerate(){
-  devices=await invoke('devices');
+async function enumerate(initialDevices){
+  devices=initialDevices??await invoke('devices');
   const stored=localStorage.getItem('devices');
   if(!selected.length) selected=stored?JSON.parse(stored):['default-mic','default-output'];
   for(const [id,mic] of [['microphones',true],['outputs',false]]){
