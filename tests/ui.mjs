@@ -1636,7 +1636,13 @@ try {
     if(!suggestions.length)throw Error('Prefetch removed a manual hint');
     await requestHints(0);
     if(memory.history.length!==2)throw Error('Quiet tick duplicated a manual hint');
+    window.lecture='Czy zmieniamy harmonogram?';
+    const quote='another week';
+    memory.reviews=[{id:'review',title:'Schedule',status:'open',quote,evidence:{...meetingTurns(transcript)[1],quote}}];
+    await requestHints(0);
+    if(memory.history.length!==2||memory.reviews.length)throw Error('Background checks changed hint history or missed evidence');
   });
+  assert((await events()).some(e=>e.kind==='hint_filtered'&&e.checks===1&&e.shown===0));
   assert.match(await el('hint').innerText(),/czasu mamy/);
   await tool('prompts').click();
   await expandPrompt('hint');

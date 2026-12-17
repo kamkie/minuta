@@ -272,6 +272,8 @@ async function generateHints(id,version,wait,reword,finishing){
     (memory.phase==='listening'||hintPreviewReady(false));
   const invited=requested||listening;
   const quiet=quietMoment()&&!requested;
+  // Evidence checks can run while the user is reading an explicit suggestion.
+  const keepManual=quiet&&requestedPhase&&!manual&&!finishing;
   const state={manual,finishing,priority:!!priority,phase:memory.phase,listening_enabled:isOn('listenHints')};
   if((finishing || (quiet&&!priority))&&!memory.reviews.length){
     logEvent('hint_skipped',{...state,reason:finishing?'finishing':'quiet'},id);
@@ -297,7 +299,7 @@ async function generateHints(id,version,wait,reword,finishing){
   logEvent('hint_started',{...state,provider:provider(model),partial_chars:extra.guidance.interim?.length||0,reviews:memory.reviews.length},id);
   let stream='',first=null,finished=false;
   channel.onmessage=part=>{
-    if(finished||stale()||finishing)return;
+    if(finished||stale()||finishing||keepManual)return;
     stream+=part;
     const preview=rankHints(hintRecords(stream,true).hints,topics,memory,prior,echoes,forced,reword,{invited});
     if(!preview.length)return;
@@ -318,17 +320,15 @@ async function generateHints(id,version,wait,reword,finishing){
       memory.reviews=[];
       if(!undoDismiss?.pinned)undoDismiss=null;
       const counts={};
-      const fresh=finishing?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts});
-      // Quiet automatic passes may still check evidence. Leave explicitly requested
-      // wording visible in the same phase without adding it to history twice.
-      if(!(quiet&&requestedPhase&&!manual&&!finishing)){
+      const fresh=finishing||keepManual?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts});
+      if(!keepManual){
         suggestions=fresh;
         requestedPhase=requested&&fresh.length?memory.phase:null;
       }
       const kind=finishing||fresh.length?'hint_finished':records.hints.length?'hint_filtered':'hint_empty';
       logEvent(kind,{...state,...counts,proposed:records.hints.length,checks:records.checks.length,shown:fresh.length,pinned:memory.pins.length,duration_ms:total},id);
       emptyHint=kind==='hint_filtered'&&!quiet?localize('No new suggestions after checking earlier hints and topics.'):'';
-      if(!finishing){
+      if(fresh.length){
         memory.history=[...memory.history,...fresh.map(h=>({...h,at:elapsed}))].slice(-60);
       }
       lastTotal.hint=total;
