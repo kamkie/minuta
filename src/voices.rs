@@ -117,7 +117,10 @@ fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<
     if c.lines.keys().any(|&(ms, src)| {
         src == 1
             && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
-                end > prior && end <= through && c.voices.label(ms, end).is_some()
+                end > prior
+                    && end <= through
+                    && c.remote_name(ms).is_none()
+                    && c.voices.label(ms, end).is_some()
             })
     }) {
         c.voices.revision += 1;
@@ -299,6 +302,12 @@ mod tests {
         c.assign_channel(path, "Ewa").unwrap();
         assert!(c.transcript().contains("Jan · First"));
         assert!(c.transcript().contains("Ewa · Second"));
+        c.spans.insert((3000, 1), (4500, 0));
+        let before = c.voices.revision;
+        drop(c);
+        live::complete(&feed, path, 1, 3000, "Third").unwrap();
+        apply(&feed, path, 4500, vec![(3000, 4500, 2)]).unwrap();
+        assert_eq!(feed.lock().unwrap().voices.revision, before);
     }
 
     #[tokio::test]

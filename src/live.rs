@@ -610,33 +610,35 @@ impl Captions {
         Ok(())
     }
 
+    pub(crate) fn remote_name(&self, ms: u64) -> Option<&String> {
+        self.corrections
+            .get(&ms)
+            .or(self.assigned.as_ref())
+            .or_else(|| self.matches.get(&(ms, 1)))
+            .or_else(|| self.tentative.get(&ms))
+    }
+
     pub fn transcript(&self) -> String {
         let current = self
             .lines
             .iter()
             .map(|(&(ms, src), line)| {
                 let stamp = self.offset_ms.saturating_add(ms);
-                let voice = self
-                    .spans
-                    .get(&(ms, src))
-                    .filter(|_| src == 1)
-                    .and_then(|&(end, _)| self.voices.label(ms, end));
+                let name = (src == 1).then(|| self.remote_name(ms)).flatten();
+                let voice = if src == 1 && name.is_none() {
+                    self.spans
+                        .get(&(ms, src))
+                        .and_then(|&(end, _)| self.voices.label(ms, end))
+                } else {
+                    None
+                };
                 format!(
                     "[{:02}:{:02}] {} · {}",
                     stamp / 60000,
                     stamp / 1000 % 60,
-                    if src == 1 {
-                        self.corrections
-                            .get(&ms)
-                            .or(self.assigned.as_ref())
-                            .or_else(|| self.matches.get(&(ms, src)))
-                            .or_else(|| self.tentative.get(&ms))
-                            .or(voice.as_ref())
-                            .map(String::as_str)
-                            .unwrap_or(LABELS[src])
-                    } else {
-                        LABELS[src]
-                    },
+                    name.or(voice.as_ref())
+                        .map(String::as_str)
+                        .unwrap_or(LABELS[src]),
                     line
                 )
             })
