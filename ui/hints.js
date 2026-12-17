@@ -11,7 +11,7 @@ let requestedPhase=null;
 let streamed=[],reading=null,heldMs=0,stoppingHints=false;
 const hintTimeNow=()=> (reading?.at??elapsed)-heldMs;
 function pauseHints(){
-  if(reading||!recording||locked||stoppingHints||!$('hint').querySelector('.idea'))return;
+  if(reading||!recording||locked||stoppingHints||!$('hint').querySelector('.hintTimer'))return;
   reading={at:elapsed,addressed:new Set(),publish:null};
   $('advice').classList.add('reading');
   $('hintNext').textContent=localize('Paused');
@@ -145,6 +145,7 @@ function renderHints(){
   list.classList.toggle('placeholder',!visible.length);
   if(!visible.length){
     list.textContent=hintPlaceholder();
+    resumeHints();
     return;
   }
   // Reuse unchanged rows so new suggestions preserve focus and reading position.
@@ -222,6 +223,7 @@ function renderHints(){
   }
   for(const n of Array.from(list.childNodes))if(!keep.has(n))n.remove();
   list.scrollTop=scroll;
+  if(!suggestions.length&&!streamed.length)resumeHints();
 }
 function bindHints(){
   const list=$('hint');

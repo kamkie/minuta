@@ -1800,6 +1800,17 @@ try {
   assert.equal(await page.locator('#pastHints article').count(),1);
   await close();
   await el('hintArchive').waitFor({state:'hidden'});
+  const dismissLast=page.locator('#hint .idea .icon').last();
+  await dismissLast.hover();
+  assert(await page.evaluate(()=>!!reading));
+  await dismissLast.click();
+  assert(await page.evaluate(async()=>{
+    if(reading||suggestions.length)return false;
+    window.waitToStream=false;
+    window.hintBatch=[{kind:'suggest',text:'Ustalmy kolejny krok.'}];
+    await update('hint');
+    return suggestions[0]?.text==='Ustalmy kolejny krok.';
+  }));
   await page.evaluate(()=>{$('hintTime').value='0';window.lecture='';});
   await el('stop').click();
   await el('saveTitle').waitFor();
