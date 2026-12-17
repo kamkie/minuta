@@ -34,13 +34,15 @@ function stopHints(){
 function tickHints(){
   if(reading)return;
   const now=hintTimeNow();
-  const active=suggestions.filter(h=>now-h.started<h.ttl_s*1000);
-  if(active.length!==suggestions.length){
+  const alive=h=>now-h.started<h.ttl_s*1000;
+  const active=suggestions.filter(alive),drafts=streamed.filter(alive);
+  if(active.length!==suggestions.length||drafts.length!==streamed.length){
     suggestions=active;
+    streamed=drafts;
     renderHints();
   }
   for(const timer of $('hint').querySelectorAll('.hintTimer')){
-    const remaining=Math.ceil((timer.expires-now)/1000);
+    const remaining=Math.max(0,Math.ceil((timer.expires-now)/1000));
     if(timer.seconds===remaining)continue;
     timer.seconds=remaining;
     timer.lastElementChild.textContent=remaining+' s';
@@ -466,12 +468,15 @@ async function generateHints(id,version,wait,reword,finishing){
     failed.delete('hint');
   }catch(e){
     if(!finished)logEvent('hint_failed',{duration_ms:duration()},id);
-    if(!stale()&&first!==null){
-      streamed=[];
-      syncHintSubjects();
-    }
     throw e;
-  }finally{finished=true;}
+  }finally{
+    finished=true;
+    if(streamed.length && !reading?.publish){
+      const discard=()=>{streamed=[];syncHintSubjects();};
+      if(reading)reading.publish=discard;
+      else discard();
+    }
+  }
 }
 function requestHints(wait,finishing=false){
   if(pending.has('hint'))return pending.get('hint');

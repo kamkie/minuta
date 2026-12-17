@@ -1634,6 +1634,12 @@ try {
   });
   assert.equal(voiceDemo.before,voiceDemo.revision);
   assert.equal(voiceDemo.voiceRevision,1);
+  await page.evaluate(()=>{
+    streamed=[{kind:'reply',text:'Short preview',started:hintTimeNow()-61000,ttl_s:60}];
+    renderHints();
+    tickHints();
+    if(streamed.length||$('hint').querySelector('.hintTimer'))throw Error('Expired preview remained');
+  });
   assert.match(await el('speaker').innerText(),/pyannote · 2/);
   assert.match(await el('captions').innerText(),/Mówca 2/);
   await tool('models').click();
