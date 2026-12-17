@@ -1259,21 +1259,29 @@ pub async fn run(
     }
     drop(shutdown);
     drop(senders);
-    if let Some(worker) = voices {
-        worker.finish(&feed, &dir).await;
-    }
-    if timeout(Duration::from_secs(if offline { 60 } else { 15 }), async {
-        while let Some(result) = jobs.join_next().await {
-            if result.is_err() {
-                feed.lock().unwrap().error = Some(
-                    crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.").into(),
-                );
-            }
+    let finish_voices = async {
+        if let Some(worker) = voices {
+            worker.finish(&feed, &dir).await;
         }
-    })
-    .await
-    .is_err()
-    {
+    };
+    let transcription_feed = feed.clone();
+    let finish_text = timeout(
+        Duration::from_secs(if offline { 60 } else { 15 }),
+        async move {
+            // Drop the lanes on timeout even if the speaker worker is still draining.
+            let mut jobs = jobs;
+            while let Some(result) = jobs.join_next().await {
+                if result.is_err() {
+                    transcription_feed.lock().unwrap().error = Some(
+                        crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.")
+                            .into(),
+                    );
+                }
+            }
+        },
+    );
+    let (result, ()) = tokio::join!(finish_text, finish_voices);
+    if result.is_err() {
         feed.lock().unwrap().error = Some(
             crate::i18n::tr(
                 "The end of the transcript was not received.",

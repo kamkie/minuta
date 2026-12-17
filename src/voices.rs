@@ -153,12 +153,21 @@ impl Worker {
 
     pub async fn finish(mut self, feed: &Feed, dir: &Path) {
         drop(self.tx);
-        match timeout(Duration::from_secs(4), self.task.join_next()).await {
+        // Drain concurrently with transcription. Include the eight seconds
+        // of queued audio and allow extra time for the final model pass.
+        match timeout(Duration::from_secs(12), self.task.join_next()).await {
             Ok(Some(Ok(_))) => (),
-            _ => {
+            Err(_) => {
                 self.task.shutdown().await;
-                failed(feed, dir);
+                crate::diagnostics::speech(
+                    dir,
+                    "voices_incomplete",
+                    1,
+                    feed.lock().unwrap().voices.through,
+                    false,
+                );
             }
+            _ => failed(feed, dir),
         }
     }
 }
@@ -187,7 +196,7 @@ async fn run(
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(15), output.next_line()).await??;
+    let ready = timeout(Duration::from_secs(45), output.next_line()).await??;
     if ready.as_deref().map(str::trim) != Some("ready") {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -212,7 +221,9 @@ async fn run(
                 }
                 Err(_) => continue,
             }
-            timeout(Duration::from_secs(6), input.write_all(&frame)).await??;
+            // Only the worker waits on pipe backpressure. Cancelling a partial
+            // frame would corrupt the stream. Stop bounds the entire drain.
+            input.write_all(&frame).await?;
         }
         input.shutdown().await
     };
