@@ -3,10 +3,15 @@ import json
 import struct
 import sys
 
+# Report a fixed stage rather than sending exception text from local libraries.
+stage = "imports"
+sys.excepthook = lambda *_: print(stage, flush=True)
+
 import numpy as np
 import onnxruntime as ort
 import sherpa_onnx
 
+stage = "models"
 options = ort.SessionOptions()
 options.intra_op_num_threads = 2
 options.inter_op_num_threads = 1
@@ -104,4 +109,5 @@ def run():
 
 
 if __name__ == "__main__":
+    stage = "inference"
     run()

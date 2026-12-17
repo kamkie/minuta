@@ -142,8 +142,8 @@ impl Worker {
         let (feed, dir) = (feed.clone(), dir.to_owned());
         task.spawn(async move {
             let result = run(runtime(), rx, &feed, &dir).await;
-            if result.is_err() {
-                failed(&feed, &dir);
+            if let Err(error) = &result {
+                failed(&feed, &dir, error.kind());
             }
             result
         });
@@ -174,14 +174,23 @@ impl Worker {
                     false,
                 );
             }
-            _ => failed(feed, dir),
+            _ => failed(feed, dir, io::ErrorKind::Other),
         }
     }
 }
 
-fn failed(feed: &Feed, dir: &Path) {
-    feed.lock().unwrap().voices.status = Some("failed");
-    crate::diagnostics::speech(dir, "voices_failed", 1, 0, false);
+fn failed(feed: &Feed, dir: &Path, kind: io::ErrorKind) {
+    let mut c = feed.lock().unwrap();
+    let event = match kind {
+        io::ErrorKind::NotFound => "voices_runtime_missing",
+        io::ErrorKind::TimedOut => "voices_start_timeout",
+        io::ErrorKind::Unsupported => "voices_import_failed",
+        io::ErrorKind::InvalidInput => "voices_model_failed",
+        _ if c.voices.status == Some("ready") => "voices_inference_failed",
+        _ => "voices_start_failed",
+    };
+    c.voices.status = Some("failed");
+    crate::diagnostics::speech(dir, event, 1, c.voices.through, false);
 }
 
 async fn run(
@@ -204,8 +213,11 @@ async fn run(
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let ready = timeout(Duration::from_secs(45), output.next_line()).await??;
-    if ready.as_deref().map(str::trim) != Some("ready") {
-        return Err(io::ErrorKind::InvalidData.into());
+    match ready.as_deref().map(str::trim) {
+        Some("ready") => (),
+        Some("imports") => return Err(io::ErrorKind::Unsupported.into()),
+        Some("models") => return Err(io::ErrorKind::InvalidInput.into()),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
     }
     feed.lock().unwrap().voices.status = Some("ready");
     crate::diagnostics::speech(dir, "voices_ready", 1, 0, false);
@@ -316,7 +328,7 @@ mod tests {
         let feed = Feed::default();
         let dir = tempfile::tempdir().unwrap();
         assert!(run(None, rx, &feed, dir.path()).await.is_err());
-        failed(&feed, dir.path());
+        failed(&feed, dir.path(), io::ErrorKind::NotFound);
         live::complete(&feed, dir.path(), 1, 500, "Still here").unwrap();
         assert!(
             feed.lock()
