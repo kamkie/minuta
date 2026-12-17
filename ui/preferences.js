@@ -776,6 +776,7 @@ function invalidateCatalog(account,service){
   localStorage.removeItem(key);
   if(account===$('account').value)syncCatalog();
 }
+let loadedAccount='';
 function loadProfile(){
   const account=$('account').value;
   const speechKey=choiceKey(account,'stt');
@@ -784,7 +785,10 @@ function loadProfile(){
     if(!localStorage.getItem(speechKey))localStorage.setItem(speechKey,previous);
     localStorage.removeItem('stt');
   }
-  const fallback=$('stt').value==='whisper'?'whisper':
+  // Keep local audio when adding or clearing an account, but keep named profiles independent.
+  const inheritLocal=(!account||!loadedAccount)&&$('stt').value==='whisper';
+  loadedAccount=account;
+  const fallback=inheritLocal?'whisper':
     configured(account)[0]==='gemini'?'gemini-transcribe-live-1':'gpt-live-transcribe';
   if(fallback==='whisper'&&!localStorage.getItem(speechKey))localStorage.setItem(speechKey,'whisper');
   speechOptions(localStorage.getItem(speechKey)||fallback);

@@ -1510,6 +1510,12 @@ try {
   await page.reload();
   await el('record').waitFor();
   assert.equal(await page.evaluate(()=>settings().model),'whisper');
+  await page.evaluate(()=>localStorage.removeItem(choiceKey('personal','stt')));
+  await tool('models').click();
+  await el('account').selectOption('personal');
+  assert.equal(await el('stt').inputValue(),'gpt-live-transcribe');
+  await el('account').selectOption('work');
+  assert.equal(await el('stt').inputValue(),'whisper');
   // Simulate a profile from before the model split, then drive the recorder clock.
   await page.evaluate(()=>{
     localStorage.clear();
