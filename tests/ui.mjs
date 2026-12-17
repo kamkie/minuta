@@ -75,12 +75,12 @@ try {
           };
         }
         case 'list_models':{
-          if(args.account==='work')return ['gpt-work-only'];
+          if(args.account==='work')return {'gpt-work-only':'analysis','gpt-work-transcribe':'speech'};
           if(args.service==='gemini' && window.breakGoogle)throw Error('HTTP 503');
           return {
-            openai:['gpt-6.3-astra','gpt-6-luna','gpt-5.4-mini','gpt-6.2-sol','gpt-6.1-terra','gpt-live-transcribe'],
-            claude:['claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5-5'],
-            gemini:['gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-transcribe-live-1','gemini-3.5-transcribe-live']
+            openai:{'gpt-6.3-astra':'analysis','gpt-6-luna':'analysis','gpt-5.4-mini':'analysis','gpt-6.2-sol':'analysis','gpt-6.1-terra':'analysis','gpt-live-transcribe':'speech','gpt-transcribe':'speech','gpt-image-2':'other'},
+            claude:{'claude-opus-5-5':'analysis','claude-haiku-5-5':'analysis','claude-sonnet-5-5':'analysis'},
+            gemini:{'gemini-4-carbon':'analysis','gemini-4-neon':'analysis','gemini-4-hydrogen':'analysis','gemini-transcribe-live-1':'speech','gemini-3.5-transcribe-live':'speech','gemini-next-transcribe-live':'speech','gemini-live-duplex-1':'other'}
           }[args.service];
         }
         case 'rename_meeting':
@@ -220,6 +220,7 @@ try {
   const tool=name=>el('tool'+name[0].toUpperCase()+name.slice(1));
   const close=()=>page.keyboard.press('Escape');
   await page.waitForFunction(()=>window.nativeLanguage==='en' && !locked);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await el('record').innerText(),'Start recording');
   assert.deepEqual(await page.evaluate(()=>['Ja','Me','Rozmówcy','Others'].map(speakerLabel)),['Me','Me (remote)','Others','Others (remote)']);
@@ -261,7 +262,7 @@ try {
   assert.equal(await el('account').inputValue(),'personal');
   assert.equal(await el('summaryTime').inputValue(),'180');
   assert.equal(await el('finalSummary').getAttribute('aria-pressed'),'true');
-  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),0);
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='refresh_prices'&&!c.args.force).length),1);
   assert(await el('record').isEnabled());
   const checks=()=>page.evaluate(()=>window.calls.filter(c=>c.command==='check_update').length);
@@ -322,6 +323,27 @@ try {
   await el('account').selectOption('');
   assert(await el('record').isDisabled());
   await el('account').selectOption('personal');
+  assert.equal(await el('stt').locator('option').count(),5);
+  assert.equal(await el('stt').locator('optgroup').first().getAttribute('label'),'Polecane');
+  await el('browseModels').click();
+  assert.equal(await el('catalogTask').inputValue(),'speech');
+  assert.equal(await page.locator('[data-model]').first().getAttribute('data-model'),'gpt-live-transcribe');
+  await el('catalogFilters').getByText('Gemini').click();
+  assert.equal(await page.locator('[data-model]').count(),3);
+  assert.equal(await page.locator('[data-model]').last().getAttribute('data-model'),'gemini-next-transcribe-live');
+  await el('catalogTask').selectOption('other');
+  assert.equal(await page.locator('[data-model]').count(),1);
+  await el('modelSearch').press('Enter');
+  assert(await el('picker').isVisible());
+  await el('catalogTask').selectOption('all');
+  assert.equal(await page.locator('[data-model]').count(),7);
+  assert(await page.locator('[data-model="gemini-live-duplex-1"]').isDisabled());
+  await page.screenshot({path:'target/all-models.png'});
+  await el('modelSearch').fill('gemini-next');
+  await el('modelSearch').press('Enter');
+  assert.equal(await page.evaluate(()=>settings().model),'gemini-next-transcribe-live');
+  assert.equal(await el('stt').locator('option').first().getAttribute('value'),'gemini-next-transcribe-live');
+  assert.match(await el('speechPrice').textContent(),/brak wyceny/);
   await el('stt').selectOption('gpt-transcribe');
   assert(await el('delay').isDisabled());
   await el('stt').selectOption('gemini-3.5-transcribe-live');
@@ -337,7 +359,9 @@ try {
   await el('brain').click();
   assert.equal(await el('modelSearch').inputValue(),'');
   assert.equal(await page.locator('[data-model]').count(),11);
-  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),3);
+  assert.equal(await page.locator('[data-model]').first().getAttribute('data-model'),'gpt-5.4-mini');
+  assert(await el('catalogTask').isHidden());
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==='list_models').length),0);
   assert.equal(await model('gpt-5.4-mini').getAttribute('aria-pressed'),'true');
   assert.match(await model('gpt-5.4-mini').innerText(),/0,75 \/ 4,5/);
   assert.match(await model('claude-opus-5-5').innerText(),/wbudowane/);
@@ -991,7 +1015,7 @@ try {
   assert(calls.some(c=>c.command==='vocabulary' && c.args.languages.includes('de') && c.args.keywords.includes('Kubernetes') && c.args.keywords.includes('GitOps')));
   assert(calls.some(c=>c.args?.request?.model==='claude-haiku-5-5'));
   assert(calls.some(c=>c.args?.request?.model==='gemini-4-neon'));
-  assert.equal(calls.filter(c=>c.command==='list_models').length,7);
+  assert.equal(calls.filter(c=>c.command==='list_models').length,4);
   assert.equal(params.settings.account,'personal');
   assert.equal(params.settings.polish_context,true);
   assert.equal(params.settings.adaptive,true);
@@ -1347,6 +1371,12 @@ try {
   assert.equal(await el('themeDark').getAttribute('aria-pressed'),'true');
   await el('themeLight').click();
   assert.equal(await el('themeLight').getAttribute('aria-pressed'),'true');
+  await page.evaluate(()=>{
+    const key=catalogKey('personal','gemini');
+    const old=JSON.parse(localStorage.getItem(key));
+    old.time-=hour+1000;
+    localStorage.setItem(key,JSON.stringify(old));
+  });
   await page.addInitScript(()=>window.breakGoogle=true);
   await page.reload();
   await el('languageQuick').click();
@@ -1383,6 +1413,9 @@ try {
   assert.match(await el('catalogStatus').innerText(),/HTTP 503/);
   await close();
   await el('account').selectOption('work');
+  assert.equal(await el('stt').locator('option[value="gemini-next-transcribe-live"]').count(),0);
+  await el('browseModels').click();
+  await model('gpt-work-transcribe').click();
   assert.deepEqual(await page.evaluate(()=>settings().keywords),[]);
   assert.deepEqual(await page.evaluate(()=>settings().languages),['pl','en']);
   await page.evaluate(()=>{addEntry('term','WorkOnly');vocabularyChanged();});
@@ -1393,6 +1426,15 @@ try {
   assert.equal(await model('gemini-4-neon').count(),0);
   assert.equal(await page.locator('[data-model]').count(),1);
   await close();
+  await el('account').selectOption('personal');
+  assert.equal(await el('stt').inputValue(),'gpt-live-transcribe');
+  assert.equal(await el('stt').locator('option[value="gpt-work-transcribe"]').count(),0);
+  await el('browseModels').click();
+  assert(await model('gemini-next-transcribe-live').isVisible());
+  assert.equal(await model('gpt-work-transcribe').count(),0);
+  await close();
+  await el('account').selectOption('work');
+  assert.equal(await el('stt').inputValue(),'gpt-work-transcribe');
   await el('account').selectOption('personal');
   assert.equal(await el('writer').getAttribute('value'),'gemini-4-neon');
   assert(await page.evaluate(()=>settings().keywords.includes('Kubernetes') && !settings().keywords.includes('WorkOnly')));
@@ -1557,6 +1599,16 @@ try {
     transcript='[00:02] Rozmówcy · We plan to begin a pilot.';
     renderTranscript($('captions'),transcript);
     revision=1;
+    if(!isOn('listenHints'))throw Error('Missing default listening follow-ups');
+    seen.hint=0;
+    lastStart.hint=null;
+    $('hintTime').value='0';
+    if(update('hint'))throw Error('Automatic follow-up in on-demand mode');
+    $('hintTime').value='15';
+    await update('hint');
+    if(!suggestions.length)throw Error('Automatic follow-up missing');
+    $('listenHints').click();
+    window.lecture='Ile czasu mamy na testy?';
     await requestHints(0);
   });
   assert.match(await el('hint').textContent(),/Słucham/);
@@ -1565,7 +1617,7 @@ try {
   await page.evaluate(()=>trackHintPreview('Rozmówcy · We may need another week.'));
   await el('hintNow').click();
   await page.evaluate(()=>pending.get('hint'));
-  assert.match(await el('hint').innerText(),/terminem pilotażu/);
+  assert.match(await el('hint').innerText(),/czasu mamy/);
   assert(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra.guidance.interim.includes('another week')));
   assert((await events()).some(e=>e.kind==='hint_finished'&&e.manual&&e.shown===1));
   await page.evaluate(async()=>{
@@ -1574,9 +1626,9 @@ try {
     await analyzeNewTurns(0);
     if(!suggestions.length)throw Error('Prefetch removed a manual hint');
     await requestHints(0);
-    if(memory.history.length!==1)throw Error('Quiet tick duplicated a manual hint');
+    if(memory.history.length!==2)throw Error('Quiet tick duplicated a manual hint');
   });
-  assert.match(await el('hint').innerText(),/terminem pilotażu/);
+  assert.match(await el('hint').innerText(),/czasu mamy/);
   await tool('prompts').click();
   await expandPrompt('hint');
   await el('hintTime').selectOption('15');
@@ -1593,7 +1645,7 @@ try {
     seen.hint=revision;
     for(const phase of ['waiting','tangent']){
       memory.phase=phase;
-      if(update('hint') || !$('hint').textContent.includes('terminem pilotażu'))throw Error('Interim cleared a requested hint');
+      if(update('hint') || !$('hint').textContent.includes('czasu mamy'))throw Error('Interim cleared a requested hint');
     }
     memory.phase='listening';
     await update('hint');

@@ -96,7 +96,7 @@ function setGoalEditor(editing){
 function renderGoal(){
   $('goalTitle').textContent=meetingGoal()?localize('Meeting goal'):localize('Inferred goal');
   $('goalText').textContent=meetingGoal()||memory.purpose||localize('Follow the conversation');
-  $('goalContext').textContent=[memory.role,memory.focus].filter(Boolean).join(' · ');
+  $('goalContext').textContent=[memory.role,memory.focus===$('goalText').textContent?'':memory.focus].filter(Boolean).join(' · ');
 }
 
 function selectTopic(id,fromHint=false){

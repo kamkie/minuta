@@ -73,6 +73,16 @@ test('explicit follow-ups bypass silence but respect pins, closed topics and ech
   }
 });
 
+test('a passive listener follows a new presentation without inheriting the last inferred goal',()=>{
+  const story=turnBatch(meetingTurns('[00:01] Rozmówcy · We are planning the workshop.'),null);
+  const state=restoreConversation({purpose:'Fix a printer',focus:'Printer'});
+  const change={phase:'listening',changes:[],focus:'Workshop'};
+  const run=(b,goal)=>mergeAnalysis(state,[],[],b,change,goal).memory.purpose;
+  assert.equal(run(story,''),'Workshop');
+  assert.equal(run(story,'Keep the equipment running'),'Fix a printer');
+  assert.equal(run(batch,''),'Fix a printer');
+});
+
 test('a meeting goal does not turn overheard dialogue into an agenda',()=>{
   const story=turnBatch(meetingTurns('[00:01] Rozmówcy · Nate is waiting.'),null);
   const change={...open('Nate'),asked:null,quote:'Nate is waiting.'};

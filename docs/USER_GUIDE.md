@@ -20,7 +20,9 @@ In **Models and account**, choose a personal or work profile. Under **API keys**
 | Transcribe completed phrases | OpenAI `gpt-transcribe` or local Whisper |
 | Conversation analysis, hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
 
-Each profile remembers its five analysis models independently. You can change them during a call. Minuta refreshes provider lists on startup, when you first choose a profile, after key changes, and hourly outside recordings. With analysis off it checks only the selected cloud transcription provider. If a refresh fails, the last list is still available. You can enter a model ID manually. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
+Each profile remembers its transcription model and five analysis models. You can change the analysis models during a call. The transcript menu keeps the recommended options above, local Whisper and your saved choice handy. Select **Browse all provider models** to find additional transcription models. Search by name, filter by provider or choose **All uses** to see everything returned by the providers. Rows for other uses are informational. Select analysis models in their own fields, where the current selection and quick suggestions appear first.
+
+Minuta loads cached lists immediately, checks for changes hourly outside recordings and fetches fresh lists after key changes. With analysis off, automatic checks cover cloud transcription providers only when cloud transcription is selected. If a refresh fails, the previous list stays available. You can enter a custom analysis model ID. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
 
 Open an analysis model picker to compare base input and output prices in USD per million tokens. **Refresh** checks model availability and, outside recordings, prices. The transcript setting shows the selected model’s per-channel rate and whether the provider lists it. Minuta keeps supported recording options available even when an account’s model list is incomplete. New speech protocols require app support.
 
@@ -67,7 +69,7 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. For automatic follow-ups during a presentation, open **Prompts → Hints**, choose a frequency and enable **Suggest follow-ups while listening**. This option starts off. It also lets automatic hints use a changing provisional caption after 15 seconds. Additional requests can increase API costs. Topic checks still use completed turns.
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. By default, automatic hints also run while you listen, at the frequency set in **Prompts → Hints**. They can use a changing live caption after 15 seconds. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topic checks still use completed turns.
 
 Choose a fast **Conversation analysis** model in **Models and account**. It reads completed turns in batches and remembers questions, answers, and unresolved parts. The separate **Hints** model checks proposed resolutions against the original question and quoted evidence, then suggests what to say. Both calls are billed. The checks can make mistakes, especially when speaker labels are uncertain.
 
@@ -125,7 +127,7 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
 | Conversation analysis | New transcript turns with recent context, working notes, goal, topics and matching reference excerpts |
-| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual and opt-in listening hints can include the last 2,000 characters of live captions. |
+| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual hints and automatic listening follow-ups can include the last 2,000 characters of live captions. |
 | Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |

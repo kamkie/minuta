@@ -271,8 +271,9 @@
     <header><h2 id="modelsTitle">Models and account</h2><button aria-label="Close model settings" data-close>×</button></header>
     <section id="models">
       <label>API account<select id="account"><option value="">Choose an account</option><option value="personal">Personal</option><option value="work">Work</option></select></label>
-      <label>Transcript<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="gpt-transcribe">OpenAI · gpt-transcribe (per phrase)</option><option value="gemini-transcribe-live-1">Gemini Transcribe Live 1</option><option value="gemini-3.5-transcribe-live">Gemini 3.5 Transcribe Live</option><option value="whisper">Whisper · local, per phrase</option></select></label>
+      <label>Transcript<select id="stt"><option value="gpt-live-transcribe">OpenAI · gpt-live-transcribe</option><option value="whisper">Whisper · local, per phrase</option></select></label>
       <small id="speechPrice"></small>
+      <button type="button" class="quiet" id="browseModels" aria-haspopup="dialog">Browse all provider models</button>
       <label>Latency<select id="delay"><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High · more context</option><option value="xhigh">Highest</option></select></label>
       <small id="delayHelp">For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.</small>
       <label id="contextLabel">Meeting context<input id="context" maxlength="800" placeholder="Topic, projects, names…"></label>
@@ -340,7 +341,7 @@
           <textarea id="hintPrompt" aria-label="Hint instructions">Give concise, distinct suggestions I can say directly. Prioritize a reply, then gaps and useful follow-ups.</textarea>
           <button class="quiet resetPrompt">Restore defaults</button>
           <button type="button" class="quiet device" id="useQA" aria-pressed="true">Use the latest question and answer in hints</button>
-          <button type="button" class="quiet device" id="listenHints" aria-pressed="false">Suggest follow-ups while listening</button>
+          <button type="button" class="quiet device" id="listenHints" aria-pressed="true">Suggest follow-ups while listening</button>
           <small>Uses live captions during long turns. Additional hints can increase API costs.</small>
         </details>
         <details data-task="ask">
@@ -380,6 +381,12 @@
     <div class="row"><small id="catalogStatus" role="status"></small><button class="quiet" id="refreshModels">Refresh</button></div>
     <small id="priceStatus" role="status"></small>
     <div id="catalogFilters" aria-label="Providers"></div>
+    <select id="catalogTask" aria-label="Model use" hidden>
+      <option value="speech">Transcription</option>
+      <option value="ids">Meeting analysis</option>
+      <option value="other">Other API</option>
+      <option value="all">All uses</option>
+    </select>
     <div id="catalog"></div>
   </dialog>
     </div>

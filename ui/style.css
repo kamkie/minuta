@@ -417,6 +417,11 @@ dialog #analysisSettings .modelChoice {
 #catalog .modelOption[aria-pressed=true] { color:var(--accent); background:var(--soft) }
 #catalog .modelOption span { color:var(--accent); font-size:12px; white-space:nowrap }
 #catalog .modelOption small { color:var(--muted); font-weight:400; margin:0 0 0 auto; text-align:right; font-variant-numeric:tabular-nums; flex-shrink:0; max-width:48% }
+#catalog .modelOption:disabled { opacity:1; cursor:default; color:var(--muted); background:transparent }
+#catalog .speechOption { display:grid; grid-template-columns:1fr auto; gap:2px 6px }
+#catalog .speechOption small { grid-column:1; grid-row:2; margin:0; max-width:100%; text-align:left }
+#catalog .speechOption span { grid-column:2; grid-row:1 / 3 }
+#browseModels { margin:4px 0 8px; color:var(--accent); font-size:12px }
 #priceStatus { margin:8px 0 0; line-height:1.45 }
 #catalog .manual { border:1px dashed var(--line); margin-top:12px; color:var(--accent) }
 #catalogFilters { display:flex; flex-wrap:wrap; gap:5px; padding:10px 0 3px }

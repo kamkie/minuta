@@ -27,10 +27,7 @@ fn lost() -> &'static str {
 const END: &str = r#"{"realtimeInput":{"audioStreamEnd":true}}"#;
 
 fn setup(s: &Settings) -> Result<Value> {
-    if !matches!(
-        s.model.as_str(),
-        "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live"
-    ) {
+    if !s.model.starts_with("gemini-") || !live::speech_model(&s.model) {
         return Err(crate::i18n::tr(
             "Unsupported Gemini Live model.",
             "Nieobsługiwany model Gemini Live.",
@@ -472,6 +469,11 @@ mod tests {
             "models/gemini-3.5-transcribe-live"
         );
         assert_eq!(legacy["setup"]["inputAudioTranscription"], *hints);
+        s.model = "gemini-next-transcribe-live".into();
+        assert_eq!(
+            setup(&s).unwrap()["setup"]["model"],
+            "models/gemini-next-transcribe-live"
+        );
         s.keywords = vec!["word".into(); 1001];
         assert!(setup(&s).is_err());
     }

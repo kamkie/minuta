@@ -270,7 +270,71 @@ End with one line {{"checks":[{{"id":"proposal id","relevant":true,"complete":tr
     })
 }
 
-fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String>), String> {
+type ModelList = std::collections::BTreeMap<String, &'static str>;
+
+// Keep every provider result. Classify destinations separately from discovery.
+fn model_kind(service: &str, id: &str, row: &Value) -> &'static str {
+    if provider(id) != service || id == "whisper" {
+        return "other";
+    }
+    let supports = |method: &str| {
+        row["supportedGenerationMethods"]
+            .as_array()
+            .is_none_or(|methods| {
+                methods
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case(method)))
+            })
+    };
+    if crate::live::speech_model(id) {
+        return if service != "gemini" || supports("bidiGenerateContent") {
+            "speech"
+        } else {
+            "other"
+        };
+    }
+    if service == "gemini" && !supports("generateContent") {
+        return "other";
+    }
+    let excluded = [
+        "audio",
+        "live",
+        "tts",
+        "realtime",
+        "transcribe",
+        "transcription",
+        "image",
+        "embedding",
+        "moderation",
+        "translate",
+        "video",
+        "robotics",
+        "diarize",
+        "embeddings",
+    ];
+    if id.split('-').any(|p| excluded.contains(&p))
+        || id.contains("computer-use")
+        || id.contains("search-preview")
+    {
+        return "other";
+    }
+    match service {
+        "gemini" | "claude" => "analysis",
+        "openai"
+            if id.starts_with("gpt-")
+                || id.starts_with("chatgpt-")
+                || id.starts_with("ft:gpt-")
+                || id.starts_with("codex-")
+                || (id.starts_with('o')
+                    && id.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) =>
+        {
+            "analysis"
+        }
+        _ => "other",
+    }
+}
+
+fn model_page(service: &str, body: &Value) -> Result<(ModelList, Option<String>), String> {
     let google = service == "gemini";
     let rows = body[if google { "models" } else { "data" }]
         .as_array()
@@ -278,54 +342,13 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
     let ids = rows
         .iter()
         .filter_map(|row| {
-            let id = row[if google { "name" } else { "id" }]
-                .as_str()?
-                .trim_start_matches("models/");
-            // A transcription adapter can be listed even without generateContent.
-            if matches!(
-                (service, id),
-                (
-                    "gemini",
-                    "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live"
-                ) | ("openai", "gpt-transcribe" | "gpt-live-transcribe")
-            ) {
-                return Some(id.to_owned());
-            }
-            if google
-                && row["supportedGenerationMethods"]
-                    .as_array()
-                    .is_some_and(|methods| !methods.iter().any(|m| m == "generateContent"))
-            {
-                return None;
-            }
-            let supported = match service {
-                "openai" => {
-                    id.starts_with("gpt-")
-                        || id.starts_with("chatgpt-")
-                        || id.starts_with("o3")
-                        || id.starts_with("o4")
-                }
-                "claude" => id.starts_with("claude-"),
-                "gemini" => id.starts_with("gemini-"),
-                _ => false,
+            let raw = row[if google { "name" } else { "id" }].as_str()?;
+            let id = if google {
+                raw.strip_prefix("models/").unwrap_or(raw)
+            } else {
+                raw
             };
-            let excluded = [
-                "audio",
-                "live",
-                "tts",
-                "realtime",
-                "transcrib",
-                "image",
-                "embedding",
-                "moderation",
-                "search-preview",
-                "computer-use",
-                "codex",
-                "translate",
-                "video",
-                "robotics",
-            ];
-            (supported && !excluded.iter().any(|part| id.contains(part))).then(|| id.to_owned())
+            (!id.is_empty()).then(|| (id.to_owned(), model_kind(service, id, row)))
         })
         .collect();
     let next = match service {
@@ -337,7 +360,7 @@ fn model_page(service: &str, body: &Value) -> Result<(Vec<String>, Option<String
 }
 
 #[tauri::command]
-pub async fn list_models(service: String, account: String) -> Result<Vec<String>, String> {
+pub async fn list_models(service: String, account: String) -> Result<ModelList, String> {
     let key = crate::live::provider_key(&service, &account)?;
     let client = CLIENT.as_ref().map_err(|_| {
         crate::i18n::tr(
@@ -345,7 +368,7 @@ pub async fn list_models(service: String, account: String) -> Result<Vec<String>
             "Nie można uruchomić klienta API.",
         )
     })?;
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = ModelList::new();
     let mut cursor = None;
     loop {
         let mut req = match service.as_str() {
@@ -404,7 +427,7 @@ pub async fn list_models(service: String, account: String) -> Result<Vec<String>
         }
         cursor = next;
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
 }
 
 fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, String> {
@@ -907,29 +930,36 @@ mod tests {
         let profile = std::env::var("MINUTA_CATALOG_PROFILE").unwrap();
         let ids = list_models(service.clone(), profile).await.unwrap();
         assert!(!ids.is_empty());
-        assert!(ids.iter().all(|id| provider(id) == service));
-        println!("{} models", ids.len());
+        assert!(
+            ids.iter()
+                .all(|(id, kind)| *kind == "other" || provider(id) == service)
+        );
+        println!(
+            "{} models, {} analysis, speech {:?}",
+            ids.len(),
+            ids.values().filter(|v| **v == "analysis").count(),
+            ids.iter()
+                .filter(|(id, kind)| **kind == "speech"
+                    || id.contains("transcri")
+                    || id.starts_with("whisper"))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn catalogs_keep_supported_text_and_speech_models_and_handle_pagination() {
         let google = json!({"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-transcribe-live-1","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-3.5-transcribe-live","supportedGenerationMethods":["bidiGenerateContent"]}],"nextPageToken":"two"});
-        assert_eq!(
-            model_page("gemini", &google).unwrap(),
-            (
-                vec![
-                    "gemini-4-neon".into(),
-                    "gemini-transcribe-live-1".into(),
-                    "gemini-3.5-transcribe-live".into()
-                ],
-                Some("two".into())
-            )
-        );
+        let (models, next) = model_page("gemini", &google).unwrap();
+        assert_eq!(next.as_deref(), Some("two"));
+        assert_eq!(models["gemini-4-neon"], "analysis");
+        assert_eq!(models["gemini-4-live"], "other");
+        assert_eq!(models["gemini-transcribe-live-1"], "speech");
+        assert_eq!(models["gemini-3.5-transcribe-live"], "speech");
         let openai = json!({"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-live-transcribe"},{"id":"gpt-image-2"}]});
-        assert_eq!(
-            model_page("openai", &openai).unwrap().0,
-            ["gpt-6.3-astra", "gpt-live-transcribe"]
-        );
+        let models = model_page("openai", &openai).unwrap().0;
+        assert_eq!(models["gpt-6.3-astra"], "analysis");
+        assert_eq!(models["gpt-live-transcribe"], "speech");
+        assert_eq!(models["gpt-image-2"], "other");
         let claude = json!({"data":[{"id":"claude-opus-5-5"}],"has_more":true,"last_id":"last"});
         assert_eq!(
             model_page("claude", &claude).unwrap().1.as_deref(),

@@ -81,8 +81,16 @@ pub fn provider_key(provider: &str, account: &str) -> Result<String> {
         })
 }
 
+pub fn speech_model(id: &str) -> bool {
+    let has = |word: &str| id.split('-').any(|s| s == word);
+    if !has("transcribe") || has("diarize") || has("tts") {
+        return false;
+    }
+    (id.starts_with("gemini-") && has("live")) || id.starts_with("gpt-")
+}
+
 fn session(s: &Settings) -> Result<Value> {
-    if !matches!(s.model.as_str(), "gpt-live-transcribe" | "gpt-transcribe") {
+    if !s.model.starts_with("gpt-") || !speech_model(&s.model) {
         return Err(
             crate::i18n::tr("Unsupported speech model.", "Nieobsługiwany model mowy.").into(),
         );
@@ -98,16 +106,24 @@ fn session(s: &Settings) -> Result<Value> {
         .into());
     }
     let mut t = json!({"model":s.model});
-    if s.model == "gpt-live-transcribe" {
+    if s.model.split('-').any(|s| s == "live") {
         t["delay"] = json!(s.delay)
     }
-    if !s.languages.is_empty() {
+    let legacy = s.model.starts_with("gpt-4o-");
+    if legacy && s.languages.len() == 1 {
+        t["language"] = json!(s.languages[0]);
+    } else if !legacy && !s.languages.is_empty() {
         t["languages"] = json!(s.languages)
     }
-    if !s.keywords.is_empty() {
+    if !legacy && !s.keywords.is_empty() {
         t["keywords"] = json!(s.keywords)
     }
     let mut context = s.context.trim().to_owned();
+    if legacy && !s.keywords.is_empty() {
+        context = format!("{context} {}", s.keywords.join(", "))
+            .trim()
+            .to_owned();
+    }
     if s.polish_context
         && s.languages.iter().any(|l| l == "pl")
         && s.languages.iter().any(|l| l == "en")

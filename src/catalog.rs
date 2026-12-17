@@ -93,16 +93,15 @@ impl Catalog {
             }
             match row["mode"].as_str() {
                 Some("audio_transcription") => {
-                    let rate = match id {
-                        "gpt-live-transcribe" | "gpt-transcribe" => {
-                            positive(row, "input_cost_per_second").map(|v| v * 60.)
-                        }
+                    if !crate::live::speech_model(id) {
+                        continue;
+                    }
+                    let rate = match row["litellm_provider"].as_str() {
+                        Some("openai") => positive(row, "input_cost_per_second").map(|v| v * 60.),
                         // Google's blended estimate assumes 25 audio tokens/sec and 175 text tokens/min.
-                        "gemini-transcribe-live-1" | "gemini-3.5-transcribe-live" => {
-                            positive(row, "input_cost_per_audio_token")
-                                .zip(positive(row, "output_cost_per_token"))
-                                .map(|(i, o)| i * 1500. + o * 175.)
-                        }
+                        Some("gemini") => positive(row, "input_cost_per_audio_token")
+                            .zip(positive(row, "output_cost_per_token"))
+                            .map(|(i, o)| i * 1500. + o * 175.),
                         _ => None,
                     };
                     if let Some(rate) = rate {
@@ -252,23 +251,24 @@ pub async fn refresh_prices(
 pub fn model_prices(ids: Vec<String>) -> Value {
     let book = ACTIVE.read().unwrap();
     let mut text = BTreeMap::new();
-    for id in ids {
-        let live = book.lookup(&id, 0);
+    for id in &ids {
+        let live = book.lookup(id, 0);
         let display = live
             .map(|(i, _, o)| (i, o))
-            .or_else(|| pricing::bundled(&id, 0).map(|(i, _, o)| (i, o)));
+            .or_else(|| pricing::bundled(id, 0).map(|(i, _, o)| (i, o)));
         if let Some((i, o)) = display {
             text.insert(id, json!({"input":i,"output":o,"live":live.is_some()}));
         }
     }
     let mut audio = BTreeMap::new();
-    for id in [
-        "gpt-live-transcribe",
-        "gpt-transcribe",
-        "gemini-transcribe-live-1",
-        "gemini-3.5-transcribe-live",
-        "whisper",
-    ] {
+    for id in ids
+        .iter()
+        .map(String::as_str)
+        .chain(["gpt-transcribe", "whisper"])
+    {
+        if id != "whisper" && !crate::live::speech_model(id) {
+            continue;
+        }
         let live = book.audio.get(id).copied();
         audio.insert(
             id,
@@ -300,6 +300,7 @@ mod tests {
             "gemini/gemini-text":{"litellm_provider":"gemini","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "claude-fast":{"litellm_provider":"anthropic","mode":"chat","input_cost_per_token":0.000001,"output_cost_per_token":0.000003},
             "gpt-transcribe":{"litellm_provider":"openai","mode":"audio_transcription","input_cost_per_second":0.0001},
+            "gpt-next-transcribe":{"litellm_provider":"openai","mode":"audio_transcription","input_cost_per_second":0.0002},
             "gemini/gemini-3.5-transcribe-live":{"litellm_provider":"gemini","mode":"audio_transcription","input_cost_per_audio_token":0.0000035,"output_cost_per_token":0.000021},
             "gemini/gemini-transcribe-live-1":{"litellm_provider":"gemini","mode":"audio_transcription","input_cost_per_audio_token":0.0000025,"output_cost_per_token":0.000015}
         });
@@ -322,6 +323,7 @@ mod tests {
         assert_eq!(restored.lookup("gemini-text", 0), Some((1., None, 3.)));
         assert_eq!(restored.lookup("gpt-6-luna", 0), Some((2., Some(0.01), 8.)));
         assert!((restored.audio["gpt-transcribe"] - 0.006).abs() < 1e-10);
+        assert!((restored.audio["gpt-next-transcribe"] - 0.012).abs() < 1e-10);
         assert!((restored.audio["gemini-transcribe-live-1"] - 0.006375).abs() < 1e-10);
         assert!((restored.audio["gemini-3.5-transcribe-live"] - 0.008925).abs() < 1e-10);
         assert!(Catalog::parse(&json!({}), Utc::now().timestamp()).is_none());
@@ -336,7 +338,8 @@ mod tests {
     async fn public_prices() {
         let book = download().await.unwrap();
         println!("{} text models, audio {:?}", book.text.len(), book.audio);
-        assert_eq!(book.audio.len(), 4);
+        assert!(book.audio.contains_key("gemini-3.5-transcribe-live"));
+        assert!(book.audio.contains_key("gemini-transcribe-live-1"));
         for id in ["gpt-6.1-terra", "gemini-4-neon", "claude-haiku-5-5"] {
             for input in [0, 300000] {
                 let price = book.lookup(id, input).expect("missing standard rate");

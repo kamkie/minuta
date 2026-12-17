@@ -82,7 +82,8 @@ function turnBatch(turns,cursor){
     next.push(turnHash(turns[end]));
     size+=turns[end++].text.length+32;
   }
-  return {start,end,firstNew:turns[start].index,turns:turns.slice(Math.max(0,start-3),end),cursor:next};
+  const userSpoke=turns.some((t,i)=>i<end && t.speaker==='Ja');
+  return {start,end,firstNew:turns[start].index,turns:turns.slice(Math.max(0,start-3),end),cursor:next,userSpoke};
 }
 function readAnalysis(raw){
   const start=raw.indexOf('{'),end=raw.lastIndexOf('}');
@@ -125,6 +126,9 @@ function mergeAnalysis(memory,items,before,batch,analysis,goal){
   const state={...memory,phase:analysis.phase,cursor:batch.cursor,
     purpose:textField(analysis.purpose)||memory.purpose,role:textField(analysis.role)||memory.role,
     focus:textField(analysis.focus)||memory.focus};
+  // With only computer audio, a previous presentation is weak evidence of the
+  // listener's goal. Follow the current subject until the listener participates.
+  if(state.phase==='listening'&&!goal&&!batch.userSpoke)state.purpose=state.focus;
   const topics=items.slice();
   const reviews=new Map(memory.reviews.map(r=>[r.id,r]));
   const quiet=['listening','tangent'].includes(state.phase);

@@ -59,7 +59,7 @@ function controls() {
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
   syncMeetings();
-  for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && !supportsDelay($('stt').value));
   for(const id of [...modelIds,'finalSummary'])$(id).disabled=locked;
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','quality','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
@@ -264,7 +264,7 @@ const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString(uiLocale,{maximumFractionDigits:2})+' s';
-const preferences=['autoRepair','account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','listenHints','showMetrics'];
+const preferences=['autoRepair','account','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','listenHints','showMetrics'];
 
 let logWarning=false, meterFailed=false;
 function logEvent(kind,details={},id=active){
@@ -322,7 +322,7 @@ async function initialize(){
     });
   }
   const saved=['personal','work'].filter(account=>keys[account].includes('Windows'));
-  if(!$('account').value && saved.length===1 && $('stt').value!=='whisper'){
+  if(!$('account').value && saved.length===1 && (localStorage.getItem(choiceKey('','stt'))||localStorage.getItem('stt'))!=='whisper'){
     $('account').value=saved[0];
   }
   $('toggleMetrics').onclick=()=>$('showMetrics').click();
