@@ -41,6 +41,8 @@ pub struct Settings {
     pub polish_context: bool,
     #[serde(default)]
     pub adaptive: bool,
+    #[serde(default)]
+    pub voices: bool,
 }
 
 pub fn key(account: &str) -> Result<String> {
@@ -300,6 +302,7 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
 
 #[derive(Default)]
 pub struct Captions {
+    pub voices: crate::voices::Timeline,
     pub spans: BTreeMap<(u64, usize), (u64, u64)>,
     pub pair: bool,
     pub assigned: Option<String>,
@@ -345,6 +348,7 @@ impl Captions {
     // are relative to the current segment, including after a reconnect.
     pub fn resume(prefix: String, offset_ms: u64) -> Feed {
         Arc::new(Mutex::new(Self {
+            voices: crate::voices::Timeline::resume(&prefix),
             prefix,
             offset_ms,
             ..Self::default()
@@ -581,7 +585,7 @@ impl Captions {
     }
     // Keep recognizing while e.g. an editor temporarily locks the export.
     // Every snapshot contains all committed turns, including earlier failed writes.
-    fn checkpoint(&mut self, dir: &std::path::Path) {
+    pub(crate) fn checkpoint(&mut self, dir: &std::path::Path) {
         self.write_error = crate::store::transcript_path(dir)
             .and_then(|path| crate::store::replace(&path, self.transcript()))
             .err()
@@ -612,6 +616,11 @@ impl Captions {
             .iter()
             .map(|(&(ms, src), line)| {
                 let stamp = self.offset_ms.saturating_add(ms);
+                let voice = self
+                    .spans
+                    .get(&(ms, src))
+                    .filter(|_| src == 1)
+                    .and_then(|&(end, _)| self.voices.label(ms, end));
                 format!(
                     "[{:02}:{:02}] {} · {}",
                     stamp / 60000,
@@ -622,6 +631,7 @@ impl Captions {
                             .or(self.assigned.as_ref())
                             .or_else(|| self.matches.get(&(ms, src)))
                             .or_else(|| self.tentative.get(&ms))
+                            .or(voice.as_ref())
                             .map(String::as_str)
                             .unwrap_or(LABELS[src])
                     } else {
@@ -1107,6 +1117,8 @@ pub async fn run(
     let mut checked = Instant::now();
     let mut stamp = 0;
     let offline = settings.borrow().model == "whisper";
+    let voices_enabled = settings.borrow().voices;
+    let mut voices = None;
     let mut senders = [None, None];
     let (shutdown, stopping) = tokio::sync::watch::channel(());
     let mut jobs = tokio::task::JoinSet::new();
@@ -1222,6 +1234,11 @@ pub async fn run(
             match rx.try_recv() {
                 Ok(p) => {
                     stamp = p.ms;
+                    if voices_enabled && p.source == 1 {
+                        voices
+                            .get_or_insert_with(|| crate::voices::Worker::start(&feed, &dir))
+                            .offer(&p);
+                    }
                     if let Some(tx) = &senders[p.source]
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
@@ -1242,6 +1259,9 @@ pub async fn run(
     }
     drop(shutdown);
     drop(senders);
+    if let Some(worker) = voices {
+        worker.finish(&feed, &dir).await;
+    }
     if timeout(Duration::from_secs(if offline { 60 } else { 15 }), async {
         while let Some(result) = jobs.join_next().await {
             if result.is_err() {

@@ -17,12 +17,21 @@ mod speakers;
 mod store;
 mod teams;
 mod updates;
+mod voices;
 mod whisper;
 
 use audio::Recorder;
 use std::{fs, path::PathBuf, process::Command, sync::Mutex};
 use store::{Document, Meeting, Result};
 use tauri::{Manager, State};
+
+fn runtime_dir(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = std::env::var_os("MINUTA_TEST_HOME") {
+        return Some(PathBuf::from(home).join(name));
+    }
+    Some(std::env::current_exe().ok()?.parent()?.join(name))
+}
 
 struct App {
     root: PathBuf,
@@ -226,7 +235,7 @@ fn accounts() -> serde_json::Value {
             }
         })
     };
-    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok()})
+    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"voices":voices::installed()})
 }
 
 fn groups(ids: &[String]) -> Result<[bool; 2]> {
@@ -547,7 +556,7 @@ async fn start(
 }
 
 #[tauri::command]
-fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
+fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
@@ -560,9 +569,10 @@ fn meter(app: State<App>, revision: u64) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "costs":report,
         "speaker":c.panel.last().map(|row|&row.name),
+        "voices":c.voices.status,"voiceCount":c.voices.count,"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
-        "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision).then(||c.transcript())
+        "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.transcript())
     }))
 }
 

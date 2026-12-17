@@ -282,7 +282,9 @@
         <small>Minuta adapts the threshold to background noise, boosts quiet microphones for OpenAI and allows longer pauses. This can increase audio costs.</small>
       </div>
       <button type="button" class="quiet device" id="teams" aria-pressed="true">Speaker names from the Teams transcript</button>
-      <p>Open the transcript in your Teams meeting. When no name matches, Minuta shows “Me” and “Others”.</p>
+      <small>Open the transcript in Teams to match names to speech.</small>
+      <button type="button" class="quiet device" id="voices" aria-pressed="false" aria-describedby="voicesHelp">Local speaker detection · pyannote</button>
+      <small id="voicesHelp"></small>
       <button id="pair" class="quiet device" type="button" aria-pressed="false">One-on-one</button>
       <label id="pairLabel" hidden>Remote speaker<input id="pairName" placeholder="Detect from Teams" maxlength="100"></label>
       <div id="repairSettings">
