@@ -56,6 +56,33 @@ test('partial response, tangent, return and explicit negative answer',()=>{
   assert.deepEqual(rankHints([prompt],settled,back.memory,[],[],''),[]);
 });
 
+test('explicit follow-ups bypass silence but respect pins, closed topics and echoes',()=>{
+  const ask={kind:'ask',text:'How will we measure the result?'};
+  const pin={kind:'reply',text:'I can help.'};
+  const old={kind:'clarify',id:'closed',text:'Is it Monday?'};
+  const echo={kind:'ask',text:'Was it approved?'};
+  for(const phase of ['waiting','listening','tangent']){
+    const state=restoreConversation({phase,pins:[pin]});
+    const counts={};
+    const rank=invited=>rankHints([ask,pin,old,echo],[],state,[],[hintKey(echo.text)],'',false,{invited,counts});
+    assert.deepEqual(rank(false),[]);
+    assert.equal(counts.quiet,4);
+    assert.deepEqual(rank(true),[ask]);
+    assert.equal(counts.inactive,1);
+    assert.equal(counts.duplicates,2);
+  }
+});
+
+test('a passive listener follows a new presentation without inheriting the last inferred goal',()=>{
+  const story=turnBatch(meetingTurns('[00:01] Rozmówcy · We are planning the workshop.'),null);
+  const state=restoreConversation({purpose:'Fix a printer',focus:'Printer'});
+  const change={phase:'listening',changes:[],focus:'Workshop'};
+  const run=(b,goal)=>mergeAnalysis(state,[],[],b,change,goal).memory.purpose;
+  assert.equal(run(story,''),'Workshop');
+  assert.equal(run(story,'Keep the equipment running'),'Fix a printer');
+  assert.equal(run(batch,''),'Fix a printer');
+});
+
 test('a meeting goal does not turn overheard dialogue into an agenda',()=>{
   const story=turnBatch(meetingTurns('[00:01] Rozmówcy · Nate is waiting.'),null);
   const change={...open('Nate'),asked:null,quote:'Nate is waiting.'};

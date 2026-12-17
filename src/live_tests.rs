@@ -137,6 +137,43 @@ fn config() -> Settings {
 }
 
 #[test]
+fn discovered_transcription_models_use_their_session_format() {
+    let mut s = config();
+    s.model = "gpt-live-transcribe-2026-12-01".into();
+    assert_eq!(
+        session(&s).unwrap()["session"]["audio"]["input"]["transcription"]["delay"],
+        "medium"
+    );
+    s.model = "gpt-4o-mini-transcribe".into();
+    s.languages.truncate(1);
+    let t = &session(&s).unwrap()["session"]["audio"]["input"]["transcription"];
+    assert_eq!(t["language"], "pl");
+    assert_eq!(t["prompt"], "Sprint Argo CD");
+    assert!(t.get("keywords").is_none() && t.get("languages").is_none());
+    s.model = "gpt-4o-transcribe-diarize".into();
+    assert!(session(&s).is_err());
+}
+
+#[tokio::test]
+#[ignore = "Opens OpenAI transcription sessions without sending audio"]
+async fn configured_transcription_sessions() {
+    let mut s = config();
+    s.account = std::env::var("MINUTA_CATALOG_PROFILE").unwrap();
+    let models = crate::notes::list_models("openai".into(), s.account.clone())
+        .await
+        .unwrap();
+    for (model, kind) in models {
+        if kind != "speech" {
+            continue;
+        }
+        s.model = model;
+        println!("Checking {}", s.model);
+        let mut ws = connect(&s).await.unwrap();
+        let _ = ws.close(None).await;
+    }
+}
+
+#[test]
 fn language_hints_apply_to_same_session() {
     let mut s = config();
     let v = session(&s).unwrap();

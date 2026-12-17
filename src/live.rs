@@ -81,8 +81,16 @@ pub fn provider_key(provider: &str, account: &str) -> Result<String> {
         })
 }
 
+pub fn speech_model(id: &str) -> bool {
+    let has = |word: &str| id.split('-').any(|s| s == word);
+    if !has("transcribe") || has("diarize") || has("tts") {
+        return false;
+    }
+    (id.starts_with("gemini-") && has("live")) || id.starts_with("gpt-")
+}
+
 fn session(s: &Settings) -> Result<Value> {
-    if !matches!(s.model.as_str(), "gpt-live-transcribe" | "gpt-transcribe") {
+    if !s.model.starts_with("gpt-") || !speech_model(&s.model) {
         return Err(
             crate::i18n::tr("Unsupported speech model.", "Nieobsługiwany model mowy.").into(),
         );
@@ -98,16 +106,24 @@ fn session(s: &Settings) -> Result<Value> {
         .into());
     }
     let mut t = json!({"model":s.model});
-    if s.model == "gpt-live-transcribe" {
+    if s.model.split('-').any(|s| s == "live") {
         t["delay"] = json!(s.delay)
     }
-    if !s.languages.is_empty() {
+    let legacy = s.model.starts_with("gpt-4o-");
+    if legacy && s.languages.len() == 1 {
+        t["language"] = json!(s.languages[0]);
+    } else if !legacy && !s.languages.is_empty() {
         t["languages"] = json!(s.languages)
     }
-    if !s.keywords.is_empty() {
+    if !legacy && !s.keywords.is_empty() {
         t["keywords"] = json!(s.keywords)
     }
     let mut context = s.context.trim().to_owned();
+    if legacy && !s.keywords.is_empty() {
+        context = format!("{context} {}", s.keywords.join(", "))
+            .trim()
+            .to_owned();
+    }
     if s.polish_context
         && s.languages.iter().any(|l| l == "pl")
         && s.languages.iter().any(|l| l == "en")
@@ -301,6 +317,7 @@ pub struct Captions {
     pub panel: Vec<crate::teams::Entry>,
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
+    gemini_preview: [Option<(u64, u64)>; 2],
     pub revision: u64,
     write_error: Option<String>,
     pub error: Option<String>,
@@ -678,9 +695,48 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
     })
 }
 
-pub fn partial(feed: &Feed, source: usize, text: &str) {
+pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64) {
     let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = Some((start, end));
     c.partial.insert((source, String::new()), text.to_owned());
+}
+
+pub fn gemini_timestamp(c: &Captions, source: usize, mut ms: u64) -> u64 {
+    while c.lines.contains_key(&(ms, source)) {
+        ms += 1;
+    }
+    ms
+}
+
+pub fn recover_gemini_preview(
+    feed: &Feed,
+    dir: &std::path::Path,
+    source: usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    let mut c = feed.lock().unwrap();
+    let start = gemini_timestamp(&c, source, start);
+    c.gemini_preview[source] = None;
+    let Some(text) = c
+        .partial
+        .remove(&(source, String::new()))
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+    else {
+        return false;
+    };
+    let key = (start, source);
+    c.spans.insert(key, (end.max(start + 50), 0));
+    c.lines.insert(
+        key,
+        format!(
+            "[niepotwierdzone] {}",
+            text.trim().replace(['\n', '\r'], " ")
+        ),
+    );
+    c.revision += 1;
+    c.checkpoint(dir);
+    true
 }
 
 pub fn complete(
@@ -702,6 +758,7 @@ pub fn complete_with_language(
     language: Option<&str>,
 ) -> Result<()> {
     let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
     c.insert_language(ms, source, text.trim(), language);
     c.checkpoint(dir);
@@ -1080,6 +1137,29 @@ pub async fn run(
                                 stream(ws, i, &mut packets, &f, &dir, s.clone()).await
                             };
                             let Err(e) = result else { break };
+                            let (interim, span) = {
+                                let c = f.lock().unwrap();
+                                (
+                                    c.partial.iter().any(|((source, _), line)| {
+                                        *source == i && !line.trim().is_empty()
+                                    }),
+                                    c.gemini_preview[i],
+                                )
+                            };
+                            crate::diagnostics::connection(
+                                &dir,
+                                i,
+                                false,
+                                started.elapsed(),
+                                interim,
+                            );
+                            // Preserve the last preview on any Gemini failure, including
+                            // failed boundary sends. Record the disconnect before consuming it.
+                            if let Some((start, end)) = span
+                                && recover_gemini_preview(&f, &dir, i, start, end)
+                            {
+                                crate::diagnostics::speech(&dir, "speech_recovered", i, end, true);
+                            }
                             {
                                 let mut c = f.lock().unwrap();
                                 c.partial.retain(|(source, _), _| *source != i);
@@ -1110,6 +1190,7 @@ pub async fn run(
                             };
                             final_attempt = packets.is_closed();
                             ws = next;
+                            crate::diagnostics::connection(&dir, i, true, started.elapsed(), false);
                             f.lock().unwrap().error = Some(
                                 crate::i18n::tr(
                                     "Reconnected. The transcript may have a gap.",

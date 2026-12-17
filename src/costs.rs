@@ -385,6 +385,7 @@ mod tests {
         for (engine, usd) in [
             ("gpt-transcribe", 0.0045),
             ("gemini-transcribe-live-1", 0.0064),
+            ("gemini-3.5-transcribe-live", 0.009),
             ("whisper", 0.0),
         ] {
             let mut r = Report::new(engine);

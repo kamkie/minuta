@@ -615,12 +615,7 @@ impl Archive {
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
-        if latest
-            && !matches!(
-                self.model.as_str(),
-                "gpt-live-transcribe" | "gpt-transcribe"
-            )
-        {
+        if latest && !(self.model.starts_with("gpt-") && crate::live::speech_model(&self.model)) {
             return Ok(());
         }
         settings.languages = self.languages.clone();

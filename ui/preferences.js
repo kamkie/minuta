@@ -399,8 +399,8 @@ function renderSettings(){
   const account=$('account').selectedOptions[0]?.textContent;
   $('modelTag').textContent=(offline?'Whisper':model)+(ai||!offline?' · '+account:localize(' · local'));
   $('termsTag').textContent=(dict.language.map(c=>c.toUpperCase()).join(' + ')||localize('Detect'))+localize(' · Terms: ')+dict.term.length;
-  $('delay').disabled=model!=='gpt-live-transcribe'||recording||locked;
-  $('delayHelp').hidden=model!=='gpt-live-transcribe';
+  $('delay').disabled=!supportsDelay(model)||recording||locked;
+  $('delayHelp').hidden=!supportsDelay(model);
   $('adaptiveControls').hidden=!model.startsWith('gpt-');
   $('polishContext').hidden=!model.startsWith('gpt-') || !dict.language.includes('pl') || !dict.language.includes('en');
   $('analysisSettings').hidden=!ai;
@@ -676,7 +676,29 @@ const choiceKey=(account,id)=>'model.'+account+'.'+id;
 const hour=60*60*1000;
 let redrawCatalog=()=>{};
 let prices={updated:0,text:{},audio:{}}, priceBusy=false, priceError=false, priceAttempt=0, priceRequest=0;
-const isSpeech=id=>Array.from($('stt').options).some(option=>option.value===id);
+const supportsDelay=id=>id.startsWith('gpt-')&&id.split('-').includes('live');
+// Defaults for first use or an incomplete/offline provider list. These do not
+// determine which IDs the provider is allowed to add.
+const bundledSpeech=['gpt-live-transcribe','gpt-transcribe','gemini-transcribe-live-1','gemini-3.5-transcribe-live'];
+function speechOptions(selected=$('stt').value){
+  const field=$('stt'), account=$('account').value;
+  const groups=[], offered=new Set();
+  function group(title,ids){
+    const node=document.createElement('optgroup');
+    node.label=title;
+    for(const id of ids){
+      if(offered.has(id)||id==='whisper')continue;
+      offered.add(id);
+      node.append(new Option(id==='gpt-transcribe'?localize('OpenAI · gpt-transcribe (per phrase)'):id,id));
+    }
+    if(node.childElementCount)groups.push(node);
+  }
+  const recommended=bundledSpeech.filter(id=>!catalog(account,provider(id)).other.includes(id));
+  if(selected&&!recommended.includes(selected))group(localize('Saved selection'),[selected]);
+  group(localize('Recommended'),recommended);
+  field.replaceChildren(...groups,new Option(localize('Whisper · local, per phrase'),'whisper'));
+  field.value=selected||'gpt-live-transcribe';
+}
 const usdRate=n=>n.toLocaleString(uiLocale,{maximumSignificantDigits:5});
 function priceSource(){
   return prices.updated?'LiteLLM · '+new Date(prices.updated*1000).toLocaleDateString(uiLocale):localize('Built-in rates');
@@ -685,15 +707,20 @@ function renderSpeechPrice(id){
   const rate=prices.audio[id], repair=prices.audio['gpt-transcribe'];
   const account=$('account').value, service=provider(id);
   const data=configured(account).includes(service)?catalog(account,service):null;
-  const status=data?.time && !data.error && !data.busy?localize(data.speech.includes(id)?'Listed by provider':'Not listed by provider'):'';
-  $('speechPrice').hidden=!rate||id==='whisper';
-  $('speechPrice').textContent=rate?[usdRate(rate.rate)+' '+localize('USD/min per channel'),rate.live?priceSource():localize('Built-in rates'),status].filter(Boolean).join(' · '):'';
+  const status=data?.time?localize(data.speech.includes(id)?'Listed by provider':'Not listed by provider'):'';
+  $('speechPrice').hidden=id==='whisper';
+  $('speechPrice').textContent=[rate?.rate!=null?usdRate(rate.rate)+' '+localize('USD/min per channel'):localize('unpriced'),
+    rate?.rate!=null?(rate.live?priceSource():localize('Built-in rates')):'',status,data?.error?localize('Refresh failed'):''].filter(Boolean).join(' · ');
   $('repairPrice').textContent=localize('After recording, OpenAI transcribes flagged clips again.')+(repair?' '+usdRate(repair.rate)+' USD/min':'');
 }
 let priceReadError=false;
 async function showPrices(){
   const account=$('account').value, request=++priceRequest;
-  const ids=configured(account).flatMap(service=>catalog(account,service).ids);
+  const ids=[...new Set([...configured(account).flatMap(service=>{
+    const data=catalog(account,service);
+    return [...data.ids,...data.speech];
+  }),
+    ...Array.from($('stt').options,o=>o.value)])];
   try{
     const result=await invoke('model_prices',{ids});
     if(request!==priceRequest)return;
@@ -730,9 +757,12 @@ function catalog(account,service){
   if(!catalogEntries.has(key)){
     let cached;
     try{cached=JSON.parse(localStorage.getItem(key));}catch{ /* fetch a fresh copy */ }
-    const ids=Array.isArray(cached?.ids)?cached.ids.filter(id=>typeof id==='string' && provider(id)===service):[];
-    const speech=Array.isArray(cached?.speech)?cached.speech.filter(isSpeech):[];
-    catalogEntries.set(key,{ids,speech,time:Number(cached?.time)||0,busy:false,error:'',attempt:0});
+    const valid=id=>typeof id==='string' && id && provider(id)===service;
+    const ids=Array.isArray(cached?.ids)?cached.ids.filter(valid):[];
+    const speech=Array.isArray(cached?.speech)?cached.speech.filter(valid):[];
+    const other=Array.isArray(cached?.other)?cached.other.filter(id=>typeof id==='string'):[];
+    const time=Number(cached?.time)||0;
+    catalogEntries.set(key,{ids,speech,other,time,cached:!!time,busy:false,error:'',attempt:Array.isArray(cached?.other)?time:0});
   }
   return catalogEntries.get(key);
 }
@@ -746,8 +776,22 @@ function invalidateCatalog(account,service){
   localStorage.removeItem(key);
   if(account===$('account').value)syncCatalog();
 }
+let loadedAccount='';
 function loadProfile(){
   const account=$('account').value;
+  const speechKey=choiceKey(account,'stt');
+  const previous=localStorage.getItem('stt');
+  if(previous){
+    if(!localStorage.getItem(speechKey))localStorage.setItem(speechKey,previous);
+    localStorage.removeItem('stt');
+  }
+  // Keep local audio when adding or clearing an account, but keep named profiles independent.
+  const inheritLocal=(!account||!loadedAccount)&&$('stt').value==='whisper';
+  loadedAccount=account;
+  const fallback=inheritLocal?'whisper':
+    configured(account)[0]==='gemini'?'gemini-transcribe-live-1':'gpt-live-transcribe';
+  if(fallback==='whisper'&&!localStorage.getItem(speechKey))localStorage.setItem(speechKey,'whisper');
+  speechOptions(localStorage.getItem(speechKey)||fallback);
   loadVocabulary();
   for(const id of modelIds){
     const key=choiceKey(account,id);
@@ -778,6 +822,10 @@ function compareModels(a,b){
   const snapshot=id=>/-\d{4}-?\d{2}-?\d{2}$/.test(id);
   return Number(snapshot(a))-Number(snapshot(b))||b.localeCompare(a,'en',{numeric:true});
 }
+function quickModel(ids){
+  return ids.find(id=>/(?:^gpt-[\d.]+-luna|^gemini-[\d.]+-hydrogen|^claude-haiku-[\d-]+)$/.test(id)) ||
+    ids.find(id=>/-(mini|flash-lite|flash)$/.test(id));
+}
 function suggestDefault(){
   const account=$('account').value;
   if(!account || recording || !isOn('analysis'))return;
@@ -788,8 +836,7 @@ function suggestDefault(){
   const ids=catalog(account,source).ids;
   // Only suggest a quick model actually present on this account. Never change
   // a saved choice, even when the provider stops listing it.
-  const quick=ids.find(id=>/(?:^gpt-[\d.]+-luna|^gemini-[\d.]+-hydrogen|^claude-haiku-[\d-]+)$/.test(id)) ||
-    ids.find(id=>/-(mini|flash-lite|flash)$/.test(id));
+  const quick=quickModel(ids);
   if(quick)for(const id of modelIds)if(!$(id).value)$(id).value=quick;
 }
 async function fetchModels(account,service,force){
@@ -801,39 +848,52 @@ async function fetchModels(account,service,force){
   data.error='';
   const key=catalogKey(account,service);
   try{
-    const ids=await invoke('list_models',{service,account});
+    const models=await invoke('list_models',{service,account});
     if(catalogEntries.get(key)!==data)return;
-    data.speech=ids.filter(isSpeech);
-    data.ids=[...new Set(ids.filter(id=>!isSpeech(id)))].sort(compareModels);
+    const entries=Object.entries(models);
+    const group=kind=>entries.filter(([,role])=>role===kind).map(([id])=>id).sort(compareModels);
+    data.speech=group('speech');
+    data.ids=group('analysis');
+    data.other=group('other');
+    data.cached=false;
     data.time=Date.now();
-    try{localStorage.setItem(key,JSON.stringify({ids:data.ids,speech:data.speech,time:data.time}));}catch{ /* keep in-memory results */ }
+    try{localStorage.setItem(key,JSON.stringify({ids:data.ids,speech:data.speech,other:data.other,time:data.time}));}catch{ /* keep in-memory results */ }
   }catch(e){
     data.error=String(e);
   }finally{
     data.busy=false;
     if(account===$('account').value && catalogEntries.get(key)===data){
-      suggestDefault();labels();redrawCatalog();
+      speechOptions();suggestDefault();labels();redrawCatalog();
       if(!catalogBusy())void showPrices();
     }
   }
 }
-function syncCatalog(force=false){
+function syncCatalog(force=false,browse=false){
   const account=$('account').value;
   if(account){
     for(const service of configured(account)){
-      if(isOn('analysis')||service===provider($('stt').value))void fetchModels(account,service,force);
+      if(browse||isOn('analysis')||($('stt').value!=='whisper'&&service!=='claude'))void fetchModels(account,service,force);
     }
     suggestDefault();
   }
+  speechOptions();
   void showPrices();
   void syncPrices(force);
   labels();redrawCatalog();
 }
 function bindModelPicker(){
   const dialog=$('picker'), search=$('modelSearch'), list=$('catalog'), refresh=$('refreshModels');
-  let field, profile, filter='';
+  const task=$('catalogTask');
+  let field, profile, filter='',browse=false;
   function choose(id){
     if(locked || !profile || profile!==$('account').value || id.trim().toLowerCase()==='whisper')return;
+    if(browse){
+      if(recording||!configured(profile).some(service=>catalog(profile,service).speech.includes(id)))return;
+      speechOptions(id);
+      field.dispatchEvent(new Event('change'));
+      dialog.close();
+      return;
+    }
     field.value=id;
     localStorage.setItem(choiceKey(profile,field.id),id);
     labels();dialog.close();
@@ -847,27 +907,50 @@ function bindModelPicker(){
     const errors=[], counts=[];
     let busy=false,exact=false,results=0;
     list.replaceChildren();
+    const pinned=[], remaining=[];
     for(const service of services){
       const data=catalog(profile,service);
-      const {ids,busy:loading,error}=data;
+      const {busy:loading,error}=data;
+      const ids=!browse?data.ids:task.value==='all'?[...data.speech,...data.ids,...data.other]:data[task.value];
       busy ||= loading;
       counts.push(ids.length);
       if(error)errors.push(names[service]+' · '+error);
       if(filter && filter!==service)continue;
-      const matches=ids.filter(id=>(names[service]+' '+id).toLowerCase().includes(needle));
-      if(!matches.length)continue;
+      const recommended=browse?bundledSpeech:[quickModel(data.ids)];
+      const matches=[];
+      for(const id of ids){
+        if(!(names[service]+' '+id).toLowerCase().includes(needle))continue;
+        if(id===field.value)pinned.unshift(id);
+        else if(recommended.includes(id))pinned.push(id);
+        else matches.push(id);
+      }
+      if(matches.length)remaining.push({service,matches});
+    }
+    if(pinned.length)remaining.unshift({matches:pinned});
+    for(const {service,matches} of remaining){
       const heading=document.createElement('h3');
-      heading.textContent=names[service];
-      const state=document.createElement('span');
-      const saved=new Date(data.time).toLocaleString(uiLocale,{dateStyle:'short',timeStyle:'short'});
-      state.textContent=matches.length+' · '+((loading||error)?localize('cached · '):'')+saved;
-      heading.append(state);list.append(heading);
+      heading.textContent=service?names[service]:localize('Selected and recommended');
+      if(service){
+        const data=catalog(profile,service);
+        const saved=new Date(data.time).toLocaleString(uiLocale,{dateStyle:'short',timeStyle:'short'});
+        line(heading,'span',matches.length+' · '+((data.cached||data.busy||data.error)?localize('cached · '):'')+saved);
+      }
+      list.append(heading);
       for(const id of matches){
+        const data=catalog(profile,service||provider(id));
         if(id===query)exact=true;
+        const speech=browse&&data.speech.includes(id);
         const row=button(id,()=>choose(id),'modelOption');
         row.dataset.model=id;
-        const price=prices.text[id];
-        line(row,'small',price?usdRate(price.input)+' / '+usdRate(price.output)+(price.live?'':' · '+localize('built-in')):localize('unpriced'));
+        const price=prices.text[id],rate=prices.audio[id]?.rate;
+        if(browse){
+          row.disabled=!speech||recording;
+          row.classList.toggle('speechOption',speech);
+          line(row,'small',speech?localize('Transcript')+' · '+(rate!=null?usdRate(rate)+' USD/min':localize('unpriced')):
+            data.ids.includes(id)?localize('Meeting analysis'):localize('Other API'));
+        }else{
+          line(row,'small',price?usdRate(price.input)+' / '+usdRate(price.output)+(price.live?'':' · '+localize('built-in')):localize('unpriced'));
+        }
         row.setAttribute('aria-pressed',String(field.value===id));
         if(field.value===id){
           const mark=document.createElement('span');mark.textContent='✓';row.append(mark);
@@ -880,11 +963,11 @@ function bindModelPicker(){
     status.classList.toggle('error',errors.length>0);
     status.textContent=!services.length?(profile?localize('Set an API key for this account.'):localize('Choose an API account.')):
       [busy?localize('Loading in the background…'):localize('Models from API · ')+counts.reduce((sum,n)=>sum+n,0),...errors].join(' / ');
-    $('priceStatus').textContent=[localize('Base USD per 1M tokens · input / output'),priceBusy?localize('Checking prices…'):priceSource(),priceError&&!priceBusy?localize('Refresh failed'):'',priceReadError?localize('Could not read prices.'):''].filter(Boolean).join(' · ');
+    $('priceStatus').textContent=[browse?localize('Select a transcript model here. Choose analysis models in their own fields.'):localize('Base USD per 1M tokens · input / output'),priceBusy?localize('Checking prices…'):priceSource(),priceError&&!priceBusy?localize('Refresh failed'):'',priceReadError?localize('Could not read prices.'):''].filter(Boolean).join(' · ');
     refresh.disabled=busy||priceBusy||!services.length;
-    if(needle==='whisper'){
+    if(!browse && needle==='whisper'){
       line(list,'p',localize('Whisper is for transcription only.'),'empty');
-    }else if(!exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
+    }else if(!browse && !exact && profile && /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(query)){
       const custom=button(localize('Use custom ID · ')+query,()=>choose(query),'modelOption manual');
       list.append(custom);
     }
@@ -892,17 +975,21 @@ function bindModelPicker(){
       list.append(button(localize('Set API key'),()=>{dialog.close();openPanel('keysPanel');}));
     }else if(!results && !list.childElementCount){
       const msg=document.createElement('p');msg.className='empty';
-      msg.textContent=busy?localize('Waiting for models…'):!profile?localize('Choose a profile in model settings.'):localize('No matching models. Enter a custom model ID.');
+      msg.textContent=busy?localize('Waiting for models…'):!profile?localize('Choose a profile in model settings.'):browse?localize('No matching provider models.'):localize('No matching models. Enter a custom model ID.');
       list.append(msg);
     }
     list.scrollTop=scroll;
     if(focused)Array.from(list.querySelectorAll('button')).find(b=>b.dataset.model===focused)?.focus({preventScroll:true});
   }
   redrawCatalog=()=>{if(dialog.open && profile===$('account').value)draw(true);};
-  for(const id of modelIds){
+  for(const id of [...modelIds,'browseModels']){
     $(id).onclick=()=>{
-      field=$(id);profile=$('account').value;filter='';
-      $('pickTitle').textContent=field.labels[0].textContent;
+      browse=id==='browseModels';
+      task.hidden=!browse;
+      task.value='speech';
+      field=browse?$('stt'):$(id);profile=$('account').value;filter='';
+      $('pickTitle').textContent=browse?localize('Browse all provider models'):field.labels[0].textContent;
+      search.placeholder=browse?localize('Search provider models'):localize('Search or enter a model ID');
       search.value='';
       const filters=$('catalogFilters');
       filters.replaceChildren();
@@ -915,27 +1002,31 @@ function bindModelPicker(){
         tab.setAttribute('aria-pressed',String(!service));
         filters.append(tab);
       }
-      syncCatalog();
+      syncCatalog(false,browse);
       $('modelsPanel').after(dialog);
       draw();dialog.show();search.focus();
     };
   }
   search.oninput=()=>draw();
+  task.onchange=()=>draw();
   search.onkeydown=e=>{
-    const first=list.querySelector('button');
+    const first=list.querySelector('button:not(:disabled)');
     if(e.key==='ArrowDown'){e.preventDefault();first?.focus();}
     if(e.key==='Enter'){e.preventDefault();first?.click();}
   };
   list.onkeydown=e=>{
     if(!['ArrowDown','ArrowUp'].includes(e.key))return;
     e.preventDefault();
-    const rows=[...list.querySelectorAll('button')];
+    const rows=[...list.querySelectorAll('button:not(:disabled)')];
     const index=rows.indexOf(e.target)+(e.key==='ArrowDown'?1:-1);
     (rows[index]||search).focus();
   };
-  refresh.onclick=()=>syncCatalog(true);
+  refresh.onclick=()=>syncCatalog(true,browse);
   $('analysis').addEventListener('click',()=>syncCatalog());
-  $('stt').addEventListener('change',()=>syncCatalog());
+  $('stt').addEventListener('change',()=>{
+    localStorage.setItem(choiceKey($('account').value,'stt'),$('stt').value);
+    syncCatalog();
+  });
   setInterval(()=>{if(!recording && !locked && !$('diagnostics').open)syncCatalog();},hour);
   loadProfile();
 }

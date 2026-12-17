@@ -59,7 +59,7 @@ function controls() {
   $('title').readOnly = recording || locked;
   document.body.classList.toggle('running',recording);
   syncMeetings();
-  for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && $('stt').value!=='gpt-live-transcribe');
+  for(const id of ['account','stt','teams','pair','pairName','autoRepair','context','adaptive','analysis','delay']) $(id).disabled = recording || locked || (id==='delay' && !supportsDelay($('stt').value));
   for(const id of [...modelIds,'finalSummary'])$(id).disabled=locked;
   $('record').disabled = locked || !!needs() || !selected.length;
   for (const id of ['pause','stop','brief','full','quality','questionsTab','sound','settings','themeDark','themeLight','editPrompts','qaModel','resume']) $(id).disabled = locked;
@@ -264,7 +264,18 @@ const pending = new Map(), seen = {}, lastStart = {}, failed = new Set();
 const waitingSince={}, started={}, lastTotal={};
 let elapsed=0;
 const seconds=ms=>(ms/1000).toLocaleString(uiLocale,{maximumFractionDigits:2})+' s';
-const preferences=['autoRepair','account','stt','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','showMetrics'];
+const preferences=['autoRepair','account','delay','adaptive','polishContext','hintPrompt','summaryPrompt','askPrompt','finalPrompt','hintTime','summaryTime','finalSummary','analysis','teams','langMode','termMode','useQA','listenHints','showMetrics'];
+
+let logWarning=false, meterFailed=false;
+function logEvent(kind,details={},id=active){
+  if(!id)return;
+  const event={kind,ms:elapsed,revision,...details};
+  void invoke('log_event',{id,event}).catch(()=>{
+    if(active!==id||logWarning)return;
+    logWarning=true;
+    if($('alert').hidden)warn(localize('Could not write the meeting log.'));
+  });
+}
 
 const speechKeywords=()=>$('stt').value.startsWith('gemini-')?dict.term.slice(0,1000):dict.term;
 function settings() {
@@ -311,7 +322,7 @@ async function initialize(){
     });
   }
   const saved=['personal','work'].filter(account=>keys[account].includes('Windows'));
-  if(!$('account').value && saved.length===1 && $('stt').value!=='whisper'){
+  if(!$('account').value && saved.length===1 && (localStorage.getItem(choiceKey('','stt'))||localStorage.getItem('stt'))!=='whisper'){
     $('account').value=saved[0];
   }
   $('toggleMetrics').onclick=()=>$('showMetrics').click();
@@ -384,6 +395,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     finished=true;
     if (active!==id) return;
     const total_ms=duration();
+    logEvent('request_finished',{mode:after?'followup':task,duration_ms:total_ms},id);
     const first_ms=first??total_ms;
     lastTotal[mode]=total_ms;
     if(mode==='summary'){
@@ -401,6 +413,7 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
     } catch(e){warn(localize('Could not save response time. ')+e);}
   }).catch(e=>{
     finished=true;
+    logEvent('request_failed',{mode:after?'followup':task,duration_ms:duration()},id);
     if(asking){
       if(active===id)failedQuestion(box,req,image,String(e));
       return false;
@@ -424,14 +437,18 @@ function request(task,question='',wait_ms=null,image=null,retry=null){
   return work;
 }
 function update(mode,force=false){
-  if (!recording || locked || !transcript) {
-    if(force) warn(localize('Wait for the first complete turn.'));
+  const interim=mode==='hint'&&hintPreviewReady(force);
+  if (!recording || locked || (!transcript&&!interim)) {
+    if(force){
+      if(recording&&!locked&&mode==='hint')logEvent('hint_skipped',{mode,reason:'no_turn',manual:true});
+      warn(localize('Wait for the first complete turn.'));
+    }
     return;
   }
   const now=performance.now(), cadence=Number($(mode+'Time').value);
   const time=mode==='summary'?elapsed:now;
   const next=lastStart[mode]==null?time:lastStart[mode]+cadence*1000;
-  const dirty=seen[mode]!==revision;
+  const dirty=seen[mode]!==revision||interim;
   const automatic=cadence && !paused && !failed.has(mode) && dirty;
   const stats=$(mode+'Stats');
   const label=lastTotal[mode]!=null?(lastTotal[mode]/1000).toLocaleString(uiLocale,{minimumFractionDigits:2,maximumFractionDigits:2})+' s':'—';
@@ -455,6 +472,7 @@ async function poll(){
   try {
     const info=await invoke('meter',{revision});
     if(!info || !recording || locked) return;
+    meterFailed=false;
     const time=clock(info.ms);
     if($('clock').textContent!==time)$('clock').textContent=time;
     elapsed=info.ms;
@@ -462,7 +480,7 @@ async function poll(){
     const [a,b]=info.levels.map(Math.sqrt);
     $('m1').value=a; $('m2').value=b;
     peaks.shift(); peaks.push(Math.max(a,b)); wave();
-    if(info.error && info.error!==lastError) {lastError=info.error;warn(info.error);}
+    if(info.error && info.error!==lastError) {lastError=info.error;logEvent('speech_warning');warn(info.error);}
     const speaker=info.speaker?'Teams · '+info.speaker:(isOn('teams')?localize('Me / Others'):'');
     if($('speaker').textContent!==speaker){
       $('speaker').textContent=speaker;
@@ -474,12 +492,14 @@ async function poll(){
     if(info.text!==null){
       for(const mode of ['hint','summary'])waitingSince[mode]??=elapsed;
       revision=info.revision;
+      logEvent('transcript',{turns:info.text?info.text.trimEnd().split('\n').length:0});
       const last=info.text.trimEnd().split('\n').at(-1);
       if(info.text!==transcript && /[?？]$/.test(last) && !last.includes('] Ja · '))urgentHint=true;
       transcript=info.text;
       renderTranscript($('captions'),transcript);
       if(selectedTopic)highlightEvidence();
     }
+    trackHintPreview(info.preview||'');
     const preview=info.preview || (transcript?'':localize('Waiting for the first turn…'));
     const changed=$('preview').turn!==preview;
     if(changed){
@@ -489,7 +509,11 @@ async function poll(){
     if(follow && (changed || info.text!==null))scroll.scrollTop=scroll.scrollHeight;
     $('follow').hidden=nearEnd(scroll);
     if(isOn('analysis')){update('hint');prefetchMemory();update('summary');}
-  } catch(e){warn(e);}
+  } catch(e){
+    if(!meterFailed)logEvent('meter_failed');
+    meterFailed=true;
+    warn(e);
+  }
   finally{polling=false;}
 }
 
@@ -527,6 +551,8 @@ async function startMeeting(resume=null){
   $('follow').hidden=true;
   failed.clear();
   elapsed=old?.duration||0;
+  logWarning=meterFailed=false;
+  logEvent(old?'resume':'start',{provider:provider(config.model),analysis:isOn('analysis'),cadence_s:+$('hintTime').value,listening_enabled:isOn('listenHints')});
   for(const mode of ['hint','summary']){
     seen[mode]=0;
     lastStart[mode]=mode==='summary'?elapsed:null;
@@ -570,6 +596,7 @@ action('resume',()=>serial(()=>startMeeting(active)));
 action('pause',()=>serial(async()=>{
   await invoke('pause',{paused:!paused});
   paused=!paused;
+  logEvent(paused?'pause':'continue');
 }));
 action('stop',()=>serial(async()=>{
   clearInterval(interval);
@@ -588,6 +615,8 @@ action('stop',()=>serial(async()=>{
   }
   catch(e){ failure=String(e); }
   recording=paused=false;
+  logEvent('stop',{warnings:failure?1:0,partial_chars:hintPreview.length});
+  trackHintPreview('');
   renderTopics();
   $('stop').replaceChildren(document.createElement('i'),localize('Stop'));
   await refresh();

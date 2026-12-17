@@ -82,7 +82,8 @@ function turnBatch(turns,cursor){
     next.push(turnHash(turns[end]));
     size+=turns[end++].text.length+32;
   }
-  return {start,end,firstNew:turns[start].index,turns:turns.slice(Math.max(0,start-3),end),cursor:next};
+  const userSpoke=turns.some((t,i)=>i<end && t.speaker==='Ja');
+  return {start,end,firstNew:turns[start].index,turns:turns.slice(Math.max(0,start-3),end),cursor:next,userSpoke};
 }
 function readAnalysis(raw){
   const start=raw.indexOf('{'),end=raw.lastIndexOf('}');
@@ -125,6 +126,9 @@ function mergeAnalysis(memory,items,before,batch,analysis,goal){
   const state={...memory,phase:analysis.phase,cursor:batch.cursor,
     purpose:textField(analysis.purpose)||memory.purpose,role:textField(analysis.role)||memory.role,
     focus:textField(analysis.focus)||memory.focus};
+  // With only computer audio, a previous presentation is weak evidence of the
+  // listener's goal. Follow the current subject until the listener participates.
+  if(state.phase==='listening'&&!goal&&!batch.userSpoke)state.purpose=state.focus;
   const topics=items.slice();
   const reviews=new Map(memory.reviews.map(r=>[r.id,r]));
   const quiet=['listening','tangent'].includes(state.phase);
@@ -218,20 +222,26 @@ function reviewChanges(memory,items,before,checks){
   }
   return topics;
 }
-function rankHints(proposals,items,memory,previous,echoes,priority,reword=false){
+function rankHints(proposals,items,memory,previous,echoes,priority,reword=false,options={}){
   const open=new Set(items.filter(t=>t.status==='open').map(t=>t.id));
   const order=new Map(previous.map((h,i)=>[h.id||h.kind,i]));
-  const silent=['listening','tangent','waiting'].includes(memory.phase);
+  const silent=!options.invited&&['listening','tangent','waiting'].includes(memory.phase);
+  const counts=options.counts;
+  const reject=reason=>{if(counts)counts[reason]=(counts[reason]||0)+1;return false;};
   const history=reword||priority?[]:memory.history;
   const recent=new Set(history.slice(-12).map(h=>hintKey(textField(h.intent,120))).filter(Boolean));
   const hints=proposals.filter(h=>{
-    if(silent && !(priority && h.id===priority))return false;
-    if(memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return false;
-    return h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind);
+    if(silent && !(priority && h.id===priority))return reject('quiet');
+    if(memory.phase!=='return'&&h.kind!=='revisit'&&recent.has(hintKey(textField(h.intent,120))))return reject('repeated');
+    const supported=h.id?open.has(h.id):['reply','suggest','challenge','remind'].includes(h.kind)||
+      (options.invited&&['ask','clarify'].includes(h.kind));
+    return supported||reject('inactive');
   });
   const score=h=>h.id&&h.id===priority?-2:h.kind==='reply'?-1:order.get(h.id||h.kind)??Infinity;
   const blocked=[...memory.pins,...memory.dismissed,...echoes,...history.map(h=>h.text)];
-  return distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
+  const shown=distinctHints(hints.sort((a,b)=>score(a)-score(b)),blocked);
+  if(counts)counts.duplicates=hints.length-shown.length;
+  return shown;
 }
 
 // Run the same reducer in Node replay tests and in the webview.
