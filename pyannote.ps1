@@ -3,9 +3,23 @@ param([string]$Destination = (Join-Path $PSScriptRoot 'dist/pyannote'))
 $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force -Path $Destination).FullName
 $python = Join-Path $root 'env/Scripts/python.exe'
-if (!(Test-Path -LiteralPath $python)) {
-    & py -3.12 -m venv (Join-Path $root 'env')
+$probe = "import struct,sys; sys.exit(0 if sys.version_info[:2]==(3,12) and struct.calcsize('P')==8 else 1)"
+function Test-VoicePython {
+    if (!(Test-Path -LiteralPath $python)) { return $false }
+    try {
+        & $python -I -c $probe
+        return $LASTEXITCODE -eq 0
+    } catch { return $false }
+}
+if (!(Test-VoicePython)) {
+    & py -3.12-64 -I -c $probe
     if ($LASTEXITCODE) { throw 'Install Python 3.12 x64 with the Windows Python launcher.' }
+    $envPath = Join-Path $root 'env'
+    if (Test-Path -LiteralPath $envPath) {
+        Rename-Item -LiteralPath $envPath -NewName ('env-backup-' + [guid]::NewGuid().ToString('N'))
+    }
+    & py -3.12-64 -m venv $envPath
+    if ($LASTEXITCODE -or !(Test-VoicePython)) { throw 'Could not prepare Python 3.12 x64.' }
 }
 & $python -I -m pip install --only-binary=:all: --disable-pip-version-check 'numpy==2.3.5' 'onnxruntime==1.23.2' 'sherpa-onnx==1.12.29'
 if ($LASTEXITCODE) { throw 'Could not install the local speaker runtime.' }
