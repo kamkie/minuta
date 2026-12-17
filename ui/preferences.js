@@ -784,9 +784,9 @@ function loadProfile(){
     if(!localStorage.getItem(speechKey))localStorage.setItem(speechKey,previous);
     localStorage.removeItem('stt');
   }
-  const fallback=!account&&$('stt').value==='whisper'?'whisper':
+  const fallback=$('stt').value==='whisper'?'whisper':
     configured(account)[0]==='gemini'?'gemini-transcribe-live-1':'gpt-live-transcribe';
-  if(!account&&fallback==='whisper'&&!localStorage.getItem(speechKey))localStorage.setItem(speechKey,'whisper');
+  if(fallback==='whisper'&&!localStorage.getItem(speechKey))localStorage.setItem(speechKey,'whisper');
   speechOptions(localStorage.getItem(speechKey)||fallback);
   loadVocabulary();
   for(const id of modelIds){

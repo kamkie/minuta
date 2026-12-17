@@ -1501,6 +1501,15 @@ try {
   assert.equal(await search.inputValue(),'');
   assert(!await page.evaluate(()=>settings().keywords.includes('Łódź')));
   assert(await page.evaluate(()=>settings().keywords.includes('Łódź Widzew')));
+  // Adding a profile for analysis must preserve local audio processing.
+  await page.evaluate(()=>localStorage.removeItem(choiceKey('work','stt')));
+  await tool('models').click();
+  assert.equal(await el('stt').inputValue(),'whisper');
+  await el('account').selectOption('work');
+  assert.equal(await el('stt').inputValue(),'whisper');
+  await page.reload();
+  await el('record').waitFor();
+  assert.equal(await page.evaluate(()=>settings().model),'whisper');
   // Simulate a profile from before the model split, then drive the recorder clock.
   await page.evaluate(()=>{
     localStorage.clear();
