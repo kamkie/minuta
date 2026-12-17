@@ -427,7 +427,7 @@ async function generateHints(id,version,wait,reword,finishing){
       const fresh=finishing||keepManual||!recording?[]:rankHints(records.hints,topics,memory,prior,echoes,forced,reword,{invited,counts,refresh:true});
       let shown=0;
       if(!keepManual&&!finishing&&recording){
-        const merged=mergeHints(suggestions,prior,fresh,hintTimeNow(),reword);
+        const merged=mergeHints(suggestions,prior,fresh,hintTimeNow());
         suggestions=merged.next;
         shown=merged.shown;
         if(merged.added.length)addHistory(merged.added);

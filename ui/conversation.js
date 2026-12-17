@@ -206,8 +206,8 @@ function hintTarget(h,current){
 
 // Keep the request's snapshot separate from the live list. A pin, dismissal
 // or expiry during the request wins over a late replacement.
-function mergeHints(current,snapshot,fresh,now,replace=false){
-  const next=replace?[]:current.slice(),added=[];
+function mergeHints(current,snapshot,fresh,now){
+  const next=current.slice(),added=[];
   let shown=0;
   for(const proposal of fresh){
     const target=hintTarget(proposal,snapshot);
@@ -220,7 +220,7 @@ function mergeHints(current,snapshot,fresh,now,replace=false){
       if(!proposal.importance && proposal.ttl_s==null)Object.assign(hint,hintLifetime(target));
     }
     const index=next.indexOf(target);
-    if(target && !replace && index<0)continue;
+    if(target && index<0)continue;
     if(!distinctHints([hint],next.filter(h=>h!==target)).length)continue;
     if(index>=0)next[index]=hint;
     else next.push(hint);

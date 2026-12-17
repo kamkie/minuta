@@ -1049,6 +1049,7 @@ try {
   await followUp.locator('.icon').last().click();
   assert(await el('undoHint').isVisible());
   await page.evaluate(()=>window.repeatQuestion=true);
+  const beforeReword=await page.locator('#hint .idea .say').allTextContents();
   await el('hintNow').click();
   await page.waitForFunction(()=>window.calls.filter(c=>c.args?.request?.mode==='hint').length===3);
   assert.equal(await page.evaluate(()=>window.calls.findLast(c=>c.args?.request?.mode==='hint').args.request.extra?.last_qa),undefined);
@@ -1056,7 +1057,7 @@ try {
   assert.doesNotMatch(await el('hint').textContent(),/Can we ship/);
   assert(await el('undoHint').isHidden());
   assert.match(await el('hint').textContent(),/wycofania zmian/);
-  assert.equal(await page.locator('#hint .idea').count(),1);
+  assert.deepEqual(await page.locator('#hint .idea .say').allTextContents(),beforeReword);
   await close();
   await tool('topics').click();
   await page.evaluate(()=>window.holdHint=true);
