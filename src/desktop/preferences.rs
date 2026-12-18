@@ -89,54 +89,6 @@ impl Desktop {
             cx,
         )
     }
-    pub(super) fn audio(&self, cx: &Context<Self>) -> Div {
-        let c = cx.theme().colors;
-        let mut d = column().gap_2().flex_shrink_0().child(self.small(t(
-            "Select one or more devices. Minuta mixes each group into one channel.",
-        )));
-        for mic in [true, false] {
-            d = d.child(
-                row()
-                    .justify_between()
-                    .mt_2()
-                    .child(heading(
-                        t(if mic {
-                            "Microphones · Me"
-                        } else {
-                            "Computer audio · Others"
-                        }),
-                        c.muted_foreground,
-                    ))
-                    .when(mic, |d| d.child(self.button(A::Refresh, t("Refresh"), cx))),
-            );
-            for (n, (key, title, _)) in self.devices.iter().enumerate().filter(|(_, r)| r.2 == mic)
-            {
-                d = d.child(self.check(
-                    A::Device(n),
-                    title.clone(),
-                    self.ui.devices.contains(key),
-                    self.busy.is_none(),
-                    cx,
-                ));
-            }
-        }
-        if self
-            .ui
-            .devices
-            .iter()
-            .any(|id| !self.devices.iter().any(|d| d.0 == *id))
-        {
-            d = d.child(self.small(t("Device disconnected. Choose available sources.")));
-        }
-        d.child(self.small(t(
-            "Select the output used by Teams. All sounds on the selected outputs will be recorded.",
-        )))
-        .child(
-            self.button(A::ApplyAudio, t("Apply"), cx)
-                .primary()
-                .h(px(40.)),
-        )
-    }
     pub(super) fn keys(&self, cx: &Context<Self>) -> Div {
         let mut d = column()
             .gap_2p5()

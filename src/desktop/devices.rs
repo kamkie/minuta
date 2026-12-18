@@ -1,267 +1,570 @@
-use super::view::row;
+use super::view::{column, icon, row};
 use super::*;
+use crate::audio::{Choices, Device, Inventory, Routes};
+use gpui_kit::component::switch::Switch;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Priority {
+    pub enabled: bool,
+    pub windows_first: bool,
+    pub order: Vec<Device>,
+}
+impl Default for Priority {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            windows_first: true,
+            order: vec![],
+        }
+    }
+}
+pub(super) type Priorities = [Priority; 2];
+
+impl Priority {
+    fn sync(&mut self, available: &[Device], default: Option<&String>) {
+        for device in available {
+            if let Some(known) = self.order.iter_mut().find(|r| r.id == device.id) {
+                known.name.clone_from(&device.name);
+            } else {
+                self.order.push(device.clone());
+            }
+        }
+        if self.windows_first
+            && let Some(i) = self.order.iter().position(|d| Some(&d.id) == default)
+        {
+            self.order[..=i].rotate_right(1);
+        }
+    }
+
+    fn move_to(&mut self, source: &str, target: &str) {
+        let index = |id: &str| self.order.iter().position(|d| d.id == id);
+        if let (Some(from), Some(to)) = (index(source), index(target))
+            && from != to
+        {
+            let item = self.order.remove(from);
+            self.order.insert(to, item);
+            self.windows_first = false;
+        }
+    }
+}
+
+pub(super) fn choices(priorities: &Priorities, inventory: &Inventory) -> Choices {
+    std::array::from_fn(|i| {
+        let p = &priorities[i];
+        if !p.enabled {
+            return vec![];
+        }
+        let available = &inventory.channels[i];
+        let mut ranked: Vec<_> = available.iter().collect();
+        ranked.sort_by_key(|d| {
+            let default = p.windows_first && inventory.defaults[i].as_ref() == Some(&d.id);
+            (
+                !default,
+                p.order
+                    .iter()
+                    .position(|old| old.id == d.id)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+        ranked.into_iter().map(|d| d.id.clone()).collect()
+    })
+}
+
+impl Preferences {
+    pub(super) fn sync_audio(&mut self, list: &Inventory) {
+        // Earlier versions stored aliases and physical IDs together. WASAPI
+        // identifiers also tell us which channel an unplugged endpoint used.
+        if !self.legacy_ids.is_empty() {
+            for channel in &mut self.audio {
+                channel.enabled = false;
+                channel.windows_first = false;
+            }
+            for id in self.legacy_ids.drain(..) {
+                let group = match id.as_str() {
+                    "default-mic" => Some(0),
+                    "default-output" => Some(1),
+                    _ => list
+                        .channels
+                        .iter()
+                        .position(|devices| devices.iter().any(|d| d.id == id))
+                        .or_else(|| {
+                            if id.contains("{0.0.1.") {
+                                Some(0)
+                            } else if id.contains("{0.0.0.") {
+                                Some(1)
+                            } else {
+                                None
+                            }
+                        }),
+                };
+                let Some(i) = group else { continue };
+                let channel = &mut self.audio[i];
+                channel.enabled = true;
+                if id == "default-mic" || id == "default-output" {
+                    channel.windows_first = true;
+                } else if !channel.order.iter().any(|d| d.id == id) {
+                    channel.order.push(Device {
+                        id,
+                        name: String::new(),
+                    });
+                }
+            }
+        }
+        for (i, p) in self.audio.iter_mut().enumerate() {
+            p.sync(&list.channels[i], list.defaults[i].as_ref());
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DeviceWatch {
-    known: Devices,
-    defaults: [Option<String>; 2],
-    routes: [Vec<String>; 2],
-    offers: Vec<(String, String, bool)>,
+    pub inventory: Inventory,
+    pub active: Routes,
     last: Option<Instant>,
     pending: bool,
+    retry: Option<Instant>,
 }
+
 impl DeviceWatch {
-    pub fn baseline(&mut self, devices: Devices, defaults: [Option<String>; 2]) {
-        self.known = devices;
-        self.defaults = defaults;
-    }
-    pub fn started(&self) -> bool {
-        !self.known.is_empty()
-    }
-    pub fn applied(&mut self, switched: Option<&str>) {
-        if let Some(key) = switched {
-            self.dismiss(key);
-        } else {
-            self.offers.clear();
-        }
-        // Wait for the newly selected physical endpoints before another switch.
-        self.routes = Default::default();
+    pub fn reset_retry(&mut self) {
         self.last = None;
-    }
-    pub fn dismiss(&mut self, key: &str) {
-        self.offers.retain(|d| d.0 != key);
-    }
-    pub fn update(
-        &mut self,
-        list: Devices,
-        defaults: [Option<String>; 2],
-        routes: [Vec<String>; 2],
-    ) {
-        // Ignore an enumeration failure instead of treating every device as new.
-        if list.len() <= 2 {
-            return;
-        }
-        let eligible = |d: &(String, String, bool)| {
-            let active = &routes[usize::from(!d.2)];
-            !active.is_empty() && !active.contains(&d.0)
-        };
-        self.offers.retain(|d| {
-            let group = usize::from(!d.2);
-            list.contains(d)
-                && eligible(d)
-                && (self.defaults[group].as_ref() != Some(&d.0)
-                    || defaults[group] == self.defaults[group])
-        });
-        // Prefer a changed Windows default when a headset exposes several endpoints.
-        for (group, default) in defaults.iter().enumerate() {
-            let mut candidates = list
-                .iter()
-                .skip(2)
-                .filter(|d| usize::from(!d.2) == group && eligible(d));
-            let changed = candidates
-                .clone()
-                .find(|d| default != &self.defaults[group] && default.as_ref() == Some(&d.0));
-            let arrived = candidates.find(|d| !self.known.iter().any(|old| old.0 == d.0));
-            if let Some(d) = changed.or(arrived) {
-                self.offers.retain(|old| old.2 != d.2);
-                self.offers.push(d.clone());
-            }
-        }
-        self.routes = routes;
-        self.baseline(list, defaults);
-    }
-    fn single_route(&self, group: usize) -> bool {
-        self.routes[group].len() == 1
-            && self.routes[1 - group]
-                .iter()
-                .all(|id| self.known.iter().any(|d| d.0 == *id))
-    }
-    fn replacement(&self, key: &str, prefs: &[String]) -> Option<(Vec<String>, Vec<String>)> {
-        let (_, _, mic) = self.offers.iter().find(|d| d.0 == key)?;
-        let group = usize::from(!mic);
-        if !self.single_route(group) {
-            return None;
-        }
-        let old = &self.routes[group][0];
-        let alias = ["default-mic", "default-output"][group];
-        let mut ids = prefs.to_vec();
-        ids.retain(|id| id != old && id != alias);
-        ids.push(key.to_owned());
-        // Keep the other channel on the actual endpoint, even if Windows
-        // has changed both defaults since recording began.
-        let mut physical = self.routes[1 - group].clone();
-        physical.push(key.to_owned());
-        Some((ids, physical))
+        self.retry = None;
     }
 }
 
 impl Desktop {
+    pub(super) fn inventory(&mut self, list: Inventory) {
+        self.prefs.sync_audio(&list);
+        if list != self.devices.inventory {
+            self.devices.retry = None;
+        }
+        self.devices.inventory = list;
+    }
+
+    pub(super) fn audio_routes(&self) -> Routes {
+        if self.recording {
+            return self.devices.active.clone();
+        }
+        choices(&self.prefs.audio, &self.devices.inventory).map(|ids| ids.into_iter().next())
+    }
+
+    pub(super) fn edit_audio(
+        &mut self,
+        action: A,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        match action {
+            A::MoveDevice(i, from, to) => self.prefs.audio[i].move_to(&from, &to),
+            A::WindowsAudio(i) => self.prefs.audio[i].windows_first = true,
+            A::AudioEnabled(i) => self.prefs.audio[i].enabled = !self.prefs.audio[i].enabled,
+            A::ForgetDevice(i, key) => {
+                if !self.devices.inventory.channels[i]
+                    .iter()
+                    .any(|d| d.id == key)
+                {
+                    self.prefs.audio[i].order.retain(|d| d.id != key);
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.prefs.sync_audio(&self.devices.inventory);
+        self.persist(cx)?;
+        self.devices.reset_retry();
+        if self.recording {
+            self.check_audio(Instant::now(), w, cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn check_audio(&mut self, now: Instant, w: &mut Window, cx: &mut Context<Self>) {
-        let watch = &mut self.session.audio;
-        if watch.pending
-            || watch
+        if self.devices.pending
+            || self
+                .devices
                 .last
-                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2))
+                .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2))
         {
             return;
         }
-        watch.pending = true;
-        watch.last = Some(now);
+        self.devices.pending = true;
+        self.devices.last = Some(now);
         let generation = self.generation;
         self.task(
             w,
             cx,
             |b| async move {
-                let snapshot = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     let list = crate::audio::devices();
-                    let defaults = crate::audio::defaults();
-                    let routes = b.recording.lock().unwrap().as_ref()?.recorder.routes();
-                    Some((list, defaults, routes))
+                    let active = b
+                        .recording
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| (s.recorder.routes(), s.recorder.device_failed()));
+                    (list, active)
                 })
                 .await
-                .map_err(|e| e.to_string())?;
-                Ok(snapshot)
+                .map_err(|e| e.to_string())
             },
-            move |v, r, _, _| {
-                if generation != v.generation {
+            move |v, r, w, cx| {
+                v.devices.pending = false;
+                if generation != v.generation || v.busy.is_some() {
                     return;
                 }
-                v.session.audio.pending = false;
-                if v.session.audio.last == Some(now)
-                    && v.recording
-                    && v.busy.is_none()
-                    && let Ok(Some((list, defaults, routes))) = r
+                let Ok((list, active)) = r else { return };
+                v.inventory(list);
+                let Some((active, failed)) = active.filter(|_| v.recording) else {
+                    return;
+                };
+                v.devices.active = active;
+                let ids = choices(&v.prefs.audio, &v.devices.inventory);
+                let desired = ids.each_ref().map(|group| group.first().cloned());
+                if (!failed && desired == v.devices.active)
+                    || v.devices.retry.is_some_and(|until| now < until)
                 {
-                    let before = v.session.audio.offers.clone();
-                    v.session.audio.update(list, defaults, routes);
-                    if v.session.audio.offers.iter().any(|d| !before.contains(d)) {
-                        v.log("audio_offered");
-                    }
+                    return;
                 }
+                let Some(id) = v.id.clone() else { return };
+                v.devices.pending = true;
+                v.task(
+                    w,
+                    cx,
+                    |b| async move { Ok(crate::switch_audio(&b, id, ids).await) },
+                    move |v, result, _, _| {
+                        v.devices.pending = false;
+                        if generation != v.generation || !v.recording || v.session.stopping {
+                            return;
+                        }
+                        match result {
+                            Ok(Ok(actual)) => {
+                                for (i, key) in actual.iter().enumerate() {
+                                    if *key != v.devices.active[i] {
+                                        v.last_signal[i] = v.ms();
+                                    }
+                                }
+                                if actual != v.devices.active {
+                                    v.log("audio_switched");
+                                }
+                                v.devices.active = actual;
+                            }
+                            Ok(Err(message)) => {
+                                v.message = message;
+                                v.log("audio_switch_failed");
+                            }
+                            Err(_) => v.log("audio_switch_failed"),
+                        }
+                        if v.devices.active != desired && v.devices.last.is_some() {
+                            v.devices.retry = Some(Instant::now() + Duration::from_secs(15));
+                        }
+                    },
+                );
             },
         );
     }
-
-    pub(super) fn switch_device(
-        &mut self,
-        key: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if let Some((ids, physical)) = self.session.audio.replacement(&key, &self.prefs.ids) {
-            self.devices = self.session.audio.known.clone();
-            self.devices_changed(ids, Some((key, physical)), w, cx)?;
-        } else if self.session.audio.offers.iter().any(|d| d.0 == key) {
-            self.select_panel(Page::Audio, w, cx);
-        }
-        Ok(())
-    }
-
-    pub(super) fn audio_prompt(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.ui.visible(Page::Audio) || self.busy.is_some() {
-            return None;
-        }
-        let watch = &self.session.audio;
-        let (key, name, mic) = watch.offers.first()?;
-        if watch.routes[usize::from(!mic)].is_empty() {
-            return None;
-        }
-        let label = if *mic {
-            t("Switch microphone to")
-        } else {
-            t("Switch computer audio to")
-        };
-        let question = format!("{label} {name}?");
-        let action = if watch.single_route(usize::from(!mic)) {
-            t("Switch")
-        } else {
-            t("Review devices")
-        };
-        Some(
-            row()
-                .gap_2()
-                .mt_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(cx.theme().colors.secondary)
-                .child(
-                    div()
-                        .id("audio-offer")
-                        .aria_label(question.clone())
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(question.clone())
-                        .tooltip(move |w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(question.clone())
-                                .build(w, cx)
-                        }),
-                )
-                .child(self.button(A::KeepDevice(key.clone()), t("Keep current"), cx))
-                .child(
-                    self.button(A::SwitchDevice(key.clone()), action, cx)
-                        .primary(),
-                ),
-        )
+}
+#[derive(Clone)]
+struct DragDevice {
+    group: usize,
+    item: Device,
+}
+impl Render for DragDevice {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.theme().colors;
+        row()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(c.popover)
+            .text_color(c.foreground)
+            .border_1()
+            .border_color(c.primary)
+            .child(self.item.name.clone())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DeviceWatch;
-    #[test]
-    fn audio_offers_follow_arrival_disconnect_and_default_changes() {
-        let mut watch = DeviceWatch::default();
-        let routes = [vec!["desk".to_owned()], vec!["speakers".to_owned()]];
-        let original = [Some("desk".into()), Some("speakers".into())];
-        let devices = vec![
-            ("default-mic".into(), "Mic".into(), true),
-            ("default-output".into(), "Output".into(), false),
-            ("desk".into(), "Desk".into(), true),
-            ("speakers".into(), "Speakers".into(), false),
-        ];
-        watch.baseline(devices.clone(), original.clone());
-        watch.update(devices.clone(), original.clone(), routes.clone());
-        assert!(watch.offers.is_empty());
-        let mut next = devices.clone();
-        next.extend([
-            ("usb".into(), "USB".into(), false),
-            ("boom".into(), "Boom".into(), true),
-        ]);
-        watch.update(next.clone(), original.clone(), routes.clone());
-        assert_eq!(watch.offers.len(), 2);
-        watch.dismiss("usb");
-        watch.update(next.clone(), original.clone(), routes.clone());
-        assert_eq!(watch.offers.len(), 1);
-        watch.dismiss("boom");
-        let new = [Some("boom".into()), Some("usb".into())];
-        watch.update(next.clone(), new.clone(), routes.clone());
-        let prefs = ["default-mic".into(), "default-output".into()];
-        let (saved, actual) = watch.replacement("usb", &prefs).unwrap();
-        assert_eq!(actual, ["desk", "usb"]);
-        assert_eq!(saved, ["default-mic", "usb"]);
-        watch.applied(Some("usb"));
-        watch.update(
-            next.clone(),
-            new.clone(),
-            [routes[0].clone(), vec!["usb".into()]],
+impl Desktop {
+    pub(super) fn audio_status(&self) -> Option<String> {
+        if self.prefs.audio.iter().all(|p| !p.enabled) {
+            return Some(t("Both audio channels are off").into());
+        }
+        let unavailable = [
+            t("Waiting for a microphone"),
+            t("Waiting for computer audio"),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| self.prefs.audio[*i].enabled && self.devices.active[*i].is_none())
+        .map(|(_, msg)| msg)
+        .collect::<Vec<_>>();
+        (!unavailable.is_empty()).then(|| unavailable.join(" · "))
+    }
+    pub(super) fn audio(&self, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let routes = self.audio_routes();
+        let mut panel = column().gap_3().flex_shrink_0().child(
+            column()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t("Device priority")),
+                )
+                .child(self.small(t(
+                    "Drag to reorder. Minuta uses the first available device in each list.",
+                ))),
         );
-        assert_eq!(
-            watch.replacement("boom", &saved).unwrap().1,
-            ["usb", "boom"]
-        );
-        watch.update(devices.clone(), original.clone(), routes.clone());
-        assert!(watch.offers.is_empty());
-        watch.update(
-            next.clone(),
-            new.clone(),
-            [vec![], vec!["speakers".into(), "monitor".into()]],
-        );
-        assert_eq!(watch.offers.len(), 1);
-        assert!(watch.replacement("usb", &prefs).is_none());
-        watch.update(next, original, routes);
-        assert!(watch.offers.is_empty());
+        for (i, p) in self.prefs.audio.iter().enumerate() {
+            let title = if i == 0 {
+                t("Microphones · Me")
+            } else {
+                t("Computer audio · Others")
+            };
+            let mut section = column().gap_1p5().flex_shrink_0().child(
+                row()
+                    .gap_2()
+                    .child(
+                        icon(
+                            if i == 0 {
+                                Glyph::Mic
+                            } else {
+                                Glyph::Headphones
+                            },
+                            16.,
+                            cx,
+                        )
+                        .text_color(c.primary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        Switch::new(("channel", i))
+                            .accessibility_label(title)
+                            .checked(p.enabled)
+                            .disabled(self.busy.is_some())
+                            .on_change(
+                                cx.listener(move |v, _, w, cx| v.click(A::AudioEnabled(i), w, cx)),
+                            ),
+                    ),
+            );
+            if !p.enabled {
+                panel = panel.child(section);
+                continue;
+            }
+            section = section.child(
+                row()
+                    .justify_between()
+                    .h(px(23.))
+                    .child(
+                        self.small(if p.windows_first {
+                            t("Windows default first")
+                        } else {
+                            t("Custom order")
+                        })
+                        .text_color(c.muted_foreground),
+                    )
+                    .when(!p.windows_first, |d| {
+                        d.child(
+                            self.button(A::WindowsAudio(i), t("Follow Windows"), cx)
+                                .px_1()
+                                .h(px(22.))
+                                .text_color(c.primary),
+                        )
+                    }),
+            );
+            if p.order.is_empty() {
+                section = section.child(self.small(t("No devices connected")));
+            }
+            for (rank, d) in p.order.iter().enumerate() {
+                let online = self.devices.inventory.channels[i]
+                    .iter()
+                    .any(|a| a.id == d.id);
+                let active = routes[i].as_ref() == Some(&d.id);
+                let default = self.devices.inventory.defaults[i].as_ref() == Some(&d.id);
+                let title = if d.name.is_empty() {
+                    format!(
+                        "{} · {}",
+                        t("Disconnected device"),
+                        d.id.chars()
+                            .rev()
+                            .filter(char::is_ascii_hexdigit)
+                            .take(6)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>()
+                    )
+                } else {
+                    d.name.clone()
+                };
+                let mut status = if !online {
+                    t("Offline")
+                } else if active {
+                    t("Active")
+                } else {
+                    t("Standby")
+                }
+                .to_owned();
+                if default && !p.windows_first {
+                    status.push_str(" · ");
+                    status.push_str(t("Windows default"));
+                }
+                let target = d.id.clone();
+                let label = format!("{}. {} · {}", rank + 1, title, status);
+                let item = DragDevice {
+                    group: i,
+                    item: Device {
+                        id: d.id.clone(),
+                        name: title.clone(),
+                    },
+                };
+                let mut entry =
+                    row()
+                        .id((
+                            if i == 0 {
+                                "input-priority"
+                            } else {
+                                "output-priority"
+                            },
+                            rank,
+                        ))
+                        .aria_label(label.clone())
+                        .test_support()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if active {
+                            c.primary.opacity(0.55)
+                        } else {
+                            c.border
+                        })
+                        .bg(if active {
+                            c.primary.opacity(0.09)
+                        } else {
+                            c.background
+                        })
+                        .child(
+                            row()
+                                .id((if i == 0 { "drag-mic" } else { "drag-output" }, rank))
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .cursor(CursorStyle::OpenHand)
+                                .child(icon(Glyph::GripVertical, 14., cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .w(px(14.))
+                                        .text_color(if active {
+                                            c.primary
+                                        } else {
+                                            c.muted_foreground
+                                        })
+                                        .child((rank + 1).to_string()),
+                                )
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .line_height(px(18.))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            row()
+                                                .gap_1p5()
+                                                .child(
+                                                    div().size(px(6.)).rounded_full().bg(
+                                                        if active { c.primary } else { c.border },
+                                                    ),
+                                                )
+                                                .child(self.small(status).flex_1().text_color(
+                                                    if active {
+                                                        c.primary
+                                                    } else {
+                                                        c.muted_foreground
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                        .build(w, cx)
+                                })
+                                .on_drag(item, |item, _, _, cx| cx.new(|_| item.clone())),
+                        )
+                        .drag_over::<DragDevice>(move |style, drag, _, cx| {
+                            if drag.group == i {
+                                style.border_color(cx.theme().primary)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(move |v, item: &DragDevice, w, cx| {
+                            if item.group == i {
+                                v.click(
+                                    A::MoveDevice(i, item.item.id.clone(), target.clone()),
+                                    w,
+                                    cx,
+                                )
+                            }
+                        }));
+                if !online {
+                    entry = entry.child(
+                        self.control(
+                            A::ForgetDevice(i, d.id.clone()),
+                            t("Remove offline device"),
+                            false,
+                            self.busy.is_none(),
+                            cx,
+                        )
+                        .size(px(22.))
+                        .p_0()
+                        .child(icon(Glyph::X, 13., cx)),
+                    );
+                }
+                if p.order.len() > 1 {
+                    let mut move_buttons = column().flex_shrink_0();
+                    for (to, glyph, tip) in [
+                        (rank.checked_sub(1), Glyph::ChevronUp, t("Move up")),
+                        (Some(rank + 1), Glyph::ChevronDown, t("Move down")),
+                    ] {
+                        let Some(dest) = to.and_then(|index| p.order.get(index)) else {
+                            continue;
+                        };
+                        move_buttons = move_buttons.child(
+                            self.control(
+                                A::MoveDevice(i, d.id.clone(), dest.id.clone()),
+                                tip,
+                                false,
+                                self.busy.is_none(),
+                                cx,
+                            )
+                            .size(px(22.))
+                            .p_0()
+                            .child(icon(glyph, 15., cx)),
+                        );
+                    }
+                    entry = entry.child(move_buttons);
+                }
+                section = section.child(entry);
+            }
+            panel = panel.child(section);
+        }
+        panel.when(self.prefs.audio[1].enabled, |p| {
+            p.child(self.small(t("All apps playing through this output are recorded.")))
+        })
     }
 }

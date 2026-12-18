@@ -88,10 +88,15 @@ fn teams_test(app: &App, action: String, phrase: String) -> Result<serde_json::V
     Ok(data)
 }
 
-fn devices(app: &App) -> Vec<(String, String, bool)> {
+fn devices(app: &App) -> audio::Inventory {
     let start = Instant::now();
     let result = audio::devices();
-    diagnostics::timing(&app.root, "devices", start, Some(result.len()));
+    diagnostics::timing(
+        &app.root,
+        "devices",
+        start,
+        Some(result.channels.iter().map(Vec::len).sum()),
+    );
     result
 }
 
@@ -279,24 +284,8 @@ fn account_status() -> serde_json::Value {
     serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"voices":voices::installed()})
 }
 
-fn groups(ids: &[String]) -> Result<[bool; 2]> {
-    let devices = audio::devices();
-    let mut enabled = [false; 2];
-    for id in ids {
-        let (_, _, mic) = devices.iter().find(|d| d.0 == *id).ok_or(crate::i18n::tr(
-            "Device disconnected. Refresh the list.",
-            "Urządzenie odłączone. Odśwież listę.",
-        ))?;
-        enabled[usize::from(!mic)] = true;
-    }
-    if ids.is_empty() {
-        return Err(crate::i18n::tr("Choose an audio source.", "Wybierz źródło dźwięku.").into());
-    }
-    Ok(enabled)
-}
-
-async fn switch_audio(app: &App, id: String, ids: Vec<String>) -> Result<()> {
-    let [mic, system] = groups(&ids)?;
+async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
+    let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
     let (connected, config) = {
         let slot = app.recording.lock().unwrap();
         let s = slot
@@ -326,7 +315,7 @@ async fn switch_audio(app: &App, id: String, ids: Vec<String>) -> Result<()> {
         .send(lanes)
         .map_err(|_| crate::i18n::tr("Transcription finished.", "Zakończono transkrypcję."))?;
     c.connected = enabled;
-    Ok(())
+    Ok(s.recorder.routes())
 }
 
 fn vocabulary(
@@ -420,7 +409,7 @@ fn profile_startup() {
         let _ = account_status();
         let lookup_time = start.elapsed();
         let start = Instant::now();
-        let devices = audio::devices().len();
+        let devices: usize = audio::devices().channels.iter().map(Vec::len).sum();
         let device_time = start.elapsed();
         let start = Instant::now();
         let meetings = store::list(&root).unwrap().len();
@@ -519,7 +508,7 @@ async fn start(
     app: &App,
     title: String,
     settings: live::Settings,
-    ids: Vec<String>,
+    ids: audio::Choices,
     teams: bool,
     pair: Option<String>,
     resume: Option<String>,
@@ -541,7 +530,10 @@ async fn start(
         *busy = true;
     }
     let result = async {
-        let [mic, system] = groups(&ids)?;
+        let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
+        if !mic && !system {
+            return Err(audio::no_source());
+        }
         let now = chrono::Local::now();
         let resuming = resume.is_some();
         let id = resume.unwrap_or_else(|| now.format("%Y%m%d%H%M%S%3f").to_string());

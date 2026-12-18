@@ -56,14 +56,16 @@ Hover over the spelling check icon beside a turn to see what changed and why. A 
 
 ### Audio and languages
 
-In **Audio**, pick one or more microphones and outputs, then choose **Apply**. Minuta mixes the microphones into **Me** and the outputs into **Others**. Selecting the default device and the same device by name captures it once. You can switch devices during a call.
+Minuta selects one microphone for **Me** and one computer output for **Others**. It follows the Windows default for each channel until you set a priority. The Audio badge counts the active sources.
 
-While recording, Minuta checks for newly available devices and Windows default changes every two seconds. **Switch** changes the indicated microphone or computer output and saves that choice. **Keep current** leaves capture unchanged. If you mix several devices on that channel, **Review devices** opens Audio so you can choose which ones to keep. A disconnected device cannot supply sound while you decide.
+Open **Audio** and drag a device higher in its list or use the arrows. Minuta saves the order immediately and uses the first available device. For example, put your headset above the speakers. When the headset disconnects, Minuta uses the speakers and switches back when the headset returns. **Follow Windows** puts the current Windows default first again. Each channel has its own switch.
+
+Minuta checks for changes every two seconds during setup and recording. A missing device keeps its rank and appears as **Offline**. Use × to forget it. Recording can start with one working channel. If all devices disconnect during a meeting, Minuta keeps the recording clock running and resumes capture when audio returns. Gaps during a switch can contain silence.
 
 Minuta compares microphone audio with recent playback before transcription. It also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo WAV keeps both original channels. Headphones can help when room reflections still reach the microphone.
 
 > [!IMPORTANT]
-> System audio includes every application playing through the selected outputs. Check your devices and let participants know before you start recording.
+> System audio includes every application playing through the active output. Check your devices and let participants know before you start recording.
 
 **Detect quiet speech** adapts to background noise, keeps a short lead-in and allows pauses. It can amplify a quiet microphone up to fourfold for OpenAI without changing the saved audio. Sending more audio can increase costs. For OpenAI live captions, try medium latency when switching languages. Higher latency gives the model more context.
 

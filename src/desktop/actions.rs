@@ -21,7 +21,6 @@ pub(super) enum UiAction {
     Sidebar,
     Follow,
     Dismiss,
-    Refresh,
     Folder,
     New,
     Open(String),
@@ -29,10 +28,10 @@ pub(super) enum UiAction {
     Start,
     Pause,
     Stop,
-    ApplyAudio,
-    SwitchDevice(String),
-    KeepDevice(String),
-    Device(usize),
+    MoveDevice(usize, String, String),
+    AudioEnabled(usize),
+    WindowsAudio(usize),
+    ForgetDevice(usize, String),
     Speech(String),
     Add(usize),
     Toggle(Flag),
@@ -599,7 +598,8 @@ impl Desktop {
         if self.recording || self.busy.is_some() || !self.streams.is_empty() {
             return Ok(());
         }
-        if self.prefs.ids.is_empty() {
+        self.prefs.sync_audio(&self.devices.inventory);
+        if self.prefs.audio.iter().all(|p| !p.enabled) {
             if !self.ui.visible(Page::Audio) {
                 self.select_panel(Page::Audio, w, cx);
             }
@@ -612,7 +612,7 @@ impl Desktop {
             return Err(reason);
         }
         self.persist(cx)?;
-        let ids = self.prefs.ids.clone();
+        let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
         if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
@@ -628,13 +628,20 @@ impl Desktop {
             cx,
             |b| async move {
                 let devices = crate::audio::devices();
-                let defaults = crate::audio::defaults();
+                let ids = devices::choices(&priorities, &devices);
                 let id = crate::start(&b, title, cfg, ids, teams, pair, resume).await?;
-                Ok((id, devices, defaults))
+                let active = b
+                    .recording
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| s.recorder.routes())
+                    .unwrap_or_default();
+                Ok((id, devices, active))
             },
             |v, r, w, cx| {
                 v.busy = None;
-                if let Ok((id, devices, defaults)) = r {
+                if let Ok((id, devices, active)) = r {
                     let resume = v.id.is_some();
                     v.id = Some(id);
                     v.editing = None;
@@ -648,7 +655,9 @@ impl Desktop {
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
                     v.begin_session();
-                    v.session.audio.baseline(devices, defaults);
+                    v.inventory(devices);
+                    v.devices.active = active;
+                    v.devices.reset_retry();
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
                     v.last_summary = v.ms();
@@ -802,7 +811,10 @@ impl Desktop {
             }
             cx.notify();
         }
-        if self.recording && self.busy.is_none() && self.session.audio.started() {
+        if !cfg!(test)
+            && self.busy.is_none()
+            && (self.recording || self.id.is_none() || self.ui.visible(Page::Audio))
+        {
             self.check_audio(now, w, cx);
         }
         if self.recording && !self.sampling && self.busy.is_none() {
@@ -893,60 +905,6 @@ impl Desktop {
     }
     pub(super) fn level(&self, i: usize) -> f32 {
         (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)
-    }
-    fn toggle_device(&mut self, n: usize) {
-        let mut ids = self.ui.devices.clone();
-        let Some((key, _, _)) = self.devices.get(n) else {
-            return;
-        };
-        if ids.contains(key) {
-            ids.retain(|v| v != key)
-        } else {
-            ids.push(key.clone())
-        }
-        self.ui.devices = ids;
-    }
-    pub(super) fn devices_changed(
-        &mut self,
-        ids: Vec<String>,
-        offer: Option<(String, Vec<String>)>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if !self.recording {
-            self.prefs.ids = ids;
-            self.ui.remove(Page::Audio);
-            return self.persist(cx);
-        }
-        let id = self.id.clone().unwrap();
-        self.busy = Some(tr("Switching…", "Przełączanie…"));
-        self.task(
-            w,
-            cx,
-            |b| async move {
-                let (switched, physical) = offer.unzip();
-                crate::switch_audio(&b, id, physical.unwrap_or_else(|| ids.clone())).await?;
-                Ok((ids, switched))
-            },
-            |v, r, _, cx| {
-                v.busy = None;
-                v.log(if r.is_ok() {
-                    "audio_switched"
-                } else {
-                    "audio_switch_failed"
-                });
-                if let Ok((ids, switched)) = r {
-                    v.ui.remove(Page::Audio);
-                    v.session.audio.applied(switched.as_deref());
-                    v.prefs.ids = ids;
-                    v.last_signal = [v.ms(); 2];
-                    if let Err(e) = v.persist(cx) {
-                        v.message = e;
-                    }
-                }
-            },
-        );
-        Ok(())
     }
     pub(super) fn learn(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
@@ -1152,10 +1110,7 @@ impl Desktop {
         self.page = page;
         self.ui.menu.clear();
         match page {
-            Page::Audio => {
-                self.ui.devices = self.prefs.ids.clone();
-                self.refresh(w, cx);
-            }
+            Page::Audio => self.check_audio(Instant::now(), w, cx),
             Page::Keys => {
                 self.ui.key_profile = if self.prefs.account.is_empty() {
                     "personal".into()
@@ -1227,7 +1182,6 @@ impl Desktop {
                 self.list.scroll_to_end();
             }
             A::Dismiss => {}
-            A::Refresh => self.refresh(w, cx),
             A::Folder => crate::show_files(&self.backend, self.id.clone())?,
             A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
@@ -1261,23 +1215,11 @@ impl Desktop {
                 self.log(if self.paused { "pause" } else { "continue" });
             }
             A::Stop => self.stop(w, cx),
-            A::ApplyAudio if self.busy.is_none() => {
-                self.ui
-                    .devices
-                    .retain(|id| self.devices.iter().any(|d| &d.0 == id));
-                if self.ui.devices.is_empty() {
-                    return Err(t("Choose at least one device.").into());
-                }
-                self.devices_changed(self.ui.devices.clone(), None, w, cx)?;
+            A::MoveDevice(..) | A::AudioEnabled(_) | A::WindowsAudio(_) | A::ForgetDevice(..)
+                if self.busy.is_none() =>
+            {
+                self.edit_audio(action, w, cx)?
             }
-            A::KeepDevice(key) if self.recording => {
-                self.session.audio.dismiss(&key);
-                self.log("audio_kept");
-            }
-            A::SwitchDevice(key) if self.recording && self.busy.is_none() => {
-                self.switch_device(key, w, cx)?;
-            }
-            A::Device(index) if self.busy.is_none() => self.toggle_device(index),
             A::Speech(arg) if idle => {
                 self.ui.menu.clear();
                 self.set("speech", arg, w, cx);

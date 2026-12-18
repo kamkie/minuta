@@ -891,18 +891,15 @@ impl Desktop {
             .px_2p5()
             .mt_2p5()
             .child(self.deck(width, h, cx));
-        if let Some(prompt) = self.audio_prompt(cx) {
-            head = head.child(prompt);
+        if let Some(message) = self.audio_status() {
+            head = head.child(self.small(message).mt_1().text_color(c.primary));
         }
         if self.prefs.metrics {
             let mut meters = row().gap_3p5().py_1p5();
             for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
                 let silent = !self.paused
                     && self.ms().saturating_sub(self.last_signal[i]) >= 5000
-                    && self
-                        .devices
-                        .iter()
-                        .any(|d| d.2 == (i == 0) && self.prefs.ids.contains(&d.0));
+                    && self.devices.active[i].is_some();
                 meters = meters
                     .child(self.small(t(key)))
                     .child(
