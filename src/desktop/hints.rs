@@ -60,11 +60,31 @@ pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
             .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
 }
 pub(super) fn records(raw: &str) -> Vec<Value> {
-    raw.lines()
+    let mut records: Vec<_> = raw
+        .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
         .filter(|v| v["checks"].is_array() || hint_from(v).is_some())
-        .collect()
+        .collect();
+    if records.is_empty()
+        && let Ok(v) = serde_json::from_str::<Value>(raw)
+        && (v["checks"].is_array() || hint_from(&v).is_some())
+    {
+        records.push(v);
+    }
+    records
 }
+pub(super) fn remember(state: &mut MeetingTopics, h: &Hint, ms: u64) {
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    if !state.memory["history"].is_array() {
+        state.memory["history"] = json!([]);
+    }
+    let mut stored = snapshot(h);
+    stored["at"] = json!(ms);
+    state.memory["history"].as_array_mut().unwrap().push(stored);
+}
+
 impl HintRun {
     fn target(&self, item: &Value, h: &Hint) -> Option<&(usize, Hint)> {
         if let Some(index) = item["update"].as_u64() {
@@ -241,18 +261,9 @@ impl HintRun {
     pub fn publish(&self, raw: &str, state: &mut MeetingTopics, live: &mut Vec<Hint>, ms: u64) {
         let selected = self.ranked(&records(raw), state, live, false);
         self.discard(live);
-        if !state.memory.is_object() {
-            state.memory = json!({});
-        }
-        if !state.memory["history"].is_array() {
-            state.memory["history"] = json!([]);
-        }
-        let history = state.memory["history"].as_array_mut().unwrap();
         for (index, h) in selected {
             if index.is_none_or(|i| live[i].text != h.text) {
-                let mut stored = snapshot(&h);
-                stored["at"] = json!(ms);
-                history.push(stored);
+                remember(state, &h, ms);
             }
             if let Some(i) = index {
                 let mut old = std::mem::replace(&mut live[i], h);
@@ -274,6 +285,7 @@ mod tests {
 
     #[test]
     fn streams_complete_records_once_and_keeps_interactive_changes() {
+        assert_eq!(records("{\n  \"checks\": []\n}").len(), 1);
         let mut run = HintRun::default();
         let mut state = MeetingTopics::default();
         let mut live = vec![];

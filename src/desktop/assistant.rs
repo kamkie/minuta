@@ -15,6 +15,20 @@ pub(super) struct Hint {
     pub lifetime: Duration,
 }
 
+impl Hint {
+    pub(super) fn label(&self) -> &'static str {
+        t(match self.kind.as_str() {
+            "reply" => "Reply",
+            "ask" => "Ask",
+            "clarify" => "Clarify",
+            "revisit" => "Revisit",
+            "challenge" => "Challenge",
+            "remind" => "Remind",
+            _ => "Suggest",
+        })
+    }
+}
+
 fn turns(text: &str) -> Vec<Value> {
     text.lines()
         .enumerate()
@@ -33,6 +47,15 @@ pub(super) struct Addressed {
     turn: usize,
     line: String,
 }
+impl Addressed {
+    pub(super) fn remap(&mut self, positions: &[usize], lines: &[String]) {
+        if let Some(&index) = positions.get(self.turn) {
+            self.turn = index;
+            self.line.clone_from(&lines[index]);
+        }
+    }
+}
+
 pub(super) fn addressed_hints(
     data: &Value,
     active: &[(usize, String, String)],
@@ -229,6 +252,29 @@ impl Desktop {
             run.preview(&self.output, &self.topics, &mut self.hints);
         }
     }
+    pub(super) fn hint_placeholder(&self) -> &'static str {
+        if matches!(self.processing, Some("hint" | "memory")) {
+            return tr("Preparing a hint…", "Przygotowuję podpowiedź…");
+        }
+        if !self.prefs.listen
+            && self.ms().saturating_sub(self.ui.preview_ms) >= 15000
+            && self.meter["preview"]
+                .as_str()
+                .is_some_and(|p| !p.trim().is_empty())
+        {
+            return t("The speaker is still talking. Select “Get hint” to use the live caption.");
+        }
+        t(match self.topics.memory["phase"].as_str() {
+            Some("waiting") => "Waiting for the answer. Select “Get hint” to ask now.",
+            Some("tangent") => "The subject changed. Select “Get hint” for a suggestion.",
+            Some("listening") if !self.prefs.listen => {
+                "Listening. Select “Get hint” for a follow-up."
+            }
+            _ if !self.prefs.automatic => "Select “Get hint” for a suggestion.",
+            _ if self.transcript.is_empty() => "Listening for a useful moment to speak.",
+            _ => "Nothing to add right now.",
+        })
+    }
     pub(super) fn quiet(&self) -> bool {
         matches!(
             self.topics.memory["phase"].as_str(),
@@ -286,6 +332,23 @@ impl Desktop {
             }
         }
     }
+    pub(super) fn missed_hint(&mut self, now: Instant) {
+        self.ui.hint_misses = self.ui.hint_misses.saturating_add(1);
+        if self.recording && self.prefs.automatic && self.ui.hint_misses < 3 {
+            self.ui.retry_hint_at =
+                Some(now + Duration::from_secs(u64::from(self.ui.hint_misses) * 5));
+        } else {
+            self.ui.retry_hint_at = None;
+            self.ui.failed.push("hint");
+        }
+        self.message = t("Could not read hints.").into();
+    }
+
+    fn hints_ready(&self) -> bool {
+        !self.ui.failed.contains(&"hint")
+            && self.ui.retry_hint_at.is_none_or(|at| Instant::now() >= at)
+    }
+
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
         if !self.reading_hints() && !self.ui.addressed.is_empty() {
             self.retire_addressed();
@@ -347,7 +410,11 @@ impl Desktop {
             if self.prefs.analysis
                 && self.prefs.automatic
                 && !self.transcript.is_empty()
-                && self.last_analysis != self.transcript
+                && (self.last_analysis != self.transcript
+                    || self.topics.memory["reviews"]
+                        .as_array()
+                        .is_some_and(|r| !r.is_empty()))
+                && !self.ui.failed.contains(&"hint")
                 && !self.ui.failed.contains(&"memory")
             {
                 mode = Some("memory");
@@ -421,7 +488,6 @@ impl Desktop {
                 mode = Some("summary");
             } else if self.prefs.automatic
                 && !self.ui.failed.contains(&"memory")
-                && !self.ui.failed.contains(&"hint")
                 && self
                     .ui
                     .retry_analysis_at
@@ -430,9 +496,11 @@ impl Desktop {
                 if changed && ms >= self.ui.memory_due {
                     self.ui.memory_due = ms + 5000;
                     mode = Some("memory");
-                } else if due
+                } else if (due || self.ui.retry_hint_at.is_some())
+                    && self.hints_ready()
                     && !self.reading_hints()
                     && (interim
+                        || self.ui.retry_hint_at.is_some()
                         || self.ui.urgent
                         || self.ui.hint_requested
                         || self.ui.hinted != self.transcript)
@@ -643,7 +711,10 @@ impl Desktop {
                     && self.ms().saturating_sub(self.ui.preview_ms) >= 15000
                     && preview != self.ui.last_preview))
         {
-            preview.chars().take(2000).collect::<String>()
+            preview
+                .chars()
+                .skip(preview.chars().count().saturating_sub(2000))
+                .collect::<String>()
         } else {
             String::new()
         };
@@ -653,6 +724,7 @@ impl Desktop {
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
         let reword = requested && !prior.is_empty();
         if mode == "hint" {
+            self.ui.retry_hint_at = None;
             self.ui.priority.clear();
             self.ui.hint_requested = false;
             self.ui.urgent = false;
@@ -794,6 +866,9 @@ impl Desktop {
             reply_to: submitted.as_ref().and_then(|q| q.reply),
             after: !self.recording,
         };
+        if submitted.is_some() {
+            self.ui.answer_scroll.scroll_to_bottom();
+        }
         self.ui.active_question = submitted;
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
@@ -848,8 +923,18 @@ impl Desktop {
                 } else {
                     None
                 };
+                let positions = if matches!(mode, "memory" | "hint") {
+                    let end = if mode == "memory" {
+                        cursor.len()
+                    } else {
+                        usize::MAX
+                    };
+                    actions::turn_positions(snapshot.lines().take(end), &v.lines)
+                } else {
+                    Some(Vec::new())
+                };
                 if matches!(mode, "memory" | "hint")
-                    && (sent_goal != v.get("goal", cx) || !v.transcript.starts_with(&snapshot))
+                    && (sent_goal != v.get("goal", cx) || positions.is_none())
                 {
                     if let Some(run) = run {
                         run.discard(&mut v.hints);
@@ -887,7 +972,7 @@ impl Desktop {
                     }
                     "memory" => {
                         let mut topics = v.topics.clone();
-                        let addressed = match merge_memory(
+                        let mut addressed = match merge_memory(
                             &mut topics,
                             &snapshot,
                             &reply.text,
@@ -916,6 +1001,12 @@ impl Desktop {
                         };
                         v.ui.analysis_misses = 0;
                         v.ui.retry_analysis_at = None;
+                        if v.transcript != snapshot {
+                            conversation::reconcile(&mut topics, &v.transcript);
+                            for item in &mut addressed {
+                                item.remap(positions.as_deref().unwrap_or_default(), &v.lines);
+                            }
+                        }
                         topics.memory["cursor"] = json!(cursor);
                         if let Err(e) = v.commit_topics(topics, cx) {
                             v.ui.failed.push(mode);
@@ -934,7 +1025,11 @@ impl Desktop {
                         if v.topics.memory["phase"] == "return" {
                             v.ui.urgent = true;
                         }
-                        v.last_analysis = snapshot;
+                        v.last_analysis = if v.lines.len() == snapshot.lines().count() {
+                            v.transcript.clone()
+                        } else {
+                            snapshot
+                        };
                         if (v.recording || v.ui.finishing)
                             && (v.ui.hint_requested || v.prefs.automatic)
                             && (v.ui.hint_requested
@@ -948,6 +1043,7 @@ impl Desktop {
                                     .as_array()
                                     .is_some_and(|r| !r.is_empty()))
                             && !v.reading_hints()
+                            && (v.ui.finishing || v.hints_ready())
                             && let Err(e) = v.request("hint", w, cx)
                         {
                             v.message = e
@@ -960,16 +1056,27 @@ impl Desktop {
                         let records = hints::records(&reply.text);
                         if records.is_empty() {
                             run.discard(&mut v.hints);
-                            v.ui.failed.push(mode);
-                            v.message = t("Could not read hints.").into();
+                            v.missed_hint(Instant::now());
                             return;
+                        }
+                        v.ui.hint_misses = 0;
+                        v.ui.retry_hint_at = None;
+                        if v.message == t("Could not read hints.") {
+                            v.message.clear();
                         }
                         let mut topics = v.topics.clone();
                         let checks = records
                             .iter()
                             .flat_map(|r| r["checks"].as_array().into_iter().flatten().cloned())
                             .collect::<Vec<_>>();
-                        conversation::verify(&mut topics, &before, &checks);
+                        let mut sent = store::MeetingTopics {
+                            topics: before,
+                            ..Default::default()
+                        };
+                        if snapshot != v.transcript {
+                            conversation::reconcile(&mut sent, &v.transcript);
+                        }
+                        conversation::verify(&mut topics, &sent.topics, &checks);
                         if v.ui.finishing || !v.recording || v.busy.is_some() {
                             run.discard(&mut v.hints);
                         } else if v.reading_hints() {

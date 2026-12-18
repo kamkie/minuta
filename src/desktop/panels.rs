@@ -878,6 +878,7 @@ impl Desktop {
         let c = self.colors();
         let mut answers = column()
             .id("answers")
+            .track_scroll(&self.ui.answer_scroll)
             .gap(px(10.))
             .overflow_y_scroll()
             .flex_1();
@@ -886,40 +887,6 @@ impl Desktop {
             .active_question
             .as_ref()
             .or(self.ui.queued_question.as_ref());
-        if let Some(q) = pending {
-            answers = answers.child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(q.text.clone()),
-            );
-            answers = answers.child(TextView::markdown(
-                "pending",
-                if self.processing != Some("ask") || self.output.is_empty() {
-                    t("Preparing an answer…").to_string()
-                } else {
-                    self.output.clone()
-                },
-            ));
-        }
-        for (i, q) in self.ui.failed_questions.iter().enumerate().rev() {
-            if self
-                .questions
-                .iter()
-                .any(|saved| saved.request_id == q.request_id)
-            {
-                continue;
-            }
-            answers = answers.child(div().child(q.text.clone())).child(
-                self.control(
-                    format!("retry-failed/{i}"),
-                    t("Retry"),
-                    false,
-                    self.can_ask(),
-                    cx,
-                )
-                .child(t("Retry")),
-            );
-        }
         if self.questions.is_empty() && pending.is_none() && self.ui.failed_questions.is_empty() {
             answers = answers.child(self.small(t(if self.recording {
                 "What would you like to ask? You can also paste a screenshot."
@@ -927,7 +894,7 @@ impl Desktop {
                 "No saved questions yet. Ask about this meeting."
             })));
         }
-        for (i, q) in self.questions.iter().enumerate().rev() {
+        for (i, q) in self.questions.iter().enumerate() {
             if pending.is_some_and(|p| p.request_id == q.request_id) {
                 continue;
             }
@@ -1013,6 +980,40 @@ impl Desktop {
                 );
             }
             answers = answers.child(card);
+        }
+        for (i, q) in self.ui.failed_questions.iter().enumerate() {
+            if self
+                .questions
+                .iter()
+                .any(|saved| saved.request_id == q.request_id)
+            {
+                continue;
+            }
+            answers = answers.child(div().child(q.text.clone())).child(
+                self.control(
+                    format!("retry-failed/{i}"),
+                    t("Retry"),
+                    false,
+                    self.can_ask(),
+                    cx,
+                )
+                .child(t("Retry")),
+            );
+        }
+        if let Some(q) = pending {
+            answers = answers.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(q.text.clone()),
+            );
+            answers = answers.child(TextView::markdown(
+                "pending",
+                if self.processing != Some("ask") || self.output.is_empty() {
+                    t("Preparing an answer…").to_string()
+                } else {
+                    self.output.clone()
+                },
+            ));
         }
         let mut d = column()
             .flex_1()
@@ -1507,45 +1508,38 @@ impl Desktop {
             Page::History => {
                 d = d.child(self.field("hint_filter", t("Search hints")));
                 let query = norm(&self.get("hint_filter", cx));
-                for (i, h) in self.hints.iter().enumerate() {
-                    if !norm(&format!("{} {}", h.text, h.why)).contains(&query) {
+                let mut found = false;
+                for item in self.topics.memory["history"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                {
+                    let Some(h) = assistant::hint_from(item) else {
+                        continue;
+                    };
+                    if !norm(&format!("{} {}", h.text, h.why)).contains(query.trim()) {
                         continue;
                     }
-                    if let Some(at) = self.topics.memory["history"]
-                        .as_array()
-                        .and_then(|rows| rows.iter().rev().find(|r| r["text"] == h.text))
-                        .and_then(|r| r["at"].as_u64())
-                    {
-                        d = d.child(self.small(clock(at)));
-                    }
+                    found = true;
+                    let kind = h.label();
+                    let meta = item["at"]
+                        .as_u64()
+                        .map(|t| format!("{} · {kind}", clock(t)))
+                        .unwrap_or_else(|| kind.into());
                     d = d
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(h.text.clone()),
-                        )
-                        .child(self.small(h.why.clone()));
-                    if self.recording {
-                        d = d.child(
-                            row()
-                                .child(self.button(
-                                    format!("pin/{i}"),
-                                    tr("Pin", "Przypnij"),
-                                    h.pinned,
-                                    cx,
-                                ))
-                                .child(self.button(
-                                    format!("hide/{i}"),
-                                    if h.hidden {
-                                        tr("Restore", "Przywróć")
-                                    } else {
-                                        tr("Dismiss", "Odrzuć")
-                                    },
-                                    false,
-                                    cx,
-                                )),
-                        );
+                        .child(self.small(meta))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(h.text));
+                    if !h.why.is_empty() {
+                        d = d.child(self.small(h.why));
                     }
+                }
+                if !found {
+                    d = d.child(self.small(t(if query.trim().is_empty() {
+                        "No hints yet."
+                    } else {
+                        "No matching hints."
+                    })));
                 }
                 d
             }

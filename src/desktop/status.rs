@@ -114,9 +114,11 @@ impl Desktop {
             .close_warning()
             .or_else(|| (!self.message.is_empty()).then_some(self.message.as_str()))
             .or_else(|| {
-                self.meter["error"]
-                    .as_str()
-                    .filter(|e| self.recording && !e.is_empty())
+                self.meter["error"].as_str().filter(|e| {
+                    self.recording
+                        && !e.is_empty()
+                        && Some(*e) != self.ui.dismissed_meter_error.as_deref()
+                })
             });
         if let Some(text) = warning.or(self.ui.notice) {
             let (bg, fg, border) = if warning.is_none() {

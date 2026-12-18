@@ -61,6 +61,8 @@ pub(super) struct Workspace {
     pub held_hints: Vec<(String, hints::HintRun)>,
     pub hint_run: Option<hints::HintRun>,
     pub analysis_misses: u8,
+    pub hint_misses: u8,
+    pub retry_hint_at: Option<Instant>,
     pub retry_analysis_at: Option<Instant>,
 
     pub addressed: Vec<assistant::Addressed>,
@@ -83,12 +85,14 @@ pub(super) struct Workspace {
     pub finishing: bool,
     pub stopping: bool,
     pub blocked_close: bool,
+    pub dismissed_meter_error: Option<String>,
     pub notice: Option<&'static str>,
     pub work_started: Option<Instant>,
     pub work_seconds: u64,
     pub progress_count: Option<(usize, usize)>,
     pub failed_questions: Vec<QueuedQuestion>,
     pub questions_error: Option<String>,
+    pub answer_scroll: ScrollHandle,
     pub queued_question: Option<QueuedQuestion>,
     pub catalog_checked: Option<Instant>,
     pub elapsed: BTreeMap<&'static str, u64>,
@@ -377,7 +381,10 @@ impl Desktop {
             "tab" => {
                 self.ui.tab = match arg {
                     "full" => Tab::Full,
-                    "questions" => Tab::Questions,
+                    "questions" => {
+                        self.ui.answer_scroll.scroll_to_bottom();
+                        Tab::Questions
+                    }
                     _ => Tab::Brief,
                 }
             }

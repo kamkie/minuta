@@ -408,16 +408,21 @@ impl Desktop {
         );
         if count > 0 {
             header = header.child(
-                self.button("show-why", t("Why?"), self.ui.why, cx)
-                    .h(px(24.))
-                    .px(px(5.))
-                    .text_size(px(12.)),
+                self.button(
+                    "show-why",
+                    t(if self.ui.why { "Hide context" } else { "Why?" }),
+                    self.ui.why,
+                    cx,
+                )
+                .h(px(24.))
+                .px(px(5.))
+                .text_size(px(12.)),
             );
         }
         header = header.child(
             self.button(
                 "hint",
-                if count == 0 {
+                if !self.hints.iter().any(|h| !h.hidden && !h.pinned) {
                     t("Get hint")
                 } else {
                     t("New wording")
@@ -440,13 +445,7 @@ impl Desktop {
                 cx.notify();
             }));
         if count == 0 {
-            items = items.child(self.small(if self.processing.is_some() {
-                tr("Preparing a hint…", "Przygotowuję podpowiedź…")
-            } else if self.prefs.automatic {
-                t("Listening for a useful moment to speak.")
-            } else {
-                t("Select “Get hint” for a suggestion.")
-            }));
+            items = items.child(self.small(self.hint_placeholder()));
         }
         let timers_paused = self.paused || self.reading_hints();
         let mut visible = self
@@ -457,15 +456,7 @@ impl Desktop {
             .collect::<Vec<_>>();
         visible.sort_by_key(|(_, h)| !h.pinned);
         for (i, h) in visible {
-            let kind = t(match h.kind.as_str() {
-                "reply" => "Reply",
-                "ask" => "Ask",
-                "clarify" => "Clarify",
-                "revisit" => "Revisit",
-                "challenge" => "Challenge",
-                "remind" => "Remind",
-                _ => "Suggest",
-            });
+            let kind = h.label();
             let color = if h.kind == "revisit" || h.kind == "challenge" {
                 0xf7ba67
             } else {

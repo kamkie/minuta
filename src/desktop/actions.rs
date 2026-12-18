@@ -25,6 +25,23 @@ pub(super) fn split_line(s: &str) -> (&str, &str, &str) {
     }
 }
 
+// The audio streams complete independently. Match old utterances in order,
+// allowing insertions and remote speaker identification without treating either as an edit.
+pub(super) fn turn_positions<'a>(
+    old: impl Iterator<Item = &'a str>,
+    current: &[String],
+) -> Option<Vec<usize>> {
+    let mut available = current.iter().enumerate();
+    old.map(|line| {
+        let (time, speaker, text) = split_line(line);
+        available.find_map(|(i, candidate)| {
+            let (t, s, words) = split_line(candidate);
+            (time == t && (speaker == "Ja") == (s == "Ja") && text == words).then_some(i)
+        })
+    })
+    .collect()
+}
+
 impl Desktop {
     pub(super) fn persist(&mut self, cx: &App) -> Result<()> {
         self.prefs.fields = SETTINGS
@@ -89,13 +106,15 @@ impl Desktop {
             conversation::reconcile(&mut self.topics, &text);
         }
         if same < self.lines.len() && self.id.is_some() {
-            let unchanged = self.lines.len() == lines.len()
-                && self.lines.iter().zip(&lines).all(|(a, b)| {
-                    let (t, s, x) = split_line(a);
-                    let (t2, s2, x2) = split_line(b);
-                    t == t2 && (s == "Ja") == (s2 == "Ja") && x == x2
-                });
-            if unchanged {
+            let positions = turn_positions(self.lines.iter().map(String::as_str), &lines);
+            if let Some(mapping) = &positions {
+                for item in &mut self.ui.addressed {
+                    item.remap(mapping, &lines);
+                }
+            } else {
+                self.ui.addressed.clear();
+            }
+            if positions.is_some() && self.lines.len() == lines.len() {
                 if self.last_analysis == self.transcript {
                     self.last_analysis = text.clone();
                 }
@@ -105,7 +124,7 @@ impl Desktop {
                 if self.ui.last_summary == self.transcript {
                     self.ui.last_summary = text.clone();
                 }
-            } else {
+            } else if positions.is_none() {
                 for h in &mut self.hints {
                     if !h.pinned {
                         h.hidden = true;
@@ -134,6 +153,8 @@ impl Desktop {
         self.ui.held_hints.clear();
         self.ui.hint_run = None;
         self.ui.analysis_misses = 0;
+        self.ui.hint_misses = 0;
+        self.ui.retry_hint_at = None;
         self.ui.retry_analysis_at = None;
         self.ui.addressed.clear();
         self.ui.waiting.clear();
@@ -271,15 +292,23 @@ impl Desktop {
                     v.speaker_target = None;
                     v.recording = true;
                     v.paused = false;
+                    v.ui.dismissed_meter_error = None;
                     v.ui.saved_sidebar = v.sidebar;
                     v.sidebar = false;
                     v.ui.rename = false;
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
                     v.ui.undone = None;
+                    v.hints.retain(|h| h.pinned && !h.hidden);
+                    v.ui.held_hints.clear();
+                    v.ui.addressed.clear();
+                    v.ui.priority.clear();
+                    v.ui.why = false;
                     v.ui.last_summary.clear();
                     v.ui.failed.clear();
                     v.ui.analysis_misses = 0;
+                    v.ui.hint_misses = 0;
+                    v.ui.retry_hint_at = None;
                     v.ui.retry_analysis_at = None;
                     v.ui.hint_requested = false;
                     v.ui.urgent = false;
@@ -369,6 +398,7 @@ impl Desktop {
                 v.busy = None;
                 if let Ok(saved) = r {
                     v.questions = saved.questions;
+                    v.ui.answer_scroll.scroll_to_bottom();
                     v.ui.questions_error = saved.questions_error;
                     v.ui.failed_questions.retain(|failed| {
                         !v.questions
@@ -408,7 +438,11 @@ impl Desktop {
             let previous = self.output.len();
             self.output.extend(rx.try_iter());
             if self.output.len() != previous {
-                self.stream_hints(cx);
+                if self.processing == Some("ask") {
+                    self.ui.answer_scroll.scroll_to_bottom();
+                } else {
+                    self.stream_hints(cx);
+                }
                 cx.notify();
             }
         }
@@ -448,6 +482,9 @@ impl Desktop {
                         if let Some(items) = data["suggestions"].take().as_array() {
                             v.suggestions = items.clone();
                             v.learn(w, cx);
+                        }
+                        if data["error"].as_str() != v.ui.dismissed_meter_error.as_deref() {
+                            v.ui.dismissed_meter_error = None;
                         }
                         v.meter = data;
                         let mut peak = 0f32;
@@ -697,7 +734,12 @@ impl Desktop {
                 v.ui.progress_count = None;
                 if let Ok((data, text, costs)) = r {
                     v.meter["costs"] = json!(costs);
-                    v.message = data["warning"].as_str().unwrap_or_default().into();
+                    if let Some(warning) = data["warning"].as_str().filter(|s| !s.is_empty()) {
+                        if !v.message.is_empty() {
+                            v.message.push(' ');
+                        }
+                        v.message.push_str(warning);
+                    }
                     if v.ui.quality_filter.is_empty() {
                         v.ui.quality_filter = if data["issues"] != 0 {
                             "issues"
@@ -745,7 +787,14 @@ impl Desktop {
             }
             Page::Models => self.ui.picker.clear(),
             Page::Notes => self.areas["manual"].update(cx, |e, cx| e.focus(w, cx)),
-            Page::Ask => self.areas["question"].update(cx, |e, cx| e.focus(w, cx)),
+            Page::Ask => {
+                self.ui.answer_scroll.scroll_to_bottom();
+                self.areas["question"].update(cx, |e, cx| e.focus(w, cx));
+            }
+            Page::History => {
+                self.set("hint_filter", "", w, cx);
+                self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx));
+            }
             _ => {}
         }
         if page == Page::Review && !self.recording && self.id.is_some() && self.busy.is_none() {
@@ -769,6 +818,14 @@ impl Desktop {
 impl Desktop {
     pub(super) fn click(&mut self, action: &str, w: &mut Window, cx: &mut Context<Self>) {
         let (key, arg) = action.split_once('/').unwrap_or((action, ""));
+        if key == "dismiss" && self.ui.blocked_close {
+            self.ui.blocked_close = false;
+            cx.notify();
+            return;
+        }
+        if key == "dismiss" && self.message.is_empty() && self.recording {
+            self.ui.dismissed_meter_error = self.meter["error"].as_str().map(str::to_owned);
+        }
         self.message.clear();
         self.ui.notice = None;
         self.ui.blocked_close = false;
@@ -1067,6 +1124,8 @@ impl Desktop {
                 if key == "hint" {
                     self.ui.hint_requested = true;
                     self.ui.analysis_misses = 0;
+                    self.ui.hint_misses = 0;
+                    self.ui.retry_hint_at = None;
                     self.ui.retry_analysis_at = None;
                 }
                 self.ui
@@ -1088,9 +1147,25 @@ impl Desktop {
                 if key == "hide" {
                     self.ui.undone = Some(index);
                 }
+                let ms = self.ms();
+                let mut preview = false;
+                for run in self
+                    .ui
+                    .hint_run
+                    .iter_mut()
+                    .chain(self.ui.held_hints.iter_mut().map(|(_, r)| r))
+                {
+                    if run.preview.contains(&index) {
+                        preview = true;
+                        run.preview.retain(|i| *i != index);
+                    }
+                }
                 if let Some(h) = self.hints.get_mut(index) {
                     if key == "pin" {
                         h.pinned = !h.pinned;
+                        if !h.pinned {
+                            h.remaining = h.lifetime;
+                        }
                         h.hidden = false;
                     } else {
                         h.hidden = !h.hidden;
@@ -1098,12 +1173,9 @@ impl Desktop {
                     if key == "pin" && h.pinned && h.topic.is_empty() {
                         let title = h.text.clone();
                         let new_id = format!("pin-{}", chrono::Utc::now().timestamp_micros());
-                        let item = if let Some(item) = self
-                            .topics
-                            .topics
-                            .iter_mut()
-                            .find(|t| hint_key(&t.title) == hint_key(&title))
-                        {
+                        let item = if let Some(item) = self.topics.topics.iter_mut().find(|t| {
+                            conversation::open(t) && hint_key(&t.title) == hint_key(&title)
+                        }) {
                             item
                         } else {
                             self.topics.topics.push(store::Topic {
@@ -1137,6 +1209,9 @@ impl Desktop {
                             dismissed.push(json!(text));
                         }
                         self.topics.memory["dismissed"] = json!(dismissed);
+                    }
+                    if preview {
+                        hints::remember(&mut self.topics, h, ms);
                     }
                     if !h.hidden && h.remaining.is_zero() {
                         h.remaining = h.lifetime;

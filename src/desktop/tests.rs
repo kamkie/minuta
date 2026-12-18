@@ -12,6 +12,26 @@ fn preference_round_trip_and_caption_tokens() {
     assert_eq!(saved.glossary["work"], "Minuta");
     assert_eq!(split_line("[72:25] Jan · A · B"), ("72:25", "Jan", "A · B"));
     assert_eq!(split_line("plain"), ("", "", "plain"));
+    let old = ["[00:02] Others · Hello", "[00:04] Ja · Yes"];
+    let mut lines = vec![
+        "[00:02] Ada · Hello".into(),
+        "[00:03] Ewa · More".into(),
+        old[1].into(),
+    ];
+    assert_eq!(
+        super::actions::turn_positions(old.into_iter(), &lines),
+        Some(vec![0, 2])
+    );
+    lines[2] = "[00:04] Jan · Yes".into();
+    assert_eq!(
+        super::actions::turn_positions(old.into_iter(), &lines),
+        None
+    );
+    lines[2] = "[00:04] Ja · No".into();
+    assert_eq!(
+        super::actions::turn_positions(old.into_iter(), &lines),
+        None
+    );
     assert_eq!(clock(4_345_900), "01:12:25");
 }
 
@@ -250,6 +270,26 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.hints[0].pinned = true;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 3);
+            v.captions("[00:01] Ada · Hello\n[00:02] Ja · Test".into(), cx);
+            assert!(!v.hints[1].hidden);
+            v.captions("[00:02] Ja · Test".into(),cx);
+            assert!(v.hints[1].hidden);
+            v.hints[1].hidden=false;
+            v.hints[2].hidden=false;
+            let automatic=v.prefs.automatic;
+            v.prefs.automatic=true;
+            let now=std::time::Instant::now();
+            for attempt in 1..=2{
+                v.missed_hint(now);
+                assert_eq!(v.ui.retry_hint_at,Some(now+std::time::Duration::from_secs(attempt*5)));
+                assert!(!v.ui.failed.contains(&"hint"));
+            }
+            v.missed_hint(now);
+            assert!(v.ui.failed.contains(&"hint"));
+            assert!(!v.ui.failed.contains(&"memory"));
+            v.prefs.automatic=automatic;
+            v.ui.failed.clear();
+            v.ui.hint_misses=0;
             v.recording = false;
             v.paused = false;
             let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
@@ -263,6 +303,17 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.retire_addressed();
             assert!(v.hints[1].hidden && !v.hints[2].hidden);
             v.hints[2].pinned=false;
+            let mut run=super::hints::HintRun{invited:true,..Default::default()};
+            let raw=r#"{"kind":"reply","text":"Streamed answer"}"#;
+            run.preview(raw,&v.topics,&mut v.hints);
+            let idx=run.preview[0];
+            v.ui.hint_run=Some(run);
+            v.click(&format!("pin/{idx}"),w,cx);
+            let run=v.ui.hint_run.take().unwrap();
+            run.publish(raw,&mut v.topics,&mut v.hints,0);
+            assert_eq!(v.topics.memory["history"].as_array().unwrap().iter().filter(|h|h["text"]=="Streamed answer").count(),1);
+            v.click(&format!("pin/{idx}"),w,cx);
+            assert_eq!(v.hints[idx].remaining,v.hints[idx].lifetime);
             v.set("ask_prompt", "custom text", w, cx);
             v.persist(cx).unwrap();
             assert!(!v.prefs.fields.contains_key("hint_prompt"));
@@ -353,6 +404,16 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         assert!(entity.read(cx).review.is_object());
         w.click("close", cx);
         entity.update(cx, |v, cx| {
+            v.recording = true;
+            assert!(!v.can_close(cx));
+            assert!(v.close_warning().unwrap().starts_with("Stop recording"));
+            v.ui.stopping = true;
+            v.busy = Some("Saving…");
+            assert!(v.close_warning().unwrap().contains("processing"));
+            assert!(v.phase().unwrap().contains("saving audio"));
+            v.ui.stopping = false;
+            v.recording = false;
+            v.busy = None;
             v.processing = Some("final");
             v.ui.finishing = true;
             v.ui.work_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));

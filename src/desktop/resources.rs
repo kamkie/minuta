@@ -23,6 +23,22 @@ macro_rules! svg {
 }
 pub(super) fn icon_svg(key: &str) -> &'static str {
     match key {
+        "No hints yet." => "Nie ma jeszcze podpowiedzi.",
+        "No matching hints." => "Brak pasujących podpowiedzi.",
+        "Hide context" => "Ukryj kontekst",
+        "Listening. Select “Get hint” for a follow-up." => {
+            "Słucham. Wybierz „Podpowiedz”, aby uzyskać pytanie uzupełniające."
+        }
+        "Waiting for the answer. Select “Get hint” to ask now." => {
+            "Czekam na odpowiedź. Wybierz „Podpowiedz”, aby uzyskać sugestię teraz."
+        }
+        "The subject changed. Select “Get hint” for a suggestion." => {
+            "Temat się zmienił. Wybierz „Podpowiedz”, aby uzyskać sugestię."
+        }
+        "The speaker is still talking. Select “Get hint” to use the live caption." => {
+            "Wypowiedź nadal trwa. Wybierz „Podpowiedz”, aby użyć bieżących napisów."
+        }
+        "Nothing to add right now." => "Na razie nie ma nic do dodania.",
         "Could not read hints." => "Nie udało się odczytać podpowiedzi.",
         "Search provider models" => "Szukaj wśród modeli dostawców",
         "No matching provider models." => "Brak pasujących modeli dostawcy.",
