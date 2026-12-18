@@ -627,7 +627,8 @@ impl Desktop {
             );
         }
         column()
-            .bg(c.primary.opacity(0.06))
+            // Wide and stacked layouts have different parents behind the hints.
+            .bg(c.background.blend(c.primary.opacity(0.06)))
             .px_3()
             .py_2p5()
             .gap_1p5()
@@ -733,8 +734,8 @@ impl Desktop {
             .flex_1()
             .border_t_1()
             .border_color(c.border)
-            .bg(c.border)
-            .gap_0p5()
+            .bg(view::panel_edge(cx))
+            .gap(px(2.))
             .when(narrow, |d| d.flex_col())
             .child(self.turns(true, cx));
         if wide {

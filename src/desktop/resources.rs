@@ -243,6 +243,9 @@ pub(super) fn t(key: &str) -> &str {
         "Meeting context" => "Kontekst tego spotkania",
         "Topic, projects, names…" => "Temat spotkania, projekty, imiona…",
         "Detect quiet speech" => "Wykrywaj cichą mowę",
+        "Speaker settings are locked while recording or paused. Stop recording to change them." => {
+            "Ustawienia mówców są zablokowane podczas nagrywania i pauzy. Aby je zmienić, zatrzymaj nagrywanie."
+        }
         "Speaker names from the Teams transcript" => "Nazwy mówców z panelu transkrypcji Teams",
         "Open the transcript in Teams to match names to speech." => {
             "Otwórz transkrypcję w Teams, aby dopasować nazwiska do wypowiedzi."
