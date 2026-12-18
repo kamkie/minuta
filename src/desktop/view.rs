@@ -479,7 +479,7 @@ impl Desktop {
                                 .py_0p5()
                                 .rounded(px(5.))
                                 .bg(c.secondary)
-                                .child(self.prefs.ids.len().to_string()),
+                                .child(self.audio_routes().iter().flatten().count().to_string()),
                         )
                     }),
             );
@@ -743,7 +743,9 @@ impl Desktop {
                             A::Start,
                             t("Start recording"),
                             false,
-                            available && self.needs(cx).is_none() && !self.prefs.ids.is_empty(),
+                            available
+                                && self.needs(cx).is_none()
+                                && self.prefs.audio.iter().any(|p| p.enabled),
                             cx,
                         )
                         .h(px(45.))
@@ -768,14 +770,16 @@ impl Desktop {
             _ => t("Choose an account"),
         };
         let chosen = self
-            .prefs
-            .ids
+            .audio_routes()
             .iter()
-            .map(|id| {
-                self.devices
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let key = id.as_ref()?;
+                self.prefs.audio[i]
+                    .order
                     .iter()
-                    .find(|d| &d.0 == id)
-                    .map_or(t("Disconnected device"), |d| d.1.as_str())
+                    .find(|d| &d.id == key)
+                    .map(|d| d.name.as_str())
             })
             .collect::<Vec<_>>()
             .join(" · ");

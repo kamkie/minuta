@@ -417,8 +417,19 @@ impl Captions {
     pub fn turns(&self) -> Vec<TranscriptTurn> {
         self.prefix_turns
             .iter()
-            .chain(self.turns.values())
             .cloned()
+            .chain(self.turns.iter().map(|(&(start, source), row)| {
+                let mut row = row.clone();
+                row.span =
+                    self.spans
+                        .get(&(start, source))
+                        .map(|&(end, _)| crate::store::TurnSpan {
+                            start: self.offset_ms.saturating_add(start),
+                            end: self.offset_ms.saturating_add(end),
+                            source,
+                        });
+                row
+            }))
             .collect()
     }
     fn commit_line(&mut self, key: (u64, usize), text: String) {
@@ -781,8 +792,33 @@ impl Captions {
         text
     }
     pub fn preview(&self) -> String {
-        self.partial
+        let mut drafts: Vec<_> = self.partial.iter().collect();
+        drafts.sort_by_key(|(key, _)| *key);
+        // Only collapse a mic draft while the same phrase is present in
+        // simultaneous playback. Keep both underlying drafts for final ASR.
+        let words = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let playback: Vec<_> = drafts
             .iter()
+            .filter(|((src, _), _)| *src == 1)
+            .map(|(_, text)| words(text))
+            .collect();
+        drafts
+            .into_iter()
+            .filter(|((src, _), line)| {
+                if *src != 0 || playback.is_empty() {
+                    return true;
+                }
+                let mic = words(line);
+                mic.len() < 4
+                    || !playback
+                        .iter()
+                        .any(|other| other.windows(mic.len()).any(|part| part == mic))
+            })
             .map(|((src, _), line)| {
                 let mut row = TranscriptTurn::new(0, line.trim());
                 script_guard(&mut row, &self.languages);

@@ -13,7 +13,7 @@ Minuta is a portable meeting assistant for **Windows x64**. Follow a live transc
 
 1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it.
 2. Open **Models and account**. Choose a transcription model and add your provider key under **API keys**, or [set up local Whisper](docs/USER_GUIDE.md#local-transcription).
-3. In **Audio**, select your microphone and the output device your call uses. Choose **Apply**. Minuta captures all apps playing through that output.
+3. Minuta follows Windows audio defaults. In **Audio**, drag devices into your preferred order for the microphone and computer audio. Minuta records all apps playing through the active output.
 4. Choose the languages you expect to hear in **Languages and vocabulary**. Let participants know you are recording, then select **Start recording**.
 5. Select **Stop** and open **Meetings folder** to find the recording, transcript, and `Minuta.md`.
 

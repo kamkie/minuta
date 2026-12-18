@@ -106,7 +106,6 @@ pub(super) struct Workspace {
     pub tool_share: f32,
     pub handle: Option<Split>,
     pub layout_revision: u64,
-    pub devices: Vec<String>,
     pub key_profile: String,
     pub picker: String,
     pub filter: String,

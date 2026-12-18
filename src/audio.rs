@@ -3,7 +3,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::File,
     io::BufWriter,
     path::Path,
@@ -43,50 +43,48 @@ fn physical(host: &cpal::Host) -> HashMap<String, cpal::Device> {
         .collect()
 }
 
-pub fn devices() -> Vec<(String, String, bool)> {
-    let mut list = vec![
-        (
-            "default-mic".into(),
-            crate::i18n::tr("Default microphone", "Domyślny mikrofon").into(),
-            true,
-        ),
-        (
-            "default-output".into(),
-            crate::i18n::tr("Default audio output", "Domyślne wyjście dźwięku").into(),
-            false,
-        ),
-    ];
-    list.extend(
-        physical(&cpal::default_host())
-            .into_iter()
-            .filter_map(|(id, device)| {
-                let description = device.description().ok()?;
-                Some((id, description.name().to_owned(), device.supports_input()))
-            }),
-    );
-    list[2..].sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Inventory {
+    pub channels: [Vec<Device>; 2],
+    pub defaults: [Option<String>; 2],
+}
+
+pub type Choices = [Vec<String>; 2];
+pub type Routes = [Option<String>; 2];
+
+pub fn devices() -> Inventory {
+    let host = cpal::default_host();
+    let mut list = Inventory {
+        defaults: [host.default_input_device(), host.default_output_device()]
+            .map(|dev| dev?.id().ok().map(|id| id.to_string())),
+        ..Default::default()
+    };
+    for (id, device) in physical(&host) {
+        if let Ok(description) = device.description() {
+            list.channels[usize::from(!device.supports_input())].push(Device {
+                id,
+                name: description.name().to_owned(),
+            });
+        }
+    }
+    for channel in &mut list.channels {
+        channel.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    }
     list
 }
 
-fn resolve(ids: Vec<String>, defaults: [Option<String>; 2]) -> Result<HashSet<String>, String> {
-    if ids.is_empty() {
-        return Err(crate::i18n::tr("Choose an audio source.", "Wybierz źródło dźwięku.").into());
-    }
-    ids.into_iter()
-        .map(|id| match id.as_str() {
-            "default-mic" => defaults[0].clone().ok_or_else(|| {
-                crate::i18n::tr("No default microphone.", "Brak domyślnego mikrofonu.").into()
-            }),
-            "default-output" => defaults[1].clone().ok_or_else(|| {
-                crate::i18n::tr(
-                    "No default audio output.",
-                    "Brak domyślnego wyjścia dźwięku.",
-                )
-                .into()
-            }),
-            _ => Ok(id),
-        })
-        .collect()
+pub fn no_source() -> String {
+    crate::i18n::tr(
+        "No audio source available. Connect a device or enable a channel in Audio.",
+        "Brak źródła dźwięku. Podłącz urządzenie lub włącz kanał w panelu Dźwięk.",
+    )
+    .into()
 }
 
 type DeviceError = Arc<Mutex<Option<String>>>;
@@ -151,7 +149,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(path: &Path, ids: Vec<String>, tx: SyncSender<Packet>) -> Result<Self, String> {
+    pub fn start(path: &Path, ids: Choices, tx: SyncSender<Packet>) -> Result<Self, String> {
         let mut recorder = Self {
             streams: HashMap::new(),
             mix: Shared::default(),
@@ -188,51 +186,59 @@ impl Recorder {
         Ok(recorder)
     }
 
-    pub fn select(&mut self, ids: Vec<String>) -> Result<(), String> {
-        let host = cpal::default_host();
-        let defaults = [host.default_input_device(), host.default_output_device()]
-            .map(|dev| dev?.id().ok().map(|id| id.to_string()));
-        let wanted = resolve(ids, defaults)?;
-        let available = physical(&host);
-        if !wanted.iter().all(|id| available.contains_key(id)) {
-            return Err(crate::i18n::tr(
-                "The selected audio device was not found.",
-                "Nie znaleziono wybranego urządzenia audio.",
-            )
-            .into());
-        }
-
-        // Staged streams are inaudible until their keys enter the mixer together.
-        // On any error, only the staged streams are dropped.
-        let mut staged = HashMap::new();
-        for id in &wanted {
-            if self
-                .streams
-                .get(id)
-                .is_some_and(|s| s.error.lock().unwrap().is_none())
-            {
-                continue;
+    pub fn select(&mut self, choices: Choices) -> Result<(), String> {
+        let available = physical(&cpal::default_host());
+        // Try each channel independently. Staged streams are inaudible until
+        // their keys enter the mixer together. A failed preference can fall
+        // through to the current stream without interrupting the other channel.
+        let mut selected = HashMap::new();
+        let mut failure = None;
+        for (group, ids) in choices.into_iter().enumerate() {
+            for id in ids {
+                let Some(device) = available.get(&id) else {
+                    continue;
+                };
+                if usize::from(!device.supports_input()) != group {
+                    continue;
+                }
+                if self
+                    .streams
+                    .get(&id)
+                    .is_some_and(|s| s.error.lock().unwrap().is_none())
+                {
+                    selected.insert(id.clone(), self.streams.remove(&id).unwrap());
+                    break;
+                }
+                let key = self.next_key;
+                self.next_key += 1;
+                match Capture::open(device, key, self.mix.clone()) {
+                    Ok(capture) if capture.error.lock().unwrap().is_none() => {
+                        selected.insert(id, capture);
+                        break;
+                    }
+                    Ok(capture) => failure = capture.error.lock().unwrap().clone(),
+                    Err(e) => failure = Some(e),
+                }
             }
-            let key = self.next_key;
-            self.next_key += 1;
-            staged.insert(
-                id.clone(),
-                Capture::open(&available[id], key, self.mix.clone())?,
-            );
         }
-        let mut routes = HashMap::new();
-        for id in &wanted {
-            let capture = staged.get(id).unwrap_or_else(|| &self.streams[id]);
-            if let Some(error) = capture.error.lock().unwrap().clone() {
-                return Err(error);
-            }
-            routes.insert(capture.key, capture.group);
+        // During a full disconnect the writer keeps time until a device returns.
+        if selected.is_empty() && self.writer.is_none() {
+            return Err(failure.unwrap_or_else(no_source));
         }
+        let routes = selected.values().map(|s| (s.key, s.group)).collect();
         self.mix.lock().unwrap().route(routes, Instant::now());
-        // Dropping a CPAL stream may join its callback. Release the mixer lock first.
-        self.streams.retain(|id, _| wanted.contains(id));
-        self.streams.extend(staged);
+        self.streams = selected;
         Ok(())
+    }
+
+    pub fn routes(&self) -> Routes {
+        let mut routes = Routes::default();
+        for (id, stream) in &self.streams {
+            if stream.error.lock().unwrap().is_none() {
+                routes[stream.group] = Some(id.clone());
+            }
+        }
+        routes
     }
 
     pub fn levels(&self) -> [f32; 2] {
@@ -243,6 +249,11 @@ impl Recorder {
         })
     }
 
+    pub fn device_failed(&self) -> bool {
+        self.streams
+            .values()
+            .any(|s| s.error.lock().unwrap().is_some())
+    }
     pub fn error(&self) -> Option<String> {
         self.mix.lock().unwrap().error.clone().or_else(|| {
             self.streams
@@ -522,10 +533,13 @@ impl PlaybackEcho {
         }
         // Find a stable acoustic delay over 350 ms. Check the current 50 ms
         // separately so a greeting or interruption can immediately break through.
-        // For a packet loud enough to trigger recognition on its own, keep
-        // the microphone unless it is almost a direct copy of playback.
+        // A room reflection rarely matches sample-for-sample. Check a shorter
+        // window too, with a tighter level guard on the current packet.
         let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
         let loud = mic_power > frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        if self.room_echo(energy) {
+            return true;
+        }
         let current_match: f32 = if loud { 0.9 } else { 0.13 };
         let power = dot(&self.mic, &self.mic);
         let mut reference = dot(&self.output[..WINDOW], &self.output[..WINDOW]);
@@ -548,6 +562,51 @@ impl PlaybackEcho {
                 energy <= MAX_ECHO_POWER * level
                     && dot(current, samples).powi(2) >= current_match.powi(2) * energy * level
             }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn room_echo(&self, energy: f32) -> bool {
+        // Match the previous 150 ms and the current 50 ms independently at one delay.
+        // A new local voice must break through immediately, even over playback.
+        const HISTORY: usize = 4 * BLOCK;
+        // A quieter copy (at least 14 dB down) can be distorted by the room.
+        // Look only at delays of 50–250 ms, never simultaneous near-end audio.
+        const ROOM_POWER: f32 = 0.20 * 0.20;
+        let mic = &self.mic[WINDOW - HISTORY..];
+        let current = &mic[HISTORY - BLOCK..];
+        let past = &mic[..HISTORY - BLOCK];
+        let power = dot(past, past);
+        let mut reference = dot(
+            &self.output[WINDOW - BLOCK..WINDOW],
+            &self.output[WINDOW - BLOCK..WINDOW],
+        );
+        for (i, playback) in self.output[WINDOW - HISTORY..self.output.len() - BLOCK]
+            .windows(HISTORY)
+            .enumerate()
+        {
+            let recent = &playback[HISTORY - BLOCK..];
+            if i > 0 {
+                reference += recent[BLOCK - 1].powi(2) - playback[HISTORY - BLOCK - 1].powi(2);
+            }
+            if energy > reference * ROOM_POWER
+                || dot(current, recent).powi(2) < 0.18f32.powi(2) * energy * reference
+            {
+                continue;
+            }
+            let prior = &playback[..HISTORY - BLOCK];
+            let level = dot(prior, prior);
+            // If playback was nearly a direct copy, a drop in correlation
+            // can be an interruption. Leave those delays to the direct test.
+            let prior_match = dot(past, prior).powi(2);
+            if power > 0.
+                && power <= MAX_ECHO_POWER * level
+                && prior_match >= 0.19f32.powi(2) * power * level
+                && prior_match < 0.85f32.powi(2) * power * level
+                && energy * level <= 2. * power * reference
+            {
                 return true;
             }
         }
@@ -677,29 +736,6 @@ mod tests {
         let mut mix = Mix::default();
         mix.route(HashMap::from([(0, 0), (1, 1)]), Instant::now());
         mix
-    }
-
-    #[test]
-    fn aliases_collapse_and_unavailable_defaults_fail() {
-        let ids = [
-            "default-mic",
-            "desk",
-            "default-output",
-            "headphones",
-            "desk",
-        ]
-        .map(String::from);
-        let selected = resolve(
-            ids.to_vec(),
-            [Some("desk".into()), Some("headphones".into())],
-        )
-        .unwrap();
-        assert_eq!(
-            selected,
-            HashSet::from(["desk".into(), "headphones".into()])
-        );
-        assert!(resolve(ids.to_vec(), [None, Some("headphones".into())]).is_err());
-        assert!(resolve(vec![], [None, None]).is_err());
     }
 
     #[test]
@@ -841,6 +877,40 @@ mod tests {
             }
             assert!(!playback.echo(&[[0.2, 0.02]; PACKET_FRAMES]));
         }
+    }
+
+    #[test]
+    fn reflected_playback_is_filtered_but_an_interruption_survives() {
+        let mut seed = 11u32;
+        let signal: Vec<f32> = (0..24000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 0.16 / i32::MAX as f32
+            })
+            .collect();
+        let mut filter = PlaybackEcho::new();
+        let mut caught = 0;
+        for (i, chunk) in signal.chunks(PACKET_FRAMES).enumerate() {
+            let frames: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(j, &sample)| {
+                    let n = i * PACKET_FRAMES + j;
+                    let delayed = |ms| n.checked_sub(ms * 24usize).map_or(0., |k| signal[k]);
+                    let echo = 0.10 * delayed(145) + 0.085 * delayed(153) + 0.08 * delayed(169);
+                    let voice = if i >= 14 { 0.5 * signal[n - 400] } else { 0. };
+                    [echo + voice, sample]
+                })
+                .collect();
+            let muted = filter.echo(&frames);
+            if (7..14).contains(&i) {
+                caught += usize::from(muted);
+            }
+            if i >= 14 {
+                assert!(!muted);
+            }
+        }
+        assert!(caught >= 6);
     }
 
     #[test]

@@ -166,6 +166,8 @@ fn metadata(event: &Value) -> Option<Value> {
             | "transcript"
             | "long_preview"
             | "speech_warning"
+            | "audio_switched"
+            | "audio_switch_failed"
             | "meter_failed"
             | "analysis_started"
             | "analysis_finished"

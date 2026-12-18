@@ -3,6 +3,7 @@ mod actions;
 mod assistant;
 mod billing;
 mod conversation;
+mod devices;
 mod documents;
 mod hints;
 mod meeting;
@@ -52,7 +53,6 @@ use std::{
 };
 
 const APP_ID: &str = "io.github.kamkie.minuta";
-type Devices = Vec<(String, String, bool)>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -66,7 +66,9 @@ struct Preferences {
     adaptive: bool,
     polish_context: bool,
     account: String,
-    ids: Vec<String>,
+    #[serde(rename = "ids", skip_serializing_if = "Vec::is_empty")]
+    legacy_ids: Vec<String>,
+    audio: devices::Priorities,
     fields: BTreeMap<String, String>,
     glossary: BTreeMap<String, String>,
     automatic: bool,
@@ -95,7 +97,8 @@ impl Default for Preferences {
             adaptive: true,
             polish_context: true,
             account: String::new(),
-            ids: vec!["default-mic".into(), "default-output".into()],
+            legacy_ids: vec![],
+            audio: Default::default(),
             fields: BTreeMap::new(),
             glossary: BTreeMap::new(),
             automatic: true,
@@ -242,7 +245,7 @@ struct Desktop {
     fields: BTreeMap<&'static str, Entity<InputState>>,
     areas: BTreeMap<&'static str, Entity<TextareaState>>,
     history: Vec<store::Meeting>,
-    devices: Devices,
+    devices: devices::DeviceWatch,
     accounts: Value,
     id: Option<String>,
     recording: bool,
@@ -260,6 +263,7 @@ struct Desktop {
     sampling: bool,
     generation: u64,
     turns: std::rc::Rc<Vec<store::TranscriptTurn>>,
+    overlaps: std::rc::Rc<Vec<Option<(u64, u64)>>>,
     transcript: String,
     lines: std::rc::Rc<Vec<String>>,
     list: ListState,
@@ -486,7 +490,7 @@ impl Desktop {
             fields,
             areas,
             history: vec![],
-            devices: vec![],
+            devices: Default::default(),
             accounts: Value::Null,
             id: None,
             recording: false,
@@ -508,6 +512,7 @@ impl Desktop {
             sampling: false,
             generation: 0,
             turns: Default::default(),
+            overlaps: Default::default(),
             transcript: String::new(),
             lines: Default::default(),
             list,
@@ -628,7 +633,7 @@ impl Desktop {
             |v, r, w, cx| {
                 if let Ok((devices, accounts, meetings)) = r {
                     let initial = v.accounts.is_null();
-                    v.devices = devices;
+                    v.inventory(devices);
                     v.accounts = accounts;
                     if initial {
                         crate::startup_ready(&v.backend);

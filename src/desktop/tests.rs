@@ -198,11 +198,7 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     f.run(cx, |entity, w, cx| {
         w.within("toolbar").click("toolbar/Panel(Audio)", cx);
         assert!(entity.read(cx).ui.visible(Page::Audio));
-        let original = entity.read(cx).prefs.ids.clone();
-        w.click("Device(0)", cx);
-        assert_eq!(entity.read(cx).prefs.ids, original);
-        assert_ne!(entity.read(cx).ui.devices, original);
-        w.click("ApplyAudio", cx);
+        w.within("toolbar").click("toolbar/Panel(Audio)", cx);
         assert!(!entity.read(cx).ui.docked());
         w.within("rail").click("rail/Panel(Language)", cx);
         entity.update(cx, |v, cx| v.click(A::LanguageAdd("en"), w, cx));
@@ -865,11 +861,14 @@ async fn record_and_resume_loopback() {
             adaptive: true,
             voices: false,
         };
+        let list = crate::audio::devices();
+        let output = list.defaults[1].clone().unwrap();
+        let ids = [vec![], vec!["disconnected".into(), output.clone()]];
         let id = crate::start(
             &app,
             "Loopback".into(),
             cfg,
-            vec!["default-output".into()],
+            ids.clone(),
             false,
             None,
             resume.clone(),
@@ -883,9 +882,12 @@ async fn record_and_resume_loopback() {
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert_eq!(crate::meter(&app, 0, 0).unwrap()["ms"], at);
         crate::pause(&app, false);
-        crate::switch_audio(&app, id.clone(), vec!["default-output".into()])
+        let off = crate::switch_audio(&app, id.clone(), Default::default())
             .await
             .unwrap();
+        assert_eq!(off, [None, None]);
+        let active = crate::switch_audio(&app, id.clone(), ids).await.unwrap();
+        assert_eq!(active, [None, Some(output)]);
         tokio::time::sleep(Duration::from_millis(320)).await;
         let result = crate::stop(&app, "Draft".into()).await.unwrap();
         assert!(result["error"].is_null(), "{result}");
@@ -954,6 +956,57 @@ fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
         assert_eq!(Preferences::load(root).unwrap().panel_width, 0.);
         entity.update(cx, |v, cx| assert!(v.can_close(cx)));
         assert_eq!(Preferences::load(root).unwrap().panel_width, width);
+    });
+}
+
+#[gpui_kit::test]
+fn live_interleaved_turns(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.meter = serde_json::json!({"preview":"Ja · One more thing\nAda · Go ahead"});
+            let text = concat!(
+                "[00:02] Ada · What about Friday?\n",
+                "[00:03] Ja · Yes.\n",
+                "[00:05] Ja · After lunch.\n",
+                "[00:08] Ada · Great."
+            );
+            let mut rows = crate::store::TranscriptTurn::legacy(text);
+            let spans = [
+                (2000, 6000, 1),
+                (3100, 3800, 0),
+                (5000, 8000, 0),
+                (8000, 9000, 1),
+            ];
+            for (row, (start, end, source)) in rows.iter_mut().zip(spans) {
+                row.span = Some(crate::store::TurnSpan { start, end, source });
+            }
+            assert_eq!(
+                super::meeting::overlaps(&rows),
+                vec![
+                    Some((2000, 8000)),
+                    Some((2000, 8000)),
+                    Some((2000, 8000)),
+                    None
+                ]
+            );
+            v.update_captions(text.into(), rows, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            w.find(("overlap", 2usize))
+                .label()
+                .unwrap()
+                .contains("00:03.100")
+        );
+        assert!(w.find_all(("overlap", 4usize)).is_empty());
+        assert_ne!(
+            w.find(("draft", 0usize)).label(),
+            w.find(("draft", 1usize)).label()
+        );
     });
 }
 
@@ -1339,4 +1392,107 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
 fn portable_speech_runtimes() {
     crate::whisper::check().unwrap();
     assert!(crate::voices::installed());
+}
+
+fn device_list(mics: &[&str], outputs: &[&str]) -> crate::audio::Inventory {
+    crate::audio::Inventory {
+        channels: [mics, outputs].map(|group| {
+            group
+                .iter()
+                .map(|name| crate::audio::Device {
+                    id: (*name).into(),
+                    name: (*name).into(),
+                })
+                .collect()
+        }),
+        defaults: [mics, outputs].map(|group| group.first().map(|v| (*v).to_owned())),
+    }
+}
+
+#[test]
+fn legacy_device_selection_falls_back_and_remembers_offline_ranks() {
+    use super::devices::choices;
+    let mut prefs:Preferences=serde_json::from_value(serde_json::json!({"ids":["default-mic","default-output","desk","wasapi:{0.0.0.00000000}.{missing}","desk"]})).unwrap();
+    let mut list = device_list(&["desk", "webcam"], &["speakers", "monitor"]);
+    prefs.sync_audio(&list);
+    assert_eq!(choices(&prefs.audio, &list)[0], ["desk", "webcam"]);
+    assert_eq!(choices(&prefs.audio, &list)[1], ["speakers", "monitor"]);
+    list.defaults[1] = Some("monitor".into());
+    assert_eq!(choices(&prefs.audio, &list)[1], ["monitor", "speakers"]);
+    let mut one: Preferences =
+        serde_json::from_value(serde_json::json!({"ids":["wasapi:{0.0.0.00000000}.{missing}"]}))
+            .unwrap();
+    one.sync_audio(&list);
+    assert!(!one.audio[0].enabled);
+    assert!(choices(&one.audio, &list)[0].is_empty());
+    assert_eq!(choices(&one.audio, &list)[1], ["speakers", "monitor"]);
+    let back = device_list(
+        &["desk"],
+        &["speakers", "wasapi:{0.0.0.00000000}.{missing}"],
+    );
+    assert_eq!(
+        choices(&one.audio, &back)[1][0],
+        "wasapi:{0.0.0.00000000}.{missing}"
+    );
+    assert!(
+        choices(&one.audio, &Default::default())
+            .iter()
+            .all(Vec::is_empty)
+    );
+}
+
+#[gpui_kit::test]
+fn audio_drag_rank_fallback_reconnect_and_reset(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        let list = device_list(&["desk", "usb"], &["speakers"]);
+        entity.update(cx, |v, cx| {
+            v.prefs.audio = Default::default();
+            v.inventory(list.clone());
+            v.ui.show(Page::Audio);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.drag_to(("drag-mic", 1usize), ("drag-mic", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            entity.read(cx).audio_routes(),
+            [Some("usb".into()), Some("speakers".into())]
+        );
+        let saved = Preferences::load(&entity.read(cx).backend.root).unwrap();
+        assert_eq!(saved.audio[0].order[0].id, "usb");
+        assert!(!saved.audio[0].windows_first);
+        entity.update(cx, |v, cx| {
+            v.inventory(device_list(&["desk"], &["headset", "speakers"]));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            w.find(("input-priority", 0usize))
+                .label()
+                .unwrap()
+                .contains("Offline")
+        );
+        assert_eq!(
+            entity.read(cx).audio_routes(),
+            [Some("desk".into()), Some("headset".into())]
+        );
+        entity.update(cx, |v, cx| {
+            v.inventory(list);
+            cx.notify();
+        });
+        assert_eq!(entity.read(cx).audio_routes()[0].as_deref(), Some("usb"));
+        w.render_frame(cx);
+        w.click("WindowsAudio(0)", cx);
+        assert_eq!(entity.read(cx).audio_routes()[0].as_deref(), Some("desk"));
+        w.render_frame(cx);
+        w.click(r#"MoveDevice(0, "usb", "desk")"#, cx);
+        assert_eq!(entity.read(cx).audio_routes()[0].as_deref(), Some("usb"));
+        w.render_frame(cx);
+        w.click(("channel", 0usize), cx);
+        assert_eq!(
+            entity.read(cx).audio_routes(),
+            [None, Some("speakers".into())]
+        );
+    });
 }

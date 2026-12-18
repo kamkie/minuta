@@ -2,6 +2,89 @@ use super::view::{clock, column, heading, icon, row};
 use super::*;
 use gpui_kit::component::text::TextView;
 
+// Turns arrive in start-time order, including late ASR completions. Give
+// interleaved turns a shared scale without changing the order or splitting text.
+pub(super) fn overlaps(rows: &[store::TranscriptTurn]) -> Vec<Option<(u64, u64)>> {
+    let mut groups = vec![None; rows.len()];
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(first) = rows[i].span.filter(|s| s.end > s.start) else {
+            i += 1;
+            continue;
+        };
+        let mut end = first.end;
+        let mut j = i + 1;
+        let mut mixed = false;
+        while let Some(next) = rows.get(j).and_then(|r| r.span) {
+            if next.start >= end || next.start < first.start || next.end <= next.start {
+                break;
+            }
+            mixed |= next.source != first.source;
+            end = end.max(next.end);
+            j += 1;
+        }
+        if mixed {
+            groups[i..j].fill(Some((first.start, end)));
+        }
+        i = j;
+    }
+    groups
+}
+
+fn time_range(
+    turn: &store::TranscriptTurn,
+    span: store::TurnSpan,
+    (start, end): (u64, u64),
+    cx: &App,
+) -> impl IntoElement {
+    let c = cx.theme().colors;
+    let color = if span.source == 0 {
+        c.primary
+    } else {
+        c.foreground
+    };
+    let short = |ms: u64| format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60);
+    let at = |ms: u64| format!("{}.{:03}", short(ms), ms % 1000);
+    let tip = format!(
+        "{} · {} – {}",
+        t("Overlapping audio"),
+        at(span.start),
+        at(span.end)
+    );
+    let scale = 48. / (end - start) as f32;
+    let width = ((span.end - span.start) as f32 * scale).clamp(3., 48.);
+    let left = ((span.start - start) as f32 * scale).min(48. - width);
+    column()
+        .id(("overlap", turn.turn_id as usize))
+        .aria_label(tip.clone())
+        .test_support()
+        .w(px(48.))
+        .flex_shrink_0()
+        .gap_0p5()
+        .font_family("Consolas")
+        .text_xs()
+        .line_height(px(14.))
+        .text_color(color)
+        .child(short(span.start))
+        .child(
+            div().w_full().h(px(4.)).rounded_full().bg(c.border).child(
+                div()
+                    .ml(px(left))
+                    .w(px(width))
+                    .h_full()
+                    .rounded_full()
+                    .bg(color),
+            ),
+        )
+        .child(
+            div()
+                .text_right()
+                .text_color(c.muted_foreground)
+                .child(short(span.end)),
+        )
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+}
+
 fn correction_marker(
     turn: &store::TranscriptTurn,
     generation: u64,
@@ -229,6 +312,7 @@ impl Desktop {
         }
         let lines = self.lines.clone();
         let turns = self.turns.clone();
+        let overlaps = self.overlaps.clone();
         let lang = crate::i18n::current();
         let selection = self.selection.clone();
         let editable = self.busy.is_none();
@@ -256,37 +340,44 @@ impl Desktop {
                 if !live || preview.is_empty() {
                     return div().into_any_element();
                 }
-                let (speaker, words) = preview.split_once(" · ").unwrap_or(("", &preview));
-                return div()
-                    .flex()
-                    .w_full()
-                    .line_height(px(22.))
-                    .gap_2p5()
-                    .bg(c.secondary)
-                    .rounded(px(5.))
-                    .border_l_2()
-                    .border_color(c.primary)
-                    .px_1p5()
-                    .py_0p5()
-                    .min_h(px(25.))
-                    .child(
+                return column()
+                    .gap_1()
+                    .children(preview.lines().enumerate().map(|(index, line)| {
+                        let (speaker, words) = line.split_once(" · ").unwrap_or(("", line));
                         div()
-                            .w(px(42.))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(c.primary)
-                            .font_family("Consolas")
-                            .child(t("Now")),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.primary)
-                            .max_w(relative(0.35))
-                            .truncate()
-                            .child(lang.speaker(speaker).to_owned()),
-                    )
-                    .child(div().min_w_0().flex_1().child(words.to_owned()))
+                            .id(("draft", index))
+                            .aria_label(lang.speaker(speaker).to_owned())
+                            .test_support()
+                            .flex()
+                            .w_full()
+                            .line_height(px(22.))
+                            .gap_2p5()
+                            .bg(c.secondary)
+                            .rounded(px(5.))
+                            .border_l_2()
+                            .border_color(c.primary)
+                            .px_1p5()
+                            .py_0p5()
+                            .min_h(px(25.))
+                            .child(
+                                div()
+                                    .w(px(42.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(c.primary)
+                                    .font_family("Consolas")
+                                    .child(t("Now")),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.primary)
+                                    .max_w(relative(0.35))
+                                    .truncate()
+                                    .child(lang.speaker(speaker).to_owned()),
+                            )
+                            .child(div().min_w_0().flex_1().child(words.to_owned()))
+                    }))
                     .into_any_element();
             };
             let (stamp, speaker, text) = actions::split_line(line);
@@ -301,7 +392,12 @@ impl Desktop {
                     turns.get(i).is_some_and(|r| Some(r.turn_id) == evidence),
                     |d| d.bg(c.secondary).border_l_2().border_color(c.primary),
                 );
-            if !stamp.is_empty() {
+            if let Some(turn) = turns.get(i)
+                && let Some(span) = turn.span
+                && let Some(group) = overlaps.get(i).copied().flatten()
+            {
+                r = r.child(time_range(turn, span, group, cx));
+            } else if !stamp.is_empty() {
                 r = r.child(
                     div()
                         .w(px(44.))
@@ -795,15 +891,15 @@ impl Desktop {
             .px_2p5()
             .mt_2p5()
             .child(self.deck(width, h, cx));
+        if let Some(message) = self.audio_status() {
+            head = head.child(self.small(message).mt_1().text_color(c.primary));
+        }
         if self.prefs.metrics {
             let mut meters = row().gap_3p5().py_1p5();
             for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
                 let silent = !self.paused
                     && self.ms().saturating_sub(self.last_signal[i]) >= 5000
-                    && self
-                        .devices
-                        .iter()
-                        .any(|d| d.2 == (i == 0) && self.prefs.ids.contains(&d.0));
+                    && self.devices.active[i].is_some();
                 meters = meters
                     .child(self.small(t(key)))
                     .child(

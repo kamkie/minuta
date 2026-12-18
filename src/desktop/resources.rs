@@ -19,7 +19,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 }
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
-    AudioLines, Activity, KeyRound, ChartColumn, Folder,
+    GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
@@ -39,6 +39,28 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Device priority" => "Priorytety urządzeń",
+        "Drag to reorder. Minuta uses the first available device in each list." => {
+            "Przeciągnij, aby zmienić kolejność. Minuta używa pierwszego dostępnego urządzenia z każdej listy."
+        }
+        "Windows default first" => "Najpierw domyślne Windows",
+        "Follow Windows" => "Według Windows",
+        "Custom order" => "Własna kolejność",
+        "Move up" => "Przenieś wyżej",
+        "Move down" => "Przenieś niżej",
+        "Remove offline device" => "Usuń odłączone urządzenie",
+        "Active" => "Aktywne",
+        "Standby" => "W rezerwie",
+        "Offline" => "Odłączone",
+        "Windows default" => "Domyślne Windows",
+        "No devices connected" => "Brak podłączonych urządzeń",
+        "Waiting for a microphone" => "Oczekiwanie na mikrofon",
+        "Waiting for computer audio" => "Oczekiwanie na dźwięk komputera",
+        "Both audio channels are off" => "Oba kanały dźwięku są wyłączone",
+        "All apps playing through this output are recorded." => {
+            "Nagrywane są wszystkie aplikacje korzystające z tego wyjścia."
+        }
+        "Overlapping audio" => "Nakładające się wypowiedzi",
         "Automatic correction" => "Automatyczna korekta",
         "Manual edit" => "Ręczna zmiana",
         "Transcript repair" => "Naprawa transkrypcji",
@@ -228,15 +250,8 @@ pub(super) fn t(key: &str) -> &str {
         "Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate." => {
             "Szacunki wykorzystują stawki dostępne w chwili każdego wywołania. Nie uwzględniają rabatów, podatków ani darmowych limitów. Mikrofon i dźwięk komputera są rozliczane osobno. Transkrypcja Gemini korzysta ze stawki uśrednionej."
         }
-        "Select one or more devices. Minuta mixes each group into one channel." => {
-            "Możesz zaznaczyć kilka urządzeń. Źródła w każdej grupie są miksowane do jednego kanału."
-        }
         "Microphones · Me" => "Mikrofony · Ja",
         "Computer audio · Others" => "Dźwięk komputera · Rozmówcy",
-        "Select the output used by Teams. All sounds on the selected outputs will be recorded." => {
-            "Wybierz wyjście używane w Teams. Do nagrania trafią wszystkie dźwięki z zaznaczonych wyjść."
-        }
-        "Apply" => "Zastosuj",
         "API account" => "Konto API",
         "Choose an account" => "Wybierz konto",
         "Personal" => "Prywatne",
@@ -472,10 +487,6 @@ pub(super) fn t(key: &str) -> &str {
         "Let participants know you are recording." => "Poinformuj uczestników o nagrywaniu.",
         "Disconnected device" => "Odłączone urządzenie",
         "Choose devices" => "Wybierz urządzenia",
-        "Device disconnected. Choose available sources." => {
-            "Urządzenie odłączone. Wybierz dostępne źródła."
-        }
-        "Choose at least one device." => "Wybierz przynajmniej jedno urządzenie.",
         "Added " => "Dodano ",
         " · Undo" => " · Cofnij",
         "Add to vocabulary?" => "Dodać do słownika?",
