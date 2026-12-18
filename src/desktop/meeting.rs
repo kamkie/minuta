@@ -546,7 +546,7 @@ impl Desktop {
         })
         .into()
     }
-    fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
+    pub(super) fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
         let operation = self.streams.get(mode);
         let running = operation.is_some();
         // Wrap header actions around the whole group. Keep its slots even between updates.
@@ -809,9 +809,7 @@ impl Desktop {
                             })
                             .when_some(topic, |d, n| {
                                 d.cursor_pointer().on_click(cx.listener(move |v, _, w, cx| {
-                                    if !v.ui.visible(Page::Topics) {
-                                        v.select_panel(Page::Topics, w, cx);
-                                    }
+                                    v.reveal_topic(n, w);
                                     v.click(A::Evidence(n), w, cx);
                                 }))
                             }),
@@ -857,61 +855,12 @@ impl Desktop {
             .child(header)
             .child(items)
     }
-    fn live_notes(&self, cx: &Context<Self>) -> Div {
-        let c = cx.theme().colors;
-        let header = row()
-            .gap_1p5()
-            .flex_shrink_0()
-            .flex_wrap()
-            .child(heading(t("Live notes"), c.muted_foreground))
-            .child(self.stats("summary", cx))
-            .child(self.button(A::Summary, t("Refresh"), cx).secondary())
-            .child(
-                self.button(
-                    A::Fold,
-                    if self.ui.folded {
-                        t("Expand")
-                    } else {
-                        t("Collapse")
-                    },
-                    cx,
-                )
-                .secondary(),
-            );
-        let text = if !self.output("summary").is_empty() {
-            self.output("summary")
-        } else {
-            &self.summary
-        };
-        column()
-            .px_3()
-            .py_2p5()
-            .gap_1p5()
-            .bg(c.popover)
-            .child(header)
-            .when(!self.ui.folded, |d| {
-                d.child(
-                    column()
-                        .id("summary")
-                        .flex_1()
-                        .child(if text.is_empty() {
-                            div()
-                                .child(t("Decisions, tasks and open questions will appear here."))
-                                .into_any_element()
-                        } else {
-                            TextView::markdown("notes", text.to_owned()).into_any_element()
-                        })
-                        .overflow_y_scrollbar(),
-                )
-            })
-    }
-
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let a = self.prefs.analysis && !self.ui.no_hints;
-        let n = self.prefs.analysis && !self.ui.no_summary;
+        let n = !self.ui.no_notes;
         let narrow = width <= 680.;
-        let wide = width >= 1320. && a && n;
+        let wide = width >= 1200. && a && n && !self.ui.folded;
         let mut head = column()
             .flex_shrink_0()
             .px_2p5()

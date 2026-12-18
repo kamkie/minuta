@@ -3,20 +3,34 @@ use super::view::{clock, column, heading, left_row, row};
 use super::*;
 impl Desktop {
     pub(super) fn topics_view(&self, cx: &Context<Self>) -> Div {
-        let c = cx.theme().colors;
-        let mut d = column().gap_2().flex_shrink_0().child(self.button(
-            A::AddToggle,
-            t("＋ Add topic"),
-            cx,
-        ));
+        column()
+            .gap_2()
+            .flex_shrink_0()
+            .child(self.button(A::AddToggle, t("＋ Add topic"), cx))
+            .child(self.topic_editor(cx))
+            .child(self.goal_view(cx))
+            .child(self.topic_list(cx))
+            .child(self.references_view(cx))
+    }
+
+    pub(super) fn topic_editor(&self, cx: &Context<Self>) -> Div {
+        let mut d = column().gap_1().flex_shrink_0();
         if self.ui.add_topic {
-            d = d
-                .child(self.field("topic", ""))
-                .child(self.button(A::Topic, t("Add"), cx).primary());
+            d = d.child(
+                row()
+                    .gap_1()
+                    .child(self.field("topic", "").flex_1().min_w_0())
+                    .child(self.button(A::Topic, t("Add"), cx).primary()),
+            );
         }
         if let Some(e) = &self.topic_error {
             d = d.child(self.small(e.clone()));
         }
+        d
+    }
+    pub(super) fn goal_view(&self, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let mut d = column().gap_1p5().flex_shrink_0();
         d = d.child(
             row()
                 .justify_between()
@@ -58,6 +72,11 @@ impl Desktop {
                 d = d.child(self.small(format!("{} · {value}", t(label))));
             }
         }
+        d
+    }
+    pub(super) fn topic_list(&self, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let mut d = column().gap_1p5().flex_shrink_0();
         use store::TopicStatus::*;
         for (group, label) in ["Open", "Later", "Covered"].into_iter().enumerate() {
             let rows = self
@@ -69,12 +88,12 @@ impl Desktop {
                     matches!((group, &t.status), (0, Open) | (1, Deferred) | (2, Covered))
                 })
                 .collect::<Vec<_>>();
-            if group == 0 {
+            if group == 0 && !self.recording {
                 d = d.child(heading(
                     format!("{} · {}", t(label), rows.len()),
                     c.muted_foreground,
                 ));
-            } else if !rows.is_empty() {
+            } else if group != 0 && !rows.is_empty() {
                 d = d.child(self.button(
                     A::Group(group - 1),
                     format!("{} · {}", t(label), rows.len()),
@@ -223,12 +242,23 @@ impl Desktop {
                     card =
                         card.child(controls.child(self.button(A::DeleteTopic(n), t("Remove"), cx)));
                 }
-                d = d.child(card);
+                d = d.child(
+                    card.id(("topic-card", n))
+                        .test_support()
+                        .when(selected && self.recording, |card| {
+                            card.anchor_scroll(Some(self.ui.notes.selected.clone()))
+                        }),
+                );
             }
         }
         if self.session.undo_topic.is_some() {
             d = d.child(self.button(A::UndoTopic, t("Undo"), cx));
         }
+        d
+    }
+
+    pub(super) fn references_view(&self, cx: &Context<Self>) -> Div {
+        let mut d = column().gap_2().flex_shrink_0();
         d = d.child(self.button(
             A::Refs,
             format!("{} · {}", t("Reference files"), self.session.files.len()),

@@ -327,10 +327,9 @@ impl Desktop {
             .py_3()
             .gap_1p5();
         for (name, page, label) in [
-            (Glyph::NotebookPen, Page::Notes, "My notes"),
+            (Glyph::NotebookPen, Page::Notes, "Live notes"),
             (Glyph::MessageSquareText, Page::Ask, "Questions"),
             (Glyph::Lightbulb, Page::Hints, "Hint"),
-            (Glyph::ListChecks, Page::Transcript, "Live notes"),
             (
                 Glyph::ClipboardCheck,
                 Page::Topics,
@@ -345,25 +344,25 @@ impl Desktop {
         ] {
             let key = match page {
                 Page::Hints => A::HideHints,
-                Page::Transcript => A::HideNotes,
+                Page::Notes => A::HideNotes,
                 Page::Costs if self.meter["costs"].is_object() => A::Bill,
                 _ => A::Panel(page),
             };
-            let live = matches!(
-                page,
-                Page::Notes | Page::Ask | Page::Hints | Page::Transcript
-            );
-            if live && (!self.recording || (page != Page::Notes && !self.prefs.analysis)) {
+            if page == Page::Notes && !self.recording
+                || matches!(page, Page::Ask | Page::Hints)
+                    && !(self.recording && self.prefs.analysis)
+                || page == Page::Topics && self.recording
+            {
                 continue;
             }
-            if page == Page::Topics && self.recording {
+            if page == Page::Models && self.recording {
                 rail = rail
                     .child(div().flex_1())
                     .child(div().w(px(24.)).h(px(1.)).bg(c.border));
             }
             let active = match page {
                 Page::Hints => !self.ui.no_hints,
-                Page::Transcript => !self.ui.no_summary,
+                Page::Notes => !self.ui.no_notes,
                 _ => self.ui.visible(page),
             };
             rail = rail.child(
@@ -448,12 +447,7 @@ impl Desktop {
                 A::Settings,
                 Glyph::SlidersHorizontal,
                 "Settings",
-                self.ui.docked()
-                    && self
-                        .ui
-                        .panels
-                        .iter()
-                        .any(|p| !matches!(p, Page::Notes | Page::Ask)),
+                self.ui.docked() && self.ui.panels.iter().any(|p| *p != Page::Ask),
             ),
         ] {
             if !self.recording && !matches!(glyph, Glyph::Mic | Glyph::SlidersHorizontal)

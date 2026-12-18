@@ -100,7 +100,8 @@ pub(super) struct Workspace {
     pub zoom: bool,
     pub saved_sidebar: bool,
     pub no_hints: bool,
-    pub no_summary: bool,
+    pub no_notes: bool,
+    pub notes: live_notes::NotesView,
     pub folded: bool,
     pub width: f32,
     pub tool_share: f32,
@@ -360,11 +361,7 @@ impl Desktop {
         let idle = self.idle();
         match action {
             A::Settings => {
-                let visible = self
-                    .ui
-                    .panels
-                    .iter()
-                    .any(|p| !matches!(p, Page::Ask | Page::Notes));
+                let visible = self.ui.panels.iter().any(|p| *p != Page::Ask);
                 if !visible {
                     self.select_panel(Page::Models, w, cx);
                 } else if self.ui.zoom {
@@ -400,9 +397,16 @@ impl Desktop {
             A::Zoom => self.ui.zoom = !self.ui.zoom,
             A::HideHints => {
                 self.ui.no_hints = !self.ui.no_hints;
+                self.ui.folded = false;
                 self.hover = false;
             }
-            A::HideNotes => self.ui.no_summary = !self.ui.no_summary,
+            A::HideNotes => {
+                self.ui.no_notes = !self.ui.no_notes;
+                self.ui.folded = false;
+            }
+            A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
+            A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
+            A::Fold if !self.prefs.analysis || self.ui.no_hints => self.ui.no_notes = true,
             A::Fold => self.ui.folded = !self.ui.folded,
             A::ShowWhy => self.session.why = !self.session.why,
             A::UndoHint => {
@@ -483,7 +487,12 @@ impl Desktop {
             }
             A::Reset(arg) => self.set(&arg, prompt(&arg), w, cx),
             A::Pair if idle => self.ui.pair = !self.ui.pair,
-            A::AddToggle => self.ui.add_topic = !self.ui.add_topic,
+            A::AddToggle => {
+                self.ui.add_topic = !self.ui.add_topic;
+                if self.ui.add_topic {
+                    self.edit_topic(w, cx);
+                }
+            }
             A::Goal => {
                 if self.ui.goal {
                     self.save_topics(cx)?;
