@@ -300,8 +300,47 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
         .collect())
 }
 
+use crate::store::{Correction, TranscriptTurn};
+
+// Limit suppression to a single short, isolated script intrusion. A full
+// phrase, a quoted foreign term and mixed-language configurations pass through.
+fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
+    const LATIN: &[&str] = &[
+        "pl", "en", "fr", "es", "de", "it", "pt", "nl", "cs", "sk", "da", "fi", "sv", "no", "ro",
+        "hu", "tr", "vi", "id", "lt", "lv", "et", "hr", "sl",
+    ];
+    if languages.is_empty()
+        || !languages
+            .iter()
+            .all(|l| LATIN.contains(&l.split('-').next().unwrap_or_default()))
+    {
+        return;
+    }
+    static FOREIGN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[\p{Devanagari}\p{Hiragana}\p{Katakana}\p{Han}\p{Hangul}\p{Arabic}\p{Cyrillic}\p{Hebrew}\p{Thai}\p{Bengali}\p{M}]{1,10}$").unwrap()
+    });
+    let text = &row.raw_text;
+    let word = text.trim().trim_end_matches(['.', ',', '!', '?']);
+    if !FOREIGN.is_match(word) || !word.chars().any(char::is_alphabetic) {
+        return;
+    }
+    row.display_text.clear();
+    row.correction = Some(Correction {
+        heard: word.into(),
+        likely: String::new(),
+        reason: "script".into(),
+        confidence: 1.,
+        source: "script".into(),
+    });
+}
+
 #[derive(Default)]
 pub struct Captions {
+    pub languages: Vec<String>,
+    last_mic_ms: Option<u64>,
+    pub prefix_turns: Vec<TranscriptTurn>,
+    turns: BTreeMap<(u64, usize), TranscriptTurn>,
+    next_id: u64,
     pub voices: crate::voices::Timeline,
     pub spans: BTreeMap<(u64, usize), (u64, u64)>,
     pub pair: bool,
@@ -349,12 +388,67 @@ impl Captions {
     pub fn resume(prefix: String, offset_ms: u64) -> Feed {
         Arc::new(Mutex::new(Self {
             voices: crate::voices::Timeline::resume(&prefix),
+            prefix_turns: TranscriptTurn::legacy(&prefix),
             prefix,
             offset_ms,
             ..Self::default()
         }))
     }
 
+    // The remote recognizer can finalize first, while the user's
+    // interruption is still in the microphone recognizer's queue.
+    pub fn interrupted(&self) -> bool {
+        self.lines
+            .last_key_value()
+            .is_some_and(|(&(start, src), _)| {
+                src == 1 && self.last_mic_ms.is_some_and(|ms| ms >= start + 300)
+            })
+    }
+    pub fn turns(&self) -> Vec<TranscriptTurn> {
+        self.prefix_turns
+            .iter()
+            .chain(self.turns.values())
+            .cloned()
+            .collect()
+    }
+    fn commit_line(&mut self, key: (u64, usize), text: String) {
+        if self.lines.get(&key) == Some(&text) {
+            return;
+        }
+        if self.next_id == 0 {
+            self.next_id = self
+                .prefix_turns
+                .iter()
+                .map(|r| r.turn_id)
+                .max()
+                .unwrap_or(0);
+        }
+        // A new ASR decode replaces a provisional Whisper block. Relabels
+        // and display corrections never allocate an identity.
+        self.next_id += 1;
+        let mut row = TranscriptTurn::new(self.next_id, &text);
+        script_guard(&mut row, &self.languages);
+        self.turns.insert(key, row);
+        self.lines.insert(key, text);
+    }
+    pub fn correct_words(
+        &mut self,
+        dir: &std::path::Path,
+        changes: &[TranscriptTurn],
+    ) -> Result<()> {
+        for row in self.turns.values_mut().chain(&mut self.prefix_turns) {
+            if let Some(new) = changes
+                .iter()
+                .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
+                && row.manual_edit.is_none()
+            {
+                *row = new.clone();
+            }
+        }
+        self.revision += 1;
+        self.checkpoint(dir);
+        self.flush(dir)
+    }
     #[cfg(test)]
     fn insert(&mut self, ms: u64, src: usize, line: &str) {
         self.insert_language(ms, src, line, None)
@@ -381,8 +475,7 @@ impl Captions {
                 self.discovery.observe_with_language(&added, language);
             }
         }
-        self.lines
-            .insert((ms, src), line.replace(['\n', '\r'], " "));
+        self.commit_line((ms, src), line.replace(['\n', '\r'], " "));
         if !self.panel.is_empty() {
             self.matches.remove(&(ms, src));
             self.align(ms);
@@ -605,6 +698,7 @@ impl Captions {
     pub(crate) fn checkpoint(&mut self, dir: &std::path::Path) {
         self.write_error = crate::store::transcript_path(dir)
             .and_then(|path| crate::store::replace(&path, self.transcript()))
+            .and_then(|_| crate::store::save_turns(dir, &self.turns()))
             .err()
             .map(|e| {
                 localized_format!(
@@ -622,6 +716,7 @@ impl Captions {
     pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {
         if self.write_error.is_some() {
             crate::store::replace(&crate::store::transcript_path(dir)?, self.transcript())?;
+            crate::store::save_turns(dir, &self.turns())?;
             self.write_error = None;
         }
         Ok(())
@@ -640,6 +735,10 @@ impl Captions {
             .lines
             .iter()
             .map(|(&(ms, src), line)| {
+                let line = self
+                    .turns
+                    .get(&(ms, src))
+                    .map_or(line.as_str(), TranscriptTurn::visible);
                 let stamp = self.offset_ms.saturating_add(ms);
                 let name = (src == 1).then(|| self.remote_name(ms)).flatten();
                 let voice = if src == 1 && name.is_none() {
@@ -675,6 +774,9 @@ impl Captions {
         self.partial
             .iter()
             .map(|((src, _), line)| {
+                let mut row = TranscriptTurn::new(0, line.trim());
+                script_guard(&mut row, &self.languages);
+                let line = row.visible();
                 let name = if *src == 1 {
                     if let Some(name) = self.assigned.as_deref().or_else(|| {
                         crate::speakers::by_text(&self.panel, line).filter(|name| {
@@ -710,18 +812,23 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
         }
     }
     let text = feed.lock().unwrap().transcript();
-    Some(match crate::store::recover_transcript(dir, &text) {
-        Ok(name) => localized_format!(
-            crate::i18n::current(),
-            "The transcript was locked. The full text was saved to {name}.",
-            "Plik transkrypcji był zablokowany. Zapisano pełny tekst w {name}."
-        ),
-        Err(e) => localized_format!(
-            crate::i18n::current(),
-            "Could not save the full transcript or a backup. {e}",
-            "Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"
-        ),
-    })
+    let rows = feed.lock().unwrap().turns();
+    Some(
+        match crate::store::recover_transcript(dir, &text)
+            .and_then(|name| crate::store::save_turns(dir, &rows).map(|_| name))
+        {
+            Ok(name) => localized_format!(
+                crate::i18n::current(),
+                "The transcript was locked. The full text was saved to {name}.",
+                "Plik transkrypcji był zablokowany. Zapisano pełny tekst w {name}."
+            ),
+            Err(e) => localized_format!(
+                crate::i18n::current(),
+                "Could not save the full transcript or a backup. {e}",
+                "Nie udało się zapisać pełnej transkrypcji ani kopii zapasowej. {e}"
+            ),
+        },
+    )
 }
 
 pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64) {
@@ -756,7 +863,7 @@ pub fn recover_gemini_preview(
     };
     let key = (start, source);
     c.spans.insert(key, (end.max(start + 50), 0));
-    c.lines.insert(
+    c.commit_line(
         key,
         format!(
             "[niepotwierdzone] {}",
@@ -835,7 +942,7 @@ impl Turns {
                 if text.is_empty() {
                     c.recognition.empty[src] += 1;
                     if let Some(draft) = draft.filter(|t| t.chars().any(char::is_alphanumeric)) {
-                        c.lines.insert(
+                        c.commit_line(
                             (ms, src),
                             format!(
                                 "[niepotwierdzone] {}",
@@ -1026,6 +1133,7 @@ async fn stream(
 ) -> LaneResult<()> {
     let mut turns = Turns::default();
     let mut gate = Gate::new(settings.borrow().adaptive);
+    let responsive = source == 1 && settings.borrow().delay == "minimal";
     let mut closing = false;
     let mut last = Instant::now();
     let period = Duration::from_secs(20);
@@ -1056,7 +1164,9 @@ async fn stream(
                         send(&mut ws,event).await?;
                         feed.lock().unwrap().sent_ms[source]+=ms;
                     }
-                    if gate.due(){gate.commit(&mut ws,&mut turns,feed,source).await?;}
+                    // In minimal-delay mode a remote pause can close a clause.
+                    // The desktop coalesces subsequent clauses for 900 ms.
+                    if gate.due() || responsive && gate.silent>=6 && gate.voiced>=300 {gate.commit(&mut ws,&mut turns,feed,source).await?;}
                 }else{
                     gate.commit(&mut ws,&mut turns,feed,source).await?;
                     closing=true;
@@ -1132,6 +1242,7 @@ pub async fn run(
     settings: tokio::sync::watch::Receiver<Settings>,
     teams: bool,
 ) {
+    feed.lock().unwrap().languages = settings.borrow().languages.clone();
     let reader = teams.then(crate::teams::watch);
     let mut checked = Instant::now();
     let mut stamp = 0;
@@ -1255,6 +1366,9 @@ pub async fn run(
             match rx.try_recv() {
                 Ok(p) => {
                     stamp = p.ms;
+                    if p.source == 0 && rms(&p.pcm) > 115. {
+                        feed.lock().unwrap().last_mic_ms = Some(stamp);
+                    }
                     if offline {
                         activity.observe(&p);
                     }

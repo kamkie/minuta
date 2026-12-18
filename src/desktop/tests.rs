@@ -12,26 +12,6 @@ fn preference_round_trip_and_caption_tokens() {
     assert_eq!(saved.glossary["work"], "Minuta");
     assert_eq!(split_line("[72:25] Jan · A · B"), ("72:25", "Jan", "A · B"));
     assert_eq!(split_line("plain"), ("", "", "plain"));
-    let old = ["[00:02] Others · Hello", "[00:04] Ja · Yes"];
-    let mut lines = vec![
-        "[00:02] Ada · Hello".into(),
-        "[00:03] Ewa · More".into(),
-        old[1].into(),
-    ];
-    assert_eq!(
-        super::actions::turn_positions(old.into_iter(), &lines),
-        Some(vec![0, 2])
-    );
-    lines[2] = "[00:04] Jan · Yes".into();
-    assert_eq!(
-        super::actions::turn_positions(old.into_iter(), &lines),
-        None
-    );
-    lines[2] = "[00:04] Ja · No".into();
-    assert_eq!(
-        super::actions::turn_positions(old.into_iter(), &lines),
-        None
-    );
     assert_eq!(clock(4_345_900), "01:12:25");
 }
 
@@ -269,6 +249,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
             v.topic_error = None;
             let ttl = std::time::Duration::from_secs(120);
             v.hints.push(super::assistant::Hint {
+                hint_id: usize::MAX,
                 text: "Test".into(),
                 topic: String::new(),
                 intent: String::new(),
@@ -362,7 +343,7 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.hints[0].pinned = true;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 3);
-            v.captions("[00:01] Ada · Hello\n[00:02] Ja · Test".into(), cx);
+            v.update_captions("[00:01] Ada · Hello\n[00:02] Ja · Test".into(),vec![crate::store::TranscriptTurn::new(2,"Hello"),v.turns[0].clone()],cx);
             assert!(!v.hints[1].hidden);
             v.captions("[00:02] Ja · Test".into(),cx);
             assert!(v.hints[1].hidden);
@@ -385,8 +366,8 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.recording = false;
             v.paused = false;
             let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
-            let submitted=[(1,"Question A".into(),String::new()),(2,"Question B".into(),String::new())];
-            v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.transcript,0..1);
+            let submitted=[(v.hints[1].hint_id,"Question A".into(),String::new()),(v.hints[2].hint_id,"Question B".into(),String::new())];
+            v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.turns,0..1);
             v.hover=true;
             v.hints[2].pinned=true;
             v.retire_addressed();
@@ -398,10 +379,10 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             let mut run=super::hints::HintRun{invited:true,..Default::default()};
             let raw=r#"{"kind":"reply","text":"Streamed answer"}"#;
             run.preview(raw,&v.topics,&mut v.hints);
-            let idx=run.preview[0];
+            let idx=v.hints.iter().position(|h|h.hint_id==run.preview[0]).unwrap();
             v.session.hint_run=Some(run);
             v.click(A::Pin(idx),w,cx);
-            let run=v.session.hint_run.take().unwrap();
+            let mut run=v.session.hint_run.take().unwrap();
             run.publish(raw,&mut v.topics,&mut v.hints,0);
             assert_eq!(v.topics.memory["history"].as_array().unwrap().iter().filter(|h|h["text"]=="Streamed answer").count(),1);
             v.click(A::Pin(idx),w,cx);
@@ -1030,7 +1011,7 @@ fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppConte
             v.session.addressed = super::assistant::addressed_hints(
                 &serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"ship"}]}),
                 &[(0, "Confirm the date".into(), String::new())],
-                &v.transcript,
+                &v.turns,
                 0..1,
             );
             v.captions(
@@ -1153,4 +1134,168 @@ fn speaker_settings_explain_the_recording_lock(cx: &mut TestAppContext) {
             }
         }
     });
+}
+
+#[gpui_kit::test]
+fn short_time_followup_survives_asr_punctuation(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            for phrase in ["O szesnastej?", "O, szesnastej.", "At 16:00."] {
+                v.captions("[00:02] Ja · Tak,".into(), cx);
+                assert!(!v.session.urgent);
+                v.captions(format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}"), cx);
+                assert!(v.session.urgent, "{phrase}");
+                v.captions(
+                    format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}\n[00:06] Ja · {phrase}"),
+                    cx,
+                );
+                assert!(!v.session.urgent);
+            }
+        })
+    });
+}
+
+// Opt-in real-time replay using the same two recognition lanes and GPUI
+// publication path as recording. The input folder contains synthetic WAVs.
+#[gpui_kit::test]
+#[ignore = "uses the personal OpenAI profile and synthetic Polish audio"]
+fn polish_hint_replay(cx: &mut TestAppContext) {
+    use crate::live;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let folder = std::path::PathBuf::from(std::env::var_os("MINUTA_SYNTHETIC_DIR").unwrap());
+    for name in ["scenario_normal", "scenario_swapped"] {
+        let f = Fixture::new(cx, true);
+        let mut packets = crate::audio::replay_packets(&folder.join(format!("{name}.wav")))
+            .into_iter()
+            .peekable();
+        let feed = live::Feed::default();
+        let dir = cx.update(|cx| f.entity.read(cx).backend.root.join(ID));
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.captions(String::new(), cx);
+                v.meter = json!({"ms":0});
+                v.recording = true;
+                v.prefs.account = "personal".into();
+                v.prefs.automatic = true;
+                v.prefs.auto_notes = false;
+                v.set("hint_model", "gpt-6-luna", w, cx);
+                v.set("memory_model", "gpt-6.1-terra", w, cx);
+                v.begin_session();
+                v.sampling = true;
+            })
+        });
+        let settings:live::Settings=serde_json::from_value(json!({"account":"personal","model":"gpt-live-transcribe","languages":["pl","en"],"delay":"minimal","keywords":[],"context":"","adaptive":true})).unwrap();
+        let lanes = f.rt.block_on(live::open(&settings, true, true)).unwrap();
+        let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
+        additions.send(lanes).unwrap();
+        let (_settings, updates) = tokio::sync::watch::channel(settings);
+        let (tx, rx) = std::sync::mpsc::sync_channel(100);
+        let worker =
+            f.rt.spawn(live::run(receiver, rx, feed.clone(), dir, updates, false));
+        let start = Instant::now();
+        let mut revision = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut next = 0;
+        let mut displayed = Vec::new();
+        let mut last = 0;
+        loop {
+            let ms = start.elapsed().as_millis() as u64;
+            while packets.peek().is_some_and(|p| p.ms + 50 <= ms) {
+                let packet = packets.next().unwrap();
+                last = packet.ms;
+                tx.send(packet).unwrap();
+            }
+            f.rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            });
+            cx.run_until_parked();
+            if ms < next {
+                continue;
+            }
+            next = ms + 125;
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    let c = feed.lock().unwrap();
+                    assert!(c.warning().is_none(), "{:?}", c.warning());
+                    v.meter = json!({"ms":ms,"preview":c.preview(),"interrupted":c.interrupted()});
+                    if c.revision != revision {
+                        revision = c.revision;
+                        v.update_captions(c.transcript(), c.turns(), cx);
+                        println!(
+                            "{name} {ms} ASR {:?}",
+                            v.lines.iter().rev().take(2).collect::<Vec<_>>()
+                        );
+                    }
+                    drop(c);
+                    v.tick(w, cx);
+                    assert!(v.session.failed.is_empty(), "{}", v.message);
+                });
+                w.render_frame(cx);
+                for h in entity.read(cx).hints.iter().filter(|h| !h.hidden) {
+                    if seen.insert(h.hint_id) {
+                        let at = start.elapsed().as_millis() as u64;
+                        displayed.push(at);
+                        println!("{name} {at} VISIBLE {}", h.text);
+                    }
+                }
+            });
+            if packets.peek().is_none()
+                && (ms > last + 10000 || cx.update(|cx| f.entity.read(cx).streams.is_empty()))
+            {
+                break;
+            }
+        }
+        drop(tx);
+        f.rt.block_on(worker).unwrap();
+        let truth: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("ground_truth.json")).unwrap())
+                .unwrap();
+        let events = truth[name]["events"].as_array().unwrap();
+        for (i, event) in events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["expect_hint"] == true)
+        {
+            let end = event["end_ms"].as_u64().unwrap();
+            let next = events
+                .get(i + 1)
+                .and_then(|e| e["start_ms"].as_u64())
+                .unwrap_or(u64::MAX);
+            let delay = displayed
+                .iter()
+                .find(|&&ms| ms >= end && ms < next)
+                .map(|ms| ms - end);
+            println!("{name} {} latency_ms={delay:?}", event["id"]);
+        }
+        for e in events
+            .iter()
+            .filter(|e| e["overlap"] == true || e["kind"] == "kamil_self_question")
+        {
+            let start = e["start_ms"].as_u64().unwrap();
+            let end = e["end_ms"].as_u64().unwrap() + 4000;
+            assert!(
+                !displayed.iter().any(|&at| (start..end).contains(&at)),
+                "unexpected hint during {}",
+                e["id"]
+            );
+        }
+        let c = feed.lock().unwrap();
+        assert!(
+            !c.lines
+                .iter()
+                .any(|(&(_, source), s)| source == 0 && s.contains("dostępu"))
+        );
+        assert!(!seen.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "checks runtimes beside a portable build using MINUTA_TEST_HOME"]
+fn portable_speech_runtimes() {
+    crate::whisper::check().unwrap();
+    assert!(crate::voices::installed());
 }

@@ -1,5 +1,4 @@
-//! Rank complete model records against the request snapshot. UI indices stay
-//! stable when a reply replaces a suggestion or arrives under the pointer.
+//! Rank complete model records against stable identities from the request snapshot.
 use super::{
     assistant::{Hint, hint_from, snapshot},
     conversation, hint_key,
@@ -10,10 +9,13 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct HintRun {
+    pub timing: crate::diagnostics::HintTiming,
     pub prior: Vec<(usize, Hint)>,
     pub preview: Vec<usize>,
     pub priority: String,
     pub invited: bool,
+    pub superseded: bool,
+    pub skip_reply: bool,
     pub reword: bool,
     pub echoes: Vec<String>,
     pub goal: String,
@@ -36,7 +38,7 @@ fn wording(text: &str) -> String {
     }
     key
 }
-pub(super) fn questions(text: &str) -> Vec<String> {
+pub(super) fn spoken(text: &str) -> Vec<String> {
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(6000))..];
     tail.lines()
         .flat_map(|l| {
@@ -44,7 +46,7 @@ pub(super) fn questions(text: &str) -> Vec<String> {
                 .map_or(l, |(_, s)| s)
                 .split_inclusive(['.', '!', '?'])
         })
-        .filter(|s| s.ends_with('?'))
+        .filter(|s| !s.trim().is_empty())
         .map(wording)
         .collect()
 }
@@ -60,6 +62,9 @@ pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
             .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
 }
 pub(super) fn records(raw: &str) -> Vec<Value> {
+    if raw.trim() == "NOOP" {
+        return vec![json!({"checks":[]})];
+    }
     let mut records: Vec<_> = raw
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
@@ -125,6 +130,9 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if self.superseded || (self.skip_reply && h.kind == "reply") {
+                continue;
+            }
             let target = self.target(item, &h);
             if item["update"].is_number() && target.is_none() {
                 continue;
@@ -132,7 +140,8 @@ impl HintRun {
             if let Some((index, old)) = target {
                 if partial
                     || live
-                        .get(*index)
+                        .iter()
+                        .find(|v| v.hint_id == *index)
                         .is_none_or(|now| now.pinned || now.hidden || now.text != old.text)
                 {
                     continue;
@@ -192,7 +201,8 @@ impl HintRun {
                 continue;
             }
             let index = target.map(|p| p.0);
-            if live.iter().enumerate().any(|(i, other)| {
+            if live.iter().any(|other| {
+                let i = other.hint_id;
                 Some(i) != index && !other.hidden && !self.preview.contains(&i) && same(other, &h)
             }) {
                 continue;
@@ -200,7 +210,7 @@ impl HintRun {
             if self
                 .preview
                 .iter()
-                .filter_map(|i| live.get(*i))
+                .filter_map(|i| live.iter().find(|v| v.hint_id == *i))
                 .any(|p| (p.hidden || p.pinned) && same(p, &h))
             {
                 continue;
@@ -242,38 +252,53 @@ impl HintRun {
     }
     pub fn preview(&mut self, raw: &str, state: &MeetingTopics, live: &mut Vec<Hint>) {
         for (_, h) in self.ranked(&records(raw), state, live, true) {
-            if self.preview.iter().any(|&i| same(&live[i], &h)) {
+            if live
+                .iter()
+                .any(|p| self.preview.contains(&p.hint_id) && same(p, &h))
+            {
                 continue;
             }
-            self.preview.push(live.len());
+            self.preview.push(h.hint_id);
             live.push(h);
         }
     }
     pub fn discard(&self, live: &mut [Hint]) {
         for i in &self.preview {
-            if let Some(h) = live.get_mut(*i)
+            if let Some(h) = live.iter_mut().find(|v| v.hint_id == *i)
                 && !h.pinned
             {
                 h.hidden = true;
             }
         }
     }
-    pub fn publish(&self, raw: &str, state: &mut MeetingTopics, live: &mut Vec<Hint>, ms: u64) {
+    pub fn publish(&mut self, raw: &str, state: &mut MeetingTopics, live: &mut Vec<Hint>, ms: u64) {
         let selected = self.ranked(&records(raw), state, live, false);
         self.discard(live);
-        for (index, h) in selected {
-            if index.is_none_or(|i| live[i].text != h.text) {
-                remember(state, &h, ms);
-            }
-            if let Some(i) = index {
-                let mut old = std::mem::replace(&mut live[i], h);
-                old.hidden = true;
-                if old.text != live[i].text {
+        if !selected.is_empty() {
+            self.timing.visible();
+        }
+        for (target, mut h) in selected {
+            if let Some(id) = target {
+                let Some(i) = live.iter().position(|v| v.hint_id == id) else {
+                    continue;
+                };
+                if live[i].text != h.text {
+                    remember(state, &h, ms);
+                    let mut old = std::mem::replace(&mut live[i], h);
+                    old.hidden = true;
                     live.push(old);
+                } else {
+                    h.hint_id = id;
+                    live[i] = h;
                 }
-            } else if let Some(&i) = self.preview.iter().find(|&&i| live[i].text == h.text) {
-                live[i].hidden = false;
+            } else if let Some(p) = live
+                .iter_mut()
+                .find(|p| self.preview.contains(&p.hint_id) && p.text == h.text)
+            {
+                p.hidden = false;
+                remember(state, p, ms);
             } else {
+                remember(state, &h, ms);
                 live.push(h);
             }
         }
@@ -308,10 +333,13 @@ invalid
     #[test]
     fn refresh_addresses_the_original_slot_and_skips_a_new_pin() {
         let old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
-        let mut live = vec![old.clone(), old.clone()];
+        let mut live = vec![
+            hint_from(&json!({"kind":"ask","text":"Old"})).unwrap(),
+            old.clone(),
+        ];
         live[0].hidden = true;
-        let run = HintRun {
-            prior: vec![(1, old)],
+        let mut run = HintRun {
+            prior: vec![(old.hint_id, old)],
             invited: true,
             ..Default::default()
         };
@@ -328,9 +356,29 @@ invalid
     }
 
     #[test]
+    fn silence_and_spoken_conditions_are_successful_empty_results() {
+        assert_eq!(records(" NOOP\n"), records(r#"{"checks":[]}"#));
+        let run = HintRun {
+            echoes: spoken("[00:01] Ja · Dopiero po testach.\n[00:02] Ada · Sprawdzę rano."),
+            ..Default::default()
+        };
+        for words in ["Dopiero po testach!", "Sprawdzę rano"] {
+            assert!(
+                run.ranked(
+                    &[json!({"kind":"reply","text":words})],
+                    &MeetingTopics::default(),
+                    &[],
+                    false
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn suppresses_echoes_duplicates_and_uninvited_interruptions() {
         let mut run = HintRun {
-            echoes: questions("[00:10] A · Could you please explain?"),
+            echoes: spoken("[00:10] A · Could you please explain?"),
             ..Default::default()
         };
         let items = records(

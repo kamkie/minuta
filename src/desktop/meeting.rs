@@ -139,16 +139,16 @@ impl Desktop {
             );
         }
         let lines = self.lines.clone();
+        let turns = self.turns.clone();
         let lang = crate::i18n::current();
         let selection = self.selection.clone();
         let editable = self.busy.is_none();
         let weak = cx.entity().downgrade();
-        let quote = self
+        let evidence = self
             .session
             .selected
             .and_then(|i| self.topics.topics.get(i))
-            .map(|t| t.quote.clone())
-            .unwrap_or_default();
+            .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64());
         let preview = self.meter["preview"]
             .as_str()
             .unwrap_or_default()
@@ -206,9 +206,10 @@ impl Desktop {
                 .pb_2()
                 .line_height(px(22.))
                 .w_full()
-                .when(!quote.is_empty() && text.contains(&quote), |d| {
-                    d.bg(c.secondary).border_l_2().border_color(c.primary)
-                });
+                .when(
+                    turns.get(i).is_some_and(|r| Some(r.turn_id) == evidence),
+                    |d| d.bg(c.secondary).border_l_2().border_color(c.primary),
+                );
             if !stamp.is_empty() {
                 r = r.child(
                     div()
@@ -218,6 +219,28 @@ impl Desktop {
                         .text_color(c.muted_foreground)
                         .text_xs()
                         .child(stamp.to_owned()),
+                );
+            }
+            if let Some(turn) = turns.get(i)
+                && (turn.correction.is_some() || turn.manual_edit.is_some())
+            {
+                let reason = match turn.correction.as_ref() {
+                    _ if turn.manual_edit.is_some() => tr("Edited", "Edytowano"),
+                    Some(c) if c.source == "memory" => &c.reason,
+                    Some(c) if c.source == "script" => {
+                        tr("Unexpected script", "Nieoczekiwany alfabet")
+                    }
+                    _ => tr("Repaired", "Poprawiono"),
+                };
+                let original = tr("Original", "Oryginał");
+                let tip = format!("{reason}\n{original} · {}", turn.raw_text);
+                r = r.child(
+                    Button::new(("original", i))
+                        .ghost()
+                        .small()
+                        .label("≈")
+                        .accessibility_label(tip.clone())
+                        .tooltip(tip),
                 );
             }
             if !speaker.is_empty() {

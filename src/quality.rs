@@ -15,6 +15,8 @@ pub struct Turn {
     file: String,
     voiced: u64,
     pub line: String,
+    #[serde(default)]
+    layer: Option<store::TranscriptTurn>,
     manual: bool,
     repaired: bool,
     estimated: bool,
@@ -56,7 +58,13 @@ impl Turn {
             return None;
         }
         let text = self.text();
-        if unexpected(text, languages) {
+        if self
+            .layer
+            .as_ref()
+            .and_then(|r| r.correction.as_ref())
+            .is_some_and(|c| c.source == "script")
+            || unexpected(text, languages)
+        {
             Some("alfabet")
         } else if text.starts_with("[niepotwierdzone]") {
             Some("niepotwierdzone")
@@ -118,6 +126,7 @@ fn unexpected(text: &str, languages: &[String]) -> bool {
             '\u{0370}'..='\u{03ff}' => "el",
             '\u{0590}'..='\u{05ff}' => "he yi",
             '\u{0600}'..='\u{06ff}' => "ar fa ur ps sd",
+            '\u{0900}'..='\u{097f}' => "hi mr ne sa",
             '\u{3040}'..='\u{30ff}' => "ja",
             '\u{4e00}'..='\u{9fff}' => "zh ja ko yue cmn",
             '\u{ac00}'..='\u{d7af}' => "ko",
@@ -336,7 +345,30 @@ impl Archive {
                 .into());
             }
         }
+        let layers = store::load_turns(dir, text)?;
+        for (t, row) in data
+            .sheet
+            .turns
+            .iter_mut()
+            .filter(|t| !t.line.is_empty())
+            .zip(layers)
+        {
+            t.layer = Some(row);
+        }
         Ok(data)
+    }
+    pub fn correct_words(&mut self, changes: &[store::TranscriptTurn]) {
+        for t in &mut self.sheet.turns {
+            if let Some(row) = &t.layer
+                && row.manual_edit.is_none()
+                && let Some(update) = changes
+                    .iter()
+                    .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
+            {
+                t.line = t.format_line(t.speaker(), update.visible());
+                t.layer = Some(update.clone());
+            }
+        }
     }
     fn save(&self, dir: &Path) -> Result<()> {
         store::replace(
@@ -573,6 +605,9 @@ impl Archive {
                     .get_mut(id)
                     .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
                 let text = clean(&text)?;
+                if let Some(row) = &mut t.layer {
+                    row.manual_edit = Some(text.clone());
+                }
                 t.line = t.format_line(t.speaker(), &text);
                 t.repaired = true;
             }
@@ -630,7 +665,8 @@ impl Archive {
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                (!latest || t.file == self.latest)
+                t.layer.as_ref().is_none_or(|r| r.manual_edit.is_none())
+                    && (!latest || t.file == self.latest)
                     && id.map_or_else(|| t.issue(&self.languages).is_some(), |n| n == *i)
             })
             .map(|(i, _)| i)
@@ -678,12 +714,43 @@ impl Archive {
                 continue;
             }
             let t = &mut self.sheet.turns[i];
-            t.line = t.format_line(t.speaker(), &clean(&replacement)?);
+            let repaired = clean(&replacement)?;
+            if let Some(row) = &mut t.layer {
+                row.display_text = repaired.clone();
+                row.correction = Some(store::Correction {
+                    heard: row.raw_text.clone(),
+                    likely: repaired.clone(),
+                    reason: "repair".into(),
+                    source: "repair".into(),
+                    confidence: 1.,
+                });
+            }
+            t.line = t.format_line(t.speaker(), &repaired);
             t.repaired = true;
         }
         Ok(())
     }
     pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        let mut next = before
+            .sheet
+            .turns
+            .iter()
+            .chain(&self.sheet.turns)
+            .filter_map(|t| t.layer.as_ref().map(|r| r.turn_id))
+            .max()
+            .unwrap_or(0);
+        let mut layers = Vec::new();
+        for t in self.sheet.turns.iter_mut().filter(|t| !t.line.is_empty()) {
+            if t.layer.is_none() {
+                next += 1;
+                let mut row = store::TranscriptTurn::new(next, t.text());
+                if t.manual {
+                    row.manual_edit = Some(t.text().into());
+                }
+                t.layer = Some(row);
+            }
+            layers.push(t.layer.clone().unwrap());
+        }
         let new = self.sheet.render();
         if self.sheet == before.sheet {
             return Ok(());
@@ -700,6 +767,7 @@ impl Archive {
             self.undo = Some(before.sheet.clone());
         }
         if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
+            store::save_turns(dir, &layers)?;
             return self.save(dir);
         }
         let export = dir.join("Minuta.md");
@@ -761,7 +829,14 @@ impl Archive {
             store::replace(&path, old)?;
             return Err(e);
         }
-        if let Err(e) = self.save(dir) {
+        if let Err(e) = store::save_turns(dir, &layers).and_then(|_| self.save(dir)) {
+            let previous = before
+                .sheet
+                .turns
+                .iter()
+                .filter_map(|t| t.layer.clone())
+                .collect::<Vec<_>>();
+            store::save_turns(dir, &previous)?;
             store::replace(&path, old)?;
             if let Some((old, _)) = markdown {
                 store::replace(&export, old)?

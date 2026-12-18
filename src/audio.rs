@@ -479,7 +479,7 @@ fn pcm16(sample: f32) -> i16 {
 // open a turn on a speaker echo. Only the recognition copy is filtered.
 const BLOCK: usize = PACKET_FRAMES / 3; // 50 ms at 8 kHz
 const WINDOW: usize = 7 * BLOCK;
-const DELAY: usize = 4 * BLOCK;
+const DELAY: usize = 5 * BLOCK; // up to 250 ms
 // Require a quieter mic copy (at most 40% of playback amplitude) and
 // normalized correlation on both the full window and the latest packet.
 const MAX_ECHO_POWER: f32 = 0.4 * 0.4;
@@ -566,6 +566,26 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     lanes.iter().sum()
+}
+
+#[cfg(test)]
+pub fn replay_packets(path: &Path) -> Vec<Packet> {
+    let mut wav = hound::WavReader::open(path).unwrap();
+    assert_eq!(wav.spec(), SPEC);
+    let samples = wav
+        .samples::<i16>()
+        .map(|v| v.unwrap() as f32 / i16::MAX as f32)
+        .collect::<Vec<_>>();
+    let frames = samples.as_chunks::<2>().0;
+    let (tx, rx) = std::sync::mpsc::sync_channel(2 * frames.len().div_ceil(PACKET_FRAMES));
+    assert!(transmit(
+        &mut PlaybackEcho::new(),
+        &tx,
+        [true, true],
+        0,
+        frames
+    ));
+    rx.try_iter().collect()
 }
 
 fn transmit(
@@ -792,6 +812,35 @@ mod tests {
                 .map(|s| s.unwrap())
                 .eq(frames.into_iter().flatten().map(pcm16))
         );
+    }
+
+    #[test]
+    fn delayed_speakerphone_bleed_does_not_open_mic_turns() {
+        for delay in [120, 250] {
+            let mut playback = PlaybackEcho::new();
+            let samples: Vec<_> = (0..24000)
+                .map(|i| ((i as f32 * 0.123).sin() + (i as f32 * 0.037).cos()) * 0.06)
+                .collect();
+            let frames: Vec<_> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    [
+                        i.checked_sub(24 * delay)
+                            .map_or(0., |j| samples[j] * 10f32.powf(-14. / 20.)),
+                        s,
+                    ]
+                })
+                .collect();
+            for batch in frames.chunks(PACKET_FRAMES) {
+                if batch.iter().any(|v| v[0] != 0.) {
+                    assert!(playback.echo(batch));
+                } else {
+                    playback.echo(batch);
+                }
+            }
+            assert!(!playback.echo(&[[0.2, 0.02]; PACKET_FRAMES]));
+        }
     }
 
     #[test]

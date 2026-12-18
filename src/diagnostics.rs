@@ -9,6 +9,51 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[derive(Default)]
+pub struct HintTiming {
+    request_id: u64,
+    first_change_ms: u64,
+    latest_change_ms: u64,
+    request_start_ms: u64,
+    start: Option<std::time::Instant>,
+    pub first_visible_ms: Option<u64>,
+    completed_ms: Option<u64>,
+}
+impl HintTiming {
+    pub fn start(request_id: u64, ms: u64, wait: Option<u64>, latest: u64) -> Self {
+        let first = ms.saturating_sub(wait.unwrap_or_default());
+        Self {
+            request_id,
+            first_change_ms: first,
+            latest_change_ms: latest.clamp(first, ms),
+            request_start_ms: ms,
+            start: Some(std::time::Instant::now()),
+            ..Default::default()
+        }
+    }
+    fn now(&self) -> u64 {
+        self.request_start_ms + self.start.map_or(0, |t| t.elapsed().as_millis() as u64)
+    }
+    pub fn visible(&mut self) {
+        if self.first_visible_ms.is_none() {
+            self.first_visible_ms = Some(self.now());
+        }
+    }
+    pub fn complete(&mut self) {
+        self.completed_ms = Some(self.now());
+    }
+    pub fn record(&self, root: &Path, id: &str) {
+        if let Ok(dir) = store::folder(root, id) {
+            let _ = queue(
+                &dir,
+                json!({"kind":"hint_lifecycle","request_id":self.request_id,
+                "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
+                "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms}),
+            );
+        }
+    }
+}
+
 enum Work {
     Write(PathBuf, Value, oneshot::Sender<io::Result<()>>),
     #[cfg(test)]
