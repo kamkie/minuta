@@ -105,8 +105,7 @@ pub fn connection(
     );
 }
 
-// Only these fields cross from the webview into the diagnostic file. In particular,
-// errors from providers can quote meeting text or request URLs.
+// Provider errors can contain meeting text or URLs. Only log the fields below.
 fn metadata(event: &Value) -> Option<Value> {
     let kind = event.get("kind")?.as_str()?;
     if !matches!(
@@ -196,8 +195,7 @@ fn metadata(event: &Value) -> Option<Value> {
     Some(out)
 }
 
-#[tauri::command]
-pub async fn log_event(app: tauri::State<'_, App>, id: String, event: Value) -> store::Result<()> {
+pub async fn log_event(app: &App, id: String, event: Value) -> store::Result<()> {
     let dir = store::folder(&app.root, &id)?;
     if let Some(row) = metadata(&event) {
         queue(&dir, row)

@@ -225,11 +225,7 @@ async fn download() -> Option<Catalog> {
     )
 }
 
-#[tauri::command]
-pub async fn refresh_prices(
-    app: tauri::State<'_, App>,
-    force: bool,
-) -> store::Result<Option<bool>> {
+pub async fn refresh_prices(app: &App, force: bool) -> store::Result<Option<bool>> {
     if !force && ACTIVE.read().unwrap().fresh(Utc::now().timestamp()) {
         return Ok(Some(true));
     }
@@ -247,7 +243,6 @@ pub async fn refresh_prices(
     Ok(Some(true))
 }
 
-#[tauri::command]
 pub fn model_prices(ids: Vec<String>) -> Value {
     let book = ACTIVE.read().unwrap();
     let mut text = BTreeMap::new();

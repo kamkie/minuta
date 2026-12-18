@@ -11,7 +11,7 @@ Minuta is a portable meeting assistant for **Windows x64**. Follow a live transc
 
 ## Get started
 
-1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it. Minuta uses Microsoft Edge WebView2.
+1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it.
 2. Open **Models and account**. Choose a transcription model and add your provider key under **API keys**, or [set up local Whisper](docs/USER_GUIDE.md#local-transcription).
 3. In **Audio**, select your microphone and the output device your call uses. Choose **Apply**. Minuta captures all apps playing through that output.
 4. Choose the languages you expect to hear in **Languages and vocabulary**. Let participants know you are recording, then select **Start recording**.
@@ -34,4 +34,4 @@ Recordings and notes stay in your Windows profile. Cloud features send audio or 
 
 ## Contributing
 
-Minuta uses Rust, Tauri 2, and a web interface built with HTML, CSS, and JavaScript. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.
+Minuta uses Rust and GPUI Kit. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.

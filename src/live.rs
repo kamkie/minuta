@@ -363,7 +363,24 @@ impl Captions {
         if line.is_empty() {
             return;
         }
-        self.discovery.observe_with_language(line, language);
+        // A Whisper block can be extended repeatedly. Count each new phrase
+        // once even when the previous ending gains different punctuation.
+        let prior = self
+            .lines
+            .get(&(ms, src))
+            .map_or(0, |old| old.split_whitespace().count());
+        if prior == 0 {
+            self.discovery.observe_with_language(line, language);
+        } else {
+            let added = line
+                .split_whitespace()
+                .skip(prior)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !added.is_empty() {
+                self.discovery.observe_with_language(&added, language);
+            }
+        }
         self.lines
             .insert((ms, src), line.replace(['\n', '\r'], " "));
         if !self.panel.is_empty() {
@@ -1119,6 +1136,7 @@ pub async fn run(
     let mut checked = Instant::now();
     let mut stamp = 0;
     let offline = settings.borrow().model == "whisper";
+    let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
     let mut voices = None;
     let mut senders = [None, None];
@@ -1136,6 +1154,7 @@ pub async fn run(
                     });
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
+                let activity = activity.clone();
                 let mut stop = stopping.clone();
                 jobs.spawn(async move {
                     if let Some(mut ws) = socket {
@@ -1214,7 +1233,7 @@ pub async fn run(
                             );
                         }
                     } else if let Err(e) =
-                        crate::whisper::stream(i, &mut packets, &f, &dir, s).await
+                        crate::whisper::stream(i, &mut packets, &f, &dir, s, activity).await
                     {
                         f.lock().unwrap().error = Some(e);
                     }
@@ -1236,6 +1255,9 @@ pub async fn run(
             match rx.try_recv() {
                 Ok(p) => {
                     stamp = p.ms;
+                    if offline {
+                        activity.observe(&p);
+                    }
                     if voices_enabled && p.source == 1 {
                         voices
                             .get_or_insert_with(|| crate::voices::Worker::start(&feed, &dir))

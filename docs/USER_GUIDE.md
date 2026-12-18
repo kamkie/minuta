@@ -6,9 +6,9 @@
 
 ## Setup
 
-Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. If Windows lacks WebView2, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. Settings are stored in `%LOCALAPPDATA%\io.github.kamkie.minuta\desktop.json`.
 
-The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, choose **English** or **Polski**, then select **Apply and reload**. Finish recording first. Reloading discards unsaved drafts. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
+The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, and choose **English** or **Polski**. Finish recording first. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
 
 ### Accounts and models
 
@@ -59,7 +59,7 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
-- Each profile and the no-account mode have their own vocabulary. Use **Import** to copy the previous shared list once.
+- Each profile and the no-account mode have their own vocabulary.
 - Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. Review or undo suggestions during a call.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
@@ -119,11 +119,15 @@ Choose **Add question to notes** and **Add to notes** independently to include t
 
 ## Review a transcript
 
-Select **Stop** to save. A title you entered takes priority. Otherwise Minuta uses the summary title or a timestamp. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
+Select **Stop** to save. The status bar shows the current step and elapsed time while Minuta saves the audio, checks the transcript and prepares any requested notes. If you try to close Minuta early, a red warning explains what is still running. Dismissing that warning leaves the progress indicator visible. Wait until processing finishes before closing Minuta.
+
+While notes are being prepared, the heading shows the title from the meeting list. If you left it blank, Minuta shows the meeting date and time until a summary title is available. A title you entered takes priority. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
 
 Click a remote speaker in the transcript to correct the name or select **Others**. A channel-wide correction also covers earlier segments of a saved meeting and preserves manual edits. Speaker changes update the transcript and its Markdown copy. Regenerate notes separately to incorporate corrections.
 
-Open **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
+Switch between **Notes**, **Transcript**, **Questions**, **Quality** and **Hint history** using the tabs below the meeting title.
+
+Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
 - For OpenAI recordings, **Repair transcript before generating notes** is on by default. It reprocesses flagged clips from the latest segment, with up to two seconds of surrounding audio, the previous turn, and vocabulary. This incurs additional transcription charges. Automatic repair skips Whisper and Gemini recordings.
 - Use **Transcribe again** for one clip, **Edit text** for a local correction, or **Undo change** for the last quality edit. The original transcript is kept in `transcript-original.txt`. Select **Regenerate notes** to refresh the full notes.
@@ -166,4 +170,4 @@ Minuta 0.5.1 and later check [GitHub Releases](https://github.com/kamkie/minuta/
 
 Minuta compares the EXE size and SHA-256 digest with GitHub’s release metadata. It keeps the original path, so the filename can show an older version. Check the window title for the running version. If you need to roll back, close the app and rename the desired `Minuta-<version>-<id>.bak` backup to a separate `.exe` in the same folder.
 
-On 0.5.0 or earlier, or with a read-only app folder, download the new EXE manually and close the previous copy before opening it. Saved meetings and settings remain in your Windows profile.
+With a read-only app folder, download the new EXE manually and close the previous copy before opening it. Saved meetings and settings remain in your Windows profile.

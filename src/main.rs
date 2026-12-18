@@ -21,9 +21,25 @@ mod voices;
 mod whisper;
 
 use audio::Recorder;
+struct ReplyStream<T> {
+    sender: std::sync::mpsc::Sender<T>,
+    first: std::sync::Arc<std::sync::OnceLock<Instant>>,
+}
+impl<T> ReplyStream<T> {
+    fn new(sender: std::sync::mpsc::Sender<T>) -> Self {
+        Self {
+            sender,
+            first: Default::default(),
+        }
+    }
+    fn send(&self, value: T) -> std::result::Result<(), std::sync::mpsc::SendError<T>> {
+        self.first.get_or_init(Instant::now);
+        self.sender.send(value)
+    }
+}
 use std::{fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use store::{Document, Meeting, Result};
-use tauri::{Manager, State};
+mod desktop;
 
 fn runtime_dir(name: &str) -> Option<PathBuf> {
     #[cfg(test)]
@@ -43,8 +59,7 @@ struct App {
     question: tokio::sync::Mutex<()>,
 }
 
-#[tauri::command]
-fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_json::Value> {
+fn teams_test(app: &App, action: String, phrase: String) -> Result<serde_json::Value> {
     let mut probe = app.probe.lock().unwrap();
     match action.as_str() {
         "stop" => {
@@ -73,16 +88,14 @@ fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_j
     Ok(data)
 }
 
-#[tauri::command(async)]
-fn devices(app: State<App>) -> Vec<(String, String, bool)> {
+fn devices(app: &App) -> Vec<(String, String, bool)> {
     let start = Instant::now();
     let result = audio::devices();
     diagnostics::timing(&app.root, "devices", start, Some(result.len()));
     result
 }
 
-#[tauri::command(async)]
-fn history(app: State<App>) -> Result<Vec<Meeting>> {
+fn history(app: &App) -> Result<Vec<Meeting>> {
     let start = Instant::now();
     let result = store::list(&app.root);
     diagnostics::timing(
@@ -94,13 +107,11 @@ fn history(app: State<App>) -> Result<Vec<Meeting>> {
     result
 }
 
-#[tauri::command]
-fn startup_ready(app: State<App>) {
+fn startup_ready(app: &App) {
     diagnostics::timing(&app.root, "startup_ready", app.launched, None);
 }
 
-#[tauri::command]
-fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
+fn spending(app: &App) -> Result<Vec<serde_json::Value>> {
     Ok(store::list(&app.root)?
         .into_iter()
         .map(|m| {
@@ -110,19 +121,15 @@ fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
         .collect())
 }
 
-#[derive(serde::Serialize)]
 struct SavedMeeting {
-    #[serde(flatten)]
     document: Document,
     questions: Vec<store::Question>,
     questions_error: Option<String>,
-    #[serde(flatten)]
     topics: store::MeetingTopics,
     topics_error: Option<String>,
 }
 
-#[tauri::command]
-fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
+fn open_meeting(app: &App, id: String) -> Result<SavedMeeting> {
     let dir = store::folder(&app.root, &id)?;
     let (questions, questions_error) = match store::questions(&dir) {
         Ok(items) => (items, None),
@@ -141,16 +148,14 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
     })
 }
 
-#[tauri::command]
-fn save_topics(app: State<App>, id: String, memory: store::MeetingTopics) -> Result<()> {
+fn save_topics(app: &App, id: String, memory: store::MeetingTopics) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
     store::save_topics(&dir, &memory)
 }
 
-#[tauri::command]
 fn correct_speaker(
-    app: State<App>,
+    app: &App,
     id: String,
     index: usize,
     expected: String,
@@ -196,16 +201,14 @@ fn correct_speaker(
     Ok(Some(updated))
 }
 
-#[tauri::command]
-fn rename_meeting(app: State<App>, id: String, title: String) -> Result<()> {
+fn rename_meeting(app: &App, id: String, title: String) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
     store::rename_meeting(&dir, &title)
 }
 
-#[tauri::command]
 fn set_note_selection(
-    app: State<App>,
+    app: &App,
     id: String,
     index: usize,
     part: store::NotePart,
@@ -216,8 +219,7 @@ fn set_note_selection(
     store::set_note_selection(&dir, index, part, selected)
 }
 
-#[tauri::command]
-fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
+fn show_files(app: &App, id: Option<String>) -> Result<()> {
     let path = match id {
         Some(id) => store::folder(&app.root, &id)?,
         None => app.root.clone(),
@@ -239,8 +241,7 @@ struct Session {
     worker: tokio::task::JoinHandle<()>,
 }
 
-#[tauri::command(async)]
-fn accounts(app: State<App>) -> serde_json::Value {
+fn accounts(app: &App) -> serde_json::Value {
     let start = Instant::now();
     let result = account_status();
     diagnostics::timing(&app.root, "accounts", start, None);
@@ -278,8 +279,7 @@ fn groups(ids: &[String]) -> Result<[bool; 2]> {
     Ok(enabled)
 }
 
-#[tauri::command]
-async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Result<()> {
+async fn switch_audio(app: &App, id: String, ids: Vec<String>) -> Result<()> {
     let [mic, system] = groups(&ids)?;
     let (connected, config) = {
         let slot = app.recording.lock().unwrap();
@@ -313,9 +313,8 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
     Ok(())
 }
 
-#[tauri::command]
 fn vocabulary(
-    app: State<App>,
+    app: &App,
     id: String,
     languages: Vec<String>,
     keywords: Vec<String>,
@@ -488,9 +487,17 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
     fs::remove_dir(dir).unwrap();
 }
 
-#[tauri::command]
+fn default_meeting_title(start: chrono::NaiveDateTime) -> String {
+    start
+        .format(crate::i18n::tr(
+            "Meeting %Y-%m-%d · %H:%M",
+            "Spotkanie %d.%m · %H:%M",
+        ))
+        .to_string()
+}
+
 async fn start(
-    app: State<'_, App>,
+    app: &App,
     title: String,
     settings: live::Settings,
     ids: Vec<String>,
@@ -526,11 +533,7 @@ async fn start(
             let meeting = Meeting {
                 id: id.clone(),
                 title: if title.trim().is_empty() {
-                    now.format(crate::i18n::tr(
-                        "Meeting %Y-%m-%d · %H:%M",
-                        "Spotkanie %d.%m · %H:%M",
-                    ))
-                    .to_string()
+                    default_meeting_title(now.naive_local())
                 } else {
                     title.trim().to_owned()
                 },
@@ -599,8 +602,7 @@ async fn start(
     result
 }
 
-#[tauri::command]
-fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
+fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
@@ -620,15 +622,13 @@ fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_js
     }))
 }
 
-#[tauri::command]
-fn pause(app: State<App>, paused: bool) {
+fn pause(app: &App, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
         s.recorder.pause(paused)
     }
 }
 
-#[tauri::command]
-async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> {
+async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let Session {
         audio_file,
         recorder,
@@ -693,10 +693,8 @@ async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> 
     result
 }
 
-#[derive(serde::Deserialize)]
 struct Request {
     request_id: Option<String>,
-    #[serde(default)]
     glossary: Vec<String>,
     account: String,
     model: String,
@@ -704,10 +702,8 @@ struct Request {
     prompt: String,
     previous: String,
     question: String,
-    #[serde(default)]
     extra: notes::Extra,
     reply_to: Option<usize>,
-    #[serde(default)]
     after: bool,
 }
 
@@ -729,33 +725,29 @@ fn update_bill(
     report.save(dir)
 }
 
-#[tauri::command]
 fn record_timing(
-    app: State<App>,
+    app: &App,
     id: String,
     mode: String,
     model: String,
     sample: costs::Sample,
 ) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
-    update_bill(&app, &dir, &id, |report| {
+    update_bill(app, &dir, &id, |report| {
         report.record_timing(&mode, model.trim(), sample)
     })
 }
 
-#[derive(serde::Serialize)]
 struct AssistReply {
     text: String,
-    question_index: Option<usize>,
     suggested_title: Option<String>,
 }
 
-#[tauri::command]
 async fn assist(
-    app: State<'_, App>,
+    app: &App,
     id: String,
     mut request: Request,
-    on_delta: tauri::ipc::Channel<String>,
+    on_delta: ReplyStream<String>,
 ) -> Result<AssistReply> {
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
@@ -784,7 +776,7 @@ async fn assist(
         }
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
-            let (app, dir, id) = (&app, &dir, &id);
+            let (dir, id) = (&dir, &id);
             let extra = &request.extra;
             let (key, model, prompt) = (&key, &request.model, &request.prompt);
             if mode == "digest" {
@@ -823,7 +815,6 @@ async fn assist(
         store::export(&dir)?;
         return Ok(AssistReply {
             text,
-            question_index: None,
             suggested_title,
         });
     }
@@ -907,7 +898,7 @@ async fn assist(
         Ok(())
     };
     let mode = if after { "followup" } else { &request.mode };
-    update_bill(&app, &dir, &id, |report| {
+    update_bill(app, &dir, &id, |report| {
         report.add(mode, request.model.trim(), reply.charge);
         Ok(())
     })?;
@@ -920,7 +911,6 @@ async fn assist(
         };
         AssistReply {
             text,
-            question_index,
             suggested_title,
         }
     });
@@ -938,92 +928,15 @@ async fn assist(
 }
 
 fn main() {
-    let launched = Instant::now();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
-        }))
-        .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                window.set_title(&format!("Minuta {}", app.package_info().version))?;
-            }
-            let root = app.path().app_local_data_dir()?.join("Spotkania");
-            fs::create_dir_all(&root)?;
-            catalog::load(&root);
-            diagnostics::timing(&root, "startup_setup", launched, None);
-
-            app.manage(App {
-                root,
-                launched,
-                probe: Mutex::default(),
-                billing: Mutex::default(),
-                question: tokio::sync::Mutex::default(),
-                recording: Mutex::default(),
-                processing: Mutex::default(),
-            });
-            Ok(())
-        })
-        .on_window_event(|w, e| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                let app = w.state::<App>();
-                if app.recording.lock().unwrap().is_some()
-                    || *app.processing.lock().unwrap()
-                    || app.question.try_lock().is_err()
-                {
-                    api.prevent_close();
-                    if let Some(view) = w.get_webview_window("main") {
-                        let _ = view.eval("window.explainClose()");
-                    }
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            i18n::set_ui_language,
-            updates::check_update,
-            updates::install_update,
-            updates::open_releases,
-            teams_test,
-            devices,
-            startup_ready,
-            switch_audio,
-            vocabulary,
-            credentials::save_key,
-            credentials::forget_key,
-            history,
-            spending,
-            open_meeting,
-            save_topics,
-            correct_speaker,
-            quality_check,
-            rename_meeting,
-            set_note_selection,
-            show_files,
-            start,
-            meter,
-            pause,
-            stop,
-            accounts,
-            notes::list_models,
-            catalog::model_prices,
-            catalog::refresh_prices,
-            diagnostics::log_event,
-            record_timing,
-            assist
-        ])
-        .run(tauri::generate_context!())
-        .expect("Could not start Minuta");
+    desktop::run()
 }
 
-#[tauri::command]
 async fn quality_check(
-    app: State<'_, App>,
+    app: &App,
     id: String,
     expected: String,
     action: quality::Action,
-    on_progress: tauri::ipc::Channel<(usize, usize)>,
+    on_progress: ReplyStream<(usize, usize)>,
 ) -> Result<serde_json::Value> {
     let _guard = app.question.try_lock().map_err(|_| {
         crate::i18n::tr(
@@ -1077,7 +990,7 @@ async fn quality_check(
                             let _ = on_progress.send((n, count));
                         },
                         |ms| {
-                            update_bill(&app, &dir, &id, |report| {
+                            update_bill(app, &dir, &id, |report| {
                                 report.repair(ms);
                                 Ok(())
                             })

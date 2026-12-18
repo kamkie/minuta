@@ -345,6 +345,7 @@ impl Archive {
         )
     }
     pub fn view(&self) -> serde_json::Value {
+        let mut line_index = 0usize;
         let mut unknown = 0;
         let mut issues = 0;
         let mut rows = Vec::new();
@@ -359,10 +360,11 @@ impl Archive {
             unknown += usize::from(unnamed);
             issues += usize::from(issue.is_some());
             rows.push(serde_json::json!({
-                "id":id,"start":t.start,"end":t.end,"source":t.source,
+                "line_index":(!t.line.is_empty()).then_some(line_index),"id":id,"start":t.start,"end":t.end,"source":t.source,
                 "speaker":t.speaker(),"text":t.text(),"issue":issue,"unknown":unnamed,
                 "manual":t.manual,"estimated":t.estimated,"repaired":t.repaired
             }));
+            line_index += usize::from(!t.line.is_empty());
         }
         serde_json::json!({"rows":rows,"issues":issues,"unknown":unknown,"undo":self.undo.is_some()})
     }
@@ -798,6 +800,25 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_gaps_do_not_shift_speaker_edits() {
+        let mut archive = Archive::default();
+        archive.sheet.turns = vec![
+            Turn {
+                voiced: 1000,
+                ..Default::default()
+            },
+            Turn {
+                line: "[00:02] Rozmówcy · Hello".into(),
+                source: 1,
+                ..Default::default()
+            },
+        ];
+        let view = archive.view();
+        assert!(view["rows"][0]["line_index"].is_null());
+        assert_eq!(view["rows"][1]["line_index"], 0);
+        assert_eq!(view["rows"][1]["id"], 1);
+    }
     fn fixture() -> std::path::PathBuf {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("_scratch")

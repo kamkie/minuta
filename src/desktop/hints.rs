@@ -1,0 +1,356 @@
+//! Rank complete model records against the request snapshot. UI indices stay
+//! stable when a reply replaces a suggestion or arrives under the pointer.
+use super::{
+    assistant::{Hint, hint_from, snapshot},
+    conversation, hint_key,
+    store::MeetingTopics,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(super) struct HintRun {
+    pub prior: Vec<(usize, Hint)>,
+    pub preview: Vec<usize>,
+    pub priority: String,
+    pub invited: bool,
+    pub reword: bool,
+    pub echoes: Vec<String>,
+    pub goal: String,
+}
+fn wording(text: &str) -> String {
+    let key = hint_key(text);
+    for phrase in [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "proszę ",
+    ] {
+        if let Some(t) = key.strip_prefix(phrase) {
+            return t.to_owned();
+        }
+    }
+    key
+}
+pub(super) fn questions(text: &str) -> Vec<String> {
+    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(6000))..];
+    tail.lines()
+        .flat_map(|l| {
+            l.split_once('·')
+                .map_or(l, |(_, s)| s)
+                .split_inclusive(['.', '!', '?'])
+        })
+        .filter(|s| s.ends_with('?'))
+        .map(wording)
+        .collect()
+}
+fn same(x: &Hint, y: &Hint) -> bool {
+    wording(&x.text) == wording(&y.text)
+        || !x.intent.is_empty() && hint_key(&x.intent) == hint_key(&y.intent)
+}
+pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
+    h.topic.is_empty()
+        || state
+            .topics
+            .iter()
+            .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
+}
+pub(super) fn records(raw: &str) -> Vec<Value> {
+    let mut records: Vec<_> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|v| v["checks"].is_array() || hint_from(v).is_some())
+        .collect();
+    if records.is_empty()
+        && let Ok(v) = serde_json::from_str::<Value>(raw)
+        && (v["checks"].is_array() || hint_from(&v).is_some())
+    {
+        records.push(v);
+    }
+    records
+}
+pub(super) fn remember(state: &mut MeetingTopics, h: &Hint, ms: u64) {
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    if !state.memory["history"].is_array() {
+        state.memory["history"] = json!([]);
+    }
+    let mut stored = snapshot(h);
+    stored["at"] = json!(ms);
+    state.memory["history"].as_array_mut().unwrap().push(stored);
+}
+
+impl HintRun {
+    fn target(&self, item: &Value, h: &Hint) -> Option<&(usize, Hint)> {
+        if let Some(index) = item["update"].as_u64() {
+            return self.prior.get(index as usize);
+        }
+        self.prior.iter().find(|(_, old)| same(old, h)).or_else(|| {
+            self.prior.iter().find(|(_, old)| {
+                !h.topic.is_empty()
+                    && old.topic == h.topic
+                    && (old.intent.is_empty() || h.intent.is_empty())
+            })
+        })
+    }
+    fn ranked(
+        &self,
+        items: &[Value],
+        state: &MeetingTopics,
+        live: &[Hint],
+        partial: bool,
+    ) -> Vec<(Option<usize>, Hint)> {
+        let memory = &state.memory;
+        let history = memory["history"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let recent = if self.reword || !self.priority.is_empty() {
+            &[][..]
+        } else {
+            &history[history.len().saturating_sub(60)..]
+        };
+        let silent = !self.invited
+            && matches!(
+                memory["phase"].as_str(),
+                Some("listening" | "waiting" | "tangent")
+            );
+        let mut proposals = vec![];
+        for item in items {
+            let Some(mut h) = hint_from(item) else {
+                continue;
+            };
+            let target = self.target(item, &h);
+            if item["update"].is_number() && target.is_none() {
+                continue;
+            }
+            if let Some((index, old)) = target {
+                if partial
+                    || live
+                        .get(*index)
+                        .is_none_or(|now| now.pinned || now.hidden || now.text != old.text)
+                {
+                    continue;
+                }
+                if h.topic.is_empty() {
+                    h.topic = old.topic.clone();
+                }
+                if h.intent.is_empty() {
+                    h.intent = old.intent.clone();
+                }
+                if item["ttl_s"].is_null() && item["importance"].is_null() {
+                    h.lifetime = old.lifetime;
+                    h.remaining = h.lifetime;
+                }
+            }
+            let priority = !self.priority.is_empty() && self.priority == h.topic;
+            if silent && !priority || !subject_open(state, &h) {
+                continue;
+            }
+            if h.topic.is_empty()
+                && target.is_none()
+                && !matches!(
+                    h.kind.as_str(),
+                    "reply" | "suggest" | "challenge" | "remind"
+                )
+                && !(self.invited && matches!(h.kind.as_str(), "ask" | "clarify"))
+            {
+                continue;
+            }
+            let key = wording(&h.text);
+            if key.is_empty()
+                || self.echoes.contains(&key)
+                || memory["dismissed"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
+                })
+            {
+                continue;
+            }
+            if !h.intent.is_empty()
+                && target.is_none()
+                && h.kind != "revisit"
+                && memory["phase"] != "return"
+                && recent.iter().rev().take(12).any(|p| {
+                    p["intent"]
+                        .as_str()
+                        .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
+                })
+            {
+                continue;
+            }
+            if recent.iter().any(|p| {
+                p["text"].as_str().is_some_and(|s| {
+                    wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
+                })
+            }) {
+                continue;
+            }
+            let index = target.map(|p| p.0);
+            if live.iter().enumerate().any(|(i, other)| {
+                Some(i) != index && !other.hidden && !self.preview.contains(&i) && same(other, &h)
+            }) {
+                continue;
+            }
+            if self
+                .preview
+                .iter()
+                .filter_map(|i| live.get(*i))
+                .any(|p| (p.hidden || p.pinned) && same(p, &h))
+            {
+                continue;
+            }
+            let rank = if priority {
+                0
+            } else if h.kind == "reply" {
+                1
+            } else {
+                self.prior
+                    .iter()
+                    .position(|(_, old)| {
+                        if h.topic.is_empty() {
+                            old.kind == h.kind
+                        } else {
+                            old.topic == h.topic
+                        }
+                    })
+                    .unwrap_or(self.prior.len())
+                    + 2
+            };
+            proposals.push((rank, index, h));
+        }
+        proposals.sort_by_key(|r| r.0);
+        let mut selected = vec![];
+        let mut replaced = HashSet::new();
+        for (_, index, h) in proposals {
+            if selected.iter().any(|(_, other)| same(&h, other)) {
+                continue;
+            }
+            if let Some(index) = index
+                && !replaced.insert(index)
+            {
+                continue;
+            }
+            selected.push((index, h));
+        }
+        selected
+    }
+    pub fn preview(&mut self, raw: &str, state: &MeetingTopics, live: &mut Vec<Hint>) {
+        for (_, h) in self.ranked(&records(raw), state, live, true) {
+            if self.preview.iter().any(|&i| same(&live[i], &h)) {
+                continue;
+            }
+            self.preview.push(live.len());
+            live.push(h);
+        }
+    }
+    pub fn discard(&self, live: &mut [Hint]) {
+        for i in &self.preview {
+            if let Some(h) = live.get_mut(*i)
+                && !h.pinned
+            {
+                h.hidden = true;
+            }
+        }
+    }
+    pub fn publish(&self, raw: &str, state: &mut MeetingTopics, live: &mut Vec<Hint>, ms: u64) {
+        let selected = self.ranked(&records(raw), state, live, false);
+        self.discard(live);
+        for (index, h) in selected {
+            if index.is_none_or(|i| live[i].text != h.text) {
+                remember(state, &h, ms);
+            }
+            if let Some(i) = index {
+                let mut old = std::mem::replace(&mut live[i], h);
+                old.hidden = true;
+                if old.text != live[i].text {
+                    live.push(old);
+                }
+            } else if let Some(&i) = self.preview.iter().find(|&&i| live[i].text == h.text) {
+                live[i].hidden = false;
+            } else {
+                live.push(h);
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_complete_records_once_and_keeps_interactive_changes() {
+        assert_eq!(records("{\n  \"checks\": []\n}").len(), 1);
+        let mut run = HintRun::default();
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let part = r#"{"kind":"reply","text":"First","ttl_s":205}
+invalid
+{"kind":"suggest","text":"Second"#;
+        run.preview(part, &state, &mut live);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].remaining.as_secs(), 205);
+        live[0].pinned = true;
+        let full = format!("{part}\"}}");
+        run.preview(&full, &state, &mut live);
+        assert_eq!(live.len(), 2);
+        live[1].hidden = true;
+        run.publish(&full, &mut state, &mut live, 100);
+        assert_eq!(live.len(), 2);
+        assert!(live[0].pinned && !live[0].hidden && live[1].hidden);
+    }
+
+    #[test]
+    fn refresh_addresses_the_original_slot_and_skips_a_new_pin() {
+        let old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
+        let mut live = vec![old.clone(), old.clone()];
+        live[0].hidden = true;
+        let run = HintRun {
+            prior: vec![(1, old)],
+            invited: true,
+            ..Default::default()
+        };
+        let mut state = MeetingTopics::default();
+        let raw = r#"{"kind":"ask","text":"New","update":0}"#;
+        live[1].pinned = true;
+        run.publish(raw, &mut state, &mut live, 42);
+        assert_eq!(live[1].text, "Old");
+        live[1].pinned = false;
+        run.publish(raw, &mut state, &mut live, 43);
+        assert_eq!(live[1].text, "New");
+        assert_eq!(live[1].remaining.as_secs(), 180);
+        assert_eq!(state.memory["history"][0]["at"], 43);
+    }
+
+    #[test]
+    fn suppresses_echoes_duplicates_and_uninvited_interruptions() {
+        let mut run = HintRun {
+            echoes: questions("[00:10] A · Could you please explain?"),
+            ..Default::default()
+        };
+        let items = records(
+            r#"{"kind":"ask","text":"Explain?"}
+{"kind":"reply","text":"Say yes","intent":"confirm"}
+{"kind":"reply","text":"Say no","intent":"confirm"}
+{"kind":"reply","text":"Seen"}
+{"kind":"reply","text":"Dismissed!"}"#,
+        );
+        for phase in ["waiting", "listening", "tangent"] {
+            let state = MeetingTopics {
+                memory: json!({"phase":phase,"history":[{"text":"Seen"}],"dismissed":["dismissed"]}),
+                ..Default::default()
+            };
+            run.invited = false;
+            assert!(run.ranked(&items, &state, &[], false).is_empty());
+            run.invited = true;
+            let ranked = run.ranked(&items, &state, &[], false);
+            assert_eq!(ranked.len(), 1);
+            assert_eq!(ranked[0].1.text, "Say yes");
+        }
+    }
+}

@@ -1,6 +1,0 @@
-{
-  "name": "minuta-ui-tests",
-  "private": true,
-  "scripts": { "test": "node --test tests/conversation.mjs && node tests/ui.mjs" },
-  "devDependencies": { "playwright": "1.66.0" }
-}

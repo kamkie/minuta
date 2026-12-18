@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn discovery_counts_only_new_words_in_revised_whisper_blocks() {
+    let mut c = Captions::default();
+    c.insert(100, 0, "GitLab.");
+    c.insert(100, 0, "GitLab, Kubernetes.");
+    c.insert(100, 0, "GitLab, Kubernetes. API.");
+    let terms = c.discovery.candidates();
+    for term in ["GitLab", "Kubernetes", "API"] {
+        assert!(terms.iter().any(|t| t.value == term && t.count == 1));
+    }
+}
+
 #[tokio::test]
 async fn reconnect_retries_transient_failures_but_stops_on_auth_or_shutdown() {
     let feed = Feed::default();

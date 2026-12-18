@@ -4,7 +4,6 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path, process::Command, time::Duration};
-use tauri::{AppHandle, Manager, State};
 use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -114,7 +113,6 @@ async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
         .newer(current)
 }
 
-#[tauri::command]
 pub async fn check_update() -> serde_json::Value {
     let result = async { latest(&client()?, CURRENT).await }.await;
     match result {
@@ -123,7 +121,6 @@ pub async fn check_update() -> serde_json::Value {
     }
 }
 
-#[tauri::command]
 pub fn open_releases() -> Result<()> {
     Command::new("explorer.exe")
         .arg(RELEASES)
@@ -205,7 +202,7 @@ fn replace(exe: &Path, staged: tempfile::TempPath) -> Result<()> {
     Ok(())
 }
 
-async fn install(handle: &AppHandle, version: &str) -> Result<()> {
+async fn install(exe: std::path::PathBuf, version: &str) -> Result<()> {
     let client = client()?;
     let update = latest(&client, CURRENT)
         .await?
@@ -214,7 +211,7 @@ async fn install(handle: &AppHandle, version: &str) -> Result<()> {
             "The release has changed. Check for updates again.",
             "Wydanie zmieniło się. Sprawdź aktualizacje ponownie.",
         ))?;
-    let exe = tauri::process::current_binary(&handle.env()).map_err(|e| e.to_string())?;
+
     let folder = exe.parent().ok_or(crate::i18n::tr(
         "App folder not found.",
         "Brak folderu programu.",
@@ -242,8 +239,7 @@ async fn install(handle: &AppHandle, version: &str) -> Result<()> {
     replace(&exe, staged.into_temp_path())
 }
 
-#[tauri::command]
-pub async fn install_update(app: State<'_, App>, handle: AppHandle, version: String) -> Result<()> {
+pub async fn install_update(app: &App, version: String) -> Result<()> {
     let _guard = app.question.try_lock().map_err(|_| {
         crate::i18n::tr(
             "Wait for the answer or notes to finish.",
@@ -262,12 +258,13 @@ pub async fn install_update(app: State<'_, App>, handle: AppHandle, version: Str
         }
         *busy = true;
     }
-    if let Err(error) = install(&handle, &version).await {
-        *app.processing.lock().unwrap() = false;
-        return Err(error);
+    let result = async {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        install(exe, &version).await
     }
-    handle.request_restart();
-    Ok(())
+    .await;
+    *app.processing.lock().unwrap() = false;
+    result
 }
 
 #[cfg(test)]
