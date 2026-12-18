@@ -59,7 +59,11 @@ fn replay_controls(cx: &mut TestAppContext) {
         window.input("What changed?", cx);
         window.click("ask", cx);
         assert_eq!(view.read(cx).answer.as_ref().unwrap().0, "What changed?");
-        window.click("hide-qa", cx);
+        window.click("hints", cx);
+        assert!(view.read(cx).show_hints && !view.read(cx).asking);
+        window.click("qa", cx);
+        window.click("notes", cx);
+        assert!(view.read(cx).show_notes && !view.read(cx).asking);
         window.click("stop", cx);
         assert!(view.read(cx).stopped);
         assert_eq!(view.read(cx).list.item_count(), 8);

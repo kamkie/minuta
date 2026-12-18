@@ -221,8 +221,14 @@ impl Meeting {
                 self.answer = None;
             }
             Follow => self.list.set_follow_mode(FollowMode::Tail),
-            Hints => self.show_hints = !self.show_hints,
-            Notes => self.show_notes = !self.show_notes,
+            Hints => {
+                self.show_hints = self.asking || !self.show_hints;
+                self.asking = false;
+            }
+            Notes => {
+                self.show_notes = self.asking || !self.show_notes;
+                self.asking = false;
+            }
             Collapse => self.collapsed = !self.collapsed,
             Refresh => {
                 self.refreshed = Some(self.tick);
@@ -818,8 +824,18 @@ impl Meeting {
                 Action::Question,
                 self.asking,
             ),
-            ("hints", Glyph::Lightbulb, Action::Hints, self.show_hints),
-            ("notes", Glyph::ListChecks, Action::Notes, self.show_notes),
+            (
+                "hints",
+                Glyph::Lightbulb,
+                Action::Hints,
+                self.show_hints && !self.asking,
+            ),
+            (
+                "notes",
+                Glyph::ListChecks,
+                Action::Notes,
+                self.show_notes && !self.asking,
+            ),
         ] {
             tools = tools.child(
                 self.button(id, a, cx)
