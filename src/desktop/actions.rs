@@ -321,8 +321,13 @@ impl Desktop {
                             hint_key(answer).as_str(),
                             "yes" | "tak" | "ok" | "no" | "nie"
                         )
-                    }) && words.split_whitespace().count() <= 4
-                        && !words.ends_with('.');
+                    }) && (1..=4).contains(&words.split_whitespace().count())
+                        && (!words.ends_with('.')
+                            || matches!(
+                                hint_key(words).split_whitespace().next(),
+                                Some("o" | "na" | "at" | "by" | "on")
+                            )
+                            || words.contains(|c: char| c.is_ascii_digit()));
                     self.session.interrupted = mic;
                     self.session.urgent =
                         !mic && !words.trim().is_empty() && (direct(words) || follow_up);

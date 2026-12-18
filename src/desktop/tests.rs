@@ -1136,6 +1136,28 @@ fn speaker_settings_explain_the_recording_lock(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn short_time_followup_survives_asr_punctuation(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            for phrase in ["O szesnastej?", "O, szesnastej.", "At 16:00."] {
+                v.captions("[00:02] Ja · Tak,".into(), cx);
+                assert!(!v.session.urgent);
+                v.captions(format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}"), cx);
+                assert!(v.session.urgent, "{phrase}");
+                v.captions(
+                    format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}\n[00:06] Ja · {phrase}"),
+                    cx,
+                );
+                assert!(!v.session.urgent);
+            }
+        })
+    });
+}
+
 // Opt-in real-time replay using the same two recognition lanes and GPUI
 // publication path as recording. The input folder contains synthetic WAVs.
 #[gpui_kit::test]
