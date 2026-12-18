@@ -849,6 +849,10 @@ impl Desktop {
                         if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
                             v.session.dismissed_meter_error = None;
                         }
+                        if v.meter["preview"] != data["preview"] {
+                            let last = v.lines.len();
+                            v.list.remeasure_items(last..last + 1);
+                        }
                         v.meter = data;
                         if v.session.urgent {
                             v.automate(Duration::ZERO, w, cx);

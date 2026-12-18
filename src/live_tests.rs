@@ -737,6 +737,39 @@ fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
 }
 
 #[test]
+fn short_kana_prefix_at_a_segment_break_keeps_the_spoken_words() {
+    let mut c = Captions {
+        languages: vec!["pl".into(), "en".into()],
+        ..Default::default()
+    };
+    let mixed = "して  inne rzeczy";
+    c.partial.insert((0, "draft".into()), mixed.into());
+    assert_eq!(c.preview(), "Ja · inne rzeczy");
+    c.partial.clear();
+    c.insert(1000, 0, mixed);
+    let rows = c.turns();
+    assert_eq!(rows[0].raw_text, mixed);
+    assert_eq!(rows[0].visible(), "inne rzeczy");
+    assert_eq!(rows[0].correction.as_ref().unwrap().heard, "して");
+    for (i, text) in [
+        "して inne rzeczy",
+        "東京  inne rzeczy",
+        "して  inne 東京",
+        "して  1 2",
+        "して  jedno",
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.insert(2000 + i as u64, 0, text);
+        assert!(c.transcript().ends_with(text));
+    }
+    c.languages.push("ja".into());
+    c.insert(3000, 0, mixed);
+    assert!(c.transcript().ends_with(mixed));
+}
+
+#[test]
 fn hint_continuity_after_early_overlap() {
     let mut c = Captions::default();
     c.insert(1000, 1, "The report is due tomorrow.");
