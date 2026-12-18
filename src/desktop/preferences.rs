@@ -1,6 +1,6 @@
 use super::actions::entries;
 use super::settings::{PROVIDERS, brand, language, language_matches, norm};
-use super::view::{column, heading, row};
+use super::view::{column, heading, left_row, row};
 use super::*;
 impl Desktop {
     pub(super) fn menu(
@@ -14,7 +14,7 @@ impl Desktop {
         let enabled = !matches!(
             choice(String::new()),
             A::Profile(_) | A::Speech(_) | A::Delay(_) | A::KeyAccount(_)
-        ) || !self.recording;
+        ) || self.idle();
         let label = options
             .iter()
             .find(|(k, _)| *k == current)
@@ -32,7 +32,7 @@ impl Desktop {
         column().flex_shrink_0().child(
             gpui_kit::component::popover::Popover::new(format!("options-{key}"))
                 .trigger(trigger)
-                .open(self.ui.menu == key)
+                .open(enabled && self.ui.menu == key)
                 .on_open_change(cx.listener(move |v, open, _, cx| {
                     if *open && enabled {
                         v.ui.menu = key.clone();
@@ -44,6 +44,8 @@ impl Desktop {
                 .content(move |_, _, _| {
                     column()
                         .id("options")
+                        .min_w(px(210.))
+                        .max_w(px(420.))
                         .max_h(px(320.))
                         .children(options.iter().map(|(action, label, selected)| {
                             let action = action.clone();
@@ -51,9 +53,11 @@ impl Desktop {
                             Button::new(format!("{action:?}"))
                                 .small()
                                 .ghost()
+                                .selected(*selected)
                                 .toggled(*selected)
-                                .label(label.clone())
-                                .justify_start()
+                                .accessibility_label(label.clone())
+                                .w_full()
+                                .child(left_row().child(div().truncate().child(label.clone())))
                                 .on_click(move |_, w, cx| {
                                     let _ = view.update(cx, |v, cx| {
                                         v.ui.menu.clear();
@@ -161,7 +165,7 @@ impl Desktop {
                     row()
                         .gap_1p5()
                         .child(
-                            self.control(A::SaveKey(key), t("Save"), true, !self.recording, cx)
+                            self.control(A::SaveKey(key), t("Save"), true, self.idle(), cx)
                                 .child(t("Save")),
                         )
                         .when(status == "Windows", |r| {
@@ -170,7 +174,7 @@ impl Desktop {
                                     A::RemoveKey(key),
                                     t("Remove"),
                                     false,
-                                    !self.recording,
+                                    self.idle(),
                                     cx,
                                 )
                                 .child(t("Remove")),
@@ -253,7 +257,7 @@ impl Desktop {
                 last = Some(name);
             }
             let choose = if browse {
-                kind == "speech" && !self.recording && !self.working()
+                kind == "speech" && self.idle()
             } else {
                 kind == "analysis"
             };
@@ -287,15 +291,14 @@ impl Desktop {
                     cx,
                 )
                 .h(px(54.))
-                .justify_start()
-                .child(self.captioned(
+                .child(left_row().child(self.captioned(
                     if group == 0 {
                         format!("✓ {id}")
                     } else {
                         id.to_owned()
                     },
                     subtitle,
-                )),
+                ))),
             );
         }
         if self.prefs.account.is_empty() {
@@ -393,7 +396,7 @@ impl Desktop {
        .child(self.small(t("Open the transcript in Teams to match names to speech.")))
        .child(self.check(A::Toggle(Flag::Voices),t("Local speaker detection · pyannote").into(),p.voices&&self.accounts["voices"]==true,!self.recording&&self.accounts["voices"]==true,cx))
        .child(self.small(t(if self.accounts["voices"]==true{"Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."}else{"Run pyannote.ps1 to install speaker detection, then restart Minuta."})))
-       .child(self.check(A::Pair,t("One-on-one").into(),self.ui.pair,!self.recording,cx));
+       .child(self.check(A::Pair,t("One-on-one").into(),self.ui.pair,self.idle(),cx));
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));
         }
@@ -499,8 +502,8 @@ impl Desktop {
                 if !query.trim().is_empty() {
                     for (id, _, _) in language_matches(&query) {
                         d = d.child(
-                            self.button(A::LanguageAdd(id), format!("{} · {id}", language(id)), cx)
-                                .justify_start(),
+                            self.control(A::LanguageAdd(id), language(id), false, true, cx)
+                                .child(left_row().child(format!("{} · {id}", language(id)))),
                         );
                     }
                 }
@@ -572,14 +575,10 @@ impl Desktop {
             d = d.child(
                 self.control(A::Prompt(id), t(label), open, true, cx)
                     .h(px(58.))
-                    .justify_start()
-                    .child(if open { "⌄" } else { "›" })
                     .child(
-                        column()
-                            .flex_1()
-                            .gap_1()
-                            .child(t(label))
-                            .child(self.small(model).truncate()),
+                        left_row()
+                            .child(if open { "⌄" } else { "›" })
+                            .child(self.captioned(t(label), model)),
                     ),
             );
             if open {

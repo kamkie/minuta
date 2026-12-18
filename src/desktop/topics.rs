@@ -1,5 +1,5 @@
 use super::settings::norm;
-use super::view::{clock, column, heading, row};
+use super::view::{clock, column, heading, left_row, row};
 use super::*;
 impl Desktop {
     pub(super) fn topics_view(&self, cx: &Context<Self>) -> Div {
@@ -91,9 +91,11 @@ impl Desktop {
                     .h_auto()
                     .py_1p5()
                     .flex_1()
-                    .justify_start()
-                    .child(if selected { "⌄" } else { "›" })
-                    .child(div().flex_1().child(item.title.clone()));
+                    .child(
+                        left_row()
+                            .child(if selected { "⌄" } else { "›" })
+                            .child(div().flex_1().child(item.title.clone())),
+                    );
                 let mut bar = row().gap_0p5().child(header);
                 if group == 0 {
                     for (key, label, glyph) in [("cover", "Covered", "✓"), ("later", "Later", "◷")]

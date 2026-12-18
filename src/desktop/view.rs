@@ -3,6 +3,9 @@ use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
+pub(super) fn left_row() -> Div {
+    row().w_full().min_w_0().justify_start().gap_2()
+}
 pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
@@ -10,7 +13,7 @@ pub(super) fn column() -> Div {
 pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
     svg()
         .data(&resources::icon_svg(&id.path()))
-        .text_color(cx.theme().primary)
+        .text_color(cx.theme().muted_foreground)
         .size(px(size))
         .flex_shrink_0()
 }
@@ -80,10 +83,22 @@ impl Desktop {
         enabled: bool,
         cx: &Context<Self>,
     ) -> Button {
+        self.control_in("", id, title, active, enabled, cx)
+    }
+    pub(super) fn control_in(
+        &self,
+        scope: &str,
+        id: A,
+        title: impl Into<String>,
+        active: bool,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Button {
         let label = title.into();
-        Button::new(format!("{id:?}"))
+        Button::new(format!("{scope}{id:?}"))
             .ghost()
             .small()
+            .selected(active)
             .toggled(active)
             .accessibility_label(label.clone())
             .tooltip(label)
@@ -103,14 +118,15 @@ impl Desktop {
             .label(label)
     }
     pub(super) fn toggle(&self, id: Flag, label: &str, on: bool, cx: &Context<Self>) -> Switch {
-        let locked = matches!(
-            id,
-            Flag::Voices | Flag::Teams | Flag::Adaptive | Flag::Analysis | Flag::AutoRepair
-        );
+        let enabled = match id {
+            Flag::Analysis | Flag::AutoRepair => self.idle(),
+            Flag::Voices | Flag::Teams | Flag::Adaptive => !self.recording,
+            _ => true,
+        };
         Switch::new(format!("{id:?}"))
             .label(label.to_owned())
             .checked(on)
-            .disabled(locked && self.recording)
+            .disabled(!enabled)
             .on_change(cx.listener(move |v, _, w, cx| v.click(A::Toggle(id), w, cx)))
     }
     pub(super) fn check(
@@ -166,7 +182,7 @@ impl Desktop {
     }
     fn library(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
-        let idle = !self.recording && !self.working();
+        let idle = self.idle();
         let mut list = column().id("list").flex_1();
         if self.history.is_empty() {
             list = list.child(
@@ -179,7 +195,8 @@ impl Desktop {
         }
         for m in &self.history {
             list = list.child(
-                self.control(
+                self.control_in(
+                    "library/",
                     A::Open(m.id.clone()),
                     m.title.clone(),
                     self.id.as_ref() == Some(&m.id),
@@ -187,8 +204,7 @@ impl Desktop {
                     cx,
                 )
                 .h(px(60.))
-                .justify_start()
-                .child(self.captioned(m.title.clone(), stamp(&m.id))),
+                .child(left_row().child(self.captioned(m.title.clone(), stamp(&m.id)))),
             );
         }
         let mut d = column()
@@ -278,7 +294,8 @@ impl Desktop {
                 label.into()
             };
             d = d.child(
-                self.control(
+                self.control_in(
+                    "library/",
                     id,
                     label,
                     update && self.update["available"].is_string(),
@@ -286,12 +303,10 @@ impl Desktop {
                     cx,
                 )
                 .h(px(39.))
-                .justify_start()
                 .when(all, |d| {
                     d.mt_1().border_t_1().border_color(c.border).rounded_none()
                 })
-                .child(icon(glyph, 17., cx))
-                .child(title),
+                .child(left_row().child(icon(glyph, 17., cx)).child(title)),
             );
         }
         d
@@ -348,7 +363,7 @@ impl Desktop {
                 _ => self.ui.visible(page),
             };
             rail = rail.child(
-                self.control(key, t(label), active, true, cx)
+                self.control_in("rail/", key, t(label), active, true, cx)
                     .size(px(36.))
                     .p_0()
                     .child(icon(name, 20., cx).text_color(if active {
@@ -371,7 +386,9 @@ impl Desktop {
             .child(
                 self.control(A::Sidebar, t("Meeting list"), visible, true, cx)
                     .px_1p5()
-                    .child(icon(Glyph::PanelLeft, 17., cx)),
+                    .child(
+                        icon(Glyph::PanelLeft, 17., cx).when(visible, |i| i.text_color(c.primary)),
+                    ),
             );
         let title = if self.recording {
             self.meeting_heading(cx)
@@ -441,14 +458,14 @@ impl Desktop {
                 continue;
             }
             let show = if self.recording {
-                width > 700. || (width > 550. && glyph != Glyph::Activity)
+                width > 830. || (width > 620. && glyph != Glyph::Activity)
             } else {
                 width > 440.
             };
             bar = bar.child(
-                self.control(id, t(title), on, self.busy.is_none(), cx)
+                self.control_in("toolbar/", id, t(title), on, self.busy.is_none(), cx)
                     .px(px(if small { 5. } else { 9. }))
-                    .child(icon(glyph, 17., cx))
+                    .child(icon(glyph, 17., cx).when(on, |icon| icon.text_color(c.primary)))
                     .when(show, |d| d.child(t(title)))
                     .when(glyph == Glyph::Mic && width > 550., |d| {
                         d.child(
@@ -479,17 +496,11 @@ impl Desktop {
             ),
         ] {
             themes = themes.child(
-                self.control(id, t(name), false, true, cx)
+                self.control(id, t(name), active, true, cx)
                     .size(px(25.))
                     .p_0()
-                    .rounded(px(7.))
-                    .text_color(c.muted_foreground)
-                    .when(active, |d| {
-                        d.bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
-                    })
                     .child(icon(glyph, 16., cx).text_color(if active {
-                        cx.theme().primary_foreground
+                        c.primary
                     } else {
                         c.muted_foreground
                     })),
@@ -573,9 +584,7 @@ impl Desktop {
                                 Split::Live => a / (a + b).max(1.),
                             },
                         );
-                        if let Err(e) = v.persist(cx) {
-                            v.message = e;
-                        }
+                        // Save layout preferences with the other settings in can_close.
                         cx.notify();
                     }
                 }),
@@ -769,18 +778,28 @@ impl Desktop {
         ] {
             let label = panels::name(page);
             quick = quick.child(
-                self.control(A::Panel(page), label, self.ui.visible(page), true, cx)
-                    .justify_start()
-                    .px_1()
-                    .h(px(72.))
-                    .gap_4()
-                    .rounded_none()
-                    .when(page != Page::Audio, |d| {
-                        d.border_t_1().border_color(c.border)
-                    })
-                    .child(icon(glyph, 20., cx))
-                    .child(self.captioned(label, detail))
-                    .child("›"),
+                self.control_in(
+                    "home/",
+                    A::Panel(page),
+                    label,
+                    self.ui.visible(page),
+                    true,
+                    cx,
+                )
+                .px_1()
+                .h(px(72.))
+                .gap_4()
+                .rounded_none()
+                .when(page != Page::Audio, |d| {
+                    d.border_t_1().border_color(c.border)
+                })
+                .child(
+                    left_row()
+                        .gap_4()
+                        .child(icon(glyph, 20., cx))
+                        .child(self.captioned(label, detail))
+                        .child("›"),
+                ),
             );
         }
         let mut notice = if local {
@@ -858,10 +877,17 @@ impl Desktop {
             )
             .child(quick)
             .child(
-                self.button(A::Panel(Page::Topics), t("Meeting goal and topics ›"), cx)
-                    .justify_start()
-                    .p_0()
-                    .mt_1(),
+                self.control_in(
+                    "home/",
+                    A::Panel(Page::Topics),
+                    t("Meeting goal and topics ›"),
+                    self.ui.visible(Page::Topics),
+                    true,
+                    cx,
+                )
+                .child(left_row().child(t("Meeting goal and topics ›")))
+                .p_0()
+                .mt_1(),
             )
             .child(self.small(notice).mt_2p5());
         if let Some(reason) = self.needs(cx) {
@@ -870,7 +896,12 @@ impl Desktop {
             } else {
                 A::Settings
             };
-            d = d.child(self.button(key, reason, cx).primary().mt_2p5());
+            d = d.child(
+                self.control_in("home/", key, reason.clone(), false, true, cx)
+                    .primary()
+                    .label(reason)
+                    .mt_2p5(),
+            );
         }
         d
     }

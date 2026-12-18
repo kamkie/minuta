@@ -102,7 +102,7 @@ impl Desktop {
     pub(super) fn costs(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap_2().flex_shrink_0();
         let c = cx.theme().colors;
-        if self.ui.bill {
+        if self.ui.bill && self.meter["costs"].is_object() {
             let data = &self.meter["costs"];
             d = d.child(heading(
                 format!(

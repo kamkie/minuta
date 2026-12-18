@@ -160,10 +160,23 @@ fn speaker_input(name: &str) -> &str {
     crate::i18n::current().speaker(name.trim_end_matches(" (?)"))
 }
 
-// A longer decode often replaces the previous sentence-ending punctuation.
+// A revision may keep a suggestion relevant without having been analyzed yet.
 fn extension(old: &str, new: &str) -> bool {
-    let prefix = old.trim_end_matches(['.', ',', '?', '!', '…']);
-    !prefix.is_empty() && new.len() > old.len() && new.starts_with(prefix)
+    if old.is_empty() {
+        return false;
+    }
+    new.starts_with(old) || crate::whisper::extends(old, new) || hint_key(old) == hint_key(new)
+}
+
+fn speech(line: &str) -> (&str, bool, &str) {
+    let (time, speaker, words) = split_line(line);
+    (time, speaker == "Ja", words)
+}
+
+pub(super) fn same_speech(old: &str, current: &[String]) -> bool {
+    old.lines()
+        .map(speech)
+        .eq(current.iter().map(|line| speech(line)))
 }
 
 // The audio streams complete independently. Match old utterances in order,
@@ -174,11 +187,11 @@ pub(super) fn turn_positions<'a>(
 ) -> Option<Vec<usize>> {
     let mut available = current.iter().enumerate();
     old.map(|line| {
-        let (time, speaker, text) = split_line(line);
+        let (time, mic, text) = speech(line);
         available.find_map(|(i, candidate)| {
-            let (t, s, words) = split_line(candidate);
+            let (t, is_mic, words) = speech(candidate);
             (time == t
-                && (speaker == "Ja") == (s == "Ja")
+                && mic == is_mic
                 && (text == words || !time.is_empty() && extension(text, words)))
             .then_some(i)
         })
@@ -225,13 +238,14 @@ impl Desktop {
         if self.transcript == text {
             return;
         }
-        if self.recording {
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let relabeled = self.lines.len() == lines.len() && same_speech(&self.transcript, &lines);
+        if self.recording && !relabeled {
             let ms = self.ms();
             for key in ["summary", "hint", "memory"] {
                 self.session.waiting.entry(key).or_insert(ms);
             }
         }
-        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let same = lines
             .iter()
             .zip(self.lines.iter())
@@ -240,31 +254,29 @@ impl Desktop {
         if !self.topics.topics.is_empty() || self.topics.memory["reviews"].is_array() {
             conversation::reconcile(&mut self.topics, &text);
         }
+        let mut previous = self.lines[same..].iter();
         if self.recording
-            && lines.len() > self.lines.len()
-            && lines
-                .last()
-                .is_some_and(|s| s.ends_with(['?', '？']) && !s.contains("] Ja · "))
+            && !relabeled
+            && lines[same..].iter().any(|line| {
+                let (time, mic, words) = speech(line);
+                !mic && words.ends_with(['?', '？'])
+                    && !previous.any(|line| speech(line) == (time, mic, words))
+            })
         {
             self.session.urgent = true;
         }
         if same < self.lines.len() && self.id.is_some() {
             let positions = turn_positions(self.lines.iter().map(String::as_str), &lines);
             if let Some(mapping) = &positions {
-                assistant::advance_cursor(
-                    &mut self.topics.memory,
-                    &self.transcript,
-                    &lines,
-                    mapping,
-                );
                 for item in &mut self.session.addressed {
                     item.remap(mapping, &lines);
                 }
             } else {
                 self.session.addressed.clear();
             }
-            if positions.is_some() && self.lines.len() == lines.len() {
+            if relabeled {
                 for anchor in [
+                    &mut self.session.initial_text,
                     &mut self.last_analysis,
                     &mut self.session.hinted,
                     &mut self.session.last_summary,
@@ -511,12 +523,18 @@ impl Desktop {
     }
     pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
+        let revision = self.session.document_revision;
         self.busy = Some(tr("Reading…", "Wczytywanie…"));
         self.task(
             w,
             cx,
             |b| async move { crate::open_meeting(&b, id) },
-            |v, r, _, cx| {
+            move |v, r, w, cx| {
+                // A question or live summary may have finished writing during Stop.
+                if v.session.document_revision != revision {
+                    v.reload(w, cx);
+                    return;
+                }
                 v.busy = None;
                 if let Ok(saved) = r {
                     v.questions = saved.questions;
@@ -965,7 +983,7 @@ impl Desktop {
         cx.notify();
     }
     fn command(&mut self, action: A, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let idle = !self.recording && !self.working();
+        let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
         match action {
             A::Sidebar => {
@@ -1063,7 +1081,7 @@ impl Desktop {
                     self.session.undo_topic = Some((index, previous, false));
                 }
             }
-            A::Edit(index) if !self.working() => {
+            A::Edit(index) if self.busy.is_none() => {
                 let Some(line) = self.lines.get(index) else {
                     return Ok(());
                 };

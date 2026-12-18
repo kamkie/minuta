@@ -134,14 +134,14 @@ fn unreadable_settings_survive_default_save() {
 }
 
 const ID: &str = "20250102030405006";
-struct Fixture {
+pub(super) struct Fixture {
     _temp: tempfile::TempDir,
     rt: tokio::runtime::Runtime,
     handle: gpui_kit::AnyWindowHandle,
     entity: gpui_kit::Entity<Desktop>,
 }
 impl Fixture {
-    fn new(cx: &mut TestAppContext, open: bool) -> Self {
+    pub(super) fn new(cx: &mut TestAppContext, open: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         // GPUI's deterministic scheduler must also receive Tokio wakeups on this thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -200,7 +200,7 @@ impl Fixture {
         }
         panic!("desktop worker did not finish")
     }
-    fn run(
+    pub(super) fn run(
         &self,
         cx: &mut TestAppContext,
         test: impl FnOnce(&gpui_kit::Entity<Desktop>, &mut gpui_kit::Window, &mut gpui_kit::App),
@@ -216,7 +216,7 @@ impl Fixture {
 fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {
-        w.within("toolbar").click("Panel(Audio)", cx);
+        w.within("toolbar").click("toolbar/Panel(Audio)", cx);
         assert!(entity.read(cx).ui.visible(Page::Audio));
         let original = entity.read(cx).prefs.ids.clone();
         w.click("Device(0)", cx);
@@ -224,7 +224,7 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
         assert_ne!(entity.read(cx).ui.devices, original);
         w.click("ApplyAudio", cx);
         assert!(!entity.read(cx).ui.docked());
-        w.within("rail").click("Panel(Language)", cx);
+        w.within("rail").click("rail/Panel(Language)", cx);
         entity.update(cx, |v, cx| v.click(A::LanguageAdd("en"), w, cx));
         assert!(
             entity
@@ -234,14 +234,14 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
                 .iter()
                 .any(|k| k == "en")
         );
-        w.within("rail").click("Panel(Prompts)", cx);
+        w.within("rail").click("rail/Panel(Prompts)", cx);
         assert_eq!(entity.read(cx).ui.panels.len(), 2);
-        w.within("rail").click("Panel(Models)", cx);
+        w.within("rail").click("rail/Panel(Models)", cx);
         assert_eq!(entity.read(cx).ui.panels, [Page::Prompts, Page::Models]);
-        w.within("toolbar").click("Settings", cx);
+        w.within("toolbar").click("toolbar/Settings", cx);
         assert!(!entity.read(cx).ui.docked());
         assert_eq!(entity.read(cx).history.len(), 1);
-        w.click("Open(\"20250102030405006\")", cx);
+        w.click("library/Open(\"20250102030405006\")", cx);
     });
     f.settle(cx);
     f.run(cx, |entity, _w, cx| {
@@ -690,13 +690,13 @@ fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
             v.prefs.metrics = false;
         });
         w.render_frame(cx);
-        w.click("HideHints", cx);
+        w.click("rail/HideHints", cx);
         assert!(entity.read(cx).ui.no_hints);
-        w.click("HideHints", cx);
+        w.click("rail/HideHints", cx);
         w.click("Fold", cx);
         assert!(entity.read(cx).ui.folded);
-        w.within("rail").click("Panel(Notes)", cx);
-        w.within("rail").click("Panel(Ask)", cx);
+        w.within("rail").click("rail/Panel(Notes)", cx);
+        w.within("rail").click("rail/Panel(Ask)", cx);
         assert!(entity.read(cx).ui.visible(Page::Notes) && entity.read(cx).ui.visible(Page::Ask));
         w.render_frame(cx);
         entity.update(cx, |v, cx| {
@@ -778,7 +778,11 @@ fn speaker_dialog_and_update_guard(cx: &mut TestAppContext) {
             v.click(A::Edit(0), w, cx);
             assert!(v.ui.modal.is_none());
             v.busy = None;
+            v.streams
+                .insert("summary", super::Reply::new(std::sync::mpsc::channel().1));
             v.click(A::Edit(0), w, cx);
+            assert_eq!(v.ui.modal, Some(Page::Speaker));
+            v.streams.clear();
             assert_eq!(v.get("speaker", cx), "Ada");
         });
         w.render_frame(cx);
@@ -956,7 +960,12 @@ fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
         assert!(entity.read(cx).ui.tool_share > 0.5);
         w.click("divider-Width", cx);
         w.press("left", cx);
-        assert!(entity.read(cx).prefs.panel_width > 0.);
+        let width = entity.read(cx).prefs.panel_width;
+        assert!(width > 0.);
+        let root = &entity.read(cx).backend.root.clone();
+        assert_eq!(Preferences::load(root).unwrap().panel_width, 0.);
+        entity.update(cx, |v, cx| assert!(v.can_close(cx)));
+        assert_eq!(Preferences::load(root).unwrap().panel_width, width);
     });
 }
 
@@ -971,6 +980,7 @@ fn language_popover_selects_without_moving_the_form(cx: &mut TestAppContext) {
         w.click("choose-LangMode(\"\")", cx);
         w.render_frame(cx);
         assert_eq!(w.find(other).bounds(), before);
+        assert_eq!(w.find("LangMode(\"auto\")").checked(), Some(true));
         w.click("LangMode(\"suggest\")", cx);
         assert_eq!(entity.read(cx).prefs.lang_mode, "suggest");
         assert!(entity.read(cx).ui.menu.is_empty());
@@ -998,5 +1008,123 @@ fn quality_uses_edited_teams_text(cx: &mut TestAppContext) {
     f.run(cx, |entity, _, cx| {
         let v = entity.read(cx);
         assert!(v.transcript.contains("Ada · Corrected"), "{}", v.message);
+    });
+}
+
+#[gpui_kit::test]
+fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.captions("[00:02] Rozmówcy · We can ship.".into(), cx);
+            v.recording = true;
+            v.begin_session();
+            v.meter["ms"] = serde_json::json!(400000);
+            v.captions("[00:02] Ada · We can ship.".into(), cx);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(v.streams.is_empty());
+            assert_eq!(v.session.initial_text, v.transcript);
+            v.hints.push(sample_hint("Confirm the date"));
+            v.session.addressed = super::assistant::addressed_hints(
+                &serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"ship"}]}),
+                &[(0, "Confirm the date".into(), String::new())],
+                &v.transcript,
+                0..1,
+            );
+            v.captions(
+                "[00:02] Ada · We CAN, ship. Actually, should we wait?".into(),
+                cx,
+            );
+            assert!(v.session.urgent && !v.hints[0].hidden);
+            assert_eq!(v.session.addressed.len(), 1);
+            assert_ne!(v.last_analysis, v.transcript);
+            assert_ne!(v.session.hinted, v.transcript);
+            assert_ne!(v.session.last_summary, v.transcript);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(v.streams.contains_key("memory") && v.streams.contains_key("summary"));
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
+    let stopped = Fixture::new(cx, true);
+    stopped.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.begin_session();
+            v.session.finishing = true;
+            v.captions("[00:02] Ja · Test the changes".into(), cx);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(v.streams.contains_key("memory"));
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,w,cx|entity.update(cx,|v,cx|{
+        v.reload(w,cx);
+        // Complete the disk read but hold the GPUI callback until the answer arrives.
+        f.rt.block_on(tokio::task::yield_now());
+        let answer=serde_json::from_value(serde_json::json!({
+            "at":"2026-01-02","model":"test","question":"When?","answer":"Friday","image":false,"after":false
+        })).unwrap();
+        crate::store::save_questions(&v.backend.root.join(ID),&[answer]).unwrap();
+        v.session.document_revision+=1;
+    }));
+    f.settle(cx);
+    f.run(cx, |entity, _, cx| {
+        let v = entity.read(cx);
+        assert_eq!(v.questions[0].answer.as_deref(), Some("Friday"));
+        assert!(v.busy.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn docked_bill_falls_back_to_global_spending(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.ui.show(Page::Costs);
+            v.ui.bill = true;
+            v.meter["costs"] = serde_json::json!({"audio_usd":0.0});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("Prices").is_empty());
+        entity.update(cx, |v, cx| {
+            v.meter["costs"] = serde_json::Value::Null;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("Prices").len(), 1);
+        entity.update(cx, |v, cx| v.click(A::New, w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find_all("Prices").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.ui.show(Page::Models);
+            v.busy = Some("Loading");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("rail/Panel(Models)").checked(), Some(true));
+        assert_eq!(w.find("home/Panel(Models)").checked(), Some(true));
+        assert_eq!(w.find("choose-Profile(\"\")").disabled(), Some(true));
+        assert_eq!(w.find("Analysis").disabled(), Some(true));
+        entity.update(cx, |v, cx| {
+            v.busy = None;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_ne!(w.find("choose-Profile(\"\")").disabled(), Some(true));
+        assert_ne!(w.find("Analysis").disabled(), Some(true));
     });
 }

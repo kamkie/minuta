@@ -294,7 +294,7 @@ impl Block {
 
 // A longer decode can drop a phrase, especially with repeated answers.
 // Keep the previous row and retry only the new audio if the revision regresses.
-fn extends(previous: &str, next: &str) -> bool {
+pub(crate) fn extends(previous: &str, next: &str) -> bool {
     let words = |s: &str| {
         s.split_whitespace()
             .map(|w| {

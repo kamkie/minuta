@@ -64,6 +64,7 @@ pub(super) struct MeetingSession {
     pub dismissed_meter_error: Option<String>,
     pub failed_questions: Vec<QuestionDraft>,
     pub questions_error: Option<String>,
+    pub document_revision: u64,
     pub elapsed: BTreeMap<&'static str, u64>,
     pub last_summary: String,
     pub hinted: String,
@@ -344,7 +345,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let idle = !self.recording && !self.working();
+        let idle = self.idle();
         match action {
             A::Settings => {
                 let visible = self

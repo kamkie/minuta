@@ -215,9 +215,10 @@ impl Desktop {
                 .child(div().flex_1())
                 .child(
                     self.control(A::Ask, t("Ask"), false, self.can_ask(), cx)
-                        .bg(cx.theme().primary)
-                        .text_color(cx.theme().primary_foreground)
-                        .child(t("Ask")),
+                        .primary()
+                        .with_size(gpui_kit::component::Size::Medium)
+                        .px_3()
+                        .label(t("Ask")),
                 ),
         )
     }

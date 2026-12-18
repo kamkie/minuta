@@ -473,7 +473,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let idle = !self.recording && !self.working();
+        let idle = self.idle();
         match action {
             A::Profile(arg) if idle => self.set_profile(&arg, w, cx)?,
             A::KeyAccount(arg) if idle => {
