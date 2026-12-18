@@ -620,6 +620,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 .map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
+        let idle_hint = w.find("hints-timer").label().unwrap().to_owned();
         for (mode, timer, seconds) in [
             ("hint", "hints-timer", 1),
             ("memory", "hints-timer", 12),
@@ -634,7 +635,11 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 cx.notify();
             });
             w.render_frame(cx);
-            let label = format!("{seconds} s");
+            let label = if mode == "memory" {
+                idle_hint.clone()
+            } else {
+                format!("{seconds} s")
+            };
             assert_eq!(w.find(timer).label(), Some(label.as_str()));
             assert_eq!(layout(w), idle);
         }

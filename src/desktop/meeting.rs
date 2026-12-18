@@ -349,10 +349,7 @@ impl Desktop {
         d
     }
     fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
-        let operation = self
-            .streams
-            .get(mode)
-            .or_else(|| self.streams.get("memory").filter(|_| mode == "hint"));
+        let operation = self.streams.get(mode);
         let running = operation.is_some();
         // Wrap header actions around the whole group. Keep its slots even between updates.
         let mut d = row()

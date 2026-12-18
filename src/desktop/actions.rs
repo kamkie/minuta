@@ -306,7 +306,7 @@ impl Desktop {
                 self.session.hinted = text.clone();
                 self.session.interrupted = true;
                 if let Some(run) = &mut self.session.hint_run {
-                    run.superseded = true;
+                    run.skip_reply = true;
                 }
             } else if let Some((line, row)) = lines.last().zip(rows.last()) {
                 let (_, mic, words) = speech(line);
@@ -331,8 +331,12 @@ impl Desktop {
                     self.session.interrupted = mic;
                     self.session.urgent =
                         !mic && !words.trim().is_empty() && (direct(words) || follow_up);
-                    if let Some(run) = &mut self.session.hint_run {
-                        run.superseded = true;
+                    if (mic || self.session.urgent)
+                        && let Some(run) = &mut self.session.hint_run
+                    {
+                        // A new question or answer can make a proposed reply stale.
+                        // Follow-ups still go through the current topic and echo checks.
+                        run.skip_reply = true;
                     }
                     self.session.hint_due =
                         (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
@@ -341,6 +345,9 @@ impl Desktop {
                     }
                 }
             }
+        }
+        if let Some(run) = &mut self.session.hint_run {
+            run.echoes.extend(hints::spoken(&text));
         }
         conversation::reconcile_turns(&mut self.topics, &text, &rows);
         self.session.addressed.retain(|a| a.valid(&rows));

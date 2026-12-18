@@ -54,6 +54,10 @@ pub(super) fn t(key: &str) -> &str {
         "The speaker is still talking. Select “Get hint” to use the live caption." => {
             "Wypowiedź nadal trwa. Wybierz „Podpowiedz”, aby użyć bieżących napisów."
         }
+        "No suggestion from the model this time." => {
+            "Tym razem model nie zaproponował podpowiedzi."
+        }
+        "No new hint matched the conversation." => "Żadna nowa podpowiedź nie pasowała do rozmowy.",
         "Nothing to add right now." => "Na razie nie ma nic do dodania.",
         "Could not read hints." => "Nie udało się odczytać podpowiedzi.",
         "Search provider models" => "Szukaj wśród modeli dostawców",

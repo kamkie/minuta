@@ -42,11 +42,11 @@ impl HintTiming {
     pub fn complete(&mut self) {
         self.completed_ms = Some(self.now());
     }
-    pub fn record(&self, root: &Path, id: &str) {
+    pub fn record(&self, root: &Path, id: &str, requested: bool, outcome: &'static str) {
         if let Ok(dir) = store::folder(root, id) {
             let _ = queue(
                 &dir,
-                json!({"kind":"hint_lifecycle","request_id":self.request_id,
+                json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,
                 "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
                 "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms}),
             );

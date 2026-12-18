@@ -14,10 +14,11 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub priority: String,
     pub invited: bool,
-    pub superseded: bool,
+    pub checks_only: bool,
+    pub requested: bool,
     pub skip_reply: bool,
     pub reword: bool,
-    pub echoes: Vec<String>,
+    pub echoes: HashSet<String>,
     pub goal: String,
 }
 fn wording(text: &str) -> String {
@@ -38,7 +39,7 @@ fn wording(text: &str) -> String {
     }
     key
 }
-pub(super) fn spoken(text: &str) -> Vec<String> {
+pub(super) fn spoken(text: &str) -> HashSet<String> {
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(6000))..];
     tail.lines()
         .flat_map(|l| {
@@ -130,7 +131,7 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
-            if self.superseded || (self.skip_reply && h.kind == "reply") {
+            if self.checks_only || (self.skip_reply && h.kind == "reply") {
                 continue;
             }
             let target = self.target(item, &h);
@@ -271,8 +272,24 @@ impl HintRun {
             }
         }
     }
-    pub fn publish(&mut self, raw: &str, state: &mut MeetingTopics, live: &mut Vec<Hint>, ms: u64) {
-        let selected = self.ranked(&records(raw), state, live, false);
+    pub fn publish(
+        &mut self,
+        raw: &str,
+        state: &mut MeetingTopics,
+        live: &mut Vec<Hint>,
+        ms: u64,
+    ) -> &'static str {
+        let items = records(raw);
+        let selected = self.ranked(&items, state, live, false);
+        let outcome = if !selected.is_empty() || self.timing.first_visible_ms.is_some() {
+            "shown"
+        } else if self.checks_only {
+            "checks_only"
+        } else if items.iter().any(|v| v["kind"].is_string()) {
+            "filtered"
+        } else {
+            "silent"
+        };
         self.discard(live);
         if !selected.is_empty() {
             self.timing.visible();
@@ -302,6 +319,7 @@ impl HintRun {
                 live.push(h);
             }
         }
+        outcome
     }
 }
 #[cfg(test)]

@@ -325,6 +325,9 @@ impl Desktop {
         if self.streams.contains_key("hint") {
             return tr("Preparing a hint…", "Przygotowuję podpowiedź…");
         }
+        if let Some(reason) = self.session.hint_notice {
+            return t(reason);
+        }
         if !self.prefs.listen
             && self.ms().saturating_sub(self.session.preview_ms) >= 7000
             && self.meter["preview"]
@@ -452,13 +455,15 @@ impl Desktop {
             let mut topics = self.topics.clone();
             let ms = self.ms();
             for (raw, mut run) in std::mem::take(&mut self.session.held_hints) {
-                if run.goal == self.get("goal", cx) && self.recording && self.busy.is_none() {
-                    run.echoes.extend(hints::spoken(&self.transcript));
-                    run.publish(&raw, &mut topics, &mut self.hints, ms);
-                } else {
-                    run.discard(&mut self.hints);
-                }
-                self.log_hint(&run);
+                let outcome =
+                    if run.goal == self.get("goal", cx) && self.recording && self.busy.is_none() {
+                        run.echoes.extend(hints::spoken(&self.transcript));
+                        run.publish(&raw, &mut topics, &mut self.hints, ms)
+                    } else {
+                        run.discard(&mut self.hints);
+                        "stale"
+                    };
+                self.log_hint(&run, outcome);
             }
             if let Err(e) = self.commit_topics(topics, cx) {
                 self.message = e;
@@ -564,7 +569,10 @@ impl Desktop {
                         ms.saturating_sub(self.last_hint) >= every("hint_seconds", 15)
                             && (self.session.hinted != self.transcript || self.has_reviews())
                     },
-                    |at| ms >= at && preview.is_empty(),
+                    |at| {
+                        ms >= at
+                            && (preview.is_empty() || self.prefs.listen && remote_preview(preview))
+                    },
                 );
             let changed = !self.transcript.is_empty() && self.last_analysis != self.transcript;
             if self.prefs.auto_notes
@@ -945,8 +953,9 @@ impl Desktop {
         if self.prefs.use_qa
             && let Some(q) = self.questions.iter().rev().find(|q| q.answer.is_some())
         {
-            echoes.push(hint_key(&q.question));
+            echoes.insert(hint_key(&q.question));
         }
+        self.session.hint_notice = None;
         self.session.hint_run = Some(hints::HintRun {
             prior,
             priority: priority.clone(),
@@ -959,7 +968,8 @@ impl Desktop {
                             speaker == "Ja" && actions::direct(words)
                         })
                 }),
-            superseded: user_last && !requested && interim.is_empty(),
+            checks_only: user_last && !requested && interim.is_empty(),
+            requested: requested || !priority.is_empty(),
             reword,
             echoes,
             goal: self.get("goal", cx),
@@ -1142,9 +1152,17 @@ impl Desktop {
         self.generation == sent.tag.meeting_generation
             && self.session.active.get(sent.mode) == Some(&sent.tag)
     }
-    fn log_hint(&self, run: &hints::HintRun) {
+    fn log_hint(&mut self, run: &hints::HintRun, outcome: &'static str) {
+        if run.requested {
+            self.session.hint_notice = match outcome {
+                "silent" => Some("No suggestion from the model this time."),
+                "filtered" => Some("No new hint matched the conversation."),
+                _ => None,
+            };
+        }
         if let Some(id) = &self.id {
-            run.timing.record(&self.backend.root, id);
+            run.timing
+                .record(&self.backend.root, id, run.requested, outcome);
         }
     }
     fn complete(
@@ -1189,7 +1207,7 @@ impl Desktop {
         if stale {
             if let Some(run) = run {
                 run.discard(&mut self.hints);
-                self.log_hint(&run);
+                self.log_hint(&run, "stale");
             }
             if mode == "ask" {
                 self.session.active_question = None;
@@ -1200,7 +1218,7 @@ impl Desktop {
         let Ok(reply) = r else {
             if let Some(run) = run {
                 run.discard(&mut self.hints);
-                self.log_hint(&run);
+                self.log_hint(&run, "failed");
             }
             self.session.failed.push(mode);
             if mode == "ask" {
@@ -1329,7 +1347,7 @@ impl Desktop {
         let records = hints::records(&text);
         if records.is_empty() {
             run.discard(&mut self.hints);
-            self.log_hint(&run);
+            self.log_hint(&run, "invalid");
             self.missed_hint(Instant::now());
             return;
         }
@@ -1344,16 +1362,15 @@ impl Desktop {
             .flat_map(|r| r["checks"].as_array().into_iter().flatten().cloned())
             .collect::<Vec<_>>();
         conversation::verify_sent(&mut topics, &sent.before, &checks, &sent.reviews);
-        run.echoes.extend(hints::spoken(&self.transcript));
         if self.session.finishing || !self.recording || self.session.stopping {
             run.discard(&mut self.hints);
-            self.log_hint(&run);
+            self.log_hint(&run, "stopped");
         } else if self.hold_presentation() {
             self.session.held_hints.push((text, run));
         } else {
             let ms = self.ms();
-            run.publish(&text, &mut topics, &mut self.hints, ms);
-            self.log_hint(&run);
+            let outcome = run.publish(&text, &mut topics, &mut self.hints, ms);
+            self.log_hint(&run, outcome);
         }
         if let Err(e) = self.commit_topics(topics, cx) {
             self.session.failed.push(mode);
@@ -1577,6 +1594,134 @@ mod tests {
                 assert!(v.hints[0].hidden);
                 assert_eq!(v.hints[1].text, "Schedule a review");
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hint_continuity_across_remote_and_mic_commits(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.listen = true;
+                v.prefs.auto_notes = false;
+                v.meter["ms"] = json!(290143);
+                v.captions(
+                    "[00:02] Ja · Test\n[04:46] Ada · We need a decision.".into(),
+                    cx,
+                );
+                v.meter["ms"] = json!(291107);
+                v.automate(std::time::Duration::ZERO, w, cx);
+                let sent = |v: &super::Desktop| super::Sent {
+                    mode: "hint",
+                    tag: v.session.active["hint"],
+                    rows: v.turns.clone(),
+                    reviews: vec![],
+                    snapshot: v.transcript.clone(),
+                    goal: String::new(),
+                    before: v.topics.topics.clone(),
+                    active: vec![],
+                    first: 0,
+                    cursor: vec![],
+                    more: false,
+                };
+                let reply = |body: &str| {
+                    Ok(crate::AssistReply {
+                        text: body.into(),
+                        suggested_title: None,
+                    })
+                };
+                let automatic = sent(v);
+                v.meter["ms"] = json!(294825);
+                v.captions(
+                    format!(
+                        "{}\n[04:49] Ada · The review starts tomorrow.",
+                        v.transcript
+                    ),
+                    cx,
+                );
+                v.complete(
+                    automatic,
+                    reply(r#"{"kind":"suggest","text":"Set a deadline for the decision."}"#),
+                    w,
+                    cx,
+                );
+                assert!(
+                    v.hints
+                        .iter()
+                        .any(|h| !h.hidden && h.text.contains("deadline"))
+                );
+                v.meter["ms"] = json!(303388);
+                v.click(super::A::Hint, w, cx);
+                let manual = sent(v);
+                v.meter["ms"] = json!(305053);
+                v.captions(
+                    format!("{}\n[05:01] Ja · What about testing?", v.transcript),
+                    cx,
+                );
+                let suggestions = [
+                    json!({"kind":"ask","text":"Who owns the review?"}),
+                    json!({"kind":"reply","text":"Testing is done."}),
+                    json!({"kind":"ask","text":"What about testing?"}),
+                ]
+                .map(|v| v.to_string())
+                .join("\n");
+                v.complete(manual, reply(&suggestions), w, cx);
+                assert_eq!(v.hints.iter().filter(|h| !h.hidden).count(), 2);
+                assert_eq!(v.hints[1].text, "Who owns the review?");
+                assert_eq!(v.topics.memory["history"].as_array().unwrap().len(), 2);
+                for hint in &mut v.hints {
+                    hint.hidden = true;
+                }
+                v.click(super::A::Hint, w, cx);
+                let silent = sent(v);
+                v.complete(silent, reply("NOOP"), w, cx);
+                assert_eq!(
+                    v.session.hint_notice,
+                    Some("No suggestion from the model this time.")
+                );
+                v.click(super::A::Hint, w, cx);
+                let filtered = sent(v);
+                v.complete(
+                    filtered,
+                    reply(r#"{"kind":"reply","text":"What about testing?"}"#),
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    v.session.hint_notice,
+                    Some("No new hint matched the conversation.")
+                );
+                assert_eq!(v.session.hint_misses, 0);
+                crate::diagnostics::flush();
+                let log = std::fs::read_to_string(
+                    v.backend.root.join(v.id.as_ref().unwrap()).join("app.log"),
+                )
+                .unwrap();
+                let outcomes = log
+                    .lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                    .filter(|row| row["event"]["kind"] == "hint_lifecycle")
+                    .map(|row| {
+                        let event = &row["event"];
+                        (
+                            event["manual"].as_bool().unwrap(),
+                            event["outcome"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    outcomes,
+                    vec![
+                        (false, "shown".into()),
+                        (true, "shown".into()),
+                        (true, "silent".into()),
+                        (true, "filtered".into())
+                    ]
+                );
+                assert!(!log.contains("review starts") && !log.contains("testing?"));
+            });
         });
     }
 
