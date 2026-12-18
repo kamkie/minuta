@@ -22,6 +22,8 @@ The executable is `target/release/minuta-meeting.exe`. The prototype has its own
 
 ## Compare and test
 
+The repository CI builds the main Tauri app. Run the prototype checks locally from this directory.
+
 ```powershell
 cargo run --locked --release -- --freeze --size 1100 820
 cargo run --locked --release -- --long --size 760 600
