@@ -955,6 +955,8 @@ fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         w.render_frame(cx);
+        assert!(w.find("divider-Tools").bounds().size.height >= px(3.));
+        assert!(w.find("divider-Width").bounds().size.width >= px(3.));
         w.click("divider-Tools", cx);
         w.press("down", cx);
         assert!(entity.read(cx).ui.tool_share > 0.5);

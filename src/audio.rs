@@ -475,7 +475,101 @@ fn pcm16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 
+// Compare the microphone with recent playback before the speech detector can
+// open a turn on a speaker echo. Only the recognition copy is filtered.
+const BLOCK: usize = PACKET_FRAMES / 3; // 50 ms at 8 kHz
+const WINDOW: usize = 7 * BLOCK;
+const DELAY: usize = 4 * BLOCK;
+// Require a quieter mic copy (at most 40% of playback amplitude) and
+// normalized correlation on both the full window and the latest packet.
+const MAX_ECHO_POWER: f32 = 0.4 * 0.4;
+const MATCH: f32 = 0.28;
+const JITTER: usize = 10; // 1.25 ms at 8 kHz
+
+struct PlaybackEcho {
+    mic: Vec<f32>,
+    output: Vec<f32>,
+    last: [f32; 2],
+}
+
+impl PlaybackEcho {
+    fn new() -> Self {
+        Self {
+            mic: vec![0.; WINDOW],
+            output: vec![0.; WINDOW + DELAY],
+            last: [0.; 2],
+        }
+    }
+
+    fn echo(&mut self, frames: &[[f32; 2]]) -> bool {
+        self.mic.copy_within(BLOCK.., 0);
+        self.output.copy_within(BLOCK.., 0);
+        let tail = WINDOW - BLOCK;
+        self.mic[tail..].fill(0.);
+        self.output[DELAY + tail..].fill(0.);
+        // First differences reduce accidental matches between sustained vowels.
+        for (i, chunk) in frames.as_chunks::<3>().0.iter().enumerate() {
+            let sum = |ch: usize| chunk[0][ch] + chunk[1][ch] + chunk[2][ch];
+            let next = [sum(0), sum(1)];
+            self.mic[tail + i] = next[0] - self.last[0];
+            self.output[DELAY + tail + i] = next[1] - self.last[1];
+            self.last = next;
+        }
+        let current = &self.mic[tail..];
+        let energy = dot(current, current);
+        if energy == 0. || self.output[tail..].iter().all(|&s| s == 0.) {
+            return false;
+        }
+        // Find a stable acoustic delay over 350 ms. Check the current 50 ms
+        // separately so a greeting or interruption can immediately break through.
+        // For a packet loud enough to trigger recognition on its own, keep
+        // the microphone unless it is almost a direct copy of playback.
+        let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
+        let loud = mic_power > frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        let current_match: f32 = if loud { 0.9 } else { 0.13 };
+        let power = dot(&self.mic, &self.mic);
+        let mut reference = dot(&self.output[..WINDOW], &self.output[..WINDOW]);
+        for (i, playback) in self.output.windows(WINDOW).enumerate() {
+            if i > 0 {
+                reference += playback[WINDOW - 1].powi(2) - self.output[i - 1].powi(2);
+            }
+            if reference <= 0.
+                || power > MAX_ECHO_POWER * reference
+                || dot(&self.mic, playback).powi(2) < MATCH.powi(2) * power * reference
+            {
+                continue;
+            }
+            // Allow a little clock jitter around the matching delay.
+            let start = tail + i;
+            let nearby =
+                &self.output[start - JITTER..(start + BLOCK + JITTER).min(self.output.len())];
+            if nearby.windows(BLOCK).any(|samples| {
+                let level = dot(samples, samples);
+                energy <= MAX_ECHO_POWER * level
+                    && dot(current, samples).powi(2) >= current_match.powi(2) * energy * level
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    // Independent accumulators let the compiler vectorize the delay search.
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert!(a.len().is_multiple_of(8));
+    let mut lanes = [0.; 8];
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
+    }
+    lanes.iter().sum()
+}
+
 fn transmit(
+    playback: &mut PlaybackEcho,
     tx: &SyncSender<Packet>,
     enabled: [bool; 2],
     first: usize,
@@ -484,12 +578,15 @@ fn transmit(
     let mut delivered = true;
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
+        let echo = playback.echo(batch);
         for (source, active) in enabled.iter().copied().enumerate() {
             // Drain any audio captured just before a group was disabled.
             if active || batch.iter().any(|frame| frame[source] != 0.0) {
                 let mut pcm = vec![0; PACKET_FRAMES];
-                for (out, frame) in pcm.iter_mut().zip(batch) {
-                    *out = pcm16(frame[source]);
+                if source != 0 || !echo {
+                    for (out, frame) in pcm.iter_mut().zip(batch) {
+                        *out = pcm16(frame[source]);
+                    }
                 }
                 // A slow or disconnected transcriber must never stall local recording.
                 delivered &= tx.try_send(Packet { source, ms, pcm }).is_ok();
@@ -512,6 +609,7 @@ fn save(
     mix: &Shared,
     tx: SyncSender<Packet>,
 ) -> hound::Result<()> {
+    let mut playback = PlaybackEcho::new();
     let mut checkpoint = 0;
     loop {
         let (first, samples, done, enabled) = {
@@ -526,7 +624,7 @@ fn save(
         if done && samples.is_empty() {
             return wav.finalize();
         }
-        if !transmit(&tx, enabled, first, &samples) {
+        if !transmit(&mut playback, &tx, enabled, first, &samples) {
             mix.lock().unwrap().error.get_or_insert_with(|| {
                 crate::i18n::tr(
                     "Some audio was skipped in the transcript. WAV recording continues.",
@@ -642,6 +740,61 @@ mod tests {
     }
 
     #[test]
+    fn delayed_playback_does_not_open_a_mic_turn_or_erase_an_interruption() {
+        let n = PACKET_FRAMES;
+        let mut seed = 41_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 as f32) / i32::MAX as f32
+        };
+        let mut frames = vec![[0., 0.]; 20 * n];
+        for frame in &mut frames[..14 * n] {
+            frame[1] = 0.2 * noise();
+        }
+        // Open the microphone during playback. Its quiet copy is inverted
+        // and delayed by 141 ms. A local speaker cuts in, then speaks alone.
+        for i in 6 * n..frames.len() {
+            frames[i][0] = match i / n {
+                12 => 0.03 * noise() - 0.12 * frames[i - 141 * 24][1],
+                18 => 0.03 * noise(),
+                _ => -0.12 * frames[i - 141 * 24][1],
+            };
+        }
+        let mix = Arc::new(Mutex::new(routed()));
+        {
+            let mut state = mix.lock().unwrap();
+            state.previous = Duration::from_secs(1);
+            state.pending = frames.clone().into();
+            state.done = true;
+        }
+        let (tx, rx) = sync_channel(40);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+        let mut detector = crate::live::Detector::default();
+        for (i, batch) in frames.chunks_exact(n).enumerate() {
+            let mic = rx.recv().unwrap();
+            let output = rx.recv().unwrap();
+            assert_eq!(
+                (mic.source, output.source, mic.ms, output.ms),
+                (0, 1, i as u64 * 50, i as u64 * 50)
+            );
+            assert!(output.pcm.iter().zip(batch).all(|(&s, p)| s == pcm16(p[1])));
+            if matches!(i, 12 | 18) {
+                assert!(mic.pcm.iter().zip(batch).all(|(&s, p)| s == pcm16(p[0])));
+            } else if i < 12 {
+                assert!(!detector.speech(&mic.pcm, false));
+            }
+        }
+        bytes.set_position(0);
+        let wav = hound::WavReader::new(bytes).unwrap();
+        assert!(
+            wav.into_samples::<i16>()
+                .map(|s| s.unwrap())
+                .eq(frames.into_iter().flatten().map(pcm16))
+        );
+    }
+
+    #[test]
     fn live_sources_are_separate_and_time_aligned() {
         let (tx, rx) = sync_channel(4);
         let mut mix = routed();
@@ -652,13 +805,20 @@ mod tests {
         mix.add(1, &[-0.25; 2400], start + period, period);
         assert!(mix.take(start + period).is_empty());
         let data = mix.take(start + Duration::from_millis(210));
-        transmit(&tx, [true, true], 0, &data);
+        let mut playback = PlaybackEcho::new();
+        transmit(&mut playback, &tx, [true, true], 0, &data);
         for (source, ms, value) in [(0, 0, 16384), (1, 0, -8192), (0, 50, 16384), (1, 50, -8192)] {
             let packet = rx.try_recv().unwrap();
             assert_eq!((packet.source, packet.ms), (source, ms));
             assert_eq!(packet.pcm, vec![value; 1200]);
         }
-        transmit(&tx, [false, true], mix.written, &[[0.0, -0.25]; 1200]);
+        transmit(
+            &mut playback,
+            &tx,
+            [false, true],
+            mix.written,
+            &[[0.0, -0.25]; 1200],
+        );
         let packet = rx.try_recv().unwrap();
         assert_eq!((packet.source, packet.ms), (1, 100));
         assert!(rx.try_recv().is_err());

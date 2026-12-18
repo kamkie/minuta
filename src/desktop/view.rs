@@ -6,6 +6,10 @@ pub(super) fn row() -> Div {
 pub(super) fn left_row() -> Div {
     row().w_full().min_w_0().justify_start().gap_2()
 }
+pub(super) fn panel_edge(cx: &App) -> Hsla {
+    let c = cx.theme().colors;
+    c.border.blend(c.muted_foreground.opacity(0.55))
+}
 pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
@@ -539,17 +543,47 @@ impl Desktop {
             v_resizable(id)
         };
         let view = cx.entity().downgrade();
-        let handle = resize_handle_appearance();
+        let c = cx.theme().colors;
+        let edge = panel_edge(cx);
         group
             .child(a)
             .child(b)
-            .with_handle_appearance(std::rc::Rc::new(move |h, w, cx| {
+            .with_handle_appearance(std::rc::Rc::new(move |h, _, _| {
                 let view = view.clone();
+                // Paint across the one-pixel seam without changing the draggable area.
+                let vertical = axis == Split::Width;
+                let active = h.is_active();
+                let grip = div()
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if active {
+                        c.primary
+                    } else {
+                        c.muted_foreground
+                    })
+                    .map(|d| {
+                        if vertical {
+                            d.w(px(5.)).h(px(36.)).ml(px(-1.))
+                        } else {
+                            d.h(px(5.)).w(px(36.)).mt(px(-1.))
+                        }
+                    });
+                let divider = div()
+                    .flex()
+                    .flex_none()
+                    .bg(edge)
+                    .map(|d| {
+                        if vertical {
+                            d.w(px(3.)).h_full().ml(px(-1.)).items_center()
+                        } else {
+                            d.h(px(3.)).w_full().mt(px(-1.)).justify_center()
+                        }
+                    })
+                    .child(grip);
                 Some(
-                    div()
+                    divider
                         .id(format!("divider-{axis:?}"))
                         .test_support()
-                        .size_full()
                         .on_mouse_down(MouseButton::Left, move |e, w, cx| {
                             let _ = view.update(cx, |v, cx| {
                                 w.focus(&v.focus, cx);
@@ -568,7 +602,6 @@ impl Desktop {
                                 }
                             });
                         })
-                        .children(handle(h, w, cx))
                         .into_any_element(),
                 )
             }))
