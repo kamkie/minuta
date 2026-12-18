@@ -48,13 +48,12 @@ pub(super) fn column() -> Div {
 
 pub(super) fn icon(id: &str, size: f32) -> Svg {
     let id = match id {
-        "sound" | "sourceQuick" | "toolAudio" => "mic",
-        "all" | "files" => "folder",
-        "modelQuick" => "wave",
+        "sound" | "toolAudio" => "mic",
+        "all" => "folder",
         _ => id,
     };
     svg()
-        .data(asset(id).as_bytes())
+        .data(resources::icon_svg(id).as_bytes())
         .text_color(rgb(DARK.accent))
         .size(px(size))
         .flex_shrink_0()
@@ -933,7 +932,7 @@ impl Desktop {
         };
         if self.prefs.analysis {
             let mut providers = Vec::new();
-            for (key, _) in migration::MODELS.iter().skip(1) {
+            for key in settings::MODELS.into_iter().skip(1) {
                 let model = self.get(key, cx);
                 let name = super::settings::brand(&model);
                 if !model.is_empty() && !providers.contains(&name) {

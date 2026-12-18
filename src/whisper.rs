@@ -327,7 +327,7 @@ pub async fn stream(
     let root = runtime()?;
     let mut block = Block::default();
     let mut previous = Vec::new();
-    let adaptive = settings.borrow().adaptive && !cfg!(feature = "webview");
+    let adaptive = settings.borrow().adaptive;
     let detection = if adaptive { QUIET_SPEECH } else { STANDARD };
     while let Some((ms, pcm)) = next_turn(rx, detection).await {
         let s = settings.borrow().clone();
@@ -340,14 +340,7 @@ pub async fn stream(
         block.append(ms, &pcm, changed);
         loop {
             let audio = prepare_audio(&block.pcm)?;
-            let result = recognize(
-                &root,
-                &audio,
-                language(&previous),
-                &prompt,
-                !cfg!(feature = "webview"),
-            )
-            .await;
+            let result = recognize(&root, &audio, language(&previous), &prompt, true).await;
             if let Ok(next) = &result
                 && !block.published.is_empty()
                 && !extends(&block.published, next)

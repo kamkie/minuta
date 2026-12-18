@@ -49,7 +49,6 @@ pub fn load(provider: &str, account: &str) -> Result<Option<String>> {
     }
 }
 
-#[cfg_attr(feature = "webview", tauri::command)]
 pub fn save_key(provider: String, account: String, value: String) -> Result<()> {
     let mut name = target(&provider, &account)?;
     let mut blob = value.trim().as_bytes().to_vec();
@@ -83,7 +82,6 @@ pub fn save_key(provider: String, account: String, value: String) -> Result<()> 
     Ok(())
 }
 
-#[cfg_attr(feature = "webview", tauri::command)]
 pub fn forget_key(provider: String, account: String) -> Result<()> {
     let name = target(&provider, &account)?;
     unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) }.map_err(|_| {

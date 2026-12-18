@@ -1,10 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Minuta has one main window. The webview restores its preference before calling
-// other commands. Speech languages and user prompts have their own settings.
+// The window sets this locale independently of speech languages and custom prompts.
 static POLISH: AtomicBool = AtomicBool::new(false);
 
-#[cfg_attr(feature = "webview", tauri::command)]
 pub fn set_ui_language(language: &str) {
     POLISH.store(language == "pl", Ordering::Relaxed);
 }

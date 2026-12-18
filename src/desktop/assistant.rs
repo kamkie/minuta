@@ -10,7 +10,6 @@ pub(super) struct Hint {
     pub intent: String,
     pub pinned: bool,
     pub hidden: bool,
-    pub details: bool,
     pub remaining: Duration,
     pub lifetime: Duration,
 }
@@ -227,7 +226,6 @@ fn hint_from(item: &Value) -> Option<Hint> {
         intent: item["intent"].as_str().unwrap_or_default().into(),
         hidden: false,
         pinned: false,
-        details: false,
         lifetime: lifetime(item),
         remaining: lifetime(item),
     })
@@ -486,7 +484,7 @@ impl Desktop {
                 if title.is_empty() && !self.ui.suggested.is_empty() {
                     let new = self.ui.suggested.clone();
                     match crate::rename_meeting(
-                        State(&self.backend),
+                        &self.backend,
                         self.id.clone().unwrap(),
                         new.clone(),
                     ) {
@@ -744,7 +742,11 @@ impl Desktop {
             account: self.prefs.account.clone(),
             model: model.clone(),
             mode: mode.into(),
-            prompt: self.get(&format!("{mode}_prompt"), cx),
+            prompt: if mode == "memory" {
+                String::new()
+            } else {
+                self.get(&format!("{mode}_prompt"), cx)
+            },
             previous: self.summary.clone(),
             question: question.clone(),
             extra,
@@ -753,7 +755,7 @@ impl Desktop {
         };
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
-        let tx = crate::Channel::new(tx);
+        let tx = crate::ReplyStream::new(tx);
         let first_delta = tx.first.clone();
         self.stream = Some(rx);
         self.processing = Some(mode);
@@ -770,7 +772,7 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                let reply = crate::assist(State(&b), id.clone(), request, tx).await?;
+                let reply = crate::assist(&b, id.clone(), request, tx).await?;
                 let elapsed = start.elapsed().as_millis() as u64;
                 let first_ms = first_delta
                     .get()
@@ -779,7 +781,7 @@ impl Desktop {
                     json!({"wait_ms":wait_ms,"first_ms":first_ms,"total_ms":elapsed}),
                 ) {
                     let _ = crate::record_timing(
-                        State(&b),
+                        &b,
                         id,
                         if after { "followup" } else { mode }.into(),
                         model,
@@ -811,7 +813,6 @@ impl Desktop {
                     "ask" => {
                         if v.get("question", cx) == question {
                             v.set("question", "", w, cx);
-                            v.set("attachment", "", w, cx);
                         }
                         if v.ui.image == sent_image {
                             v.ui.image = None;

@@ -328,7 +328,7 @@ impl Reader {
                 if pane.CurrentIsOffscreen()?.as_bool() || !pane.CurrentIsEnabled()?.as_bool() {
                     continue;
                 }
-                // Some WebView2 builds expose only a heading. Restrict its search to
+                // Some Teams builds expose only a heading. Restrict its search to
                 // the nearest side panel, never the entire meeting document.
                 let heading = pane.CurrentAriaRole().is_ok_and(|role| role == "heading")
                     || pane

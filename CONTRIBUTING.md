@@ -4,9 +4,9 @@
 
 ## Build on Windows
 
-Minuta is a Windows x64 desktop application. The default build uses GPUI Kit and the Rust application services directly. [Native controls and data](docs/NATIVE.md) describes the desktop build. To run the Tauri 2 edition with WebView2, use `cargo run --locked --release --no-default-features --features webview`. It embeds [ui/](ui/).
+Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.
 
-Install Rust stable with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, and PowerShell 7. The UI tests also use Node.js and Chromium. CI uses Node.js 24.
+Install Rust stable with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, and PowerShell 7.
 
 ```powershell
 git clone https://github.com/kamkie/minuta.git
@@ -24,22 +24,19 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 | Area | Entry points |
 | --- | --- |
 | Native window, controls and tests | [desktop](src/desktop/) |
-| App state, recording lifecycle, commands | [main.rs](src/main.rs), [tauri.conf.json](tauri.conf.json) |
+| App state, recording lifecycle, commands | [main.rs](src/main.rs) |
 | Capture, mixing, speech providers | [audio.rs](src/audio.rs), [live.rs](src/live.rs), [gemini.rs](src/gemini.rs), [whisper.rs](src/whisper.rs) |
 | Windows integration | [credentials.rs](src/credentials.rs), [teams.rs](src/teams.rs), [speakers.rs](src/speakers.rs) |
 | Transcript review, vocabulary, exports | [quality.rs](src/quality.rs), [discovery.rs](src/discovery.rs), [store.rs](src/store.rs) |
 | Model requests, diagnostics, usage and estimates | [notes.rs](src/notes.rs), [diagnostics.rs](src/diagnostics.rs), [costs.rs](src/costs.rs), [pricing.rs](src/pricing.rs) |
-| Tauri interface and preferences | [index.html](ui/index.html), [app.js](ui/app.js), [preferences.js](ui/preferences.js), [style.css](ui/style.css) |
-| Rendering and interactions | [content.js](ui/content.js), [topics.js](ui/topics.js), [quality.js](ui/quality.js) |
-| Portable updates | [updates.rs](src/updates.rs), [updates.js](ui/updates.js) |
+| Meeting, tools and preferences | [meeting.rs](src/desktop/meeting.rs), [panels.rs](src/desktop/panels.rs), [settings.rs](src/desktop/settings.rs) |
+| Portable updates | [updates.rs](src/updates.rs) |
 
-### Localization and archive compatibility
+### Localization and saved meetings
 
-English is the source language. [ui/i18n.js](ui/i18n.js) applies the Polish catalog to the initial markup and accessible labels before meeting content loads. Wrap dynamic interface strings with `localize()` and add a Polish translation. Use `uiLocale` for locale-specific formatting. Keep user text, model output, IDs, and protocol values separate from UI labels.
+English is the source language. Use `t()` and add a Polish translation in [resources.rs](src/desktop/resources.rs). This file also holds the default prompts and native icon paths. Keep user text, model output, IDs and protocol values separate from UI labels.
 
-The native build extracts the shared translations, icons and default prompts in [build.rs](build.rs). The native window implementation lives in [src/desktop](src/desktop/). The desktop settings importer reads a temporary snapshot of the old WebView2 database on first launch.
-
-The webview remembers the interface choice in `uiLanguage` and sends it to the native layer during initialization. [src/i18n.rs](src/i18n.rs) provides `tr` for native messages and `localized_format!` for checked formatting. The interface locale is independent of the speech settings.
+[src/i18n.rs](src/i18n.rs) provides `tr` for native messages and `localized_format!` for checked formatting. The interface locale is independent of the speech settings.
 
 The archive directory remains `%LOCALAPPDATA%\io.github.kamkie.minuta\Spotkania`. The raw transcript uses stable speaker tokens such as `Ja` and `Rozmówcy` to match entries in `quality.json`. The UI and English Markdown export present them as **Me** and **Others**. Existing exports can have Polish or English headings. When changing the export, test edits to both formats, including Windows line endings and user-edited sections.
 
@@ -52,12 +49,11 @@ New-Item -ItemType Directory -Force _scratch, target | Out-Null
 cargo fmt --all --check
 cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
-npm ci
-npx playwright install chromium
-npm test
 ```
 
-The Rust suite covers native window interactions and includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [tests/ui.mjs](tests/ui.mjs) starts a loopback server and supplies simulated Tauri commands to Playwright. These browser tests cover the webview edition. It writes screenshots to `target/`. Set `MINUTA_TEST_BROWSER` to a local Chromium executable to use that browser instead.
+The Rust suite covers native window interactions and includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [The native interaction tests](src/desktop/tests.rs) run inside the GPUI test window.
+
+For a short Windows output recording, set `MINUTA_TEST_HOME` to a directory containing the Whisper runtime and run `cargo test --locked --release record_and_resume_loopback -- --ignored`.
 
 ### Optional checks
 
@@ -77,19 +73,21 @@ To replay only the local turn detector, set `MINUTA_REPLAY_WAV` to a stereo 24 k
 
 ## Submit a pull request
 
-Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Cargo and npm both use committed lockfiles.
+Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Commit changes to Cargo.lock with dependency updates.
 
-The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and release tags. It checks matching Cargo and Tauri versions, formatting and Clippy, runs Rust tests on Windows and Playwright on Linux, and scans Rust, JavaScript, and Actions with CodeQL. The Windows job uploads the EXE and checksum as the `windows-x64` artifact. [Dependabot](.github/dependabot.yml) checks Cargo, npm, and GitHub Actions weekly.
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and release tags. It checks formatting and Clippy, runs the native tests on Windows, and scans Rust and Actions with CodeQL. The Windows job uploads the EXE and checksum as the `windows-x64` artifact. [Dependabot](.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 ## Publish a release
 
-1. Set the same version in [Cargo.toml](Cargo.toml) and [tauri.conf.json](tauri.conf.json). Run `cargo check` to refresh [Cargo.lock](Cargo.lock). Include all three in the PR.
+1. Set the version in [Cargo.toml](Cargo.toml). Run `cargo check` to refresh [Cargo.lock](Cargo.lock). Include both files in the PR.
 2. After merging, select the commit to release. This PowerShell 7 example uses the fetched tip of `main`. Pushing the tag starts publication.
 
    ```powershell
    git fetch origin
    $commit = git rev-parse origin/main
-   $version = (git show "${commit}:tauri.conf.json" | ConvertFrom-Json).version
+   $manifest = git show "${commit}:Cargo.toml"
+   $version = ($manifest | Select-String '^version = "([^"]+)"$' | Select-Object -First 1).Matches.Groups[1].Value
+   if (!$version) { throw "Could not read the package version" }
    git tag -a "v$version" $commit -m "Minuta $version" && git push origin "refs/tags/v$version"
    ```
 

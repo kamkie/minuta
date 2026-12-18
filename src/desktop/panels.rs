@@ -449,14 +449,6 @@ impl Desktop {
         let c = self.colors();
         let mut d = column().gap(px(8.)).flex_shrink_0();
         let cfg = self.config(cx);
-        if self.prefs.shared_vocabulary.is_some() {
-            d = d.child(self.button(
-                "import-terms",
-                t("Import the previous shared vocabulary and languages into this profile"),
-                false,
-                cx,
-            ));
-        }
         for (key, label, mode) in [
             ("lang-mode", "Spoken languages", &self.prefs.lang_mode),
             ("term-mode", "Vocabulary", &self.prefs.term_mode),

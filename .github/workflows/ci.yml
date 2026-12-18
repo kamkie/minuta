@@ -24,10 +24,7 @@ jobs:
         run: |
           $metadata = cargo metadata --format-version 1 --locked --no-deps | ConvertFrom-Json
           $version = $metadata.packages[0].version
-          $tauri = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version
-          if (!$version -or $version -cne $tauri) {
-            throw "Version mismatch: Cargo $version, Tauri $tauri"
-          }
+          if (!$version) { throw "Could not read the Cargo package version" }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
             throw "Expected tag v$version, got $env:GITHUB_REF_NAME"
           }
@@ -57,20 +54,6 @@ jobs:
             dist/${{ steps.version.outputs.exe }}.sha256
           if-no-files-found: error
 
-  ui:
-    name: Playwright
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: npm test
-
   codeql:
     name: CodeQL / ${{ matrix.language }}
     runs-on: ubuntu-latest
@@ -79,7 +62,7 @@ jobs:
       security-events: write
     strategy:
       matrix:
-        language: [actions, javascript-typescript, rust]
+        language: [actions, rust]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,7 +76,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [windows, ui, codeql]
+    needs: [windows, codeql]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

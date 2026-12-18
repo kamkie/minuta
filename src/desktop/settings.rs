@@ -132,7 +132,7 @@ impl Desktop {
             return Some(t("Choose an API account.").into());
         }
         let mut missing = Vec::new();
-        for (field, _) in migration::MODELS {
+        for field in MODELS {
             if field != "speech" && (!p.analysis || field == "final_model" && !p.final_notes) {
                 continue;
             }
@@ -198,10 +198,7 @@ impl Desktop {
         self.suggestions.clear();
         self.cached_models(cx);
         self.ui.picker.clear();
-        for (key, _) in migration::MODELS
-            .into_iter()
-            .chain([("languages", "languages")])
-        {
+        for key in MODELS.into_iter().chain(["languages"]) {
             let saved = self
                 .prefs
                 .fields
@@ -259,7 +256,7 @@ impl Desktop {
             self.models
                 .keys()
                 .cloned()
-                .chain(migration::MODELS.map(|(key, _)| self.get(key, cx)))
+                .chain(MODELS.map(|key| self.get(key, cx)))
                 .collect(),
         );
     }
@@ -298,7 +295,7 @@ impl Desktop {
             self.task(
                 w,
                 cx,
-                move |b| async move { crate::catalog::refresh_prices(State(&b), force).await },
+                move |b| async move { crate::catalog::refresh_prices(&b, force).await },
                 |v, r, _, cx| {
                     if matches!(r, Ok(None)) {
                         v.ui.catalog_checked = None;
@@ -352,7 +349,7 @@ impl Desktop {
                                     .any(|suffix| id.ends_with(suffix))
                         })
                     {
-                        for (key, _) in migration::MODELS.into_iter().skip(1) {
+                        for key in MODELS.into_iter().skip(1) {
                             if v.get(key, cx).is_empty() {
                                 v.set(key, id, w, cx);
                             }
@@ -417,12 +414,7 @@ impl Desktop {
             "provider" => self.provider = arg.into(),
             "kind" => self.ui.filter = arg.into(),
             "models" => self.fetch_models(w, cx),
-            "custom-model"
-                if migration::MODELS
-                    .iter()
-                    .skip(1)
-                    .any(|(key, _)| *key == self.ui.picker) =>
-            {
+            "custom-model" if MODELS.iter().skip(1).any(|key| *key == self.ui.picker) => {
                 let model = self.get("model_search", cx);
                 if !model.trim().is_empty() {
                     self.set(&self.ui.picker, model.trim(), w, cx);
@@ -469,13 +461,6 @@ impl Desktop {
                 }
                 self.learn(w, cx);
                 self.persist(cx)?;
-            }
-            "import-terms" => {
-                if let Some((langs, words)) = self.prefs.shared_vocabulary.take() {
-                    self.set("languages", langs, w, cx);
-                    self.set("words", words, w, cx);
-                    self.apply(cx)?;
-                }
             }
             "term-add" | "language-add" | "lang-remove" | "term-remove" => {
                 let is_term = key.starts_with("term");
@@ -544,5 +529,32 @@ impl Desktop {
         }
         self.ui.menu.clear();
         Ok(true)
+    }
+}
+
+pub(super) const MODELS: [&str; 6] = [
+    "speech",
+    "memory_model",
+    "hint_model",
+    "ask_model",
+    "summary_model",
+    "final_model",
+];
+impl Preferences {
+    pub(super) fn restore_profile(&mut self) {
+        for name in MODELS.into_iter().chain(["languages"]) {
+            self.fields.remove(name);
+            if let Some(value) = self.profiles.get(&self.account).and_then(|p| p.get(name)) {
+                self.fields.insert(name.into(), value.clone());
+            }
+        }
+    }
+    pub(super) fn remember_profile(&mut self) {
+        let profile = self.profiles.entry(self.account.clone()).or_default();
+        for name in MODELS.into_iter().chain(["languages"]) {
+            if let Some(value) = self.fields.get(name) {
+                profile.insert(name.into(), value.clone());
+            }
+        }
     }
 }

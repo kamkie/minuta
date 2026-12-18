@@ -11,8 +11,66 @@ fn preference_round_trip_and_caption_tokens() {
     let saved = Preferences::load(&root).unwrap();
     assert_eq!(saved.glossary["work"], "Minuta");
     assert_eq!(split_line("[72:25] Jan · A · B"), ("72:25", "Jan", "A · B"));
-    assert_eq!(split_line("legacy"), ("", "", "legacy"));
+    assert_eq!(split_line("plain"), ("", "", "plain"));
     assert_eq!(clock(4_345_900), "01:12:25");
+}
+
+#[test]
+fn profiles_keep_independent_models_and_vocabulary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Spotkania");
+    let mut prefs = Preferences::default();
+    for (profile, speech, terms) in [
+        ("personal", "whisper", "Łódź"),
+        ("work", "gpt-transcribe", "Acme"),
+    ] {
+        prefs.account = profile.into();
+        prefs.fields.insert("speech".into(), speech.into());
+        prefs.glossary.insert(profile.into(), terms.into());
+        prefs.remember_profile();
+    }
+    prefs.save(&root).unwrap();
+    let mut saved = Preferences::load(&root).unwrap();
+    saved.account = "personal".into();
+    saved.restore_profile();
+    assert_eq!(saved.fields["speech"], "whisper");
+    assert_eq!(saved.glossary["personal"], "Łódź");
+    assert_eq!(saved.profiles["work"]["speech"], "gpt-transcribe");
+    assert_eq!(saved.glossary["work"], "Acme");
+}
+
+#[test]
+fn native_workspace_icons_and_prompts() {
+    for name in [
+        "toolNotes",
+        "toolQA",
+        "toolHint",
+        "toolSummary",
+        "toolTopics",
+        "toolModels",
+        "toolTerms",
+        "toolPrompts",
+        "mic",
+        "toolCosts",
+        "toolKeys",
+        "wave",
+        "testTeams",
+        "themeDark",
+        "themeLight",
+        "settings",
+    ] {
+        let svg = super::resources::icon_svg(name);
+        let doc = roxmltree::Document::parse(svg).unwrap();
+        assert!(doc.root_element().first_element_child().is_some(), "{name}");
+    }
+    for key in [
+        "ask_prompt",
+        "summary_prompt",
+        "hint_prompt",
+        "final_prompt",
+    ] {
+        assert!(!super::prompt(key).trim().is_empty(), "{key}");
+    }
 }
 
 #[test]
@@ -137,7 +195,6 @@ fn controls_and_archive(cx: &mut TestAppContext) {
                 why: String::new(),
                 hidden: true,
                 pinned: false,
-                details: false,
                 remaining: std::time::Duration::ZERO,
                 lifetime: ttl,
             });
@@ -292,7 +349,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "short Windows output capture with a local Whisper installation"]
 async fn record_and_resume_loopback() {
-    use crate::{State, live::Settings};
+    use crate::live::Settings;
     use std::time::Duration;
     let temp = tempfile::tempdir().unwrap();
     let app = backend(temp.path().join("Spotkania")).unwrap();
@@ -311,7 +368,7 @@ async fn record_and_resume_loopback() {
             voices: false,
         };
         let id = crate::start(
-            State(&app),
+            &app,
             "Loopback".into(),
             cfg,
             vec!["default-output".into()],
@@ -322,19 +379,17 @@ async fn record_and_resume_loopback() {
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(360)).await;
-        crate::pause(State(&app), true);
-        let at = crate::meter(State(&app), 0, 0).unwrap()["ms"]
-            .as_u64()
-            .unwrap();
+        crate::pause(&app, true);
+        let at = crate::meter(&app, 0, 0).unwrap()["ms"].as_u64().unwrap();
         assert!(at > previous);
         tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(crate::meter(State(&app), 0, 0).unwrap()["ms"], at);
-        crate::pause(State(&app), false);
-        crate::switch_audio(State(&app), id.clone(), vec!["default-output".into()])
+        assert_eq!(crate::meter(&app, 0, 0).unwrap()["ms"], at);
+        crate::pause(&app, false);
+        crate::switch_audio(&app, id.clone(), vec!["default-output".into()])
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(320)).await;
-        let result = crate::stop(State(&app), "Draft".into()).await.unwrap();
+        let result = crate::stop(&app, "Draft".into()).await.unwrap();
         assert!(result["error"].is_null(), "{result}");
         let m = crate::store::read(&app.root.join(&id)).unwrap();
         assert!(m.duration > at);

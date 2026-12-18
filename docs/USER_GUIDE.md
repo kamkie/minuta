@@ -4,13 +4,11 @@
 
 [Setup](#setup) · [Teams](#teams-speakers) · [During a meeting](#during-a-meeting) · [Review](#review-a-transcript) · [History](#history-and-follow-ups) · [Data and costs](#data-and-api-costs) · [Updates](#updates)
 
-See [Moving from the Tauri edition](NATIVE.md#moving-from-the-tauri-edition) for information on how Minuta imports your settings.
-
 ## Setup
 
-Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. Only the Tauri edition needs WebView2. If you use that edition and Windows lacks WebView2, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. Settings are stored in `%LOCALAPPDATA%\io.github.kamkie.minuta\desktop.json`.
 
-The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, and choose **English** or **Polski**. Finish recording first. In the Tauri edition, select **Apply and reload**. Reloading discards unsaved drafts. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
+The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, and choose **English** or **Polski**. Finish recording first. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
 
 ### Accounts and models
 
@@ -61,7 +59,7 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
-- Each profile and the no-account mode have their own vocabulary. Use **Import** to copy the previous shared list once.
+- Each profile and the no-account mode have their own vocabulary.
 - Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. Review or undo suggestions during a call.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
@@ -168,4 +166,4 @@ Minuta 0.5.1 and later check [GitHub Releases](https://github.com/kamkie/minuta/
 
 Minuta compares the EXE size and SHA-256 digest with GitHub’s release metadata. It keeps the original path, so the filename can show an older version. Check the window title for the running version. If you need to roll back, close the app and rename the desired `Minuta-<version>-<id>.bak` backup to a separate `.exe` in the same folder.
 
-On 0.5.0 or earlier, or with a read-only app folder, download the new EXE manually and close the previous copy before opening it. Saved meetings and settings remain in your Windows profile.
+With a read-only app folder, download the new EXE manually and close the previous copy before opening it. Saved meetings and settings remain in your Windows profile.

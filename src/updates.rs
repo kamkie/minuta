@@ -1,12 +1,9 @@
-use crate::State;
 use crate::{App, store::Result};
 use reqwest::Client;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path, process::Command, time::Duration};
-#[cfg(feature = "webview")]
-use tauri::AppHandle;
 use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -116,7 +113,6 @@ async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
         .newer(current)
 }
 
-#[cfg_attr(feature = "webview", tauri::command)]
 pub async fn check_update() -> serde_json::Value {
     let result = async { latest(&client()?, CURRENT).await }.await;
     match result {
@@ -125,7 +121,6 @@ pub async fn check_update() -> serde_json::Value {
     }
 }
 
-#[cfg_attr(feature = "webview", tauri::command)]
 pub fn open_releases() -> Result<()> {
     Command::new("explorer.exe")
         .arg(RELEASES)
@@ -244,12 +239,7 @@ async fn install(exe: std::path::PathBuf, version: &str) -> Result<()> {
     replace(&exe, staged.into_temp_path())
 }
 
-#[cfg_attr(feature = "webview", tauri::command)]
-pub async fn install_update(
-    app: State<'_, App>,
-    #[cfg(feature = "webview")] handle: AppHandle,
-    version: String,
-) -> Result<()> {
+pub async fn install_update(app: &App, version: String) -> Result<()> {
     let _guard = app.question.try_lock().map_err(|_| {
         crate::i18n::tr(
             "Wait for the answer or notes to finish.",
@@ -273,17 +263,8 @@ pub async fn install_update(
         install(exe, &version).await
     }
     .await;
-    if let Err(error) = result {
-        *app.processing.lock().unwrap() = false;
-        return Err(error);
-    }
-    #[cfg(feature = "webview")]
-    handle.request_restart();
-    #[cfg(not(feature = "webview"))]
-    {
-        *app.processing.lock().unwrap() = false;
-    }
-    Ok(())
+    *app.processing.lock().unwrap() = false;
+    result
 }
 
 #[cfg(test)]

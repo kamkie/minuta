@@ -461,7 +461,7 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(h.text.clone()),
             );
-            if self.ui.why || h.details {
+            if self.ui.why {
                 words = words.child(self.small(h.why.clone()));
             }
             if !h.pinned {

@@ -5,15 +5,13 @@
 
 Minuta is a portable meeting assistant for **Windows x64**. Follow a live transcript, ask questions about the conversation, and leave with a Markdown record of decisions, tasks, and open questions.
 
-This branch builds the [native GPUI desktop app](docs/NATIVE.md) by default. It opens the same archive as the webview edition. Run `cargo run --locked --release` on Windows. The screenshot below shows the original meeting layout. Published downloads follow the latest release.
-
 **[Download for Windows](https://github.com/kamkie/minuta/releases/latest)** · [User guide](docs/USER_GUIDE.md) · [Developer guide](CONTRIBUTING.md) · [Report an issue](https://github.com/kamkie/minuta/issues)
 
 ![A sample design review in Minuta with live captions, a suggested response, decisions, and next steps](docs/meeting.png)
 
 ## Get started
 
-1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it. Minuta uses Microsoft Edge WebView2.
+1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it.
 2. Open **Models and account**. Choose a transcription model and add your provider key under **API keys**, or [set up local Whisper](docs/USER_GUIDE.md#local-transcription).
 3. In **Audio**, select your microphone and the output device your call uses. Choose **Apply**. Minuta captures all apps playing through that output.
 4. Choose the languages you expect to hear in **Languages and vocabulary**. Let participants know you are recording, then select **Start recording**.
@@ -36,4 +34,4 @@ Recordings and notes stay in your Windows profile. Cloud features send audio or 
 
 ## Contributing
 
-Minuta uses Rust and GPUI Kit. The original Tauri 2 interface is available with the optional `webview` feature. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.
+Minuta uses Rust and GPUI Kit. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.

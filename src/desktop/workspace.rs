@@ -250,7 +250,7 @@ impl Desktop {
     }
     pub(super) fn close_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.probe.take().is_some() {
-            let _ = crate::teams_test(State(&self.backend), "stop".into(), String::new());
+            let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
         self.ui.modal = None;
         self.ui.menu.clear();
@@ -383,7 +383,7 @@ impl Desktop {
                     self.set("title_edit", list[next].clone(), w, cx);
                 }
             }
-            "all" => crate::show_files(State(&self.backend), None)?,
+            "all" => crate::show_files(&self.backend, None)?,
             "theme" => {
                 if (arg == "light") != self.prefs.light {
                     self.click("toggle/theme", w, cx)

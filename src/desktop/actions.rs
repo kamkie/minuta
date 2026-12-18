@@ -138,17 +138,7 @@ impl Desktop {
         self.captions(String::new(), cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
-            "title",
-            "goal",
-            "context",
-            "pair",
-            "manual",
-            "question",
-            "attachment",
-            "topic",
-            "speaker",
-            "edit",
-            "stamp",
+            "title", "goal", "context", "pair", "manual", "question", "topic", "speaker", "edit",
         ] {
             self.set(k, "", w, cx);
         }
@@ -161,7 +151,7 @@ impl Desktop {
             cx,
             |b| async move {
                 let m = store::read(&store::folder(&b.root, &id)?)?;
-                let saved = crate::open_meeting(State(&b), id.clone())?;
+                let saved = crate::open_meeting(&b, id.clone())?;
                 Ok((id, m, saved))
             },
             |v, r, w, cx| {
@@ -231,7 +221,7 @@ impl Desktop {
         self.task(
             w,
             cx,
-            |b| async move { crate::start(State(&b), title, cfg, ids, teams, pair, resume).await },
+            |b| async move { crate::start(&b, title, cfg, ids, teams, pair, resume).await },
             |v, r, w, cx| {
                 v.busy = None;
                 if let Ok(id) = r {
@@ -289,7 +279,7 @@ impl Desktop {
         self.task(
             w,
             cx,
-            |b| async move { crate::stop(State(&b), manual).await },
+            |b| async move { crate::stop(&b, manual).await },
             |v, r, w, cx| {
                 v.editing = None;
                 v.speaker_target = None;
@@ -323,7 +313,7 @@ impl Desktop {
         self.task(
             w,
             cx,
-            |b| async move { crate::open_meeting(State(&b), id) },
+            |b| async move { crate::open_meeting(&b, id) },
             |v, r, _, cx| {
                 v.busy = None;
                 if let Ok(saved) = r {
@@ -345,7 +335,7 @@ impl Desktop {
             let b = self.backend.clone();
             let event = json!({"kind":kind,"ms":self.ms(),"turns":self.lines.len()});
             self.runtime.spawn(async move {
-                let _ = crate::diagnostics::log_event(State(&b), id, event).await;
+                let _ = crate::diagnostics::log_event(&b, id, event).await;
             });
         }
     }
@@ -369,7 +359,7 @@ impl Desktop {
             cx.notify();
         }
         if self.probe.is_some() && self.page == Page::Tools {
-            match crate::teams_test(State(&self.backend), "poll".into(), self.get("phrase", cx)) {
+            match crate::teams_test(&self.backend, "poll".into(), self.get("phrase", cx)) {
                 Ok(data) => self.probe = Some(data),
                 Err(e) => {
                     self.probe = None;
@@ -385,7 +375,7 @@ impl Desktop {
             self.task(
                 w,
                 cx,
-                |b| async move { Ok(crate::meter(State(&b), revision, voices)) },
+                |b| async move { Ok(crate::meter(&b, revision, voices)) },
                 |v, r, w, cx| {
                     v.sampling = false;
                     if !v.recording || v.busy.is_some() {
@@ -479,7 +469,7 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                crate::switch_audio(State(&b), id, ids.clone()).await?;
+                crate::switch_audio(&b, id, ids.clone()).await?;
                 Ok(ids)
             },
             |v, r, _, cx| {
@@ -552,7 +542,7 @@ impl Desktop {
         if self.recording {
             let config = self.config(cx);
             crate::vocabulary(
-                State(&self.backend),
+                &self.backend,
                 self.id.clone().unwrap(),
                 config.languages,
                 config.keywords,
@@ -589,7 +579,7 @@ impl Desktop {
             }
         }
         if let Some(id) = self.id.clone() {
-            crate::save_topics(State(&self.backend), id, topics.clone())?;
+            crate::save_topics(&self.backend, id, topics.clone())?;
         }
         self.topics = topics;
         Ok(())
@@ -604,15 +594,10 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                let data = crate::quality_check(
-                    State(&b),
-                    id.clone(),
-                    text,
-                    action,
-                    crate::Channel::new(tx),
-                )
-                .await?;
-                let saved = crate::open_meeting(State(&b), id)?;
+                let data =
+                    crate::quality_check(&b, id.clone(), text, action, crate::ReplyStream::new(tx))
+                        .await?;
+                let saved = crate::open_meeting(&b, id)?;
                 Ok((data, saved.document.transcript))
             },
             |v, r, _, cx| {
@@ -641,7 +626,7 @@ impl Desktop {
     }
     pub(super) fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.probe.take().is_some() {
-            let _ = crate::teams_test(State(&self.backend), "stop".into(), String::new());
+            let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
         self.hover = false;
         self.page = page;
@@ -671,7 +656,7 @@ impl Desktop {
             self.task(
                 w,
                 cx,
-                |b| async move { crate::spending(State(&b)) },
+                |b| async move { crate::spending(&b) },
                 |v, r, _, _| {
                     if let Ok(rows) = r {
                         v.spending = rows
@@ -717,14 +702,13 @@ impl Desktop {
                     self.sidebar = !self.sidebar;
                 }
             }
-            "audio" => self.navigate(Page::Audio, w, cx),
             "follow" => {
                 self.list.set_follow_mode(FollowMode::Tail);
                 self.list.scroll_to_end();
             }
             "dismiss" => {}
             "refresh" => self.refresh(w, cx),
-            "folder" => crate::show_files(State(&self.backend), self.id.clone())?,
+            "folder" => crate::show_files(&self.backend, self.id.clone())?,
             "new" if idle => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);
@@ -742,7 +726,7 @@ impl Desktop {
             }
             "rename" if idle => {
                 let title = self.get("title_edit", cx);
-                crate::rename_meeting(State(&self.backend), id, title.clone())?;
+                crate::rename_meeting(&self.backend, id, title.clone())?;
                 self.set("title", title, w, cx);
                 self.ui.rename = false;
                 self.refresh(w, cx);
@@ -753,7 +737,7 @@ impl Desktop {
             }
             "pause" if self.recording && self.busy.is_none() => {
                 self.paused = !self.paused;
-                crate::pause(State(&self.backend), self.paused);
+                crate::pause(&self.backend, self.paused);
                 self.log(if self.paused { "pause" } else { "continue" });
             }
             "stop" => self.stop(w, cx),
@@ -764,13 +748,6 @@ impl Desktop {
                 self.devices_changed(self.ui.devices.clone(), w, cx)?;
             }
             "device" if self.busy.is_none() => self.toggle_device(index),
-            "defaults" if self.busy.is_none() => {
-                self.devices_changed(vec!["default-mic".into(), "default-output".into()], w, cx)?
-            }
-            "lang" => {
-                self.set("languages", arg, w, cx);
-                self.apply(cx)?;
-            }
             "speech" if idle => {
                 self.ui.menu.clear();
                 self.set("speech", arg, w, cx);
@@ -781,10 +758,6 @@ impl Desktop {
             "add" => {
                 self.adopt(index, w, cx);
                 self.apply(cx)?;
-            }
-            "save" => {
-                self.apply(cx)?;
-                self.message = tr("Saved", "Zapisano").into();
             }
             "toggle" => {
                 let flag = match arg {
@@ -798,9 +771,7 @@ impl Desktop {
                     "metrics" => &mut self.prefs.metrics,
                     "use-qa" => &mut self.prefs.use_qa,
                     "auto-repair" if idle => &mut self.prefs.auto_repair,
-                    "auto" => &mut self.prefs.automatic,
                     "listen" => &mut self.prefs.listen,
-                    "auto_notes" => &mut self.prefs.auto_notes,
                     "final" => &mut self.prefs.final_notes,
                     _ => return Ok(()),
                 };
@@ -835,7 +806,7 @@ impl Desktop {
             "teams" if idle => {
                 let start = self.probe.is_none();
                 let result = crate::teams_test(
-                    State(&self.backend),
+                    &self.backend,
                     if start { "start" } else { "stop" }.into(),
                     self.get("phrase", cx),
                 )?;
@@ -912,7 +883,7 @@ impl Desktop {
                             .ok_or(tr("Select a turn", "Wybierz wypowiedź"))?
                     };
                     let result = crate::correct_speaker(
-                        State(&self.backend),
+                        &self.backend,
                         id,
                         n,
                         expected,
@@ -947,7 +918,7 @@ impl Desktop {
                 );
                 self.editing = Some(index);
             }
-            "text" | "repair" | "repair-all" | "undo" | "insert" if idle => {
+            "text" | "repair" | "repair-all" | "undo" if idle => {
                 let turn = self
                     .editing
                     .and_then(|n| self.review["rows"][n]["id"].as_u64())
@@ -955,15 +926,6 @@ impl Desktop {
                 let edit = match key {
                     "text" => Edit::Edit {
                         id: turn.ok_or(tr("Select a turn", "Wybierz wypowiedź"))?,
-                        text: self.get("edit", cx),
-                    },
-                    "insert" => Edit::Insert {
-                        start: self
-                            .get("stamp", cx)
-                            .parse::<u64>()
-                            .map_err(|_| tr("Enter seconds.", "Podaj czas w sekundach."))?
-                            .saturating_mul(1000),
-                        name: self.get("speaker", cx),
                         text: self.get("edit", cx),
                     },
                     "undo" => Edit::Undo,
@@ -991,7 +953,7 @@ impl Desktop {
                 } else {
                     (store::NotePart::Answer, &mut q.in_note)
                 };
-                crate::set_note_selection(State(&self.backend), id, index, part, !*flag)?;
+                crate::set_note_selection(&self.backend, id, index, part, !*flag)?;
                 *flag = !*flag;
             }
             "ask" | "hint" | "summary" | "final" | "memory" => {
@@ -1013,18 +975,16 @@ impl Desktop {
                     cx,
                 )?;
             }
-            "pin" | "hide" | "why" => {
+            "pin" | "hide" => {
                 if key == "hide" {
                     self.ui.undone = Some(index);
                 }
                 if let Some(h) = self.hints.get_mut(index) {
-                    match key {
-                        "pin" => {
-                            h.pinned = !h.pinned;
-                            h.hidden = false;
-                        }
-                        "why" => h.details = !h.details,
-                        _ => h.hidden = !h.hidden,
+                    if key == "pin" {
+                        h.pinned = !h.pinned;
+                        h.hidden = false;
+                    } else {
+                        h.hidden = !h.hidden;
                     }
                     if key == "pin" && h.pinned && h.topic.is_empty() {
                         let title = h.text.clone();
@@ -1073,9 +1033,7 @@ impl Desktop {
                         h.remaining = h.lifetime;
                     }
                 }
-                if key != "why" {
-                    self.persist_pins(cx)?;
-                }
+                self.persist_pins(cx)?;
             }
             "check" if !self.recording && self.busy.is_none() => {
                 self.ui.update_checked = Some(Instant::now());
@@ -1103,7 +1061,7 @@ impl Desktop {
                 self.task(
                     w,
                     cx,
-                    |b| async move { crate::updates::install_update(State(&b), version).await },
+                    |b| async move { crate::updates::install_update(&b, version).await },
                     move |v, r, _, cx| {
                         v.busy = None;
                         if r.is_ok() {
@@ -1129,7 +1087,7 @@ impl Desktop {
                 self.task(
                     w,
                     cx,
-                    |b| async move { crate::catalog::refresh_prices(State(&b), true).await },
+                    |b| async move { crate::catalog::refresh_prices(&b, true).await },
                     |v, r, _, _| {
                         v.message = match r {
                             Ok(Some(true)) => tr("Prices updated", "Cennik odświeżony"),

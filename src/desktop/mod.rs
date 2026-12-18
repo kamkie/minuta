@@ -3,37 +3,18 @@ mod actions;
 mod assistant;
 mod documents;
 mod meeting;
-mod migration;
 mod panels;
+mod resources;
 mod settings;
 #[cfg(test)]
 mod tests;
 mod view;
 mod workspace;
+use resources::{prompt, t};
 use workspace::*;
-include!(concat!(env!("OUT_DIR"), "/native_assets.rs"));
-fn t(key: &'static str) -> &'static str {
-    static PL: std::sync::LazyLock<BTreeMap<String, String>> = std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/pl.json"))).unwrap()
-    });
-    if crate::i18n::current() == crate::i18n::Language::Polish {
-        PL.get(key).map_or(key, String::as_str)
-    } else {
-        key
-    }
-}
-fn prompt(key: &str) -> &'static str {
-    t(asset(match key {
-        "ask_prompt" => "askEditor",
-        "summary_prompt" => "summaryPrompt",
-        "hint_prompt" => "hintPrompt",
-        "final_prompt" => "finalPrompt",
-        _ => "",
-    }))
-}
 
 use crate::{
-    App as Backend, State,
+    App as Backend,
     i18n::tr,
     live,
     store::{self, Result},
@@ -81,7 +62,6 @@ struct Preferences {
     auto_notes: bool,
     final_notes: bool,
     listen: bool,
-    imported: bool,
     analysis: bool,
     metrics: bool,
     use_qa: bool,
@@ -91,7 +71,6 @@ struct Preferences {
     lang_mode: String,
     term_mode: String,
     catalog: BTreeMap<String, BTreeMap<String, String>>,
-    shared_vocabulary: Option<(String, String)>,
     profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 impl Default for Preferences {
@@ -112,7 +91,6 @@ impl Default for Preferences {
             auto_notes: true,
             final_notes: true,
             listen: true,
-            imported: false,
             analysis: true,
             metrics: false,
             use_qa: true,
@@ -122,7 +100,6 @@ impl Default for Preferences {
             lang_mode: "auto".into(),
             term_mode: "auto".into(),
             catalog: Default::default(),
-            shared_vocabulary: None,
             profiles: Default::default(),
         }
     }
@@ -142,7 +119,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("ask_prompt", ""),
     ("summary_prompt", ""),
     ("final_prompt", ""),
-    ("memory_prompt", ""),
 ];
 impl Preferences {
     fn path(root: &Path) -> PathBuf {
@@ -301,10 +277,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (mut prefs, mut message) = Preferences::recover(&backend.root);
-        if let Err(e) = prefs.import(&backend.root) {
-            message = e;
-        }
+        let (prefs, message) = Preferences::recover(&backend.root);
         crate::i18n::set_ui_language(if prefs.polish { "pl" } else { "en" });
         Theme::change(
             if prefs.light {
@@ -325,12 +298,10 @@ impl Desktop {
                 ("goal", ""),
                 ("pair", ""),
                 ("question", ""),
-                ("attachment", ""),
                 ("words", ""),
                 ("topic", ""),
                 ("speaker", ""),
                 ("edit", ""),
-                ("stamp", ""),
                 ("key", ""),
                 ("phrase", ""),
                 ("search", ""),
@@ -547,10 +518,10 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                let devices = crate::devices(State(&b));
-                let accounts = crate::accounts(State(&b));
-                let meetings = crate::history(State(&b));
-                crate::startup_ready(State(&b));
+                let devices = crate::devices(&b);
+                let accounts = crate::accounts(&b);
+                let meetings = crate::history(&b);
+                crate::startup_ready(&b);
                 Ok((devices, accounts, meetings))
             },
             |v, r, w, cx| {
@@ -650,7 +621,7 @@ fn launch() -> Result<()> {
         }
     }
     let name: Vec<u16> = format!("{APP_ID}-sim\0").encode_utf16().collect();
-    // Same per-session identity as the webview edition, held until process exit.
+    // Hold the per-session instance mutex until process exit.
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
     if mutex.is_null() {
         return Err(std::io::Error::last_os_error().to_string());
