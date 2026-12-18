@@ -15,7 +15,7 @@ rustup component add clippy rustfmt
 cargo run --locked
 ```
 
-Close any running Minuta instance before launching another build. The single-instance plugin focuses the existing window. Rerun Cargo after changing UI assets. [build.rs](build.rs) tracks the UI directory.
+Close any running Minuta instance before launching another build.
 
 To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minuta-<version>.exe`. The script also refreshes `dist/Minuta.exe` when that copy is not running. Use `./prepare.ps1 -WithWhisper` to include the optional local speech runtime and model in `dist/whisper`. [whisper.ps1](whisper.ps1) checks both downloads against pinned SHA-256 values.
 
@@ -29,12 +29,12 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 | Windows integration | [credentials.rs](src/credentials.rs), [teams.rs](src/teams.rs), [speakers.rs](src/speakers.rs) |
 | Transcript review, vocabulary, exports | [quality.rs](src/quality.rs), [discovery.rs](src/discovery.rs), [store.rs](src/store.rs) |
 | Model requests, diagnostics, usage and estimates | [notes.rs](src/notes.rs), [diagnostics.rs](src/diagnostics.rs), [costs.rs](src/costs.rs), [pricing.rs](src/pricing.rs) |
-| Meeting, tools and preferences | [meeting.rs](src/desktop/meeting.rs), [panels.rs](src/desktop/panels.rs), [settings.rs](src/desktop/settings.rs) |
+| Meeting, tools and preferences | [meeting.rs](src/desktop/meeting.rs), [panels.rs](src/desktop/panels.rs), [preferences.rs](src/desktop/preferences.rs), [settings.rs](src/desktop/settings.rs) |
 | Portable updates | [updates.rs](src/updates.rs) |
 
 ### Localization and saved meetings
 
-English is the source language. Use `t()` and add a Polish translation in [resources.rs](src/desktop/resources.rs). This file also holds the default prompts and native icon paths. Keep user text, model output, IDs and protocol values separate from UI labels.
+English is the source language. Use `t()` and add a Polish translation in [resources.rs](src/desktop/resources.rs). This file also holds the default prompts and the list of bundled Lucide icons. Keep user text, model output, IDs and protocol values separate from UI labels.
 
 [src/i18n.rs](src/i18n.rs) provides `tr` for native messages and `localized_format!` for checked formatting. The interface locale is independent of the speech settings.
 

@@ -110,13 +110,13 @@ pub(crate) async fn recognize(
     audio: &[u8],
     lang: &str,
     prompt: &str,
-    allow_gpu: bool,
 ) -> Result<String> {
     let mut cmd = Command::new(root.join("whisper-cli.exe"));
     cmd.current_dir(root)
         .args([
             "--no-prints",
             "-nt",
+            "-ng", // Leave the GPU to the window renderer during live transcription.
             "-m",
             "model.bin",
             "-l",
@@ -134,9 +134,6 @@ pub(crate) async fn recognize(
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    if !allow_gpu {
-        cmd.arg("-ng");
-    }
     if !prompt.trim().is_empty() {
         cmd.arg("--prompt")
             .arg(prompt.trim().chars().take(500).collect::<String>());
@@ -340,7 +337,7 @@ pub async fn stream(
         block.append(ms, &pcm, changed);
         loop {
             let audio = prepare_audio(&block.pcm)?;
-            let result = recognize(&root, &audio, language(&previous), &prompt, true).await;
+            let result = recognize(&root, &audio, language(&previous), &prompt).await;
             if let Ok(next) = &result
                 && !block.published.is_empty()
                 && !extends(&block.published, next)
@@ -418,7 +415,7 @@ mod tests {
     async fn polish_fixture() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let data = std::fs::read(repo.join("_scratch/speech/audio.wav")).unwrap();
-        let text = recognize(&repo.join("dist/whisper"), &data, "pl", "", false)
+        let text = recognize(&repo.join("dist/whisper"), &data, "pl", "")
             .await
             .unwrap();
         println!("{text}");

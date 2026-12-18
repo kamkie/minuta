@@ -1,10 +1,17 @@
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // The window sets this locale independently of speech languages and custom prompts.
+#[cfg(not(test))]
 static POLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! { static POLISH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
 
 pub fn set_ui_language(language: &str) {
+    #[cfg(not(test))]
     POLISH.store(language == "pl", Ordering::Relaxed);
+    #[cfg(test)]
+    POLISH.set(language == "pl");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,7 +21,11 @@ pub enum Language {
 }
 
 pub fn current() -> Language {
-    if POLISH.load(Ordering::Relaxed) {
+    #[cfg(not(test))]
+    let polish = POLISH.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let polish = POLISH.get();
+    if polish {
         Language::Polish
     } else {
         Language::English
@@ -43,6 +54,15 @@ impl Language {
         }
     }
 
+    pub fn caption(self, body: &str) -> std::borrow::Cow<'_, str> {
+        if self == Self::English
+            && let Some(text) = body.strip_prefix("[niepotwierdzone] ")
+        {
+            return format!("[unconfirmed] {text}").into();
+        }
+        body.into()
+    }
+
     // The raw transcript is the alignment key for quality.json, even after a
     // language change. Translate only generated labels in the Markdown view.
     pub fn transcript(self, source: &str) -> String {
@@ -59,12 +79,7 @@ impl Language {
                 result.push_str("] ");
                 result.push_str(self.speaker(name));
                 result.push_str(" · ");
-                if let Some(text) = body.strip_prefix("[niepotwierdzone] ") {
-                    result.push_str("[unconfirmed] ");
-                    result.push_str(text);
-                } else {
-                    result.push_str(body);
-                }
+                result.push_str(&self.caption(body));
             } else {
                 result.push_str(line);
             }

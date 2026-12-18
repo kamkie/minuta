@@ -1,44 +1,5 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
-
-#[derive(Clone, Copy)]
-pub(super) struct Colors {
-    pub bg: u32,
-    pub panel: u32,
-    pub rail: u32,
-    pub hint: u32,
-    pub soft: u32,
-    pub line: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub other: u32,
-}
-const DARK: Colors = Colors {
-    bg: 0x080f20,
-    panel: 0x111e35,
-    rail: 0x0c172e,
-    hint: 0x0a3045,
-    soft: 0x163653,
-    line: 0x243958,
-    text: 0xebf5ff,
-    muted: 0x99b3d2,
-    accent: 0x68e8ff,
-    other: 0x35e9de,
-};
-const LIGHT: Colors = Colors {
-    bg: 0xf6f9ff,
-    panel: 0xffffff,
-    rail: 0xe8f1ff,
-    hint: 0xe1f8fb,
-    soft: 0xd6e8fe,
-    line: 0xd7e3f4,
-    text: 0x0c2244,
-    muted: 0x506985,
-    accent: 0x1556db,
-    other: 0x007e78,
-};
-
+use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
@@ -46,24 +7,19 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
 
-pub(super) fn icon(id: &str, size: f32) -> Svg {
-    let id = match id {
-        "sound" | "toolAudio" => "mic",
-        "all" => "folder",
-        _ => id,
-    };
+pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
     svg()
-        .data(resources::icon_svg(id).as_bytes())
-        .text_color(rgb(DARK.accent))
+        .data(&resources::icon_svg(&id.path()))
+        .text_color(cx.theme().primary)
         .size(px(size))
         .flex_shrink_0()
 }
-pub(super) fn heading(label: impl Into<String>, color: u32) -> Div {
+pub(super) fn heading(label: impl Into<String>, color: Hsla) -> Div {
     div()
         .flex_shrink_0()
         .text_size(px(11.))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(color))
+        .text_color(color)
         .child(label.into().to_uppercase())
 }
 pub(super) fn clock(ms: u64) -> String {
@@ -116,140 +72,107 @@ fn today() -> String {
 }
 
 impl Desktop {
-    pub(super) fn colors(&self) -> Colors {
-        if self.prefs.light { LIGHT } else { DARK }
-    }
-    pub(super) fn primary(&self) -> u32 {
-        if self.prefs.light { 0x1556db } else { 0x43e7f3 }
-    }
-    pub(super) fn ink(&self) -> u32 {
-        if self.prefs.light { 0xffffff } else { 0x041a33 }
-    }
-    pub(super) fn control<I: Into<String>, L: Into<String>>(
+    pub(super) fn control(
         &self,
-        id: I,
-        title: L,
+        id: A,
+        title: impl Into<String>,
         active: bool,
         enabled: bool,
         cx: &Context<Self>,
-    ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<I, L> {
-        let id = id.into();
+    ) -> Button {
         let label = title.into();
-        let c = self.colors();
-        row()
-            .id(SharedString::from(id.clone()))
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .test_support()
-            .flex_shrink_0()
-            .min_w_0()
-            .rounded(px(9.))
-            .gap(px(7.))
-            .h(px(34.))
-            .px(px(9.))
-            .justify_center()
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(c.accent))
-            .when(active, |d| d.bg(rgb(c.soft)))
-            .when(!enabled, |d| d.opacity(0.55))
-            .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(|d| d.bg(rgb(c.soft)))
-                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                    .on_click(cx.listener(move |v, _, w, cx| v.click(&id, w, cx)))
-            })
+        Button::new(format!("{id:?}"))
+            .ghost()
+            .small()
+            .toggled(active)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |v, _, w, cx| v.click(id.clone(), w, cx)))
     }
-    pub(super) fn button<I: Into<String>, L: Into<String>>(
-        &self,
-        id: I,
-        label: L,
-        on: bool,
-        cx: &Context<Self>,
-    ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<I, L> {
+    pub(super) fn button(&self, id: A, label: impl Into<String>, cx: &Context<Self>) -> Button {
         let label = label.into();
-        self.control(id.into(), label.clone(), false, true, cx)
-            .when(on, |d| {
-                d.bg(rgb(self.primary()))
-                    .text_color(rgb(self.ink()))
-                    .hover(|d| d.bg(rgb(self.primary())).opacity(0.86))
-            })
-            .child(div().truncate().child(label))
+        let enabled = match id {
+            A::Check | A::Install | A::Releases => {
+                !self.ui.checking && !self.working() && !self.recording
+            }
+            A::Tab(_) => self.session.tab != Tab::Quality || self.progress.is_none(),
+            _ => true,
+        };
+        self.control(id, label.clone(), false, enabled, cx)
+            .label(label)
     }
-    pub(super) fn toggle(
-        &self,
-        id: &str,
-        label: &str,
-        on: bool,
-        cx: &Context<Self>,
-    ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
-        let enabled = !matches!(
+    pub(super) fn toggle(&self, id: Flag, label: &str, on: bool, cx: &Context<Self>) -> Switch {
+        let locked = matches!(
             id,
-            "voices" | "teams" | "adaptive" | "analysis" | "auto-repair"
-        ) || !self.recording;
-        self.check(format!("toggle/{id}"), label.to_owned(), on, enabled, cx)
+            Flag::Voices | Flag::Teams | Flag::Adaptive | Flag::Analysis | Flag::AutoRepair
+        );
+        Switch::new(format!("{id:?}"))
+            .label(label.to_owned())
+            .checked(on)
+            .disabled(locked && self.recording)
+            .on_change(cx.listener(move |v, _, w, cx| v.click(A::Toggle(id), w, cx)))
     }
     pub(super) fn check(
         &self,
-        id: String,
+        id: A,
         label: String,
         on: bool,
         enabled: bool,
         cx: &Context<Self>,
-    ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
-        let c = self.colors();
-        self.control(id, label.clone(), on, enabled, cx)
-            .justify_start()
-            .h_auto()
-            .min_h(px(35.))
-            .py(px(6.))
-            .text_color(rgb(if on { c.accent } else { c.text }))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(if on { c.accent } else { c.muted }))
-                    .when(on, |d| d.bg(rgb(c.accent)).text_color(rgb(c.bg)).child("✓"))
-                    .text_center()
-                    .line_height(px(14.)),
-            )
-            .child(div().flex_1().child(label))
+    ) -> Checkbox {
+        Checkbox::new(format!("{id:?}"))
+            .label(label)
+            .checked(on)
+            .disabled(!enabled)
+            .on_change(cx.listener(move |v, _, w, cx| v.click(id.clone(), w, cx)))
     }
     pub(super) fn field(&self, id: &'static str, label: &'static str) -> Div {
         column()
-            .gap(px(5.))
+            .gap_1p5()
             .flex_shrink_0()
             .when(!label.is_empty(), |d| {
                 d.child(div().font_weight(FontWeight::SEMIBOLD).child(label))
             })
             .child(if let Some(e) = self.areas.get(id) {
-                Textarea::new(e).into_any_element()
+                Textarea::new(e)
+                    .readonly(self.recording && id == "context")
+                    .into_any_element()
             } else {
                 Input::new(&self.fields[id])
                     .id(id)
                     .aria_label(label)
-                    .readonly(self.recording && matches!(id, "context" | "pair"))
+                    .readonly(self.recording && id == "pair")
                     .into_any_element()
             })
     }
     pub(super) fn small(&self, s: impl Into<SharedString>) -> Div {
         div()
-            .text_size(px(12.))
+            .text_xs()
             .line_height(px(18.))
-            .text_color(rgb(self.colors().muted))
+            .opacity(0.8)
             .child(s.into())
     }
+    pub(super) fn captioned(&self, title: impl Into<SharedString>, detail: String) -> Div {
+        column()
+            .flex_1()
+            .gap_1()
+            .child(div().truncate().child(title.into()))
+            .child(
+                self.small(detail)
+                    .truncate()
+                    .font_weight(FontWeight::NORMAL),
+            )
+    }
     fn library(&self, width: f32, cx: &Context<Self>) -> Div {
-        let c = self.colors();
+        let c = cx.theme().colors;
         let idle = !self.recording && !self.working();
-        let mut list = column().id("list").overflow_y_scroll().flex_1();
+        let mut list = column().id("list").flex_1();
         if self.history.is_empty() {
             list = list.child(
                 div()
-                    .p(px(7.))
-                    .text_color(rgb(c.muted))
+                    .p_2()
+                    .text_color(c.muted_foreground)
                     .text_size(px(13.))
                     .child(t("Your recordings and notes will appear here.")),
             );
@@ -257,43 +180,42 @@ impl Desktop {
         for m in &self.history {
             list = list.child(
                 self.control(
-                    format!("open/{}", m.id),
+                    A::Open(m.id.clone()),
                     m.title.clone(),
                     self.id.as_ref() == Some(&m.id),
                     idle,
                     cx,
                 )
-                .flex_col()
-                .items_start()
                 .h(px(60.))
-                .gap(px(4.))
-                .child(div().w_full().truncate().child(m.title.clone()))
-                .child(self.small(stamp(&m.id)).font_weight(FontWeight::NORMAL)),
+                .justify_start()
+                .child(self.captioned(m.title.clone(), stamp(&m.id))),
             );
         }
         let mut d = column()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(c.rail))
+            .bg(c.sidebar)
             .border_r_1()
-            .border_color(rgb(c.line))
+            .border_color(c.border)
             .px(px(if width < 200. { 12. } else { 16. }))
-            .pt(px(28.))
-            .pb(px(18.))
+            .pt_7()
+            .pb_4()
             .child(
                 row()
-                    .pl(px(6.))
-                    .gap(px(10.))
-                    .mb(px(30.))
+                    .pl_1p5()
+                    .gap_2p5()
+                    .mb_7()
                     .child(
                         row()
                             .justify_center()
                             .size(px(34.))
-                            .rounded(px(10.))
-                            .bg(rgb(if self.prefs.light { 0x1556db } else { 0x123c78 }))
-                            .text_color(rgb(0x4af5f1))
-                            .child(icon("wave", 24.)),
+                            .rounded_lg()
+                            .bg(c.primary)
+                            .text_color(c.primary_foreground)
+                            .child(
+                                icon(Glyph::AudioLines, 24., cx).text_color(c.primary_foreground),
+                            ),
                     )
                     .child(
                         div()
@@ -303,48 +225,53 @@ impl Desktop {
                             .child("Minuta"),
                     )
                     .child(
-                        self.control("modal/locale", t("Interface language"), false, idle, cx)
-                            .border_1()
-                            .border_color(rgb(c.line))
-                            .h(px(30.))
-                            .px(px(6.))
-                            .text_size(px(12.))
-                            .child(tr("EN", "PL")),
+                        self.control(
+                            A::Modal(Page::Locale),
+                            t("Interface language"),
+                            false,
+                            idle,
+                            cx,
+                        )
+                        .border_1()
+                        .border_color(c.border)
+                        .h(px(30.))
+                        .px_1p5()
+                        .text_xs()
+                        .child(tr("EN", "PL")),
                     ),
             )
             .child(
-                self.control("new", t("New meeting"), false, idle, cx)
+                self.control(A::New, t("New meeting"), false, idle, cx)
                     .h(px(42.))
-                    .bg(rgb(0x1556db))
-                    .text_color(rgb(0xffffff))
-                    .hover(|d| d.bg(rgb(0x1e6af0)))
+                    .primary()
                     .child(div().text_size(px(20.)).child("＋"))
                     .child(t("New meeting")),
             )
             .child(
-                self.control("modal/teams", t("Test Teams"), false, idle, cx)
-                    .mt(px(10.))
+                self.control(A::Modal(Page::Tools), t("Test Teams"), false, idle, cx)
+                    .mt_2p5()
                     .h(px(42.))
                     .border_1()
-                    .border_color(rgb(c.line))
-                    .bg(rgb(c.panel))
-                    .child(icon("testTeams", 17.))
+                    .border_color(c.border)
+                    .bg(c.popover)
+                    .child(icon(Glyph::Activity, 17., cx))
                     .child(t("Test Teams")),
             )
             .child(
-                heading(t("Recent meetings"), c.muted)
-                    .ml(px(7.))
-                    .mt(px(32.))
-                    .mb(px(12.)),
+                heading(t("Recent meetings"), c.muted_foreground)
+                    .ml_2()
+                    .mt_8()
+                    .mb_3(),
             )
-            .child(list);
+            .child(list.overflow_y_scrollbar());
         for (id, glyph, label) in [
-            ("panel/keys", "menuKeys", t("API keys")),
-            ("panel/costs", "spending", t("API costs")),
-            ("all", "all", t("Meetings folder")),
-            ("modal/updates", "updates", t("Updates")),
+            (A::Panel(Page::Keys), Glyph::KeyRound, t("API keys")),
+            (A::Panel(Page::Costs), Glyph::ChartColumn, t("API costs")),
+            (A::All, Glyph::Folder, t("Meetings folder")),
+            (A::Modal(Page::Update), Glyph::Download, t("Updates")),
         ] {
-            let update = id == "modal/updates";
+            let all = id == A::All;
+            let update = id == A::Modal(Page::Update);
             let title = if update && let Some(v) = self.update["available"].as_str() {
                 format!("{}{}", t("Download "), v)
             } else {
@@ -360,66 +287,49 @@ impl Desktop {
                 )
                 .h(px(39.))
                 .justify_start()
-                .when(id == "all", |d| {
-                    d.mt(px(3.))
-                        .border_t_1()
-                        .border_color(rgb(c.line))
-                        .rounded_none()
+                .when(all, |d| {
+                    d.mt_1().border_t_1().border_color(c.border).rounded_none()
                 })
-                .child(icon(glyph, 17.).text_color(rgb(c.accent)))
+                .child(icon(glyph, 17., cx))
                 .child(title),
             );
         }
         d
     }
     fn rail(&self, cx: &Context<Self>) -> Div {
-        let c = self.colors();
+        let c = cx.theme().colors;
         let mut rail = column()
             .w(px(44.))
             .flex_shrink_0()
-            .bg(rgb(if self.prefs.light { 0xf6f9ff } else { 0x0b152a }))
+            .bg(c.sidebar)
             .border_l_1()
-            .border_color(rgb(c.line))
+            .border_color(c.border)
             .items_center()
-            .py(px(12.))
-            .gap(px(5.));
-        for (name, page, label, key) in [
-            ("toolNotes", Page::Notes, "My notes", "panel/notes"),
-            ("toolQA", Page::Ask, "Questions", "panel/qa"),
-            ("toolHint", Page::Hints, "Hint", "hide-hints"),
-            ("toolSummary", Page::Transcript, "Live notes", "hide-notes"),
+            .py_3()
+            .gap_1p5();
+        for (name, page, label) in [
+            (Glyph::NotebookPen, Page::Notes, "My notes"),
+            (Glyph::MessageSquareText, Page::Ask, "Questions"),
+            (Glyph::Lightbulb, Page::Hints, "Hint"),
+            (Glyph::ListChecks, Page::Transcript, "Live notes"),
             (
-                "toolTopics",
+                Glyph::ClipboardCheck,
                 Page::Topics,
                 "Meeting goal and topics",
-                "panel/topics",
             ),
-            (
-                "toolModels",
-                Page::Models,
-                "Models and account",
-                "panel/models",
-            ),
-            (
-                "toolTerms",
-                Page::Language,
-                "Languages and vocabulary",
-                "panel/terms",
-            ),
-            ("toolPrompts", Page::Prompts, "Prompts", "panel/prompts"),
-            ("toolAudio", Page::Audio, "Audio", "panel/audio"),
-            (
-                "toolCosts",
-                Page::Costs,
-                "Costs and response times",
-                if self.id.is_some() {
-                    "panel/bill"
-                } else {
-                    "panel/costs"
-                },
-            ),
-            ("toolKeys", Page::Keys, "API keys", "panel/keys"),
+            (Glyph::Layers, Page::Models, "Models and account"),
+            (Glyph::BookOpen, Page::Language, "Languages and vocabulary"),
+            (Glyph::SquareTerminal, Page::Prompts, "Prompts"),
+            (Glyph::Mic, Page::Audio, "Audio"),
+            (Glyph::ChartColumn, Page::Costs, "Costs and response times"),
+            (Glyph::KeyRound, Page::Keys, "API keys"),
         ] {
+            let key = match page {
+                Page::Hints => A::HideHints,
+                Page::Transcript => A::HideNotes,
+                Page::Costs if self.meter["costs"].is_object() => A::Bill,
+                _ => A::Panel(page),
+            };
             let live = matches!(
                 page,
                 Page::Notes | Page::Ask | Page::Hints | Page::Transcript
@@ -430,7 +340,7 @@ impl Desktop {
             if page == Page::Topics && self.recording {
                 rail = rail
                     .child(div().flex_1())
-                    .child(div().w(px(24.)).h(px(1.)).bg(rgb(c.line)));
+                    .child(div().w(px(24.)).h(px(1.)).bg(c.border));
             }
             let active = match page {
                 Page::Hints => !self.ui.no_hints,
@@ -441,18 +351,17 @@ impl Desktop {
                 self.control(key, t(label), active, true, cx)
                     .size(px(36.))
                     .p_0()
-                    .text_color(rgb(if active { c.accent } else { c.muted }))
-                    .child(icon(name, 20.).text_color(rgb(if active {
-                        c.accent
+                    .child(icon(name, 20., cx).text_color(if active {
+                        c.primary
                     } else {
-                        c.muted
-                    }))),
+                        c.muted_foreground
+                    })),
             );
         }
         rail
     }
     fn toolbar(&self, width: f32, cx: &Context<Self>) -> Div {
-        let c = self.colors();
+        let c = cx.theme().colors;
         let small = width <= 680.;
         let visible = self.sidebar && self.ui.sidebar(self.ui.width + width + 51.) > 0.;
         let mut bar = row()
@@ -460,9 +369,9 @@ impl Desktop {
             .h(px(34.))
             .flex_shrink_0()
             .child(
-                self.control("sidebar", t("Meeting list"), visible, true, cx)
-                    .px(px(6.))
-                    .child(icon("toggleMeetings", 17.).text_color(rgb(c.accent))),
+                self.control(A::Sidebar, t("Meeting list"), visible, true, cx)
+                    .px_1p5()
+                    .child(icon(Glyph::PanelLeft, 17., cx)),
             );
         let title = if self.recording {
             self.meeting_heading(cx)
@@ -477,18 +386,18 @@ impl Desktop {
                 .min_w_0()
                 .truncate()
                 .text_size(px(13.))
-                .text_color(rgb(c.muted))
+                .text_color(c.muted_foreground)
                 .when(self.recording, |d| {
                     d.text_size(px(if small { 15. } else { 19. }))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(c.text))
+                        .text_color(c.foreground)
                 })
                 .child(title),
         );
         for (id, glyph, title, on) in [
             (
-                "panel/qa",
-                "historyQA",
+                A::Panel(Page::Ask),
+                Glyph::MessageSquareText,
                 if self.ui.visible(Page::Ask) {
                     "Hide questions"
                 } else {
@@ -497,26 +406,26 @@ impl Desktop {
                 self.ui.visible(Page::Ask),
             ),
             (
-                "toggle/metrics",
-                "toggleMetrics",
+                A::Toggle(Flag::Metrics),
+                Glyph::Activity,
                 "Metrics",
                 self.prefs.metrics,
             ),
             (
-                "panel/prompts",
-                "editPrompts",
+                A::Panel(Page::Prompts),
+                Glyph::SquareTerminal,
                 "Prompts",
                 self.ui.visible(Page::Prompts),
             ),
             (
-                "panel/audio",
-                "sound",
+                A::Panel(Page::Audio),
+                Glyph::Mic,
                 "Audio",
                 self.ui.visible(Page::Audio),
             ),
             (
-                "settings",
-                "settings",
+                A::Settings,
+                Glyph::SlidersHorizontal,
                 "Settings",
                 self.ui.docked()
                     && self
@@ -526,116 +435,154 @@ impl Desktop {
                         .any(|p| !matches!(p, Page::Notes | Page::Ask)),
             ),
         ] {
-            if !self.recording && !matches!(glyph, "sound" | "settings")
-                || glyph == "historyQA" && !self.prefs.analysis
+            if !self.recording && !matches!(glyph, Glyph::Mic | Glyph::SlidersHorizontal)
+                || glyph == Glyph::MessageSquareText && !self.prefs.analysis
             {
                 continue;
             }
             let show = if self.recording {
-                width > 700. || (width > 550. && glyph != "toggleMetrics")
+                width > 700. || (width > 550. && glyph != Glyph::Activity)
             } else {
                 width > 440.
             };
             bar = bar.child(
                 self.control(id, t(title), on, self.busy.is_none(), cx)
                     .px(px(if small { 5. } else { 9. }))
-                    .child(icon(glyph, 17.).text_color(rgb(c.accent)))
+                    .child(icon(glyph, 17., cx))
                     .when(show, |d| d.child(t(title)))
-                    .when(glyph == "sound" && width > 550., |d| {
+                    .when(glyph == Glyph::Mic && width > 550., |d| {
                         d.child(
                             div()
                                 .text_size(px(11.))
-                                .px(px(5.))
-                                .py(px(2.))
+                                .px_1p5()
+                                .py_0p5()
                                 .rounded(px(5.))
-                                .bg(rgb(c.soft))
+                                .bg(c.secondary)
                                 .child(self.prefs.ids.len().to_string()),
                         )
                     }),
             );
         }
-        let mut themes = row()
-            .border_1()
-            .border_color(rgb(c.line))
-            .rounded(px(10.))
-            .p(px(3.));
+        let mut themes = row().border_1().border_color(c.border).rounded_lg().p_1();
         for (id, glyph, name, active) in [
-            ("theme/light", "themeLight", "Light theme", self.prefs.light),
-            ("theme/dark", "themeDark", "Dark theme", !self.prefs.light),
+            (
+                A::Theme(true),
+                Glyph::Sun,
+                "Light theme",
+                !cx.theme().is_dark(),
+            ),
+            (
+                A::Theme(false),
+                Glyph::Moon,
+                "Dark theme",
+                cx.theme().is_dark(),
+            ),
         ] {
             themes = themes.child(
                 self.control(id, t(name), false, true, cx)
                     .size(px(25.))
                     .p_0()
                     .rounded(px(7.))
-                    .text_color(rgb(c.muted))
+                    .text_color(c.muted_foreground)
                     .when(active, |d| {
-                        d.bg(rgb(self.primary())).text_color(rgb(self.ink()))
+                        d.bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
                     })
-                    .child(icon(glyph, 16.).text_color(rgb(if active {
-                        self.ink()
+                    .child(icon(glyph, 16., cx).text_color(if active {
+                        cx.theme().primary_foreground
                     } else {
-                        c.muted
-                    }))),
+                        c.muted_foreground
+                    })),
             );
         }
         bar.child(themes)
     }
 
-    pub(super) fn divider(&self, axis: Split, space: f32, cx: &Context<Self>) -> impl IntoElement {
-        let horizontal = axis == Split::Width;
-        let start = match axis {
-            Split::Width => self.ui.width,
-            Split::Tools => self.ui.tool_share,
-            Split::Live => self.prefs.hint_share,
+    pub(super) fn split(
+        &self,
+        axis: Split,
+        initial: f32,
+        first: Div,
+        second: Div,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use gpui_kit::component::resizable::*;
+        let id = format!("{axis:?}-{}", self.ui.layout_revision);
+        let pane = |child| {
+            resizable_panel()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(child)
         };
-        let c = self.colors();
-        row()
-            .id(SharedString::from(format!("divider-{axis:?}")))
-            .test_support()
-            .justify_center()
-            .flex_shrink_0()
-            .bg(rgb(c.bg))
-            .when(horizontal, |d| d.w(px(7.)).h_full().cursor_col_resize())
-            .when(!horizontal, |d| d.h(px(8.)).w_full().cursor_row_resize())
-            .hover(|d| d.bg(rgb(c.soft)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
-                    w.focus(&v.focus, cx);
-                    v.ui.handle = Some(axis);
-                    if e.click_count == 2 {
+        let mut a = pane(first);
+        let mut b = pane(second);
+        let group = if axis == Split::Width {
+            b = b.fixed().size(px(initial)).size_range(px(254.)..px(700.));
+            a = a.size_range(px(330.)..px(10000.));
+            h_resizable(id)
+        } else {
+            let min = if axis == Split::Tools { 164. } else { 110. };
+            a = a.size(px(initial)).size_range(px(min)..px(10000.));
+            b = b.size_range(px(min)..px(10000.));
+            v_resizable(id)
+        };
+        let view = cx.entity().downgrade();
+        let handle = resize_handle_appearance();
+        group
+            .child(a)
+            .child(b)
+            .with_handle_appearance(std::rc::Rc::new(move |h, w, cx| {
+                let view = view.clone();
+                Some(
+                    div()
+                        .id(format!("divider-{axis:?}"))
+                        .test_support()
+                        .size_full()
+                        .on_mouse_down(MouseButton::Left, move |e, w, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                w.focus(&v.focus, cx);
+                                v.ui.handle = Some(axis);
+                                if e.click_count == 2 {
+                                    v.ui.layout_revision += 1;
+                                    v.resize(
+                                        axis,
+                                        match axis {
+                                            Split::Width => 0.,
+                                            Split::Live => 0.55,
+                                            Split::Tools => 0.5,
+                                        },
+                                    );
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .children(handle(h, w, cx))
+                        .into_any_element(),
+                )
+            }))
+            .on_resize(
+                cx.listener(move |v, state: &Entity<ResizableState>, _, cx| {
+                    if let [a, b] = state.read(cx).sizes().as_slice() {
+                        let (a, b) = (f32::from(*a), f32::from(*b));
                         v.resize(
                             axis,
                             match axis {
-                                Split::Width => 0.,
-                                Split::Live => 0.55,
-                                Split::Tools => 0.5,
+                                Split::Width => b,
+                                Split::Tools => (a - 164.) / (a + b - 328.).max(1.),
+                                Split::Live => a / (a + b).max(1.),
                             },
                         );
-                        v.ui.drag = None;
+                        if let Err(e) = v.persist(cx) {
+                            v.message = e;
+                        }
                         cx.notify();
-                        return;
                     }
-                    v.ui.drag = Some((
-                        axis,
-                        if horizontal {
-                            e.position.x.into()
-                        } else {
-                            e.position.y.into()
-                        },
-                        start,
-                        space.max(1.),
-                    ));
                 }),
             )
-            .child(if horizontal {
-                div().w(px(1.)).h_full().bg(rgb(c.line))
-            } else {
-                div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(c.muted))
-            })
     }
     pub(super) fn deck(&self, width: f32, height: f32, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
         let live = self.recording;
         let narrow = width <= 680.;
         let tight = height <= 700.;
@@ -654,11 +601,11 @@ impl Desktop {
                 div()
                     .size(px(7.))
                     .rounded_full()
-                    .bg(rgb(if live && !self.paused {
-                        0xff39b6
+                    .bg(if live && !self.paused {
+                        c.danger
                     } else {
-                        0x2bf5e2
-                    })),
+                        c.success
+                    }),
             )
             .child(
                 div()
@@ -674,14 +621,10 @@ impl Desktop {
             .flex()
             .flex_shrink_0()
             .rounded(px(if live { 15. } else { 21. }))
-            .text_color(rgb(0xffffff))
+            .text_color(c.foreground)
             .border_1()
-            .border_color(rgb(0x24518a))
-            .bg(linear_gradient(
-                112.,
-                linear_color_stop(rgb(0x0b2551), 0.),
-                linear_color_stop(rgb(0x0c497d), 1.),
-            ));
+            .border_color(c.border)
+            .bg(c.primary.opacity(0.08));
         let wave_h = if live {
             if tight { 32. } else { 36. }
         } else {
@@ -698,7 +641,7 @@ impl Desktop {
                     * (0.34 + 0.64 * (x * 1.7).cos().abs())
             };
             let mix = (x * 0.065).sin().powi(2);
-            let color = rgb(0x38b2ff).blend(rgb(0x5cffdb).opacity(mix));
+            let color = c.primary.blend(c.success.opacity(mix));
             wave = wave.child(
                 div()
                     .rounded_full()
@@ -715,31 +658,16 @@ impl Desktop {
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
-            for (id, text) in [("pause", pause), ("stop", t("Stop"))] {
-                let stop = id == "stop";
+            for (id, text) in [(A::Pause, pause), (A::Stop, t("Stop"))] {
+                let stop = id == A::Stop;
                 actions = actions.child(
                     self.control(id, text, false, available, cx)
                         .rounded_full()
                         .h(px(if narrow { 32. } else { 39. }))
                         .px(px(if narrow { 8. } else { 16. }))
                         .text_size(px(if narrow { 12. } else { 13. }))
-                        .bg(if stop {
-                            rgba(0xff62baff)
-                        } else {
-                            rgba(0xffffff22)
-                        })
-                        .text_color(rgb(if stop { 0x31001c } else { 0xffffff }))
-                        .hover(|d| {
-                            d.opacity(0.8).bg(if stop {
-                                rgba(0xff86d0ff)
-                            } else {
-                                rgba(0xffffff44)
-                            })
-                        })
-                        .when(stop, |d| {
-                            d.child(div().size(px(11.)).rounded(px(2.)).bg(rgb(0x31001c)))
-                        })
-                        .child(text),
+                        .when(stop, |b| b.danger())
+                        .label(text),
                 );
             }
             deck = deck
@@ -757,8 +685,8 @@ impl Desktop {
             deck.child(actions)
         } else {
             deck.flex_col()
-                .py(px(17.))
-                .px(px(25.))
+                .py_4()
+                .px_6()
                 .child(
                     row()
                         .justify_between()
@@ -766,36 +694,29 @@ impl Desktop {
                         .child(status)
                         .child(clock),
                 )
-                .child(wave.w_full().mt(px(8.)).mb(px(15.)))
+                .child(wave.w_full().mt_2().mb_4())
                 .child(
                     row().justify_center().child(
                         self.control(
-                            "start",
+                            A::Start,
                             t("Start recording"),
                             false,
                             available && self.needs(cx).is_none() && !self.prefs.ids.is_empty(),
                             cx,
                         )
                         .h(px(45.))
-                        .px(px(22.))
-                        .gap(px(10.))
-                        .text_size(px(14.))
+                        .px_5()
+                        .gap_2p5()
+                        .text_sm()
                         .rounded_full()
-                        .bg(linear_gradient(
-                            110.,
-                            linear_color_stop(rgb(0x2bf3d0), 0.),
-                            linear_color_stop(rgb(0x42ddff), 1.),
-                        ))
-                        .hover(|d| d.bg(rgb(0x54f5ee)))
-                        .text_color(rgb(0x031c3d))
-                        .child(div().size(px(12.)).rounded_full().bg(rgb(0x031c3d)))
-                        .child(t("Start recording")),
+                        .primary()
+                        .label(t("Start recording")),
                     ),
                 )
         }
     }
     fn home(&self, width: f32, h: f32, w: &Window, cx: &Context<Self>) -> Div {
-        let c = self.colors();
+        let c = cx.theme().colors;
         let title = self.get("title", cx);
         let config = self.config(cx);
         let local = config.model == "whisper";
@@ -818,11 +739,11 @@ impl Desktop {
             .join(" · ");
         let mut quick = column()
             .flex_shrink_0()
-            .bg(rgb(c.panel))
+            .bg(c.popover)
             .border_1()
-            .border_color(rgb(c.line))
-            .rounded(px(16.))
-            .px(px(18.));
+            .border_color(c.border)
+            .rounded_xl()
+            .px_4();
         let model = if local { "Whisper" } else { &config.model };
         let tag = if local && !self.prefs.analysis {
             format!("{model}{}", t(" · local"))
@@ -834,74 +755,32 @@ impl Desktop {
         } else {
             config.languages.join(" + ").to_uppercase()
         };
-        for (p, id, glyph, label, detail) in [
-            (
-                Page::Audio,
-                "panel/audio",
-                "mic",
-                "Audio",
-                if chosen.is_empty() {
-                    t("Choose devices").into()
-                } else {
-                    chosen
-                },
-            ),
-            (
-                Page::Models,
-                "panel/models",
-                "wave",
-                "Models and account",
-                tag,
-            ),
-            (
-                Page::Language,
-                "panel/terms",
-                "languageQuick",
-                "Languages and vocabulary",
-                format!(
-                    "{languages}{}{}",
-                    t(" · Terms: "),
-                    actions::entries(&self.get("words", cx)).len()
-                ),
-            ),
+        let devices = if chosen.is_empty() {
+            t("Choose devices").into()
+        } else {
+            chosen
+        };
+        let terms = actions::entries(&self.get("words", cx)).len();
+        let languages = format!("{languages}{}{terms}", t(" · Terms: "));
+        for (page, glyph, detail) in [
+            (Page::Audio, Glyph::Mic, devices),
+            (Page::Models, Glyph::AudioLines, tag),
+            (Page::Language, Glyph::Globe, languages),
         ] {
+            let label = panels::name(page);
             quick = quick.child(
-                self.control(id, t(label), self.ui.visible(p), true, cx)
+                self.control(A::Panel(page), label, self.ui.visible(page), true, cx)
                     .justify_start()
-                    .p_0()
-                    .px(px(4.))
+                    .px_1()
                     .h(px(72.))
-                    .gap(px(15.))
+                    .gap_4()
                     .rounded_none()
-                    .when(p != Page::Audio, |d| {
-                        d.border_t_1().border_color(rgb(c.line))
+                    .when(page != Page::Audio, |d| {
+                        d.border_t_1().border_color(c.border)
                     })
-                    .child(
-                        div()
-                            .text_color(rgb(c.other))
-                            .child(icon(glyph, 20.).text_color(rgb(c.other))),
-                    )
-                    .child(
-                        column()
-                            .flex_1()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .text_color(rgb(if self.ui.visible(p) {
-                                        c.accent
-                                    } else {
-                                        c.text
-                                    }))
-                                    .child(t(label)),
-                            )
-                            .child(
-                                self.small(detail)
-                                    .truncate()
-                                    .font_weight(FontWeight::NORMAL),
-                            ),
-                    )
-                    .child(div().text_size(px(20.)).text_color(rgb(c.muted)).child("›")),
+                    .child(icon(glyph, 20., cx))
+                    .child(self.captioned(label, detail))
+                    .child("›"),
             );
         }
         let mut notice = if local {
@@ -940,7 +819,7 @@ impl Desktop {
         let editor = &self.fields["title"];
         let mut d = column()
             .flex_shrink_0()
-            .child(div().h(px(45.)).my(px(16.)).child(
+            .child(div().h(px(45.)).my_4().child(
                 if editor.read(cx).focus_handle(cx).is_focused(w) {
                     Input::new(editor)
                         .appearance(false)
@@ -973,32 +852,32 @@ impl Desktop {
             ))
             .child(self.deck(width, h, cx))
             .child(
-                heading(t("Before the meeting"), c.muted)
-                    .mt(px(25.))
-                    .mb(px(10.)),
+                heading(t("Before the meeting"), c.muted_foreground)
+                    .mt_6()
+                    .mb_2p5(),
             )
             .child(quick)
             .child(
-                self.button("panel/topics", t("Meeting goal and topics ›"), false, cx)
+                self.button(A::Panel(Page::Topics), t("Meeting goal and topics ›"), cx)
                     .justify_start()
                     .p_0()
-                    .mt(px(3.)),
+                    .mt_1(),
             )
-            .child(self.small(notice).mt(px(10.)));
+            .child(self.small(notice).mt_2p5());
         if let Some(reason) = self.needs(cx) {
             let key = if reason.starts_with(t("Missing API key")) {
-                "panel/keys"
+                A::Panel(Page::Keys)
             } else {
-                "settings"
+                A::Settings
             };
-            d = d.child(self.button(key, reason, true, cx).mt(px(9.)));
+            d = d.child(self.button(key, reason, cx).primary().mt_2p5());
         }
         d
     }
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = self.colors();
+        let c = cx.theme().colors;
         let width = f32::from(w.viewport_size().width);
         let h = f32::from(w.viewport_size().height);
         self.ui.width = Workspace::width(width, self.prefs.panel_width);
@@ -1007,11 +886,7 @@ impl Render for Desktop {
         } else {
             0.
         };
-        let dock = if self.ui.docked() {
-            self.ui.width + 7.
-        } else {
-            0.
-        };
+        let dock = if self.ui.docked() { self.ui.width } else { 0. };
         let available = (width - 44. - side - dock).max(1.);
         let pad = if self.recording {
             10.
@@ -1053,11 +928,11 @@ impl Render for Desktop {
             body = body.child(
                 column()
                     .id("setup")
-                    .overflow_y_scroll()
                     .flex_1()
                     .px(px(pad))
-                    .pb(px(24.))
-                    .child(self.home(inner, h, w, cx)),
+                    .pb_6()
+                    .child(self.home(inner, h, w, cx))
+                    .overflow_y_scrollbar(),
             );
         }
         let mut screen = row()
@@ -1065,41 +940,26 @@ impl Render for Desktop {
             .relative()
             .track_focus(&self.focus)
             .items_stretch()
-            .bg(rgb(c.bg))
-            .text_color(rgb(c.text))
-            .text_size(px(14.))
+            .bg(c.background)
+            .text_color(c.foreground)
+            .text_sm()
             .font_family("Segoe UI")
-            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.hotkey(e, w, cx)))
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if let Some((axis, pos, initial, space)) = v.ui.drag
-                    && e.dragging()
-                {
-                    let delta = if axis == Split::Width {
-                        pos - f32::from(e.position.x)
-                    } else {
-                        (f32::from(e.position.y) - pos) / space
-                    };
-                    v.resize(axis, initial + delta);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
-                    if v.ui.drag.take().is_some() {
-                        let _ = v.persist(cx);
-                    }
-                }),
-            );
+            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.hotkey(e, w, cx)));
         if side > 0. {
             screen = screen.child(self.library(side, cx));
         }
-        screen = screen.child(row().flex_1().min_w_0().justify_center().child(body));
-        if dock > 0. {
-            screen = screen
-                .child(self.divider(Split::Width, 1., cx))
-                .child(self.dock(h, cx));
-        }
+        let center = row().size_full().min_w_0().justify_center().child(body);
+        screen = if dock > 0. {
+            screen.child(column().flex_1().child(self.split(
+                Split::Width,
+                self.ui.width,
+                center,
+                self.dock(h, cx),
+                cx,
+            )))
+        } else {
+            screen.child(center.flex_1())
+        };
         screen = screen.child(
             row()
                 .id("rail")
@@ -1107,9 +967,6 @@ impl Render for Desktop {
                 .flex_shrink_0()
                 .child(self.rail(cx)),
         );
-        if let Some(page) = self.ui.modal {
-            screen = screen.child(self.modal(page, width, h, cx));
-        }
         screen
     }
 }

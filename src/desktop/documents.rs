@@ -320,16 +320,16 @@ impl Comparison {
 impl Desktop {
     pub(super) fn attach_image(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         match jpeg(bytes) {
-            Ok(j) => self.ui.image = Some(j),
+            Ok(j) => self.session.image = Some(j),
             Err(e) => self.message = e,
         }
         cx.notify();
     }
-    pub(super) fn choose_files(&mut self, kind: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_files(&mut self, kind: A, w: &mut Window, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: kind == "files-ref",
+            multiple: kind == A::FilesRef,
             prompt: None,
         });
         let id = self.id.clone();
@@ -351,15 +351,17 @@ impl Desktop {
         })
         .detach();
     }
-    pub(super) fn consume_file(&mut self, path: &Path, kind: &str) -> Result<()> {
+    pub(super) fn consume_file(&mut self, path: &Path, kind: &A) -> Result<()> {
         let ext = path
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
         match kind {
-            "image" => self.ui.image = Some(jpeg(&fs::read(path).map_err(|e| e.to_string())?)?),
-            "files-ref" => {
+            A::Image => {
+                self.session.image = Some(jpeg(&fs::read(path).map_err(|e| e.to_string())?)?)
+            }
+            A::FilesRef => {
                 if !matches!(ext.as_str(), "md" | "txt" | "csv") {
                     return Err(t("Choose TXT, MD or CSV.").into());
                 }
@@ -367,7 +369,7 @@ impl Desktop {
                 if text.trim().is_empty() || text.contains('\0') {
                     return Err(t("No readable text.").into());
                 }
-                self.ui.files.push((
+                self.session.files.push((
                     path.file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -388,9 +390,10 @@ impl Desktop {
                     )
                     .into());
                 }
-                self.ui.comparison.source = rows;
-                self.ui.comparison.align(&self.review);
-                self.ui.quality_filter = "teams".into();
+                self.session.gap = None;
+                self.session.comparison.source = rows;
+                self.session.comparison.align(&self.review);
+                self.session.quality_filter = "teams".into();
             }
         }
         Ok(())

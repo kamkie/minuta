@@ -1,4 +1,4 @@
-use super::{Desktop, Page, Preferences, actions::split_line, backend, view::clock};
+use super::{A, Desktop, Page, Preferences, actions::split_line, backend, view::clock};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
 #[test]
@@ -60,28 +60,52 @@ fn profiles_keep_independent_models_and_vocabulary() {
 }
 
 #[test]
+fn every_polish_label_has_a_translation() {
+    crate::i18n::set_ui_language("pl");
+    let literal = regex::Regex::new(r#"\bt\(\s*"([^"]+)""#).unwrap();
+    let catalog = include_str!("resources.rs").split_once("fn t(").unwrap().1;
+    let check = |key: &str| {
+        let translated = super::t(key);
+        assert_ne!(translated, key, "{key}");
+        assert!(
+            !translated.is_empty() && !translated.starts_with("<svg"),
+            "{key}"
+        );
+    };
+    for key in catalog
+        .lines()
+        .filter_map(|s| s.trim().strip_prefix('"')?.split_once("\" =>").map(|x| x.0))
+    {
+        check(key);
+    }
+    for path in std::fs::read_dir("src/desktop")
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| !p.ends_with("tests.rs") && p.extension().is_some_and(|x| x == "rs"))
+    {
+        let source = std::fs::read_to_string(path).unwrap();
+        for label in literal.captures_iter(&source) {
+            check(&label[1]);
+        }
+    }
+}
+#[test]
 fn native_workspace_icons_and_prompts() {
-    for name in [
-        "toolNotes",
-        "toolQA",
-        "toolHint",
-        "toolSummary",
-        "toolTopics",
-        "toolModels",
-        "toolTerms",
-        "toolPrompts",
-        "mic",
-        "toolCosts",
-        "toolKeys",
-        "wave",
-        "testTeams",
-        "themeDark",
-        "themeLight",
-        "settings",
-    ] {
-        let svg = super::resources::icon_svg(name);
-        let doc = roxmltree::Document::parse(svg).unwrap();
-        assert!(doc.root_element().first_element_child().is_some(), "{name}");
+    use gpui_kit::AssetSource;
+    let paths = super::resources::Icons.list("").unwrap();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let data = super::resources::icon_svg(&path);
+        let svg = std::str::from_utf8(&data).unwrap();
+        assert!(svg.trim_start().starts_with("<svg"), "{path}");
+        assert!(
+            roxmltree::Document::parse(svg)
+                .unwrap()
+                .root_element()
+                .first_element_child()
+                .is_some(),
+            "{path}"
+        );
     }
     for key in [
         "ask_prompt",
@@ -109,68 +133,99 @@ fn unreadable_settings_survive_default_save() {
     );
 }
 
-#[gpui_kit::test]
-fn controls_and_archive(cx: &mut TestAppContext) {
-    let temp = tempfile::tempdir().unwrap();
-    // GPUI's deterministic scheduler must also receive Tokio wakeups on this thread.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+const ID: &str = "20250102030405006";
+struct Fixture {
+    _temp: tempfile::TempDir,
+    rt: tokio::runtime::Runtime,
+    handle: gpui_kit::AnyWindowHandle,
+    entity: gpui_kit::Entity<Desktop>,
+}
+impl Fixture {
+    fn new(cx: &mut TestAppContext, open: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        // GPUI's deterministic scheduler must also receive Tokio wakeups on this thread.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = backend(temp.path().join("Spotkania")).unwrap();
+        Preferences::default().save(&app.root).unwrap();
+        let id = ID;
+        let dir = app.root.join(id);
+        std::fs::create_dir(&dir).unwrap();
+        crate::store::save(
+            &dir,
+            &crate::store::Meeting {
+                id: id.into(),
+                title: "Review".into(),
+                language: "pl".into(),
+                duration: 8200,
+                context: "Agenda".into(),
+                manual: "Draft".into(),
+            },
+        )
         .unwrap();
-    let app = backend(temp.path().join("Spotkania")).unwrap();
-    let prefs = Preferences {
-        polish: false,
-        ..Default::default()
-    };
-    prefs.save(&app.root).unwrap();
-    let id = "20250102030405006";
-    let dir = app.root.join(id);
-    std::fs::create_dir(&dir).unwrap();
-    crate::store::save(
-        &dir,
-        &crate::store::Meeting {
-            id: id.into(),
-            title: "Review".into(),
-            language: "pl".into(),
-            duration: 8200,
-            context: "Agenda".into(),
-            manual: "Draft".into(),
-        },
-    )
-    .unwrap();
-    crate::store::recover_transcript(&dir, "[00:02] Ja · Test").unwrap();
-    cx.update(gpui_kit::init);
-    let mut entity = None;
-    let handle = cx.open_window(size(px(760.), px(600.)), |w, cx| {
-        let view = cx.new(|cx| Desktop::new(app.clone(), rt.handle().clone(), w, cx));
-        entity = Some(view.clone());
-        Root::new(view, w, cx)
-    });
-    let entity = entity.unwrap();
-    let settle = |cx: &mut TestAppContext| {
+        crate::store::recover_transcript(&dir, "[00:02] Ja · Test").unwrap();
+        cx.update(gpui_kit::init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(760.), px(600.)), |w, cx| {
+            let view = cx.new(|cx| Desktop::new(app.clone(), rt.handle().clone(), w, cx));
+            entity = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+
+        let f = Self {
+            _temp: temp,
+            rt,
+            handle: handle.into(),
+            entity: entity.unwrap(),
+        };
+        f.settle(cx);
+        if open {
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+            });
+            f.settle(cx);
+        }
+        f
+    }
+    fn settle(&self, cx: &mut TestAppContext) {
         for _ in 0..250 {
-            rt.block_on(tokio::task::yield_now());
+            self.rt.block_on(tokio::task::yield_now());
             cx.run_until_parked();
-            if cx.update(|cx| entity.read(cx).pending == 0) {
+            if cx.update(|cx| self.entity.read(cx).pending == 0) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("desktop worker did not finish")
-    };
-    settle(cx);
-    cx.update_window(handle.into(), |_, w, cx| {
-        w.render_frame(cx);
-        w.within("toolbar").click("panel/audio", cx);
+    }
+    fn run(
+        &self,
+        cx: &mut TestAppContext,
+        test: impl FnOnce(&gpui_kit::Entity<Desktop>, &mut gpui_kit::Window, &mut gpui_kit::App),
+    ) {
+        cx.update_window(self.handle, |_, w, cx| {
+            w.render_frame(cx);
+            test(&self.entity, w, cx)
+        })
+        .unwrap();
+    }
+}
+#[gpui_kit::test]
+fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        w.within("toolbar").click("Panel(Audio)", cx);
         assert!(entity.read(cx).ui.visible(Page::Audio));
         let original = entity.read(cx).prefs.ids.clone();
-        w.click("device/0", cx);
+        w.click("Device(0)", cx);
         assert_eq!(entity.read(cx).prefs.ids, original);
         assert_ne!(entity.read(cx).ui.devices, original);
-        w.click("apply-audio", cx);
+        w.click("ApplyAudio", cx);
         assert!(!entity.read(cx).ui.docked());
-        w.within("rail").click("panel/terms", cx);
-        entity.update(cx, |v, cx| v.click("language-add/en", w, cx));
+        w.within("rail").click("Panel(Language)", cx);
+        entity.update(cx, |v, cx| v.click(A::LanguageAdd("en"), w, cx));
         assert!(
             entity
                 .read(cx)
@@ -179,23 +234,28 @@ fn controls_and_archive(cx: &mut TestAppContext) {
                 .iter()
                 .any(|k| k == "en")
         );
-        w.within("rail").click("panel/prompts", cx);
+        w.within("rail").click("Panel(Prompts)", cx);
         assert_eq!(entity.read(cx).ui.panels.len(), 2);
-        w.within("rail").click("panel/models", cx);
+        w.within("rail").click("Panel(Models)", cx);
         assert_eq!(entity.read(cx).ui.panels, [Page::Prompts, Page::Models]);
-        w.within("toolbar").click("settings", cx);
+        w.within("toolbar").click("Settings", cx);
         assert!(!entity.read(cx).ui.docked());
         assert_eq!(entity.read(cx).history.len(), 1);
-        w.click("open/20250102030405006", cx);
-    })
-    .unwrap();
-    settle(cx);
-    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("Open(\"20250102030405006\")", cx);
+    });
+    f.settle(cx);
+    f.run(cx, |entity, _w, cx| {
         let v = entity.read(cx);
-        assert_eq!(v.id.as_deref(), Some(id), "{}", v.message);
+        assert_eq!(v.id.as_deref(), Some(ID), "{}", v.message);
         assert_eq!(v.get("manual", cx), "Draft");
         assert_eq!(v.meeting_heading(cx), "Review");
         assert_eq!(v.lines.len(), 1);
+    });
+}
+#[gpui_kit::test]
+fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.set("openai_key", "sensitive", w, cx);
             v.set("goal", "Test goal", w, cx);
@@ -203,7 +263,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.persist(cx).unwrap();
             v.topic_error = Some("broken".into());
             v.set("topic", "Keep draft", w, cx);
-            v.click("topic", w, cx);
+            v.click(A::Topic, w, cx);
             assert!(v.topics.topics.is_empty());
             assert_eq!(v.get("topic", cx), "Keep draft");
             v.topic_error = None;
@@ -219,48 +279,79 @@ fn controls_and_archive(cx: &mut TestAppContext) {
                 remaining: std::time::Duration::ZERO,
                 lifetime: ttl,
             });
-            v.click("hide/0", w, cx);
+            v.click(A::Hide(0), w, cx);
             assert_eq!(v.hints[0].remaining, ttl);
-            v.click("pin/0", w, cx);
+            v.click(A::Pin(0), w, cx);
             assert!(!v.hints[0].topic.is_empty());
             assert_eq!(v.topics.topics.len(), 1);
-            v.click("later/0", w, cx);
+            v.click(A::Later(0), w, cx);
             assert!(matches!(
                 v.topics.topics[0].status,
                 crate::store::TopicStatus::Deferred
             ));
             v.topics.memory["cursor"] = serde_json::json!([19, 22]);
-            v.click("undo-topic", w, cx);
-            v.click("later/0", w, cx);
+            v.click(A::UndoTopic, w, cx);
+            v.click(A::Later(0), w, cx);
             v.set("topic", "Another", w, cx);
-            v.click("topic", w, cx);
-            assert!(v.ui.undo_topic.is_none());
-            v.click("undo-topic", w, cx);
+            v.click(A::Topic, w, cx);
+            assert!(v.session.undo_topic.is_none());
+            v.click(A::UndoTopic, w, cx);
             assert!(matches!(
                 v.topics.topics[0].status,
                 crate::store::TopicStatus::Deferred
             ));
-            v.click("reopen/0", w, cx);
-            v.click("delete-topic/1", w, cx);
+            v.click(A::Reopen(0), w, cx);
+            v.click(A::DeleteTopic(1), w, cx);
             v.set("topic", "Another?", w, cx);
-            v.click("topic", w, cx);
+            v.click(A::Topic, w, cx);
             assert_eq!(v.topics.memory["removed"], serde_json::json!([]));
             v.set("topic", "Another", w, cx);
-            v.click("topic", w, cx);
+            v.click(A::Topic, w, cx);
             assert_eq!(v.topics.topics.len(), 2);
             assert_eq!(v.topics.memory["cursor"], serde_json::json!([19, 22]));
             assert_eq!(v.topics.topics[1].title, "Another?");
-            v.click("delete-topic/1", w, cx);
+            v.click(A::DeleteTopic(1), w, cx);
             v.topics.memory["phase"] = serde_json::json!("listening");
-            v.click("undo-topic", w, cx);
+            v.click(A::UndoTopic, w, cx);
             assert_eq!(v.topics.memory["phase"], "listening");
             assert_eq!(v.topics.topics[1].title, "Another?");
-            v.hints[0].pinned = false;
+            v.set("ask_prompt", "custom text", w, cx);
+            v.persist(cx).unwrap();
+            assert!(!v.prefs.fields.contains_key("hint_prompt"));
+            assert_eq!(v.prefs.fields["ask_prompt"], "custom text");
+            assert!(v.prefs.analysis);
+            assert!(matches!(
+                v.topics.topics[0].status,
+                crate::store::TopicStatus::Open
+            ));
+            v.click(A::Hide(0), w, cx);
+            assert!(v.hints[0].hidden);
+            v.click(A::UndoHint, w, cx);
+            v.restore_hints();
+            assert!(
+                v.hints
+                    .iter()
+                    .any(|h| h.pinned && !h.hidden && h.text == "Test")
+            );
+            let app = &v.backend;
+            let dir = app.root.join(ID);
+            assert_eq!(crate::store::topics(&dir).unwrap().goal, "Test goal");
+            let persisted = std::fs::read_to_string(Preferences::path(&app.root)).unwrap();
+            assert!(!persisted.contains("sensitive"));
+            assert!(!persisted.contains("Test goal"));
+        });
+    });
+}
+#[gpui_kit::test]
+fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,w,cx|{
+ entity.update(cx,|v,cx|{v.hints.push(sample_hint("Test"));            v.hints[0].pinned = false;
             v.recording = true;
             v.paused = true;
             v.hover = true;
             for text in ["Question A", "Question B"] {
-                v.ui.held_hints.push((
+                v.session.held_hints.push((
                     serde_json::json!({"text":text,"kind":"ask"}).to_string(),
                     super::hints::HintRun{invited:true,goal:v.get("goal",cx),..Default::default()},
                 ));
@@ -282,20 +373,20 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             let now=std::time::Instant::now();
             for attempt in 1..=2{
                 v.missed_hint(now);
-                assert_eq!(v.ui.retry_hint_at,Some(now+std::time::Duration::from_secs(attempt*5)));
-                assert!(!v.ui.failed.contains(&"hint"));
+                assert_eq!(v.session.retry_hint_at,Some(now+std::time::Duration::from_secs(attempt*5)));
+                assert!(!v.session.failed.contains(&"hint"));
             }
             v.missed_hint(now);
-            assert!(v.ui.failed.contains(&"hint"));
-            assert!(!v.ui.failed.contains(&"memory"));
+            assert!(v.session.failed.contains(&"hint"));
+            assert!(!v.session.failed.contains(&"memory"));
             v.prefs.automatic=automatic;
-            v.ui.failed.clear();
-            v.ui.hint_misses=0;
+            v.session.failed.clear();
+            v.session.hint_misses=0;
             v.recording = false;
             v.paused = false;
             let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
             let submitted=[(1,"Question A".into(),String::new()),(2,"Question B".into(),String::new())];
-            v.ui.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.transcript,0..1);
+            v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.transcript,0..1);
             v.hover=true;
             v.hints[2].pinned=true;
             v.retire_addressed();
@@ -308,31 +399,21 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             let raw=r#"{"kind":"reply","text":"Streamed answer"}"#;
             run.preview(raw,&v.topics,&mut v.hints);
             let idx=run.preview[0];
-            v.ui.hint_run=Some(run);
-            v.click(&format!("pin/{idx}"),w,cx);
-            let run=v.ui.hint_run.take().unwrap();
+            v.session.hint_run=Some(run);
+            v.click(A::Pin(idx),w,cx);
+            let run=v.session.hint_run.take().unwrap();
             run.publish(raw,&mut v.topics,&mut v.hints,0);
             assert_eq!(v.topics.memory["history"].as_array().unwrap().iter().filter(|h|h["text"]=="Streamed answer").count(),1);
-            v.click(&format!("pin/{idx}"),w,cx);
+            v.click(A::Pin(idx),w,cx);
             assert_eq!(v.hints[idx].remaining,v.hints[idx].lifetime);
-            v.set("ask_prompt", "custom text", w, cx);
-            v.persist(cx).unwrap();
-            assert!(!v.prefs.fields.contains_key("hint_prompt"));
-            assert_eq!(v.prefs.fields["ask_prompt"], "custom text");
-            assert!(v.prefs.analysis);
-            assert!(matches!(
-                v.topics.topics[0].status,
-                crate::store::TopicStatus::Open
-            ));
-            v.click("hide/0", w, cx);
-            assert!(v.hints[0].hidden);
-            v.click("undo-hint", w, cx);
-            v.restore_hints();
-            assert!(
-                v.hints
-                    .iter()
-                    .any(|h| h.pinned && !h.hidden && h.text == "Test")
-            );
+});
+ });
+}
+#[gpui_kit::test]
+fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
             v.suggestions = vec![
                 serde_json::json!({"kind":"language","value":"ru","confident":true}),
                 serde_json::json!({"kind":"term","value":"GPUI","confident":true}),
@@ -340,48 +421,35 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.learn(w, cx);
             assert_eq!(v.get("words", cx), "GPUI");
             assert!(!v.get("languages", cx).contains("ru"));
-            v.click("forget/0", w, cx);
+            v.click(A::Forget(0), w, cx);
             v.learn(w, cx);
             assert!(v.get("words", cx).is_empty());
-            v.prefs.account="personal".into();
-            v.accounts=serde_json::json!({"personal":["","","configured"]});
-            v.models.insert("claude-haiku-5".into(),"analysis");
-            v.models.insert("gpt-10-mini".into(),"analysis");
-            v.set("final_model","saved",w,cx);
-            v.suggest_models(w,cx);
-            assert_eq!(v.get("ask_model",cx),"claude-haiku-5");
-            assert_eq!(v.get("final_model",cx),"saved");
+            v.prefs.account = "personal".into();
+            v.accounts = serde_json::json!({"personal":["","","configured"]});
+            v.models.insert("claude-haiku-5".into(), "analysis");
+            v.models.insert("gpt-10-mini".into(), "analysis");
+            v.set("final_model", "saved", w, cx);
+            v.suggest_models(w, cx);
+            assert_eq!(v.get("ask_model", cx), "claude-haiku-5");
+            assert_eq!(v.get("final_model", cx), "saved");
             v.ui.picker = "ask_model".into();
-            v.set("model_search","WHISPER",w,cx);
-            v.click("custom-model",w,cx);
-            assert_eq!(v.get("ask_model",cx),"claude-haiku-5");
+            v.set("model_search", "WHISPER", w, cx);
+            v.click(A::CustomModel, w, cx);
+            assert_eq!(v.get("ask_model", cx), "claude-haiku-5");
             v.set("model_search", "custom-1", w, cx);
-            v.click("custom-model", w, cx);
+            v.click(A::CustomModel, w, cx);
             assert_eq!(v.get("ask_model", cx), "custom-1");
-            v.processing=Some("summary");
-            v.set("question","First",w,cx);
-            v.ui.image=Some(vec![5,7]);
-            v.click("ask",w,cx);
-            assert!(v.get("question",cx).is_empty() && v.ui.image.is_none());
-            let sent=v.ui.queued_question.take().unwrap();
-            assert!(sent.request_id.is_some());
-            v.ui.queued=None;
-            v.ui.failed_questions.push(sent.clone());
-            v.set("question","Next draft",w,cx);
-            v.ui.image=Some(vec![3]);
-            v.click("retry-failed/0",w,cx);
-            assert_eq!(v.ui.queued_question.take(),Some(sent));
-            assert_eq!(v.get("question",cx),"Next draft");
-            assert_eq!(v.ui.image.take(),Some(vec![3]));
-            v.ui.queued=None;
-            v.processing=None;
-            v.set("question","",w,cx);
         });
-        w.render_frame(cx);
-        w.click("tab/full", cx);
-        assert!(entity.read(cx).ui.tab == super::Tab::Full);
-        w.click("tab/questions", cx);
-        assert!(entity.read(cx).ui.tab == super::Tab::Questions);
+    });
+}
+#[gpui_kit::test]
+fn saved_tabs_defer_inspection_and_reset_review(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        w.click("Tab(Full)", cx);
+        assert!(entity.read(cx).session.tab == super::Tab::Full);
+        w.click("Tab(Questions)", cx);
+        assert!(entity.read(cx).session.tab == super::Tab::Questions);
         for page in [
             Page::Topics,
             Page::Language,
@@ -395,47 +463,63 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         }
         entity.update(cx, |v, _| {
             v.ui.hidden = true;
-            v.processing = Some("final");
-            v.ui.finishing = true;
+            v.streams
+                .insert("final", super::Reply::new(std::sync::mpsc::channel().1));
+            v.session.finishing = true;
         });
         w.render_frame(cx);
-        w.click("tab/quality", cx);
+        w.click("Tab(Quality)", cx);
         entity.update(cx, |v, cx| {
-            assert!(v.ui.inspect_pending && v.busy.is_none());
-            v.processing = None;
-            v.ui.finishing = false;
+            assert!(v.session.inspect_pending && v.busy.is_none());
+            v.streams.clear();
+            v.session.finishing = false;
             v.inspect_if_ready(w, cx);
         });
-        assert!(entity.read(cx).ui.tab == super::Tab::Quality);
+        assert!(entity.read(cx).session.tab == super::Tab::Quality);
         assert!(entity.read(cx).ui.modal.is_none());
-    })
-    .unwrap();
-    settle(cx);
-    cx.update_window(handle.into(), |_, w, cx| {
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
         w.render_frame(cx);
         assert!(entity.read(cx).review.is_object());
         assert_eq!(w.find_all("quality-tab").len(), 1);
-        w.click("tab/history", cx);
+        w.click("Tab(History)", cx);
         w.render_frame(cx);
-        assert!(entity.read(cx).ui.tab == super::Tab::History);
+        assert!(entity.read(cx).session.tab == super::Tab::History);
         assert!(entity.read(cx).ui.modal.is_none());
         assert_eq!(w.find_all("history-tab").len(), 1);
         assert!(w.find_all("quality-tab").is_empty());
-        w.click("tab/brief", cx);
-        assert!(entity.read(cx).ui.tab == super::Tab::Brief);
+        w.click("Tab(Brief)", cx);
+        assert!(entity.read(cx).session.tab == super::Tab::Brief);
+        entity.update(cx, |v, cx| {
+            v.session.quality_filter = "teams".into();
+            v.session
+                .comparison
+                .gaps
+                .push((0, "Ada".into(), "Example".into()));
+            v.click(A::Tab(super::Tab::Quality), w, cx);
+            assert!(v.session.comparison.gaps.is_empty() && v.session.quality_filter.is_empty());
+        });
+    });
+}
+#[gpui_kit::test]
+fn processing_and_close_warnings(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.recording = true;
             assert!(!v.can_close(cx));
             assert!(v.close_warning().unwrap().starts_with("Stop recording"));
-            v.ui.stopping = true;
+            v.session.stopping = true;
             v.busy = Some("Saving…");
             assert!(v.close_warning().unwrap().contains("processing"));
             assert!(v.phase().unwrap().contains("saving audio"));
-            v.ui.stopping = false;
+            v.session.stopping = false;
             v.recording = false;
             v.busy = None;
-            v.processing = Some("final");
-            v.ui.finishing = true;
+            v.streams
+                .insert("final", super::Reply::new(std::sync::mpsc::channel().1));
+            v.session.finishing = true;
             v.set("title", "", w, cx);
             assert_eq!(v.meeting_heading(cx), "Review");
             let saved = std::mem::take(&mut v.history);
@@ -454,20 +538,26 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_eq!(w.find_all("processing-status").len(), 1);
         assert_eq!(w.find_all("meeting-notice").len(), 1);
-        w.click("dismiss", cx);
+        w.click("Dismiss", cx);
         w.render_frame(cx);
         assert!(w.find_all("meeting-notice").is_empty());
         assert_eq!(w.find_all("processing-status").len(), 1);
         entity.update(cx, |v, cx| {
             assert!(!v.can_close(cx));
-            v.processing = None;
-            v.ui.finishing = false;
+            v.streams.clear();
+            v.session.finishing = false;
             v.update_activity(std::time::Instant::now(), cx);
             assert!(v.close_warning().is_none());
         });
         w.render_frame(cx);
         assert!(w.find_all("processing-status").is_empty());
         assert!(w.find_all("meeting-notice").is_empty());
+    });
+}
+#[gpui_kit::test]
+fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.recording = true;
             v.sidebar = false;
@@ -476,8 +566,9 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.captions("[00:02] Ja · Test".into(), cx);
             v.prefs.automatic = false;
             v.prefs.auto_notes = false;
-            v.hints.sort_by_key(|h| !h.pinned);
-            assert!(v.hints[0].pinned);
+            v.hints = vec![sample_hint("Plan"), sample_hint("Reply")];
+            v.hints[0].pinned = true;
+            v.hints[1].hidden = true;
             v.hints[1].remaining = std::time::Duration::from_secs(30);
         });
         w.render_frame(cx);
@@ -538,13 +629,13 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         assert!(w.find_all("notes-paused").is_empty());
         let paused_hint = w.find("hints-paused").bounds();
         let track = w.find(("hint-track", 1usize)).bounds();
-        w.hover("pause", cx);
+        w.hover("Pause", cx);
         w.render_frame(cx);
         assert!(w.find_all("hints-paused").is_empty());
         assert_eq!(w.find("hints-timer").bounds(), paused_hint);
         assert_eq!(w.find(("hint-track", 1usize)).bounds(), track);
         let layout = |w: &gpui_kit::Window| {
-            ["hints-timer", "notes-timer", "hint", "fold", "hint-list"]
+            ["hints-timer", "notes-timer", "Hint", "Fold", "hint-list"]
                 .map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
@@ -554,7 +645,10 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             ("summary", "notes-timer", 123),
         ] {
             entity.update(cx, |v, cx| {
-                v.processing = Some(mode);
+                v.streams.clear();
+                let mut reply = super::Reply::new(std::sync::mpsc::channel().1);
+                reply.started -= std::time::Duration::from_secs(seconds);
+                v.streams.insert(mode, reply);
                 v.ui.work_seconds = seconds;
                 cx.notify();
             });
@@ -564,7 +658,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             assert_eq!(layout(w), idle);
         }
         entity.update(cx, |v, cx| {
-            v.processing = None;
+            v.streams.clear();
             v.ui.work_seconds = 0;
             v.automate(second, w, cx);
             assert_eq!(v.hints[1].remaining.as_secs(), 29);
@@ -572,44 +666,192 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
+    });
+}
+#[gpui_kit::test]
+fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.meter = serde_json::json!({"preview":"Others · Next question?","ms":45000});
+            v.captions("[00:02] Ja · Test".into(), cx);
+            v.prefs.automatic = false;
+            v.prefs.auto_notes = false;
+            v.hints = vec![sample_hint("Plan"), sample_hint("Reply")];
+            v.hints[0].pinned = true;
+            v.hints[1].hidden = true;
+            v.hints[1].remaining = std::time::Duration::from_secs(30);
+        });
         entity.update(cx, |v, _| {
             v.paused = false;
             v.prefs.metrics = false;
         });
         w.render_frame(cx);
-        w.click("hide-hints", cx);
+        w.click("HideHints", cx);
         assert!(entity.read(cx).ui.no_hints);
-        w.click("hide-hints", cx);
-        w.click("fold", cx);
+        w.click("HideHints", cx);
+        w.click("Fold", cx);
         assert!(entity.read(cx).ui.folded);
-        w.within("rail").click("panel/notes", cx);
-        w.within("rail").click("panel/qa", cx);
+        w.within("rail").click("Panel(Notes)", cx);
+        w.within("rail").click("Panel(Ask)", cx);
         assert!(entity.read(cx).ui.visible(Page::Notes) && entity.read(cx).ui.visible(Page::Ask));
         w.render_frame(cx);
         entity.update(cx, |v, cx| {
             assert!(!v.can_close(cx));
             v.recording = false;
             v.prefs.automatic = true;
-            v.ui.finishing = true;
-            v.ui.failed = vec!["hint"];
+            v.session.finishing = true;
+            v.session.failed = vec!["hint"];
             v.last_analysis = v.transcript.clone();
             v.topics.memory["reviews"] = serde_json::json!([{"id":"pending"}]);
             v.automate(std::time::Duration::ZERO, w, cx);
-            assert!(v.processing.is_none() && !v.ui.finishing);
+            assert!(v.streams.is_empty() && !v.session.finishing);
 
             // A late caption still requires memory even after hints have failed.
             // Inspect dispatch before the single-threaded runtime polls the request.
-            v.ui.finishing = true;
+            v.session.finishing = true;
             v.captions(format!("{}\n[00:45] Ada · Last word", v.transcript), cx);
             v.automate(std::time::Duration::ZERO, w, cx);
-            assert_eq!(v.processing, Some("memory"));
+            assert!(v.streams.contains_key("memory"));
         });
-    })
-    .unwrap();
-    assert_eq!(crate::store::topics(&dir).unwrap().goal, "Test goal");
-    let persisted = std::fs::read_to_string(Preferences::path(&app.root)).unwrap();
-    assert!(!persisted.contains("sensitive"));
-    assert!(!persisted.contains("Test goal"));
+    });
+}
+fn sample_hint(text: &str) -> super::Hint {
+    super::assistant::hint_from(&serde_json::json!({"kind":"ask","text":text,"why":"Because"}))
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn language_theme_and_editor_hotkeys(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert!(v.prefs.light.is_none());
+            v.set("goal", "Preserve", w, cx);
+            v.set("topic", "Unsent", w, cx);
+            v.session.files.push(("agenda".into(), "Example".into()));
+            v.click(A::New, w, cx);
+            assert_eq!(v.get("goal", cx), "Preserve");
+            assert_eq!(v.get("topic", cx), "Unsent");
+            assert_eq!(v.session.files.len(), 1);
+            for light in [true, false] {
+                v.click(A::Theme(light), w, cx);
+                assert_ne!(cx.theme().is_dark(), light);
+                assert_eq!(
+                    Preferences::load(&v.backend.root).unwrap().light,
+                    Some(light)
+                );
+            }
+            v.set("ask_prompt", "custom", w, cx);
+            for pl in [true, false] {
+                v.click(A::Toggle(super::Flag::Ui), w, cx);
+                assert_eq!(v.prefs.polish, pl);
+                assert_eq!(v.get("ask_prompt", cx), "custom");
+                assert_eq!(v.get("hint_prompt", cx), super::prompt("hint_prompt"));
+                assert_ne!(
+                    super::placeholder("context") == "Topic, projects, names…",
+                    pl
+                );
+            }
+            v.select_panel(Page::Language, w, cx);
+            v.set("term_filter", "abc", w, cx);
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        assert!(entity.read(cx).ui.visible(Page::Language));
+        assert!(entity.read(cx).get("term_filter", cx).is_empty());
+        w.press("escape", cx);
+        assert!(!entity.read(cx).ui.docked());
+    });
+}
+#[gpui_kit::test]
+fn speaker_dialog_and_update_guard(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.captions("[00:02] Ada (?) · Hello".into(), cx);
+            v.busy = Some("Loading");
+            v.click(A::Edit(0), w, cx);
+            assert!(v.ui.modal.is_none());
+            v.busy = None;
+            v.click(A::Edit(0), w, cx);
+            assert_eq!(v.get("speaker", cx), "Ada");
+        });
+        w.render_frame(cx);
+        w.click("Unknown", cx);
+        assert_eq!(entity.read(cx).get("speaker", cx), "Others");
+        assert_eq!(entity.read(cx).ui.modal, Some(Page::Speaker));
+        entity.update(cx, |v, cx| {
+            v.click(A::Channel, w, cx);
+            assert!(v.ui.modal.is_none());
+        });
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.click(A::Modal(Page::Update), w, cx);
+            v.busy = Some("Updating");
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        assert_eq!(entity.read(cx).ui.modal, Some(Page::Update));
+        entity.update(cx, |v, cx| {
+            v.click(A::Close, w, cx);
+            assert_eq!(v.ui.modal, Some(Page::Update));
+        });
+    });
+}
+#[gpui_kit::test]
+fn resume_and_parallel_requests(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.meter["ms"] = serde_json::json!(400000);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(v.streams.is_empty());
+            v.captions(format!("{}\n[00:20] Ada · A new point", v.transcript), cx);
+            v.prefs.account = "personal".into();
+            v.set("ask_model", "model", w, cx);
+            v.set("question", "First", w, cx);
+            v.session.image = Some(vec![5, 7]);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            v.click(A::Ask, w, cx);
+            assert_eq!(
+                v.streams.keys().copied().collect::<Vec<_>>(),
+                ["ask", "memory", "summary"]
+            );
+            assert!(v.get("question", cx).is_empty() && v.session.image.is_none());
+            let sent = v.session.active_question.clone().unwrap();
+            assert!(sent.request_id.is_some());
+            v.session.failed_questions.push(sent.clone());
+            v.set("question", "Next draft", w, cx);
+            v.session.image = Some(vec![3]);
+            assert_eq!(
+                v.take_question(ID, Some(sent.clone()), w, cx).unwrap(),
+                sent
+            );
+            assert_eq!(v.get("question", cx), "Next draft");
+            assert_eq!(v.session.image.take(), Some(vec![3]));
+        })
+    });
+}
+#[test]
+fn chunk_progress_replaces_and_tokens_append() {
+    for mode in ["final", "ask"] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut reply = super::Reply::new(rx);
+        for s in ["a", "b"] {
+            tx.send(s.to_string()).unwrap();
+        }
+        reply.drain(mode);
+        assert_eq!(reply.output, if mode == "final" { "b" } else { "ab" });
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -673,4 +915,88 @@ async fn record_and_resume_loopback() {
             .count(),
         2
     );
+}
+
+#[gpui_kit::test]
+fn growing_turns_keep_hints_and_close_flushes_goals(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.captions("[00:02] Rozmówcy · Hello.".into(), cx);
+            v.hints.push(sample_hint("Next"));
+            v.captions("[00:02] Ada · Hello there.".into(), cx);
+            assert!(!v.hints[0].hidden);
+            v.click(A::Pin(0), w, cx);
+            v.click(A::Cover(0), w, cx);
+            v.click(A::Pin(0), w, cx);
+            assert!(v.hints[0].hidden);
+            v.click(A::UndoHint, w, cx);
+            assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            v.set("goal", "Before close", w, cx);
+            assert!(v.can_close(cx));
+            assert_eq!(
+                crate::store::topics(&v.backend.root.join(ID)).unwrap().goal,
+                "Before close"
+            );
+        });
+    });
+}
+#[gpui_kit::test]
+fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.select_panel(Page::Topics, w, cx);
+            v.select_panel(Page::Prompts, w, cx);
+        });
+        w.render_frame(cx);
+        w.render_frame(cx);
+        w.click("divider-Tools", cx);
+        w.press("down", cx);
+        assert!(entity.read(cx).ui.tool_share > 0.5);
+        w.click("divider-Width", cx);
+        w.press("left", cx);
+        assert!(entity.read(cx).prefs.panel_width > 0.);
+    });
+}
+
+#[gpui_kit::test]
+fn language_popover_selects_without_moving_the_form(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| v.select_panel(Page::Language, w, cx));
+        w.render_frame(cx);
+        let other = "choose-TermMode(\"\")";
+        let before = w.find(other).bounds();
+        w.click("choose-LangMode(\"\")", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(other).bounds(), before);
+        w.click("LangMode(\"suggest\")", cx);
+        assert_eq!(entity.read(cx).prefs.lang_mode, "suggest");
+        assert!(entity.read(cx).ui.menu.is_empty());
+    });
+}
+#[gpui_kit::test]
+fn quality_uses_edited_teams_text(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.session.tab = super::Tab::Quality;
+            v.session
+                .comparison
+                .gaps
+                .push((4000, "Ada".into(), "Original".into()));
+            v.click(A::EditGap(0), w, cx);
+            assert_eq!(v.get("edit", cx), "Original");
+            v.set("edit", "Corrected", w, cx);
+            v.click(A::Gap(0), w, cx);
+            v.click(A::Tab(super::Tab::Brief), w, cx);
+            assert!(v.session.tab == super::Tab::Quality);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, _, cx| {
+        let v = entity.read(cx);
+        assert!(v.transcript.contains("Ada · Corrected"), "{}", v.message);
+    });
 }

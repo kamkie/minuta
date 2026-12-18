@@ -1,0 +1,224 @@
+use super::panels::profile;
+use super::view::{column, row};
+use super::*;
+use gpui_kit::component::text::TextView;
+impl Desktop {
+    pub(super) fn qa(&self, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let mut answers = column()
+            .id("answers")
+            .track_scroll(&self.ui.answer_scroll)
+            .gap_2p5()
+            .overflow_y_scroll()
+            .flex_1();
+        let pending = self.session.active_question.as_ref();
+        if self.questions.is_empty()
+            && pending.is_none()
+            && self.session.failed_questions.is_empty()
+        {
+            answers = answers.child(self.small(t(if self.recording {
+                "What would you like to ask? You can also paste a screenshot."
+            } else {
+                "No saved questions yet. Ask about this meeting."
+            })));
+        }
+        for (i, q) in self.questions.iter().enumerate() {
+            if pending.is_some_and(|p| p.request_id == q.request_id) {
+                continue;
+            }
+            let mut card = column()
+                .flex_shrink_0()
+                .gap_1p5()
+                .p_2p5()
+                .rounded_lg()
+                .bg(c.sidebar);
+            if let Some(reply) = q.reply_to.and_then(|n| self.questions.get(n)) {
+                card = card.child(self.small(format!("↪ {}", reply.question)).truncate());
+            }
+            card = card
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(q.question.clone()),
+                )
+                .child(self.small(format!(
+                        "{} · {} · {} {}",
+                        chrono::DateTime::parse_from_rfc3339(&q.at)
+                            .map(|d| d
+                                .format(tr("%Y-%m-%d · %H:%M", "%d.%m.%Y · %H:%M"))
+                                .to_string())
+                            .unwrap_or_else(|_| q.at.clone()),
+                        t(if q.after { "After the meeting" } else { "Live" }),
+                        q.model,
+                        if q.image { t("With image") } else { "" }
+                    )));
+            let include = |action, added, label| {
+                self.button(
+                    action,
+                    if added {
+                        t("Remove from notes")
+                    } else {
+                        t(label)
+                    },
+                    cx,
+                )
+                .when(added, |b| b.primary())
+            };
+            card = card.child(row().child(include(
+                A::IncludeQ(i),
+                q.question_in_note,
+                "Add question to notes",
+            )));
+            if let Some(answer) = &q.answer {
+                card = card
+                    .child(TextView::markdown(("answer", i), answer.clone()))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(self.button(A::Reply(Some(i)), t("Reply"), cx))
+                            .child(include(A::IncludeA(i), q.in_note, "Add to notes")),
+                    );
+            }
+            if q.answer.is_none() && self.prefs.analysis {
+                let failed = self
+                    .session
+                    .failed_questions
+                    .iter()
+                    .position(|f| f.request_id == q.request_id);
+                let label = t(if q.image && failed.is_none() {
+                    "Retry with image"
+                } else {
+                    "Retry"
+                });
+                let action = failed.map_or_else(|| A::Retry(i), A::RetryFailed);
+                card = card.child(self.small(t("No saved answer."))).child(
+                    self.control(action, label, false, self.can_ask(), cx)
+                        .child(label),
+                );
+            }
+            answers = answers.child(card);
+        }
+        for (i, q) in self.session.failed_questions.iter().enumerate() {
+            if self
+                .questions
+                .iter()
+                .any(|saved| saved.request_id == q.request_id)
+            {
+                continue;
+            }
+            answers = answers.child(div().child(q.text.clone())).child(
+                self.control(A::RetryFailed(i), t("Retry"), false, self.can_ask(), cx)
+                    .child(t("Retry")),
+            );
+        }
+        if let Some(q) = pending {
+            answers = answers.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(q.text.clone()),
+            );
+            answers = answers.child(TextView::markdown(
+                "pending",
+                if self.output("ask").is_empty() {
+                    t("Preparing an answer…").to_string()
+                } else {
+                    self.output("ask").to_owned()
+                },
+            ));
+        }
+        let mut d = column()
+            .flex_1()
+            .gap_1p5()
+            .child(answers.vertical_scrollbar(&self.ui.answer_scroll))
+            .on_drop(cx.listener(|v, drop: &ExternalPaths, _, cx| {
+                if let Some(file) = drop.paths().first()
+                    && let Err(e) = v.consume_file(file, &A::Image)
+                {
+                    v.message = e;
+                }
+                cx.notify();
+            }));
+        if !self.prefs.analysis {
+            return d.child(self.small(t("Analysis is off. Enable it in Models and account to ask questions via the API."))).child(self.button(A::Panel(Page::Models),t("Models and account"),cx));
+        }
+        if !self.recording {
+            d = d.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(t("Ask about this meeting"))
+                    .child(self.button(
+                        A::Panel(Page::Models),
+                        format!(
+                            "{} · {}",
+                            profile(&self.prefs.account),
+                            self.get("ask_model", cx)
+                        ),
+                        cx,
+                    )),
+            );
+        }
+        if let Some(q) = self.reply.and_then(|i| self.questions.get(i)) {
+            d = d.child(self.button(A::Reply(None), format!("×  {}", q.question), cx));
+        }
+        if self.ui.show_prompt {
+            d = d.child(self.field("ask_prompt", t("Answer instructions")));
+        }
+        let weak = cx.entity().downgrade();
+        let editor = Textarea::new(&self.areas["question"])
+            .h(px(65.))
+            .aria_label(t("Question for the assistant"))
+            .on_paste(move |item, _, cx| {
+                let Some(image) = item.entries().iter().find_map(|e| {
+                    if let ClipboardEntry::Image(img) = e {
+                        Some(img.bytes.clone())
+                    } else {
+                        None
+                    }
+                }) else {
+                    return false;
+                };
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |v, cx| v.attach_image(&image, cx));
+                });
+                true
+            });
+        let image = self.session.image.is_some();
+        d.child(editor).child(
+            row()
+                .gap_1()
+                .flex_shrink_0()
+                .child(
+                    self.control(
+                        if image { A::ClearImage } else { A::Image },
+                        t(if image { "Remove image" } else { "Add image" }),
+                        false,
+                        true,
+                        cx,
+                    )
+                    .when(!image, |d| d.child("＋"))
+                    .when_some(self.session.image.as_ref(), |d, data| {
+                        d.child(
+                            img(Arc::new(Image::from_bytes(ImageFormat::Jpeg, data.clone())))
+                                .w(px(40.))
+                                .h(px(28.)),
+                        )
+                        .child("×")
+                    }),
+                )
+                .child(
+                    self.button(A::QaPrompt, tr("Prompt", "Instrukcja"), cx)
+                        .when(self.ui.show_prompt, |b| b.primary()),
+                )
+                .child(div().flex_1())
+                .child(
+                    self.control(A::Ask, t("Ask"), false, self.can_ask(), cx)
+                        .bg(cx.theme().primary)
+                        .text_color(cx.theme().primary_foreground)
+                        .child(t("Ask")),
+                ),
+        )
+    }
+}

@@ -1,4 +1,4 @@
-//! Native UI strings and monochrome paths used by GPUI.
+//! Native UI strings and selected Lucide icons used by GPUI.
 
 pub(super) fn prompt(key: &str) -> &'static str {
     t(match key {
@@ -18,10 +18,26 @@ pub(super) fn prompt(key: &str) -> &'static str {
     })
 }
 
-macro_rules! svg {
-    ($path:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">"#, $path, "</svg>")};
+gpui_kit::assets::icon_assets!(pub(super) Icons, [
+    AudioLines, Activity, KeyRound, ChartColumn, Folder,
+    Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
+    SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
+    Sparkles, Pencil, Play, NotebookPen, Lightbulb,
+    ListChecks, ClipboardCheck, Layers, BookOpen,
+]);
+
+pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
+    use gpui_kit::AssetSource;
+    Icons
+        .load(path)
+        .expect("embedded icons")
+        .expect("registered Lucide icon")
 }
-pub(super) fn icon_svg(key: &str) -> &'static str {
+
+pub(super) fn t(key: &str) -> &str {
+    if crate::i18n::current() == crate::i18n::Language::English {
+        return key;
+    }
     match key {
         "No hints yet." => "Nie ma jeszcze podpowiedzi.",
         "No matching hints." => "Brak pasujących podpowiedzi.",
@@ -55,62 +71,14 @@ pub(super) fn icon_svg(key: &str) -> &'static str {
         "No matching models. Enter a custom model ID." => {
             "Brak pasujących modeli. Możesz wpisać własny identyfikator."
         }
-        "wave" => svg!(r#"<path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/>"#),
-        "folder" => svg!(
-            r#"<path d="M2 7V5a1 1 0 011-1h6l3 3h8a2 2 0 012 2v9a2 2 0 01-2 2H4a2 2 0 01-2-2V7zm0 3h20"/>"#
-        ),
-        "mic" => svg!(
-            r#"<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2m-7 9v3"/>"#
-        ),
-        "toolNotes" | "historyQA" => svg!(r#"<path d="M13 4H4v16h16v-9M9 15l1-4L19 2l3 3-9 9Z"/>"#),
-        "toolQA" => svg!(
-            r#"<path d="M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.5M12 15v.1"/>"#
-        ),
-        "toolHint" => svg!(r#"<path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/>"#),
-        "toolSummary" => svg!(r#"<path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h17"/>"#),
-        "toolTopics" => svg!(r#"<path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l2 2 5-5M8 17h8"/>"#),
-        "toolModels" => svg!(r#"<path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/>"#),
-        "toolTerms" => svg!(
-            r#"<path d="M12 6q-5-3-10-2v15q5-1 10 2 5-3 10-2V4q-5-1-10 2Zm0 0v15M5 9l4 1M5 13l4 1"/>"#
-        ),
-        "toolPrompts" | "editPrompts" => svg!(r#"<path d="M3 5h18v14H3ZM7 9l3 3-3 3m6 0h4"/>"#),
-        "toolCosts" | "spending" => svg!(r#"<path d="M3 3v18h18M8 16v-4m5 4V5m5 11V8"/>"#),
-        "toolKeys" | "menuKeys" => {
-            svg!(r#"<circle cx="7" cy="15" r="5"/><path d="m11 11 9-9m-4 4 3 3m-6 0 3 3"/>"#)
-        }
-        "testTeams" => svg!(r#"<path d="M2 12h4l3-9 5 18 3-9h5"/>"#),
-        "updates" => {
-            svg!(r#"<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>"#)
-        }
-        "toggleMeetings" => svg!(
-            r#"<rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16M5 8h1m-1 4h1"/>"#
-        ),
-        "toggleMetrics" => svg!(r#"<path d="M2 12h5l3-9 4 18 3-9h5"/>"#),
-        "settings" => svg!(
-            r#"<path d="M3 7h3m5 0h10M3 17h9m5 0h4"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>"#
-        ),
-        "themeLight" => svg!(
-            r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>"#
-        ),
-        "themeDark" => svg!(r#"<path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/>"#),
-        "languageQuick" => svg!(
-            r#"<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>"#
-        ),
-        "hintHistory" => svg!(r#"<path d="M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l4 2"/>"#),
-        "rename" => svg!(r#"<path d="m15 6 3 3M5 15 17 3l4 4L9 19l-5 1Z"/>"#),
-        "suggestTitle" => svg!(
-            r#"<path d="m10 5 2.5 6L19 13l-6.5 2.5L10 22l-2.5-6.5L1 13l6.5-2ZM19 2v6m-3-3h6"/>"#
-        ),
-        "resume" => svg!(r#"<path d="M7 4v16l13-8Z"/>"#),
-        _ => "",
-    }
-}
-
-pub(super) fn t(key: &'static str) -> &'static str {
-    if crate::i18n::current() == crate::i18n::Language::English {
-        return key;
-    }
-    match key {
+        "Analysis" => "Analiza",
+        "Other" => "Inne",
+        "Image exceeds the 4 MiB limit." => "Obraz przekracza limit 4 MiB.",
+        "High priority" => "Wysoki priorytet",
+        "Add language?" => "Dodać język?",
+        "Inferred goal" => "Rozpoznany cel",
+        "Role" => "Rola",
+        "Focus" => "Główny temat",
         "My notes" => "Moje notatki",
         "Questions" => "Pytania",
         "Hint" => "Podpowiedź",
@@ -157,7 +125,7 @@ pub(super) fn t(key: &'static str) -> &'static str {
         "Costs and response times" => "Koszty i czasy odpowiedzi",
         "API keys" => "Klucze API",
         "New meeting" => "Nowe spotkanie",
-        "Test Teams" => "Test Teams",
+        "Test Teams" => "Sprawdź Teams",
         "Recent meetings" => "Ostatnie spotkania",
         "API costs" => "Koszty API",
         "Meetings folder" => "Folder spotkań",
