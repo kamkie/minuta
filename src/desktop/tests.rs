@@ -532,6 +532,51 @@ fn processing_and_close_warnings(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn simultaneous_drafts_and_long_topic_titles_wrap_inside_their_panes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = false;
+            v.ui.show(Page::Topics);
+            let long = concat!(
+                "The opening date of the library and the schedule of ",
+                "upcoming events for local schools and families"
+            );
+            v.meter =
+                serde_json::json!({"preview":format!("Ja · A comment\nRozmówcy · {long} {long}")});
+            v.captions("[00:02] Ja · Test".into(), cx);
+            let topic = serde_json::json!({
+                "title":long, "status":"open", "id":"a", "detail":"When does the library open?"
+            });
+            v.topics.topics = vec![serde_json::from_value(topic).unwrap()];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let draft = w.find(("draft", 1usize)).bounds();
+        let words = w.find(("draft-text", 1usize)).bounds();
+        assert!(words.size.height > px(22.) && words.right() <= draft.right());
+        let view = entity.read(cx);
+        assert!(
+            draft.size.width
+                <= view
+                    .list
+                    .bounds_for_item(view.lines.len())
+                    .unwrap()
+                    .size
+                    .width
+        );
+        let title = w.find(("topic-title", 0usize)).bounds();
+        assert!(title.size.height > px(19.));
+        assert!(title.right() <= w.find("Cover(0)").bounds().left());
+        w.click("ExpandTopic(0)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("topic-detail", 0usize)).len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

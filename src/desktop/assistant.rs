@@ -992,12 +992,28 @@ impl Desktop {
         {
             echoes.insert(hint_key(&q.question));
         }
+        // A review can also carry a follow-up about a recent remote point.
+        // Never answer the microphone speaker or fire a new call for this.
+        let review = user_last && !requested && interim.is_empty();
+        let review_followup = review
+            && self.meter["interrupted"] != true
+            && self.prefs.listen
+            && !self.session.finishing
+            && !self.quiet()
+            && self.lines.iter().rev().take(3).any(|l| {
+                let (_, speaker, text) = actions::split_line(l);
+                !speaker.is_empty() && speaker != "Ja" && text.split_whitespace().count() >= 3
+            })
+            && self.lines.last().is_some_and(|l| {
+                let (_, speaker, text) = actions::split_line(l);
+                speaker == "Ja" && !actions::direct(text)
+            });
         self.session.hint_block = None;
         self.session.hint_notice = None;
         self.session.hint_run = Some(hints::HintRun {
             prior,
             priority: priority.clone(),
-            invited: requested || listening || direct,
+            invited: requested || listening || direct || review_followup,
             skip_reply: !direct
                 && self.lines.last().is_some_and(|l| {
                     actions::split_line(l).1 == "Ja"
@@ -1006,7 +1022,8 @@ impl Desktop {
                             speaker == "Ja" && actions::direct(words)
                         })
                 }),
-            checks_only: user_last && !requested && interim.is_empty(),
+            checks_only: review && !review_followup,
+            review_followup,
             requested: requested || !priority.is_empty(),
             reword,
             echoes,
@@ -1015,7 +1032,7 @@ impl Desktop {
         });
 
         Some(
-            json!({"direct":direct && !requested && !self.session.finishing,"priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,"requested":requested,"while_listening":listening,"current":current,"reword":reword,"pinned":self.topics.memory["pins"],"dismissed":self.topics.memory["dismissed"]}),
+            json!({"direct":direct && !requested && !self.session.finishing,"priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,"requested":requested,"while_listening":listening,"review_followup":review_followup,"current":current,"reword":reword,"pinned":self.topics.memory["pins"],"dismissed":self.topics.memory["dismissed"]}),
         )
     }
     fn extra(
@@ -1126,6 +1143,8 @@ impl Desktop {
         {
             let trigger = if run.requested {
                 "manual"
+            } else if run.review_followup {
+                "review_followup"
             } else if run.checks_only {
                 "review"
             } else if request.extra.guidance["direct"] == true {
@@ -1370,6 +1389,11 @@ impl Desktop {
             self.message = e;
             return;
         }
+        self.log_fields(
+            json!({"kind":"analysis_finished","mode":"memory","request_id":sent.tag.request_id,
+            "phase":self.topics.memory["phase"],"topics":self.topics.topics.len(),
+            "reviews":self.topics.memory["reviews"].as_array().map_or(0,Vec::len)}),
+        );
         if let Err(e) = self.apply_corrections(corrections, cx) {
             self.message = e;
         }
@@ -1439,6 +1463,96 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+    #[gpui_kit::test]
+    fn reviews_can_offer_followups_but_cannot_answer_the_microphone(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.prefs.listen = true;
+                let text =
+                    "[00:02] Rozmówcy · The library opens on Tuesday.\n[00:04] Ja · Sounds good.";
+                v.captions(text.into(), cx);
+                v.topics.memory = json!({"phase":"listening"});
+                assert!(v.guidance(String::new(), false, cx).is_none());
+                v.topics.memory["reviews"] = json!([{"id":"a"}]);
+                let g = v.guidance(String::new(), false, cx).unwrap();
+                assert_eq!(g["review_followup"], true);
+                let mut run = v.session.hint_run.take().unwrap();
+                let mut live = vec![];
+                let proposals = r#"{"kind":"reply","text":"I agree."}
+{"kind":"ask","text":"What time will the doors open?"}"#;
+                run.publish(proposals, &mut v.topics, &mut live, 200);
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].kind, "ask");
+                for (line, listen, interrupted) in [
+                    ("My question?", true, false),
+                    ("OK.", false, false),
+                    ("OK.", true, true),
+                ] {
+                    v.captions(text.replace("Sounds good.", line), cx);
+                    v.topics.memory = json!({"phase":"listening","reviews":[{"id":"a"}]});
+                    v.prefs.listen = listen;
+                    v.meter = json!({"interrupted":interrupted});
+                    v.guidance(String::new(), false, cx).unwrap();
+                    assert!(v.session.hint_run.take().unwrap().checks_only);
+                }
+            })
+        });
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the personal OpenAI profile for a synthetic Polish presentation"]
+    async fn polish_listening_topics() {
+        let text = "[00:01] Rozmówcy · Dziś opowiem o rozbudowie biblioteki miejskiej.\n[00:05] Rozmówcy · Nowa czytelnia pomieści sto osób. Termin otwarcia zależy od odbioru budynku.\n[00:11] Rozmówcy · Drugim punktem prezentacji jest transport książek. Rozważamy dwa warianty dostaw do szkół.";
+        let rows = TranscriptTurn::legacy(text);
+        let extra = crate::notes::Extra {
+            turns: super::turns(text, &rows, true),
+            context: json!({"phase":"listening"}),
+            ..Default::default()
+        };
+        let key = crate::live::provider_key("openai", "personal").unwrap();
+        let reply = crate::notes::ask(
+            &key,
+            "gpt-6.1-terra",
+            "memory",
+            "",
+            "",
+            text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.message())
+        .unwrap();
+        let mut topics = store::MeetingTopics::default();
+        merge_memory(
+            &mut topics,
+            text,
+            &rows,
+            &reply.text.unwrap(),
+            0..rows.len(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        println!(
+            "phase={} topics={}",
+            topics.memory["phase"],
+            topics.topics.len()
+        );
+        assert_eq!(topics.memory["phase"], "listening");
+        assert!(!topics.topics.is_empty());
+        assert!(
+            topics
+                .topics
+                .iter()
+                .all(|t| t.fields["evidence"]["turn_id"].is_number())
+        );
+    }
     #[test]
     fn cursor_reincludes_growing_speech_but_skips_relabels() {
         let old = "[00:01] Ja · Hi\n[00:02] Rozmówcy · Hello.";

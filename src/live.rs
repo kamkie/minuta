@@ -321,10 +321,32 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
     });
     let text = &row.raw_text;
     let word = text.trim().trim_end_matches(['.', ',', '!', '?']);
-    if !FOREIGN.is_match(word) || !word.chars().any(char::is_alphabetic) {
-        return;
-    }
-    row.display_text.clear();
+    let word = if FOREIGN.is_match(word) && word.chars().any(char::is_alphabetic) {
+        row.display_text.clear();
+        word
+    } else {
+        // A very short kana fragment followed by an ASR segment break can
+        // precede real speech. Keep single-spaced terms, names and quotes.
+        static FRAGMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^([\p{Hiragana}\p{Katakana}]{1,3}) {2,}((?:\p{Latin}|[^\p{L}])+)$")
+                .unwrap()
+        });
+        let Some(captures) = FRAGMENT.captures(text.trim()) else {
+            return;
+        };
+        let prefix = captures.get(1).unwrap().as_str();
+        let rest = captures.get(2).unwrap().as_str();
+        if rest
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .nth(1)
+            .is_none()
+        {
+            return;
+        }
+        row.display_text = rest.to_owned();
+        prefix
+    };
     row.correction = Some(Correction {
         heard: word.into(),
         likely: String::new(),

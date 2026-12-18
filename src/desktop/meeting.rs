@@ -341,6 +341,7 @@ impl Desktop {
                     return div().into_any_element();
                 }
                 return column()
+                    .w_full()
                     .gap_1()
                     .children(preview.lines().enumerate().map(|(index, line)| {
                         let (speaker, words) = line.split_once(" · ").unwrap_or(("", line));
@@ -350,6 +351,8 @@ impl Desktop {
                             .test_support()
                             .flex()
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .line_height(px(22.))
                             .gap_2p5()
                             .bg(c.secondary)
@@ -376,7 +379,15 @@ impl Desktop {
                                     .truncate()
                                     .child(lang.speaker(speaker).to_owned()),
                             )
-                            .child(div().min_w_0().flex_1().child(words.to_owned()))
+                            .child(
+                                div()
+                                    .id(("draft-text", index))
+                                    .test_support()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .whitespace_normal()
+                                    .child(words.to_owned()),
+                            )
                     }))
                     .into_any_element();
             };
@@ -524,6 +535,17 @@ impl Desktop {
         }
         d
     }
+    fn timer_color(paused: bool, cx: &App) -> Hsla {
+        if !paused {
+            return cx.theme().primary;
+        }
+        rgb(if cx.theme().is_dark() {
+            0xffc36a
+        } else {
+            0x905000
+        })
+        .into()
+    }
     fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
         let operation = self.streams.get(mode);
         let running = operation.is_some();
@@ -612,7 +634,9 @@ impl Desktop {
                 .test_support()
                 .min_w(px(if self.prefs.polish { 74. } else { 44. }))
                 .whitespace_nowrap()
-                .when(paused, |d| d.text_color(cx.theme().primary)),
+                .when(paused, |d| {
+                    d.text_color(Self::timer_color(mode == "hint", cx))
+                }),
         )
     }
     fn advice(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -682,6 +706,7 @@ impl Desktop {
             items = items.child(self.small(self.hint_placeholder()));
         }
         let timers_paused = self.paused || self.reading_hints();
+        let timer_color = Self::timer_color(timers_paused, cx);
         let mut visible = self
             .hints
             .iter()
@@ -736,7 +761,7 @@ impl Desktop {
                                 .rounded_full()
                                 .bg(c.secondary)
                                 .child(
-                                    div().h_full().rounded_full().bg(c.primary).w(relative(
+                                    div().h_full().rounded_full().bg(timer_color).w(relative(
                                         (h.remaining.as_secs_f32()
                                             / h.lifetime.as_secs_f32().max(1.))
                                         .min(1.),
@@ -753,13 +778,14 @@ impl Desktop {
                                         .aria_label(t("Paused"))
                                         .size_full()
                                         .border_x_2()
-                                        .border_color(c.primary),
+                                        .border_color(timer_color),
                                 )
                             },
                         ))
                         .child(
                             self.small(format!("{} s", h.remaining.as_secs_f32().ceil() as u64))
                                 .min_w(px(29.))
+                                .when(timers_paused, |d| d.text_color(timer_color))
                                 .text_right(),
                         ),
                 );

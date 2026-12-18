@@ -91,12 +91,21 @@ impl Desktop {
                     .h_auto()
                     .py_1p5()
                     .flex_1()
+                    .min_w_0()
+                    .flex_shrink_1()
                     .child(
-                        left_row()
-                            .child(if selected { "⌄" } else { "›" })
-                            .child(div().flex_1().child(item.title.clone())),
+                        left_row().child(if selected { "⌄" } else { "›" }).child(
+                            div()
+                                .id(("topic-title", n))
+                                .test_support()
+                                .min_w_0()
+                                .flex_1()
+                                .whitespace_normal()
+                                .line_height(px(19.))
+                                .child(item.title.clone()),
+                        ),
                     );
-                let mut bar = row().gap_0p5().child(header);
+                let mut bar = row().w_full().min_w_0().gap_0p5().child(header);
                 if group == 0 {
                     for (key, label, glyph) in [("cover", "Covered", "✓"), ("later", "Later", "◷")]
                     {
@@ -118,26 +127,48 @@ impl Desktop {
                         );
                     }
                 }
-                let mut card = column().gap_1p5().rounded_lg().bg(c.muted).child(bar);
+                let mut card = column()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .bg(c.muted)
+                    .child(bar);
                 if selected {
-                    for field in ["intent", "known"] {
-                        if let Some(value) = item.fields.get(field).and_then(Value::as_str) {
-                            card = card.child(self.small(value.to_owned()));
-                        }
-                    }
-                    if !item.detail.is_empty() {
-                        card = card.child(self.small(item.detail.clone()));
-                    }
-                    for gap in item
+                    let gaps: Vec<_> = item
                         .fields
                         .get("gaps")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
+                        .collect();
+                    let gap_summary = gaps.join(" · ");
+                    let mut details = column()
+                        .id(("topic-detail", n))
+                        .test_support()
+                        .px_2()
+                        .gap_1p5()
+                        .flex_shrink_0();
+                    let mut shown = Vec::new();
+                    for value in ["intent", "known"]
+                        .iter()
+                        .filter_map(|field| item.fields.get(*field).and_then(Value::as_str))
+                        .chain([item.detail.as_str()])
                     {
-                        card = card.child(self.small(format!("• {gap}")));
+                        if !value.is_empty()
+                            && !shown.contains(&value)
+                            && value != gap_summary
+                            && !gaps.contains(&value)
+                        {
+                            details = details.child(self.small(value.to_owned()));
+                            shown.push(value);
+                        }
                     }
+                    for gap in gaps {
+                        details = details.child(self.small(format!("• {gap}")));
+                    }
+                    card = card.child(details);
                     let mut quoted = false;
                     let mut shown = vec![];
                     for row in ["question", "asked", "evidence"]

@@ -74,7 +74,7 @@ pub(super) fn merge(
     {
         memory["purpose"] = memory["focus"].clone();
     }
-    if matches!(phase.as_str(), "listening" | "tangent") {
+    if phase == "tangent" {
         return Some(());
     }
     let mut reviews = memory["reviews"].as_array().cloned().unwrap_or_default();
@@ -135,12 +135,15 @@ pub(super) fn merge(
         let remote = old.is_none()
             && turn["speaker"] != "Ja"
             && asked.as_ref().is_none_or(|q| q["speaker"] != "Ja");
+        // An ongoing presentation is a topic in its own right. Use the
+        // quoted transcript, not a generated hint, as evidence for it.
+        let listening = phase == "listening" && !resolved;
         if old.is_none()
             && (key.is_empty()
                 || intent.is_empty()
                 || removed(memory, &title)
                 || state.topics.iter().any(|t| hint_key(&t.title) == key)
-                || (remote && state.goal.trim().is_empty()))
+                || (remote && !listening && state.goal.trim().is_empty()))
         {
             continue;
         }
@@ -153,7 +156,7 @@ pub(super) fn merge(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         let known = field(change, "known", 600);
-        if !resolved && gaps.is_empty() {
+        if !resolved && gaps.is_empty() && (!listening || known.is_empty()) {
             continue;
         }
         if resolved
@@ -201,7 +204,7 @@ pub(super) fn merge(
         }
         item.fields.insert("gaps".into(), json!(gaps));
         item.fields.insert("progress".into(), json!(status));
-        if resolved || remote {
+        if resolved || (remote && !listening) {
             item.status = if !resolved {
                 TopicStatus::Open
             } else if status == "deferred" {
@@ -507,7 +510,7 @@ mod tests {
         assert!(matches!(state.topics[1].status, TopicStatus::Deferred));
     }
     #[test]
-    fn tangent_and_passive_presentation_do_not_create_an_agenda() {
+    fn tangent_and_unrelated_remote_answers_do_not_create_an_agenda() {
         let mut state = MeetingTopics::default();
         let mut remote = turns();
         remote[0]["speaker"] = json!("Ada");
@@ -528,6 +531,42 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn listening_topics_keep_evidence_without_a_goal_and_update_in_place() {
+        let mut state = MeetingTopics::default();
+        let turns = vec![
+            json!({"index":0,"turn_id":34,"speaker":"Ada","text":"The library opens on Tuesday."}),
+            json!({"index":1,"turn_id":35,"speaker":"Ada","text":"The opening moved to Wednesday."}),
+        ];
+        let first = json!({"title":"Library opening","intent":"Track the opening date","turn":0,"quote":"opens on Tuesday","known":"Opening on Tuesday","state":"open","gaps":[]});
+        let mut unsupported = first.clone();
+        unsupported["title"] = json!("Unrelated");
+        unsupported["quote"] = json!("never said");
+        merge(
+            &mut state,
+            &[],
+            &turns,
+            0..1,
+            &json!({"phase":"listening","changes":[unsupported,first]}),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert!(open(&state.topics[0]));
+        assert_eq!(state.topics[0].fields["evidence"]["turn_id"], 34);
+        let before = state.topics.clone();
+        let update = json!({"id":before[0].fields["id"],"turn":1,"quote":"moved to Wednesday","known":"Opening on Wednesday","state":"partial","gaps":["At what time?"]});
+        merge(
+            &mut state,
+            &before,
+            &turns,
+            1..2,
+            &json!({"phase":"listening","changes":[update]}),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert_eq!(state.topics[0].fields["evidence"]["turn_id"], 35);
+        assert_eq!(state.topics[0].detail, "At what time?");
     }
     #[test]
     fn quoted_negative_answer_requires_a_second_pass() {

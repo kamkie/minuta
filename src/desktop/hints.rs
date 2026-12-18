@@ -15,6 +15,7 @@ pub(super) struct HintRun {
     pub priority: String,
     pub invited: bool,
     pub checks_only: bool,
+    pub review_followup: bool,
     pub requested: bool,
     pub skip_reply: bool,
     pub reword: bool,
@@ -131,7 +132,10 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
-            if self.checks_only || (self.skip_reply && h.kind == "reply") {
+            if self.checks_only
+                || (self.skip_reply && h.kind == "reply")
+                || (self.review_followup && !matches!(h.kind.as_str(), "ask" | "clarify"))
+            {
                 continue;
             }
             let target = self.target(item, &h);

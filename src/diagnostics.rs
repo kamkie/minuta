@@ -257,7 +257,14 @@ fn metadata(event: &Value) -> Option<Value> {
         ),
         (
             "trigger",
-            &["manual", "direct", "listening", "review", "automatic"][..],
+            &[
+                "manual",
+                "direct",
+                "listening",
+                "review",
+                "review_followup",
+                "automatic",
+            ][..],
         ),
         ("provider", &["gemini", "openai", "claude", "whisper"][..]),
     ] {
