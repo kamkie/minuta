@@ -83,6 +83,8 @@ pub(super) struct MeetingSession {
     pub corrected_terms: Vec<String>,
     pub deferred_sync: bool,
     pub hint_requested: bool,
+    pub correction: Option<u64>,
+    pub hint_block: Option<&'static str>,
     pub hint_notice: Option<&'static str>,
     pub memory_due: u64,
     pub comparison: super::documents::Comparison,

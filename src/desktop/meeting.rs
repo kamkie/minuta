@@ -2,6 +2,95 @@ use super::view::{clock, column, heading, icon, row};
 use super::*;
 use gpui_kit::component::text::TextView;
 
+fn correction_marker(
+    turn: &store::TranscriptTurn,
+    generation: u64,
+    selected: Option<u64>,
+    view: WeakEntity<Desktop>,
+    cx: &App,
+) -> gpui_kit::component::popover::Popover {
+    let (label, glyph, change, reason) = match turn.correction.as_ref() {
+        _ if turn.manual_edit.is_some() => (t("Manual edit"), Glyph::Pencil, None, None),
+        Some(c) if c.source == "memory" => (
+            t("Automatic correction"),
+            Glyph::SpellCheck,
+            Some(format!("{} → {}", c.heard, c.likely)),
+            Some(c.reason.clone()),
+        ),
+        Some(c) if c.source == "script" => (
+            t("Unexpected script"),
+            Glyph::SpellCheck,
+            Some(format!("{} → {}", c.heard, t("Hidden from transcript"))),
+            None,
+        ),
+        _ => (t("Transcript repair"), Glyph::SpellCheck, None, None),
+    };
+    let original = turn.raw_text.clone();
+    let displayed = turn.visible().to_owned();
+    let mut tip = vec![label.to_string()];
+    if let Some(text) = &change {
+        tip.push(text.clone());
+    }
+    if let Some(reason) = &reason {
+        tip.push(reason.clone());
+    }
+    tip.push(format!("{} · {original}", t("Original wording")));
+    tip.push(t("Click for details").into());
+    let tip = tip.join("\n");
+    let id = turn.turn_id;
+    let trigger = Button::new(("original", id as usize))
+        .ghost()
+        .small()
+        .size(px(22.))
+        .p_0()
+        .child(icon(glyph, 16., cx).text_color(cx.theme().primary))
+        .accessibility_label(tip.clone())
+        .tooltip(tip);
+    gpui_kit::component::popover::Popover::new(format!("correction-{generation}-{id}"))
+        .trigger(trigger)
+        .open(selected == Some(id))
+        .on_open_change(move |open, _, cx| {
+            let _ = view.update(cx, |v, cx| {
+                if v.generation == generation {
+                    if *open {
+                        v.session.correction = Some(id);
+                    } else if v.session.correction == Some(id) {
+                        v.session.correction = None;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .content(move |_, _, cx| {
+            let c = cx.theme().colors;
+            column()
+                .id(("correction-scroll", id as usize))
+                .w(px(340.))
+                .max_h(px(300.))
+                .gap_2()
+                .text_sm()
+                .child(
+                    heading(label, c.primary)
+                        .id(("correction-details", id as usize))
+                        .aria_label(label)
+                        .test_support(),
+                )
+                .when_some(change.clone(), |d, text| {
+                    d.child(div().font_weight(FontWeight::SEMIBOLD).child(text))
+                })
+                .when_some(reason.clone(), |d, text| {
+                    d.child(div().text_color(c.muted_foreground).child(text))
+                })
+                .child(heading(t("Original wording"), c.muted_foreground))
+                .child(original.clone())
+                .when(!displayed.is_empty(), |d| {
+                    d.child(heading(t("Displayed wording"), c.muted_foreground))
+                        .child(displayed.clone())
+                })
+                .overflow_y_scrollbar()
+        })
+}
+
 fn amount(value: f64) -> String {
     format!("{value:.4} USD")
 }
@@ -160,7 +249,9 @@ impl Desktop {
                 t("No transcript.")
             }));
         }
-        let transcript = list(self.list.clone(), move |i, _, _| {
+        let generation = self.generation;
+        let selected = self.session.correction;
+        let transcript = list(self.list.clone(), move |i, _, cx| {
             let Some(line) = lines.get(i) else {
                 if !live || preview.is_empty() {
                     return div().into_any_element();
@@ -224,24 +315,13 @@ impl Desktop {
             if let Some(turn) = turns.get(i)
                 && (turn.correction.is_some() || turn.manual_edit.is_some())
             {
-                let reason = match turn.correction.as_ref() {
-                    _ if turn.manual_edit.is_some() => tr("Edited", "Edytowano"),
-                    Some(c) if c.source == "memory" => &c.reason,
-                    Some(c) if c.source == "script" => {
-                        tr("Unexpected script", "Nieoczekiwany alfabet")
-                    }
-                    _ => tr("Repaired", "Poprawiono"),
-                };
-                let original = tr("Original", "Oryginał");
-                let tip = format!("{reason}\n{original} · {}", turn.raw_text);
-                r = r.child(
-                    Button::new(("original", i))
-                        .ghost()
-                        .small()
-                        .label("≈")
-                        .accessibility_label(tip.clone())
-                        .tooltip(tip),
-                );
+                r = r.child(correction_marker(
+                    turn,
+                    generation,
+                    selected,
+                    weak.clone(),
+                    cx,
+                ));
             }
             if !speaker.is_empty() {
                 let name = lang.speaker(speaker).to_owned();

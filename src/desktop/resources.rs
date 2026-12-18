@@ -22,7 +22,7 @@ gpui_kit::assets::icon_assets!(pub(super) Icons, [
     AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
-    Sparkles, Pencil, Play, NotebookPen, Lightbulb,
+    Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
 ]);
 
@@ -39,6 +39,14 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Automatic correction" => "Automatyczna korekta",
+        "Manual edit" => "Ręczna zmiana",
+        "Transcript repair" => "Naprawa transkrypcji",
+        "Unexpected script" => "Nieoczekiwany alfabet",
+        "Hidden from transcript" => "Ukryto w transkrypcji",
+        "Original wording" => "Pierwotna treść",
+        "Displayed wording" => "Wyświetlana treść",
+        "Click for details" => "Kliknij, aby zobaczyć szczegóły",
         "No hints yet." => "Nie ma jeszcze podpowiedzi.",
         "No matching hints." => "Brak pasujących podpowiedzi.",
         "Hide context" => "Ukryj kontekst",

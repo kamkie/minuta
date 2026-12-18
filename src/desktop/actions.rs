@@ -289,6 +289,7 @@ impl Desktop {
         let ms = self.ms();
         if self.recording && !relabeled && !display_only {
             self.session.latest_change_ms = ms;
+            self.session.hint_block = None;
             for key in ["summary", "hint", "memory"] {
                 self.session.waiting.entry(key).or_insert(ms);
             }
@@ -305,6 +306,7 @@ impl Desktop {
                 self.session.hint_due = None;
                 self.session.hinted = text.clone();
                 self.session.interrupted = true;
+                self.hint_blocked("hint_skipped", "overlap");
                 if let Some(run) = &mut self.session.hint_run {
                     run.skip_reply = true;
                 }
@@ -341,6 +343,10 @@ impl Desktop {
                     self.session.hint_due =
                         (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
                     if mic || words.trim().is_empty() {
+                        self.hint_blocked(
+                            "hint_skipped",
+                            if mic { "user_turn" } else { "no_turn" },
+                        );
                         self.session.hinted = text.clone();
                     }
                 }
@@ -730,12 +736,14 @@ impl Desktop {
         );
     }
     pub(super) fn log(&self, kind: &'static str) {
-        if let Some(id) = self.id.clone() {
-            let b = self.backend.clone();
-            let event = json!({"kind":kind,"ms":self.ms(),"turns":self.lines.len()});
-            self.runtime.spawn(async move {
-                let _ = crate::diagnostics::log_event(&b, id, event).await;
-            });
+        self.log_fields(json!({"kind":kind}));
+    }
+    pub(super) fn log_fields(&self, mut event: Value) {
+        if let Some(id) = &self.id {
+            event["ms"] = json!(self.ms());
+            event["turns"] = json!(self.lines.len());
+            event["generation"] = json!(self.generation);
+            crate::diagnostics::log_event(&self.backend, id, event);
         }
     }
     pub(super) fn ms(&self) -> u64 {
@@ -1346,6 +1354,7 @@ impl Desktop {
                     _ => "final",
                 };
                 if key == "hint" {
+                    self.log("hint_requested");
                     self.session.hint_requested = true;
                     self.session.analysis_misses = 0;
                     self.session.hint_misses = 0;

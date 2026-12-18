@@ -434,6 +434,12 @@ impl Desktop {
             .as_array()
             .is_some_and(|r| !r.is_empty())
     }
+    pub(super) fn hint_blocked(&mut self, kind: &'static str, reason: &'static str) {
+        if self.session.hint_block != Some(reason) {
+            self.session.hint_block = Some(reason);
+            self.log_fields(json!({"kind":kind,"mode":"hint","reason":reason,"phase":self.topics.memory["phase"]}));
+        }
+    }
     fn hints_ready(&self) -> bool {
         !self.session.failed.contains(&"hint")
             && self
@@ -574,6 +580,7 @@ impl Desktop {
                             && (preview.is_empty() || self.prefs.listen && remote_preview(preview))
                     },
                 );
+            let waiting_preview = self.session.hint_due.is_some_and(|at| ms >= at) && !due;
             let changed = !self.transcript.is_empty() && self.last_analysis != self.transcript;
             if self.prefs.auto_notes
                 && !self.transcript.is_empty()
@@ -601,17 +608,31 @@ impl Desktop {
                 let debt = self.session.hint_budget_ms.saturating_sub(ms);
                 let budget = self.session.hint_requested
                     || debt <= if self.session.urgent { 45000 } else { 30000 };
-                if due
-                    && (self.meter["interrupted"] != true
-                        || self.session.hint_requested
-                        || interim
-                        || self.has_reviews())
-                    && budget
-                    && self.hints_ready()
-                    && !self.streams.contains_key("hint")
-                    && (!self.transcript.is_empty() || interim)
-                {
-                    mode = Some("hint");
+                if waiting_preview {
+                    self.hint_blocked("hint_deferred", "preview");
+                } else if due && (!self.transcript.is_empty() || interim) {
+                    if self.meter["interrupted"] == true
+                        && !self.session.hint_requested
+                        && !interim
+                        && !self.has_reviews()
+                    {
+                        self.hint_blocked("hint_deferred", "overlap");
+                    } else if !budget {
+                        self.hint_blocked("hint_deferred", "budget");
+                    } else if !self.hints_ready() {
+                        self.hint_blocked(
+                            "hint_deferred",
+                            if self.session.failed.contains(&"hint") {
+                                "failed"
+                            } else {
+                                "retry"
+                            },
+                        );
+                    } else if self.streams.contains_key("hint") {
+                        self.hint_blocked("hint_deferred", "busy");
+                    } else {
+                        mode = Some("hint");
+                    }
                 }
             }
         }
@@ -655,6 +676,9 @@ impl Desktop {
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty()))
         {
+            if mode == "hint" {
+                self.hint_blocked("hint_skipped", "no_turn");
+            }
             self.session.hint_requested = false;
             return Err(t("Wait for the first complete turn.").into());
         }
@@ -672,6 +696,9 @@ impl Desktop {
             return Ok(());
         }
         if self.streams.contains_key(mode) {
+            if mode == "hint" {
+                self.hint_blocked("hint_deferred", "busy");
+            }
             let queued = if mode == "ask" {
                 Some(self.take_question(&id, retry, w, cx)?)
             } else {
@@ -946,6 +973,16 @@ impl Desktop {
             || self.quiet() && !requested && !direct && priority.is_empty() && !listening)
             && !self.has_reviews()
         {
+            self.hint_blocked(
+                "hint_skipped",
+                if self.session.finishing {
+                    "finishing"
+                } else if user_last {
+                    "user_turn"
+                } else {
+                    "quiet"
+                },
+            );
             return None;
         }
         let mut echoes = hints::spoken(&self.transcript);
@@ -955,6 +992,7 @@ impl Desktop {
         {
             echoes.insert(hint_key(&q.question));
         }
+        self.session.hint_block = None;
         self.session.hint_notice = None;
         self.session.hint_run = Some(hints::HintRun {
             prior,
@@ -1077,13 +1115,29 @@ impl Desktop {
         self.session.active.insert(mode, sent.tag);
         self.streams.insert(mode, Reply::new(rx));
         let start = Instant::now();
-        self.log(if mode == "memory" {
-            "analysis_started"
-        } else if mode == "hint" {
-            "hint_started"
-        } else {
-            "request_started"
-        });
+        let kind = match mode {
+            "memory" => "analysis_started",
+            "hint" => "hint_started",
+            _ => "request_started",
+        };
+        let mut event = json!({"kind":kind,"mode":mode,"request_id":sent.tag.request_id,"revision":sent.tag.snapshot_revision});
+        if mode == "hint"
+            && let Some(run) = &self.session.hint_run
+        {
+            let trigger = if run.requested {
+                "manual"
+            } else if run.checks_only {
+                "review"
+            } else if request.extra.guidance["direct"] == true {
+                "direct"
+            } else if request.extra.guidance["while_listening"] == true {
+                "listening"
+            } else {
+                "automatic"
+            };
+            event["trigger"] = json!(trigger);
+        }
+        self.log_fields(event);
         self.task(
             w,
             cx,
@@ -1185,11 +1239,12 @@ impl Desktop {
             self.session.document_revision += 1;
         }
         let start = stream.started;
-        self.log(if r.is_ok() {
+        let kind = if r.is_ok() {
             "request_finished"
         } else {
             "request_failed"
-        });
+        };
+        self.log_fields(json!({"kind":kind,"mode":mode,"request_id":sent.tag.request_id,"revision":sent.tag.snapshot_revision,"duration_ms":start.elapsed().as_millis() as u64}));
         self.session
             .elapsed
             .insert(mode, start.elapsed().as_millis() as u64);
@@ -1351,6 +1406,7 @@ impl Desktop {
             self.missed_hint(Instant::now());
             return;
         }
+        run.timing.proposed = records.iter().filter(|v| v["kind"].is_string()).count();
         self.session.hint_misses = 0;
         self.session.retry_hint_at = None;
         if self.message == t("Could not read hints.") {
@@ -1366,6 +1422,7 @@ impl Desktop {
             run.discard(&mut self.hints);
             self.log_hint(&run, "stopped");
         } else if self.hold_presentation() {
+            run.timing.held = true;
             self.session.held_hints.push((text, run));
         } else {
             let ms = self.ms();
@@ -1612,6 +1669,12 @@ mod tests {
                     cx,
                 );
                 v.meter["ms"] = json!(291107);
+                v.meter["interrupted"] = json!(true);
+                for _ in 0..3 {
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                }
+                assert!(!v.streams.contains_key("hint"));
+                v.meter["interrupted"] = json!(false);
                 v.automate(std::time::Duration::ZERO, w, cx);
                 let sent = |v: &super::Desktop| super::Sent {
                     mode: "hint",
@@ -1719,6 +1782,23 @@ mod tests {
                         (true, "silent".into()),
                         (true, "filtered".into())
                     ]
+                );
+                assert_eq!(log.matches("hint_deferred").count(), 1);
+                let events: Vec<_> = log
+                    .lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
+                    .collect();
+                for start in events.iter().filter(|e| e["kind"] == "hint_started") {
+                    assert_eq!(start["mode"], "hint");
+                    assert!(events.iter().any(|e| e["kind"] == "request_finished"
+                        && e["mode"] == "hint"
+                        && e["request_id"] == start["request_id"]));
+                }
+                assert!(events.iter().any(|e| e["trigger"] == "manual"));
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e["outcome"] == "shown" && e["proposed"] == 3 && e["shown"] == 1)
                 );
                 assert!(!log.contains("review starts") && !log.contains("testing?"));
             });

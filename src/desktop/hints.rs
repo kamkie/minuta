@@ -259,6 +259,7 @@ impl HintRun {
             {
                 continue;
             }
+            self.timing.shown += 1;
             self.preview.push(h.hint_id);
             live.push(h);
         }
@@ -290,6 +291,7 @@ impl HintRun {
         } else {
             "silent"
         };
+        self.timing.shown = self.timing.shown.max(selected.len());
         self.discard(live);
         if !selected.is_empty() {
             self.timing.visible();
