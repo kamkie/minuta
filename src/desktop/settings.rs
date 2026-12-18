@@ -366,7 +366,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool> {
-        let idle = !self.recording && self.busy.is_none() && self.processing.is_none();
+        let idle = !self.recording && !self.working();
         let index = arg.parse::<usize>().unwrap_or_default();
         match key {
             "profile" if idle => self.set_profile(arg, w, cx)?,
@@ -396,12 +396,11 @@ impl Desktop {
                 self.ui.catalog_checked = None;
                 self.cached_models(cx);
                 self.refresh(w, cx);
-                self.message = t(if key == "save-key" {
+                self.ui.notice = Some(t(if key == "save-key" {
                     "Saved in Windows."
                 } else {
                     "Saved key removed."
-                })
-                .into();
+                }));
             }
             "picker" => {
                 self.ui.picker = arg.into();

@@ -119,7 +119,9 @@ Choose **Add question to notes** and **Add to notes** independently to include t
 
 ## Review a transcript
 
-Select **Stop** to save. A title you entered takes priority. Otherwise Minuta uses the summary title or a timestamp. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
+Select **Stop** to save. The status bar shows the current step and elapsed time while Minuta saves the audio, checks the transcript and prepares any requested notes. If you try to close Minuta early, a red warning explains what is still running. Dismissing that warning leaves the progress indicator visible. Wait until processing finishes before closing Minuta.
+
+A title you entered takes priority. Otherwise Minuta uses the summary title or a timestamp. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
 
 Click a remote speaker in the transcript to correct the name or select **Others**. A channel-wide correction also covers earlier segments of a saved meeting and preserves manual edits. Speaker changes update the transcript and its Markdown copy. Regenerate notes separately to incorporate corrections.
 

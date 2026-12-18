@@ -1,11 +1,14 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
 mod assistant;
+mod conversation;
 mod documents;
+mod hints;
 mod meeting;
 mod panels;
 mod resources;
 mod settings;
+mod status;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -563,12 +566,8 @@ impl Desktop {
     }
 
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.recording || self.busy.is_some() || self.processing.is_some() || self.ui.finishing {
-            self.message = tr(
-                "Stop recording and wait for saving to finish.",
-                "Zatrzymaj nagrywanie i poczekaj na zapis.",
-            )
-            .into();
+        if self.recording || self.working() {
+            self.ui.blocked_close = true;
             cx.notify();
             return false;
         }

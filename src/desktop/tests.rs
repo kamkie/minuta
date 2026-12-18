@@ -235,11 +235,13 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             assert_eq!(v.topics.memory["phase"], "listening");
             assert_eq!(v.topics.topics[1].title, "Another?");
             v.hints[0].pinned = false;
+            v.recording = true;
+            v.paused = true;
             v.hover = true;
             for text in ["Question A", "Question B"] {
                 v.ui.held_hints.push((
                     serde_json::json!({"text":text,"kind":"ask"}).to_string(),
-                    vec![],
+                    super::hints::HintRun{invited:true,goal:v.get("goal",cx),..Default::default()},
                 ));
             }
             v.automate(std::time::Duration::ZERO, w, cx);
@@ -248,6 +250,8 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.hints[0].pinned = true;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 3);
+            v.recording = false;
+            v.paused = false;
             let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
             let submitted=[(1,"Question A".into(),String::new()),(2,"Question B".into(),String::new())];
             v.ui.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.transcript,0..1);
@@ -319,6 +323,33 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert!(entity.read(cx).review.is_object());
         w.click("close", cx);
+        entity.update(cx, |v, cx| {
+            v.processing = Some("final");
+            v.ui.finishing = true;
+            v.ui.work_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
+            v.update_activity(std::time::Instant::now(), cx);
+            assert!(!v.can_close(cx));
+            assert!(v.ui.work_seconds >= 8);
+            assert!(v.close_warning().unwrap().contains("processing"));
+            assert!(v.phase().unwrap().contains("notes"));
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("processing-status").len(), 1);
+        assert_eq!(w.find_all("meeting-notice").len(), 1);
+        w.click("dismiss", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("meeting-notice").is_empty());
+        assert_eq!(w.find_all("processing-status").len(), 1);
+        entity.update(cx, |v, cx| {
+            assert!(!v.can_close(cx));
+            v.processing = None;
+            v.ui.finishing = false;
+            v.update_activity(std::time::Instant::now(), cx);
+            assert!(v.close_warning().is_none());
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("processing-status").is_empty());
+        assert!(w.find_all("meeting-notice").is_empty());
         entity.update(cx, |v, cx| {
             v.recording = true;
             v.sidebar = false;

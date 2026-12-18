@@ -57,7 +57,11 @@ pub(super) struct Workspace {
     pub files: Vec<(String, String)>,
     pub selected: Option<usize>,
     pub priority: String,
-    pub held_hints: Vec<(String, Vec<String>)>,
+    pub held_hints: Vec<(String, hints::HintRun)>,
+    pub hint_run: Option<hints::HintRun>,
+    pub analysis_misses: u8,
+    pub retry_analysis_at: Option<Instant>,
+
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
@@ -76,6 +80,12 @@ pub(super) struct Workspace {
     pub update_checked: Option<Instant>,
     pub pending_repair: bool,
     pub finishing: bool,
+    pub stopping: bool,
+    pub blocked_close: bool,
+    pub notice: Option<&'static str>,
+    pub work_started: Option<Instant>,
+    pub work_seconds: u64,
+    pub progress_count: Option<(usize, usize)>,
     pub ask_retry: Option<String>,
     pub queued_question: Option<QueuedQuestion>,
     pub catalog_checked: Option<Instant>,
@@ -283,7 +293,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool> {
-        let idle = !self.recording && self.busy.is_none() && self.processing.is_none();
+        let idle = !self.recording && !self.working();
         let i = arg.parse::<usize>().unwrap_or_default();
         match key {
             "settings" => {

@@ -66,7 +66,7 @@ impl Desktop {
             && text
                 .lines()
                 .last()
-                .is_some_and(|s| s.ends_with('?') && !s.contains("] Ja · "))
+                .is_some_and(|s| s.ends_with(['?', '？']) && !s.contains("] Ja · "))
         {
             self.ui.urgent = true;
         }
@@ -85,6 +85,36 @@ impl Desktop {
             .zip(self.lines.iter())
             .take_while(|(a, b)| a == b)
             .count();
+        if !self.topics.topics.is_empty() || self.topics.memory["reviews"].is_array() {
+            conversation::reconcile(&mut self.topics, &text);
+        }
+        if same < self.lines.len() && self.id.is_some() {
+            let unchanged = self.lines.len() == lines.len()
+                && self.lines.iter().zip(&lines).all(|(a, b)| {
+                    let (t, s, x) = split_line(a);
+                    let (t2, s2, x2) = split_line(b);
+                    t == t2 && (s == "Ja") == (s2 == "Ja") && x == x2
+                });
+            if unchanged {
+                if self.last_analysis == self.transcript {
+                    self.last_analysis = text.clone();
+                }
+                if self.ui.hinted == self.transcript {
+                    self.ui.hinted = text.clone();
+                }
+                if self.ui.last_summary == self.transcript {
+                    self.ui.last_summary = text.clone();
+                }
+            } else {
+                for h in &mut self.hints {
+                    if !h.pinned {
+                        h.hidden = true;
+                    }
+                }
+                self.ui.held_hints.clear();
+                self.ui.undone = None;
+            }
+        }
         self.list.splice(same..self.lines.len(), lines.len() - same);
         if same == 0 {
             self.selection = TextSelectionHandle::new("", cx)
@@ -102,6 +132,9 @@ impl Desktop {
         self.ui.selected = None;
         self.ui.priority.clear();
         self.ui.held_hints.clear();
+        self.ui.hint_run = None;
+        self.ui.analysis_misses = 0;
+        self.ui.retry_analysis_at = None;
         self.ui.addressed.clear();
         self.ui.waiting.clear();
         self.ui.expanded = Default::default();
@@ -239,6 +272,11 @@ impl Desktop {
                     v.ui.undone = None;
                     v.ui.last_summary.clear();
                     v.ui.failed.clear();
+                    v.ui.analysis_misses = 0;
+                    v.ui.retry_analysis_at = None;
+                    v.ui.hint_requested = false;
+                    v.ui.urgent = false;
+                    v.ui.waiting.clear();
                     v.ui.last_preview.clear();
                     v.ui.elapsed.clear();
                     v.ui.last_tick_save = None;
@@ -268,6 +306,9 @@ impl Desktop {
         }
         let manual = self.get("manual", cx);
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
+        self.ui.stopping = true;
+        self.ui.work_started = Some(Instant::now());
+        self.ui.work_seconds = 0;
         self.ui.queued = None;
         self.ui.queued_question = None;
         self.ui.remove(Page::Notes);
@@ -284,6 +325,7 @@ impl Desktop {
                 v.editing = None;
                 v.speaker_target = None;
                 v.recording = false;
+                v.ui.stopping = false;
                 v.paused = false;
                 v.busy = None;
                 v.sidebar = v.ui.saved_sidebar;
@@ -346,16 +388,19 @@ impl Desktop {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
+        self.update_activity(now, cx);
         if let Some(rx) = &self.stream {
-            for chunk in rx.try_iter() {
-                self.output.push_str(&chunk);
+            let previous = self.output.len();
+            self.output.extend(rx.try_iter());
+            if self.output.len() != previous {
+                self.stream_hints(cx);
                 cx.notify();
             }
         }
         if let Some(rx) = &self.progress
             && let Some((i, n)) = rx.try_iter().last()
         {
-            self.message = format!("{i} / {n}");
+            self.ui.progress_count = Some((i, n));
             cx.notify();
         }
         if self.probe.is_some() && self.page == Page::Tools {
@@ -582,6 +627,7 @@ impl Desktop {
             crate::save_topics(&self.backend, id, topics.clone())?;
         }
         self.topics = topics;
+        self.sync_hints();
         Ok(())
     }
     pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
@@ -589,7 +635,15 @@ impl Desktop {
         let text = self.transcript.clone();
         let (tx, rx) = mpsc::channel();
         self.progress = Some(rx);
-        self.busy = Some(tr("Checking…", "Sprawdzanie…"));
+        self.ui.progress_count = None;
+        self.busy = Some(match &action {
+            Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
+            Edit::Inspect => tr("Checking the transcript…", "Sprawdzam transkrypcję…"),
+            _ => tr(
+                "Saving transcript changes…",
+                "Zapisuję zmiany w transkrypcji…",
+            ),
+        });
         self.task(
             w,
             cx,
@@ -603,6 +657,7 @@ impl Desktop {
             |v, r, _, cx| {
                 v.busy = None;
                 v.progress = None;
+                v.ui.progress_count = None;
                 if let Ok((data, text)) = r {
                     v.message = data["warning"].as_str().unwrap_or_default().into();
                     if v.ui.quality_filter.is_empty() {
@@ -670,6 +725,8 @@ impl Desktop {
     pub(super) fn click(&mut self, action: &str, w: &mut Window, cx: &mut Context<Self>) {
         let (key, arg) = action.split_once('/').unwrap_or((action, ""));
         self.message.clear();
+        self.ui.notice = None;
+        self.ui.blocked_close = false;
         if let Err(e) = self.command(key, arg, w, cx) {
             self.message = e
         }
@@ -958,6 +1015,8 @@ impl Desktop {
             "ask" | "hint" | "summary" | "final" | "memory" => {
                 if key == "hint" {
                     self.ui.hint_requested = true;
+                    self.ui.analysis_misses = 0;
+                    self.ui.retry_analysis_at = None;
                 }
                 self.ui
                     .failed
@@ -1087,12 +1146,15 @@ impl Desktop {
                     w,
                     cx,
                     |b| async move { crate::catalog::refresh_prices(&b, true).await },
-                    |v, r, _, _| {
-                        v.message = match r {
-                            Ok(Some(true)) => tr("Prices updated", "Cennik odświeżony"),
-                            _ => tr("Price update unavailable", "Nie udało się odświeżyć cen"),
+                    |v, r, _, cx| {
+                        if matches!(r, Ok(Some(true))) {
+                            v.ui.notice = Some(tr("Prices updated", "Cennik odświeżony"));
+                            v.update_rates(cx);
+                        } else {
+                            v.message =
+                                tr("Price update unavailable", "Nie udało się odświeżyć cen")
+                                    .into();
                         }
-                        .into();
                     },
                 );
             }

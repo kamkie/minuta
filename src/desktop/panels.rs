@@ -1630,12 +1630,7 @@ impl Desktop {
                     )
                     .child(self.button("close", "×", false, cx)),
             );
-        if !self.message.is_empty() {
-            content = content.child(self.small(self.message.clone()));
-        }
-        if let Some(text) = self.busy {
-            content = content.child(self.small(text));
-        }
+        content = content.child(self.status(cx));
         content = content.child(
             column()
                 .id("dialog-body")

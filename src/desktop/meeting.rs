@@ -320,6 +320,15 @@ impl Desktop {
     }
     fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
         let mut d = row().flex_1().min_w_0().justify_end().gap(px(5.));
+        let running =
+            self.processing == Some(mode) || (mode == "hint" && self.processing == Some("memory"));
+        if running {
+            d = d.child(
+                gpui_kit::component::spinner::Spinner::new()
+                    .with_size(px(13.))
+                    .color(rgb(self.colors().accent).into()),
+            );
+        }
         if self.prefs.metrics {
             let timing = self
                 .ui
@@ -357,7 +366,9 @@ impl Desktop {
                 .get(&format!("{mode}_seconds"), cx)
                 .parse::<u64>()
                 .unwrap_or_default();
-            if every > 0 {
+            if running {
+                d = d.child(self.small(format!("{} s…", self.ui.work_seconds)));
+            } else if every > 0 {
                 d = d.child(self.small(format!(
                     "{} s",
                     every.saturating_sub(self.ms().saturating_sub(last) / 1000)
@@ -833,9 +844,7 @@ impl Desktop {
             tabs = tabs.child(self.button("modal/history", t("Hint history"), false, cx));
         }
         d = d.child(tabs);
-        if self.ui.finishing || self.processing == Some("final") {
-            d = d.child(self.small(t("Finishing the save…")));
-        }
+
         match self.ui.tab {
             Tab::Full => d.child(self.turns(false, cx)),
             Tab::Questions => d.child(self.qa(cx)),
@@ -855,15 +864,20 @@ impl Desktop {
                 if !self.summary.is_empty() {
                     body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
                 }
-                body = body
-                    .child(self.chosen())
-                    .child(self.small(if self.transcript.is_empty() {
-                        t("No transcript. Find the recording in the meeting files.")
-                    } else if self.summary.is_empty() {
-                        t("No summary. Open the transcript.")
-                    } else {
-                        t("AI summary · Minuta.md")
-                    }));
+                body = body.child(self.chosen());
+                if self.ui.finishing || self.processing == Some("final") {
+                    if !self.output.is_empty() && self.processing == Some("final") {
+                        body = body.child(self.small(self.output.clone()));
+                    }
+                    return d.child(body);
+                }
+                body = body.child(self.small(if self.transcript.is_empty() {
+                    t("No transcript. Find the recording in the meeting files.")
+                } else if self.summary.is_empty() {
+                    t("No summary. Open the transcript.")
+                } else {
+                    t("AI summary · Minuta.md")
+                }));
                 d.child(body)
             }
         }

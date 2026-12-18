@@ -243,7 +243,7 @@ impl Desktop {
     }
     fn library(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = self.colors();
-        let idle = !self.recording && self.busy.is_none();
+        let idle = !self.recording && !self.working();
         let mut list = column().id("list").overflow_y_scroll().flex_1();
         if self.history.is_empty() {
             list = list.child(
@@ -260,7 +260,7 @@ impl Desktop {
                     format!("open/{}", m.id),
                     m.title.clone(),
                     self.id.as_ref() == Some(&m.id),
-                    idle && self.processing.is_none(),
+                    idle,
                     cx,
                 )
                 .flex_col()
@@ -303,35 +303,23 @@ impl Desktop {
                             .child("Minuta"),
                     )
                     .child(
-                        self.control(
-                            "modal/locale",
-                            t("Interface language"),
-                            false,
-                            idle && self.processing.is_none(),
-                            cx,
-                        )
-                        .border_1()
-                        .border_color(rgb(c.line))
-                        .h(px(30.))
-                        .px(px(6.))
-                        .text_size(px(12.))
-                        .child(tr("EN", "PL")),
+                        self.control("modal/locale", t("Interface language"), false, idle, cx)
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .h(px(30.))
+                            .px(px(6.))
+                            .text_size(px(12.))
+                            .child(tr("EN", "PL")),
                     ),
             )
             .child(
-                self.control(
-                    "new",
-                    t("New meeting"),
-                    false,
-                    idle && self.processing.is_none(),
-                    cx,
-                )
-                .h(px(42.))
-                .bg(rgb(0x1556db))
-                .text_color(rgb(0xffffff))
-                .hover(|d| d.bg(rgb(0x1e6af0)))
-                .child(div().text_size(px(20.)).child("＋"))
-                .child(t("New meeting")),
+                self.control("new", t("New meeting"), false, idle, cx)
+                    .h(px(42.))
+                    .bg(rgb(0x1556db))
+                    .text_color(rgb(0xffffff))
+                    .hover(|d| d.bg(rgb(0x1e6af0)))
+                    .child(div().text_size(px(20.)).child("＋"))
+                    .child(t("New meeting")),
             )
             .child(
                 self.control("modal/teams", t("Test Teams"), false, idle, cx)
@@ -1059,17 +1047,8 @@ impl Render for Desktop {
                     .px(px(pad))
                     .child(self.toolbar(inner, cx)),
             );
-        if let Some(error) = (!self.message.is_empty())
-            .then_some(self.message.as_str())
-            .or_else(|| self.meter["error"].as_str().filter(|_| self.recording))
-        {
-            body = body.child(
-                row()
-                    .px(px(pad))
-                    .bg(rgb(c.soft))
-                    .child(div().flex_1().child(error.to_string()))
-                    .child(self.button("dismiss", "×", false, cx)),
-            );
+        if self.ui.modal.is_none() {
+            body = body.child(self.status(cx).mx(px(pad)));
         }
         if self.recording {
             body = body.child(self.live_view(content, h, cx));
