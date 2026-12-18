@@ -52,6 +52,7 @@ fn replay_controls(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("collapse", cx);
         assert!(view.read(cx).collapsed);
+        assert!(window.try_find("splitter").is_none());
         window.click("refresh", cx);
         assert!(!view.read(cx).collapsed);
         window.click("qa", cx);

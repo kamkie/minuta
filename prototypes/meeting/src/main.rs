@@ -894,17 +894,19 @@ impl Render for Meeting {
                 let height = if !self.show_notes {
                     available + 8.
                 } else if self.collapsed {
-                    available - 48.
+                    available + 8. - 48.
                 } else {
                     self.split * available
                 };
                 side = side.child(self.hints(compact, cx).h(px(height)).flex_shrink_0());
             }
-            if self.show_hints && self.show_notes {
+            if self.show_hints && self.show_notes && !self.collapsed {
                 side = side.child(
                     row()
                         .h(px(8.))
                         .justify_center()
+                        .id("splitter")
+                        .test_support()
                         .cursor_row_resize()
                         .flex_shrink_0()
                         .on_mouse_down(
