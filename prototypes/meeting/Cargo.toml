@@ -1,0 +1,15 @@
+[package]
+name = "minuta-meeting"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui-kit = "1.0.0"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+
+[profile.release]
+strip = true
+opt-level = 2
