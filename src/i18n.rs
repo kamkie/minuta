@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // other commands. Speech languages and user prompts have their own settings.
 static POLISH: AtomicBool = AtomicBool::new(false);
 
-#[tauri::command]
 pub fn set_ui_language(language: &str) {
     POLISH.store(language == "pl", Ordering::Relaxed);
 }

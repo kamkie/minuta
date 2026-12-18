@@ -1,6 +1,6 @@
-# Minuta meeting replay
+# Minuta GPUI recorder
 
-This standalone Windows x64 prototype recreates the recording screen with GPUI and GPUI Kit. It replays the checkout design review from the project guide. All captions, levels, hints, notes and answers are synthetic. The replay runs in memory and needs no meeting archive, audio device or provider account.
+This standalone Windows x64 prototype uses Minuta’s [WASAPI capture and WAV writer](../../src/audio.rs) and [local Whisper recognizer](../../src/whisper.rs). It opens ready to record. The demo remains available separately.
 
 From the repository root with Rust stable, the MSVC C++ build tools and Windows SDK installed, run
 
@@ -11,7 +11,31 @@ cargo run --release --locked
 
 The executable is `target/release/minuta-meeting.exe`. The prototype has its own Cargo lockfile and target directory. The regular Minuta build and installer are independent of it.
 
-## Try it
+## Record a meeting
+
+Put the existing `whisper` directory beside the EXE or set `MINUTA_HOME` to the directory containing it. The recorder starts in **Audio only** mode if it cannot find the runtime. Choose **Local Whisper** for on-device transcription with automatic language detection. No provider account is needed.
+
+GPUI lets whisper.cpp use hardware acceleration when available. The [b5130 release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5130) includes a Windows x64 CUDA 12.4 build. For the GPU experiment, I put its `whisper-cli.exe` and DLLs together in the prototype’s `whisper` folder with the same `model.bin` used by the CPU build. The Tauri app keeps its existing CPU setting.
+
+1. Choose the default microphone, default Windows output or both. System audio captures all apps playing through that output. Let participants know before you record.
+2. Select **Start recording**. Use **Pause** to leave a break out of the recording. Select **Resume** to continue.
+3. Select **Stop** and wait for pending speech to finish. **Open folder** shows the WAV, performance report and, with Whisper enabled, the transcript.
+
+Recordings go to `%LOCALAPPDATA%\Minuta-GPUI\Meetings\<timestamp>`. The original Minuta archive and preferences stay separate. The live view uses the two audio sources as speaker labels. Cloud models, Teams matching, speaker identification and generated notes remain in the Tauri app.
+
+## Measure a previous meeting
+
+```powershell
+cargo run --release --locked -- --benchmark "D:\meetings\audio.wav" --seconds 180
+```
+
+This reads a Minuta WAV at recording speed (24 kHz, 16-bit PCM, stereo or legacy mono), does local transcription, updates the actual GPUI view and exits. Omit `--seconds` to process the whole file. This mode bypasses the devices and WAV writer. It plays no sound and stores only numbers and status flags in `%LOCALAPPDATA%\Minuta-GPUI\Benchmarks`.
+
+The same counters appear in each live meeting’s `performance.json`. CPU is process time divided by wall time, so 100% is one logical core. Private bytes and CPU exclude child Whisper processes. The UI interval measures the timer that polls the recorder every 100 ms. Caption delay starts at the end of the audio segment sent to Whisper. It excludes time spent waiting for a turn to end. A warning count above zero means the session needs checking.
+
+## Try the original layout demo
+
+Run `cargo run --locked --release -- --demo` for the synthetic checkout design review. This mode uses the original sample controls, without recording or provider calls.
 
 - Watch a caption complete every six seconds. Pause and resume. Stop resets the sample to 04:38 and Replay starts it again.
 - Start with `--long` to add an hour of sample turns. Scroll up, wait for the next turn, then click **Follow**. The transcript renders only the visible rows and a small margin.
@@ -38,4 +62,6 @@ For the PR comparison I ran a local WebView2 harness using the [Tauri meeting UI
 
 The two versions use different font metrics and icons. Compare wrapping, reading position and how much of each pane fits on screen. The transcript uses total minutes and seconds, following [the live transcript format](../../src/live.rs).
 
-Resource measurements from this replay describe UI work alone. Capture, transcription, speaker detection, archive loading and model requests are outside the comparison.
+The layout demo measures UI work alone. Use the recorder or `--benchmark` for transcription measurements.
+
+For a separate Windows hardware check, `cargo test --locked --release loopback_pause_and_finalize -- --ignored` records roughly one second of default system output into a temporary WAV. It checks pause, resume, the two-channel file header, duration and packet delivery.

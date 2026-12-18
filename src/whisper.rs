@@ -1,8 +1,5 @@
-use crate::{
-    audio::Packet,
-    live::{Feed, Settings, complete},
-    store::Result,
-};
+use crate::audio::Packet;
+type Result<T> = std::result::Result<T, String>;
 use std::{
     collections::VecDeque,
     io::Cursor,
@@ -10,12 +7,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    process::Command,
-    sync::{mpsc, watch},
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, time::timeout};
 
 fn runtime() -> Result<PathBuf> {
     let root = crate::runtime_dir("whisper").ok_or(crate::i18n::tr(
@@ -114,13 +106,18 @@ fn language(languages: &[String]) -> &str {
     }
 }
 
-async fn recognize(root: &Path, audio: &[u8], lang: &str, prompt: &str) -> Result<String> {
+async fn recognize(
+    root: &Path,
+    audio: &[u8],
+    lang: &str,
+    prompt: &str,
+    allow_gpu: bool,
+) -> Result<String> {
     let mut cmd = Command::new(root.join("whisper-cli.exe"));
     cmd.current_dir(root)
         .args([
             "--no-prints",
             "-nt",
-            "-ng",
             "-m",
             "model.bin",
             "-l",
@@ -138,6 +135,9 @@ async fn recognize(root: &Path, audio: &[u8], lang: &str, prompt: &str) -> Resul
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    if !allow_gpu {
+        cmd.arg("-ng");
+    }
     if !prompt.trim().is_empty() {
         cmd.arg("--prompt")
             .arg(prompt.trim().chars().take(500).collect::<String>());
@@ -188,11 +188,10 @@ async fn recognize(root: &Path, audio: &[u8], lang: &str, prompt: &str) -> Resul
 }
 
 pub async fn stream(
-    source: usize,
     rx: &mut mpsc::Receiver<Packet>,
-    feed: &Feed,
-    dir: &Path,
-    settings: watch::Receiver<Settings>,
+    allow_gpu: bool,
+    mut prepare: impl FnMut(u64, u64) -> (Vec<String>, String),
+    mut publish: impl FnMut(u64, u64, Result<String>) -> Result<()>,
 ) -> Result<()> {
     let root = runtime()?;
     let mut turn = Turn::default();
@@ -208,10 +207,8 @@ pub async fn stream(
             Err(_) => false, // Pause: transcribe the pending phrase without waiting for resume.
         };
         if let Some((ms, pcm)) = turn.finish() {
-            feed.lock()
-                .unwrap()
-                .spans
-                .insert((ms, source), (ms + pcm.len() as u64 / 24, 0));
+            let end = ms + pcm.len() as u64 / 24;
+            let (languages, prompt) = prepare(ms, end);
             let audio = wav(&pcm).map_err(|e| {
                 localized_format!(
                     crate::i18n::current(),
@@ -219,12 +216,9 @@ pub async fn stream(
                     "Błąd przygotowania audio: {e}"
                 )
             })?;
-            let s = settings.borrow().clone();
-            let prompt = format!("{} {}", s.keywords.join(", "), s.context);
-            match recognize(&root, &audio, language(&s.languages), &prompt).await {
-                Ok(text) if !text.is_empty() => complete(feed, dir, source, ms, &text)?,
-                Ok(_) => {}
-                Err(e) => feed.lock().unwrap().error = Some(e),
+            let result = recognize(&root, &audio, language(&languages), &prompt, allow_gpu).await;
+            if !matches!(&result, Ok(text) if text.is_empty()) {
+                publish(ms, end, result)?;
             }
         }
         if closed {
@@ -286,7 +280,7 @@ mod tests {
     async fn polish_fixture() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let data = std::fs::read(repo.join("_scratch/speech/audio.wav")).unwrap();
-        let text = recognize(&repo.join("dist/whisper"), &data, "pl", "")
+        let text = recognize(&repo.join("dist/whisper"), &data, "pl", "", false)
             .await
             .unwrap();
         println!("{text}");

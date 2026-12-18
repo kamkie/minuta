@@ -1213,8 +1213,25 @@ pub async fn run(
                                 .into(),
                             );
                         }
-                    } else if let Err(e) =
-                        crate::whisper::stream(i, &mut packets, &f, &dir, s).await
+                    } else if let Err(e) = crate::whisper::stream(
+                        &mut packets,
+                        false,
+                        |ms, end| {
+                            f.lock().unwrap().spans.insert((ms, i), (end, 0));
+                            let settings = s.borrow();
+                            let prompt =
+                                format!("{} {}", settings.keywords.join(", "), settings.context);
+                            (settings.languages.clone(), prompt)
+                        },
+                        |ms, _, result| match result {
+                            Ok(text) => complete(&f, &dir, i, ms, &text),
+                            Err(e) => {
+                                f.lock().unwrap().error = Some(e);
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await
                     {
                         f.lock().unwrap().error = Some(e);
                     }

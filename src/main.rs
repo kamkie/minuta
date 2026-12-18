@@ -937,6 +937,11 @@ async fn assist(
     response
 }
 
+#[tauri::command]
+fn set_ui_language(language: &str) {
+    i18n::set_ui_language(language)
+}
+
 fn main() {
     let launched = Instant::now();
     tauri::Builder::default()
@@ -981,7 +986,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            i18n::set_ui_language,
+            set_ui_language,
             updates::check_update,
             updates::install_update,
             updates::open_releases,

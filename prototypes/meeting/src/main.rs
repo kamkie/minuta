@@ -1,5 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[macro_use]
+#[path = "../../../src/i18n.rs"]
+pub mod i18n;
+#[path = "../../../src/audio.rs"]
+pub mod audio;
+mod metrics;
+mod recording;
 mod replay;
+mod studio;
+#[path = "../../../src/whisper.rs"]
+pub mod whisper;
+
+fn runtime_dir(name: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("MINUTA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })?;
+    Some(home.join(name))
+}
 #[cfg(test)]
 mod tests;
 
@@ -389,18 +411,7 @@ impl Meeting {
     fn deck(&self, compact: bool, cx: &Context<Self>) -> Div {
         let t = START + self.tick * 150 / 1000;
         let running = !self.paused && !self.stopped;
-        let mut wave = row().flex_1().min_w_0().justify_between();
-        for i in 0..92 {
-            let mix = (i as f32 * 0.065).sin().powi(2);
-            let tint = rgb(0x38b2ff).blend(rgb(0x5cffdb).opacity(mix));
-            wave = wave.child(
-                div()
-                    .rounded_full()
-                    .bg(tint)
-                    .w(relative(0.0058))
-                    .h(px(3. + level(self.tick + i) * 32.)),
-            );
-        }
+        let wave = waveform((0..92).map(|i| level(self.tick + i)));
         row()
             .mx(px(10.))
             .px(px(17.))
@@ -491,41 +502,7 @@ impl Meeting {
             let (t, name, words) = turn(i);
             let stamp = if preview { "Now".to_owned() } else { time(t) };
             let line = if preview { draft.as_str() } else { words };
-            let prefix = format!("{stamp}     ");
-            let text = format!("{prefix}{name}   {line}");
-            let color = if name == "Me" { c.accent } else { c.other };
-            let run = SelectableText::with_handle(("caption", i), selection.clone(), text)
-                .document_order(i as u64)
-                .highlights([
-                    (
-                        0..stamp.len(),
-                        HighlightStyle {
-                            color: Some(rgb(if preview { c.accent } else { c.muted }).into()),
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        prefix.len()..prefix.len() + name.len(),
-                        HighlightStyle {
-                            color: Some(rgb(color).into()),
-                            font_weight: Some(FontWeight::BOLD),
-                            ..Default::default()
-                        },
-                    ),
-                ]);
-            div()
-                .w_full()
-                .px(px(6.))
-                .when(!preview, |d| d.pb(px(6.)))
-                .line_height(px(23.))
-                .when(preview, |d| {
-                    d.bg(rgb(c.soft))
-                        .border_l_2()
-                        .border_color(rgb(c.accent))
-                        .rounded(px(4.))
-                })
-                .child(run)
-                .into_any_element()
+            caption_row(i, &stamp, name, line, preview, &selection, c)
         })
         .flex_1()
         .min_h_0()
@@ -962,8 +939,82 @@ impl Render for Meeting {
     }
 }
 
+fn waveform(peaks: impl Iterator<Item = f32>) -> Div {
+    let mut wave = row().flex_1().min_w_0().justify_between();
+    for (i, peak) in peaks.enumerate() {
+        let mix = (i as f32 * 0.065).sin().powi(2);
+        let tint = rgb(0x38b2ff).blend(rgb(0x5cffdb).opacity(mix));
+        wave = wave.child(
+            div()
+                .rounded_full()
+                .bg(tint)
+                .w(relative(0.0058))
+                .h(px(3. + peak * 32.)),
+        );
+    }
+
+    wave
+}
+
+fn caption_row(
+    i: usize,
+    stamp: &str,
+    name: &str,
+    line: &str,
+    preview: bool,
+    selection: &TextSelectionHandle,
+    c: Colors,
+) -> AnyElement {
+    let prefix = format!("{stamp}     ");
+    let text = format!("{prefix}{name}   {line}");
+    let color = if name == "Me" { c.accent } else { c.other };
+    let run = SelectableText::with_handle(("caption", i), selection.clone(), text)
+        .document_order(i as u64)
+        .highlights([
+            (
+                0..stamp.len(),
+                HighlightStyle {
+                    color: Some(rgb(if preview { c.accent } else { c.muted }).into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                prefix.len()..prefix.len() + name.len(),
+                HighlightStyle {
+                    color: Some(rgb(color).into()),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ),
+        ]);
+    div()
+        .w_full()
+        .px(px(6.))
+        .when(!preview, |d| d.pb(px(6.)))
+        .line_height(px(23.))
+        .when(preview, |d| {
+            d.bg(rgb(c.soft))
+                .border_l_2()
+                .border_color(rgb(c.accent))
+                .rounded(px(4.))
+        })
+        .child(run)
+        .into_any_element()
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let demo = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--demo" | "--freeze" | "--long"));
+    let benchmark = args
+        .windows(2)
+        .find(|a| a[0] == "--benchmark")
+        .map(|a| std::path::PathBuf::from(&a[1]));
+    let seconds = args
+        .windows(2)
+        .find(|a| a[0] == "--seconds")
+        .and_then(|a| a[1].parse::<u64>().ok());
     let freeze = args.iter().any(|a| a == "--freeze");
     let tick = if args.iter().any(|a| a == "--long") {
         24000
@@ -988,6 +1039,19 @@ fn main() {
                 focus: false,
                 ..Default::default()
             };
+            if !demo {
+                gpui_kit::open_window(options, cx, move |window, cx| {
+                    window.set_window_title("Minuta · GPUI recorder");
+                    let view = cx.new(|cx| studio::Studio::new(benchmark, seconds, cx));
+                    let weak = view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        weak.update(cx, |v, cx| v.request_close(cx)).unwrap_or(true)
+                    });
+                    view
+                })
+                .detach_and_log_err(cx);
+                return;
+            }
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Minuta · GPUI meeting replay");
                 cx.new(|cx| Meeting::new(window, cx, freeze, tick))
