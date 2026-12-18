@@ -46,13 +46,25 @@ pub(super) struct Addressed {
     text: String,
     turn: usize,
     line: String,
+    quote: String,
 }
 impl Addressed {
-    pub(super) fn remap(&mut self, positions: &[usize], lines: &[String]) {
-        if let Some(&index) = positions.get(self.turn) {
-            self.turn = index;
-            self.line.clone_from(&lines[index]);
+    pub(super) fn remap(&mut self, positions: &[usize], lines: &[String]) -> bool {
+        let Some(&index) = positions.get(self.turn) else {
+            return false;
+        };
+        let line = &lines[index];
+        // Whisper can replace a short answer completely. Keep the original
+        // evidence only if its words survive, allowing punctuation and case changes.
+        if self.line != *line {
+            let words = hint_key(actions::split_line(line).2);
+            if !format!(" {words} ").contains(&format!(" {} ", self.quote)) {
+                return false;
+            }
+            self.line.clone_from(line);
         }
+        self.turn = index;
+        true
     }
 }
 
@@ -72,8 +84,9 @@ pub(super) fn addressed_hints(
             let turn = usize::try_from(entry["turn"].as_u64()?).ok()?;
             let quote = entry["quote"].as_str()?.trim();
             let line = *lines.get(turn)?;
+            let key = hint_key(quote);
             if !new.contains(&turn)
-                || hint_key(quote).is_empty()
+                || key.is_empty()
                 || !actions::split_line(line).2.contains(quote)
             {
                 return None;
@@ -83,6 +96,7 @@ pub(super) fn addressed_hints(
                 text: text.clone(),
                 turn,
                 line: line.to_owned(),
+                quote: key,
             })
         })
         .collect()
@@ -1129,9 +1143,7 @@ impl Desktop {
         topics.memory["cursor"] = json!(sent.cursor);
         if self.transcript != sent.snapshot {
             conversation::reconcile(&mut topics, &self.transcript);
-            for item in &mut addressed {
-                item.remap(&positions, &self.lines);
-            }
+            addressed.retain_mut(|item| item.remap(&positions, &self.lines));
         }
         if let Err(e) = self.commit_topics(topics, cx) {
             self.session.failed.push(mode);
@@ -1286,6 +1298,26 @@ mod tests {
                 assert!(!v.hints[0].hidden);
             })
         });
+    }
+
+    #[test]
+    fn rewritten_answers_must_still_contain_the_quoted_words() {
+        let old = "[00:02] Ada · Yes.";
+        let mut answers = super::addressed_hints(
+            &json!({"addressed":[{"index":0,"turn":0,"quote":"Yes."}]}),
+            &[(0, "Should we launch?".into(), String::new())],
+            old,
+            0..1,
+        );
+        for (words, valid) in [
+            ("YES, on Friday.", true),
+            ("Yesterday we had doubts.", false),
+            ("No, cancel it.", false),
+        ] {
+            let lines = [format!("[00:02] Ada · {words}")];
+            let positions = super::actions::turn_positions(old.lines(), &lines).unwrap();
+            assert_eq!(answers[0].remap(&positions, &lines), valid);
+        }
     }
 
     #[test]

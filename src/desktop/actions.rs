@@ -268,9 +268,9 @@ impl Desktop {
         if same < self.lines.len() && self.id.is_some() {
             let positions = turn_positions(self.lines.iter().map(String::as_str), &lines);
             if let Some(mapping) = &positions {
-                for item in &mut self.session.addressed {
-                    item.remap(mapping, &lines);
-                }
+                self.session
+                    .addressed
+                    .retain_mut(|item| item.remap(mapping, &lines));
             } else {
                 self.session.addressed.clear();
             }
