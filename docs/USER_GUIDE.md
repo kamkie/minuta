@@ -4,13 +4,13 @@
 
 [Setup](#setup) · [Teams](#teams-speakers) · [During a meeting](#during-a-meeting) · [Review](#review-a-transcript) · [History](#history-and-follow-ups) · [Data and costs](#data-and-api-costs) · [Updates](#updates)
 
-For the GPUI edition built from this branch, start with the [native desktop guide](NATIVE.md). The webview edition uses the controls below.
+See [Moving from the Tauri edition](NATIVE.md#moving-from-the-tauri-edition) for information on how Minuta imports your settings.
 
 ## Setup
 
-Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. If Windows lacks WebView2, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. Only the Tauri edition needs WebView2. If you use that edition and Windows lacks WebView2, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 
-The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, choose **English** or **Polski**, then select **Apply and reload**. Finish recording first. Reloading discards unsaved drafts. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
+The instructions below use English button names. To change the interface, select **EN** or **PL** next to Minuta, and choose **English** or **Polski**. Finish recording first. In the Tauri edition, select **Apply and reload**. Reloading discards unsaved drafts. Minuta remembers the choice, keeps custom prompts, and leaves recorded speech and saved meetings in their original languages. Use the sun and moon buttons to change the theme.
 
 ### Accounts and models
 

@@ -83,15 +83,30 @@ fn controls_and_archive(cx: &mut TestAppContext) {
     settle(cx);
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("lang/en", cx);
-        assert_eq!(entity.read(cx).config(cx).languages, ["en"]);
-        w.click("lang/pl", cx);
-        assert_eq!(entity.read(cx).config(cx).languages, ["pl"]);
-        w.click("audio", cx);
-        assert_eq!(entity.read(cx).page, Page::Audio);
-        w.click("tab-Notes", cx);
-        assert_eq!(entity.read(cx).page, Page::Notes);
-        w.click("tab-Setup", cx);
+        w.within("toolbar").click("panel/audio", cx);
+        assert!(entity.read(cx).ui.visible(Page::Audio));
+        let original = entity.read(cx).prefs.ids.clone();
+        w.click("device/0", cx);
+        assert_eq!(entity.read(cx).prefs.ids, original);
+        assert_ne!(entity.read(cx).ui.devices, original);
+        w.click("apply-audio", cx);
+        assert!(!entity.read(cx).ui.docked());
+        w.within("rail").click("panel/terms", cx);
+        entity.update(cx, |v, cx| v.click("language-add/en", w, cx));
+        assert!(
+            entity
+                .read(cx)
+                .config(cx)
+                .languages
+                .iter()
+                .any(|k| k == "en")
+        );
+        w.within("rail").click("panel/prompts", cx);
+        assert_eq!(entity.read(cx).ui.panels.len(), 2);
+        w.within("rail").click("panel/models", cx);
+        assert_eq!(entity.read(cx).ui.panels, [Page::Prompts, Page::Models]);
+        w.within("toolbar").click("settings", cx);
+        assert!(!entity.read(cx).ui.docked());
         assert_eq!(entity.read(cx).history.len(), 1);
         w.click("open/20250102030405006", cx);
     })
@@ -103,7 +118,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         assert_eq!(v.get("manual", cx), "Draft");
         assert_eq!(v.lines.len(), 1);
         entity.update(cx, |v, cx| {
-            v.set("key", "sensitive", w, cx);
+            v.set("openai_key", "sensitive", w, cx);
             v.set("goal", "Test goal", w, cx);
             v.save_topics(cx).unwrap();
             v.persist(cx).unwrap();
@@ -116,6 +131,8 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             let ttl = std::time::Duration::from_secs(120);
             v.hints.push(super::assistant::Hint {
                 text: "Test".into(),
+                topic: String::new(),
+                intent: String::new(),
                 kind: "ask".into(),
                 why: String::new(),
                 hidden: true,
@@ -126,24 +143,89 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             });
             v.click("hide/0", w, cx);
             assert_eq!(v.hints[0].remaining, ttl);
+            v.click("pin/0", w, cx);
+            assert!(!v.hints[0].topic.is_empty());
+            assert_eq!(v.topics.topics.len(), 1);
+            v.click("later/0", w, cx);
+            assert!(matches!(
+                v.topics.topics[0].status,
+                crate::store::TopicStatus::Deferred
+            ));
+            v.click("undo-topic", w, cx);
+            assert!(matches!(
+                v.topics.topics[0].status,
+                crate::store::TopicStatus::Open
+            ));
+            v.click("hide/0", w, cx);
+            assert!(v.hints[0].hidden);
+            v.click("undo-hint", w, cx);
+            v.restore_hints();
+            assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            v.suggestions = vec![
+                serde_json::json!({"kind":"language","value":"ru","confident":true}),
+                serde_json::json!({"kind":"term","value":"GPUI","confident":true}),
+            ];
+            v.learn(w, cx);
+            assert_eq!(v.get("words", cx), "GPUI");
+            assert!(!v.get("languages", cx).contains("ru"));
+            v.click("forget/0", w, cx);
+            v.learn(w, cx);
+            assert!(v.get("words", cx).is_empty());
+            v.ui.picker = "ask_model".into();
+            v.set("model_search", "custom-1", w, cx);
+            v.click("custom-model", w, cx);
+            assert_eq!(v.get("ask_model", cx), "custom-1");
         });
+        w.render_frame(cx);
+        w.click("tab/full", cx);
+        assert!(entity.read(cx).ui.tab == super::Tab::Full);
+        w.click("tab/questions", cx);
+        assert!(entity.read(cx).ui.tab == super::Tab::Questions);
         for page in [
-            Page::Hints,
             Page::Topics,
-            Page::Ask,
             Page::Language,
             Page::Models,
             Page::Prompts,
             Page::Costs,
-            Page::Tools,
-            Page::Review,
+            Page::Keys,
         ] {
-            entity.update(cx, |v, cx| v.navigate(page, w, cx));
+            entity.update(cx, |v, cx| v.select_panel(page, w, cx));
             w.render_frame(cx);
         }
+        entity.update(cx, |v, cx| {
+            v.ui.hidden = true;
+            v.click("modal/review", w, cx);
+        });
     })
     .unwrap();
     settle(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(entity.read(cx).review.is_object());
+        w.click("close", cx);
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.meter = serde_json::json!({"preview":"Others · Next question?","ms":45000});
+            v.captions("[00:02] Ja · Test".into(), cx);
+        });
+        w.render_frame(cx);
+        w.click("hide-hints", cx);
+        assert!(entity.read(cx).ui.no_hints);
+        w.click("hide-hints", cx);
+        w.click("fold", cx);
+        assert!(entity.read(cx).ui.folded);
+        w.within("rail").click("panel/notes", cx);
+        w.within("rail").click("panel/qa", cx);
+        assert!(entity.read(cx).ui.visible(Page::Notes) && entity.read(cx).ui.visible(Page::Ask));
+        w.render_frame(cx);
+        entity.update(cx, |v, cx| {
+            assert!(!v.can_close(cx));
+            v.recording = false;
+        });
+    })
+    .unwrap();
     assert_eq!(crate::store::topics(&dir).unwrap().goal, "Test goal");
     let persisted = std::fs::read_to_string(Preferences::path(&app.root)).unwrap();
     assert!(!persisted.contains("sensitive"));

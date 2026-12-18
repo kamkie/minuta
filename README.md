@@ -5,7 +5,7 @@
 
 Minuta is a portable meeting assistant for **Windows x64**. Follow a live transcript, ask questions about the conversation, and leave with a Markdown record of decisions, tasks, and open questions.
 
-This branch builds the [native GPUI desktop app](docs/NATIVE.md) by default. It opens the same archive as the webview edition. Run `cargo run --locked --release` on Windows. The screenshot and release instructions below describe the webview edition.
+This branch builds the [native GPUI desktop app](docs/NATIVE.md) by default. It opens the same archive as the webview edition. Run `cargo run --locked --release` on Windows. The screenshot below shows the original meeting layout. Published downloads follow the latest release.
 
 **[Download for Windows](https://github.com/kamkie/minuta/releases/latest)** · [User guide](docs/USER_GUIDE.md) · [Developer guide](CONTRIBUTING.md) · [Report an issue](https://github.com/kamkie/minuta/issues)
 
@@ -36,4 +36,4 @@ Recordings and notes stay in your Windows profile. Cloud features send audio or 
 
 ## Contributing
 
-Minuta uses Rust, Tauri 2, and a web interface built with HTML, CSS, and JavaScript. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.
+Minuta uses Rust and GPUI Kit. The original Tauri 2 interface is available with the optional `webview` feature. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.

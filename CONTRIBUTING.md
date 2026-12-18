@@ -29,13 +29,15 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 | Windows integration | [credentials.rs](src/credentials.rs), [teams.rs](src/teams.rs), [speakers.rs](src/speakers.rs) |
 | Transcript review, vocabulary, exports | [quality.rs](src/quality.rs), [discovery.rs](src/discovery.rs), [store.rs](src/store.rs) |
 | Model requests, diagnostics, usage and estimates | [notes.rs](src/notes.rs), [diagnostics.rs](src/diagnostics.rs), [costs.rs](src/costs.rs), [pricing.rs](src/pricing.rs) |
-| Interface and preferences | [index.html](ui/index.html), [app.js](ui/app.js), [preferences.js](ui/preferences.js), [style.css](ui/style.css) |
+| Tauri interface and preferences | [index.html](ui/index.html), [app.js](ui/app.js), [preferences.js](ui/preferences.js), [style.css](ui/style.css) |
 | Rendering and interactions | [content.js](ui/content.js), [topics.js](ui/topics.js), [quality.js](ui/quality.js) |
 | Portable updates | [updates.rs](src/updates.rs), [updates.js](ui/updates.js) |
 
 ### Localization and archive compatibility
 
 English is the source language. [ui/i18n.js](ui/i18n.js) applies the Polish catalog to the initial markup and accessible labels before meeting content loads. Wrap dynamic interface strings with `localize()` and add a Polish translation. Use `uiLocale` for locale-specific formatting. Keep user text, model output, IDs, and protocol values separate from UI labels.
+
+The native build extracts the shared translations, icons and default prompts in [build.rs](build.rs). The native window implementation lives in [src/desktop](src/desktop/). The desktop settings importer reads a temporary snapshot of the old WebView2 database on first launch.
 
 The webview remembers the interface choice in `uiLanguage` and sends it to the native layer during initialization. [src/i18n.rs](src/i18n.rs) provides `tr` for native messages and `localized_format!` for checked formatting. The interface locale is independent of the speech settings.
 

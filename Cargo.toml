@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["native"]
-native = ["dep:gpui-kit"]
+native = ["dep:gpui-kit", "dep:rusty-leveldb", "dep:image", "dep:unicode-normalization","dep:zip","dep:roxmltree","dep:regex"]
 webview = ["dep:tauri", "dep:tauri-plugin-single-instance", "dep:tauri-build"]
 
 [build-dependencies]
@@ -19,6 +19,12 @@ windows = { version = "0.101.0", features = ["Win32_Foundation","Win32_System_Co
 tauri = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 gpui-kit = {version = "1.0.0", optional = true}
+rusty-leveldb = { version = "4", optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","bmp"], optional = true }
+zip = { version = "4", default-features = false, features = ["deflate"], optional = true }
+roxmltree = {version = "0.21",optional = true}
+regex = {version = "1",optional = true}
+unicode-normalization = { version = "0.1", optional = true }
 windows-sys = {version="0.61", features=["Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Security","Win32_Foundation"]}
 cpal = "0.18.2"
 hound = "3.5"

@@ -6,6 +6,8 @@ pub(super) struct Hint {
     pub text: String,
     pub why: String,
     pub kind: String,
+    pub topic: String,
+    pub intent: String,
     pub pinned: bool,
     pub hidden: bool,
     pub details: bool,
@@ -72,6 +74,17 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
             });
             topics.topics.last_mut().unwrap()
         };
+        if item.fields.get("manual") == Some(&Value::Bool(true))
+            && !matches!(item.status, store::TopicStatus::Open)
+        {
+            continue;
+        }
+        let evidence = item.fields.entry("evidence").or_insert(json!([]));
+        if let Some(rows) = evidence.as_array_mut()
+            && !rows.contains(turn)
+        {
+            rows.push(turn.clone());
+        }
         item.detail = change["known"].as_str().unwrap_or("").to_string();
         item.quote = quote.into();
         item.fields.insert("gaps".into(), change["gaps"].clone());
@@ -140,8 +153,122 @@ fn lifetime(item: &Value) -> Duration {
     Duration::from_secs(item["ttl_s"].as_u64().unwrap_or(min).clamp(min, max))
 }
 
+fn hint_from(item: &Value) -> Option<Hint> {
+    let text = item["text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(Hint {
+        text: text.into(),
+        why: item["why"].as_str().unwrap_or_default().into(),
+        kind: item["kind"].as_str().unwrap_or("suggest").into(),
+        topic: item["topic"]
+            .as_str()
+            .or_else(|| item["id"].as_str())
+            .unwrap_or_default()
+            .into(),
+        intent: item["intent"].as_str().unwrap_or_default().into(),
+        hidden: false,
+        pinned: false,
+        details: false,
+        lifetime: lifetime(item),
+        remaining: lifetime(item),
+    })
+}
+fn snapshot(h: &Hint) -> Value {
+    json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()})
+}
+
+fn turn_hash(turn: &Value) -> i32 {
+    let text = format!(
+        "{}{}{}",
+        turn["time"].as_str().unwrap_or_default(),
+        if turn["speaker"] == "Ja" {
+            " mic "
+        } else {
+            " remote "
+        },
+        turn["text"].as_str().unwrap_or_default()
+    );
+    text.encode_utf16().fold(2166136261u32, |h, v| {
+        (h ^ u32::from(v)).wrapping_mul(16777619)
+    }) as i32
+}
+fn batch(text: &str, memory: &Value) -> (Vec<Value>, usize, Vec<i32>, bool) {
+    let turns = turns(text);
+    let hashes = turns.iter().map(turn_hash).collect::<Vec<_>>();
+    let first = hashes
+        .iter()
+        .zip(memory["cursor"].as_array().into_iter().flatten())
+        .take_while(|(a, b)| b.as_i64() == Some(i64::from(**a)))
+        .count();
+    let mut end = first;
+    let mut size = 0;
+    while end < turns.len() && size < 8000 {
+        size += turns[end]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count()
+            + 32;
+        end += 1;
+    }
+    (
+        turns[first.saturating_sub(3)..end].to_vec(),
+        first,
+        hashes[..end].to_vec(),
+        end < turns.len(),
+    )
+}
 impl Desktop {
-    fn hints_from(&mut self, raw: &str, topics: &mut store::MeetingTopics) {
+    pub(super) fn restore_hints(&mut self) {
+        self.hints.clear();
+        let m = &self.topics.memory;
+        for data in m["history"].as_array().into_iter().flatten().rev() {
+            if let Some(mut hint) = hint_from(data) {
+                hint.hidden = true;
+                self.hints.push(hint);
+            }
+        }
+        for item in m["pins"].as_array().into_iter().flatten() {
+            if let Some(h) = self
+                .hints
+                .iter_mut()
+                .find(|h| item["text"] == h.text || item.as_str().is_some_and(|id| id == h.topic))
+            {
+                h.pinned = true;
+                h.hidden = false;
+            } else if let Some(mut h) = hint_from(item) {
+                h.pinned = true;
+                self.hints.push(h)
+            }
+        }
+    }
+    pub(super) fn persist_pins(&mut self, cx: &App) -> Result<()> {
+        if !self.topics.memory.is_object() {
+            self.topics.memory = json!({});
+        }
+        self.topics.memory["pins"] = Value::Array(
+            self.hints
+                .iter()
+                .filter(|h| h.pinned && !h.hidden)
+                .map(snapshot)
+                .collect(),
+        );
+        self.save_topics(cx)
+    }
+    pub(super) fn hint_topic(&self, i: usize) -> Option<usize> {
+        let id = &self.hints.get(i)?.topic;
+        self.topics.topics.iter().position(|v| {
+            v.fields.get("id").and_then(Value::as_str) == Some(id.as_str()) && !id.is_empty()
+        })
+    }
+    fn hints_from(&mut self, raw: &str, topics: &mut store::MeetingTopics, previous: &[String]) {
+        let mut history = topics.memory["history"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut added = Vec::new();
         for line in raw.lines() {
             let Ok(item) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
@@ -151,29 +278,62 @@ impl Desktop {
                     apply_check(topics, check);
                 }
             }
-            let Some(text) = item["text"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if self.hints.iter().any(|h| h.text.eq_ignore_ascii_case(text)) {
+            if self.ui.finishing {
                 continue;
             }
-            self.hints.insert(
-                0,
-                Hint {
-                    text: text.into(),
-                    why: item["why"].as_str().unwrap_or_default().into(),
-                    kind: item["kind"].as_str().unwrap_or_default().into(),
-                    hidden: false,
-                    pinned: false,
-                    details: false,
-                    remaining: lifetime(&item),
-                    lifetime: lifetime(&item),
-                },
-            );
+            let Some(h) = hint_from(&item) else { continue };
+            let update = item["update"]
+                .as_u64()
+                .and_then(|i| previous.get(i as usize));
+            if let Some(old) = self.hints.iter_mut().find(|old| {
+                update == Some(&old.text)
+                    || old.text.eq_ignore_ascii_case(&h.text)
+                    || (!h.intent.is_empty() && h.intent == old.intent && !old.hidden)
+            }) {
+                if old.pinned || old.hidden {
+                    continue;
+                }
+                old.hidden = true;
+            }
+            if topics.memory["dismissed"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|d| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&h.text)))
+            }) {
+                continue;
+            }
+            let mut stored = snapshot(&h);
+            stored["at"] = self.ms().into();
+            history.push(stored);
+            added.push(h);
+        }
+        if !topics.memory.is_object() {
+            topics.memory = json!({});
+        }
+        topics.memory["history"] = Value::Array(history);
+        if !added.is_empty() {
+            self.ui.undone = None;
+            self.hints.extend(added);
+        }
+        for h in &mut self.hints {
+            if !h.pinned
+                && !h.topic.is_empty()
+                && topics.topics.iter().any(|v| {
+                    v.fields.get("id").is_some_and(|id| *id == h.topic)
+                        && !matches!(v.status, store::TopicStatus::Open)
+                })
+            {
+                h.hidden = true;
+            }
+        }
+    }
+    fn question_state(&self, cx: &App) -> workspace::QueuedQuestion {
+        workspace::QueuedQuestion {
+            text: self.get("question", cx),
+            image: self.ui.image.clone(),
+            reply: self.reply,
+            account: self.prefs.account.clone(),
+            model: self.get("ask_model", cx),
         }
     }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
@@ -188,41 +348,130 @@ impl Desktop {
         if self.processing.is_some() || self.busy.is_some() {
             return;
         }
-        let mode = if self.end_after {
-            self.end_after = false;
-            if self.transcript.is_empty() {
+        if let Some(key) = self.ui.queued.take()
+            && (self.recording || key == "ask")
+        {
+            if key == "ask" && self.ui.queued_question.take() != Some(self.question_state(cx)) {
+                self.message = tr(
+                    "Question changed. Send it again.",
+                    "Pytanie zmieniono. Wyślij je ponownie.",
+                )
+                .into();
+                cx.notify();
                 return;
             }
-            "final"
-        } else {
-            if !self.recording || self.paused || self.transcript.is_empty() {
+            if let Err(e) = self.request(key, w, cx) {
+                self.message = e;
+                cx.notify();
+            }
+            return;
+        }
+        let mut mode = None;
+        if self.ui.finishing {
+            if std::mem::take(&mut self.ui.pending_repair) {
+                self.review(
+                    crate::quality::Action::Repair {
+                        settings: self.config(cx),
+                        latest: true,
+                        id: None,
+                    },
+                    w,
+                    cx,
+                );
                 return;
+            }
+            if self.prefs.analysis
+                && self.prefs.automatic
+                && !self.transcript.is_empty()
+                && self.last_analysis != self.transcript
+                && !self.ui.failed.contains(&"memory")
+            {
+                mode = Some("memory");
+            } else if std::mem::take(&mut self.end_after) && !self.transcript.is_empty() {
+                mode = Some("final");
+            } else {
+                self.ui.finishing = false;
+                self.set("pair", "", w, cx);
+                let mut title = self.get("title", cx);
+                if title.is_empty() && !self.ui.suggested.is_empty() {
+                    let new = self.ui.suggested.clone();
+                    match crate::rename_meeting(
+                        State(&self.backend),
+                        self.id.clone().unwrap(),
+                        new.clone(),
+                    ) {
+                        Ok(()) => {
+                            title = new;
+                            self.refresh(w, cx);
+                        }
+                        Err(e) => self.message = e,
+                    }
+                }
+                if title.is_empty() {
+                    title = self
+                        .history
+                        .iter()
+                        .find(|m| Some(&m.id) == self.id.as_ref())
+                        .map(|m| m.title.clone())
+                        .unwrap_or_else(|| t("Meeting").into())
+                }
+                self.set("title", title.clone(), w, cx);
+                self.set("title_edit", title, w, cx);
+                self.ui.rename = true;
+                cx.notify();
+                return;
+            }
+        } else if self.recording && !self.paused && self.prefs.analysis {
+            let ms = self.ms();
+            let preview = self.meter["preview"].as_str().unwrap_or_default();
+            if preview.is_empty() {
+                self.ui.preview_ms = ms;
             }
             let every = |k: &str, default: u64| {
                 self.get(k, cx)
                     .parse::<u64>()
                     .unwrap_or(default)
-                    .clamp(5, 3600)
+                    .clamp(3, 3600)
                     * 1000
             };
-            let ms = self.ms();
+            let interim = self.prefs.listen
+                && !preview.is_empty()
+                && ms.saturating_sub(self.ui.preview_ms) >= 15000
+                && self.ui.last_preview != preview;
+            let due = ms.saturating_sub(self.last_hint) >= every("hint_seconds", 15)
+                || self.ui.urgent
+                || self.ui.hint_requested;
+            let changed = !self.transcript.is_empty() && self.last_analysis != self.transcript;
             if self.prefs.auto_notes
+                && !self.transcript.is_empty()
+                && self.ui.last_summary != self.transcript
+                && !self.ui.failed.contains(&"summary")
                 && ms.saturating_sub(self.last_summary) >= every("summary_seconds", 180)
             {
-                self.last_summary = ms;
-                "summary"
+                mode = Some("summary");
             } else if self.prefs.automatic
+                && !self.ui.failed.contains(&"memory")
+                && !self.ui.failed.contains(&"hint")
                 && !self.hover
-                && ms.saturating_sub(self.last_hint) >= every("hint_seconds", 15)
-                && self.last_analysis != self.transcript
             {
-                self.last_hint = ms;
-                "memory"
-            } else {
-                return;
+                if changed && ms >= self.ui.memory_due {
+                    self.ui.memory_due = ms + 5000;
+                    mode = Some("memory");
+                } else if due
+                    && (interim
+                        || self.ui.urgent
+                        || self.ui.hint_requested
+                        || self.ui.hinted != self.transcript)
+                    && (!self.transcript.is_empty() || interim)
+                {
+                    mode = Some("hint");
+                }
             }
-        };
-        if let Err(e) = self.request(mode, w, cx) {
+        }
+        if let Some(mode) = mode
+            && let Err(e) = self.request(mode, w, cx)
+        {
+            self.ui.failed.push(mode);
             self.message = e;
             cx.notify();
         }
@@ -233,7 +482,40 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if !self.prefs.analysis && mode != "final" {
+            return Err(t(
+                "Analysis is off. Enable it in Models and account to ask questions via the API.",
+            )
+            .into());
+        }
+        if mode == "ask" {
+            if self.processing == Some("ask") {
+                return Ok(());
+            }
+            let text = self.get("question", cx);
+            if text.trim().is_empty() {
+                return Err(t("Enter a question.").into());
+            }
+            if self.transcript.is_empty() && self.ui.image.is_none() {
+                if self.recording {
+                    return Err(t("Wait for the first complete turn or add an image.").into());
+                }
+                if self.summary.is_empty() && !self.questions.iter().any(|q| q.answer.is_some()) {
+                    return Err(t("No meeting content. Add an image to your question.").into());
+                }
+            }
+            if self.ui.ask_retry.as_ref().is_some_and(|q| q != &text) {
+                self.ui.request_id = None;
+                self.ui.ask_retry = None;
+            }
+        }
         if self.processing.is_some() || self.busy.is_some() {
+            if mode == "ask" {
+                self.ui.queued_question = Some(self.question_state(cx));
+            }
+            if self.processing != Some(mode) && (mode == "ask" || self.ui.queued != Some("ask")) {
+                self.ui.queued = Some(mode);
+            }
             return Ok(());
         }
         let id = self
@@ -241,52 +523,115 @@ impl Desktop {
             .clone()
             .ok_or(tr("Open a meeting.", "Otwórz spotkanie."))?;
         let question = self.get("question", cx);
-        if mode == "ask" && question.trim().is_empty() {
-            return Err(tr("Enter a question.", "Wpisz pytanie.").into());
-        }
-        let attachment = self.get("attachment", cx);
-        let image = if mode == "ask" && !attachment.trim().is_empty() {
-            let path = Path::new(attachment.trim().trim_matches('"'));
-            if fs::metadata(path).map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024 {
-                return Err(tr("JPEG exceeds 4 MiB.", "JPEG przekracza 4 MiB.").into());
-            }
-            Some(STANDARD.encode(fs::read(path).map_err(|e| e.to_string())?))
+        let sent_image = (mode == "ask").then(|| self.ui.image.clone()).flatten();
+        let image = if mode == "ask" {
+            self.ui.image.as_ref().map(|img| STANDARD.encode(img))
         } else {
             None
         };
         if matches!(mode, "memory" | "hint") {
             self.save_topics(cx)?;
         }
-        let auto = mode == "memory";
         let snapshot = self.transcript.clone();
-        let mut batch = if auto { turns(&snapshot) } else { vec![] };
-        let first = batch.len().saturating_sub(80);
-        batch.drain(..first);
+        let (batch, first, cursor, more) = if matches!(mode, "memory" | "hint") {
+            batch(&snapshot, &self.topics.memory)
+        } else {
+            (vec![], 0, vec![], false)
+        };
+        let auto = mode == "memory" || mode == "hint" && first < cursor.len();
+        let mode = if auto { "memory" } else { mode };
+        let shown = self
+            .hints
+            .iter()
+            .filter(|h| !h.hidden && !h.pinned)
+            .map(|h| h.text.clone())
+            .collect::<Vec<_>>();
+        let current = self
+            .hints
+            .iter()
+            .filter(|h| !h.hidden && !h.pinned)
+            .map(self::snapshot)
+            .collect::<Vec<_>>();
+        let focus = if mode == "ask" {
+            question.clone()
+        } else {
+            format!(
+                "{} {} {}",
+                self.get("goal", cx),
+                self.topics.memory["focus"],
+                self.topics
+                    .topics
+                    .iter()
+                    .filter(|topic| matches!(topic.status, store::TopicStatus::Open))
+                    .map(|topic| topic.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let priority = self.ui.priority.clone();
+        let requested = self.ui.hint_requested && priority.is_empty();
+        if mode == "hint" {
+            self.ui.priority.clear();
+            self.ui.hint_requested = false;
+            self.ui.urgent = false;
+            self.last_hint = self.ms();
+            self.ui.hinted = snapshot.clone();
+            self.ui.last_preview = self.meter["preview"].as_str().unwrap_or_default().into();
+        }
+        if mode == "summary" {
+            self.last_summary = self.ms();
+            self.ui.last_summary = snapshot.clone();
+        }
         let extra = crate::notes::Extra {
             image,
             goal: self.get("goal", cx),
-            context: self.topics.memory.clone(),
+            context: json!({"phase":self.topics.memory["phase"],"focus":self.topics.memory["focus"],"role":self.topics.memory["role"],"purpose":self.topics.memory["purpose"]}),
+            requirements: super::documents::excerpts(&self.ui.files, &focus, &snapshot),
             topics: self.topics.topics.clone(),
             turns: batch,
             first_new: first,
-            guidance: json!({"reviews":self.topics.memory["reviews"],"interim":self.meter["preview"],"requested":mode=="hint","while_listening":self.prefs.listen}),
+            guidance: json!({"priority":priority,"reviews":self.topics.memory["reviews"],"interim":self.meter["preview"],"requested":requested,"while_listening":self.prefs.listen,"current":current,"reword":requested&&!shown.is_empty(),"pinned":self.topics.memory["pins"],"dismissed":self.topics.memory["dismissed"]}),
             recent_hints: self.hints.iter().take(20).map(|h| h.text.clone()).collect(),
             active_hints: self
                 .hints
                 .iter()
                 .enumerate()
                 .filter(|(_, h)| !h.hidden)
-                .map(|(i, h)| json!({"id":i,"text":h.text}))
+                .map(|(i, h)| json!({"index":i,"text":h.text,"intent":h.intent}))
                 .collect(),
             last_qa: self
                 .questions
-                .last()
-                .map(|q| format!("{} {}", q.question, q.answer.as_deref().unwrap_or_default())),
+                .iter()
+                .rev()
+                .find(|q| self.prefs.use_qa && q.answer.is_some())
+                .map(|q| {
+                    format!(
+                        "{} {}",
+                        q.question.chars().take(350).collect::<String>(),
+                        q.answer
+                            .as_deref()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(1100)
+                            .collect::<String>()
+                    )
+                }),
             ..Default::default()
         };
         let model = self.get(&format!("{mode}_model"), cx);
         let request = crate::Request {
-            request_id: None,
+            request_id: (mode == "ask").then(|| {
+                self.ui
+                    .request_id
+                    .get_or_insert_with(|| {
+                        format!(
+                            "{}-{}",
+                            id,
+                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                        )
+                    })
+                    .clone()
+            }),
             glossary: self.config(cx).keywords,
             account: self.prefs.account.clone(),
             model: model.clone(),
@@ -344,13 +689,27 @@ impl Desktop {
                 } else {
                     "request_failed"
                 });
-                let Ok(reply) = r else { return };
+                v.ui.elapsed
+                    .insert(mode, start.elapsed().as_millis() as u64);
+                let Ok(reply) = r else {
+                    v.ui.failed.push(mode);
+                    if mode == "ask" {
+                        v.ui.ask_retry = Some(question);
+                    }
+                    return;
+                };
+                v.ui.failed.retain(|name| *name != mode);
                 match mode {
                     "ask" => {
                         if v.get("question", cx) == question {
                             v.set("question", "", w, cx);
                             v.set("attachment", "", w, cx);
                         }
+                        if v.ui.image == sent_image {
+                            v.ui.image = None;
+                        }
+                        v.ui.request_id = None;
+                        v.ui.ask_retry = None;
                         v.reply = None;
                         if v.busy.is_none() {
                             v.reload(w, cx);
@@ -359,18 +718,40 @@ impl Desktop {
                     "memory" => {
                         let mut topics = v.topics.clone();
                         if let Err(e) = merge_memory(&mut topics, &snapshot, &reply.text) {
+                            v.ui.failed.push(mode);
                             v.message = e;
                             return;
                         }
+                        topics.memory["cursor"] = json!(cursor);
                         if let Err(e) = v.commit_topics(topics, cx) {
+                            v.ui.failed.push(mode);
                             v.message = e;
+                            return;
+                        }
+                        if more {
+                            v.ui.memory_due = v.ms();
+                            if v.ui.hint_requested && v.recording && v.ui.queued.is_none() {
+                                v.ui.queued = Some("hint");
+                            }
                             return;
                         }
                         v.last_analysis = snapshot;
-                        if v.recording
-                            && v.prefs.automatic
+                        if (v.recording || v.ui.finishing)
+                            && (v.ui.hint_requested || v.prefs.automatic)
+                            && (v.ui.hint_requested
+                                || v.ui.urgent
+                                || v.ui.finishing
+                                || v.ms().saturating_sub(v.last_hint)
+                                    >= v.get("hint_seconds", cx).parse::<u64>().unwrap_or(15)
+                                        * 1000)
+                            && (!v.ui.finishing
+                                || v.topics.memory["reviews"]
+                                    .as_array()
+                                    .is_some_and(|r| !r.is_empty()))
                             && !v.hover
-                            && (v.prefs.listen || v.topics.memory["phase"] != "listening")
+                            && (v.ui.hint_requested
+                                || v.prefs.listen
+                                || v.topics.memory["phase"] != "listening")
                             && let Err(e) = v.request("hint", w, cx)
                         {
                             v.message = e
@@ -378,15 +759,21 @@ impl Desktop {
                     }
                     "hint" => {
                         let mut topics = v.topics.clone();
-                        v.hints_from(&reply.text, &mut topics);
+                        v.hints_from(&reply.text, &mut topics, &shown);
                         if let Err(e) = v.commit_topics(topics, cx) {
+                            v.ui.failed.push(mode);
                             v.message = e
                         }
                     }
                     _ => {
                         v.summary = reply.text;
+                        if mode == "final" {
+                            v.ui.tab = Tab::Brief;
+                            v.close_modal(w, cx);
+                            v.reload(w, cx);
+                        }
                         if let Some(title) = reply.suggested_title {
-                            v.set("title", title, w, cx);
+                            v.ui.suggested = title;
                         }
                     }
                 }

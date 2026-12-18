@@ -1,7 +1,7 @@
 use super::*;
 use crate::quality::Action as Edit;
 
-fn entries(s: &str) -> Vec<String> {
+pub(super) fn entries(s: &str) -> Vec<String> {
     let mut list = Vec::new();
     for word in s
         .split([',', '\n', ';'])
@@ -34,6 +34,7 @@ impl Desktop {
         self.prefs
             .glossary
             .insert(self.prefs.account.clone(), self.get("words", cx));
+        self.prefs.remember_profile();
         self.prefs.save(&self.backend.root)
     }
     pub(super) fn config(&self, cx: &App) -> live::Settings {
@@ -41,15 +42,31 @@ impl Desktop {
             account: self.prefs.account.clone(),
             model: self.get("speech", cx).trim().into(),
             languages: entries(&self.get("languages", cx).to_lowercase()),
-            keywords: entries(&self.get("words", cx)),
+            keywords: entries(&self.get("words", cx))
+                .into_iter()
+                .take(if self.get("speech", cx).starts_with("gemini-") {
+                    1000
+                } else {
+                    usize::MAX
+                })
+                .collect(),
             delay: self.get("delay", cx),
             context: self.get("context", cx),
             adaptive: self.prefs.adaptive,
             polish_context: self.prefs.polish_context,
-            voices: self.prefs.voices,
+            voices: self.prefs.voices && self.accounts["voices"] == true,
         }
     }
     pub(super) fn captions(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.recording
+            && self.transcript != text
+            && text
+                .lines()
+                .last()
+                .is_some_and(|s| s.ends_with('?') && !s.contains("] Ja · "))
+        {
+            self.ui.urgent = true;
+        }
         if self.transcript == text {
             return;
         }
@@ -67,6 +84,27 @@ impl Desktop {
         self.transcript = text;
     }
     fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ui.quality_filter.clear();
+        self.ui.comparison = Default::default();
+        self.ui.tab = Tab::Brief;
+        self.ui.rename = false;
+        self.ui.suggested.clear();
+        self.ui.files.clear();
+        self.ui.selected = None;
+        self.ui.priority.clear();
+        self.ui.expanded = Default::default();
+        self.ui.undo_topic = None;
+        self.ui.ignored.clear();
+        self.ui.learned.clear();
+        self.ui.image = None;
+        self.ui.queued = None;
+        self.ui.queued_question = None;
+        self.ui.ask_retry = None;
+        self.ui.request_id = None;
+        self.ui.hinted.clear();
+        self.ui.undone = None;
+        self.ui.pending_repair = false;
+        self.ui.finishing = false;
         self.id = None;
         self.end_after = false;
         self.speaker_target = None;
@@ -117,9 +155,17 @@ impl Desktop {
             |v, r, w, cx| {
                 v.busy = None;
                 if let Ok((id, m, saved)) = r {
+                    if v.id.is_none() {
+                        v.topics.goal = v.get("goal", cx);
+                        v.ui.prepared = Some((
+                            v.topics.clone(),
+                            std::mem::take(&mut v.ui.files),
+                            v.get("topic", cx),
+                        ));
+                    }
                     v.clear(w, cx);
                     v.id = Some(id);
-                    v.meter = json!({"ms":m.duration});
+                    v.meter = json!({"ms":m.duration,"costs":saved.document.costs});
                     v.set("title", m.title, w, cx);
                     v.set("context", m.context, w, cx);
                     v.set("manual", m.manual, w, cx);
@@ -137,8 +183,7 @@ impl Desktop {
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);
                     }
-                    v.page = Page::Notes;
-                    v.sidebar = false;
+                    v.restore_hints();
                 }
             },
         );
@@ -146,6 +191,10 @@ impl Desktop {
     fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         if self.recording || self.busy.is_some() || self.processing.is_some() {
             return Ok(());
+        }
+        if let Some(reason) = self.needs(cx) {
+            self.select_panel(Page::Models, w, cx);
+            return Err(reason);
         }
         self.persist(cx)?;
         let ids = self.prefs.ids.clone();
@@ -155,7 +204,7 @@ impl Desktop {
         }
         let title = self.get("title", cx);
         let pair = self.get("pair", cx);
-        let pair = (!pair.trim().is_empty()).then_some(pair);
+        let pair = self.ui.pair.then_some(pair);
         let teams = self.prefs.teams;
         let resume = self.id.clone();
         self.busy = Some(tr("Connecting…", "Łączenie…"));
@@ -172,12 +221,20 @@ impl Desktop {
                     v.speaker_target = None;
                     v.recording = true;
                     v.paused = false;
+                    v.ui.saved_sidebar = v.sidebar;
                     v.sidebar = false;
-                    v.page = if v.prefs.automatic {
-                        Page::Hints
-                    } else {
-                        Page::Notes
-                    };
+                    v.ui.rename = false;
+                    v.ui.remove(Page::Costs);
+                    v.ui.picker.clear();
+                    v.ui.undone = None;
+                    v.ui.last_summary.clear();
+                    v.ui.failed.clear();
+                    v.ui.last_preview.clear();
+                    v.ui.elapsed.clear();
+                    v.ui.last_tick_save = None;
+                    v.ui.memory_due = v.ms();
+                    v.ui.hinted.clear();
+                    v.ui.preview_ms = v.ms();
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
                     v.last_summary = v.ms();
@@ -200,6 +257,12 @@ impl Desktop {
         }
         let manual = self.get("manual", cx);
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
+        self.ui.queued = None;
+        self.ui.queued_question = None;
+        self.ui.remove(Page::Notes);
+        self.ui.remove(Page::Ask);
+        self.ui.image = None;
+        self.ui.files.clear();
         self.log("stop");
         self.task(
             w,
@@ -211,14 +274,24 @@ impl Desktop {
                 v.recording = false;
                 v.paused = false;
                 v.busy = None;
+                v.sidebar = v.ui.saved_sidebar;
+                v.ui.tab = Tab::Brief;
+                v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
+                    v.ui.pending_repair = status["quality"] == true
+                        && v.prefs.auto_repair
+                        && v.meter["costs"]["speech"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("gpt-"));
                     v.message = status["error"].as_str().unwrap_or_default().into();
                     if let Some(data) = status["suggestions"].as_array() {
                         v.suggestions = data.clone();
+                        v.learn(w, cx);
                     }
                 }
-                v.end_after = v.prefs.final_notes && v.message.is_empty();
+                v.end_after = v.prefs.analysis && v.prefs.final_notes;
+                v.ui.finishing = true;
                 v.reload(w, cx);
                 v.refresh(w, cx);
             },
@@ -240,6 +313,7 @@ impl Desktop {
                     }
                     v.summary = saved.document.summary;
                     if !v.recording {
+                        v.meter["costs"] = json!(saved.document.costs);
                         v.captions(saved.document.transcript, cx);
                     }
                 }
@@ -315,25 +389,58 @@ impl Desktop {
                             peak = peak.max(level);
                         }
                         v.peaks.rotate_left(1);
-                        v.peaks[71] = peak.sqrt();
+                        v.peaks[91] = peak.sqrt();
                     }
                 },
             );
+        }
+        if !cfg!(test)
+            && !self.recording
+            && self.busy.is_none()
+            && self
+                .ui
+                .update_checked
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(21600))
+        {
+            self.click("check", w, cx);
+        }
+        if self.ui.goal
+            && self.get("goal", cx) != self.topics.goal
+            && self
+                .ui
+                .last_tick_save
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(650))
+        {
+            self.ui.last_tick_save = Some(now);
+            if let Err(e) = self.save_topics(cx) {
+                self.message = e
+            }
+        }
+        if !cfg!(test)
+            && !self.recording
+            && self.busy.is_none()
+            && !self.accounts.is_null()
+            && self
+                .ui
+                .catalog_checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
+        {
+            self.sync_models(w, cx);
         }
         self.automate(dt, w, cx);
     }
     pub(super) fn level(&self, i: usize) -> f32 {
         (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)
     }
-    fn toggle_device(&mut self, n: usize, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let mut ids = self.prefs.ids.clone();
+    fn toggle_device(&mut self, n: usize) {
+        let mut ids = self.ui.devices.clone();
         let key = &self.devices[n].0;
         if ids.contains(key) {
             ids.retain(|v| v != key)
         } else {
             ids.push(key.clone())
         }
-        self.devices_changed(ids, w, cx)
+        self.ui.devices = ids;
     }
     fn devices_changed(
         &mut self,
@@ -343,6 +450,7 @@ impl Desktop {
     ) -> Result<()> {
         if !self.recording {
             self.prefs.ids = ids;
+            self.ui.remove(Page::Audio);
             return self.persist(cx);
         }
         let id = self.id.clone().unwrap();
@@ -357,6 +465,7 @@ impl Desktop {
             |v, r, _, cx| {
                 v.busy = None;
                 if let Ok(ids) = r {
+                    v.ui.remove(Page::Audio);
                     v.prefs.ids = ids;
                     v.last_signal = [v.ms(); 2];
                     if let Err(e) = v.persist(cx) {
@@ -367,16 +476,28 @@ impl Desktop {
         );
         Ok(())
     }
-    fn learn(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn learn(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
         for i in 0..self.suggestions.len() {
             let value = &self.suggestions[i];
             let auto = if value["kind"] == "language" {
-                self.prefs.learn_languages
+                self.prefs.lang_mode == "auto"
             } else {
-                self.prefs.learn_words
+                self.prefs.term_mode == "auto"
             };
-            if auto && value["confident"] == true && value["count"].as_u64().unwrap_or(0) >= 2 {
+            let term = value["value"].as_str().unwrap_or_default();
+            if term.is_empty() || self.ui.ignored.iter().any(|v| v == term) {
+                continue;
+            }
+            let langs = entries(&self.get("languages", cx));
+            let unexpected = value["kind"] == "language"
+                && langs.iter().any(|s| s == "pl")
+                && langs.iter().any(|s| s == "en")
+                && matches!(
+                    term,
+                    "ru" | "uk" | "be" | "sr" | "bg" | "mk" | "kk" | "mn" | "ky" | "tg"
+                );
+            if auto && !unexpected && value["confident"] == true {
                 changed |= self.adopt(i, w, cx);
             }
         }
@@ -384,7 +505,7 @@ impl Desktop {
             self.message = e
         }
     }
-    fn adopt(&self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn adopt(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(item) = self.suggestions.get(i) else {
             return false;
         };
@@ -400,11 +521,13 @@ impl Desktop {
         if list.iter().any(|s| s.eq_ignore_ascii_case(term)) {
             return false;
         }
+        self.ui.learned.insert(0, (key, term.into()));
+        self.ui.learned.truncate(4);
         list.push(term.into());
         self.set(key, list.join(", "), w, cx);
         true
     }
-    fn apply(&mut self, cx: &App) -> Result<()> {
+    pub(super) fn apply(&mut self, cx: &App) -> Result<()> {
         self.persist(cx)?;
         if self.recording {
             let config = self.config(cx);
@@ -430,13 +553,28 @@ impl Desktop {
             return Err(error.clone());
         }
         topics.goal = self.get("goal", cx);
+        for (i, t) in topics.topics.iter_mut().enumerate() {
+            if t.fields
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                t.fields.insert(
+                    "id".into(),
+                    json!(format!(
+                        "manual-{}-{i}",
+                        chrono::Utc::now().timestamp_micros()
+                    )),
+                );
+            }
+        }
         if let Some(id) = self.id.clone() {
             crate::save_topics(State(&self.backend), id, topics.clone())?;
         }
         self.topics = topics;
         Ok(())
     }
-    fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
         let (tx, rx) = mpsc::channel();
@@ -462,6 +600,17 @@ impl Desktop {
                 v.progress = None;
                 if let Ok((data, text)) = r {
                     v.message = data["warning"].as_str().unwrap_or_default().into();
+                    if v.ui.quality_filter.is_empty() {
+                        v.ui.quality_filter = if data["issues"] != 0 {
+                            "issues"
+                        } else if data["unknown"] != 0 {
+                            "unknown"
+                        } else {
+                            "all"
+                        }
+                        .into();
+                    }
+                    v.ui.comparison.align(&data);
                     v.review = data;
                     v.editing = None;
                     v.speaker_target = None;
@@ -476,6 +625,25 @@ impl Desktop {
         }
         self.hover = false;
         self.page = page;
+        self.ui.menu.clear();
+        match page {
+            Page::Audio => {
+                self.ui.devices = self.prefs.ids.clone();
+                self.refresh(w, cx);
+            }
+            Page::Keys => {
+                self.ui.key_profile = if self.prefs.account.is_empty() {
+                    "personal".into()
+                } else {
+                    self.prefs.account.clone()
+                };
+                self.clear_keys(w, cx);
+            }
+            Page::Models => self.ui.picker.clear(),
+            Page::Notes => self.areas["manual"].update(cx, |e, cx| e.focus(w, cx)),
+            Page::Ask => self.areas["question"].update(cx, |e, cx| e.focus(w, cx)),
+            _ => {}
+        }
         if page == Page::Review && !self.recording && self.id.is_some() && self.busy.is_none() {
             self.review(Edit::Inspect, w, cx);
         }
@@ -510,27 +678,53 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let idle = !self.recording && self.busy.is_none() && self.processing.is_none();
+        let idle = !self.recording
+            && !self.ui.finishing
+            && self.busy.is_none()
+            && self.processing.is_none();
         let index = arg.parse::<usize>().unwrap_or_default();
         let id = self.id.clone().unwrap_or_default();
+        if self.menu_action(key, arg, w, cx)? || self.settings_action(key, arg, w, cx)? {
+            return Ok(());
+        }
         match key {
-            "sidebar" => self.sidebar = !self.sidebar,
+            "sidebar" => {
+                if self.ui.sidebar(f32::from(w.viewport_size().width)) == 0. {
+                    self.ui.hidden = true;
+                    self.sidebar = true;
+                    self.clear_keys(w, cx);
+                } else {
+                    self.sidebar = !self.sidebar;
+                }
+            }
             "audio" => self.navigate(Page::Audio, w, cx),
-            "follow" => self.list.set_follow_mode(FollowMode::Tail),
+            "follow" => {
+                self.list.set_follow_mode(FollowMode::Tail);
+                self.list.scroll_to_end();
+            }
             "dismiss" => {}
             "refresh" => self.refresh(w, cx),
             "folder" => crate::show_files(State(&self.backend), self.id.clone())?,
             "new" if idle => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);
-                self.sidebar = false;
+                if let Some((topics, files, draft)) = self.ui.prepared.take() {
+                    self.set("goal", topics.goal.clone(), w, cx);
+                    self.topics = topics;
+                    self.ui.files = files;
+                    self.set("topic", draft, w, cx);
+                }
+                self.refresh(w, cx);
             }
             "open" if idle => {
                 self.navigate(Page::Setup, w, cx);
                 self.open(arg.into(), w, cx);
             }
             "rename" if idle => {
-                crate::rename_meeting(State(&self.backend), id, self.get("title", cx))?;
+                let title = self.get("title_edit", cx);
+                crate::rename_meeting(State(&self.backend), id, title.clone())?;
+                self.set("title", title, w, cx);
+                self.ui.rename = false;
                 self.refresh(w, cx);
             }
             "start" if idle => {
@@ -543,7 +737,13 @@ impl Desktop {
                 self.log(if self.paused { "pause" } else { "continue" });
             }
             "stop" => self.stop(w, cx),
-            "device" if self.busy.is_none() => self.toggle_device(index, w, cx)?,
+            "apply-audio" if self.busy.is_none() => {
+                if self.ui.devices.is_empty() {
+                    return Err(t("Choose at least one device.").into());
+                }
+                self.devices_changed(self.ui.devices.clone(), w, cx)?;
+            }
+            "device" if self.busy.is_none() => self.toggle_device(index),
             "defaults" if self.busy.is_none() => {
                 self.devices_changed(vec!["default-mic".into(), "default-output".into()], w, cx)?
             }
@@ -553,6 +753,8 @@ impl Desktop {
             }
             "speech" if idle => {
                 self.set("speech", arg, w, cx);
+                self.update_rates(cx);
+                self.sync_models(w, cx);
                 self.persist(cx)?;
             }
             "add" => {
@@ -563,78 +765,6 @@ impl Desktop {
                 self.apply(cx)?;
                 self.message = tr("Saved", "Zapisano").into();
             }
-            "profile" if idle => {
-                self.persist(cx)?;
-                self.prefs.account = arg.into();
-                self.models.clear();
-                self.set("key", "", w, cx);
-                self.set(
-                    "words",
-                    self.prefs.glossary.get(arg).cloned().unwrap_or_default(),
-                    w,
-                    cx,
-                );
-                self.persist(cx)?;
-            }
-            "provider" => {
-                self.provider = arg.into();
-                self.set("key", "", w, cx);
-                self.models.clear();
-            }
-            "key" | "forget" if idle => {
-                if key == "key" {
-                    crate::credentials::save_key(
-                        self.provider.clone(),
-                        self.prefs.account.clone(),
-                        self.get("key", cx),
-                    )?
-                } else {
-                    crate::credentials::forget_key(
-                        self.provider.clone(),
-                        self.prefs.account.clone(),
-                    )?
-                }
-                self.set("key", "", w, cx);
-                self.refresh(w, cx);
-            }
-            "models" if self.busy.is_none() => {
-                let (p, a) = (self.provider.clone(), self.prefs.account.clone());
-                self.busy = Some(tr("Loading…", "Wczytywanie…"));
-                let service = p.clone();
-                self.task(
-                    w,
-                    cx,
-                    |_| crate::notes::list_models(service, a),
-                    move |v, r, _, _| {
-                        v.busy = None;
-                        if v.provider == p
-                            && let Ok(models) = r
-                        {
-                            v.prices =
-                                crate::catalog::model_prices(models.keys().cloned().collect());
-                            v.models = models;
-                        }
-                    },
-                );
-            }
-            "choose" if idle => {
-                if let Some((model, kind)) = self.models.iter().nth(index) {
-                    if *kind == "speech" {
-                        self.set("speech", model, w, cx);
-                    } else {
-                        for k in [
-                            "ask_model",
-                            "hint_model",
-                            "summary_model",
-                            "final_model",
-                            "memory_model",
-                        ] {
-                            self.set(k, model, w, cx)
-                        }
-                    }
-                    self.persist(cx)?;
-                }
-            }
             "toggle" => {
                 let flag = match arg {
                     "theme" => &mut self.prefs.light,
@@ -643,8 +773,10 @@ impl Desktop {
                     "voices" => &mut self.prefs.voices,
                     "adaptive" => &mut self.prefs.adaptive,
                     "polish" => &mut self.prefs.polish_context,
-                    "learn_words" => &mut self.prefs.learn_words,
-                    "learn_languages" => &mut self.prefs.learn_languages,
+                    "analysis" if idle => &mut self.prefs.analysis,
+                    "metrics" => &mut self.prefs.metrics,
+                    "use-qa" => &mut self.prefs.use_qa,
+                    "auto-repair" if idle => &mut self.prefs.auto_repair,
                     "auto" => &mut self.prefs.automatic,
                     "listen" => &mut self.prefs.listen,
                     "auto_notes" => &mut self.prefs.auto_notes,
@@ -662,6 +794,9 @@ impl Desktop {
                         Some(w),
                         cx,
                     );
+                }
+                if arg == "analysis" {
+                    self.sync_models(w, cx);
                 }
                 if arg == "ui" {
                     crate::i18n::set_ui_language(if self.prefs.polish { "pl" } else { "en" });
@@ -689,18 +824,21 @@ impl Desktop {
                         fields: Default::default(),
                     });
                 }
+                self.ui.undo_topic = Some(self.topics.clone());
                 self.commit_topics(topics, cx)?;
                 self.set("topic", "", w, cx);
             }
-            "cycle" => {
+            "cover" | "later" | "reopen" => {
                 use store::TopicStatus::*;
                 let mut topics = self.topics.clone();
                 if let Some(item) = topics.topics.get_mut(index) {
-                    item.status = match item.status {
-                        Open => Covered,
-                        Covered => Deferred,
-                        Deferred => Open,
+                    item.status = match key {
+                        "cover" => Covered,
+                        "later" => Deferred,
+                        _ => Open,
                     };
+                    item.fields.insert("manual".into(), json!(true));
+                    self.ui.undo_topic = Some(self.topics.clone());
                     self.commit_topics(topics, cx)?;
                 }
             }
@@ -713,7 +851,7 @@ impl Desktop {
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
-                self.page = Page::Review;
+                self.ui.modal = Some(Page::Speaker);
             }
             "speaker" | "channel" if self.busy.is_none() => {
                 let name = self.get("speaker", cx);
@@ -738,7 +876,12 @@ impl Desktop {
                     )?;
                     if let Some(updated) = result {
                         self.captions(updated, cx);
-                        self.review(Edit::Inspect, w, cx)
+                        if self.ui.modal == Some(Page::Review) {
+                            self.review(Edit::Inspect, w, cx)
+                        }
+                    }
+                    if self.ui.modal == Some(Page::Speaker) {
+                        self.close_modal(w, cx);
                     }
                     self.editing = None;
                 }
@@ -806,6 +949,12 @@ impl Desktop {
                 *flag = !*flag;
             }
             "ask" | "hint" | "summary" | "final" | "memory" => {
+                if key == "hint" {
+                    self.ui.hint_requested = true;
+                }
+                self.ui
+                    .failed
+                    .retain(|v| *v != key && !(key == "hint" && *v == "memory"));
                 self.request(
                     match key {
                         "ask" => "ask",
@@ -819,6 +968,9 @@ impl Desktop {
                 )?;
             }
             "pin" | "hide" | "why" => {
+                if key == "hide" {
+                    self.ui.undone = Some(index);
+                }
                 if let Some(h) = self.hints.get_mut(index) {
                     match key {
                         "pin" => {
@@ -828,21 +980,70 @@ impl Desktop {
                         "why" => h.details = !h.details,
                         _ => h.hidden = !h.hidden,
                     }
+                    if key == "pin" && h.pinned && h.topic.is_empty() {
+                        let title = h.text.clone();
+                        let new_id = format!("pin-{}", chrono::Utc::now().timestamp_micros());
+                        let item = if let Some(item) = self
+                            .topics
+                            .topics
+                            .iter_mut()
+                            .find(|t| t.title.eq_ignore_ascii_case(&title))
+                        {
+                            item
+                        } else {
+                            self.topics.topics.push(store::Topic {
+                                title,
+                                status: store::TopicStatus::Open,
+                                detail: h.why.clone(),
+                                quote: String::new(),
+                                fields: Default::default(),
+                            });
+                            self.topics.topics.last_mut().unwrap()
+                        };
+                        h.topic = item
+                            .fields
+                            .entry("id")
+                            .or_insert(json!(new_id))
+                            .as_str()
+                            .unwrap_or_default()
+                            .into();
+                    }
+                    if key == "hide" {
+                        if !self.topics.memory.is_object() {
+                            self.topics.memory = json!({});
+                        }
+                        let mut dismissed = self.topics.memory["dismissed"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        let text = h.text.to_lowercase();
+                        dismissed.retain(|d| *d != text);
+                        if h.hidden {
+                            dismissed.push(json!(text));
+                        }
+                        self.topics.memory["dismissed"] = json!(dismissed);
+                    }
                     if !h.hidden && h.remaining.is_zero() {
                         h.remaining = h.lifetime;
                     }
                 }
+                if key != "why" {
+                    self.persist_pins(cx)?;
+                }
             }
-            "check" if self.busy.is_none() => self.task(
-                w,
-                cx,
-                |_| async { Ok(crate::updates::check_update().await) },
-                |v, r, _, _| {
-                    if let Ok(info) = r {
-                        v.update = info
-                    }
-                },
-            ),
+            "check" if !self.recording && self.busy.is_none() => {
+                self.ui.update_checked = Some(Instant::now());
+                self.task(
+                    w,
+                    cx,
+                    |_| async { Ok(crate::updates::check_update().await) },
+                    |v, r, _, _| {
+                        if let Ok(info) = r {
+                            v.update = info
+                        }
+                    },
+                );
+            }
             "releases" => crate::updates::open_releases()?,
             "install" if idle => {
                 let version = self.update["available"]
@@ -850,15 +1051,25 @@ impl Desktop {
                     .unwrap_or_default()
                     .to_owned();
                 self.persist(cx)?;
+                self.save_topics(cx)?;
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 self.busy = Some(tr("Updating…", "Aktualizacja…"));
                 self.task(
                     w,
                     cx,
                     |b| async move { crate::updates::install_update(State(&b), version).await },
-                    |v, r, _, _| {
+                    move |v, r, _, cx| {
                         v.busy = None;
                         if r.is_ok() {
                             v.update = Value::Null;
+                            if std::process::Command::new(exe)
+                                .arg(format!("--updated-from={}", std::process::id()))
+                                .spawn()
+                                .is_ok()
+                            {
+                                cx.quit();
+                                return;
+                            }
                             v.message = tr(
                                 "Update installed. Restart Minuta.",
                                 "Aktualizacja gotowa. Uruchom Minutę ponownie.",

@@ -1,9 +1,36 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
 mod assistant;
+mod documents;
+mod meeting;
+mod migration;
+mod panels;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod view;
+mod workspace;
+use workspace::*;
+include!(concat!(env!("OUT_DIR"), "/native_assets.rs"));
+fn t(key: &'static str) -> &'static str {
+    static PL: std::sync::LazyLock<BTreeMap<String, String>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/pl.json"))).unwrap()
+    });
+    if crate::i18n::current() == crate::i18n::Language::Polish {
+        PL.get(key).map_or(key, String::as_str)
+    } else {
+        key
+    }
+}
+fn prompt(key: &str) -> &'static str {
+    t(asset(match key {
+        "ask_prompt" => "askEditor",
+        "summary_prompt" => "summaryPrompt",
+        "hint_prompt" => "hintPrompt",
+        "final_prompt" => "finalPrompt",
+        _ => "",
+    }))
+}
 
 use crate::{
     App as Backend, State,
@@ -13,10 +40,10 @@ use crate::{
 };
 use assistant::Hint;
 use gpui_kit::{
-    assets::{AllAssets, IconName as Glyph},
+    assets::AllAssets,
     base::{SelectableText, TextSelectionHandle},
     component::{
-        Icon, Sizable, Theme, ThemeMode,
+        Sizable, Theme, ThemeMode,
         input::{Input, InputState, Textarea, TextareaState},
     },
     prelude::*,
@@ -54,35 +81,53 @@ struct Preferences {
     auto_notes: bool,
     final_notes: bool,
     listen: bool,
-    learn_words: bool,
-    learn_languages: bool,
+    imported: bool,
+    analysis: bool,
+    metrics: bool,
+    use_qa: bool,
+    auto_repair: bool,
+    panel_width: f32,
+    hint_share: f32,
+    lang_mode: String,
+    term_mode: String,
+    catalog: BTreeMap<String, BTreeMap<String, String>>,
+    profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             temporary: false,
             light: false,
-            polish: true,
-            teams: false,
+            polish: false,
+            teams: true,
             voices: false,
             adaptive: true,
-            polish_context: false,
+            polish_context: true,
             account: "personal".into(),
             ids: vec!["default-mic".into(), "default-output".into()],
             fields: BTreeMap::new(),
             glossary: BTreeMap::new(),
-            automatic: false,
-            auto_notes: false,
-            final_notes: false,
+            automatic: true,
+            auto_notes: true,
+            final_notes: true,
             listen: true,
-            learn_words: false,
-            learn_languages: false,
+            imported: false,
+            analysis: false,
+            metrics: false,
+            use_qa: true,
+            auto_repair: true,
+            panel_width: 0.,
+            hint_share: 0.55,
+            lang_mode: "auto".into(),
+            term_mode: "auto".into(),
+            catalog: Default::default(),
+            profiles: Default::default(),
         }
     }
 }
 const SETTINGS: &[(&str, &str)] = &[
     ("speech", "whisper"),
-    ("languages", "pl"),
+    ("languages", "pl, en"),
     ("delay", "medium"),
     ("ask_model", "gpt-4.1-mini"),
     ("hint_model", "gpt-4.1-mini"),
@@ -168,6 +213,12 @@ enum Page {
     Prompts,
     Costs,
     Tools,
+    Keys,
+    Update,
+    History,
+    Locale,
+    Transcript,
+    Speaker,
 }
 
 struct Desktop {
@@ -185,10 +236,12 @@ struct Desktop {
     busy: Option<&'static str>,
     pending: usize,
     page: Page,
+    ui: Workspace,
+    focus: FocusHandle,
     sidebar: bool,
     message: String,
     meter: Value,
-    peaks: [f32; 72],
+    peaks: [f32; 92],
     last_signal: [u64; 2],
     sampling: bool,
     transcript: String,
@@ -246,7 +299,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (prefs, message) = Preferences::recover(&backend.root);
+        let (mut prefs, mut message) = Preferences::recover(&backend.root);
+        if let Err(e) = prefs.import(&backend.root) {
+            message = e;
+        }
         crate::i18n::set_ui_language(if prefs.polish { "pl" } else { "en" });
         Theme::change(
             if prefs.light {
@@ -276,6 +332,16 @@ impl Desktop {
                 ("key", ""),
                 ("phrase", ""),
                 ("search", ""),
+                ("language_search", ""),
+                ("term_filter", ""),
+                ("term_input", ""),
+                ("title_edit", ""),
+                ("hint_filter", ""),
+                ("model_search", ""),
+                ("gemini_key", ""),
+                ("claude_key", ""),
+                ("openai_key", ""),
+                ("review_search", ""),
             ]
             .iter(),
         ) {
@@ -286,6 +352,11 @@ impl Desktop {
             }
             .cloned()
             .unwrap_or_else(|| default.into());
+            let value = if name.ends_with("_prompt") && value.is_empty() {
+                prompt(name).to_string()
+            } else {
+                value
+            };
             if name.ends_with("_prompt")
                 || matches!(name, "manual" | "context" | "words" | "edit" | "question")
             {
@@ -293,7 +364,19 @@ impl Desktop {
                     name,
                     cx.new(|cx| {
                         TextareaState::new(window, cx)
-                            .rows(if name == "manual" { 6 } else { 3 })
+                            .placeholder(t(match name {
+                                "manual" => "Your notes will be saved locally with this meeting.",
+                                "question" => "Ask about the meeting or paste an image…",
+                                "goal" => "What do you want to achieve? What’s your role?",
+                                _ => "",
+                            }))
+                            .rows(if name == "manual" {
+                                8
+                            } else if name == "question" {
+                                2
+                            } else {
+                                4
+                            })
                             .default_value(value)
                     }),
                 );
@@ -302,13 +385,24 @@ impl Desktop {
                     name,
                     cx.new(|cx| {
                         InputState::new(window, cx)
-                            .masked(name == "key")
+                            .masked(name.ends_with("_key"))
+                            .placeholder(t(match name {
+                                "language_search" => "Search for a language, e.g. German or de",
+                                "term_filter" => "Search vocabulary…",
+                                "term_input" => "New terms, e.g. Argo CD",
+                                "topic" => "What would you like to follow up on?",
+                                "context" => "Topic, projects, names…",
+                                "hint_filter" => "Search hints",
+                                "pair" => "Detect from Teams",
+                                _ => "",
+                            }))
                             .default_value(value)
                     }),
                 );
             }
         }
-        let list = ListState::new(0, ListAlignment::Top, px(160.));
+        // The final row holds the evolving partial transcript, even before the first turn.
+        let list = ListState::new(1, ListAlignment::Top, px(160.));
         list.set_follow_mode(FollowMode::Tail);
         let mut v = Self {
             backend,
@@ -325,10 +419,15 @@ impl Desktop {
             busy: None,
             pending: 0,
             page: Page::Setup,
+            ui: Workspace {
+                tool_share: 0.5,
+                ..Default::default()
+            },
+            focus: cx.focus_handle(),
             sidebar: true,
             message,
             meter: json!({}),
-            peaks: [0.; 72],
+            peaks: [0.; 92],
             last_signal: [0; 2],
             sampling: false,
             transcript: String::new(),
@@ -353,7 +452,7 @@ impl Desktop {
             stream: None,
             output: String::new(),
             processing: None,
-            provider: "openai".into(),
+            provider: "all".into(),
             models: BTreeMap::new(),
             prices: Value::Null,
             spending: vec![],
@@ -362,10 +461,25 @@ impl Desktop {
             end_after: false,
             progress: None,
         };
-        for name in ["title", "search", "speech", "languages"] {
+        window.focus(&v.focus, cx);
+        for name in [
+            "title",
+            "term_input",
+            "term_filter",
+            "language_search",
+            "model_search",
+            "hint_filter",
+            "title_edit",
+            "review_search",
+            "speech",
+            "languages",
+        ] {
             cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
         }
         v.refresh(window, cx);
+        if !cfg!(test) {
+            v.click("check", window, cx);
+        }
         cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor()
@@ -433,10 +547,20 @@ impl Desktop {
                 crate::startup_ready(State(&b));
                 Ok((devices, accounts, meetings))
             },
-            |v, r, _, _| {
+            |v, r, w, cx| {
                 if let Ok((devices, accounts, meetings)) = r {
+                    let initial = v.accounts.is_null();
                     v.devices = devices;
                     v.accounts = accounts;
+                    if initial {
+                        v.prices = crate::catalog::model_prices(vec![v.get("speech", cx)]);
+                    }
+                    if initial {
+                        v.cached_models(cx);
+                    }
+                    if !cfg!(test) && v.ui.catalog_checked.is_none() {
+                        v.sync_models(w, cx);
+                    }
                     match meetings {
                         Ok(h) => v.history = h,
                         Err(e) => v.message = e,
@@ -447,7 +571,7 @@ impl Desktop {
     }
 
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.recording || self.busy.is_some() || self.processing.is_some() {
+        if self.recording || self.busy.is_some() || self.processing.is_some() || self.ui.finishing {
             self.message = tr(
                 "Stop recording and wait for saving to finish.",
                 "Zatrzymaj nagrywanie i poczekaj na zapis.",
@@ -485,6 +609,25 @@ fn launch() -> Result<()> {
         System::Threading::CreateMutexW,
         UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
     };
+    // A replacement process must acquire the instance mutex only after its parent exits.
+    if let Some(pid) = std::env::args_os().nth(1).and_then(|a| {
+        a.to_str()?
+            .strip_prefix("--updated-from=")?
+            .parse::<u32>()
+            .ok()
+    }) {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !process.is_null() {
+                WaitForSingleObject(process, 30000);
+                CloseHandle(process);
+            }
+        }
+    }
     let name: Vec<u16> = format!("{APP_ID}-sim\0").encode_utf16().collect();
     // Same per-session identity as the webview edition, held until process exit.
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
@@ -519,7 +662,7 @@ fn launch() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let bounds = Bounds::centered(None, size(px(1180.), px(820.)), cx);
+            let bounds = Bounds::centered(None, size(px(1100.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(600.))),

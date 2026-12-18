@@ -396,7 +396,7 @@ pub fn question_context(
 
 #[derive(Serialize)]
 pub struct Document {
-    costs: Option<crate::costs::Report>,
+    pub costs: Option<crate::costs::Report>,
     pub summary: String,
     pub transcript: String,
 }
