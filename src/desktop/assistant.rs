@@ -46,13 +46,25 @@ pub(super) struct Addressed {
     text: String,
     turn: usize,
     line: String,
+    quote: String,
 }
 impl Addressed {
-    pub(super) fn remap(&mut self, positions: &[usize], lines: &[String]) {
-        if let Some(&index) = positions.get(self.turn) {
-            self.turn = index;
-            self.line.clone_from(&lines[index]);
+    pub(super) fn remap(&mut self, positions: &[usize], lines: &[String]) -> bool {
+        let Some(&index) = positions.get(self.turn) else {
+            return false;
+        };
+        let line = &lines[index];
+        // Whisper can replace a short answer completely. Keep the original
+        // evidence only if its words survive, allowing punctuation and case changes.
+        if self.line != *line {
+            let words = hint_key(actions::split_line(line).2);
+            if !format!(" {words} ").contains(&format!(" {} ", self.quote)) {
+                return false;
+            }
+            self.line.clone_from(line);
         }
+        self.turn = index;
+        true
     }
 }
 
@@ -72,8 +84,9 @@ pub(super) fn addressed_hints(
             let turn = usize::try_from(entry["turn"].as_u64()?).ok()?;
             let quote = entry["quote"].as_str()?.trim();
             let line = *lines.get(turn)?;
+            let key = hint_key(quote);
             if !new.contains(&turn)
-                || hint_key(quote).is_empty()
+                || key.is_empty()
                 || !actions::split_line(line).2.contains(quote)
             {
                 return None;
@@ -83,6 +96,7 @@ pub(super) fn addressed_hints(
                 text: text.clone(),
                 turn,
                 line: line.to_owned(),
+                quote: key,
             })
         })
         .collect()
@@ -167,20 +181,7 @@ fn turn_hash(line: &str) -> i32 {
             (h ^ u32::from(v)).wrapping_mul(16777619)
         }) as i32
 }
-// Preserve the consumed prefix across in-place extensions. A late insertion
-// still has to enter analysis, so stop at the first shifted position.
-pub(super) fn advance_cursor(memory: &mut Value, old: &str, lines: &[String], positions: &[usize]) {
-    let Some(cursor) = memory["cursor"].as_array_mut() else {
-        return;
-    };
-    for (i, (turn, entry)) in old.lines().zip(cursor).enumerate() {
-        if positions.get(i) != Some(&i) || *entry != turn_hash(turn) {
-            break;
-        }
-        *entry = json!(turn_hash(&lines[i]));
-    }
-}
-
+// Hash only what the model received. A longer decode re-enters the new-turn range.
 fn batch(text: &str, memory: &Value) -> (Vec<Value>, usize, Vec<i32>, bool) {
     let turns = turns(text);
     let hashes = text.lines().map(turn_hash).collect::<Vec<_>>();
@@ -1016,6 +1017,9 @@ impl Desktop {
         let Some(stream) = self.streams.remove(mode) else {
             return;
         };
+        if matches!(mode, "ask" | "summary") {
+            self.session.document_revision += 1;
+        }
         let start = stream.started;
         self.log(if r.is_ok() {
             "request_finished"
@@ -1139,10 +1143,7 @@ impl Desktop {
         topics.memory["cursor"] = json!(sent.cursor);
         if self.transcript != sent.snapshot {
             conversation::reconcile(&mut topics, &self.transcript);
-            for item in &mut addressed {
-                item.remap(&positions, &self.lines);
-            }
-            advance_cursor(&mut topics.memory, &sent.snapshot, &self.lines, &positions);
+            addressed.retain_mut(|item| item.remap(&positions, &self.lines));
         }
         if let Err(e) = self.commit_topics(topics, cx) {
             self.session.failed.push(mode);
@@ -1158,7 +1159,7 @@ impl Desktop {
         if self.topics.memory["phase"] == "return" {
             self.session.urgent = true;
         }
-        self.last_analysis = if self.lines.len() == sent.snapshot.lines().count() {
+        self.last_analysis = if actions::same_speech(&sent.snapshot, &self.lines) {
             self.transcript.clone()
         } else {
             sent.snapshot
@@ -1228,19 +1229,97 @@ impl Desktop {
 mod tests {
     use super::{conversation, json, lifetime, merge_memory, store};
     #[test]
-    fn cursor_tracks_a_growing_block_without_consuming_the_next_turn() {
-        let old = "[00:02] Rozmówcy · Hello.";
-        let mut memory = json!({"cursor":super::batch(old,&json!({})).2});
-        let current = "[00:02] Ada · Hello everyone.\n[00:04] Ja · Hi";
-        let lines = current.lines().map(String::from).collect::<Vec<_>>();
-        let positions = super::actions::turn_positions(old.lines(), &lines).unwrap();
-        super::advance_cursor(&mut memory, old, &lines, &positions);
-        assert_eq!(super::batch(current, &memory).1, 1);
-        assert_eq!(
-            super::batch(&current.replace("Hello", "Goodbye"), &memory).1,
-            0
-        );
+    fn cursor_reincludes_growing_speech_but_skips_relabels() {
+        let old = "[00:01] Ja · Hi\n[00:02] Rozmówcy · Hello.";
+        let memory = json!({"cursor":super::batch(old,&json!({})).2});
+        let relabeled = old.replace("Rozmówcy", "Ada");
+        assert_eq!(super::batch(&relabeled, &memory).1, 2);
+        for words in [
+            "Hello. Actually cancel the launch.",
+            "HELLO, actually cancel the launch？",
+        ] {
+            let current = format!("{}\n[00:04] Ja · Okay", relabeled.replace("Hello.", words));
+            let lines = current.lines().map(String::from).collect::<Vec<_>>();
+            assert_eq!(
+                super::actions::turn_positions(old.lines(), &lines),
+                Some(vec![0, 1])
+            );
+            let (batch, first, cursor, _) = super::batch(&current, &memory);
+            assert_eq!(first, 1);
+            assert_eq!(batch[first]["text"], words);
+            assert_eq!(cursor.len(), 3);
+        }
     }
+    #[gpui_kit::test]
+    fn in_flight_memory_keeps_its_snapshot_until_growth_is_analyzed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                let old = "[00:02] Rozmówcy · Hello.";
+                v.captions(old.into(), cx);
+                v.recording = true;
+                v.begin_session();
+                v.hints
+                    .push(super::hint_from(&json!({"kind":"ask","text":"Which day?"})).unwrap());
+                let sent = |snapshot: &str| super::Sent {
+                    mode: "memory",
+                    snapshot: snapshot.into(),
+                    goal: String::new(),
+                    before: vec![],
+                    active: vec![],
+                    first: 0,
+                    cursor: super::batch(snapshot, &json!({})).2,
+                    more: false,
+                };
+                let answer = || {
+                    Ok(crate::AssistReply {
+                        text: json!({"phase":"discussion","changes":[]}).to_string(),
+                        suggested_title: None,
+                    })
+                };
+                v.streams
+                    .insert("memory", super::Reply::new(std::sync::mpsc::channel().1));
+                let grown = "[00:02] Ada · HELLO, actually cancel the launch？";
+                v.captions(grown.into(), cx);
+                assert!(v.session.urgent);
+                v.complete(sent(old), answer(), w, cx);
+                assert_eq!(super::batch(grown, &v.topics.memory).1, 0);
+                assert_eq!(v.last_analysis, old);
+                assert_eq!(v.session.hinted, old);
+                assert_eq!(v.session.last_summary, old);
+                assert!(!v.hints[0].hidden);
+                assert!(v.streams.contains_key("memory"));
+                v.complete(sent(grown), answer(), w, cx);
+                assert_eq!(super::batch(grown, &v.topics.memory).1, 1);
+                assert_eq!(v.last_analysis, grown);
+                assert!(v.streams.contains_key("hint"));
+                assert!(!v.hints[0].hidden);
+            })
+        });
+    }
+
+    #[test]
+    fn rewritten_answers_must_still_contain_the_quoted_words() {
+        let old = "[00:02] Ada · Yes.";
+        let mut answers = super::addressed_hints(
+            &json!({"addressed":[{"index":0,"turn":0,"quote":"Yes."}]}),
+            &[(0, "Should we launch?".into(), String::new())],
+            old,
+            0..1,
+        );
+        for (words, valid) in [
+            ("YES, on Friday.", true),
+            ("Yesterday we had doubts.", false),
+            ("No, cancel it.", false),
+        ] {
+            let lines = [format!("[00:02] Ada · {words}")];
+            let positions = super::actions::turn_positions(old.lines(), &lines).unwrap();
+            assert_eq!(answers[0].remap(&positions, &lines), valid);
+        }
+    }
+
     #[test]
     fn only_a_new_quoted_turn_retires_the_submitted_suggestion() {
         let text = "[00:01] Ja · Kiedy?\n[00:02] Ada · W piątek.\n[00:03] Ada · Później.";

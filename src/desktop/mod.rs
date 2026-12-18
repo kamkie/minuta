@@ -33,7 +33,7 @@ use gpui_kit::{
     assets::{Assets, IconName as Glyph},
     base::{SelectableText, TextSelectionHandle},
     component::{
-        ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
+        ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
         input::{Input, InputState, Textarea, TextareaState},
         scroll::ScrollableElement,
@@ -351,13 +351,48 @@ impl Desktop {
         }
         Theme::update(cx, |theme| {
             let dark = theme.is_dark();
-            theme.colors.primary = rgb(if dark { 0x43e7f3 } else { 0x1556db }).into();
-            theme.colors.primary_foreground = theme.background;
-            theme.colors.primary_hover = theme.primary.opacity(0.86);
-            theme.colors.button_primary = theme.primary;
-            theme.colors.button_primary_foreground = theme.primary_foreground;
-            theme.colors.button_primary_hover = theme.primary_hover;
-            theme.colors.button_primary_active = theme.primary;
+            let c = &mut theme.colors;
+            if dark {
+                c.background = rgb(0x141b25).into();
+                c.sidebar = rgb(0x192331).into();
+                c.popover = rgb(0x202c3b).into();
+                c.muted = rgb(0x253243).into();
+                c.secondary = rgb(0x2b3a4d).into();
+                c.border = rgb(0x394b60).into();
+                c.accent = rgb(0x30475d).into();
+                c.secondary_active = c.accent;
+                c.secondary_hover = c.secondary;
+                c.input = c.border;
+                c.button = c.secondary;
+                c.button_secondary = c.secondary;
+                c.button_hover = c.accent;
+                c.button_secondary_hover = c.accent;
+                c.button_active = c.accent;
+                c.button_secondary_active = c.accent;
+                c.foreground = rgb(0xe7edf5).into();
+                c.muted_foreground = rgb(0xabbcd0).into();
+            } else {
+                c.secondary_active = rgb(0xdceafb).into();
+            }
+            c.primary = rgb(if dark { 0x88c8ec } else { 0x1556db }).into();
+            c.primary_foreground = c.background;
+            c.primary_hover = c.primary.opacity(0.86);
+            c.button_primary = if dark {
+                rgb(0x36688b).into()
+            } else {
+                c.primary
+            };
+            c.button_primary_foreground = if dark {
+                c.foreground
+            } else {
+                c.primary_foreground
+            };
+            c.button_primary_hover = if dark {
+                rgb(0x42789c).into()
+            } else {
+                c.primary_hover
+            };
+            c.button_primary_active = c.button_primary;
         });
     }
 

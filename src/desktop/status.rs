@@ -7,6 +7,9 @@ use super::{
 use gpui_kit::component::spinner::Spinner;
 
 impl Desktop {
+    pub(super) fn idle(&self) -> bool {
+        !self.recording && !self.working()
+    }
     pub(super) fn working(&self) -> bool {
         self.busy.is_some() || !self.streams.is_empty() || self.session.finishing
     }

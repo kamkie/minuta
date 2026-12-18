@@ -141,6 +141,7 @@ impl Desktop {
         let lines = self.lines.clone();
         let lang = crate::i18n::current();
         let selection = self.selection.clone();
+        let editable = self.busy.is_none();
         let weak = cx.entity().downgrade();
         let quote = self
             .session
@@ -231,7 +232,7 @@ impl Desktop {
                     .max_w(relative(0.35))
                     .truncate()
                     .child(name.clone());
-                if speaker == "Ja" {
+                if speaker == "Ja" || !editable {
                     r = r.child(person);
                 } else {
                     let weak = weak.clone();
@@ -351,12 +352,24 @@ impl Desktop {
                 .map(|ms| format!("{:.1} s", *ms as f32 / 1000.))
                 .unwrap_or_else(|| "—".into());
             d = d.child(
-                self.button(A::Bill, timing, cx)
-                    .h(px(22.))
-                    .min_w(px(44.))
-                    .px_1()
-                    .text_size(px(11.))
-                    .bg(cx.theme().secondary),
+                self.control_in(
+                    if mode == "hint" {
+                        "stats-hint/"
+                    } else {
+                        "stats-notes/"
+                    },
+                    A::Bill,
+                    t("Costs and response times"),
+                    false,
+                    true,
+                    cx,
+                )
+                .label(timing)
+                .h(px(22.))
+                .min_w(px(44.))
+                .px_1()
+                .text_size(px(11.))
+                .bg(cx.theme().secondary),
             );
         }
         if mode != "hint" && !self.prefs.metrics {
@@ -423,11 +436,11 @@ impl Desktop {
             ))
             .child(self.stats("hint", cx));
         if self.session.undone.is_some() {
-            header = header.child(self.button(A::UndoHint, t("Undo"), cx).h(px(24.)).px_1());
+            header = header.child(self.button(A::UndoHint, t("Undo"), cx));
         }
         header = header.child(
             self.control(A::Modal(Page::History), t("Hint history"), false, true, cx)
-                .size(px(24.))
+                .size(px(28.))
                 .p_0()
                 .child(icon(Glyph::RotateCcwClock, 16., cx)),
         );
@@ -442,10 +455,8 @@ impl Desktop {
                     }),
                     cx,
                 )
-                .when(self.session.why, |b| b.primary())
-                .h(px(24.))
-                .px_1p5()
-                .text_xs(),
+                .selected(self.session.why)
+                .toggled(self.session.why),
             );
         }
         header = header.child(
@@ -458,10 +469,7 @@ impl Desktop {
                 },
                 cx,
             )
-            .bg(c.secondary)
-            .h(px(24.))
-            .px_2()
-            .text_xs(),
+            .secondary(),
         );
         let mut items = column()
             .id("hint-list")
@@ -598,15 +606,23 @@ impl Desktop {
                             true,
                             cx,
                         )
-                        .size(px(23.))
+                        .size(px(28.))
                         .p_0()
-                        .child("⚐"),
+                        .child(
+                            icon(Glyph::Pin, 16., cx).when(h.pinned, |i| i.text_color(c.primary)),
+                        ),
                     )
                     .child(
-                        self.button(A::Hide(i), "×", cx)
-                            .size(px(22.))
-                            .p_0()
-                            .text_color(c.muted_foreground),
+                        self.control(
+                            A::Hide(i),
+                            tr("Dismiss hint", "Ukryj podpowiedź"),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .size(px(28.))
+                        .p_0()
+                        .child(icon(Glyph::X, 16., cx)),
                     ),
             );
         }
@@ -626,13 +642,7 @@ impl Desktop {
             .flex_wrap()
             .child(heading(t("Live notes"), c.muted_foreground))
             .child(self.stats("summary", cx))
-            .child(
-                self.button(A::Summary, t("Refresh"), cx)
-                    .bg(c.secondary)
-                    .text_xs()
-                    .h(px(24.))
-                    .px_1p5(),
-            )
+            .child(self.button(A::Summary, t("Refresh"), cx).secondary())
             .child(
                 self.button(
                     A::Fold,
@@ -643,10 +653,7 @@ impl Desktop {
                     },
                     cx,
                 )
-                .bg(c.secondary)
-                .text_xs()
-                .h(px(24.))
-                .px_1p5(),
+                .secondary(),
             );
         let text = if !self.output("summary").is_empty() {
             self.output("summary")
@@ -869,19 +876,14 @@ impl Desktop {
                             .child(t("Meeting files")),
                     )
                     .child(
-                        self.control(
-                            A::Start,
-                            t("Resume"),
-                            false,
-                            self.busy.is_none()
-                                && self.streams.is_empty()
-                                && !self.session.finishing,
-                            cx,
-                        )
-                        .bg(cx.theme().primary)
-                        .text_color(cx.theme().primary_foreground)
-                        .child(icon(Glyph::Play, 15., cx).text_color(cx.theme().primary_foreground))
-                        .child(t("Resume")),
+                        self.control(A::Start, t("Resume"), false, self.idle(), cx)
+                            .primary()
+                            .with_size(gpui_kit::component::Size::Medium)
+                            .px_3()
+                            .child(
+                                icon(Glyph::Play, 15., cx).text_color(c.button_primary_foreground),
+                            )
+                            .child(t("Resume")),
                     ),
             )
             .child(self.bill(cx));

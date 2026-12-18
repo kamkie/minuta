@@ -23,7 +23,7 @@ gpui_kit::assets::icon_assets!(pub(super) Icons, [
     Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, Play, NotebookPen, Lightbulb,
-    ListChecks, ClipboardCheck, Layers, BookOpen,
+    ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
 ]);
 
 pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
