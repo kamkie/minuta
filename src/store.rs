@@ -55,7 +55,7 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
     )
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Topic {
     pub title: String,
     pub status: TopicStatus,
@@ -68,7 +68,7 @@ pub struct Topic {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TopicStatus {
     Open,
@@ -76,7 +76,7 @@ pub enum TopicStatus {
     Deferred,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct MeetingTopics {
     #[serde(default)]
     pub goal: String,

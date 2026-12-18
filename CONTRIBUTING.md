@@ -4,9 +4,9 @@
 
 ## Build on Windows
 
-Minuta is a Windows x64 desktop application. The Rust binary embeds the files in [ui/](ui/) through Tauri 2. There is no separate frontend build.
+Minuta is a Windows x64 desktop application. The default build uses GPUI Kit and the Rust application services directly. [Native controls and data](docs/NATIVE.md) describes the desktop build. To run the Tauri 2 edition with WebView2, use `cargo run --locked --release --no-default-features --features webview`. It embeds [ui/](ui/).
 
-Install Rust stable with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, WebView2, and PowerShell 7. The UI tests also use Node.js and Chromium. CI uses Node.js 24.
+Install Rust stable with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, and PowerShell 7. The UI tests also use Node.js and Chromium. CI uses Node.js 24.
 
 ```powershell
 git clone https://github.com/kamkie/minuta.git
@@ -23,6 +23,7 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 
 | Area | Entry points |
 | --- | --- |
+| Native window, controls and tests | [desktop](src/desktop/) |
 | App state, recording lifecycle, commands | [main.rs](src/main.rs), [tauri.conf.json](tauri.conf.json) |
 | Capture, mixing, speech providers | [audio.rs](src/audio.rs), [live.rs](src/live.rs), [gemini.rs](src/gemini.rs), [whisper.rs](src/whisper.rs) |
 | Windows integration | [credentials.rs](src/credentials.rs), [teams.rs](src/teams.rs), [speakers.rs](src/speakers.rs) |
@@ -54,7 +55,7 @@ npx playwright install chromium
 npm test
 ```
 
-The Rust suite includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [tests/ui.mjs](tests/ui.mjs) starts a loopback server and supplies simulated Tauri commands to Playwright. It writes screenshots to `target/`. Set `MINUTA_TEST_BROWSER` to a local Chromium executable to use that browser instead.
+The Rust suite covers native window interactions and includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [tests/ui.mjs](tests/ui.mjs) starts a loopback server and supplies simulated Tauri commands to Playwright. These browser tests cover the webview edition. It writes screenshots to `target/`. Set `MINUTA_TEST_BROWSER` to a local Chromium executable to use that browser instead.
 
 ### Optional checks
 

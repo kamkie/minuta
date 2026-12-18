@@ -21,9 +21,27 @@ mod voices;
 mod whisper;
 
 use audio::Recorder;
+#[cfg(not(feature = "webview"))]
+use std::sync::mpsc::Sender as Channel;
 use std::{fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use store::{Document, Meeting, Result};
+#[cfg(feature = "webview")]
+use tauri::ipc::Channel;
+#[cfg(feature = "webview")]
 use tauri::{Manager, State};
+#[cfg(not(feature = "webview"))]
+mod desktop;
+
+#[cfg(not(feature = "webview"))]
+#[derive(Clone, Copy)]
+struct State<'a, T>(&'a T);
+#[cfg(not(feature = "webview"))]
+impl<T> std::ops::Deref for State<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
 
 fn runtime_dir(name: &str) -> Option<PathBuf> {
     #[cfg(test)]
@@ -43,7 +61,7 @@ struct App {
     question: tokio::sync::Mutex<()>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_json::Value> {
     let mut probe = app.probe.lock().unwrap();
     match action.as_str() {
@@ -73,7 +91,7 @@ fn teams_test(app: State<App>, action: String, phrase: String) -> Result<serde_j
     Ok(data)
 }
 
-#[tauri::command(async)]
+#[cfg_attr(feature = "webview", tauri::command(async))]
 fn devices(app: State<App>) -> Vec<(String, String, bool)> {
     let start = Instant::now();
     let result = audio::devices();
@@ -81,7 +99,7 @@ fn devices(app: State<App>) -> Vec<(String, String, bool)> {
     result
 }
 
-#[tauri::command(async)]
+#[cfg_attr(feature = "webview", tauri::command(async))]
 fn history(app: State<App>) -> Result<Vec<Meeting>> {
     let start = Instant::now();
     let result = store::list(&app.root);
@@ -94,12 +112,12 @@ fn history(app: State<App>) -> Result<Vec<Meeting>> {
     result
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn startup_ready(app: State<App>) {
     diagnostics::timing(&app.root, "startup_ready", app.launched, None);
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn spending(app: State<App>) -> Result<Vec<serde_json::Value>> {
     Ok(store::list(&app.root)?
         .into_iter()
@@ -121,7 +139,7 @@ struct SavedMeeting {
     topics_error: Option<String>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
     let dir = store::folder(&app.root, &id)?;
     let (questions, questions_error) = match store::questions(&dir) {
@@ -141,14 +159,14 @@ fn open_meeting(app: State<App>, id: String) -> Result<SavedMeeting> {
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn save_topics(app: State<App>, id: String, memory: store::MeetingTopics) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
     store::save_topics(&dir, &memory)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn correct_speaker(
     app: State<App>,
     id: String,
@@ -196,14 +214,14 @@ fn correct_speaker(
     Ok(Some(updated))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn rename_meeting(app: State<App>, id: String, title: String) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
     store::rename_meeting(&dir, &title)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn set_note_selection(
     app: State<App>,
     id: String,
@@ -216,7 +234,7 @@ fn set_note_selection(
     store::set_note_selection(&dir, index, part, selected)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn show_files(app: State<App>, id: Option<String>) -> Result<()> {
     let path = match id {
         Some(id) => store::folder(&app.root, &id)?,
@@ -239,7 +257,7 @@ struct Session {
     worker: tokio::task::JoinHandle<()>,
 }
 
-#[tauri::command(async)]
+#[cfg_attr(feature = "webview", tauri::command(async))]
 fn accounts(app: State<App>) -> serde_json::Value {
     let start = Instant::now();
     let result = account_status();
@@ -278,7 +296,7 @@ fn groups(ids: &[String]) -> Result<[bool; 2]> {
     Ok(enabled)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Result<()> {
     let [mic, system] = groups(&ids)?;
     let (connected, config) = {
@@ -313,7 +331,7 @@ async fn switch_audio(app: State<'_, App>, id: String, ids: Vec<String>) -> Resu
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn vocabulary(
     app: State<App>,
     id: String,
@@ -488,7 +506,7 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
     fs::remove_dir(dir).unwrap();
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 async fn start(
     app: State<'_, App>,
     title: String,
@@ -599,7 +617,7 @@ async fn start(
     result
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
@@ -620,14 +638,14 @@ fn meter(app: State<App>, revision: u64, voice_revision: u64) -> Option<serde_js
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn pause(app: State<App>, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
         s.recorder.pause(paused)
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 async fn stop(app: State<'_, App>, manual: String) -> Result<serde_json::Value> {
     let Session {
         audio_file,
@@ -729,7 +747,7 @@ fn update_bill(
     report.save(dir)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 fn record_timing(
     app: State<App>,
     id: String,
@@ -750,12 +768,12 @@ struct AssistReply {
     suggested_title: Option<String>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 async fn assist(
     app: State<'_, App>,
     id: String,
     mut request: Request,
-    on_delta: tauri::ipc::Channel<String>,
+    on_delta: Channel<String>,
 ) -> Result<AssistReply> {
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
@@ -937,6 +955,12 @@ async fn assist(
     response
 }
 
+#[cfg(not(feature = "webview"))]
+fn main() {
+    desktop::run()
+}
+
+#[cfg(feature = "webview")]
 fn main() {
     let launched = Instant::now();
     tauri::Builder::default()
@@ -1017,13 +1041,13 @@ fn main() {
         .expect("Could not start Minuta");
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 async fn quality_check(
     app: State<'_, App>,
     id: String,
     expected: String,
     action: quality::Action,
-    on_progress: tauri::ipc::Channel<(usize, usize)>,
+    on_progress: Channel<(usize, usize)>,
 ) -> Result<serde_json::Value> {
     let _guard = app.question.try_lock().map_err(|_| {
         crate::i18n::tr(

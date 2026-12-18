@@ -4,6 +4,8 @@
 
 [Setup](#setup) · [Teams](#teams-speakers) · [During a meeting](#during-a-meeting) · [Review](#review-a-transcript) · [History](#history-and-follow-ups) · [Data and costs](#data-and-api-costs) · [Updates](#updates)
 
+For the GPUI edition built from this branch, start with the [native desktop guide](NATIVE.md). The webview edition uses the controls below.
+
 ## Setup
 
 Download the Windows x64 EXE to a writable folder. Close an older copy before opening a new one. Minuta runs one instance at a time. If Windows lacks WebView2, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).

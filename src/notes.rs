@@ -364,7 +364,7 @@ fn model_page(service: &str, body: &Value) -> Result<(ModelList, Option<String>)
     Ok((ids, next.filter(|s| !s.is_empty()).map(str::to_owned)))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "webview", tauri::command)]
 pub async fn list_models(service: String, account: String) -> Result<ModelList, String> {
     let key = crate::live::provider_key(&service, &account)?;
     let client = CLIENT.as_ref().map_err(|_| {

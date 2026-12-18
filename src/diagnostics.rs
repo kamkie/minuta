@@ -196,8 +196,8 @@ fn metadata(event: &Value) -> Option<Value> {
     Some(out)
 }
 
-#[tauri::command]
-pub async fn log_event(app: tauri::State<'_, App>, id: String, event: Value) -> store::Result<()> {
+#[cfg_attr(feature = "webview", tauri::command)]
+pub async fn log_event(app: crate::State<'_, App>, id: String, event: Value) -> store::Result<()> {
     let dir = store::folder(&app.root, &id)?;
     if let Some(row) = metadata(&event) {
         queue(&dir, row)

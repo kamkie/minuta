@@ -1,0 +1,869 @@
+use super::*;
+use crate::quality::Action as Edit;
+
+fn entries(s: &str) -> Vec<String> {
+    let mut list = Vec::new();
+    for word in s
+        .split([',', '\n', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !list.iter().any(|v: &String| v.eq_ignore_ascii_case(word)) {
+            list.push(word.to_owned())
+        }
+    }
+    list
+}
+
+pub(super) fn split_line(s: &str) -> (&str, &str, &str) {
+    if let Some((stamp, body)) = s.strip_prefix('[').and_then(|s| s.split_once("] "))
+        && let Some((speaker, text)) = body.split_once(" · ")
+    {
+        (stamp, speaker, text)
+    } else {
+        ("", "", s)
+    }
+}
+
+impl Desktop {
+    pub(super) fn persist(&mut self, cx: &App) -> Result<()> {
+        self.prefs.fields = SETTINGS
+            .iter()
+            .map(|(k, _)| (k.to_string(), self.get(k, cx)))
+            .collect();
+        self.prefs
+            .glossary
+            .insert(self.prefs.account.clone(), self.get("words", cx));
+        self.prefs.save(&self.backend.root)
+    }
+    pub(super) fn config(&self, cx: &App) -> live::Settings {
+        live::Settings {
+            account: self.prefs.account.clone(),
+            model: self.get("speech", cx).trim().into(),
+            languages: entries(&self.get("languages", cx).to_lowercase()),
+            keywords: entries(&self.get("words", cx)),
+            delay: self.get("delay", cx),
+            context: self.get("context", cx),
+            adaptive: self.prefs.adaptive,
+            polish_context: self.prefs.polish_context,
+            voices: self.prefs.voices,
+        }
+    }
+    pub(super) fn captions(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.transcript == text {
+            return;
+        }
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let same = lines
+            .iter()
+            .zip(self.lines.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.list.splice(same..self.lines.len(), lines.len() - same);
+        if same == 0 {
+            self.selection = TextSelectionHandle::new("", cx)
+        }
+        self.lines = std::rc::Rc::new(lines);
+        self.transcript = text;
+    }
+    fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.id = None;
+        self.end_after = false;
+        self.speaker_target = None;
+        self.reply = None;
+        self.summary.clear();
+        self.questions.clear();
+        self.topics = Default::default();
+        self.topic_error = None;
+        self.editing = None;
+        self.review = Value::Null;
+        self.hints.clear();
+        self.suggestions.clear();
+        self.output.clear();
+        self.last_analysis.clear();
+        self.last_hint = 0;
+        self.last_summary = 0;
+        self.meter = json!({});
+        self.peaks.fill(0.);
+        self.captions(String::new(), cx);
+        self.list.set_follow_mode(FollowMode::Tail);
+        for k in [
+            "title",
+            "goal",
+            "context",
+            "pair",
+            "manual",
+            "question",
+            "attachment",
+            "topic",
+            "speaker",
+            "edit",
+            "stamp",
+        ] {
+            self.set(k, "", w, cx);
+        }
+        self.page = Page::Setup;
+    }
+    fn open(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.busy = Some(tr("Opening…", "Otwieranie…"));
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let m = store::read(&store::folder(&b.root, &id)?)?;
+                let saved = crate::open_meeting(State(&b), id.clone())?;
+                Ok((id, m, saved))
+            },
+            |v, r, w, cx| {
+                v.busy = None;
+                if let Ok((id, m, saved)) = r {
+                    v.clear(w, cx);
+                    v.id = Some(id);
+                    v.meter = json!({"ms":m.duration});
+                    v.set("title", m.title, w, cx);
+                    v.set("context", m.context, w, cx);
+                    v.set("manual", m.manual, w, cx);
+                    v.set("goal", saved.topics.goal.clone(), w, cx);
+                    v.topic_error = saved.topics_error;
+                    v.message = saved
+                        .questions_error
+                        .or_else(|| v.topic_error.clone())
+                        .unwrap_or_default();
+                    v.topics = saved.topics;
+                    v.questions = saved.questions;
+                    v.summary = saved.document.summary;
+                    v.captions(saved.document.transcript, cx);
+                    v.list.set_follow_mode(FollowMode::Normal);
+                    if !v.lines.is_empty() {
+                        v.list.scroll_to_reveal_item(0);
+                    }
+                    v.page = Page::Notes;
+                    v.sidebar = false;
+                }
+            },
+        );
+    }
+    fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.recording || self.busy.is_some() || self.processing.is_some() {
+            return Ok(());
+        }
+        self.persist(cx)?;
+        let ids = self.prefs.ids.clone();
+        let cfg = self.config(cx);
+        if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
+            return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
+        }
+        let title = self.get("title", cx);
+        let pair = self.get("pair", cx);
+        let pair = (!pair.trim().is_empty()).then_some(pair);
+        let teams = self.prefs.teams;
+        let resume = self.id.clone();
+        self.busy = Some(tr("Connecting…", "Łączenie…"));
+        self.task(
+            w,
+            cx,
+            |b| async move { crate::start(State(&b), title, cfg, ids, teams, pair, resume).await },
+            |v, r, w, cx| {
+                v.busy = None;
+                if let Ok(id) = r {
+                    let resume = v.id.is_some();
+                    v.id = Some(id);
+                    v.editing = None;
+                    v.speaker_target = None;
+                    v.recording = true;
+                    v.paused = false;
+                    v.sidebar = false;
+                    v.page = if v.prefs.automatic {
+                        Page::Hints
+                    } else {
+                        Page::Notes
+                    };
+                    v.last_signal = [v.ms(); 2];
+                    v.last_hint = v.ms();
+                    v.last_summary = v.ms();
+                    v.review = Value::Null;
+                    v.list.set_follow_mode(FollowMode::Tail);
+                    v.meter["revision"] = Value::Null;
+                    v.log(if resume { "resume" } else { "start" });
+                    if let Err(e) = v.save_topics(cx) {
+                        v.message = e
+                    }
+                    v.refresh(w, cx);
+                }
+            },
+        );
+        Ok(())
+    }
+    fn stop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.recording || self.busy.is_some() {
+            return;
+        }
+        let manual = self.get("manual", cx);
+        self.busy = Some(tr("Saving…", "Zapisywanie…"));
+        self.log("stop");
+        self.task(
+            w,
+            cx,
+            |b| async move { crate::stop(State(&b), manual).await },
+            |v, r, w, cx| {
+                v.editing = None;
+                v.speaker_target = None;
+                v.recording = false;
+                v.paused = false;
+                v.busy = None;
+                v.meter["preview"] = Value::Null;
+                if let Ok(status) = r {
+                    v.message = status["error"].as_str().unwrap_or_default().into();
+                    if let Some(data) = status["suggestions"].as_array() {
+                        v.suggestions = data.clone();
+                    }
+                }
+                v.end_after = v.prefs.final_notes && v.message.is_empty();
+                v.reload(w, cx);
+                v.refresh(w, cx);
+            },
+        );
+    }
+    pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id.clone() else { return };
+        self.busy = Some(tr("Reading…", "Wczytywanie…"));
+        self.task(
+            w,
+            cx,
+            |b| async move { crate::open_meeting(State(&b), id) },
+            |v, r, _, cx| {
+                v.busy = None;
+                if let Ok(saved) = r {
+                    v.questions = saved.questions;
+                    if let Some(err) = saved.questions_error {
+                        v.message = err;
+                    }
+                    v.summary = saved.document.summary;
+                    if !v.recording {
+                        v.captions(saved.document.transcript, cx);
+                    }
+                }
+            },
+        );
+    }
+    pub(super) fn log(&self, kind: &'static str) {
+        if let Some(id) = self.id.clone() {
+            let b = self.backend.clone();
+            let event = json!({"kind":kind,"ms":self.ms(),"turns":self.lines.len()});
+            self.runtime.spawn(async move {
+                let _ = crate::diagnostics::log_event(State(&b), id, event).await;
+            });
+        }
+    }
+    pub(super) fn ms(&self) -> u64 {
+        self.meter["ms"].as_u64().unwrap_or(0)
+    }
+    pub(super) fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
+        if let Some(rx) = &self.stream {
+            for chunk in rx.try_iter() {
+                self.output.push_str(&chunk);
+                cx.notify();
+            }
+        }
+        if let Some(rx) = &self.progress
+            && let Some((i, n)) = rx.try_iter().last()
+        {
+            self.message = format!("{i} / {n}");
+            cx.notify();
+        }
+        if self.probe.is_some() && self.page == Page::Tools {
+            match crate::teams_test(State(&self.backend), "poll".into(), self.get("phrase", cx)) {
+                Ok(data) => self.probe = Some(data),
+                Err(e) => {
+                    self.probe = None;
+                    self.message = e
+                }
+            }
+            cx.notify();
+        }
+        if self.recording && !self.sampling && self.busy.is_none() {
+            self.sampling = true;
+            let revision = self.meter["revision"].as_u64().unwrap_or(u64::MAX);
+            let voices = self.meter["voiceRevision"].as_u64().unwrap_or(u64::MAX);
+            self.task(
+                w,
+                cx,
+                |b| async move { Ok(crate::meter(State(&b), revision, voices)) },
+                |v, r, w, cx| {
+                    v.sampling = false;
+                    if !v.recording || v.busy.is_some() {
+                        return;
+                    }
+                    if let Ok(Some(mut data)) = r {
+                        if let Some(text) = data["text"].take().as_str() {
+                            v.captions(text.into(), cx)
+                        }
+                        if let Some(items) = data["suggestions"].take().as_array() {
+                            v.suggestions = items.clone();
+                            v.learn(w, cx);
+                        }
+                        v.meter = data;
+                        let mut peak = 0f32;
+                        for i in 0..2 {
+                            let level = v.level(i);
+                            if level > 0.001 {
+                                v.last_signal[i] = v.ms();
+                            }
+                            peak = peak.max(level);
+                        }
+                        v.peaks.rotate_left(1);
+                        v.peaks[71] = peak.sqrt();
+                    }
+                },
+            );
+        }
+        self.automate(dt, w, cx);
+    }
+    pub(super) fn level(&self, i: usize) -> f32 {
+        (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)
+    }
+    fn toggle_device(&mut self, n: usize, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let mut ids = self.prefs.ids.clone();
+        let key = &self.devices[n].0;
+        if ids.contains(key) {
+            ids.retain(|v| v != key)
+        } else {
+            ids.push(key.clone())
+        }
+        self.devices_changed(ids, w, cx)
+    }
+    fn devices_changed(
+        &mut self,
+        ids: Vec<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.recording {
+            self.prefs.ids = ids;
+            return self.persist(cx);
+        }
+        let id = self.id.clone().unwrap();
+        self.busy = Some(tr("Switching…", "Przełączanie…"));
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                crate::switch_audio(State(&b), id, ids.clone()).await?;
+                Ok(ids)
+            },
+            |v, r, _, cx| {
+                v.busy = None;
+                if let Ok(ids) = r {
+                    v.prefs.ids = ids;
+                    v.last_signal = [v.ms(); 2];
+                    if let Err(e) = v.persist(cx) {
+                        v.message = e;
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+    fn learn(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for i in 0..self.suggestions.len() {
+            let value = &self.suggestions[i];
+            let auto = if value["kind"] == "language" {
+                self.prefs.learn_languages
+            } else {
+                self.prefs.learn_words
+            };
+            if auto && value["confident"] == true && value["count"].as_u64().unwrap_or(0) >= 2 {
+                changed |= self.adopt(i, w, cx);
+            }
+        }
+        if changed && let Err(e) = self.apply(cx) {
+            self.message = e
+        }
+    }
+    fn adopt(&self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.suggestions.get(i) else {
+            return false;
+        };
+        let key = if item["kind"] == "language" {
+            "languages"
+        } else {
+            "words"
+        };
+        let mut list = entries(&self.get(key, cx));
+        let Some(term) = item["value"].as_str() else {
+            return false;
+        };
+        if list.iter().any(|s| s.eq_ignore_ascii_case(term)) {
+            return false;
+        }
+        list.push(term.into());
+        self.set(key, list.join(", "), w, cx);
+        true
+    }
+    fn apply(&mut self, cx: &App) -> Result<()> {
+        self.persist(cx)?;
+        if self.recording {
+            let config = self.config(cx);
+            crate::vocabulary(
+                State(&self.backend),
+                self.id.clone().unwrap(),
+                config.languages,
+                config.keywords,
+                config.polish_context,
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn save_topics(&mut self, cx: &App) -> Result<()> {
+        if let Some(error) = &self.topic_error {
+            return Err(error.clone());
+        }
+        self.topics.goal = self.get("goal", cx);
+        if let Some(id) = self.id.clone() {
+            crate::save_topics(State(&self.backend), id, self.topics.clone())?;
+        }
+        Ok(())
+    }
+    fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id.clone() else { return };
+        let text = self.transcript.clone();
+        let (tx, rx) = mpsc::channel();
+        self.progress = Some(rx);
+        self.busy = Some(tr("Checking…", "Sprawdzanie…"));
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let data = crate::quality_check(State(&b), id.clone(), text, action, tx).await?;
+                let saved = crate::open_meeting(State(&b), id)?;
+                Ok((data, saved.document.transcript))
+            },
+            |v, r, _, cx| {
+                v.busy = None;
+                v.progress = None;
+                if let Ok((data, text)) = r {
+                    v.message = data["warning"].as_str().unwrap_or_default().into();
+                    v.review = data;
+                    v.editing = None;
+                    v.speaker_target = None;
+                    v.captions(text, cx);
+                }
+            },
+        );
+    }
+    pub(super) fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if self.probe.take().is_some() {
+            let _ = crate::teams_test(State(&self.backend), "stop".into(), String::new());
+        }
+        self.hover = false;
+        self.page = page;
+        if page == Page::Review && !self.recording && self.id.is_some() && self.busy.is_none() {
+            self.review(Edit::Inspect, w, cx);
+        }
+        if page == Page::Costs {
+            self.task(
+                w,
+                cx,
+                |b| async move { crate::spending(State(&b)) },
+                |v, r, _, _| {
+                    if let Ok(rows) = r {
+                        v.spending = rows
+                    }
+                },
+            );
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn click(&mut self, action: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let (key, arg) = action.split_once('/').unwrap_or((action, ""));
+        self.message.clear();
+        if let Err(e) = self.command(key, arg, w, cx) {
+            self.message = e
+        }
+        cx.notify();
+    }
+    fn command(
+        &mut self,
+        key: &str,
+        arg: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let idle = !self.recording && self.busy.is_none() && self.processing.is_none();
+        let index = arg.parse::<usize>().unwrap_or_default();
+        let id = self.id.clone().unwrap_or_default();
+        match key {
+            "sidebar" => self.sidebar = !self.sidebar,
+            "audio" => self.navigate(Page::Audio, w, cx),
+            "follow" => self.list.set_follow_mode(FollowMode::Tail),
+            "dismiss" => {}
+            "refresh" => self.refresh(w, cx),
+            "folder" => crate::show_files(State(&self.backend), self.id.clone())?,
+            "new" if idle => {
+                self.navigate(Page::Setup, w, cx);
+                self.clear(w, cx);
+                self.sidebar = false;
+            }
+            "open" if idle => {
+                self.navigate(Page::Setup, w, cx);
+                self.open(arg.into(), w, cx);
+            }
+            "rename" if idle => {
+                crate::rename_meeting(State(&self.backend), id, self.get("title", cx))?;
+                self.refresh(w, cx);
+            }
+            "start" if idle => {
+                self.navigate(Page::Setup, w, cx);
+                self.start(w, cx)?;
+            }
+            "pause" if self.recording && self.busy.is_none() => {
+                self.paused = !self.paused;
+                crate::pause(State(&self.backend), self.paused);
+                self.log(if self.paused { "pause" } else { "continue" });
+            }
+            "stop" => self.stop(w, cx),
+            "device" if self.busy.is_none() => self.toggle_device(index, w, cx)?,
+            "defaults" if self.busy.is_none() => {
+                self.devices_changed(vec!["default-mic".into(), "default-output".into()], w, cx)?
+            }
+            "lang" => {
+                self.set("languages", arg, w, cx);
+                self.apply(cx)?;
+            }
+            "speech" if idle => {
+                self.set("speech", arg, w, cx);
+                self.persist(cx)?;
+            }
+            "add" => {
+                self.adopt(index, w, cx);
+                self.apply(cx)?;
+            }
+            "save" => {
+                self.apply(cx)?;
+                self.message = tr("Saved", "Zapisano").into();
+            }
+            "profile" if idle => {
+                self.persist(cx)?;
+                self.prefs.account = arg.into();
+                self.models.clear();
+                self.set("key", "", w, cx);
+                self.set(
+                    "words",
+                    self.prefs.glossary.get(arg).cloned().unwrap_or_default(),
+                    w,
+                    cx,
+                );
+                self.persist(cx)?;
+            }
+            "provider" => {
+                self.provider = arg.into();
+                self.set("key", "", w, cx);
+                self.models.clear();
+            }
+            "key" | "forget" if idle => {
+                if key == "key" {
+                    crate::credentials::save_key(
+                        self.provider.clone(),
+                        self.prefs.account.clone(),
+                        self.get("key", cx),
+                    )?
+                } else {
+                    crate::credentials::forget_key(
+                        self.provider.clone(),
+                        self.prefs.account.clone(),
+                    )?
+                }
+                self.set("key", "", w, cx);
+                self.refresh(w, cx);
+            }
+            "models" if self.busy.is_none() => {
+                let (p, a) = (self.provider.clone(), self.prefs.account.clone());
+                self.busy = Some(tr("Loading…", "Wczytywanie…"));
+                let service = p.clone();
+                self.task(
+                    w,
+                    cx,
+                    |_| crate::notes::list_models(service, a),
+                    move |v, r, _, _| {
+                        v.busy = None;
+                        if v.provider == p
+                            && let Ok(models) = r
+                        {
+                            v.prices =
+                                crate::catalog::model_prices(models.keys().cloned().collect());
+                            v.models = models;
+                        }
+                    },
+                );
+            }
+            "choose" if idle => {
+                if let Some((model, kind)) = self.models.iter().nth(index) {
+                    if *kind == "speech" {
+                        self.set("speech", model, w, cx);
+                    } else {
+                        for k in [
+                            "ask_model",
+                            "hint_model",
+                            "summary_model",
+                            "final_model",
+                            "memory_model",
+                        ] {
+                            self.set(k, model, w, cx)
+                        }
+                    }
+                    self.persist(cx)?;
+                }
+            }
+            "toggle" => {
+                let flag = match arg {
+                    "theme" => &mut self.prefs.light,
+                    "ui" => &mut self.prefs.polish,
+                    "teams" => &mut self.prefs.teams,
+                    "voices" => &mut self.prefs.voices,
+                    "adaptive" => &mut self.prefs.adaptive,
+                    "polish" => &mut self.prefs.polish_context,
+                    "learn_words" => &mut self.prefs.learn_words,
+                    "learn_languages" => &mut self.prefs.learn_languages,
+                    "auto" => &mut self.prefs.automatic,
+                    "listen" => &mut self.prefs.listen,
+                    "auto_notes" => &mut self.prefs.auto_notes,
+                    "final" => &mut self.prefs.final_notes,
+                    _ => return Ok(()),
+                };
+                *flag = !*flag;
+                if arg == "theme" {
+                    Theme::change(
+                        if self.prefs.light {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        },
+                        Some(w),
+                        cx,
+                    );
+                }
+                if arg == "ui" {
+                    crate::i18n::set_ui_language(if self.prefs.polish { "pl" } else { "en" });
+                }
+                self.apply(cx)?;
+            }
+            "teams" if idle => {
+                let start = self.probe.is_none();
+                let result = crate::teams_test(
+                    State(&self.backend),
+                    if start { "start" } else { "stop" }.into(),
+                    self.get("phrase", cx),
+                )?;
+                self.probe = start.then_some(result);
+            }
+            "topic" => {
+                let title = self.get("topic", cx);
+                if !title.trim().is_empty() {
+                    self.topics.topics.push(store::Topic {
+                        title,
+                        status: store::TopicStatus::Open,
+                        detail: String::new(),
+                        quote: String::new(),
+                        fields: Default::default(),
+                    });
+                    self.set("topic", "", w, cx);
+                }
+                self.save_topics(cx)?;
+            }
+            "cycle" => {
+                use store::TopicStatus::*;
+                if let Some(item) = self.topics.topics.get_mut(index) {
+                    item.status = match item.status {
+                        Open => Covered,
+                        Covered => Deferred,
+                        Deferred => Open,
+                    };
+                    self.save_topics(cx)?;
+                }
+            }
+            "edit" => {
+                let Some(line) = self.lines.get(index) else {
+                    return Ok(());
+                };
+                let (_, speaker, text) = split_line(line);
+                self.set("speaker", speaker, w, cx);
+                self.set("edit", text, w, cx);
+                self.editing = Some(index);
+                self.speaker_target = Some((index, line.clone()));
+                self.page = Page::Review;
+            }
+            "speaker" | "channel" if self.busy.is_none() => {
+                let name = self.get("speaker", cx);
+                if key == "channel" && !self.recording {
+                    self.review(Edit::Channel { name }, w, cx);
+                } else {
+                    let (n, expected) = if key == "channel" {
+                        (0, String::new())
+                    } else {
+                        self.speaker_target
+                            .clone()
+                            .ok_or(tr("Select a turn", "Wybierz wypowiedź"))?
+                    };
+                    let result = crate::correct_speaker(
+                        State(&self.backend),
+                        id,
+                        n,
+                        expected,
+                        name,
+                        self.recording,
+                        Some(key == "channel"),
+                    )?;
+                    if let Some(updated) = result {
+                        self.captions(updated, cx);
+                        self.review(Edit::Inspect, w, cx)
+                    }
+                    self.editing = None;
+                }
+            }
+            "row" if idle => {
+                let data = &self.review["rows"][index];
+                self.speaker_target = data["line_index"]
+                    .as_u64()
+                    .filter(|_| data["source"] == 1)
+                    .and_then(|n| self.lines.get(n as usize).map(|s| (n as usize, s.clone())));
+                self.set("edit", data["text"].as_str().unwrap_or_default(), w, cx);
+                self.set(
+                    "speaker",
+                    data["speaker"].as_str().unwrap_or_default(),
+                    w,
+                    cx,
+                );
+                self.editing = Some(index);
+            }
+            "text" | "repair" | "repair-all" | "undo" | "insert" if idle => {
+                let turn = self
+                    .editing
+                    .and_then(|n| self.review["rows"][n]["id"].as_u64())
+                    .map(|n| n as usize);
+                let edit = match key {
+                    "text" => Edit::Edit {
+                        id: turn.ok_or(tr("Select a turn", "Wybierz wypowiedź"))?,
+                        text: self.get("edit", cx),
+                    },
+                    "insert" => Edit::Insert {
+                        start: self
+                            .get("stamp", cx)
+                            .parse::<u64>()
+                            .map_err(|_| tr("Enter seconds.", "Podaj czas w sekundach."))?
+                            .saturating_mul(1000),
+                        name: self.get("speaker", cx),
+                        text: self.get("edit", cx),
+                    },
+                    "undo" => Edit::Undo,
+                    _ => Edit::Repair {
+                        settings: self.config(cx),
+                        latest: false,
+                        id: if key == "repair-all" {
+                            None
+                        } else {
+                            Some(turn.ok_or(tr("Select a turn", "Wybierz wypowiedź"))?)
+                        },
+                    },
+                };
+                self.review(edit, w, cx);
+            }
+            "reply" => {
+                self.reply = arg.parse().ok();
+            }
+            "include-q" | "include-a" => {
+                let Some(q) = self.questions.get_mut(index) else {
+                    return Ok(());
+                };
+                let (part, flag) = if key == "include-q" {
+                    (store::NotePart::Question, &mut q.question_in_note)
+                } else {
+                    (store::NotePart::Answer, &mut q.in_note)
+                };
+                crate::set_note_selection(State(&self.backend), id, index, part, !*flag)?;
+                *flag = !*flag;
+            }
+            "ask" | "hint" | "summary" | "final" | "memory" => {
+                self.request(
+                    match key {
+                        "ask" => "ask",
+                        "hint" => "hint",
+                        "summary" => "summary",
+                        "memory" => "memory",
+                        _ => "final",
+                    },
+                    w,
+                    cx,
+                )?;
+            }
+            "pin" | "hide" | "why" => {
+                if let Some(h) = self.hints.get_mut(index) {
+                    match key {
+                        "pin" => {
+                            h.pinned = !h.pinned;
+                            h.hidden = false;
+                        }
+                        "why" => h.details = !h.details,
+                        _ => h.hidden = !h.hidden,
+                    }
+                }
+            }
+            "check" if self.busy.is_none() => self.task(
+                w,
+                cx,
+                |_| async { Ok(crate::updates::check_update().await) },
+                |v, r, _, _| {
+                    if let Ok(info) = r {
+                        v.update = info
+                    }
+                },
+            ),
+            "releases" => crate::updates::open_releases()?,
+            "install" if idle => {
+                let version = self.update["available"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.persist(cx)?;
+                self.busy = Some(tr("Updating…", "Aktualizacja…"));
+                self.task(
+                    w,
+                    cx,
+                    |b| async move { crate::updates::install_update(State(&b), version).await },
+                    |v, r, _, _| {
+                        v.busy = None;
+                        if r.is_ok() {
+                            v.update = Value::Null;
+                            v.message = tr(
+                                "Update installed. Restart Minuta.",
+                                "Aktualizacja gotowa. Uruchom Minutę ponownie.",
+                            )
+                            .into();
+                        }
+                    },
+                );
+            }
+            "prices" if idle => {
+                self.task(
+                    w,
+                    cx,
+                    |b| async move { crate::catalog::refresh_prices(State(&b), true).await },
+                    |v, r, _, _| {
+                        v.message = match r {
+                            Ok(Some(true)) => tr("Prices updated", "Cennik odświeżony"),
+                            _ => tr("Price update unavailable", "Nie udało się odświeżyć cen"),
+                        }
+                        .into();
+                    },
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
