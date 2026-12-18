@@ -1130,3 +1130,27 @@ fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
         assert_ne!(w.find("Analysis").disabled(), Some(true));
     });
 }
+
+#[gpui_kit::test]
+fn speaker_settings_explain_the_recording_lock(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        for (recording, paused) in [(true, false), (true, true), (false, false)] {
+            entity.update(cx, |v, cx| {
+                v.ui.show(Page::Models);
+                v.accounts["voices"] = serde_json::json!(true);
+                v.recording = recording;
+                v.paused = paused;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find_all("speaker-settings-locked").len(),
+                usize::from(recording)
+            );
+            for id in ["Teams", "Toggle(Voices)", "Pair"] {
+                assert_eq!(w.find(id).disabled() == Some(true), recording);
+            }
+        }
+    });
+}

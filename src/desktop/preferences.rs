@@ -392,11 +392,40 @@ impl Desktop {
         if speech.starts_with("gpt-") || speech == "whisper" {
             d = d.child(self.toggle(Flag::Adaptive, t("Detect quiet speech"), p.adaptive, cx));
         }
-        d=d.child(self.toggle(Flag::Teams,t("Speaker names from the Teams transcript"),p.teams,cx))
-       .child(self.small(t("Open the transcript in Teams to match names to speech.")))
-       .child(self.check(A::Toggle(Flag::Voices),t("Local speaker detection · pyannote").into(),p.voices&&self.accounts["voices"]==true,!self.recording&&self.accounts["voices"]==true,cx))
-       .child(self.small(t(if self.accounts["voices"]==true{"Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."}else{"Run pyannote.ps1 to install speaker detection, then restart Minuta."})))
-       .child(self.check(A::Pair,t("One-on-one").into(),self.ui.pair,self.idle(),cx));
+        if self.recording {
+            let reason = t(
+                "Speaker settings are locked while recording or paused. Stop recording to change them.",
+            );
+            d = d.child(
+                div()
+                    .id("speaker-settings-locked")
+                    .test_support()
+                    .aria_label(reason)
+                    .text_xs()
+                    .line_height(px(18.))
+                    .rounded_md()
+                    .bg(c.secondary)
+                    .p_2()
+                    .child(reason),
+            );
+        }
+        let installed = self.accounts["voices"] == true;
+        d = d
+            .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
+            .child(self.small(t("Open the transcript in Teams to match names to speech.")))
+            .child(self.check(
+                A::Toggle(Flag::Voices),
+                t("Local speaker detection · pyannote").into(),
+                p.voices && installed,
+                !self.recording && installed,
+                cx,
+            ))
+            .child(self.small(t(if installed {
+                "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."
+            } else {
+                "Run pyannote.ps1 to install speaker detection, then restart Minuta."
+            })))
+            .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));
         }
