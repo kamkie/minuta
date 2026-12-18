@@ -238,7 +238,14 @@ impl Desktop {
                         .child(self.button("picker/", t("Back"), false, cx))
                         .child(self.button("models", t("Refresh"), false, cx)),
                 )
-                .child(self.field("model_search", t("Search or enter a model ID")));
+                .child(self.field(
+                    "model_search",
+                    t(if self.ui.picker == "browse" {
+                        "Search provider models"
+                    } else {
+                        "Search or enter a model ID"
+                    }),
+                ));
             let mut services = row().flex_wrap().gap(px(3.)).child(self.button(
                 "provider/all",
                 t("All"),
@@ -246,12 +253,17 @@ impl Desktop {
                 cx,
             ));
             for (key, label) in PROVIDERS {
+                if !self.configured_services().any(|k| k == key) {
+                    continue;
+                }
                 services = services.child(
                     self.button(format!("provider/{key}"), label, key == self.provider, cx)
                         .px(px(5.)),
                 );
             }
-            d = d.child(services);
+            if self.configured_services().count() > 1 {
+                d = d.child(services);
+            }
             if self.ui.picker == "browse" {
                 let mut tabs = row().flex_wrap();
                 for (key, label) in [
@@ -274,38 +286,29 @@ impl Desktop {
                 d = d.child(self.small(self.ui.catalog_error.clone()));
             }
             let raw = self.get("model_search", cx);
-            let query = norm(&raw);
-            if self.ui.picker != "browse" {
-                let selected = self.get(&self.ui.picker, cx);
-                if !selected.is_empty() && norm(&selected).contains(&query) {
-                    d = d.child(self.button("picker/", format!("✓ {selected}"), false, cx));
-                }
-            }
-            if self.ui.picker != "browse"
-                && !raw.trim().is_empty()
-                && !self.models.contains_key(raw.trim())
-            {
-                d = d.child(self.button(
-                    "custom-model",
-                    format!("{}{}", t("Use custom ID · "), raw.trim()),
-                    false,
-                    cx,
-                ));
-            }
-            for (n, (id, kind)) in self.models.iter().enumerate() {
-                if (self.provider != "all" && crate::notes::provider(id) != self.provider)
-                    || (self.ui.filter != "all" && self.ui.filter != *kind)
-                    || !norm(id).contains(&query)
-                {
-                    continue;
-                }
-                let choose = if *kind == "speech" {
-                    !self.recording
+            let browse = self.ui.picker == "browse";
+            let mut last = None;
+            let choices = self.model_choices(cx);
+            let empty = choices.is_empty();
+            for (id, kind, group) in choices {
+                let name = if group < 2 {
+                    t("Selected and recommended")
                 } else {
-                    self.ui.picker != "browse" && *kind == "analysis"
+                    brand(id)
+                };
+                if last != Some(name) {
+                    d = d.child(self.small(name));
+                    last = Some(name);
+                }
+                let choose = if browse {
+                    kind == "speech" && !self.recording && !self.working()
+                } else {
+                    kind == "analysis"
                 };
                 let cost = &self.prices["text"][id];
-                let subtitle = if !cost.is_null() {
+                let subtitle = if let Some(rate) = self.prices["audio"][id]["rate"].as_f64() {
+                    format!("{} · {rate} USD/min", brand(id))
+                } else if !cost.is_null() {
                     format!(
                         "{} · {} / {} USD · 1M",
                         brand(id),
@@ -316,17 +319,48 @@ impl Desktop {
                     format!("{} · {kind}", brand(id))
                 };
                 d = d.child(
-                    self.control(format!("choose/{n}"), id.clone(), false, choose, cx)
-                        .h(px(54.))
-                        .flex_col()
-                        .items_start()
-                        .gap(px(3.))
-                        .child(div().w_full().truncate().child(id.clone()))
-                        .child(self.small(subtitle)),
+                    self.control(
+                        format!("choose/{id}"),
+                        id.to_owned(),
+                        group == 0,
+                        choose,
+                        cx,
+                    )
+                    .h(px(54.))
+                    .flex_col()
+                    .items_start()
+                    .gap(px(3.))
+                    .child(div().w_full().truncate().child(if group == 0 {
+                        format!("✓ {id}")
+                    } else {
+                        id.to_owned()
+                    }))
+                    .child(self.small(subtitle)),
                 );
             }
-            if self.models.is_empty() {
+            if self.prefs.account.is_empty() {
                 d = d.child(self.small(t("Choose an API account.")));
+            } else if !browse && raw.trim().eq_ignore_ascii_case("whisper") {
+                d = d.child(self.small(t("Whisper is for transcription only.")));
+            } else if !browse
+                && settings::custom_id(raw.trim())
+                && !self.models.contains_key(raw.trim())
+            {
+                d = d.child(self.button(
+                    "custom-model",
+                    format!("{}{}", t("Use custom ID · "), raw.trim()),
+                    false,
+                    cx,
+                ));
+            } else if empty && self.ui.loading.is_none() {
+                d = d.child(self.small(t(if browse {
+                    "No matching provider models."
+                } else {
+                    "No matching models. Enter a custom model ID."
+                })));
+            }
+            if !self.prefs.account.is_empty() && self.configured_services().next().is_none() {
+                d = d.child(self.button("panel/keys", t("Set API key"), false, cx));
             }
             return d;
         }
@@ -847,20 +881,46 @@ impl Desktop {
             .gap(px(10.))
             .overflow_y_scroll()
             .flex_1();
-        if self.processing == Some("ask") {
+        let pending = self
+            .ui
+            .active_question
+            .as_ref()
+            .or(self.ui.queued_question.as_ref());
+        if let Some(q) = pending {
+            answers = answers.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(q.text.clone()),
+            );
             answers = answers.child(TextView::markdown(
                 "pending",
-                if self.output.is_empty() {
+                if self.processing != Some("ask") || self.output.is_empty() {
                     t("Preparing an answer…").to_string()
                 } else {
                     self.output.clone()
                 },
             ));
         }
-        if self.ui.ask_retry.is_some() {
-            answers = answers.child(self.button("retry", t("Retry"), false, cx));
+        for (i, q) in self.ui.failed_questions.iter().enumerate().rev() {
+            if self
+                .questions
+                .iter()
+                .any(|saved| saved.request_id == q.request_id)
+            {
+                continue;
+            }
+            answers = answers.child(div().child(q.text.clone())).child(
+                self.control(
+                    format!("retry-failed/{i}"),
+                    t("Retry"),
+                    false,
+                    self.can_ask(),
+                    cx,
+                )
+                .child(t("Retry")),
+            );
         }
-        if self.questions.is_empty() && self.processing.is_none() {
+        if self.questions.is_empty() && pending.is_none() && self.ui.failed_questions.is_empty() {
             answers = answers.child(self.small(t(if self.recording {
                 "What would you like to ask? You can also paste a screenshot."
             } else {
@@ -868,6 +928,9 @@ impl Desktop {
             })));
         }
         for (i, q) in self.questions.iter().enumerate().rev() {
+            if pending.is_some_and(|p| p.request_id == q.request_id) {
+                continue;
+            }
             let mut card = column()
                 .flex_shrink_0()
                 .gap(px(6.))
@@ -883,7 +946,13 @@ impl Desktop {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(q.question.clone()),
                 )
-                .child(self.small(format!("{}  {}", q.model, if q.image { "▧" } else { "" })))
+                .child(self.small(format!(
+                    "{} · {} · {} {}",
+                    q.at,
+                    t(if q.after { "After the meeting" } else { "Live" }),
+                    q.model,
+                    if q.image { t("With image") } else { "" }
+                )))
                 .child(
                     row().flex_wrap().child(
                         self.button(
@@ -926,12 +995,22 @@ impl Desktop {
                     );
             }
             if q.answer.is_none() && self.prefs.analysis {
-                card = card.child(self.button(
-                    format!("retry/{i}"),
-                    t(if q.image { "Retry with image" } else { "Retry" }),
-                    false,
-                    cx,
-                ));
+                let failed = self
+                    .ui
+                    .failed_questions
+                    .iter()
+                    .position(|f| f.request_id == q.request_id);
+                let label = t(if q.image && failed.is_none() {
+                    "Retry with image"
+                } else {
+                    "Retry"
+                });
+                let action =
+                    failed.map_or_else(|| format!("retry/{i}"), |n| format!("retry-failed/{n}"));
+                card = card.child(self.small(t("No saved answer."))).child(
+                    self.control(action, label, false, self.can_ask(), cx)
+                        .child(label),
+                );
             }
             answers = answers.child(card);
         }
@@ -1025,7 +1104,7 @@ impl Desktop {
                 ))
                 .child(div().flex_1())
                 .child(
-                    self.control("ask", t("Ask"), false, self.processing.is_none(), cx)
+                    self.control("ask", t("Ask"), false, self.can_ask(), cx)
                         .bg(rgb(self.primary()))
                         .text_color(rgb(self.ink()))
                         .child(t("Ask")),
@@ -1267,10 +1346,12 @@ impl Desktop {
                 cx,
             ));
         }
+        let idle = !self.working();
+        let repair = self.review["issues"].as_u64().unwrap_or_default() > 0;
         d=d.child(filters).child(row().gap(px(8.)).flex_wrap()
-        .child(self.button("repair-all",t("Fix automatically"),true,cx))
-        .when(self.review["undo"]==true,|d|d.child(self.button("undo",t("Undo change"),false,cx)))
-        .child(self.button("final",t("Regenerate notes"),false,cx)))
+        .child(self.control("repair-all",t("Fix automatically"),true,idle&&repair,cx).child(t("Fix automatically")))
+        .child(self.control("undo",t("Undo change"),false,idle && self.review["undo"]==true,cx).child(t("Undo change")))
+        .child(self.control("final",t("Regenerate notes"),false,idle && self.prefs.analysis && !self.transcript.trim().is_empty(),cx).child(t("Regenerate notes"))))
         .child(self.small(t("Audio repair sends selected clips to OpenAI gpt-transcribe. Text and speaker edits leave existing notes unchanged.")));
         let compare = &self.ui.comparison;
         d = d.child(

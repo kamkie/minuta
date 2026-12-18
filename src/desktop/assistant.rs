@@ -250,8 +250,15 @@ impl Desktop {
             self.ui.priority.clear();
         }
     }
-    fn question_state(&self, cx: &App) -> workspace::QueuedQuestion {
+    pub(super) fn can_ask(&self) -> bool {
+        self.processing != Some("ask")
+            && self.ui.queued_question.is_none()
+            && self.busy.is_none()
+            && !self.ui.finishing
+    }
+    pub(super) fn question_state(&self, cx: &App) -> workspace::QueuedQuestion {
         workspace::QueuedQuestion {
+            request_id: None,
             text: self.get("question", cx),
             image: self.ui.image.clone(),
             reply: self.reply,
@@ -313,16 +320,11 @@ impl Desktop {
         if let Some(key) = self.ui.queued.take()
             && (self.recording || key == "ask")
         {
-            if key == "ask" && self.ui.queued_question.take() != Some(self.question_state(cx)) {
-                self.message = tr(
-                    "Question changed. Send it again.",
-                    "Pytanie zmieniono. Wyślij je ponownie.",
-                )
-                .into();
-                cx.notify();
-                return;
-            }
-            if let Err(e) = self.request(key, w, cx) {
+            let queued = self.ui.queued_question.take();
+            if let Err(e) = self.request_with(key, queued.clone(), w, cx) {
+                if let Some(q) = queued {
+                    self.ui.failed_questions.push(q);
+                }
                 self.message = e;
                 cx.notify();
             }
@@ -454,6 +456,15 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.request_with(mode, None, w, cx)
+    }
+    pub(super) fn request_with(
+        &mut self,
+        mode: &'static str,
+        retry: Option<workspace::QueuedQuestion>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if !self.prefs.analysis {
             return Err(t(
                 "Analysis is off. Enable it in Models and account to ask questions via the API.",
@@ -470,15 +481,24 @@ impl Desktop {
             self.ui.hint_requested = false;
             return Err(t("Wait for the first complete turn.").into());
         }
+        let id = self
+            .id
+            .clone()
+            .ok_or(tr("Open a meeting.", "Otwórz spotkanie."))?;
+        let mut submitted = None;
         if mode == "ask" {
-            if self.processing == Some("ask") {
+            if !self.can_ask() {
                 return Ok(());
             }
-            let text = self.get("question", cx);
-            if text.trim().is_empty() {
+            if let Some(e) = &self.ui.questions_error {
+                return Err(e.clone());
+            }
+            let fresh = retry.is_none();
+            let mut draft = retry.unwrap_or_else(|| self.question_state(cx));
+            if draft.text.trim().is_empty() {
                 return Err(t("Enter a question.").into());
             }
-            if self.transcript.is_empty() && self.ui.image.is_none() {
+            if self.transcript.is_empty() && draft.image.is_none() {
                 if self.recording {
                     return Err(t("Wait for the first complete turn or add an image.").into());
                 }
@@ -486,35 +506,47 @@ impl Desktop {
                     return Err(t("No meeting content. Add an image to your question.").into());
                 }
             }
-            if self.ui.ask_retry.as_ref().is_some_and(|q| q != &text) {
-                self.ui.request_id = None;
-                self.ui.ask_retry = None;
+            if draft.account.is_empty()
+                || draft.model.is_empty()
+                || self.prefs.account != draft.account
+                || self.get("ask_model", cx) != draft.model
+            {
+                return Err(t("Choose an account and a model for questions.").into());
             }
+            draft.request_id.get_or_insert_with(|| {
+                format!(
+                    "{}-{}",
+                    id,
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                )
+            });
+            self.ui
+                .failed_questions
+                .retain(|q| q.request_id != draft.request_id);
+            if fresh {
+                self.set("question", "", w, cx);
+                self.ui.image = None;
+                self.reply = None;
+            }
+            submitted = Some(draft);
         }
         if self.processing.is_some() || self.busy.is_some() {
             if mode == "ask" {
-                self.ui.queued_question = Some(self.question_state(cx));
+                self.ui.queued_question = submitted;
             }
             if self.processing != Some(mode) && (mode == "ask" || self.ui.queued != Some("ask")) {
                 self.ui.queued = Some(mode);
             }
             return Ok(());
         }
-        let id = self
-            .id
-            .clone()
-            .ok_or(tr("Open a meeting.", "Otwórz spotkanie."))?;
-        let question = if mode == "ask" {
-            self.get("question", cx)
-        } else {
-            String::new()
-        };
-        let sent_image = (mode == "ask").then(|| self.ui.image.clone()).flatten();
-        let image = if mode == "ask" {
-            self.ui.image.as_ref().map(|img| STANDARD.encode(img))
-        } else {
-            None
-        };
+        let question = submitted
+            .as_ref()
+            .map(|q| q.text.clone())
+            .unwrap_or_default();
+        let image = submitted
+            .as_ref()
+            .and_then(|q| q.image.as_ref())
+            .map(|img| STANDARD.encode(img));
         if matches!(mode, "memory" | "hint") {
             self.save_topics(cx)?;
         }
@@ -746,19 +778,8 @@ impl Desktop {
         };
         let model = self.get(&format!("{mode}_model"), cx);
         let request = crate::Request {
-            request_id: (mode == "ask").then(|| {
-                self.ui
-                    .request_id
-                    .get_or_insert_with(|| {
-                        format!(
-                            "{}-{}",
-                            id,
-                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                        )
-                    })
-                    .clone()
-            }),
-            glossary: self.config(cx).keywords,
+            request_id: submitted.as_ref().and_then(|q| q.request_id.clone()),
+            glossary: actions::entries(&self.get("words", cx)),
             account: self.prefs.account.clone(),
             model: model.clone(),
             mode: mode.into(),
@@ -770,9 +791,10 @@ impl Desktop {
             previous: self.summary.clone(),
             question: question.clone(),
             extra,
-            reply_to: self.reply,
+            reply_to: submitted.as_ref().and_then(|q| q.reply),
             after: !self.recording,
         };
+        self.ui.active_question = submitted;
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
         let tx = crate::ReplyStream::new(tx);
@@ -846,22 +868,19 @@ impl Desktop {
                     }
                     v.ui.failed.push(mode);
                     if mode == "ask" {
-                        v.ui.ask_retry = Some(question);
+                        if let Some(q) = v.ui.active_question.take() {
+                            v.ui.failed_questions.push(q);
+                        }
+                        if v.busy.is_none() {
+                            v.reload(w, cx);
+                        }
                     }
                     return;
                 };
                 v.ui.failed.retain(|name| *name != mode);
                 match mode {
                     "ask" => {
-                        if v.get("question", cx) == question {
-                            v.set("question", "", w, cx);
-                        }
-                        if v.ui.image == sent_image {
-                            v.ui.image = None;
-                        }
-                        v.ui.request_id = None;
-                        v.ui.ask_retry = None;
-                        v.reply = None;
+                        v.ui.active_question = None;
                         if v.busy.is_none() {
                             v.reload(w, cx);
                         }

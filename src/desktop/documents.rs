@@ -205,7 +205,10 @@ impl Comparison {
         let mut used = HashSet::new();
         let mut previous: HashMap<usize, (usize, i64, u64)> = HashMap::new();
         for (row, start, words, hits) in aligned {
-            let keys = words.into_iter().filter(|s| s.len() > 1).collect::<Words>();
+            let keys = words
+                .into_iter()
+                .filter(|s| s.chars().count() > 1)
+                .collect::<Words>();
             if keys.len() < 3 {
                 continue;
             }
@@ -249,25 +252,34 @@ impl Comparison {
                     && start - at >= 12000
                     && *a >= prev + 8
                 {
-                    let text = turn
+                    let mut word = false;
+                    let starts = turn
                         .2
-                        .split_whitespace()
-                        .skip(prev)
-                        .take(*a - prev)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !text.is_empty()
-                        && !rows.iter().any(|r| {
-                            r["text"]
-                                .as_str()
-                                .is_some_and(|s| norm(s).contains(&norm(&text)))
+                        .char_indices()
+                        .filter_map(|(i, c)| {
+                            let first = !word && c.is_alphanumeric();
+                            word = c.is_alphanumeric();
+                            first.then_some(i)
                         })
-                    {
-                        self.gaps.push((
-                            last.min(start.saturating_sub(1000) as u64),
-                            turn.1.clone(),
-                            text,
-                        ));
+                        .collect::<Vec<_>>();
+                    if let Some(&to) = starts.get(*a) {
+                        let text = turn.2[starts[prev]..to].trim();
+                        if !text.is_empty()
+                            && !rows.iter().any(|r| {
+                                r["start"]
+                                    .as_i64()
+                                    .is_some_and(|t| (at..start).contains(&t))
+                                    && r["text"]
+                                        .as_str()
+                                        .is_some_and(|s| norm(s).contains(&norm(text)))
+                            })
+                        {
+                            self.gaps.push((
+                                last.min(start.saturating_sub(1000) as u64),
+                                turn.1.clone(),
+                                text.to_owned(),
+                            ));
+                        }
                     }
                 }
             }
@@ -298,6 +310,8 @@ impl Comparison {
         for (_, name, _) in &mut self.gaps {
             if local.contains(name) {
                 *name = "Ja".into();
+            } else if name.is_empty() {
+                *name = "Rozmówcy".into();
             }
         }
         self.gaps.sort_by_key(|t| t.0);
@@ -387,6 +401,24 @@ impl Desktop {
 mod tests {
     use super::{excerpts, jpeg, parse_docx, parse_text};
     use std::io::{Cursor, Write};
+    #[test]
+    fn missing_words_use_the_anchored_interval_and_original_punctuation() {
+        let middle = "czy mamy już gotowy plan B-12 na dziś?";
+        let mut c = super::Comparison {
+            source: vec![(
+                0,
+                "Ada".into(),
+                format!("raz dwa trzy {middle} koniec tej rozmowy"),
+            )],
+            ..Default::default()
+        };
+        c.align(&serde_json::json!({"rows":[
+            {"id":1,"start":0,"end":5000,"text":"raz dwa trzy"},
+            {"id":2,"start":20000,"end":23000,"text":"koniec tej rozmowy"},
+            {"id":3,"start":90000,"end":95000,"text":middle}
+        ]}));
+        assert_eq!(c.gaps, vec![(5000, "Ada".into(), middle.into())]);
+    }
     #[test]
     fn imports_teams_export_formats() {
         let expected = vec![(192000, "Ewa".into(), "Co dalej?".into())];

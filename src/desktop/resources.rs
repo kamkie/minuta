@@ -23,6 +23,22 @@ macro_rules! svg {
 }
 pub(super) fn icon_svg(key: &str) -> &'static str {
     match key {
+        "Could not read hints." => "Nie udało się odczytać podpowiedzi.",
+        "Search provider models" => "Szukaj wśród modeli dostawców",
+        "No matching provider models." => "Brak pasujących modeli dostawcy.",
+        "Selected and recommended" => "Wybrane i polecane",
+        "Wait for the first complete turn." => "Poczekaj na pierwszą pełną wypowiedź.",
+        "Preparing full meeting notes…" => "Przygotowuję pełną notatkę ze spotkania…",
+        "Choose an account and a model for questions." => "Wybierz konto i model dla pytań.",
+        "No saved answer." => "Brak zapisanej odpowiedzi.",
+        "After the meeting" => "Po spotkaniu",
+        "Live" => "Na żywo",
+        "With image" => "Ze zdjęciem",
+        "Set API key" => "Ustaw klucz API",
+        "Whisper is for transcription only." => "Whisper służy wyłącznie do transkrypcji.",
+        "No matching models. Enter a custom model ID." => {
+            "Brak pasujących modeli. Możesz wpisać własny identyfikator."
+        }
         "wave" => svg!(r#"<path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/>"#),
         "folder" => svg!(
             r#"<path d="M2 7V5a1 1 0 011-1h6l3 3h8a2 2 0 012 2v9a2 2 0 01-2 2H4a2 2 0 01-2-2V7zm0 3h20"/>"#

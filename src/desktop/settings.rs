@@ -121,7 +121,124 @@ pub(super) fn language_matches(
         .iter()
         .filter(move |&&(k, a, b)| k.contains(&q) || norm(a).contains(&q) || norm(b).contains(&q))
 }
+pub(super) fn custom_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+        && !id.eq_ignore_ascii_case("whisper")
+}
+
+// Treat numeric version parts as numbers and prefer a stable alias over a dated snapshot.
+fn model_order(id: &str) -> (bool, std::cmp::Reverse<String>) {
+    use std::sync::LazyLock;
+    static SNAPSHOT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"-[0-9]{4}-?[0-9]{2}-?[0-9]{2}$").unwrap());
+    static DIGITS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[0-9]+").unwrap());
+    let sortable = DIGITS.replace_all(id, |n: &regex::Captures| format!("{:0>16}", &n[0]));
+    (
+        SNAPSHOT.is_match(id),
+        std::cmp::Reverse(sortable.into_owned()),
+    )
+}
+
+fn quick_model<'a>(ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    use std::sync::LazyLock;
+    static FAST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(gpt-[0-9.]+-luna|gemini-[0-9.]+-hydrogen|claude-haiku-[0-9-]+)$")
+            .unwrap()
+    });
+    ids.filter_map(|id| {
+        let fast = FAST.is_match(id);
+        (fast
+            || ["-mini", "-flash-lite", "-flash"]
+                .iter()
+                .any(|ending| id.ends_with(ending)))
+        .then_some((!fast, id))
+    })
+    .min_by_key(|(fallback, id)| (*fallback, model_order(id)))
+    .map(|(_, id)| id)
+}
+
 impl Desktop {
+    pub(super) fn configured_services(&self) -> impl Iterator<Item = &'static str> + '_ {
+        PROVIDERS.iter().enumerate().filter_map(|(i, (key, _))| {
+            self.accounts[&self.prefs.account][i]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+                .then_some(*key)
+        })
+    }
+
+    fn recommended(&self, source: &str) -> Option<&str> {
+        quick_model(
+            self.models
+                .iter()
+                .filter(|(id, kind)| **kind == "analysis" && crate::notes::provider(id) == source)
+                .map(|(id, _)| id.as_str()),
+        )
+    }
+
+    pub(super) fn suggest_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.recording || !self.prefs.analysis || self.prefs.account.is_empty() {
+            return;
+        }
+        let preferred = crate::notes::provider(&self.get("speech", cx));
+        let source = self
+            .configured_services()
+            .min_by_key(|key| *key != preferred);
+        if let Some(id) = source.and_then(|key| self.recommended(key)) {
+            for field in MODELS.into_iter().skip(1) {
+                if self.get(field, cx).is_empty() {
+                    self.set(field, id, w, cx);
+                }
+            }
+        }
+        self.update_rates(cx);
+    }
+
+    pub(super) fn model_choices(&self, cx: &App) -> Vec<(&str, &'static str, usize)> {
+        let browse = self.ui.picker == "browse";
+        let selected = self.get(if browse { "speech" } else { &self.ui.picker }, cx);
+        let query = norm(self.get("model_search", cx).trim());
+        let mut rows = Vec::new();
+        for (i, key) in self.configured_services().enumerate() {
+            if self.provider != "all" && self.provider != key {
+                continue;
+            }
+            let recommended = self.recommended(key);
+            for (id, kind) in &self.models {
+                if crate::notes::provider(id) != key
+                    || (self.ui.filter != "all" && self.ui.filter != *kind)
+                    || !norm(&format!("{} {id}", brand(id))).contains(&query)
+                {
+                    continue;
+                }
+                let quick = if browse {
+                    matches!(
+                        id.as_str(),
+                        "gpt-live-transcribe"
+                            | "gpt-transcribe"
+                            | "gemini-transcribe-live-1"
+                            | "gemini-3.5-transcribe-live"
+                    )
+                } else {
+                    recommended == Some(id.as_str())
+                };
+                let group = if *id == selected {
+                    0
+                } else if quick {
+                    1
+                } else {
+                    i + 2
+                };
+                rows.push((id.as_str(), *kind, group));
+            }
+        }
+        rows.sort_by_cached_key(|(id, _, group)| (*group, model_order(id)));
+        rows
+    }
+
     pub(super) fn needs(&self, cx: &App) -> Option<String> {
         let p = &self.prefs;
         let speech = self.get("speech", cx);
@@ -262,6 +379,7 @@ impl Desktop {
     }
     pub(super) fn sync_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.catalog_checked = Some(Instant::now());
+        self.suggest_models(w, cx);
         if self.recording || !(self.prefs.analysis || self.get("speech", cx) != "whisper") {
             return;
         }
@@ -341,19 +459,9 @@ impl Desktop {
                     );
                     v.ui.catalog_error = errors.join(" ");
                     v.update_rates(cx);
-                    if !v.recording
-                        && let Some((id, _)) = v.models.iter().rev().find(|(id, kind)| {
-                            **kind == "analysis"
-                                && ["mini", "flash", "flash-lite", "luna", "hydrogen"]
-                                    .iter()
-                                    .any(|suffix| id.ends_with(suffix))
-                        })
-                    {
-                        for key in MODELS.into_iter().skip(1) {
-                            if v.get(key, cx).is_empty() {
-                                v.set(key, id, w, cx);
-                            }
-                        }
+                    v.suggest_models(w, cx);
+                    if let Err(e) = v.persist(cx) {
+                        v.message = e;
                     }
                 }
             },
@@ -404,37 +512,57 @@ impl Desktop {
             }
             "picker" => {
                 self.ui.picker = arg.into();
-                self.ui.filter = if arg == "browse" { "all" } else { "analysis" }.into();
+                self.provider = "all".into();
+                self.ui.filter = if arg == "browse" {
+                    "speech"
+                } else {
+                    "analysis"
+                }
+                .into();
                 self.set("model_search", "", w, cx);
-                if self.models.is_empty() {
-                    self.fetch_models(w, cx);
+                if !arg.is_empty() {
+                    self.fields["model_search"].update(cx, |field, cx| field.focus(w, cx));
+                    if self.models.is_empty() {
+                        self.fetch_models(w, cx);
+                    }
                 }
             }
             "provider" => self.provider = arg.into(),
             "kind" => self.ui.filter = arg.into(),
             "models" => self.fetch_models(w, cx),
-            "custom-model" if MODELS.iter().skip(1).any(|key| *key == self.ui.picker) => {
-                let model = self.get("model_search", cx);
-                if !model.trim().is_empty() {
-                    self.set(&self.ui.picker, model.trim(), w, cx);
+            "custom-model" | "choose" | "choose-first" if !self.prefs.account.is_empty() => {
+                let browse = self.ui.picker == "browse";
+                if !(browse && idle || MODELS.iter().skip(1).any(|key| *key == self.ui.picker)) {
+                    return Ok(true);
+                }
+                let expected = if browse { "speech" } else { "analysis" };
+                let query = self.get("model_search", cx);
+                let mut choices = self
+                    .model_choices(cx)
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == expected);
+                let id = match key {
+                    "choose" => choices.find(|(id, _, _)| *id == arg).map(|r| r.0),
+                    "choose-first" => choices.next().map(|r| r.0),
+                    _ => None,
+                }
+                .or_else(|| {
+                    (key != "choose"
+                        && !browse
+                        && custom_id(query.trim())
+                        && !self.models.contains_key(query.trim()))
+                    .then_some(query.trim())
+                })
+                .map(str::to_owned);
+
+                if let Some(id) = id {
+                    self.set(if browse { "speech" } else { &self.ui.picker }, &id, w, cx);
                     self.ui.picker.clear();
+                    self.suggest_models(w, cx);
                     self.update_rates(cx);
                     self.persist(cx)?;
-                }
-            }
-            "choose" => {
-                if let Some((model, kind)) = self.models.iter().nth(index) {
-                    let field = if *kind == "speech" {
-                        "speech"
-                    } else {
-                        self.ui.picker.as_str()
-                    };
-                    if (*kind == "speech" && !idle) || *kind == "other" || field == "browse" {
-                        return Ok(true);
-                    }
-                    self.set(field, model, w, cx);
-                    self.ui.picker.clear();
-                    self.persist(cx)?;
+                } else if query.trim().eq_ignore_ascii_case("whisper") {
+                    return Err(t("Whisper is for transcription only.").into());
                 }
             }
             "delay" if idle => {
@@ -554,6 +682,34 @@ impl Preferences {
             if let Some(value) = self.fields.get(name) {
                 profile.insert(name.into(), value.clone());
             }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{custom_id, quick_model};
+    #[test]
+    fn recommends_fast_available_aliases_in_numeric_order() {
+        for (ids, expected) in [
+            (
+                [
+                    "claude-haiku-8",
+                    "claude-haiku-10-20260101",
+                    "claude-haiku-9",
+                ],
+                "claude-haiku-9",
+            ),
+            (["gpt-9-mini", "gpt-10-mini", "other"], "gpt-10-mini"),
+            (
+                ["gemini-4-flash", "gemini-3-hydrogen", "gemini-pro"],
+                "gemini-3-hydrogen",
+            ),
+        ] {
+            assert_eq!(quick_model(ids.into_iter()), Some(expected));
+        }
+        assert!(custom_id("custom.Model-v1:2"));
+        for bad in ["WHISPER", "one two", "/fake", ""] {
+            assert!(!custom_id(bad));
         }
     }
 }

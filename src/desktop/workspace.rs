@@ -1,6 +1,7 @@
 use super::*;
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct QueuedQuestion {
+    pub request_id: Option<String>,
     pub text: String,
     pub image: Option<Vec<u8>>,
     pub reply: Option<usize>,
@@ -86,13 +87,14 @@ pub(super) struct Workspace {
     pub work_started: Option<Instant>,
     pub work_seconds: u64,
     pub progress_count: Option<(usize, usize)>,
-    pub ask_retry: Option<String>,
+    pub failed_questions: Vec<QueuedQuestion>,
+    pub questions_error: Option<String>,
     pub queued_question: Option<QueuedQuestion>,
     pub catalog_checked: Option<Instant>,
     pub elapsed: BTreeMap<&'static str, u64>,
     pub last_summary: String,
     pub hinted: String,
-    pub request_id: Option<String>,
+    pub active_question: Option<QueuedQuestion>,
     pub queued: Option<&'static str>,
     pub last_preview: String,
     pub preview_ms: u64,
@@ -184,14 +186,23 @@ impl Desktop {
         }
         if key == "enter" && !e.keystroke.modifiers.shift {
             let focused = |name: &str| self.fields[name].read(cx).focus_handle(cx).is_focused(w);
-            let id = if self.areas["question"]
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(w)
+            let id = if self.ui.modal.is_none()
+                && (if self.recording {
+                    self.ui.visible(Page::Ask)
+                } else {
+                    self.id.is_some() && self.ui.tab == Tab::Questions
+                })
+                && self.areas["question"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
             {
                 "ask"
-            } else if focused("model_search") && self.ui.picker != "browse" {
-                "custom-model"
+            } else if focused("model_search")
+                && !self.ui.picker.is_empty()
+                && self.ui.visible(Page::Models)
+            {
+                "choose-first"
             } else if focused("term_input") {
                 "term-add"
             } else if focused("topic") {
@@ -525,26 +536,40 @@ impl Desktop {
                 self.editing = Some(i);
                 self.click("repair", w, cx);
             }
-            "retry" if !arg.is_empty() => {
-                if let Some(q) = self.questions.get(i).filter(|q| q.answer.is_none()) {
-                    if q.image && self.ui.image.is_none() {
-                        return Err(t(
-                            "Attach an image to your question, then select “Retry with image”.",
-                        )
-                        .into());
+            "retry" | "retry-failed" => {
+                if self.can_ask() {
+                    let mut question = self.question_state(cx);
+                    let mut consume = false;
+                    if key == "retry-failed" {
+                        let Some(failed) = self.ui.failed_questions.get(i) else {
+                            return Ok(true);
+                        };
+                        question.text.clone_from(&failed.text);
+                        question.image.clone_from(&failed.image);
+                        question.reply = failed.reply;
+                        question.request_id.clone_from(&failed.request_id);
+                    } else {
+                        let Some(q) = self.questions.get(i).filter(|q| q.answer.is_none()) else {
+                            return Ok(true);
+                        };
+                        question.text.clone_from(&q.question);
+                        question.reply = q.reply_to;
+                        question.request_id.clone_from(&q.request_id);
+                        if !q.image {
+                            question.image = None;
+                        } else if question.image.is_none() {
+                            return Err(t(
+                                "Attach an image to your question, then select “Retry with image”.",
+                            )
+                            .into());
+                        } else {
+                            consume = true;
+                        }
                     }
-                    self.ui.request_id = q.request_id.clone();
-                    self.reply = q.reply_to;
-                    let question = q.question.clone();
-                    self.ui.ask_retry = Some(question.clone());
-                    self.set("question", question, w, cx);
-                    self.request("ask", w, cx)?;
-                }
-            }
-            "retry" => {
-                if let Some(q) = self.ui.ask_retry.take() {
-                    self.set("question", q, w, cx);
-                    self.click("ask", w, cx);
+                    self.request_with("ask", Some(question), w, cx)?;
+                    if consume {
+                        self.ui.image = None;
+                    }
                 }
             }
             "forget" if i < self.ui.learned.len() => {

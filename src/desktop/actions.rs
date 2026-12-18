@@ -144,9 +144,15 @@ impl Desktop {
         self.ui.image = None;
         self.ui.queued = None;
         self.ui.queued_question = None;
-        self.ui.ask_retry = None;
-        self.ui.request_id = None;
+        self.ui.active_question = None;
+        self.ui.failed_questions.clear();
+        self.ui.questions_error = None;
         self.ui.hinted.clear();
+        self.ui.hint_requested = false;
+        self.ui.urgent = false;
+        self.ui.last_preview.clear();
+        self.ui.last_summary.clear();
+        self.ui.failed.clear();
         self.ui.undone = None;
         self.ui.pending_repair = false;
         self.ui.finishing = false;
@@ -206,6 +212,7 @@ impl Desktop {
                     v.set("manual", m.manual, w, cx);
                     v.set("goal", saved.topics.goal.clone(), w, cx);
                     v.topic_error = saved.topics_error;
+                    v.ui.questions_error = saved.questions_error.clone();
                     v.message = saved
                         .questions_error
                         .or_else(|| v.topic_error.clone())
@@ -310,7 +317,9 @@ impl Desktop {
         self.ui.work_started = Some(Instant::now());
         self.ui.work_seconds = 0;
         self.ui.queued = None;
-        self.ui.queued_question = None;
+        if let Some(q) = self.ui.queued_question.take() {
+            self.ui.failed_questions.push(q);
+        }
         self.ui.remove(Page::Notes);
         self.ui.remove(Page::Ask);
         self.ui.image = None;
@@ -360,7 +369,13 @@ impl Desktop {
                 v.busy = None;
                 if let Ok(saved) = r {
                     v.questions = saved.questions;
-                    if let Some(err) = saved.questions_error {
+                    v.ui.questions_error = saved.questions_error;
+                    v.ui.failed_questions.retain(|failed| {
+                        !v.questions
+                            .iter()
+                            .any(|q| q.answer.is_some() && q.request_id == failed.request_id)
+                    });
+                    if let Some(err) = v.ui.questions_error.clone() {
                         v.message = err;
                     }
                     v.summary = saved.document.summary;
@@ -489,7 +504,9 @@ impl Desktop {
     }
     fn toggle_device(&mut self, n: usize) {
         let mut ids = self.ui.devices.clone();
-        let key = &self.devices[n].0;
+        let Some((key, _, _)) = self.devices.get(n) else {
+            return;
+        };
         if ids.contains(key) {
             ids.retain(|v| v != key)
         } else {
@@ -608,6 +625,15 @@ impl Desktop {
             return Err(error.clone());
         }
         topics.goal = self.get("goal", cx);
+        let goal_changed = topics.goal != self.topics.goal;
+        if goal_changed {
+            if !topics.memory.is_object() {
+                topics.memory = json!({});
+            }
+            topics.memory["purpose"] = json!("");
+            topics.memory["phase"] = json!("discussion");
+            topics.memory["reviews"] = json!([]);
+        }
         for (i, t) in topics.topics.iter_mut().enumerate() {
             if t.fields
                 .get("id")
@@ -627,6 +653,17 @@ impl Desktop {
             crate::save_topics(&self.backend, id, topics.clone())?;
         }
         self.topics = topics;
+        if goal_changed {
+            for h in &mut self.hints {
+                if !h.pinned {
+                    h.hidden = true;
+                }
+            }
+            self.ui.hinted.clear();
+            self.ui.held_hints.clear();
+            self.ui.undone = None;
+            self.ui.priority.clear();
+        }
         self.sync_hints();
         Ok(())
     }
@@ -652,13 +689,14 @@ impl Desktop {
                     crate::quality_check(&b, id.clone(), text, action, crate::ReplyStream::new(tx))
                         .await?;
                 let saved = crate::open_meeting(&b, id)?;
-                Ok((data, saved.document.transcript))
+                Ok((data, saved.document.transcript, saved.document.costs))
             },
             |v, r, _, cx| {
                 v.busy = None;
                 v.progress = None;
                 v.ui.progress_count = None;
-                if let Ok((data, text)) = r {
+                if let Ok((data, text, costs)) = r {
+                    v.meter["costs"] = json!(costs);
                     v.message = data["warning"].as_str().unwrap_or_default().into();
                     if v.ui.quality_filter.is_empty() {
                         v.ui.quality_filter = if data["issues"] != 0 {
@@ -674,7 +712,14 @@ impl Desktop {
                     v.review = data;
                     v.editing = None;
                     v.speaker_target = None;
+                    let changed = text != v.transcript;
                     v.captions(text, cx);
+                    if changed
+                        && !v.topics.topics.is_empty()
+                        && let Err(e) = v.save_topics(cx)
+                    {
+                        v.message = e;
+                    }
                 }
             },
         );
@@ -798,6 +843,9 @@ impl Desktop {
             }
             "stop" => self.stop(w, cx),
             "apply-audio" if self.busy.is_none() => {
+                self.ui
+                    .devices
+                    .retain(|id| self.devices.iter().any(|d| &d.0 == id));
                 if self.ui.devices.is_empty() {
                     return Err(t("Choose at least one device.").into());
                 }
@@ -949,6 +997,9 @@ impl Desktop {
                     )?;
                     if let Some(updated) = result {
                         self.captions(updated, cx);
+                        if !self.topics.topics.is_empty() {
+                            self.save_topics(cx)?;
+                        }
                         if self.ui.modal == Some(Page::Review) {
                             self.review(Edit::Inspect, w, cx)
                         }
