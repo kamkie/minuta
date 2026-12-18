@@ -735,3 +735,16 @@ fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
     c.insert(2000, 1, "あの");
     assert!(c.transcript().ends_with("あの"));
 }
+
+#[test]
+fn hint_continuity_after_early_overlap() {
+    let mut c = Captions::default();
+    c.insert(1000, 1, "The report is due tomorrow.");
+    c.spans.insert((1000, 1), (11000, 8800));
+    c.last_mic_ms = Some(3500);
+    assert!(!c.interrupted());
+    c.last_mic_ms = Some(10300);
+    assert!(c.interrupted());
+    c.last_mic_ms = Some(11600);
+    assert!(c.interrupted());
+}

@@ -620,6 +620,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 .map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
+        let idle_hint = w.find("hints-timer").label().unwrap().to_owned();
         for (mode, timer, seconds) in [
             ("hint", "hints-timer", 1),
             ("memory", "hints-timer", 12),
@@ -634,7 +635,11 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 cx.notify();
             });
             w.render_frame(cx);
-            let label = format!("{seconds} s");
+            let label = if mode == "memory" {
+                idle_hint.clone()
+            } else {
+                format!("{seconds} s")
+            };
             assert_eq!(w.find(timer).label(), Some(label.as_str()));
             assert_eq!(layout(w), idle);
         }
@@ -949,6 +954,42 @@ fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
         assert_eq!(Preferences::load(root).unwrap().panel_width, 0.);
         entity.update(cx, |v, cx| assert!(v.can_close(cx)));
         assert_eq!(Preferences::load(root).unwrap().panel_width, width);
+    });
+}
+
+#[gpui_kit::test]
+fn correction_icon_explains_the_edit_on_hover_and_click(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            let mut turn = crate::store::TranscriptTurn::new(47, "Meet at Harbor Hall.");
+            turn.display_text = "Meet at Harbour Hall.".into();
+            turn.correction = Some(crate::store::Correction {
+                heard: "Harbor".into(),
+                likely: "Harbour".into(),
+                reason: "Matches the venue name.".into(),
+                confidence: 0.99,
+                source: "memory".into(),
+            });
+            v.update_captions("[00:02] Ada · Meet at Harbour Hall.".into(), vec![turn], cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let id = ("original", 47usize);
+        let label = w.find(id).label().unwrap().to_owned();
+        assert!(label.contains("Harbor → Harbour") && label.contains("Meet at Harbor Hall."));
+        let before = w.find(id).bounds();
+        w.click(id, cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).session.correction, Some(47));
+        assert_eq!(w.find_all(("correction-details", 47usize)).len(), 1);
+        assert_eq!(w.find(id).bounds(), before);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.find_all(("correction-details", 47usize)).is_empty());
+        assert_eq!(entity.read(cx).turns[0].visible(), "Meet at Harbour Hall.");
     });
 }
 

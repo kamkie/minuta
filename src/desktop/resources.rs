@@ -22,7 +22,7 @@ gpui_kit::assets::icon_assets!(pub(super) Icons, [
     AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
-    Sparkles, Pencil, Play, NotebookPen, Lightbulb,
+    Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
 ]);
 
@@ -39,6 +39,14 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Automatic correction" => "Automatyczna korekta",
+        "Manual edit" => "Ręczna zmiana",
+        "Transcript repair" => "Naprawa transkrypcji",
+        "Unexpected script" => "Nieoczekiwany alfabet",
+        "Hidden from transcript" => "Ukryto w transkrypcji",
+        "Original wording" => "Pierwotna treść",
+        "Displayed wording" => "Wyświetlana treść",
+        "Click for details" => "Kliknij, aby zobaczyć szczegóły",
         "No hints yet." => "Nie ma jeszcze podpowiedzi.",
         "No matching hints." => "Brak pasujących podpowiedzi.",
         "Hide context" => "Ukryj kontekst",
@@ -54,6 +62,10 @@ pub(super) fn t(key: &str) -> &str {
         "The speaker is still talking. Select “Get hint” to use the live caption." => {
             "Wypowiedź nadal trwa. Wybierz „Podpowiedz”, aby użyć bieżących napisów."
         }
+        "No suggestion from the model this time." => {
+            "Tym razem model nie zaproponował podpowiedzi."
+        }
+        "No new hint matched the conversation." => "Żadna nowa podpowiedź nie pasowała do rozmowy.",
         "Nothing to add right now." => "Na razie nie ma nic do dodania.",
         "Could not read hints." => "Nie udało się odczytać podpowiedzi.",
         "Search provider models" => "Szukaj wśród modeli dostawców",

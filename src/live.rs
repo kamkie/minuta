@@ -401,7 +401,17 @@ impl Captions {
         self.lines
             .last_key_value()
             .is_some_and(|(&(start, src), _)| {
-                src == 1 && self.last_mic_ms.is_some_and(|ms| ms >= start + 300)
+                // An early interjection during a long presentation may be
+                // over well before the final clause. Keep the end guard
+                // anchored to audio time, independent of provider latency.
+                let tail = self
+                    .spans
+                    .get(&(start, src))
+                    .map_or(start, |(end, _)| end.saturating_sub(1800));
+                src == 1
+                    && self
+                        .last_mic_ms
+                        .is_some_and(|ms| ms >= (start + 300).max(tail))
             })
     }
     pub fn turns(&self) -> Vec<TranscriptTurn> {

@@ -18,6 +18,9 @@ pub struct HintTiming {
     start: Option<std::time::Instant>,
     pub first_visible_ms: Option<u64>,
     completed_ms: Option<u64>,
+    pub proposed: usize,
+    pub shown: usize,
+    pub held: bool,
 }
 impl HintTiming {
     pub fn start(request_id: u64, ms: u64, wait: Option<u64>, latest: u64) -> Self {
@@ -42,11 +45,11 @@ impl HintTiming {
     pub fn complete(&mut self) {
         self.completed_ms = Some(self.now());
     }
-    pub fn record(&self, root: &Path, id: &str) {
+    pub fn record(&self, root: &Path, id: &str, requested: bool, outcome: &'static str) {
         if let Ok(dir) = store::folder(root, id) {
             let _ = queue(
                 &dir,
-                json!({"kind":"hint_lifecycle","request_id":self.request_id,
+                json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"held":self.held,
                 "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
                 "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms}),
             );
@@ -169,6 +172,8 @@ fn metadata(event: &Value) -> Option<Value> {
             | "analysis_invalid"
             | "analysis_failed"
             | "hint_skipped"
+            | "hint_deferred"
+            | "hint_requested"
             | "hint_started"
             | "hint_finished"
             | "hint_failed"
@@ -188,6 +193,8 @@ fn metadata(event: &Value) -> Option<Value> {
     for field in [
         "ms",
         "revision",
+        "request_id",
+        "generation",
         "turns",
         "topics",
         "reviews",
@@ -231,7 +238,25 @@ fn metadata(event: &Value) -> Option<Value> {
             "mode",
             &["memory", "hint", "summary", "final", "ask", "followup"][..],
         ),
-        ("reason", &["quiet", "no_turn", "finishing"][..]),
+        (
+            "reason",
+            &[
+                "quiet",
+                "no_turn",
+                "finishing",
+                "overlap",
+                "user_turn",
+                "busy",
+                "budget",
+                "retry",
+                "preview",
+                "failed",
+            ][..],
+        ),
+        (
+            "trigger",
+            &["manual", "direct", "listening", "review", "automatic"][..],
+        ),
         ("provider", &["gemini", "openai", "claude", "whisper"][..]),
     ] {
         if let Some(s) = event[field].as_str().filter(|v| values.contains(v)) {
@@ -241,16 +266,12 @@ fn metadata(event: &Value) -> Option<Value> {
     Some(out)
 }
 
-pub async fn log_event(app: &App, id: String, event: Value) -> store::Result<()> {
-    let dir = store::folder(&app.root, &id)?;
-    if let Some(row) = metadata(&event) {
-        queue(&dir, row)
-            .map_err(|e| e.to_string())?
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+pub fn log_event(app: &App, id: &str, event: Value) {
+    if let Some(row) = metadata(&event)
+        && let Ok(dir) = store::folder(&app.root, id)
+    {
+        let _ = queue(&dir, row);
     }
-    Ok(())
 }
 
 #[cfg(test)]
