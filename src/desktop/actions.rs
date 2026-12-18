@@ -179,24 +179,44 @@ pub(super) fn same_speech(old: &str, current: &[String]) -> bool {
         .eq(current.iter().map(|line| speech(line)))
 }
 
-// The audio streams complete independently. Match old utterances in order,
-// allowing insertions and remote speaker identification without treating either as an edit.
-pub(super) fn turn_positions<'a>(
-    old: impl Iterator<Item = &'a str>,
-    current: &[String],
-) -> Option<Vec<usize>> {
-    let mut available = current.iter().enumerate();
-    old.map(|line| {
-        let (time, mic, text) = speech(line);
-        available.find_map(|(i, candidate)| {
-            let (t, is_mic, words) = speech(candidate);
-            (time == t
-                && mic == is_mic
-                && (text == words || !time.is_empty() && extension(text, words)))
-            .then_some(i)
-        })
-    })
-    .collect()
+pub(super) fn direct(words: &str) -> bool {
+    if words.contains(['?', '？']) {
+        return true;
+    }
+    let words = hint_key(words);
+    [
+        "czy ",
+        "jak ",
+        "kiedy ",
+        "dlaczego ",
+        "gdzie ",
+        "kto ",
+        "o której",
+        "co sądzisz",
+        "co myślisz",
+        "możesz ",
+        "proszę ",
+        "powiedz ",
+        "potwierdź ",
+        "wyjaśnij ",
+        "daj znać ",
+        "what ",
+        "why ",
+        "when ",
+        "where ",
+        "who ",
+        "how ",
+        "could you ",
+        "would you ",
+        "can you ",
+        "do you ",
+        "please ",
+        "tell me ",
+        "confirm ",
+        "explain ",
+    ]
+    .iter()
+    .any(|q| words.starts_with(q))
 }
 
 impl Desktop {
@@ -234,75 +254,209 @@ impl Desktop {
             voices: self.prefs.voices && self.accounts["voices"] == true,
         }
     }
+    #[cfg(test)]
     pub(super) fn captions(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.transcript == text {
+        let rows = store::TranscriptTurn::legacy(&text);
+        self.update_captions(text, rows, cx);
+    }
+    pub(super) fn update_captions(
+        &mut self,
+        text: String,
+        rows: Vec<store::TranscriptTurn>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript == text && *self.turns == rows {
             return;
         }
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        let relabeled = self.lines.len() == lines.len() && same_speech(&self.transcript, &lines);
-        if self.recording && !relabeled {
-            let ms = self.ms();
-            for key in ["summary", "hint", "memory"] {
-                self.session.waiting.entry(key).or_insert(ms);
-            }
-        }
         let same = lines
             .iter()
             .zip(self.lines.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        if !self.topics.topics.is_empty() || self.topics.memory["reviews"].is_array() {
-            conversation::reconcile(&mut self.topics, &text);
-        }
-        let mut previous = self.lines[same..].iter();
-        if self.recording
-            && !relabeled
-            && lines[same..].iter().any(|line| {
-                let (time, mic, words) = speech(line);
-                !mic && words.ends_with(['?', '？'])
-                    && !previous.any(|line| speech(line) == (time, mic, words))
-            })
-        {
-            self.session.urgent = true;
-        }
-        if same < self.lines.len() && self.id.is_some() {
-            let positions = turn_positions(self.lines.iter().map(String::as_str), &lines);
-            if let Some(mapping) = &positions {
-                self.session
-                    .addressed
-                    .retain_mut(|item| item.remap(mapping, &lines));
-            } else {
-                self.session.addressed.clear();
+        let ids = self
+            .turns
+            .iter()
+            .map(|r| r.turn_id)
+            .eq(rows.iter().map(|r| r.turn_id));
+        let relabeled = ids && same_speech(&self.transcript, &lines);
+        let display_only = ids
+            && self
+                .turns
+                .iter()
+                .zip(&rows)
+                .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
+        let ms = self.ms();
+        if self.recording && !relabeled && !display_only {
+            self.session.latest_change_ms = ms;
+            for key in ["summary", "hint", "memory"] {
+                self.session.waiting.entry(key).or_insert(ms);
             }
-            if relabeled {
-                for anchor in [
-                    &mut self.session.initial_text,
-                    &mut self.last_analysis,
-                    &mut self.session.hinted,
-                    &mut self.session.last_summary,
-                ] {
-                    if *anchor == self.transcript {
-                        anchor.clone_from(&text);
+            let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
+            let late_mic = lines
+                .iter()
+                .zip(&rows)
+                .any(|(l, r)| r.turn_id > previous_id && speech(l).1)
+                && rows.last().is_some_and(|last| last.turn_id <= previous_id);
+            if late_mic {
+                // Independent streams can finish in reverse order. A mic
+                // interruption invalidates the pending remote fragment.
+                self.session.urgent = false;
+                self.session.hint_due = None;
+                self.session.hinted = text.clone();
+                self.session.interrupted = true;
+                if let Some(run) = &mut self.session.hint_run {
+                    run.superseded = true;
+                }
+            } else if let Some((line, row)) = lines.last().zip(rows.last()) {
+                let (_, mic, words) = speech(line);
+                if self
+                    .turns
+                    .last()
+                    .is_none_or(|old| old.turn_id != row.turn_id || old.raw_text != row.raw_text)
+                {
+                    let follow_up = lines.iter().rev().nth(1).is_some_and(|l| {
+                        let (_, user, answer) = speech(l);
+                        user && matches!(
+                            hint_key(answer).as_str(),
+                            "yes" | "tak" | "ok" | "no" | "nie"
+                        )
+                    }) && words.split_whitespace().count() <= 4
+                        && !words.ends_with('.');
+                    self.session.interrupted = mic;
+                    self.session.urgent =
+                        !mic && !words.trim().is_empty() && (direct(words) || follow_up);
+                    if let Some(run) = &mut self.session.hint_run {
+                        run.superseded = true;
+                    }
+                    self.session.hint_due =
+                        (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
+                    if mic || words.trim().is_empty() {
+                        self.session.hinted = text.clone();
                     }
                 }
-            } else if positions.is_none() {
-                for h in &mut self.hints {
-                    if !h.pinned {
-                        h.hidden = true;
-                    }
+            }
+        }
+        conversation::reconcile_turns(&mut self.topics, &text, &rows);
+        self.session.addressed.retain(|a| a.valid(&rows));
+        if relabeled || display_only {
+            for anchor in [
+                &mut self.session.initial_text,
+                &mut self.last_analysis,
+                &mut self.session.hinted,
+                &mut self.session.last_summary,
+            ] {
+                if *anchor == self.transcript {
+                    anchor.clone_from(&text);
                 }
+            }
+        } else if same < self.lines.len() {
+            let by_id = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.turn_id, i))
+                .collect::<BTreeMap<_, _>>();
+            let compatible = self.turns.iter().enumerate().all(|(i, old)| {
+                by_id.get(&old.turn_id).is_some_and(|&j| {
+                    rows[j].raw_text == old.raw_text && rows[j].manual_edit == old.manual_edit
+                }) || lines.get(i).is_some_and(|l| {
+                    let (stamp, mic, words) = speech(l);
+                    let (prior, source, original) = speech(&self.lines[i]);
+                    stamp == prior && mic == source && extension(original, words)
+                })
+            });
+            if !compatible {
+                self.session.revision += 1;
                 self.session.held_hints.clear();
                 self.session.undone = None;
+                if !self.reading_hints() {
+                    for h in &mut self.hints {
+                        if !h.pinned {
+                            h.hidden = true;
+                        }
+                    }
+                }
             }
         }
-        self.list.splice(same..self.lines.len(), lines.len() - same);
-        if same == 0 {
-            self.selection = TextSelectionHandle::new("", cx)
+        if ids {
+            self.list.remeasure_items(same..lines.len());
+        } else {
+            self.list.splice(same..self.lines.len(), lines.len() - same);
+            if same == 0 && self.lines.is_empty() {
+                self.selection = TextSelectionHandle::new("", cx);
+            }
         }
+        self.turns = std::rc::Rc::new(rows);
         self.lines = std::rc::Rc::new(lines);
         self.transcript = text;
     }
+    pub(super) fn apply_corrections(
+        &mut self,
+        changes: Vec<store::TranscriptTurn>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if changes.is_empty() || self.session.stopping {
+            return Ok(());
+        }
+        let mut rows = (*self.turns).clone();
+        let mut lines = (*self.lines).clone();
+        let mut accepted = Vec::new();
+        for update in changes {
+            let Some(i) = rows.iter().position(|r| {
+                r.turn_id == update.turn_id
+                    && r.raw_text == update.raw_text
+                    && r.manual_edit.is_none()
+                    && r.correction.is_none()
+            }) else {
+                continue;
+            };
+            let Some((label, _)) = lines[i].split_once(" · ") else {
+                continue;
+            };
+            lines[i] = format!("{label} · {}", update.visible());
+            rows[i] = update.clone();
+            accepted.push(update);
+        }
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        if let Some(id) = &self.id {
+            crate::correct_words(&self.backend, id, &accepted)?;
+        }
+        for r in accepted {
+            if let Some(c) = r.correction
+                && !self.session.corrected_terms.contains(&c.likely)
+            {
+                self.session.corrected_terms.push(c.likely);
+            }
+        }
+        self.offer_corrections();
+        let mut text = lines.join(if self.transcript.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
+        if self.transcript.ends_with('\n') {
+            text.push_str(if self.transcript.ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            });
+        }
+        self.update_captions(text, rows, cx);
+        Ok(())
+    }
+    fn offer_corrections(&mut self) {
+        for term in &self.session.corrected_terms {
+            if !self.suggestions.iter().any(|s| s["value"] == *term) {
+                self.suggestions
+                    .push(json!({"kind":"term","value":term,"confident":false}));
+            }
+        }
+    }
     fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.streams.clear();
         self.session = MeetingSession::default();
         self.id = None;
         self.end_after = false;
@@ -322,7 +476,7 @@ impl Desktop {
         self.last_summary = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
-        self.captions(String::new(), cx);
+        self.update_captions(String::new(), vec![], cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
             "title",
@@ -377,7 +531,7 @@ impl Desktop {
                     v.topics = saved.topics;
                     v.questions = saved.questions;
                     v.summary = saved.document.summary;
-                    v.captions(saved.document.transcript, cx);
+                    v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     v.list.set_follow_mode(FollowMode::Normal);
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);
@@ -388,6 +542,8 @@ impl Desktop {
         );
     }
     pub(super) fn begin_session(&mut self) {
+        self.generation += 1;
+        self.streams.clear();
         let ms = self.ms();
         self.hints.retain(|h| h.pinned && !h.hidden);
         let old = std::mem::take(&mut self.session);
@@ -524,12 +680,16 @@ impl Desktop {
     pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let revision = self.session.document_revision;
+        let generation = self.generation;
         self.busy = Some(tr("Reading…", "Wczytywanie…"));
         self.task(
             w,
             cx,
             |b| async move { crate::open_meeting(&b, id) },
             move |v, r, w, cx| {
+                if v.generation != generation {
+                    return;
+                }
                 // A question or live summary may have finished writing during Stop.
                 if v.session.document_revision != revision {
                     v.reload(w, cx);
@@ -551,7 +711,7 @@ impl Desktop {
                     if !v.recording {
                         v.summary = saved.document.summary;
                         v.meter["costs"] = json!(saved.document.costs);
-                        v.captions(saved.document.transcript, cx);
+                        v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     }
                 }
             },
@@ -605,29 +765,40 @@ impl Desktop {
         }
         if self.recording && !self.sampling && self.busy.is_none() {
             self.sampling = true;
+            let generation = self.generation;
             let revision = self.meter["revision"].as_u64().unwrap_or(u64::MAX);
             let voices = self.meter["voiceRevision"].as_u64().unwrap_or(u64::MAX);
             self.task(
                 w,
                 cx,
                 |b| async move { Ok(crate::meter(&b, revision, voices)) },
-                |v, r, w, cx| {
+                move |v, r, w, cx| {
                     v.sampling = false;
+                    if v.generation != generation {
+                        return;
+                    }
                     if !v.recording || v.busy.is_some() {
                         return;
                     }
                     if let Ok(Some(mut data)) = r {
                         if let Some(text) = data["text"].take().as_str() {
-                            v.captions(text.into(), cx)
+                            v.meter["ms"] = data["ms"].clone();
+                            if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
+                                v.update_captions(text.into(), rows, cx);
+                            }
                         }
                         if let Some(items) = data["suggestions"].take().as_array() {
                             v.suggestions = items.clone();
+                            v.offer_corrections();
                             v.learn(w, cx);
                         }
                         if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
                             v.session.dismissed_meter_error = None;
                         }
                         v.meter = data;
+                        if v.session.urgent {
+                            v.automate(Duration::ZERO, w, cx);
+                        }
                         let mut peak = 0f32;
                         for i in 0..2 {
                             let level = v.level(i);
@@ -833,6 +1004,7 @@ impl Desktop {
         }
         self.topics = topics;
         if goal_changed {
+            self.session.revision += 1;
             for h in &mut self.hints {
                 if !h.pinned {
                     h.hidden = true;
@@ -877,13 +1049,18 @@ impl Desktop {
                     crate::quality_check(&b, id.clone(), text, action, crate::ReplyStream::new(tx))
                         .await?;
                 let saved = crate::open_meeting(&b, id)?;
-                Ok((data, saved.document.transcript, saved.document.costs))
+                Ok((
+                    data,
+                    saved.document.transcript,
+                    saved.document.turns,
+                    saved.document.costs,
+                ))
             },
             |v, r, _, cx| {
                 v.busy = None;
                 v.progress = None;
                 v.ui.progress_count = None;
-                if let Ok((data, text, costs)) = r {
+                if let Ok((data, text, rows, costs)) = r {
                     v.meter["costs"] = json!(costs);
                     if let Some(warning) = data["warning"].as_str().filter(|s| !s.is_empty()) {
                         if !v.message.is_empty() {
@@ -907,7 +1084,7 @@ impl Desktop {
                     v.editing = None;
                     v.speaker_target = None;
                     let changed = text != v.transcript;
-                    v.captions(text, cx);
+                    v.update_captions(text, rows, cx);
                     if changed
                         && !v.topics.topics.is_empty()
                         && let Err(e) = v.save_topics(cx)
@@ -1276,7 +1453,7 @@ impl Desktop {
                 Some(channel),
             )?;
             if let Some(updated) = result {
-                self.captions(updated, cx);
+                self.update_captions(updated, (*self.turns).clone(), cx);
                 if !self.topics.topics.is_empty() {
                     self.save_topics(cx)?;
                 }
@@ -1299,6 +1476,9 @@ impl Desktop {
             self.session.undone = Some(A::Hide(index));
         }
         let ms = self.ms();
+        let Some(hint_id) = self.hints.get(index).map(|h| h.hint_id) else {
+            return Ok(());
+        };
         let mut preview = false;
         for run in self
             .session
@@ -1306,9 +1486,9 @@ impl Desktop {
             .iter_mut()
             .chain(self.session.held_hints.iter_mut().map(|(_, r)| r))
         {
-            if run.preview.contains(&index) {
+            if run.preview.contains(&hint_id) {
                 preview = true;
-                run.preview.retain(|i| *i != index);
+                run.preview.retain(|i| *i != hint_id);
             }
         }
         if let Some(h) = self.hints.get_mut(index) {

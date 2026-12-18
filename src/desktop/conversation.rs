@@ -16,7 +16,7 @@ fn field(v: &Value, key: &str, limit: usize) -> String {
         .collect()
 }
 fn evidence(turn: &Value, quote: &str) -> Value {
-    json!({"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]})
+    json!({"turn_id":turn["turn_id"],"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]})
 }
 fn new_id(topics: &[Topic], reviews: &[Value]) -> String {
     let mut n = topics.len() + 1;
@@ -201,10 +201,6 @@ pub(super) fn merge(
         }
         item.fields.insert("gaps".into(), json!(gaps));
         item.fields.insert("progress".into(), json!(status));
-        reviews.retain(|r| {
-            r["id"] != item.fields["id"]
-                && hint_key(r["title"].as_str().unwrap_or_default()) != hint_key(&item.title)
-        });
         if resolved || remote {
             item.status = if !resolved {
                 TopicStatus::Open
@@ -213,7 +209,9 @@ pub(super) fn merge(
             } else {
                 TopicStatus::Covered
             };
-            reviews.push(json!(item));
+            let review = json!(item);
+            reviews.retain(|old| !same_review(old, &review));
+            reviews.push(review);
         } else if let Some(i) = current {
             state.topics[i] = item;
         } else {
@@ -224,16 +222,43 @@ pub(super) fn merge(
     Some(())
 }
 
+fn same_review(a: &Value, b: &Value) -> bool {
+    a["id"] == b["id"]
+        && a["evidence"]["turn_id"] == b["evidence"]["turn_id"]
+        && a["quote"] == b["quote"]
+}
+
+#[cfg(test)]
 pub(super) fn verify(state: &mut MeetingTopics, before: &[Topic], checks: &[Value]) {
+    let sent = state.memory["reviews"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    verify_sent(state, before, checks, &sent)
+}
+
+pub(super) fn verify_sent(
+    state: &mut MeetingTopics,
+    before: &[Topic],
+    checks: &[Value],
+    sent: &[Value],
+) {
     let reviews = state.memory["reviews"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    for review in reviews {
-        let Some(check) = checks
-            .iter()
-            .find(|c| c["id"].is_string() && c["id"] == review["id"])
-        else {
+    for review in reviews
+        .iter()
+        .filter(|r| sent.iter().any(|old| same_review(old, r)))
+    {
+        let Some(check) = checks.iter().find(|c| {
+            c["id"].is_string()
+                && c["id"] == review["id"]
+                && (c["turn_id"].is_null() || c["turn_id"] == review["evidence"]["turn_id"])
+                && c["proof"]
+                    .as_str()
+                    .is_some_and(|p| review["quote"].as_str().is_some_and(|q| q.contains(p)))
+        }) else {
             continue;
         };
         let proof = field(check, "proof", 600);
@@ -271,38 +296,55 @@ pub(super) fn verify(state: &mut MeetingTopics, before: &[Topic], checks: &[Valu
         }
     }
     if state.memory.is_object() {
-        state.memory["reviews"] = json!([]);
+        state.memory["reviews"] = Value::Array(
+            reviews
+                .into_iter()
+                .filter(|r| !sent.iter().any(|old| same_review(old, r)))
+                .collect(),
+        );
     }
 }
 
-fn refresh(v: &mut Value, lines: &[&str]) -> bool {
+fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn]) -> bool {
     let Some(quote) = v["quote"].as_str() else {
         return true;
     };
-    let same = |line: &str| {
-        let (time, speaker, text) = actions::split_line(line);
-        v["time"] == time && (v["speaker"] == "Ja") == (speaker == "Ja") && text.contains(quote)
+    let index = if let Some(id) = v["turn_id"].as_u64() {
+        rows.iter().position(|row| row.turn_id == id)
+    } else {
+        v["index"].as_u64().map(|n| n as usize)
     };
-    let Some(i) = v["index"]
-        .as_u64()
-        .map(|n| n as usize)
-        .filter(|&i| lines.get(i).is_some_and(|l| same(l)))
-        .or_else(|| lines.iter().position(|l| same(l)))
-    else {
+    let Some(i) = index.filter(|&i| {
+        rows.get(i).is_some_and(|r| r.raw_text.contains(quote))
+            && lines.get(i).is_some_and(|l| {
+                let (time, speaker, _) = actions::split_line(l);
+                v["time"] == time && (v["speaker"] == "Ja") == (speaker == "Ja")
+            })
+    }) else {
         return false;
     };
+    v["turn_id"] = json!(rows[i].turn_id);
     v["index"] = json!(i);
     v["speaker"] = json!(actions::split_line(lines[i]).1);
     true
 }
 
-pub(super) fn reconcile(state: &mut MeetingTopics, text: &str) {
+#[cfg(test)]
+fn reconcile(state: &mut MeetingTopics, text: &str) {
+    reconcile_turns(state, text, &crate::store::TranscriptTurn::legacy(text))
+}
+
+pub(super) fn reconcile_turns(
+    state: &mut MeetingTopics,
+    text: &str,
+    rows: &[crate::store::TranscriptTurn],
+) {
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {
             if let Some(v) = topic.fields.get_mut(key)
-                && !refresh(v, &lines)
+                && !refresh(v, &lines, rows)
             {
                 topic.fields.remove(key);
                 valid = false;
@@ -327,9 +369,65 @@ pub(super) fn reconcile(state: &mut MeetingTopics, text: &str) {
         reviews.retain_mut(|r| {
             ["question", "asked", "evidence"]
                 .iter()
-                .all(|&key| r.get_mut(key).is_none_or(|v| refresh(v, &lines)))
+                .all(|&key| r.get_mut(key).is_none_or(|v| refresh(v, &lines, rows)))
         });
     }
+}
+
+pub(super) fn corrections(
+    data: &Value,
+    sent: &[crate::store::TranscriptTurn],
+) -> Vec<crate::store::TranscriptTurn> {
+    let mut updates = vec![];
+    for candidate in data["corrections"].as_array().into_iter().flatten() {
+        let Some(confidence) = candidate["confidence"]
+            .as_f64()
+            .filter(|n| (0.95..=1.).contains(n))
+        else {
+            continue;
+        };
+        let heard = field(candidate, "heard", 120);
+        let likely = field(candidate, "likely", 120);
+        let reason = field(candidate, "reason", 300);
+        if heard == likely
+            || hint_key(&heard).is_empty()
+            || hint_key(&likely).is_empty()
+            || reason.is_empty()
+            || likely.contains(['\n', '\r'])
+            || likely.split_whitespace().count() > 6
+        {
+            continue;
+        }
+        let Some(row) = sent.iter().find(|r| {
+            r.turn_id == candidate["turn_id"].as_u64().unwrap_or(0)
+                && r.manual_edit.is_none()
+                && r.correction.is_none()
+                && r.raw_text.matches(&heard).count() == 1
+        }) else {
+            continue;
+        };
+        if updates
+            .iter()
+            .any(|r: &crate::store::TranscriptTurn| r.turn_id == row.turn_id)
+        {
+            continue;
+        }
+        let (left, right) = row.raw_text.split_once(&heard).unwrap();
+        if left.ends_with(char::is_alphanumeric) || right.starts_with(char::is_alphanumeric) {
+            continue;
+        }
+        let mut next = row.clone();
+        next.display_text = format!("{left}{likely}{right}");
+        next.correction = Some(crate::store::Correction {
+            heard,
+            likely,
+            reason,
+            confidence,
+            source: "memory".into(),
+        });
+        updates.push(next);
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -356,6 +454,23 @@ mod tests {
         .unwrap();
         state
     }
+    #[test]
+    fn only_sent_review_keys_retire() {
+        let mut state = analyze(vec![change("Database")]);
+        let before = state.topics.clone();
+        let sent = state.memory["reviews"].as_array().unwrap().clone();
+        let mut later = sent[0].clone();
+        later["evidence"]["turn_id"] = json!(42);
+        let mut other = sent[0].clone();
+        other["quote"] = json!("Another quote");
+        state.memory["reviews"]
+            .as_array_mut()
+            .unwrap()
+            .extend([later.clone(), other.clone()]);
+        verify_sent(&mut state, &before, &[], &sent);
+        assert_eq!(state.memory["reviews"], json!([later, other]));
+    }
+
     #[test]
     fn one_question_has_independent_gaps_and_checks() {
         let mut state = analyze(vec![

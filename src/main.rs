@@ -201,6 +201,22 @@ fn correct_speaker(
     Ok(Some(updated))
 }
 
+fn correct_words(app: &App, id: &str, changes: &[store::TranscriptTurn]) -> Result<()> {
+    let dir = store::folder(&app.root, id)?;
+    let recording = app.recording.lock().unwrap();
+    if let Some(session) = recording.as_ref().filter(|s| s.meeting.id == id) {
+        return session.feed.lock().unwrap().correct_words(&dir, changes);
+    }
+    let _guard = app.billing.lock().unwrap();
+    let meeting = store::read(&dir)?;
+    let doc = store::document(&dir)?;
+    let mut archive =
+        quality::Archive::load(&dir, &doc.transcript, meeting.duration, &meeting.language)?;
+    let before = archive.clone();
+    archive.correct_words(changes);
+    archive.commit(&dir, &before, &doc.transcript)
+}
+
 fn rename_meeting(app: &App, id: String, title: String) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();
@@ -326,6 +342,7 @@ fn vocabulary(
         .filter(|s| s.meeting.id == id)
         .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
     s.meeting.language = languages.join(", ");
+    s.feed.lock().unwrap().languages = languages.clone();
     s.settings.send_if_modified(|current| {
         if current.languages == languages
             && current.keywords == keywords
@@ -353,6 +370,7 @@ fn previous(dir: &std::path::Path, id: &str) -> Result<(Meeting, live::Feed)> {
     let doc = store::document(dir)?;
     costs::Report::load_for_update(dir)?;
     let feed = live::Captions::resume(doc.transcript, meeting.duration);
+    feed.lock().unwrap().prefix_turns = doc.turns;
     Ok((meeting, feed))
 }
 
@@ -477,6 +495,7 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
         "summary.md",
         "questions.json",
         "transcript.txt",
+        "turns.json",
         "meeting.json",
         "costs.json",
         "Minuta-przed-0003.md",
@@ -618,7 +637,8 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
-        "revision":c.revision,"preview":c.preview(),"text":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.transcript())
+        "turns":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.turns()),
+        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.transcript())
     }))
 }
 
@@ -694,6 +714,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
 }
 
 struct Request {
+    snapshot: String,
     request_id: Option<String>,
     glossary: Vec<String>,
     account: String,
@@ -766,9 +787,9 @@ async fn assist(
         store::read(&dir)?;
         costs::Report::load_for_update(&dir)?;
     }
-    let doc = store::document(&dir)?;
     let key = live::provider_key(notes::provider(&request.model), &request.account)?;
     if request.mode == "final" {
+        let doc = store::document(&dir)?;
         if doc.transcript.trim().is_empty() {
             return Err(
                 crate::i18n::tr("No meeting transcript.", "Brak transkrypcji spotkania.").into(),
@@ -819,16 +840,16 @@ async fn assist(
         });
     }
     if after {
-        request.previous = doc.summary;
+        request.previous = store::document(&dir)?.summary;
     }
     let max = match request.mode.as_str() {
         "hint" => 6000,
         "ask" => 48000,
         _ => 24000,
     };
-    let text = &doc.transcript[doc
-        .transcript
-        .ceil_char_boundary(doc.transcript.len().saturating_sub(max))..];
+    let text = &request.snapshot[request
+        .snapshot
+        .ceil_char_boundary(request.snapshot.len().saturating_sub(max))..];
     let question_index = if asking {
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
@@ -914,17 +935,18 @@ async fn assist(
             suggested_title,
         }
     });
-    if after || matches!(task, "hint" | "memory") {
-        return response;
+    if asking && !after {
+        let _billing = app.billing.lock().unwrap();
+        store::export(&dir)?;
     }
-    if task == "summary"
-        && let Ok(answer) = &response
-    {
-        store::replace(&dir.join("summary.md"), &answer.text)?;
-    }
-    let _billing = app.billing.lock().unwrap();
-    store::export(&dir)?;
     response
+}
+
+fn save_summary(app: &App, id: &str, text: &str) -> Result<()> {
+    let dir = store::folder(&app.root, id)?;
+    let _billing = app.billing.lock().unwrap();
+    store::replace(&dir.join("summary.md"), text)?;
+    store::export(&dir).map(|_| ())
 }
 
 fn main() {

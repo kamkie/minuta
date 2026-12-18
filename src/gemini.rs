@@ -839,6 +839,7 @@ mod tests {
         assert!(!log.contains("Mamy"));
         std::fs::remove_file(dir.join("app.log")).unwrap();
         std::fs::remove_file(transcript).unwrap();
+        std::fs::remove_file(dir.join("turns.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 }

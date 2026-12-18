@@ -394,8 +394,77 @@ pub fn question_context(
     Ok(context)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Correction {
+    pub heard: String,
+    pub likely: String,
+    pub reason: String,
+    pub confidence: f64,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptTurn {
+    pub turn_id: u64,
+    pub raw_text: String,
+    pub display_text: String,
+    pub correction: Option<Correction>,
+    pub manual_edit: Option<String>,
+}
+
+impl TranscriptTurn {
+    pub fn new(turn_id: u64, text: &str) -> Self {
+        Self {
+            turn_id,
+            raw_text: text.into(),
+            display_text: text.into(),
+            correction: None,
+            manual_edit: None,
+        }
+    }
+    pub fn visible(&self) -> &str {
+        self.manual_edit.as_deref().unwrap_or(&self.display_text)
+    }
+    pub fn words(line: &str) -> &str {
+        line.split_once(" · ").map_or(line, |(_, s)| s)
+    }
+    pub fn legacy(text: &str) -> Vec<Self> {
+        text.lines()
+            .enumerate()
+            .map(|(i, l)| Self::new(i as u64 + 1, Self::words(l)))
+            .collect()
+    }
+}
+
+pub fn save_turns(dir: &Path, turns: &[TranscriptTurn]) -> Result<()> {
+    replace(
+        &dir.join("turns.json"),
+        serde_json::to_vec(turns).map_err(|e| e.to_string())?,
+    )
+}
+
+pub fn load_turns(dir: &Path, text: &str) -> Result<Vec<TranscriptTurn>> {
+    let mut turns: Vec<TranscriptTurn> = match fs::read(dir.join("turns.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("turns.json: {e}"))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TranscriptTurn::legacy(text)),
+        Err(e) => return Err(message(e)),
+    };
+    if turns.len() != text.lines().count() {
+        // A recovery file or an externally replaced transcript is authoritative.
+        return Ok(TranscriptTurn::legacy(text));
+    }
+    for (row, line) in turns.iter_mut().zip(text.lines()) {
+        let words = TranscriptTurn::words(line);
+        if row.visible() != words {
+            row.manual_edit = Some(words.to_owned());
+        }
+    }
+    Ok(turns)
+}
+
 #[derive(Serialize)]
 pub struct Document {
+    pub turns: Vec<TranscriptTurn>,
     pub costs: Option<crate::costs::Report>,
     pub summary: String,
     pub transcript: String,
@@ -443,6 +512,7 @@ pub fn document(dir: &Path) -> Result<Document> {
         Err(e) => return Err(message(e)),
     };
     Ok(Document {
+        turns: load_turns(dir, &transcript)?,
         costs: crate::costs::Report::load(dir),
         summary: match fs::read_to_string(dir.join("summary.md")) {
             Ok(text) => text,

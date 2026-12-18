@@ -72,6 +72,16 @@ pub(super) struct MeetingSession {
     pub last_preview: String,
     pub preview_ms: u64,
     pub urgent: bool,
+    pub interrupted: bool,
+    pub hint_due: Option<u64>,
+    pub hint_budget_ms: u64,
+    pub latest_change_ms: u64,
+    pub revision: u64,
+    pub next_request: u64,
+    pub active: BTreeMap<&'static str, assistant::RequestTag>,
+    pub queued: BTreeMap<&'static str, Option<QuestionDraft>>,
+    pub corrected_terms: Vec<String>,
+    pub deferred_sync: bool,
     pub hint_requested: bool,
     pub memory_due: u64,
     pub comparison: super::documents::Comparison,
@@ -554,11 +564,11 @@ impl Desktop {
                     if !self.recording {
                         self.session.tab = Tab::Full;
                     }
-                    if !item.quote.is_empty()
-                        && let Some(n) = self
-                            .lines
-                            .iter()
-                            .position(|line| line.contains(&item.quote))
+                    if let Some(n) = item
+                        .fields
+                        .get("evidence")
+                        .and_then(|v| v["turn_id"].as_u64())
+                        .and_then(|id| self.turns.iter().position(|r| r.turn_id == id))
                     {
                         self.list.scroll_to_reveal_item(n);
                     }

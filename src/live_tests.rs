@@ -108,6 +108,7 @@ async fn persistent_lock_recovers_last_turn_for_reopen_and_resume() {
     assert_eq!(crate::store::document(&dir).unwrap().transcript, text);
     std::fs::remove_file(dir.join("transcript.recovered-2.txt")).unwrap();
     std::fs::remove_file(dir.join("transcript.txt")).unwrap();
+    std::fs::remove_file(dir.join("turns.json")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
@@ -132,6 +133,7 @@ fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
         assert!(saved.contains(text) && saved.contains("Pierwsza") && saved.contains("Druga"));
     }
     std::fs::remove_file(dir.join("transcript.txt")).unwrap();
+    std::fs::remove_file(dir.join("turns.json")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
@@ -601,6 +603,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     ] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
+    std::fs::remove_file(dir.join("turns.json")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
@@ -702,4 +705,31 @@ async fn repair_replays_one_clip_and_accounts_for_audio() {
     );
     assert_eq!(sent, 1000);
     server.await.unwrap();
+}
+
+#[test]
+fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
+    let mut c = Captions {
+        languages: vec!["pl".into(), "en".into()],
+        ..Default::default()
+    };
+    c.insert(1700, 1, "बताओंगे");
+    c.insert(1000, 0, "あの");
+    c.insert(1800, 1, "W tekście jest 東京 i Berlin.");
+    c.insert(1900, 1, "これはテストです。よろしくお願いします。");
+    let rows = c.turns();
+    assert_eq!(rows[0].turn_id, 2);
+    assert_eq!(rows[1].turn_id, 1);
+    assert_eq!(rows[0].raw_text, "あの");
+    assert_eq!(rows[1].raw_text, "बताओंगे");
+    assert!(
+        rows[..2]
+            .iter()
+            .all(|r| r.visible().is_empty() && r.correction.is_some())
+    );
+    assert!(rows[2..].iter().all(|r| r.raw_text == r.visible()));
+    assert!(!c.transcript().contains("बताओंगे"));
+    c.languages.push("ja".into());
+    c.insert(2000, 1, "あの");
+    assert!(c.transcript().ends_with("あの"));
 }
