@@ -1,6 +1,6 @@
 use super::*;
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct QueuedQuestion {
+pub(super) struct QuestionDraft {
     pub request_id: Option<String>,
     pub text: String,
     pub image: Option<Vec<u8>>,
@@ -16,7 +16,7 @@ pub(super) fn hint_key(s: &str) -> String {
         .join(" ")
 }
 type Prepared = (store::MeetingTopics, Vec<(String, String)>, String);
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
     Brief,
@@ -32,31 +32,11 @@ pub(super) enum Split {
     Live,
 }
 #[derive(Default)]
-pub(super) struct Workspace {
-    pub panels: Vec<Page>,
-    pub hidden: bool,
-    pub modal: Option<Page>,
-    pub zoom: bool,
+pub(super) struct MeetingSession {
     pub tab: Tab,
     pub inspect_pending: bool,
     pub rename: bool,
     pub suggested: String,
-    pub saved_sidebar: bool,
-    pub no_hints: bool,
-    pub no_summary: bool,
-    pub folded: bool,
-    pub width: f32,
-    pub tool_share: f32,
-    pub drag: Option<(Split, f32, f32, f32)>,
-    pub handle: Option<Split>,
-    pub devices: Vec<String>,
-    pub key_profile: String,
-    pub picker: String,
-    pub filter: String,
-    pub menu: String,
-    pub prompt: String,
-    pub pair: bool,
-    pub show_prompt: bool,
     pub image: Option<Vec<u8>>,
     pub files: Vec<(String, String)>,
     pub selected: Option<usize>,
@@ -67,52 +47,77 @@ pub(super) struct Workspace {
     pub hint_misses: u8,
     pub retry_hint_at: Option<Instant>,
     pub retry_analysis_at: Option<Instant>,
-
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
     pub expanded: [bool; 2],
     pub undo_topic: Option<(usize, store::Topic, bool)>,
-    pub add_topic: bool,
-    pub goal: bool,
-    pub references: bool,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
-    pub undone: Option<usize>,
+    pub undone: Option<A>,
     pub why: bool,
-    pub bill: bool,
-    pub period: String,
     pub quality_filter: String,
-    pub update_checked: Option<Instant>,
+    pub gap: Option<usize>,
     pub pending_repair: bool,
     pub finishing: bool,
     pub stopping: bool,
-    pub blocked_close: bool,
     pub dismissed_meter_error: Option<String>,
-    pub notice: Option<&'static str>,
-    pub work_started: Option<Instant>,
-    pub work_seconds: u64,
-    pub progress_count: Option<(usize, usize)>,
-    pub failed_questions: Vec<QueuedQuestion>,
+    pub failed_questions: Vec<QuestionDraft>,
     pub questions_error: Option<String>,
-    pub answer_scroll: ScrollHandle,
-    pub queued_question: Option<QueuedQuestion>,
-    pub catalog_checked: Option<Instant>,
     pub elapsed: BTreeMap<&'static str, u64>,
     pub last_summary: String,
     pub hinted: String,
-    pub active_question: Option<QueuedQuestion>,
-    pub queued: Option<&'static str>,
+    pub active_question: Option<QuestionDraft>,
     pub last_preview: String,
     pub preview_ms: u64,
     pub urgent: bool,
     pub hint_requested: bool,
     pub memory_due: u64,
-    pub loading: Option<String>,
-    pub catalog_error: String,
     pub comparison: super::documents::Comparison,
     pub failed: Vec<&'static str>,
     pub last_tick_save: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub panels: Vec<Page>,
+    pub hidden: bool,
+    pub modal: Option<Page>,
+    pub zoom: bool,
+    pub saved_sidebar: bool,
+    pub no_hints: bool,
+    pub no_summary: bool,
+    pub folded: bool,
+    pub width: f32,
+    pub tool_share: f32,
+    pub handle: Option<Split>,
+    pub layout_revision: u64,
+    pub devices: Vec<String>,
+    pub key_profile: String,
+    pub picker: String,
+    pub filter: String,
+    pub menu: String,
+    pub prompt: String,
+    pub pair: bool,
+    pub show_prompt: bool,
+
+    pub add_topic: bool,
+    pub goal: bool,
+    pub references: bool,
+    pub bill: bool,
+    pub period: String,
+    pub update_checked: Option<Instant>,
+    pub checking: bool,
+    pub blocked_close: bool,
+    pub notice: Option<&'static str>,
+    pub work_started: Option<Instant>,
+    pub work_seconds: u64,
+    pub progress_count: Option<(usize, usize)>,
+    pub answer_scroll: ScrollHandle,
+    pub hint_scroll: ScrollHandle,
+    pub catalog_checked: Option<Instant>,
+    pub loading: Option<String>,
+    pub catalog_error: String,
     pub prepared: Option<Prepared>,
 }
 impl Workspace {
@@ -171,14 +176,22 @@ impl Desktop {
     pub(super) fn hotkey(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if key == "escape" {
+            if self.session.tab == Tab::Quality
+                && self.progress.is_some()
+                && self.ui.modal.is_none()
+            {
+                return;
+            }
             if !self.ui.menu.is_empty() {
                 self.ui.menu.clear();
             } else if !self.ui.picker.is_empty() && self.ui.visible(Page::Models) {
                 self.ui.picker.clear();
             } else if self.ui.modal.is_some() {
                 self.close_modal(w, cx);
-            } else if self.ui.rename {
-                self.ui.rename = false;
+            } else if self.ui.visible(Page::Language) && !self.get("term_filter", cx).is_empty() {
+                self.set("term_filter", "", w, cx);
+            } else if self.session.rename {
+                self.session.rename = false;
             } else if self.ui.docked()
                 && let Some(p) = self.ui.panels.last().copied()
             {
@@ -193,38 +206,45 @@ impl Desktop {
         }
         if key == "enter" && !e.keystroke.modifiers.shift {
             let focused = |name: &str| self.fields[name].read(cx).focus_handle(cx).is_focused(w);
-            let id = if self.ui.modal.is_none()
+            let id = if self.ui.visible(Page::Keys)
+                && self.ui.modal.is_none()
+                && let Some(provider) = ["openai", "claude", "gemini"]
+                    .into_iter()
+                    .find(|key| focused(&format!("{key}_key")))
+            {
+                A::SaveKey(provider)
+            } else if self.ui.modal.is_none()
                 && (if self.recording {
                     self.ui.visible(Page::Ask)
                 } else {
-                    self.id.is_some() && self.ui.tab == Tab::Questions
+                    self.id.is_some() && self.session.tab == Tab::Questions
                 })
                 && self.areas["question"]
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(w)
             {
-                "ask"
+                A::Ask
             } else if focused("model_search")
                 && !self.ui.picker.is_empty()
                 && self.ui.visible(Page::Models)
             {
-                "choose-first"
+                A::ChooseFirst
             } else if focused("term_input") {
-                "term-add"
+                A::TermAdd
             } else if focused("topic") {
-                "topic"
+                A::Topic
             } else if focused("title_edit") {
-                "rename"
+                A::Rename
             } else if focused("language_search") {
-                "language-add"
+                A::LanguageAdd("")
             } else if focused("speaker")
                 && (self.ui.modal == Some(Page::Speaker)
                     || self.ui.modal.is_none()
-                        && self.ui.tab == Tab::Quality
+                        && self.session.tab == Tab::Quality
                         && self.editing.is_some())
             {
-                "speaker"
+                A::Speaker
             } else {
                 return;
             };
@@ -243,6 +263,7 @@ impl Desktop {
                 "end" => 20.,
                 _ => return,
             };
+            self.ui.layout_revision += 1;
             self.resize(
                 split,
                 match split {
@@ -282,6 +303,13 @@ impl Desktop {
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
     }
     pub(super) fn close_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.modal == Some(Page::Update) && self.busy.is_some() {
+            return;
+        }
+        w.close_dialog(cx);
+        self.modal_closed(w, cx);
+    }
+    pub(super) fn modal_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.probe.take().is_some() {
             let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
@@ -312,15 +340,13 @@ impl Desktop {
     }
     pub(super) fn menu_action(
         &mut self,
-        key: &str,
-        arg: &str,
+        action: A,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let idle = !self.recording && !self.working();
-        let i = arg.parse::<usize>().unwrap_or_default();
-        match key {
-            "settings" => {
+        match action {
+            A::Settings => {
                 let visible = self
                     .ui
                     .panels
@@ -335,84 +361,75 @@ impl Desktop {
                     self.clear_keys(w, cx);
                 }
             }
-            "panel" => {
-                let p = match arg {
-                    "audio" => Page::Audio,
-                    "models" => Page::Models,
-                    "terms" => Page::Language,
-                    "prompts" => Page::Prompts,
-                    "topics" => Page::Topics,
-                    "keys" => Page::Keys,
-                    "notes" => Page::Notes,
-                    "qa" => Page::Ask,
-                    "costs" | "bill" => {
-                        let detail = arg == "bill";
-                        if self.ui.bill != detail {
-                            self.ui.remove(Page::Costs);
-                        }
-                        self.ui.bill = detail;
-                        Page::Costs
-                    }
-                    _ => return Ok(false),
-                };
+            A::Panel(p) => {
+                if p == Page::Costs && self.ui.bill {
+                    self.ui.remove(p);
+                    self.ui.bill = false;
+                }
                 self.select_panel(p, w, cx);
             }
-            "modal" => {
-                let page = match arg {
-                    "history" if self.recording => Page::History,
-                    "locale" if idle => Page::Locale,
-                    "updates" if idle => Page::Update,
-                    "teams" if idle => Page::Tools,
-                    _ => return Ok(true),
-                };
-                self.ui.modal = Some(page);
-                self.navigate(page, w, cx);
+            A::Bill => {
+                if !self.ui.bill {
+                    self.ui.remove(Page::Costs);
+                }
+                self.ui.bill = true;
+                self.select_panel(Page::Costs, w, cx);
+            }
+            A::ClosePanel(p) => self.close_panel(p, w, cx),
+            A::Modal(Page::History) if self.recording => self.open_modal(Page::History, w, cx),
+            A::Modal(page) if idle && page != Page::History => {
+                self.open_modal(page, w, cx);
                 if page == Page::Tools {
-                    self.click("teams", w, cx);
+                    self.click(A::Teams, w, cx);
                 }
             }
-            "close" => self.close_modal(w, cx),
-            "zoom" => self.ui.zoom = !self.ui.zoom,
-            "hide-hints" => {
+            A::Close => self.close_modal(w, cx),
+            A::Zoom => self.ui.zoom = !self.ui.zoom,
+            A::HideHints => {
                 self.ui.no_hints = !self.ui.no_hints;
                 self.hover = false;
             }
-            "hide-notes" => self.ui.no_summary = !self.ui.no_summary,
-            "fold" => self.ui.folded = !self.ui.folded,
-            "show-why" => self.ui.why = !self.ui.why,
-            "undo-hint" => {
-                if let Some(index) = self.ui.undone.take() {
-                    self.click(&format!("hide/{index}"), w, cx);
-                    self.ui.undone = None;
+            A::HideNotes => self.ui.no_summary = !self.ui.no_summary,
+            A::Fold => self.ui.folded = !self.ui.folded,
+            A::ShowWhy => self.session.why = !self.session.why,
+            A::UndoHint => {
+                if let Some(undo) = self.session.undone.take() {
+                    self.click(undo, w, cx);
+                    self.session.undone = None;
                 }
             }
-            "tab" if !self.recording && self.id.is_some() => {
+            A::Tab(arg) if !self.recording && self.id.is_some() => {
+                if self.session.tab == Tab::Quality && self.progress.is_some() {
+                    return Ok(());
+                }
+                if arg == Tab::Quality && self.session.tab != Tab::Quality {
+                    self.session.quality_filter.clear();
+                    self.session.comparison = Default::default();
+                    self.review = Value::Null;
+                    self.editing = None;
+                    self.session.gap = None;
+                }
                 w.focus(&self.focus, cx);
-                self.ui.tab = match arg {
-                    "full" => Tab::Full,
-                    "questions" => {
-                        self.ui.answer_scroll.scroll_to_bottom();
-                        Tab::Questions
+                self.session.tab = arg;
+                match arg {
+                    Tab::Questions => self.ui.answer_scroll.scroll_to_bottom(),
+                    Tab::History => {
+                        self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx))
                     }
-                    "quality" => Tab::Quality,
-                    "history" => {
-                        self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx));
-                        Tab::History
-                    }
-                    _ => Tab::Brief,
-                };
-                if self.ui.tab == Tab::Quality && self.review.is_null() {
-                    self.ui.inspect_pending = true;
+                    _ => {}
+                }
+                if self.session.tab == Tab::Quality && self.review.is_null() {
+                    self.session.inspect_pending = true;
                     self.inspect_if_ready(w, cx);
                 }
             }
-            "edit-title" if idle => {
+            A::EditTitle if idle => {
                 self.set("title_edit", self.meeting_heading(cx), w, cx);
-                self.ui.rename = true;
+                self.session.rename = true;
             }
-            "cancel-title" => self.ui.rename = false,
-            "suggest-title" => {
-                let mut list = vec![self.ui.suggested.clone()];
+            A::CancelTitle => self.session.rename = false,
+            A::SuggestTitle => {
+                let mut list = vec![self.session.suggested.clone()];
                 list.extend(
                     self.summary
                         .lines()
@@ -429,27 +446,20 @@ impl Desktop {
                     self.set("title_edit", list[next].clone(), w, cx);
                 }
             }
-            "all" => crate::show_files(&self.backend, None)?,
-            "theme" => {
-                if (arg == "light") != self.prefs.light {
-                    self.click("toggle/theme", w, cx)
-                }
+            A::All => crate::show_files(&self.backend, None)?,
+            A::Theme(light) => {
+                self.prefs.light = Some(light);
+                self.apply_theme(w, cx);
+                self.persist(cx)?;
             }
-            "locale" if idle => {
-                if (arg == "pl") != self.prefs.polish {
-                    self.click("toggle/ui", w, cx);
+            A::Locale(pl) if idle => {
+                if pl != self.prefs.polish {
+                    self.click(A::Toggle(Flag::Ui), w, cx);
                 }
                 self.close_modal(w, cx);
             }
-            "menu" => {
-                if self.ui.menu == arg {
-                    self.ui.menu.clear()
-                } else {
-                    self.ui.menu = arg.into()
-                }
-            }
-            "qa-prompt" => self.ui.show_prompt = !self.ui.show_prompt,
-            "prompt" => {
+            A::QaPrompt => self.ui.show_prompt = !self.ui.show_prompt,
+            A::Prompt(arg) => {
                 let mut items = self.ui.prompt.split_whitespace().collect::<Vec<_>>();
                 if items.contains(&arg) {
                     items.retain(|v| *v != arg)
@@ -458,23 +468,23 @@ impl Desktop {
                 }
                 self.ui.prompt = items.join(" ");
             }
-            "reset" => self.set(arg, prompt(arg), w, cx),
-            "pair" if idle => self.ui.pair = !self.ui.pair,
-            "add-toggle" => self.ui.add_topic = !self.ui.add_topic,
-            "goal" => {
+            A::Reset(arg) => self.set(&arg, prompt(&arg), w, cx),
+            A::Pair if idle => self.ui.pair = !self.ui.pair,
+            A::AddToggle => self.ui.add_topic = !self.ui.add_topic,
+            A::Goal => {
                 if self.ui.goal {
                     self.save_topics(cx)?;
                 }
                 self.ui.goal = !self.ui.goal;
             }
-            "refs" => self.ui.references = !self.ui.references,
-            "delete-ref" => {
-                if i < self.ui.files.len() {
-                    self.ui.files.remove(i);
+            A::Refs => self.ui.references = !self.ui.references,
+            A::DeleteRef(i) => {
+                if i < self.session.files.len() {
+                    self.session.files.remove(i);
                 }
             }
-            "undo-topic" => {
-                if let Some((index, old, removed)) = self.ui.undo_topic.clone() {
+            A::UndoTopic => {
+                if let Some((index, old, removed)) = self.session.undo_topic.clone() {
                     let mut current = self.topics.clone();
                     if removed {
                         if !current
@@ -502,10 +512,10 @@ impl Desktop {
                         }
                     }
                     self.commit_topics(current, cx)?;
-                    self.ui.undo_topic = None;
+                    self.session.undo_topic = None;
                 }
             }
-            "delete-topic" if i < self.topics.topics.len() => {
+            A::DeleteTopic(i) if i < self.topics.topics.len() => {
                 let mut updated = self.topics.clone();
                 let item = updated.topics.remove(i);
                 if !updated.memory.is_object() {
@@ -518,30 +528,30 @@ impl Desktop {
                 removed.push(json!(hint_key(&item.title)));
                 updated.memory["removed"] = json!(removed);
                 self.commit_topics(updated, cx)?;
-                self.ui.undo_topic = Some((i, item, true));
-                self.ui.selected = None;
+                self.session.undo_topic = Some((i, item, true));
+                self.session.selected = None;
             }
-            "group" if i < 2 => self.ui.expanded[i] = !self.ui.expanded[i],
-            "bring" if self.recording && self.prefs.analysis => {
+            A::Group(i) if i < 2 => self.session.expanded[i] = !self.session.expanded[i],
+            A::Bring(i) if self.recording && self.prefs.analysis => {
                 self.save_topics(cx)?;
                 if let Some(topic) = self.topics.topics.get(i) {
-                    self.ui.priority = topic.fields["id"].as_str().unwrap_or_default().into();
+                    self.session.priority = topic.fields["id"].as_str().unwrap_or_default().into();
                     self.ui.no_hints = false;
-                    self.click("hint", w, cx);
+                    self.click(A::Hint, w, cx);
                 }
             }
-            "expand-topic" => {
-                self.ui.selected = if self.ui.selected == Some(i) {
+            A::ExpandTopic(i) => {
+                self.session.selected = if self.session.selected == Some(i) {
                     None
                 } else {
                     Some(i)
                 }
             }
-            "evidence" => {
+            A::Evidence(i) => {
                 if let Some(item) = self.topics.topics.get(i) {
-                    self.ui.selected = Some(i);
+                    self.session.selected = Some(i);
                     if !self.recording {
-                        self.ui.tab = Tab::Full;
+                        self.session.tab = Tab::Full;
                     }
                     if !item.quote.is_empty()
                         && let Some(n) = self
@@ -553,22 +563,22 @@ impl Desktop {
                     }
                 }
             }
-            "period" => self.ui.period = arg.into(),
-            "retry-quality" if idle => self.review(crate::quality::Action::Inspect, w, cx),
-            "review-filter" => self.ui.quality_filter = arg.into(),
-            "clear-image" => self.ui.image = None,
-            "cancel-edit" => self.editing = None,
-            "transcribe" if idle => {
+            A::Period(arg) => self.ui.period = arg,
+            A::RetryQuality if idle => self.review(crate::quality::Action::Inspect, w, cx),
+            A::ReviewFilter(arg) => self.session.quality_filter = arg.into(),
+            A::ClearImage => self.session.image = None,
+            A::CancelEdit => self.editing = None,
+            A::Transcribe(i) if idle => {
                 self.editing = Some(i);
-                self.click("repair", w, cx);
+                self.click(A::Repair, w, cx);
             }
-            "retry" | "retry-failed" => {
+            A::Retry(i) | A::RetryFailed(i) => {
                 if self.can_ask() {
                     let mut question = self.question_state(cx);
                     let mut consume = false;
-                    if key == "retry-failed" {
-                        let Some(failed) = self.ui.failed_questions.get(i) else {
-                            return Ok(true);
+                    if matches!(action, A::RetryFailed(_)) {
+                        let Some(failed) = self.session.failed_questions.get(i) else {
+                            return Ok(());
                         };
                         question.text.clone_from(&failed.text);
                         question.image.clone_from(&failed.image);
@@ -576,7 +586,7 @@ impl Desktop {
                         question.request_id.clone_from(&failed.request_id);
                     } else {
                         let Some(q) = self.questions.get(i).filter(|q| q.answer.is_none()) else {
-                            return Ok(true);
+                            return Ok(());
                         };
                         question.text.clone_from(&q.question);
                         question.reply = q.reply_to;
@@ -594,27 +604,27 @@ impl Desktop {
                     }
                     self.request_with("ask", Some(question), w, cx)?;
                     if consume {
-                        self.ui.image = None;
+                        self.session.image = None;
                     }
                 }
             }
-            "forget" if i < self.ui.learned.len() => {
-                let (field, value) = self.ui.learned.remove(i);
+            A::Forget(i) if i < self.session.learned.len() => {
+                let (field, value) = self.session.learned.remove(i);
                 let mut terms = actions::entries(&self.get(field, cx));
                 terms.retain(|v| v != &value);
-                self.ui.ignored.push(value);
+                self.session.ignored.push(value);
                 self.set(field, terms.join(", "), w, cx);
                 self.apply(cx)?;
             }
-            "ignore" => {
+            A::Ignore(i) => {
                 if let Some(v) = self.suggestions.get(i) {
-                    self.ui
+                    self.session
                         .ignored
                         .push(v["value"].as_str().unwrap_or_default().into());
                 }
             }
-            _ => return Ok(false),
+            other => self.settings_action(other, w, cx)?,
         }
-        Ok(true)
+        Ok(())
     }
 }

@@ -133,6 +133,7 @@ fn metadata(event: &Value) -> Option<Value> {
             | "hint_empty"
             | "hint_preview"
             | "hint_cleared"
+            | "request_started"
             | "request_finished"
             | "request_failed"
     ) {

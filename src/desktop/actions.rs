@@ -1,6 +1,137 @@
 use super::*;
 use crate::quality::Action as Edit;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Flag {
+    Ui,
+    Teams,
+    Voices,
+    Adaptive,
+    Polish,
+    Analysis,
+    Metrics,
+    UseQa,
+    AutoRepair,
+    Listen,
+    Final,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UiAction {
+    Sidebar,
+    Follow,
+    Dismiss,
+    Refresh,
+    Folder,
+    New,
+    Open(String),
+    Rename,
+    Start,
+    Pause,
+    Stop,
+    ApplyAudio,
+    Device(usize),
+    Speech(String),
+    Add(usize),
+    Toggle(Flag),
+    Teams,
+    Topic,
+    Cover(usize),
+    Later(usize),
+    Reopen(usize),
+    Edit(usize),
+    Speaker,
+    Channel,
+    Row(usize),
+    Text,
+    Repair,
+    RepairAll,
+    Undo,
+    Reply(Option<usize>),
+    IncludeQ(usize),
+    IncludeA(usize),
+    Ask,
+    Hint,
+    Summary,
+    Final,
+    Pin(usize),
+    Hide(usize),
+    Check,
+    Releases,
+    Install,
+    Prices,
+    Settings,
+    Panel(Page),
+    Modal(Page),
+    Close,
+    Zoom,
+    HideHints,
+    HideNotes,
+    Fold,
+    ShowWhy,
+    UndoHint,
+    Tab(Tab),
+    EditTitle,
+    CancelTitle,
+    SuggestTitle,
+    All,
+    Theme(bool),
+    Locale(bool),
+    QaPrompt,
+    Prompt(&'static str),
+    Reset(String),
+    Pair,
+    AddToggle,
+    Goal,
+    Refs,
+    DeleteRef(usize),
+    UndoTopic,
+    DeleteTopic(usize),
+    Group(usize),
+    Bring(usize),
+    ExpandTopic(usize),
+    Evidence(usize),
+    Period(String),
+    RetryQuality,
+    ReviewFilter(&'static str),
+    ClearImage,
+    CancelEdit,
+    Transcribe(usize),
+    Retry(usize),
+    RetryFailed(usize),
+    Forget(usize),
+    Ignore(usize),
+    Profile(String),
+    KeyAccount(String),
+    SaveKey(&'static str),
+    RemoveKey(&'static str),
+    Picker(&'static str),
+    Provider(&'static str),
+    Kind(&'static str),
+    Models,
+    CustomModel,
+    Choose(String),
+    ChooseFirst,
+    Delay(String),
+    HintTime(String),
+    NoteTime(String),
+    LangMode(String),
+    TermMode(String),
+    TermAdd,
+    LanguageAdd(&'static str),
+    LangRemove(usize),
+    TermRemove(usize),
+    FilesRef,
+    Image,
+    ImportTeams,
+    ApplyTeams,
+    EditGap(usize),
+    Gap(usize),
+    Unknown,
+    Bill,
+    ClosePanel(Page),
+}
+
 pub(super) fn entries(s: &str) -> Vec<String> {
     let mut list = Vec::new();
     for word in s
@@ -25,6 +156,16 @@ pub(super) fn split_line(s: &str) -> (&str, &str, &str) {
     }
 }
 
+fn speaker_input(name: &str) -> &str {
+    crate::i18n::current().speaker(name.trim_end_matches(" (?)"))
+}
+
+// A longer decode often replaces the previous sentence-ending punctuation.
+fn extension(old: &str, new: &str) -> bool {
+    let prefix = old.trim_end_matches(['.', ',', '?', '!', '…']);
+    !prefix.is_empty() && new.len() > old.len() && new.starts_with(prefix)
+}
+
 // The audio streams complete independently. Match old utterances in order,
 // allowing insertions and remote speaker identification without treating either as an edit.
 pub(super) fn turn_positions<'a>(
@@ -36,7 +177,10 @@ pub(super) fn turn_positions<'a>(
         let (time, speaker, text) = split_line(line);
         available.find_map(|(i, candidate)| {
             let (t, s, words) = split_line(candidate);
-            (time == t && (speaker == "Ja") == (s == "Ja") && text == words).then_some(i)
+            (time == t
+                && (speaker == "Ja") == (s == "Ja")
+                && (text == words || !time.is_empty() && extension(text, words)))
+            .then_some(i)
         })
     })
     .collect()
@@ -78,22 +222,13 @@ impl Desktop {
         }
     }
     pub(super) fn captions(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.recording
-            && self.transcript != text
-            && text
-                .lines()
-                .last()
-                .is_some_and(|s| s.ends_with(['?', '？']) && !s.contains("] Ja · "))
-        {
-            self.ui.urgent = true;
-        }
         if self.transcript == text {
             return;
         }
-        if self.recording && self.transcript != text {
+        if self.recording {
             let ms = self.ms();
             for key in ["summary", "hint", "memory"] {
-                self.ui.waiting.entry(key).or_insert(ms);
+                self.session.waiting.entry(key).or_insert(ms);
             }
         }
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -105,24 +240,38 @@ impl Desktop {
         if !self.topics.topics.is_empty() || self.topics.memory["reviews"].is_array() {
             conversation::reconcile(&mut self.topics, &text);
         }
+        if self.recording
+            && lines.len() > self.lines.len()
+            && lines
+                .last()
+                .is_some_and(|s| s.ends_with(['?', '？']) && !s.contains("] Ja · "))
+        {
+            self.session.urgent = true;
+        }
         if same < self.lines.len() && self.id.is_some() {
             let positions = turn_positions(self.lines.iter().map(String::as_str), &lines);
             if let Some(mapping) = &positions {
-                for item in &mut self.ui.addressed {
+                assistant::advance_cursor(
+                    &mut self.topics.memory,
+                    &self.transcript,
+                    &lines,
+                    mapping,
+                );
+                for item in &mut self.session.addressed {
                     item.remap(mapping, &lines);
                 }
             } else {
-                self.ui.addressed.clear();
+                self.session.addressed.clear();
             }
             if positions.is_some() && self.lines.len() == lines.len() {
-                if self.last_analysis == self.transcript {
-                    self.last_analysis = text.clone();
-                }
-                if self.ui.hinted == self.transcript {
-                    self.ui.hinted = text.clone();
-                }
-                if self.ui.last_summary == self.transcript {
-                    self.ui.last_summary = text.clone();
+                for anchor in [
+                    &mut self.last_analysis,
+                    &mut self.session.hinted,
+                    &mut self.session.last_summary,
+                ] {
+                    if *anchor == self.transcript {
+                        anchor.clone_from(&text);
+                    }
                 }
             } else if positions.is_none() {
                 for h in &mut self.hints {
@@ -130,8 +279,8 @@ impl Desktop {
                         h.hidden = true;
                     }
                 }
-                self.ui.held_hints.clear();
-                self.ui.undone = None;
+                self.session.held_hints.clear();
+                self.session.undone = None;
             }
         }
         self.list.splice(same..self.lines.len(), lines.len() - same);
@@ -142,42 +291,7 @@ impl Desktop {
         self.transcript = text;
     }
     fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.ui.quality_filter.clear();
-        self.ui.inspect_pending = false;
-        self.ui.comparison = Default::default();
-        self.ui.tab = Tab::Brief;
-        self.ui.rename = false;
-        self.ui.suggested.clear();
-        self.ui.files.clear();
-        self.ui.selected = None;
-        self.ui.priority.clear();
-        self.ui.held_hints.clear();
-        self.ui.hint_run = None;
-        self.ui.analysis_misses = 0;
-        self.ui.hint_misses = 0;
-        self.ui.retry_hint_at = None;
-        self.ui.retry_analysis_at = None;
-        self.ui.addressed.clear();
-        self.ui.waiting.clear();
-        self.ui.expanded = Default::default();
-        self.ui.undo_topic = None;
-        self.ui.ignored.clear();
-        self.ui.learned.clear();
-        self.ui.image = None;
-        self.ui.queued = None;
-        self.ui.queued_question = None;
-        self.ui.active_question = None;
-        self.ui.failed_questions.clear();
-        self.ui.questions_error = None;
-        self.ui.hinted.clear();
-        self.ui.hint_requested = false;
-        self.ui.urgent = false;
-        self.ui.last_preview.clear();
-        self.ui.last_summary.clear();
-        self.ui.failed.clear();
-        self.ui.undone = None;
-        self.ui.pending_repair = false;
-        self.ui.finishing = false;
+        self.session = MeetingSession::default();
         self.id = None;
         self.end_after = false;
         self.speaker_target = None;
@@ -190,7 +304,7 @@ impl Desktop {
         self.review = Value::Null;
         self.hints.clear();
         self.suggestions.clear();
-        self.output.clear();
+
         self.last_analysis.clear();
         self.last_hint = 0;
         self.last_summary = 0;
@@ -231,7 +345,7 @@ impl Desktop {
                         v.topics.goal = v.get("goal", cx);
                         v.ui.prepared = Some((
                             v.topics.clone(),
-                            std::mem::take(&mut v.ui.files),
+                            std::mem::take(&mut v.session.files),
                             v.get("topic", cx),
                         ));
                     }
@@ -243,7 +357,7 @@ impl Desktop {
                     v.set("manual", m.manual, w, cx);
                     v.set("goal", saved.topics.goal.clone(), w, cx);
                     v.topic_error = saved.topics_error;
-                    v.ui.questions_error = saved.questions_error.clone();
+                    v.session.questions_error = saved.questions_error.clone();
                     v.message = saved
                         .questions_error
                         .or_else(|| v.topic_error.clone())
@@ -261,8 +375,29 @@ impl Desktop {
             },
         );
     }
+    pub(super) fn begin_session(&mut self) {
+        let ms = self.ms();
+        self.hints.retain(|h| h.pinned && !h.hidden);
+        let old = std::mem::take(&mut self.session);
+        self.session = MeetingSession {
+            files: old.files,
+            failed_questions: old.failed_questions,
+            questions_error: old.questions_error,
+            image: old.image,
+            ignored: old.ignored,
+            learned: old.learned,
+            hinted: self.transcript.clone(),
+            last_summary: self.transcript.clone(),
+            initial_text: self.transcript.clone(),
+            memory_due: ms,
+            preview_ms: ms,
+            ..Default::default()
+        };
+        self.last_analysis.clone_from(&self.transcript);
+    }
+
     fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        if self.recording || self.busy.is_some() || self.processing.is_some() {
+        if self.recording || self.busy.is_some() || !self.streams.is_empty() {
             return Ok(());
         }
         if self.prefs.ids.is_empty() {
@@ -302,40 +437,20 @@ impl Desktop {
                     v.speaker_target = None;
                     v.recording = true;
                     v.paused = false;
-                    v.ui.dismissed_meter_error = None;
+                    v.session.dismissed_meter_error = None;
                     v.ui.saved_sidebar = v.sidebar;
                     v.sidebar = false;
-                    v.ui.rename = false;
+                    v.session.rename = false;
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
-                    v.ui.undone = None;
-                    v.hints.retain(|h| h.pinned && !h.hidden);
-                    v.ui.held_hints.clear();
-                    v.ui.addressed.clear();
-                    v.ui.priority.clear();
-                    v.ui.why = false;
-                    v.ui.last_summary.clear();
-                    v.ui.failed.clear();
-                    v.ui.analysis_misses = 0;
-                    v.ui.hint_misses = 0;
-                    v.ui.retry_hint_at = None;
-                    v.ui.retry_analysis_at = None;
-                    v.ui.hint_requested = false;
-                    v.ui.urgent = false;
-                    v.ui.waiting.clear();
-                    v.ui.last_preview.clear();
-                    v.ui.elapsed.clear();
-                    v.ui.last_tick_save = None;
-                    v.ui.memory_due = v.ms();
-                    v.ui.hinted.clear();
-                    v.ui.preview_ms = v.ms();
+                    v.begin_session();
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
                     v.last_summary = v.ms();
                     v.review = Value::Null;
-                    v.ui.inspect_pending = false;
+                    v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
-                    v.ui.initial_text = v.transcript.clone();
+
                     v.meter["revision"] = Value::Null;
                     v.log(if resume { "resume" } else { "start" });
                     if let Err(e) = v.save_topics(cx) {
@@ -353,18 +468,14 @@ impl Desktop {
         }
         let manual = self.get("manual", cx);
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
-        self.ui.stopping = true;
+        self.session.stopping = true;
         self.ui.work_started = Some(Instant::now());
         self.ui.work_seconds = 0;
-        self.ui.queued = None;
-        if let Some(q) = self.ui.queued_question.take() {
-            self.ui.failed_questions.push(q);
-        }
         self.ui.remove(Page::Notes);
         self.ui.remove(Page::Ask);
-        self.ui.image = None;
+        self.session.image = None;
         self.hover = false;
-        self.ui.files.clear();
+        self.session.files.clear();
         self.log("stop");
         self.task(
             w,
@@ -374,15 +485,15 @@ impl Desktop {
                 v.editing = None;
                 v.speaker_target = None;
                 v.recording = false;
-                v.ui.stopping = false;
+                v.session.stopping = false;
                 v.paused = false;
                 v.busy = None;
                 v.sidebar = v.ui.saved_sidebar;
-                v.ui.tab = Tab::Brief;
+                v.session.tab = Tab::Brief;
                 v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
-                    v.ui.pending_repair = status["quality"] == true
+                    v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
                         && v.get("speech", cx).starts_with("gpt-");
                     v.message = status["error"].as_str().unwrap_or_default().into();
@@ -392,7 +503,7 @@ impl Desktop {
                     }
                 }
                 v.end_after = v.prefs.analysis && v.prefs.final_notes;
-                v.ui.finishing = true;
+                v.session.finishing = true;
                 v.reload(w, cx);
                 v.refresh(w, cx);
             },
@@ -410,17 +521,17 @@ impl Desktop {
                 if let Ok(saved) = r {
                     v.questions = saved.questions;
                     v.ui.answer_scroll.scroll_to_bottom();
-                    v.ui.questions_error = saved.questions_error;
-                    v.ui.failed_questions.retain(|failed| {
+                    v.session.questions_error = saved.questions_error;
+                    v.session.failed_questions.retain(|failed| {
                         !v.questions
                             .iter()
                             .any(|q| q.answer.is_some() && q.request_id == failed.request_id)
                     });
-                    if let Some(err) = v.ui.questions_error.clone() {
+                    if let Some(err) = v.session.questions_error.clone() {
                         v.message = err;
                     }
-                    v.summary = saved.document.summary;
                     if !v.recording {
+                        v.summary = saved.document.summary;
                         v.meter["costs"] = json!(saved.document.costs);
                         v.captions(saved.document.transcript, cx);
                     }
@@ -445,17 +556,18 @@ impl Desktop {
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
         self.update_activity(now, cx);
-        if let Some(rx) = &self.stream {
-            let previous = self.output.len();
-            self.output.extend(rx.try_iter());
-            if self.output.len() != previous {
-                if self.processing == Some("ask") {
+        let mut preview = false;
+        for (&mode, stream) in &mut self.streams {
+            if stream.drain(mode) {
+                if mode == "ask" {
                     self.ui.answer_scroll.scroll_to_bottom();
-                } else {
-                    self.stream_hints(cx);
                 }
+                preview |= mode == "hint";
                 cx.notify();
             }
+        }
+        if preview {
+            self.stream_hints(cx);
         }
         if let Some(rx) = &self.progress
             && let Some((i, n)) = rx.try_iter().last()
@@ -494,8 +606,8 @@ impl Desktop {
                             v.suggestions = items.clone();
                             v.learn(w, cx);
                         }
-                        if data["error"].as_str() != v.ui.dismissed_meter_error.as_deref() {
-                            v.ui.dismissed_meter_error = None;
+                        if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
+                            v.session.dismissed_meter_error = None;
                         }
                         v.meter = data;
                         let mut peak = 0f32;
@@ -520,16 +632,16 @@ impl Desktop {
                 .update_checked
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(21600))
         {
-            self.click("check", w, cx);
+            self.click(A::Check, w, cx);
         }
         if self.ui.goal
             && self.get("goal", cx) != self.topics.goal
             && self
-                .ui
+                .session
                 .last_tick_save
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(650))
         {
-            self.ui.last_tick_save = Some(now);
+            self.session.last_tick_save = Some(now);
             if let Err(e) = self.save_topics(cx) {
                 self.message = e
             }
@@ -607,7 +719,7 @@ impl Desktop {
                 self.prefs.term_mode == "auto"
             };
             let term = value["value"].as_str().unwrap_or_default();
-            if term.is_empty() || self.ui.ignored.iter().any(|v| v == term) {
+            if term.is_empty() || self.session.ignored.iter().any(|v| v == term) {
                 continue;
             }
             let langs = entries(&self.get("languages", cx));
@@ -642,8 +754,8 @@ impl Desktop {
         if list.iter().any(|s| s.eq_ignore_ascii_case(term)) {
             return false;
         }
-        self.ui.learned.insert(0, (key, term.into()));
-        self.ui.learned.truncate(4);
+        self.session.learned.insert(0, (key, term.into()));
+        self.session.learned.truncate(4);
         list.push(term.into());
         self.set(key, list.join(", "), w, cx);
         true
@@ -708,18 +820,18 @@ impl Desktop {
                     h.hidden = true;
                 }
             }
-            self.ui.hinted.clear();
-            self.ui.held_hints.clear();
-            self.ui.undone = None;
-            self.ui.priority.clear();
+            self.session.hinted.clear();
+            self.session.held_hints.clear();
+            self.session.undone = None;
+            self.session.priority.clear();
         }
         self.sync_hints();
         Ok(())
     }
     pub(super) fn inspect_if_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.ui.inspect_pending && !self.working() {
-            self.ui.inspect_pending = false;
-            if self.ui.tab == Tab::Quality && !self.recording && self.review.is_null() {
+        if self.session.inspect_pending && !self.working() {
+            self.session.inspect_pending = false;
+            if self.session.tab == Tab::Quality && !self.recording && self.review.is_null() {
                 self.review(Edit::Inspect, w, cx);
             }
         }
@@ -761,8 +873,8 @@ impl Desktop {
                         }
                         v.message.push_str(warning);
                     }
-                    if v.ui.quality_filter.is_empty() {
-                        v.ui.quality_filter = if data["issues"] != 0 {
+                    if v.session.quality_filter.is_empty() {
+                        v.session.quality_filter = if data["issues"] != 0 {
                             "issues"
                         } else if data["unknown"] != 0 {
                             "unknown"
@@ -771,7 +883,8 @@ impl Desktop {
                         }
                         .into();
                     }
-                    v.ui.comparison.align(&data);
+                    v.session.gap = None;
+                    v.session.comparison.align(&data);
                     v.review = data;
                     v.editing = None;
                     v.speaker_target = None;
@@ -834,42 +947,28 @@ impl Desktop {
 }
 
 impl Desktop {
-    pub(super) fn click(&mut self, action: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let (key, arg) = action.split_once('/').unwrap_or((action, ""));
-        if key == "dismiss" && self.ui.blocked_close {
+    pub(super) fn click(&mut self, action: UiAction, w: &mut Window, cx: &mut Context<Self>) {
+        if action == A::Dismiss && self.ui.blocked_close {
             self.ui.blocked_close = false;
             cx.notify();
             return;
         }
-        if key == "dismiss" && self.message.is_empty() && self.recording {
-            self.ui.dismissed_meter_error = self.meter["error"].as_str().map(str::to_owned);
+        if action == A::Dismiss && self.message.is_empty() && self.recording {
+            self.session.dismissed_meter_error = self.meter["error"].as_str().map(str::to_owned);
         }
         self.message.clear();
         self.ui.notice = None;
         self.ui.blocked_close = false;
-        if let Err(e) = self.command(key, arg, w, cx) {
+        if let Err(e) = self.command(action, w, cx) {
             self.message = e
         }
         cx.notify();
     }
-    fn command(
-        &mut self,
-        key: &str,
-        arg: &str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let idle = !self.recording
-            && !self.ui.finishing
-            && self.busy.is_none()
-            && self.processing.is_none();
-        let index = arg.parse::<usize>().unwrap_or_default();
+    fn command(&mut self, action: A, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let idle = !self.recording && !self.working();
         let id = self.id.clone().unwrap_or_default();
-        if self.menu_action(key, arg, w, cx)? || self.settings_action(key, arg, w, cx)? {
-            return Ok(());
-        }
-        match key {
-            "sidebar" => {
+        match action {
+            A::Sidebar => {
                 if self.ui.sidebar(f32::from(w.viewport_size().width)) == 0. {
                     self.ui.hidden = true;
                     self.sidebar = true;
@@ -878,46 +977,46 @@ impl Desktop {
                     self.sidebar = !self.sidebar;
                 }
             }
-            "follow" => {
+            A::Follow => {
                 self.list.set_follow_mode(FollowMode::Tail);
                 self.list.scroll_to_end();
             }
-            "dismiss" => {}
-            "refresh" => self.refresh(w, cx),
-            "folder" => crate::show_files(&self.backend, self.id.clone())?,
-            "new" if idle => {
+            A::Dismiss => {}
+            A::Refresh => self.refresh(w, cx),
+            A::Folder => crate::show_files(&self.backend, self.id.clone())?,
+            A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);
                 if let Some((topics, files, draft)) = self.ui.prepared.take() {
                     self.set("goal", topics.goal.clone(), w, cx);
                     self.topics = topics;
-                    self.ui.files = files;
+                    self.session.files = files;
                     self.set("topic", draft, w, cx);
                 }
                 self.refresh(w, cx);
             }
-            "open" if idle => {
+            A::Open(arg) if idle => {
                 self.navigate(Page::Setup, w, cx);
-                self.open(arg.into(), w, cx);
+                self.open(arg, w, cx);
             }
-            "rename" if idle => {
+            A::Rename if idle => {
                 let title = self.get("title_edit", cx);
                 crate::rename_meeting(&self.backend, id, title.clone())?;
                 self.set("title", title, w, cx);
-                self.ui.rename = false;
+                self.session.rename = false;
                 self.refresh(w, cx);
             }
-            "start" if idle => {
+            A::Start if idle => {
                 self.navigate(Page::Setup, w, cx);
                 self.start(w, cx)?;
             }
-            "pause" if self.recording && self.busy.is_none() => {
+            A::Pause if self.recording && self.busy.is_none() => {
                 self.paused = !self.paused;
                 crate::pause(&self.backend, self.paused);
                 self.log(if self.paused { "pause" } else { "continue" });
             }
-            "stop" => self.stop(w, cx),
-            "apply-audio" if self.busy.is_none() => {
+            A::Stop => self.stop(w, cx),
+            A::ApplyAudio if self.busy.is_none() => {
                 self.ui
                     .devices
                     .retain(|id| self.devices.iter().any(|d| &d.0 == id));
@@ -926,63 +1025,20 @@ impl Desktop {
                 }
                 self.devices_changed(self.ui.devices.clone(), w, cx)?;
             }
-            "device" if self.busy.is_none() => self.toggle_device(index),
-            "speech" if idle => {
+            A::Device(index) if self.busy.is_none() => self.toggle_device(index),
+            A::Speech(arg) if idle => {
                 self.ui.menu.clear();
                 self.set("speech", arg, w, cx);
                 self.update_rates(cx);
                 self.sync_models(w, cx);
                 self.persist(cx)?;
             }
-            "add" => {
+            A::Add(index) => {
                 self.adopt(index, w, cx);
                 self.apply(cx)?;
             }
-            "toggle" => {
-                let flag = match arg {
-                    "theme" => &mut self.prefs.light,
-                    "ui" => &mut self.prefs.polish,
-                    "teams" => &mut self.prefs.teams,
-                    "voices" => &mut self.prefs.voices,
-                    "adaptive" => &mut self.prefs.adaptive,
-                    "polish" => &mut self.prefs.polish_context,
-                    "analysis" if idle => &mut self.prefs.analysis,
-                    "metrics" => &mut self.prefs.metrics,
-                    "use-qa" => &mut self.prefs.use_qa,
-                    "auto-repair" if idle => &mut self.prefs.auto_repair,
-                    "listen" => &mut self.prefs.listen,
-                    "final" => &mut self.prefs.final_notes,
-                    _ => return Ok(()),
-                };
-                *flag = !*flag;
-                if arg == "theme" {
-                    Theme::change(
-                        if self.prefs.light {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        },
-                        Some(w),
-                        cx,
-                    );
-                }
-                if arg == "analysis" {
-                    self.sync_models(w, cx);
-                }
-                if arg == "ui" {
-                    let defaults = SETTINGS
-                        .iter()
-                        .map(|(k, _)| *k)
-                        .filter(|k| k.ends_with("_prompt") && self.get(k, cx) == prompt(k))
-                        .collect::<Vec<_>>();
-                    crate::i18n::set_ui_language(if self.prefs.polish { "pl" } else { "en" });
-                    for key in defaults {
-                        self.set(key, prompt(key), w, cx);
-                    }
-                }
-                self.apply(cx)?;
-            }
-            "teams" if idle => {
+            A::Toggle(arg) => self.toggle_setting(arg, idle, w, cx)?,
+            A::Teams if idle => {
                 let start = self.probe.is_none();
                 let result = crate::teams_test(
                     &self.backend,
@@ -991,104 +1047,38 @@ impl Desktop {
                 )?;
                 self.probe = start.then_some(result);
             }
-            "topic" => {
-                let mut topics = self.topics.clone();
-                let title = self.get("topic", cx).trim().to_owned();
-                let normalized = hint_key(&title);
-                if normalized.is_empty() {
-                    return Ok(());
-                }
-                if let Some(at) = topics
-                    .topics
-                    .iter()
-                    .position(|topic| hint_key(&topic.title) == normalized)
-                {
-                    if !matches!(topics.topics[at].status, store::TopicStatus::Open) {
-                        self.command("reopen", &at.to_string(), w, cx)?;
-                    }
-                } else {
-                    if let Some(removed) = topics.memory["removed"].as_array_mut() {
-                        removed.retain(|key| key.as_str() != Some(&normalized));
-                    }
-                    topics.topics.push(store::Topic {
-                        title,
-                        status: store::TopicStatus::Open,
-                        detail: String::new(),
-                        quote: String::new(),
-                        fields: Default::default(),
-                    });
-                    self.commit_topics(topics, cx)?;
-                    self.ui.undo_topic = None;
-                }
-                self.ui.add_topic = false;
-                self.set("topic", "", w, cx);
-            }
-            "cover" | "later" | "reopen" => {
+            A::Topic => self.add_topic(w, cx)?,
+            A::Cover(index) | A::Later(index) | A::Reopen(index) => {
                 use store::TopicStatus::*;
                 let mut topics = self.topics.clone();
                 if let Some(item) = topics.topics.get_mut(index) {
-                    item.status = match key {
-                        "cover" => Covered,
-                        "later" => Deferred,
+                    item.status = match action {
+                        A::Cover(_) => Covered,
+                        A::Later(_) => Deferred,
                         _ => Open,
                     };
                     item.fields.insert("manual".into(), json!(true));
                     let previous = self.topics.topics[index].clone();
                     self.commit_topics(topics, cx)?;
-                    self.ui.undo_topic = Some((index, previous, false));
+                    self.session.undo_topic = Some((index, previous, false));
                 }
             }
-            "edit" => {
+            A::Edit(index) if !self.working() => {
                 let Some(line) = self.lines.get(index) else {
                     return Ok(());
                 };
                 let (_, speaker, text) = split_line(line);
-                self.set("speaker", speaker, w, cx);
+                self.set("speaker", speaker_input(speaker), w, cx);
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
-                self.ui.modal = Some(Page::Speaker);
+                self.open_modal(Page::Speaker, w, cx);
             }
-            "speaker" | "channel" if self.busy.is_none() => {
-                let name = self.get("speaker", cx);
-                if key == "channel" && !self.recording {
-                    self.review(Edit::Channel { name }, w, cx);
-                } else {
-                    let (n, expected) = if key == "channel" {
-                        (0, String::new())
-                    } else {
-                        self.speaker_target
-                            .clone()
-                            .ok_or(tr("Select a turn", "Wybierz wypowiedź"))?
-                    };
-                    let result = crate::correct_speaker(
-                        &self.backend,
-                        id,
-                        n,
-                        expected,
-                        name,
-                        self.recording,
-                        Some(key == "channel"),
-                    )?;
-                    if let Some(updated) = result {
-                        self.captions(updated, cx);
-                        if !self.topics.topics.is_empty() {
-                            self.save_topics(cx)?;
-                        }
-                        if !self.recording {
-                            self.review = Value::Null;
-                            if self.ui.tab == Tab::Quality {
-                                self.review(Edit::Inspect, w, cx);
-                            }
-                        }
-                    }
-                    if self.ui.modal == Some(Page::Speaker) {
-                        self.close_modal(w, cx);
-                    }
-                    self.editing = None;
-                }
+            A::Speaker | A::Channel if self.busy.is_none() => {
+                self.save_speaker(action == A::Channel, id, w, cx)?
             }
-            "row" if idle => {
+            A::Row(index) if idle => {
+                self.session.gap = None;
                 let data = &self.review["rows"][index];
                 self.speaker_target = data["line_index"]
                     .as_u64()
@@ -1097,27 +1087,27 @@ impl Desktop {
                 self.set("edit", data["text"].as_str().unwrap_or_default(), w, cx);
                 self.set(
                     "speaker",
-                    data["speaker"].as_str().unwrap_or_default(),
+                    speaker_input(data["speaker"].as_str().unwrap_or_default()),
                     w,
                     cx,
                 );
                 self.editing = Some(index);
             }
-            "text" | "repair" | "repair-all" | "undo" if idle => {
+            A::Text | A::Repair | A::RepairAll | A::Undo if idle => {
                 let turn = self
                     .editing
                     .and_then(|n| self.review["rows"][n]["id"].as_u64())
                     .map(|n| n as usize);
-                let edit = match key {
-                    "text" => Edit::Edit {
+                let edit = match action {
+                    A::Text => Edit::Edit {
                         id: turn.ok_or(tr("Select a turn", "Wybierz wypowiedź"))?,
                         text: self.get("edit", cx),
                     },
-                    "undo" => Edit::Undo,
+                    A::Undo => Edit::Undo,
                     _ => Edit::Repair {
                         settings: self.config(cx),
                         latest: false,
-                        id: if key == "repair-all" {
+                        id: if matches!(action, A::RepairAll) {
                             None
                         } else {
                             Some(turn.ok_or(tr("Select a turn", "Wybierz wypowiedź"))?)
@@ -1126,14 +1116,14 @@ impl Desktop {
                 };
                 self.review(edit, w, cx);
             }
-            "reply" => {
-                self.reply = arg.parse().ok();
+            A::Reply(arg) => {
+                self.reply = arg;
             }
-            "include-q" | "include-a" => {
+            A::IncludeQ(index) | A::IncludeA(index) => {
                 let Some(q) = self.questions.get_mut(index) else {
                     return Ok(());
                 };
-                let (part, flag) = if key == "include-q" {
+                let (part, flag) = if matches!(action, A::IncludeQ(_)) {
                     (store::NotePart::Question, &mut q.question_in_note)
                 } else {
                     (store::NotePart::Answer, &mut q.in_note)
@@ -1141,120 +1131,45 @@ impl Desktop {
                 crate::set_note_selection(&self.backend, id, index, part, !*flag)?;
                 *flag = !*flag;
             }
-            "ask" | "hint" | "summary" | "final" | "memory" => {
+            A::Ask | A::Hint | A::Summary | A::Final => {
+                let key = match action {
+                    A::Ask => "ask",
+                    A::Hint => "hint",
+                    A::Summary => "summary",
+                    _ => "final",
+                };
                 if key == "hint" {
-                    self.ui.hint_requested = true;
-                    self.ui.analysis_misses = 0;
-                    self.ui.hint_misses = 0;
-                    self.ui.retry_hint_at = None;
-                    self.ui.retry_analysis_at = None;
+                    self.session.hint_requested = true;
+                    self.session.analysis_misses = 0;
+                    self.session.hint_misses = 0;
+                    self.session.retry_hint_at = None;
+                    self.session.retry_analysis_at = None;
                 }
-                self.ui
+                self.session
                     .failed
                     .retain(|v| *v != key && !(key == "hint" && *v == "memory"));
-                self.request(
-                    match key {
-                        "ask" => "ask",
-                        "hint" => "hint",
-                        "summary" => "summary",
-                        "memory" => "memory",
-                        _ => "final",
-                    },
-                    w,
-                    cx,
-                )?;
+                self.request(key, w, cx)?;
             }
-            "pin" | "hide" => {
-                if key == "hide" {
-                    self.ui.undone = Some(index);
-                }
-                let ms = self.ms();
-                let mut preview = false;
-                for run in self
-                    .ui
-                    .hint_run
-                    .iter_mut()
-                    .chain(self.ui.held_hints.iter_mut().map(|(_, r)| r))
-                {
-                    if run.preview.contains(&index) {
-                        preview = true;
-                        run.preview.retain(|i| *i != index);
-                    }
-                }
-                if let Some(h) = self.hints.get_mut(index) {
-                    if key == "pin" {
-                        h.pinned = !h.pinned;
-                        if !h.pinned {
-                            h.remaining = h.lifetime;
-                        }
-                        h.hidden = false;
-                    } else {
-                        h.hidden = !h.hidden;
-                    }
-                    if key == "pin" && h.pinned && h.topic.is_empty() {
-                        let title = h.text.clone();
-                        let new_id = format!("pin-{}", chrono::Utc::now().timestamp_micros());
-                        let item = if let Some(item) = self.topics.topics.iter_mut().find(|t| {
-                            conversation::open(t) && hint_key(&t.title) == hint_key(&title)
-                        }) {
-                            item
-                        } else {
-                            self.topics.topics.push(store::Topic {
-                                title,
-                                status: store::TopicStatus::Open,
-                                detail: h.why.clone(),
-                                quote: String::new(),
-                                fields: Default::default(),
-                            });
-                            self.topics.topics.last_mut().unwrap()
-                        };
-                        h.topic = item
-                            .fields
-                            .entry("id")
-                            .or_insert(json!(new_id))
-                            .as_str()
-                            .unwrap_or_default()
-                            .into();
-                    }
-                    if key == "hide" {
-                        if !self.topics.memory.is_object() {
-                            self.topics.memory = json!({});
-                        }
-                        let mut dismissed = self.topics.memory["dismissed"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        let text = hint_key(&h.text);
-                        dismissed.retain(|d| *d != text);
-                        if h.hidden {
-                            dismissed.push(json!(text));
-                        }
-                        self.topics.memory["dismissed"] = json!(dismissed);
-                    }
-                    if preview {
-                        hints::remember(&mut self.topics, h, ms);
-                    }
-                    if !h.hidden && h.remaining.is_zero() {
-                        h.remaining = h.lifetime;
-                    }
-                }
-                self.persist_pins(cx)?;
+            A::Pin(index) | A::Hide(index) => {
+                self.change_hint(index, matches!(action, A::Pin(_)), cx)?
             }
-            "check" if !self.recording && self.busy.is_none() => {
+            A::Check if idle && !self.ui.checking => {
+                self.ui.checking = true;
                 self.ui.update_checked = Some(Instant::now());
                 self.task(
                     w,
                     cx,
                     |_| async { Ok(crate::updates::check_update().await) },
                     |v, r, _, _| {
+                        v.ui.checking = false;
                         if let Ok(info) = r {
                             v.update = info
                         }
                     },
                 );
             }
-            "releases" => crate::updates::open_releases()?,
-            "install" if idle => {
+            A::Releases if idle && !self.ui.checking => crate::updates::open_releases()?,
+            A::Install if idle && !self.ui.checking => {
                 let version = self.update["available"]
                     .as_str()
                     .unwrap_or_default()
@@ -1288,7 +1203,7 @@ impl Desktop {
                     },
                 );
             }
-            "prices" if idle => {
+            A::Prices if idle => {
                 self.task(
                     w,
                     cx,
@@ -1305,8 +1220,215 @@ impl Desktop {
                     },
                 );
             }
-            _ => {}
+            other => self.menu_action(other, w, cx)?,
         }
+        Ok(())
+    }
+    fn save_speaker(
+        &mut self,
+        channel: bool,
+        id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let name = self.get("speaker", cx);
+        let name = match name.trim() {
+            label if label == t("Others") => "Rozmówcy".to_owned(),
+            "Others (remote)" if !self.prefs.polish => "Others".into(),
+            "Me (remote)" if !self.prefs.polish => "Me".into(),
+            name => name.to_owned(),
+        };
+        if channel && !self.recording {
+            self.review(Edit::Channel { name }, w, cx);
+        } else {
+            let (n, expected) = if channel {
+                (0, String::new())
+            } else {
+                self.speaker_target
+                    .clone()
+                    .ok_or(tr("Select a turn", "Wybierz wypowiedź"))?
+            };
+            let result = crate::correct_speaker(
+                &self.backend,
+                id,
+                n,
+                expected,
+                name,
+                self.recording,
+                Some(channel),
+            )?;
+            if let Some(updated) = result {
+                self.captions(updated, cx);
+                if !self.topics.topics.is_empty() {
+                    self.save_topics(cx)?;
+                }
+                if !self.recording {
+                    self.review = Value::Null;
+                    if self.session.tab == Tab::Quality {
+                        self.review(Edit::Inspect, w, cx);
+                    }
+                }
+            }
+        }
+        if self.ui.modal == Some(Page::Speaker) {
+            self.close_modal(w, cx);
+        }
+        self.editing = None;
+        Ok(())
+    }
+    fn change_hint(&mut self, index: usize, pin: bool, cx: &App) -> Result<()> {
+        if !pin {
+            self.session.undone = Some(A::Hide(index));
+        }
+        let ms = self.ms();
+        let mut preview = false;
+        for run in self
+            .session
+            .hint_run
+            .iter_mut()
+            .chain(self.session.held_hints.iter_mut().map(|(_, r)| r))
+        {
+            if run.preview.contains(&index) {
+                preview = true;
+                run.preview.retain(|i| *i != index);
+            }
+        }
+        if let Some(h) = self.hints.get_mut(index) {
+            if pin {
+                h.pinned = !h.pinned;
+                if !h.pinned {
+                    if !hints::subject_open(&self.topics, h) {
+                        self.session.undone = Some(A::Pin(index));
+                    }
+                    h.remaining = h.lifetime;
+                }
+                h.hidden = false;
+            } else {
+                h.hidden = !h.hidden;
+            }
+            if pin && h.pinned && h.topic.is_empty() {
+                let title = h.text.clone();
+                let new_id = format!("pin-{}", chrono::Utc::now().timestamp_micros());
+                let item = if let Some(item) = self
+                    .topics
+                    .topics
+                    .iter_mut()
+                    .find(|t| conversation::open(t) && hint_key(&t.title) == hint_key(&title))
+                {
+                    item
+                } else {
+                    self.topics.topics.push(store::Topic {
+                        title,
+                        status: store::TopicStatus::Open,
+                        detail: h.why.clone(),
+                        quote: String::new(),
+                        fields: Default::default(),
+                    });
+                    self.topics.topics.last_mut().unwrap()
+                };
+                h.topic = item
+                    .fields
+                    .entry("id")
+                    .or_insert(json!(new_id))
+                    .as_str()
+                    .unwrap_or_default()
+                    .into();
+            }
+            if !pin {
+                if !self.topics.memory.is_object() {
+                    self.topics.memory = json!({});
+                }
+                let mut dismissed = self.topics.memory["dismissed"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let text = hint_key(&h.text);
+                dismissed.retain(|d| *d != text);
+                if h.hidden {
+                    dismissed.push(json!(text));
+                }
+                self.topics.memory["dismissed"] = json!(dismissed);
+            }
+            if preview {
+                hints::remember(&mut self.topics, h, ms);
+            }
+            if !h.hidden && h.remaining.is_zero() {
+                h.remaining = h.lifetime;
+            }
+        }
+        self.persist_pins(cx)
+    }
+    fn add_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let mut topics = self.topics.clone();
+        let title = self.get("topic", cx).trim().to_owned();
+        let normalized = hint_key(&title);
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        if let Some(at) = topics
+            .topics
+            .iter()
+            .position(|topic| hint_key(&topic.title) == normalized)
+        {
+            if !matches!(topics.topics[at].status, store::TopicStatus::Open) {
+                self.command(A::Reopen(at), w, cx)?;
+            }
+        } else {
+            if let Some(removed) = topics.memory["removed"].as_array_mut() {
+                removed.retain(|key| key.as_str() != Some(&normalized));
+            }
+            topics.topics.push(store::Topic {
+                title,
+                status: store::TopicStatus::Open,
+                detail: String::new(),
+                quote: String::new(),
+                fields: Default::default(),
+            });
+            self.commit_topics(topics, cx)?;
+            self.session.undo_topic = None;
+        }
+        self.ui.add_topic = false;
+        self.set("topic", "", w, cx);
+        Ok(())
+    }
+    fn toggle_setting(
+        &mut self,
+        arg: Flag,
+        idle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let flag = match arg {
+            Flag::Ui => &mut self.prefs.polish,
+            Flag::Teams => &mut self.prefs.teams,
+            Flag::Voices => &mut self.prefs.voices,
+            Flag::Adaptive => &mut self.prefs.adaptive,
+            Flag::Polish => &mut self.prefs.polish_context,
+            Flag::Analysis if idle => &mut self.prefs.analysis,
+            Flag::Metrics => &mut self.prefs.metrics,
+            Flag::UseQa => &mut self.prefs.use_qa,
+            Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::Listen => &mut self.prefs.listen,
+            Flag::Final => &mut self.prefs.final_notes,
+            _ => return Ok(()),
+        };
+        *flag = !*flag;
+        if arg == Flag::Analysis {
+            self.sync_models(w, cx);
+        }
+        if arg == Flag::Ui {
+            let defaults = SETTINGS
+                .iter()
+                .map(|(k, _)| *k)
+                .filter(|k| k.ends_with("_prompt") && self.get(k, cx) == prompt(k))
+                .collect::<Vec<_>>();
+            crate::i18n::set_ui_language(if self.prefs.polish { "pl" } else { "en" });
+            self.refresh_placeholders(w, cx);
+            for key in defaults {
+                self.set(key, prompt(key), w, cx);
+            }
+        }
+        self.apply(cx)?;
         Ok(())
     }
 }

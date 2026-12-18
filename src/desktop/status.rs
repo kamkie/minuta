@@ -8,10 +8,10 @@ use gpui_kit::component::spinner::Spinner;
 
 impl Desktop {
     pub(super) fn working(&self) -> bool {
-        self.busy.is_some() || self.processing.is_some() || self.ui.finishing
+        self.busy.is_some() || !self.streams.is_empty() || self.session.finishing
     }
     pub(super) fn phase(&self) -> Option<&'static str> {
-        if self.ui.stopping {
+        if self.session.stopping {
             return Some(tr(
                 "Stopping recording and saving audio…",
                 "Kończę nagrywanie i zapisuję dźwięk…",
@@ -20,9 +20,9 @@ impl Desktop {
         if let Some(busy) = self.busy {
             return Some(busy);
         }
-        Some(match self.processing {
+        Some(match self.streams.keys().next().copied() {
             Some("memory") => tr("Analyzing the conversation…", "Analizuję rozmowę…"),
-            Some("hint") if self.ui.finishing => {
+            Some("hint") if self.session.finishing => {
                 tr("Checking open topics…", "Sprawdzam otwarte tematy…")
             }
             Some("hint") => tr("Preparing hints…", "Przygotowuję podpowiedzi…"),
@@ -32,7 +32,7 @@ impl Desktop {
                 "Preparing full meeting notes…",
                 "Przygotowuję pełną notatkę ze spotkania…",
             ),
-            _ if self.ui.finishing => tr("Finishing the save…", "Kończę zapisywanie…"),
+            _ if self.session.finishing => tr("Finishing the save…", "Kończę zapisywanie…"),
             _ => return None,
         })
     }
@@ -58,7 +58,7 @@ impl Desktop {
         if !self.ui.blocked_close {
             return None;
         }
-        if self.recording && !self.ui.stopping {
+        if self.recording && !self.session.stopping {
             Some(tr(
                 "Stop recording before closing Minuta.",
                 "Zatrzymaj nagrywanie przed zamknięciem Minuty.",
@@ -73,8 +73,8 @@ impl Desktop {
         }
     }
     pub(super) fn status(&self, cx: &Context<Self>) -> Div {
-        let c = self.colors();
-        let mut lines = column().flex_shrink_0().gap(px(5.));
+        let c = cx.theme().colors;
+        let mut lines = column().flex_shrink_0().gap_1p5();
         if let Some(stage) = self
             .phase()
             .filter(|_| !self.recording || self.busy.is_some() || self.ui.blocked_close)
@@ -89,23 +89,19 @@ impl Desktop {
                 row()
                     .id("processing-status")
                     .test_support()
-                    .gap(px(9.))
-                    .mt(px(7.))
-                    .px(px(11.))
-                    .py(px(8.))
-                    .bg(rgb(c.soft))
-                    .rounded(px(8.))
-                    .text_color(rgb(c.accent))
-                    .child(
-                        Spinner::new()
-                            .with_size(px(15.))
-                            .color(rgb(c.accent).into()),
-                    )
+                    .gap_2p5()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .bg(c.secondary)
+                    .rounded_lg()
+                    .text_color(c.primary)
+                    .child(Spinner::new().with_size(px(15.)).color(c.primary))
                     .child(div().flex_1().child(stage))
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(12.))
+                            .text_xs()
                             .child(format!("{progress}{time}")),
                     ),
             );
@@ -117,40 +113,38 @@ impl Desktop {
                 self.meter["error"].as_str().filter(|e| {
                     self.recording
                         && !e.is_empty()
-                        && Some(*e) != self.ui.dismissed_meter_error.as_deref()
+                        && Some(*e) != self.session.dismissed_meter_error.as_deref()
                 })
             });
         if let Some(text) = warning.or(self.ui.notice) {
             let (bg, fg, border) = if warning.is_none() {
-                (c.soft, c.text, c.accent)
-            } else if self.prefs.light {
-                (0xffe6e8, 0x85182a, 0xd63149)
+                (c.secondary, c.foreground, c.primary)
             } else {
-                (0x481e2d, 0xffdce2, 0xff657c)
+                (c.danger.opacity(0.15), c.foreground, c.danger)
             };
             lines = lines.child(
                 row()
                     .id("meeting-notice")
                     .test_support()
-                    .mt(px(6.))
-                    .pl(px(11.))
-                    .pr(px(3.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
+                    .mt_1p5()
+                    .pl_3()
+                    .pr_1()
+                    .gap_1p5()
+                    .rounded_lg()
                     .border_l_2()
-                    .border_color(rgb(border))
-                    .bg(rgb(bg))
-                    .text_color(rgb(fg))
+                    .border_color(border)
+                    .bg(bg)
+                    .text_color(fg)
                     .child(
                         div()
                             .id("notice-text")
                             .max_h(px(92.))
                             .overflow_y_scroll()
                             .flex_1()
-                            .py(px(7.))
+                            .py_2()
                             .child(text.to_owned()),
                     )
-                    .child(self.button("dismiss", "×", false, cx).text_color(rgb(fg))),
+                    .child(self.button(A::Dismiss, "×", cx).text_color(fg)),
             );
         }
         lines

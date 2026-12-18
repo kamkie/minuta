@@ -1,18 +1,24 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
 mod assistant;
+mod billing;
 mod conversation;
 mod documents;
 mod hints;
 mod meeting;
 mod panels;
+mod preferences;
+mod questions;
 mod resources;
+mod review;
 mod settings;
 mod status;
 #[cfg(test)]
 mod tests;
+mod topics;
 mod view;
 mod workspace;
+use actions::{Flag, UiAction as A};
 use resources::{prompt, t};
 use workspace::*;
 
@@ -24,11 +30,13 @@ use crate::{
 };
 use assistant::Hint;
 use gpui_kit::{
-    assets::AllAssets,
+    assets::{Assets, IconName as Glyph},
     base::{SelectableText, TextSelectionHandle},
     component::{
-        Sizable, Theme, ThemeMode,
+        ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
+        button::{Button, ButtonVariants},
         input::{Input, InputState, Textarea, TextareaState},
+        scroll::ScrollableElement,
     },
     prelude::*,
     *,
@@ -51,7 +59,7 @@ type Devices = Vec<(String, String, bool)>;
 struct Preferences {
     #[serde(skip)]
     temporary: bool,
-    light: bool,
+    light: Option<bool>,
     polish: bool,
     teams: bool,
     voices: bool,
@@ -80,7 +88,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             temporary: false,
-            light: false,
+            light: None,
             polish: false,
             teams: true,
             voices: false,
@@ -201,6 +209,32 @@ enum Page {
     Speaker,
 }
 
+struct Reply {
+    receiver: mpsc::Receiver<String>,
+    output: String,
+    started: Instant,
+}
+impl Reply {
+    fn new(receiver: mpsc::Receiver<String>) -> Self {
+        Self {
+            receiver,
+            output: String::new(),
+            started: Instant::now(),
+        }
+    }
+    fn drain(&mut self, mode: &str) -> bool {
+        let mut changed = false;
+        for chunk in self.receiver.try_iter() {
+            changed = true;
+            if mode == "final" {
+                self.output.clear();
+            }
+            self.output.push_str(&chunk);
+        }
+        changed
+    }
+}
+
 struct Desktop {
     backend: Arc<Backend>,
     runtime: tokio::runtime::Handle,
@@ -243,9 +277,8 @@ struct Desktop {
     editing: Option<usize>,
     speaker_target: Option<(usize, String)>,
     review: Value,
-    stream: Option<mpsc::Receiver<String>>,
-    output: String,
-    processing: Option<&'static str>,
+    streams: BTreeMap<&'static str, Reply>,
+    session: MeetingSession,
     provider: String,
     models: BTreeMap<String, &'static str>,
     prices: Value,
@@ -272,7 +305,62 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     }))
 }
 
+fn placeholder(name: &str) -> &'static str {
+    t(match name {
+        "manual" => "Your notes will be saved locally with this meeting.",
+        "question" => "Ask about the meeting or paste an image…",
+        "goal" => "What do you want to achieve? What’s your role?",
+
+        "language_search" => "Search for a language, e.g. German or de",
+        "term_filter" => "Search vocabulary…",
+        "term_input" => "New terms, e.g. Argo CD",
+        "topic" => "What would you like to follow up on?",
+        "context" => "Topic, projects, names…",
+        "hint_filter" => "Search hints",
+        "pair" => "Detect from Teams",
+        _ => "",
+    })
+}
+
 impl Desktop {
+    fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Self>) {
+        for (&key, editor) in &self.fields {
+            editor.update(cx, |field, cx| {
+                field.set_placeholder(placeholder(key), w, cx)
+            });
+        }
+        for (&key, editor) in &self.areas {
+            editor.update(cx, |field, cx| {
+                field.set_placeholder(placeholder(key), w, cx)
+            });
+        }
+    }
+
+    fn apply_theme(&self, w: &mut Window, cx: &mut App) {
+        match self.prefs.light {
+            None => Theme::sync_system_appearance(Some(w), cx),
+            Some(light) => Theme::change(
+                if light {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                },
+                Some(w),
+                cx,
+            ),
+        }
+        Theme::update(cx, |theme| {
+            let dark = theme.is_dark();
+            theme.colors.primary = rgb(if dark { 0x43e7f3 } else { 0x1556db }).into();
+            theme.colors.primary_foreground = theme.background;
+            theme.colors.primary_hover = theme.primary.opacity(0.86);
+            theme.colors.button_primary = theme.primary;
+            theme.colors.button_primary_foreground = theme.primary_foreground;
+            theme.colors.button_primary_hover = theme.primary_hover;
+            theme.colors.button_primary_active = theme.primary;
+        });
+    }
+
     fn new(
         backend: Arc<Backend>,
         runtime: tokio::runtime::Handle,
@@ -281,57 +369,45 @@ impl Desktop {
     ) -> Self {
         let (prefs, message) = Preferences::recover(&backend.root);
         crate::i18n::set_ui_language(if prefs.polish { "pl" } else { "en" });
-        Theme::change(
-            if prefs.light {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            },
-            Some(window),
-            cx,
-        );
         let mut fields = BTreeMap::new();
         let mut areas = BTreeMap::new();
-        for &(name, default) in SETTINGS.iter().chain(
-            [
-                ("title", ""),
-                ("context", ""),
-                ("manual", ""),
-                ("goal", ""),
-                ("pair", ""),
-                ("question", ""),
-                ("words", ""),
-                ("topic", ""),
-                ("speaker", ""),
-                ("edit", ""),
-                ("key", ""),
-                ("phrase", ""),
-                ("search", ""),
-                ("language_search", ""),
-                ("term_filter", ""),
-                ("term_input", ""),
-                ("title_edit", ""),
-                ("hint_filter", ""),
-                ("model_search", ""),
-                ("gemini_key", ""),
-                ("claude_key", ""),
-                ("openai_key", ""),
-                ("review_search", ""),
-            ]
-            .iter(),
-        ) {
+        let editors = [
+            "title",
+            "context",
+            "manual",
+            "goal",
+            "pair",
+            "question",
+            "words",
+            "topic",
+            "speaker",
+            "edit",
+            "phrase",
+            "language_search",
+            "term_filter",
+            "term_input",
+            "title_edit",
+            "hint_filter",
+            "model_search",
+            "gemini_key",
+            "claude_key",
+            "openai_key",
+        ];
+        for (name, default) in SETTINGS.iter().copied().chain(editors.map(|key| (key, ""))) {
             let value = if name == "words" {
                 prefs.glossary.get(&prefs.account)
             } else {
                 prefs.fields.get(name)
             }
             .cloned()
-            .unwrap_or_else(|| default.into());
-            let value = if name.ends_with("_prompt") && !prefs.fields.contains_key(name) {
-                prompt(name).to_string()
-            } else {
-                value
-            };
+            .unwrap_or_else(|| {
+                if name.ends_with("_prompt") {
+                    prompt(name)
+                } else {
+                    default
+                }
+                .into()
+            });
             if name.ends_with("_prompt")
                 || matches!(
                     name,
@@ -342,18 +418,11 @@ impl Desktop {
                     name,
                     cx.new(|cx| {
                         TextareaState::new(window, cx)
-                            .placeholder(t(match name {
-                                "manual" => "Your notes will be saved locally with this meeting.",
-                                "question" => "Ask about the meeting or paste an image…",
-                                "goal" => "What do you want to achieve? What’s your role?",
-                                _ => "",
-                            }))
-                            .rows(if name == "manual" {
-                                8
-                            } else if name == "question" {
-                                2
-                            } else {
-                                4
+                            .placeholder(placeholder(name))
+                            .rows(match name {
+                                "manual" => 8,
+                                "question" => 2,
+                                _ => 4,
                             })
                             .default_value(value)
                     }),
@@ -364,16 +433,7 @@ impl Desktop {
                     cx.new(|cx| {
                         InputState::new(window, cx)
                             .masked(name.ends_with("_key"))
-                            .placeholder(t(match name {
-                                "language_search" => "Search for a language, e.g. German or de",
-                                "term_filter" => "Search vocabulary…",
-                                "term_input" => "New terms, e.g. Argo CD",
-                                "topic" => "What would you like to follow up on?",
-                                "context" => "Topic, projects, names…",
-                                "hint_filter" => "Search hints",
-                                "pair" => "Detect from Teams",
-                                _ => "",
-                            }))
+                            .placeholder(placeholder(name))
                             .default_value(value)
                     }),
                 );
@@ -428,9 +488,8 @@ impl Desktop {
             editing: None,
             speaker_target: None,
             review: Value::Null,
-            stream: None,
-            output: String::new(),
-            processing: None,
+            streams: Default::default(),
+            session: Default::default(),
             provider: "all".into(),
             models: BTreeMap::new(),
             prices: Value::Null,
@@ -440,6 +499,9 @@ impl Desktop {
             end_after: false,
             progress: None,
         };
+        v.apply_theme(window, cx);
+        cx.observe_window_appearance(window, |v, w, cx| v.apply_theme(w, cx))
+            .detach();
         window.focus(&v.focus, cx);
         for name in [
             "title",
@@ -449,7 +511,6 @@ impl Desktop {
             "model_search",
             "hint_filter",
             "title_edit",
-            "review_search",
             "speech",
             "languages",
         ] {
@@ -457,7 +518,7 @@ impl Desktop {
         }
         v.refresh(window, cx);
         if !cfg!(test) {
-            v.click("check", window, cx);
+            v.click(A::Check, window, cx);
         }
         cx.spawn_in(window, async move |view, cx| {
             loop {
@@ -523,7 +584,6 @@ impl Desktop {
                 let devices = crate::devices(&b);
                 let accounts = crate::accounts(&b);
                 let meetings = crate::history(&b);
-                crate::startup_ready(&b);
                 Ok((devices, accounts, meetings))
             },
             |v, r, w, cx| {
@@ -532,6 +592,7 @@ impl Desktop {
                     v.devices = devices;
                     v.accounts = accounts;
                     if initial {
+                        crate::startup_ready(&v.backend);
                         let configured = ["personal", "work"]
                             .into_iter()
                             .filter(|key| {
@@ -570,7 +631,13 @@ impl Desktop {
             cx.notify();
             return false;
         }
-        if let Err(e) = self.persist(cx) {
+        if let Err(e) = self.persist(cx).and_then(|_| {
+            if self.id.is_some() && self.topic_error.is_none() {
+                self.save_topics(cx)
+            } else {
+                Ok(())
+            }
+        }) {
             self.message = e;
             cx.notify();
             return false;
@@ -647,27 +714,25 @@ fn launch() -> Result<()> {
         .build()
         .map_err(|e| e.to_string())?;
     let runtime = rt.handle().clone();
-    gpui_kit::application()
-        .with_assets(AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let bounds = Bounds::centered(None, size(px(1100.), px(820.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(760.), px(600.))),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |w, cx| {
-                w.set_window_title(&format!("Minuta {}", env!("CARGO_PKG_VERSION")));
-                let view = cx.new(|cx| Desktop::new(app, runtime, w, cx));
-                let weak = view.downgrade();
-                w.on_window_should_close(cx, move |_, cx| {
-                    weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
-                });
-                view
-            })
-            .detach_and_log_err(cx);
-        });
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let bounds = Bounds::centered(None, size(px(1100.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(760.), px(600.))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |w, cx| {
+            w.set_window_title(&format!("Minuta {}", env!("CARGO_PKG_VERSION")));
+            let view = cx.new(|cx| Desktop::new(app, runtime, w, cx));
+            let weak = view.downgrade();
+            w.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
+            });
+            view
+        })
+        .detach_and_log_err(cx);
+    });
     Ok(())
 }

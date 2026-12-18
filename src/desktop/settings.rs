@@ -290,7 +290,7 @@ impl Desktop {
                 };
                 let current = if lang { &cfg.languages } else { &cfg.keywords };
                 if mode == "off"
-                    || self.ui.ignored.iter().any(|s| s == term)
+                    || self.session.ignored.iter().any(|s| s == term)
                     || current.iter().any(|s| norm(s) == norm(term))
                 {
                     return None;
@@ -310,8 +310,8 @@ impl Desktop {
         self.persist(cx)?;
         self.prefs.account = account.into();
         self.prefs.restore_profile();
-        self.ui.ignored.clear();
-        self.ui.learned.clear();
+        self.session.ignored.clear();
+        self.session.learned.clear();
         self.suggestions.clear();
         self.cached_models(cx);
         self.ui.picker.clear();
@@ -469,26 +469,24 @@ impl Desktop {
     }
     pub(super) fn settings_action(
         &mut self,
-        key: &str,
-        arg: &str,
+        action: A,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let idle = !self.recording && !self.working();
-        let index = arg.parse::<usize>().unwrap_or_default();
-        match key {
-            "profile" if idle => self.set_profile(arg, w, cx)?,
-            "key-account" if idle => {
-                self.ui.key_profile = arg.into();
+        match action {
+            A::Profile(arg) if idle => self.set_profile(&arg, w, cx)?,
+            A::KeyAccount(arg) if idle => {
+                self.ui.key_profile = arg;
                 self.clear_keys(w, cx);
             }
-            "save-key" | "remove-key" if idle => {
+            A::SaveKey(arg) | A::RemoveKey(arg) if idle => {
                 let name = format!("{arg}_key");
                 let value = self.get(&name, cx);
                 self.set(&name, "", w, cx);
-                if key == "save-key" {
+                if matches!(action, A::SaveKey(_)) {
                     if value.trim().is_empty() {
-                        return Ok(true);
+                        return Ok(());
                     }
                     crate::credentials::save_key(
                         arg.into(),
@@ -504,13 +502,13 @@ impl Desktop {
                 self.ui.catalog_checked = None;
                 self.cached_models(cx);
                 self.refresh(w, cx);
-                self.ui.notice = Some(t(if key == "save-key" {
+                self.ui.notice = Some(t(if matches!(action, A::SaveKey(_)) {
                     "Saved in Windows."
                 } else {
                     "Saved key removed."
                 }));
             }
-            "picker" => {
+            A::Picker(arg) => {
                 self.ui.picker = arg.into();
                 self.provider = "all".into();
                 self.ui.filter = if arg == "browse" {
@@ -527,13 +525,13 @@ impl Desktop {
                     }
                 }
             }
-            "provider" => self.provider = arg.into(),
-            "kind" => self.ui.filter = arg.into(),
-            "models" => self.fetch_models(w, cx),
-            "custom-model" | "choose" | "choose-first" if !self.prefs.account.is_empty() => {
+            A::Provider(arg) => self.provider = arg.into(),
+            A::Kind(arg) => self.ui.filter = arg.into(),
+            A::Models => self.fetch_models(w, cx),
+            A::CustomModel | A::Choose(_) | A::ChooseFirst if !self.prefs.account.is_empty() => {
                 let browse = self.ui.picker == "browse";
                 if !(browse && idle || MODELS.iter().skip(1).any(|key| *key == self.ui.picker)) {
-                    return Ok(true);
+                    return Ok(());
                 }
                 let expected = if browse { "speech" } else { "analysis" };
                 let query = self.get("model_search", cx);
@@ -541,13 +539,13 @@ impl Desktop {
                     .model_choices(cx)
                     .into_iter()
                     .filter(|(_, kind, _)| *kind == expected);
-                let id = match key {
-                    "choose" => choices.find(|(id, _, _)| *id == arg).map(|r| r.0),
-                    "choose-first" => choices.next().map(|r| r.0),
+                let id = match action {
+                    A::Choose(ref arg) => choices.find(|(id, _, _)| *id == arg).map(|r| r.0),
+                    A::ChooseFirst => choices.next().map(|r| r.0),
                     _ => None,
                 }
                 .or_else(|| {
-                    (key != "choose"
+                    (!matches!(action, A::Choose(_))
                         && !browse
                         && custom_id(query.trim())
                         && !self.models.contains_key(query.trim()))
@@ -565,37 +563,37 @@ impl Desktop {
                     return Err(t("Whisper is for transcription only.").into());
                 }
             }
-            "delay" if idle => {
+            A::Delay(arg) if idle => {
                 self.set("delay", arg, w, cx);
                 self.persist(cx)?;
             }
-            "hint-time" | "note-time" => {
-                let field = if key == "hint-time" {
+            A::HintTime(ref arg) | A::NoteTime(ref arg) => {
+                let field = if matches!(action, A::HintTime(_)) {
                     self.prefs.automatic = arg != "0";
                     "hint_seconds"
                 } else {
                     self.prefs.auto_notes = arg != "0";
                     "summary_seconds"
                 };
-                self.set(field, arg, w, cx);
+                self.set(field, arg.clone(), w, cx);
                 self.persist(cx)?;
             }
-            "lang-mode" | "term-mode" => {
-                if key == "lang-mode" {
-                    self.prefs.lang_mode = arg.into()
+            A::LangMode(ref arg) | A::TermMode(ref arg) => {
+                if matches!(action, A::LangMode(_)) {
+                    self.prefs.lang_mode = arg.clone()
                 } else {
-                    self.prefs.term_mode = arg.into()
+                    self.prefs.term_mode = arg.clone()
                 }
                 self.learn(w, cx);
                 self.persist(cx)?;
             }
-            "term-add" | "language-add" | "lang-remove" | "term-remove" => {
-                let is_term = key.starts_with("term");
+            A::TermAdd | A::LanguageAdd(_) | A::LangRemove(_) | A::TermRemove(_) => {
+                let is_term = matches!(action, A::TermAdd | A::TermRemove(_));
                 let field = if is_term { "words" } else { "languages" };
                 let mut list = entries(&self.get(field, cx));
-                if key.ends_with("remove") {
+                if let A::TermRemove(index) | A::LangRemove(index) = action {
                     if index < list.len() {
-                        self.ui.ignored.push(list.remove(index));
+                        self.session.ignored.push(list.remove(index));
                     }
                 } else if is_term {
                     for value in entries(&self.get("term_input", cx)) {
@@ -606,7 +604,9 @@ impl Desktop {
                     self.set("term_input", "", w, cx);
                 } else {
                     let query = self.get("language_search", cx).trim().to_lowercase();
-                    let code = if !arg.is_empty() {
+                    let code = if let A::LanguageAdd(arg) = action
+                        && !arg.is_empty()
+                    {
                         arg
                     } else if let Some(lang) = LANGUAGES
                         .iter()
@@ -615,7 +615,7 @@ impl Desktop {
                     {
                         lang.0
                     } else {
-                        return Ok(true);
+                        return Ok(());
                     };
                     if !list.iter().any(|s| s == code) {
                         list.push(code.into());
@@ -625,37 +625,43 @@ impl Desktop {
                 self.set(field, list.join(", "), w, cx);
                 self.apply(cx)?;
             }
-            "files-ref" | "image" | "import-teams" => self.choose_files(key.to_owned(), w, cx),
-            "apply-teams" if idle => {
+            A::FilesRef | A::Image | A::ImportTeams => self.choose_files(action, w, cx),
+            A::ApplyTeams if idle => {
                 self.review(
                     crate::quality::Action::Speakers {
-                        matches: self.ui.comparison.matches.clone(),
+                        matches: self.session.comparison.matches.clone(),
                     },
                     w,
                     cx,
                 );
             }
-            "gap" if idle => {
-                if let Some((ms, name, text)) = self.ui.comparison.gaps.get(index) {
+            A::EditGap(index) if idle => {
+                if let Some((_, _, text)) = self.session.comparison.gaps.get(index) {
+                    self.editing = None;
+                    self.session.gap = Some(index);
+                    self.set("edit", text, w, cx);
+                }
+            }
+            A::Gap(index) if idle && self.session.gap == Some(index) => {
+                if let Some((ms, name, _)) = self.session.comparison.gaps.get(index) {
                     self.review(
                         crate::quality::Action::Insert {
                             start: *ms,
                             name: name.clone(),
-                            text: text.clone(),
+                            text: self.get("edit", cx),
                         },
                         w,
                         cx,
                     );
                 }
             }
-            "unknown" => {
-                self.set("speaker", "Rozmówcy", w, cx);
-                self.click("speaker", w, cx);
+            A::Unknown => {
+                self.set("speaker", t("Others"), w, cx);
             }
-            _ => return Ok(false),
+            _ => return Ok(()),
         }
         self.ui.menu.clear();
-        Ok(true)
+        Ok(())
     }
 }
 
