@@ -419,13 +419,21 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn save_topics(&mut self, cx: &App) -> Result<()> {
+        self.commit_topics(self.topics.clone(), cx)
+    }
+    pub(super) fn commit_topics(
+        &mut self,
+        mut topics: store::MeetingTopics,
+        cx: &App,
+    ) -> Result<()> {
         if let Some(error) = &self.topic_error {
             return Err(error.clone());
         }
-        self.topics.goal = self.get("goal", cx);
+        topics.goal = self.get("goal", cx);
         if let Some(id) = self.id.clone() {
-            crate::save_topics(State(&self.backend), id, self.topics.clone())?;
+            crate::save_topics(State(&self.backend), id, topics.clone())?;
         }
+        self.topics = topics;
         Ok(())
     }
     fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
@@ -438,7 +446,14 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                let data = crate::quality_check(State(&b), id.clone(), text, action, tx).await?;
+                let data = crate::quality_check(
+                    State(&b),
+                    id.clone(),
+                    text,
+                    action,
+                    crate::Channel::new(tx),
+                )
+                .await?;
                 let saved = crate::open_meeting(State(&b), id)?;
                 Ok((data, saved.document.transcript))
             },
@@ -663,28 +678,30 @@ impl Desktop {
                 self.probe = start.then_some(result);
             }
             "topic" => {
+                let mut topics = self.topics.clone();
                 let title = self.get("topic", cx);
                 if !title.trim().is_empty() {
-                    self.topics.topics.push(store::Topic {
+                    topics.topics.push(store::Topic {
                         title,
                         status: store::TopicStatus::Open,
                         detail: String::new(),
                         quote: String::new(),
                         fields: Default::default(),
                     });
-                    self.set("topic", "", w, cx);
                 }
-                self.save_topics(cx)?;
+                self.commit_topics(topics, cx)?;
+                self.set("topic", "", w, cx);
             }
             "cycle" => {
                 use store::TopicStatus::*;
-                if let Some(item) = self.topics.topics.get_mut(index) {
+                let mut topics = self.topics.clone();
+                if let Some(item) = topics.topics.get_mut(index) {
                     item.status = match item.status {
                         Open => Covered,
                         Covered => Deferred,
                         Deferred => Open,
                     };
-                    self.save_topics(cx)?;
+                    self.commit_topics(topics, cx)?;
                 }
             }
             "edit" => {
@@ -810,6 +827,9 @@ impl Desktop {
                         }
                         "why" => h.details = !h.details,
                         _ => h.hidden = !h.hidden,
+                    }
+                    if !h.hidden && h.remaining.is_zero() {
+                        h.remaining = h.lifetime;
                     }
                 }
             }

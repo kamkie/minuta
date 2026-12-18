@@ -15,6 +15,22 @@ fn preference_round_trip_and_caption_tokens() {
     assert_eq!(clock(4_345_900), "01:12:25");
 }
 
+#[test]
+fn unreadable_settings_survive_default_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Spotkania");
+    std::fs::write(Preferences::path(&root), b"{incomplete").unwrap();
+    let (prefs, error) = Preferences::recover(&root);
+    assert!(!error.is_empty());
+    prefs.save(&root).unwrap();
+    assert!(
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| std::fs::read(entry.path()).unwrap() == b"{incomplete")
+    );
+}
+
 #[gpui_kit::test]
 fn controls_and_archive(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
@@ -91,6 +107,25 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.set("goal", "Test goal", w, cx);
             v.save_topics(cx).unwrap();
             v.persist(cx).unwrap();
+            v.topic_error = Some("broken".into());
+            v.set("topic", "Keep draft", w, cx);
+            v.click("topic", w, cx);
+            assert!(v.topics.topics.is_empty());
+            assert_eq!(v.get("topic", cx), "Keep draft");
+            v.topic_error = None;
+            let ttl = std::time::Duration::from_secs(120);
+            v.hints.push(super::assistant::Hint {
+                text: "Test".into(),
+                kind: "ask".into(),
+                why: String::new(),
+                hidden: true,
+                pinned: false,
+                details: false,
+                remaining: std::time::Duration::ZERO,
+                lifetime: ttl,
+            });
+            v.click("hide/0", w, cx);
+            assert_eq!(v.hints[0].remaining, ttl);
         });
         for page in [
             Page::Hints,

@@ -10,6 +10,7 @@ pub(super) struct Hint {
     pub hidden: bool,
     pub details: bool,
     pub remaining: Duration,
+    pub lifetime: Duration,
 }
 
 fn turns(text: &str) -> Vec<Value> {
@@ -140,14 +141,14 @@ fn lifetime(item: &Value) -> Duration {
 }
 
 impl Desktop {
-    fn hints_from(&mut self, raw: &str) {
+    fn hints_from(&mut self, raw: &str, topics: &mut store::MeetingTopics) {
         for line in raw.lines() {
             let Ok(item) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
             if let Some(checks) = item["checks"].as_array() {
                 for check in checks {
-                    apply_check(&mut self.topics, check);
+                    apply_check(topics, check);
                 }
             }
             let Some(text) = item["text"]
@@ -170,6 +171,7 @@ impl Desktop {
                     pinned: false,
                     details: false,
                     remaining: lifetime(&item),
+                    lifetime: lifetime(&item),
                 },
             );
         }
@@ -252,7 +254,9 @@ impl Desktop {
         } else {
             None
         };
-        self.save_topics(cx)?;
+        if matches!(mode, "memory" | "hint") {
+            self.save_topics(cx)?;
+        }
         let auto = mode == "memory";
         let snapshot = self.transcript.clone();
         let mut batch = if auto { turns(&snapshot) } else { vec![] };
@@ -260,7 +264,7 @@ impl Desktop {
         batch.drain(..first);
         let extra = crate::notes::Extra {
             image,
-            goal: self.topics.goal.clone(),
+            goal: self.get("goal", cx),
             context: self.topics.memory.clone(),
             topics: self.topics.topics.clone(),
             turns: batch,
@@ -296,6 +300,8 @@ impl Desktop {
         };
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
+        let tx = crate::Channel::new(tx);
+        let first = tx.first.clone();
         self.stream = Some(rx);
         self.processing = Some(mode);
         self.output.clear();
@@ -313,8 +319,11 @@ impl Desktop {
             |b| async move {
                 let reply = crate::assist(State(&b), id.clone(), request, tx).await?;
                 let elapsed = start.elapsed().as_millis() as u64;
+                let first_ms = first
+                    .get()
+                    .map_or(elapsed, |t| t.duration_since(start).as_millis() as u64);
                 if let Ok(sample) =
-                    serde_json::from_value(json!({"first_ms":elapsed,"total_ms":elapsed}))
+                    serde_json::from_value(json!({"first_ms":first_ms,"total_ms":elapsed}))
                 {
                     let _ = crate::record_timing(
                         State(&b),
@@ -348,15 +357,16 @@ impl Desktop {
                         }
                     }
                     "memory" => {
-                        if let Err(e) = merge_memory(&mut v.topics, &snapshot, &reply.text) {
+                        let mut topics = v.topics.clone();
+                        if let Err(e) = merge_memory(&mut topics, &snapshot, &reply.text) {
+                            v.message = e;
+                            return;
+                        }
+                        if let Err(e) = v.commit_topics(topics, cx) {
                             v.message = e;
                             return;
                         }
                         v.last_analysis = snapshot;
-                        if let Err(e) = v.save_topics(cx) {
-                            v.message = e;
-                            return;
-                        }
                         if v.recording
                             && v.prefs.automatic
                             && !v.hover
@@ -367,8 +377,9 @@ impl Desktop {
                         }
                     }
                     "hint" => {
-                        v.hints_from(&reply.text);
-                        if let Err(e) = v.save_topics(cx) {
+                        let mut topics = v.topics.clone();
+                        v.hints_from(&reply.text, &mut topics);
+                        if let Err(e) = v.commit_topics(topics, cx) {
                             v.message = e
                         }
                     }

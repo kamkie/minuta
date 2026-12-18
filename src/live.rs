@@ -363,8 +363,23 @@ impl Captions {
         if line.is_empty() {
             return;
         }
-        if !self.lines.contains_key(&(ms, src)) {
+        // A Whisper block can be extended repeatedly. Count each new phrase
+        // once even when the previous ending gains different punctuation.
+        let prior = self
+            .lines
+            .get(&(ms, src))
+            .map_or(0, |old| old.split_whitespace().count());
+        if prior == 0 {
             self.discovery.observe_with_language(line, language);
+        } else {
+            let added = line
+                .split_whitespace()
+                .skip(prior)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !added.is_empty() {
+                self.discovery.observe_with_language(&added, language);
+            }
         }
         self.lines
             .insert((ms, src), line.replace(['\n', '\r'], " "));

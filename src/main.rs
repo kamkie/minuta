@@ -22,14 +22,30 @@ mod whisper;
 
 use audio::Recorder;
 #[cfg(not(feature = "webview"))]
-use std::sync::mpsc::Sender as Channel;
+struct Channel<T> {
+    sender: std::sync::mpsc::Sender<T>,
+    first: std::sync::Arc<std::sync::OnceLock<Instant>>,
+}
+#[cfg(not(feature = "webview"))]
+impl<T> Channel<T> {
+    fn new(sender: std::sync::mpsc::Sender<T>) -> Self {
+        Self {
+            sender,
+            first: Default::default(),
+        }
+    }
+    fn send(&self, value: T) -> std::result::Result<(), std::sync::mpsc::SendError<T>> {
+        self.first.get_or_init(Instant::now);
+        self.sender.send(value)
+    }
+}
 use std::{fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use store::{Document, Meeting, Result};
 #[cfg(feature = "webview")]
 use tauri::ipc::Channel;
 #[cfg(feature = "webview")]
 use tauri::{Manager, State};
-#[cfg(not(feature = "webview"))]
+#[cfg(all(feature = "native", not(feature = "webview")))]
 mod desktop;
 
 #[cfg(not(feature = "webview"))]
@@ -955,7 +971,11 @@ async fn assist(
     response
 }
 
-#[cfg(not(feature = "webview"))]
+#[cfg(not(any(feature = "native", feature = "webview")))]
+fn main() {
+    compile_error!("Select the native or webview frontend with --features");
+}
+#[cfg(all(feature = "native", not(feature = "webview")))]
 fn main() {
     desktop::run()
 }

@@ -38,6 +38,8 @@ type Devices = Vec<(String, String, bool)>;
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    #[serde(skip)]
+    temporary: bool,
     light: bool,
     polish: bool,
     teams: bool,
@@ -58,6 +60,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            temporary: false,
             light: false,
             polish: true,
             teams: false,
@@ -105,7 +108,45 @@ impl Preferences {
             Err(e) => Err(e.to_string()),
         }
     }
+    fn recover(root: &Path) -> (Self, String) {
+        match Self::load(root) {
+            Ok(settings) => (settings, String::new()),
+            Err(e) => {
+                // Keep the original bytes until an independent backup is complete.
+                let path = Self::path(root);
+                let backup = path.with_extension(format!(
+                    "{}.bak",
+                    chrono::Local::now().format("%Y%m%d%H%M%S%3f")
+                ));
+                let result = (|| -> std::io::Result<()> {
+                    let mut original = fs::File::open(&path)?;
+                    let mut copy = fs::File::create_new(&backup)?;
+                    std::io::copy(&mut original, &mut copy)?;
+                    copy.sync_all()
+                })();
+                match result {
+                    Ok(()) => (
+                        Self::default(),
+                        format!("{e} · {} {}", tr("Backup", "Kopia"), backup.display()),
+                    ),
+                    Err(reason) => (
+                        Self {
+                            temporary: true,
+                            ..Self::default()
+                        },
+                        format!(
+                            "{} · {e} · {reason}",
+                            tr("Temporary settings", "Ustawienia tymczasowe")
+                        ),
+                    ),
+                }
+            }
+        }
+    }
     fn save(&self, root: &Path) -> Result<()> {
+        if self.temporary {
+            return Ok(());
+        }
         store::replace(
             &Self::path(root),
             serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
@@ -205,10 +246,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (prefs, message) = match Preferences::load(&backend.root) {
-            Ok(p) => (p, String::new()),
-            Err(e) => (Preferences::default(), e),
-        };
+        let (prefs, message) = Preferences::recover(&backend.root);
         crate::i18n::set_ui_language(if prefs.polish { "pl" } else { "en" });
         Theme::change(
             if prefs.light {
