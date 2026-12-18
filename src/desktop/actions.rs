@@ -102,6 +102,7 @@ impl Desktop {
         self.ui.selected = None;
         self.ui.priority.clear();
         self.ui.held_hints.clear();
+        self.ui.addressed.clear();
         self.ui.waiting.clear();
         self.ui.expanded = Default::default();
         self.ui.undo_topic = None;

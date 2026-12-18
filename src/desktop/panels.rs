@@ -769,13 +769,20 @@ impl Desktop {
                     {
                         card = card.child(self.small(format!("• {gap}")));
                     }
-                    for row in item
-                        .fields
-                        .get("evidence")
-                        .and_then(Value::as_array)
+                    let mut shown = vec![];
+                    for row in ["question", "asked", "evidence"]
                         .into_iter()
-                        .flatten()
+                        .filter_map(|key| item.fields.get(key))
+                        .flat_map(|v| {
+                            v.as_array()
+                                .map(Vec::as_slice)
+                                .unwrap_or_else(|| std::slice::from_ref(v))
+                        })
                     {
+                        if shown.contains(&row) {
+                            continue;
+                        }
+                        shown.push(row);
                         let quote = row["text"]
                             .as_str()
                             .or_else(|| row["quote"].as_str())

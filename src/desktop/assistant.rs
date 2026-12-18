@@ -25,7 +25,52 @@ fn turns(text: &str) -> Vec<Value> {
         .collect()
 }
 
-fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) -> Result<()> {
+// The model sees a dense index into standalone suggestions. UI indices also
+// include pinned and historical entries, so keep the mapping from request time.
+pub(super) struct Addressed {
+    index: usize,
+    text: String,
+    turn: usize,
+    line: String,
+}
+pub(super) fn addressed_hints(
+    data: &Value,
+    active: &[(usize, String, String)],
+    transcript: &str,
+    new: std::ops::Range<usize>,
+) -> Vec<Addressed> {
+    let lines = transcript.lines().collect::<Vec<_>>();
+    data["addressed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let (index, text, _) = active.get(usize::try_from(entry["index"].as_u64()?).ok()?)?;
+            let turn = usize::try_from(entry["turn"].as_u64()?).ok()?;
+            let quote = entry["quote"].as_str()?.trim();
+            let line = *lines.get(turn)?;
+            if !new.contains(&turn)
+                || hint_key(quote).is_empty()
+                || !actions::split_line(line).2.contains(quote)
+            {
+                return None;
+            }
+            Some(Addressed {
+                index: *index,
+                text: text.clone(),
+                turn,
+                line: line.to_owned(),
+            })
+        })
+        .collect()
+}
+fn merge_memory(
+    topics: &mut store::MeetingTopics,
+    transcript: &str,
+    raw: &str,
+    new: std::ops::Range<usize>,
+    active: &[(usize, String, String)],
+) -> Result<Vec<Addressed>> {
     let bad = tr(
         "Invalid conversation analysis.",
         "Nieprawidłowa analiza rozmowy.",
@@ -41,6 +86,7 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
     for change in changes {
         let Some(turn) = change["turn"]
             .as_u64()
+            .filter(|i| new.contains(&(*i as usize)))
             .and_then(|i| snapshot.get(i as usize))
         else {
             continue;
@@ -88,12 +134,8 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
         {
             continue;
         }
-        let evidence = item.fields.entry("evidence").or_insert(json!([]));
-        if let Some(rows) = evidence.as_array_mut()
-            && !rows.contains(turn)
-        {
-            rows.push(turn.clone());
-        }
+        let evidence = json!({"index":turn["index"],"time":turn["time"],"speaker":turn["speaker"],"quote":quote});
+        item.fields.insert("evidence".into(), evidence.clone());
         item.detail = change["known"].as_str().unwrap_or("").to_string();
         item.quote = quote.into();
         item.fields.insert("gaps".into(), change["gaps"].clone());
@@ -101,9 +143,15 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
             .insert("intent".into(), change["intent"].clone());
         if let Some(question) = change["asked"]
             .as_u64()
+            .filter(|i| {
+                (*i as usize) >= new.start.saturating_sub(3)
+                    && *i <= turn["index"].as_u64().unwrap_or_default()
+            })
             .and_then(|i| snapshot.get(i as usize))
         {
-            item.fields.insert("question".into(), question.clone());
+            let asked = json!({"index":question["index"],"time":question["time"],"speaker":question["speaker"],"quote":question["text"]});
+            item.fields.insert("asked".into(), asked.clone());
+            item.fields.entry("question").or_insert(asked);
         }
         if matches!(
             change["state"].as_str(),
@@ -112,7 +160,7 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
             && !turn["speaker"].as_str().unwrap_or("").ends_with("(?)")
         {
             reviews.push(json!({"id":item.fields.get("id"),"title":item.title,"question":item.fields.get("question"),
-                    "quote":quote,"known":item.detail,"state":change["state"],"speaker":turn["speaker"]}));
+                    "quote":quote,"evidence":evidence,"known":item.detail,"state":change["state"],"speaker":turn["speaker"]}));
         }
     }
     if !topics.memory.is_object() {
@@ -122,7 +170,7 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
         topics.memory[key] = data[key].clone();
     }
     topics.memory["reviews"] = json!(reviews);
-    Ok(())
+    Ok(addressed_hints(&data, active, transcript, new))
 }
 
 fn apply_check(topics: &mut store::MeetingTopics, check: &Value) {
@@ -345,7 +393,26 @@ impl Desktop {
             model: self.get("ask_model", cx),
         }
     }
+    pub(super) fn retire_addressed(&mut self) {
+        if self.hover {
+            return;
+        }
+        for answer in self.ui.addressed.drain(..) {
+            if self.lines.get(answer.turn) == Some(&answer.line)
+                && let Some(h) = self.hints.get_mut(answer.index)
+                && !h.pinned
+                && h.topic.is_empty()
+                && h.text == answer.text
+            {
+                h.hidden = true;
+            }
+        }
+    }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.hover && !self.ui.addressed.is_empty() {
+            self.retire_addressed();
+            cx.notify();
+        }
         if !self.hover && !self.ui.held_hints.is_empty() {
             let mut topics = self.topics.clone();
             for (raw, shown) in std::mem::take(&mut self.ui.held_hints) {
@@ -611,6 +678,18 @@ impl Desktop {
             self.last_summary = self.ms();
             self.ui.last_summary = snapshot.clone();
         }
+        let active = self
+            .hints
+            .iter()
+            .enumerate()
+            .filter(|(index, h)| {
+                !h.hidden
+                    && !h.pinned
+                    && h.topic.is_empty()
+                    && !self.ui.addressed.iter().any(|a| a.index == *index)
+            })
+            .map(|(index, h)| (index, h.text.clone(), h.intent.clone()))
+            .collect::<Vec<_>>();
         let extra = crate::notes::Extra {
             image,
             goal: self.get("goal", cx),
@@ -621,12 +700,12 @@ impl Desktop {
             first_new: first,
             guidance: json!({"priority":priority,"reviews":self.topics.memory["reviews"],"interim":self.meter["preview"],"requested":requested,"while_listening":self.prefs.listen,"current":current,"reword":requested&&!shown.is_empty(),"pinned":self.topics.memory["pins"],"dismissed":self.topics.memory["dismissed"]}),
             recent_hints: self.hints.iter().take(20).map(|h| h.text.clone()).collect(),
-            active_hints: self
-                .hints
+            active_hints: active
                 .iter()
                 .enumerate()
-                .filter(|(_, h)| !h.hidden)
-                .map(|(i, h)| json!({"index":i,"text":h.text,"intent":h.intent}))
+                .map(
+                    |(index, (_, text, intent))| json!({"index":index,"text":text,"intent":intent}),
+                )
                 .collect(),
             last_qa: self
                 .questions
@@ -675,7 +754,7 @@ impl Desktop {
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
         let tx = crate::Channel::new(tx);
-        let first = tx.first.clone();
+        let first_delta = tx.first.clone();
         self.stream = Some(rx);
         self.processing = Some(mode);
         self.output.clear();
@@ -693,7 +772,7 @@ impl Desktop {
             |b| async move {
                 let reply = crate::assist(State(&b), id.clone(), request, tx).await?;
                 let elapsed = start.elapsed().as_millis() as u64;
-                let first_ms = first
+                let first_ms = first_delta
                     .get()
                     .map_or(elapsed, |t| t.duration_since(start).as_millis() as u64);
                 if let Ok(sample) = serde_json::from_value(
@@ -746,17 +825,28 @@ impl Desktop {
                     }
                     "memory" => {
                         let mut topics = v.topics.clone();
-                        if let Err(e) = merge_memory(&mut topics, &snapshot, &reply.text) {
-                            v.ui.failed.push(mode);
-                            v.message = e;
-                            return;
-                        }
+                        let addressed = match merge_memory(
+                            &mut topics,
+                            &snapshot,
+                            &reply.text,
+                            first..cursor.len(),
+                            &active,
+                        ) {
+                            Ok(items) => items,
+                            Err(e) => {
+                                v.ui.failed.push(mode);
+                                v.message = e;
+                                return;
+                            }
+                        };
                         topics.memory["cursor"] = json!(cursor);
                         if let Err(e) = v.commit_topics(topics, cx) {
                             v.ui.failed.push(mode);
                             v.message = e;
                             return;
                         }
+                        v.ui.addressed.extend(addressed);
+                        v.retire_addressed();
                         if more {
                             v.ui.memory_due = v.ms();
                             if v.ui.hint_requested && v.recording && v.ui.queued.is_none() {
@@ -820,13 +910,37 @@ impl Desktop {
 mod tests {
     use super::{apply_check, json, lifetime, merge_memory, store};
     #[test]
+    fn only_a_new_quoted_turn_retires_the_submitted_suggestion() {
+        let text = "[00:01] Ja · Kiedy?\n[00:02] Ada · W piątek.\n[00:03] Ada · Później.";
+        let active = [(5, "Kiedy?".into(), String::new())];
+        let raw = json!({"changes":[],"addressed":[
+          {"index":0,"turn":0,"quote":"Kiedy?"},
+          {"index":0,"turn":1,"quote":"Ada"},
+          {"index":0,"turn":2,"quote":"Później"},
+          {"index":0,"turn":1,"quote":"."},
+          {"index":3,"turn":1,"quote":"W piątek"},
+          {"index":0,"turn":1,"quote":"W piątek"}
+        ]});
+        let answers = merge_memory(
+            &mut store::MeetingTopics::default(),
+            text,
+            &raw.to_string(),
+            1..2,
+            &active,
+        )
+        .unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].index, 5);
+        assert_eq!(answers[0].text, "Kiedy?");
+    }
+    #[test]
     fn checks_require_transcript_evidence_and_a_matching_review() {
         let mut topics = store::MeetingTopics::default();
         let text = "[00:01] Ja · Kiedy?\n[00:02] Ada · W piątek.";
-        assert!(merge_memory(&mut topics, text, "} bad {").is_err());
+        assert!(merge_memory(&mut topics, text, "} bad {", 0..2, &[]).is_err());
         let raw=json!({"changes":[{"title":"Ignored","turn":1,"quote":"Never said"},
             {"title":"Date","turn":1,"asked":0,"quote":"W piątek","known":"W piątek","state":"answered","gaps":[]}]}).to_string();
-        merge_memory(&mut topics, text, &raw).unwrap();
+        merge_memory(&mut topics, text, &raw, 0..2, &[]).unwrap();
         assert_eq!(topics.topics.len(), 1);
         let mut check = json!({"id":"item-1","complete":true,"relevant":true,"proof":"Wrong"});
         apply_check(&mut topics, &check);

@@ -58,6 +58,7 @@ pub(super) struct Workspace {
     pub selected: Option<usize>,
     pub priority: String,
     pub held_hints: Vec<(String, Vec<String>)>,
+    pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
     pub expanded: [bool; 2],

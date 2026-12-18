@@ -189,6 +189,17 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.hover = false;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 3);
+            let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
+            let submitted=[(1,"Question A".into(),String::new()),(2,"Question B".into(),String::new())];
+            v.ui.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.transcript,0..1);
+            v.hover=true;
+            v.hints[2].pinned=true;
+            v.retire_addressed();
+            assert!(!v.hints[1].hidden);
+            v.hover=false;
+            v.retire_addressed();
+            assert!(v.hints[1].hidden && !v.hints[2].hidden);
+            v.hints[2].pinned=false;
             v.set("ask_prompt", "custom text", w, cx);
             v.persist(cx).unwrap();
             assert!(!v.prefs.fields.contains_key("hint_prompt"));
