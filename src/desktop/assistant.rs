@@ -391,8 +391,13 @@ impl Desktop {
             model: self.get("ask_model", cx),
         }
     }
+    // The pointer can stay in the list while its last timed item is pinned or replaced.
+    pub(super) fn reading_hints(&self) -> bool {
+        self.hover && self.hints.iter().any(|h| !h.hidden && !h.pinned)
+    }
+
     pub(super) fn retire_addressed(&mut self) {
-        if self.hover {
+        if self.reading_hints() {
             return;
         }
         for answer in self.ui.addressed.drain(..) {
@@ -407,11 +412,11 @@ impl Desktop {
         }
     }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.hover && !self.ui.addressed.is_empty() {
+        if !self.reading_hints() && !self.ui.addressed.is_empty() {
             self.retire_addressed();
             cx.notify();
         }
-        if !self.hover && !self.ui.held_hints.is_empty() {
+        if !self.reading_hints() && !self.ui.held_hints.is_empty() {
             let mut topics = self.topics.clone();
             for (raw, shown) in std::mem::take(&mut self.ui.held_hints) {
                 self.hints_from(&raw, &mut topics, &shown);
@@ -421,7 +426,7 @@ impl Desktop {
             }
             cx.notify();
         }
-        if !self.hover && !self.paused && self.recording {
+        if !self.reading_hints() && !self.paused && self.recording {
             for h in &mut self.hints {
                 if !h.hidden && !h.pinned {
                     h.remaining = h.remaining.saturating_sub(dt);
@@ -540,7 +545,7 @@ impl Desktop {
             } else if self.prefs.automatic
                 && !self.ui.failed.contains(&"memory")
                 && !self.ui.failed.contains(&"hint")
-                && !self.hover
+                && !self.reading_hints()
             {
                 if changed && ms >= self.ui.memory_due {
                     self.ui.memory_due = ms + 5000;
@@ -868,7 +873,7 @@ impl Desktop {
                                 || v.topics.memory["reviews"]
                                     .as_array()
                                     .is_some_and(|r| !r.is_empty()))
-                            && !v.hover
+                            && !v.reading_hints()
                             && (v.ui.hint_requested
                                 || v.prefs.listen
                                 || v.topics.memory["phase"] != "listening")
@@ -878,7 +883,7 @@ impl Desktop {
                         }
                     }
                     "hint" => {
-                        if v.hover && v.recording {
+                        if v.reading_hints() && v.recording {
                             v.ui.held_hints.push((reply.text, shown));
                             return;
                         }

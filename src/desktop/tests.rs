@@ -234,6 +234,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.click("undo-topic", w, cx);
             assert_eq!(v.topics.memory["phase"], "listening");
             assert_eq!(v.topics.topics[1].title, "Another?");
+            v.hints[0].pinned = false;
             v.hover = true;
             for text in ["Question A", "Question B"] {
                 v.ui.held_hints.push((
@@ -244,6 +245,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 1);
             v.hover = false;
+            v.hints[0].pinned = true;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.hints.len(), 3);
             let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
@@ -327,7 +329,6 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.prefs.auto_notes = false;
             v.hints.sort_by_key(|h| !h.pinned);
             assert!(v.hints[0].pinned);
-            v.hints[1].hidden = false;
             v.hints[1].remaining = std::time::Duration::from_secs(30);
         });
         w.render_frame(cx);
@@ -336,13 +337,29 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         w.hover("hint-list", cx);
         w.render_frame(cx);
         assert!(entity.read(cx).hover);
+        assert!(w.find_all("hints-paused").is_empty());
+        entity.update(cx, |v, cx| {
+            assert!(!v.reading_hints());
+            v.hints[1].hidden = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
         assert_eq!(w.find_all("hints-paused").len(), 1);
         assert!(w.find_all(("hint-pause", 0usize)).is_empty());
         assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
         entity.update(cx, |v, cx| {
             v.automate(second, w, cx);
             assert_eq!(v.hints[1].remaining.as_secs(), 30);
+            v.hints[1].pinned = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("hints-paused").is_empty());
+        entity.update(cx, |v, cx| {
+            assert!(!v.reading_hints());
+            v.hints[1].pinned = false;
             v.prefs.metrics = true;
+            cx.notify();
         });
         w.render_frame(cx);
         assert_eq!(w.find_all("hints-paused").len(), 1);

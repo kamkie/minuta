@@ -628,7 +628,6 @@ impl Desktop {
         if self.probe.take().is_some() {
             let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
-        self.hover = false;
         self.page = page;
         self.ui.menu.clear();
         match page {

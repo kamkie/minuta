@@ -334,7 +334,7 @@ impl Desktop {
                     .bg(rgb(self.colors().soft)),
             );
         }
-        let paused = self.paused || (mode == "hint" && self.hover);
+        let paused = self.paused || (mode == "hint" && self.reading_hints());
         if paused && (mode == "hint" || self.prefs.metrics) {
             d = d.child(
                 self.small(t("Paused"))
@@ -425,7 +425,7 @@ impl Desktop {
             .overflow_y_scroll()
             .flex_1()
             .on_hover(cx.listener(|v, hover, _, cx| {
-                v.hover = *hover && v.hints.iter().any(|h| !h.hidden && !h.pinned);
+                v.hover = *hover;
                 cx.notify();
             }));
         if count == 0 {
@@ -437,6 +437,7 @@ impl Desktop {
                 t("Select “Get hint” for a suggestion.")
             }));
         }
+        let timers_paused = self.paused || self.reading_hints();
         let mut visible = self
             .hints
             .iter()
@@ -487,7 +488,7 @@ impl Desktop {
                 words = words.child(
                     row()
                         .gap(px(7.))
-                        .when(self.hover || self.paused, |row| {
+                        .when(timers_paused, |row| {
                             row.child(
                                 div()
                                     .id(("hint-pause", i))
