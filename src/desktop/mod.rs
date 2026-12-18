@@ -91,6 +91,7 @@ struct Preferences {
     lang_mode: String,
     term_mode: String,
     catalog: BTreeMap<String, BTreeMap<String, String>>,
+    shared_vocabulary: Option<(String, String)>,
     profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 impl Default for Preferences {
@@ -103,7 +104,7 @@ impl Default for Preferences {
             voices: false,
             adaptive: true,
             polish_context: true,
-            account: "personal".into(),
+            account: String::new(),
             ids: vec!["default-mic".into(), "default-output".into()],
             fields: BTreeMap::new(),
             glossary: BTreeMap::new(),
@@ -112,7 +113,7 @@ impl Default for Preferences {
             final_notes: true,
             listen: true,
             imported: false,
-            analysis: false,
+            analysis: true,
             metrics: false,
             use_qa: true,
             auto_repair: true,
@@ -121,12 +122,13 @@ impl Default for Preferences {
             lang_mode: "auto".into(),
             term_mode: "auto".into(),
             catalog: Default::default(),
+            shared_vocabulary: None,
             profiles: Default::default(),
         }
     }
 }
 const SETTINGS: &[(&str, &str)] = &[
-    ("speech", "whisper"),
+    ("speech", "gpt-live-transcribe"),
     ("languages", "pl, en"),
     ("delay", "medium"),
     ("ask_model", "gpt-4.1-mini"),
@@ -352,13 +354,16 @@ impl Desktop {
             }
             .cloned()
             .unwrap_or_else(|| default.into());
-            let value = if name.ends_with("_prompt") && value.is_empty() {
+            let value = if name.ends_with("_prompt") && !prefs.fields.contains_key(name) {
                 prompt(name).to_string()
             } else {
                 value
             };
             if name.ends_with("_prompt")
-                || matches!(name, "manual" | "context" | "words" | "edit" | "question")
+                || matches!(
+                    name,
+                    "goal" | "manual" | "context" | "words" | "edit" | "question"
+                )
             {
                 areas.insert(
                     name,
@@ -421,6 +426,7 @@ impl Desktop {
             page: Page::Setup,
             ui: Workspace {
                 tool_share: 0.5,
+                prompt: "hint".into(),
                 ..Default::default()
             },
             focus: cx.focus_handle(),
@@ -553,9 +559,24 @@ impl Desktop {
                     v.devices = devices;
                     v.accounts = accounts;
                     if initial {
-                        v.prices = crate::catalog::model_prices(vec![v.get("speech", cx)]);
-                    }
-                    if initial {
+                        let configured = ["personal", "work"]
+                            .into_iter()
+                            .filter(|key| {
+                                v.accounts[*key].as_array().is_some_and(|values| {
+                                    values
+                                        .iter()
+                                        .any(|x| x.as_str().is_some_and(|v| !v.is_empty()))
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        if !cfg!(test)
+                            && v.prefs.account.is_empty()
+                            && v.get("speech", cx) != "whisper"
+                            && let [account] = configured.as_slice()
+                            && let Err(error) = v.set_profile(account, w, cx)
+                        {
+                            v.message = error;
+                        }
                         v.cached_models(cx);
                     }
                     if !cfg!(test) && v.ui.catalog_checked.is_none() {

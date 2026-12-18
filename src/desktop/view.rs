@@ -72,7 +72,7 @@ pub(super) fn clock(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn stamp(id: &str) -> String {
+pub(super) fn stamp(id: &str) -> String {
     let Ok(d) = chrono::NaiveDateTime::parse_from_str(id, "%Y%m%d%H%M%S%3f") else {
         return id.into();
     };

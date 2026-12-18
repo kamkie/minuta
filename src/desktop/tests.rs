@@ -151,7 +151,22 @@ fn controls_and_archive(cx: &mut TestAppContext) {
                 v.topics.topics[0].status,
                 crate::store::TopicStatus::Deferred
             ));
+            v.topics.memory["cursor"] = serde_json::json!([19, 22]);
+            v.set("topic", "Another", w, cx);
+            v.click("topic", w, cx);
             v.click("undo-topic", w, cx);
+            assert_eq!(v.topics.memory["cursor"], serde_json::json!([19, 22]));
+            assert_eq!(v.topics.topics[1].title, "Another");
+            v.click("delete-topic/1", w, cx);
+            v.topics.memory["phase"] = serde_json::json!("listening");
+            v.click("undo-topic", w, cx);
+            assert_eq!(v.topics.memory["phase"], "listening");
+            assert_eq!(v.topics.topics[1].title, "Another");
+            v.set("ask_prompt", "custom text", w, cx);
+            v.persist(cx).unwrap();
+            assert!(!v.prefs.fields.contains_key("hint_prompt"));
+            assert_eq!(v.prefs.fields["ask_prompt"], "custom text");
+            assert!(v.prefs.analysis);
             assert!(matches!(
                 v.topics.topics[0].status,
                 crate::store::TopicStatus::Open

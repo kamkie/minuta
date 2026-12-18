@@ -29,7 +29,10 @@ impl Desktop {
     pub(super) fn persist(&mut self, cx: &App) -> Result<()> {
         self.prefs.fields = SETTINGS
             .iter()
-            .map(|(k, _)| (k.to_string(), self.get(k, cx)))
+            .filter_map(|(k, _)| {
+                let value = self.get(k, cx);
+                (!k.ends_with("_prompt") || value != prompt(k)).then(|| (k.to_string(), value))
+            })
             .collect();
         self.prefs
             .glossary
@@ -70,6 +73,12 @@ impl Desktop {
         if self.transcript == text {
             return;
         }
+        if self.recording && self.transcript != text {
+            let ms = self.ms();
+            for key in ["summary", "hint", "memory"] {
+                self.ui.waiting.entry(key).or_insert(ms);
+            }
+        }
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let same = lines
             .iter()
@@ -92,6 +101,8 @@ impl Desktop {
         self.ui.files.clear();
         self.ui.selected = None;
         self.ui.priority.clear();
+        self.ui.held_hints = None;
+        self.ui.waiting.clear();
         self.ui.expanded = Default::default();
         self.ui.undo_topic = None;
         self.ui.ignored.clear();
@@ -192,8 +203,16 @@ impl Desktop {
         if self.recording || self.busy.is_some() || self.processing.is_some() {
             return Ok(());
         }
+        if self.prefs.ids.is_empty() {
+            if !self.ui.visible(Page::Audio) {
+                self.select_panel(Page::Audio, w, cx);
+            }
+            return Err(t("Choose an audio source.").into());
+        }
         if let Some(reason) = self.needs(cx) {
-            self.select_panel(Page::Models, w, cx);
+            if !self.ui.visible(Page::Models) {
+                self.select_panel(Page::Models, w, cx);
+            }
             return Err(reason);
         }
         self.persist(cx)?;
@@ -240,6 +259,7 @@ impl Desktop {
                     v.last_summary = v.ms();
                     v.review = Value::Null;
                     v.list.set_follow_mode(FollowMode::Tail);
+                    v.ui.initial_text = v.transcript.clone();
                     v.meter["revision"] = Value::Null;
                     v.log(if resume { "resume" } else { "start" });
                     if let Err(e) = v.save_topics(cx) {
@@ -262,6 +282,7 @@ impl Desktop {
         self.ui.remove(Page::Notes);
         self.ui.remove(Page::Ask);
         self.ui.image = None;
+        self.hover = false;
         self.ui.files.clear();
         self.log("stop");
         self.task(
@@ -281,9 +302,7 @@ impl Desktop {
                 if let Ok(status) = r {
                     v.ui.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
-                        && v.meter["costs"]["speech"]
-                            .as_str()
-                            .is_some_and(|s| s.starts_with("gpt-"));
+                        && v.get("speech", cx).starts_with("gpt-");
                     v.message = status["error"].as_str().unwrap_or_default().into();
                     if let Some(data) = status["suggestions"].as_array() {
                         v.suggestions = data.clone();
@@ -752,6 +771,7 @@ impl Desktop {
                 self.apply(cx)?;
             }
             "speech" if idle => {
+                self.ui.menu.clear();
                 self.set("speech", arg, w, cx);
                 self.update_rates(cx);
                 self.sync_models(w, cx);
@@ -799,7 +819,15 @@ impl Desktop {
                     self.sync_models(w, cx);
                 }
                 if arg == "ui" {
+                    let defaults = SETTINGS
+                        .iter()
+                        .map(|(k, _)| *k)
+                        .filter(|k| k.ends_with("_prompt") && self.get(k, cx) == prompt(k))
+                        .collect::<Vec<_>>();
                     crate::i18n::set_ui_language(if self.prefs.polish { "pl" } else { "en" });
+                    for key in defaults {
+                        self.set(key, prompt(key), w, cx);
+                    }
                 }
                 self.apply(cx)?;
             }
@@ -824,7 +852,6 @@ impl Desktop {
                         fields: Default::default(),
                     });
                 }
-                self.ui.undo_topic = Some(self.topics.clone());
                 self.commit_topics(topics, cx)?;
                 self.set("topic", "", w, cx);
             }
@@ -838,8 +865,9 @@ impl Desktop {
                         _ => Open,
                     };
                     item.fields.insert("manual".into(), json!(true));
-                    self.ui.undo_topic = Some(self.topics.clone());
+                    let previous = self.topics.topics[index].clone();
                     self.commit_topics(topics, cx)?;
+                    self.ui.undo_topic = Some((index, previous, false));
                 }
             }
             "edit" => {

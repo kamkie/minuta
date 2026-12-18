@@ -57,14 +57,25 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
         let item = if let Some(item) = topic {
             item
         } else {
-            if title.is_empty() {
+            if title.is_empty()
+                || topics.memory["removed"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|v| v.as_str() == Some(&title.to_lowercase()))
+                })
+            {
                 continue;
             }
             let mut fields = serde_json::Map::new();
-            fields.insert(
-                "id".into(),
-                json!(format!("item-{}", topics.topics.len() + 1)),
-            );
+            let mut number = topics.topics.len() + 1;
+            while topics.topics.iter().any(|t| {
+                t.fields
+                    .get("id")
+                    .is_some_and(|v| *v == format!("item-{number}"))
+            }) {
+                number += 1;
+            }
+            fields.insert("id".into(), json!(format!("item-{number}")));
             topics.topics.push(store::Topic {
                 title: title.into(),
                 status: store::TopicStatus::Open,
@@ -337,6 +348,16 @@ impl Desktop {
         }
     }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.hover
+            && let Some((raw, shown)) = self.ui.held_hints.take()
+        {
+            let mut topics = self.topics.clone();
+            self.hints_from(&raw, &mut topics, &shown);
+            if let Err(e) = self.commit_topics(topics, cx) {
+                self.message = e;
+            }
+            cx.notify();
+        }
         if !self.hover && !self.paused && self.recording {
             for h in &mut self.hints {
                 if !h.hidden && !h.pinned {
@@ -387,7 +408,11 @@ impl Desktop {
                 && !self.ui.failed.contains(&"memory")
             {
                 mode = Some("memory");
-            } else if std::mem::take(&mut self.end_after) && !self.transcript.is_empty() {
+            } else if std::mem::take(&mut self.end_after)
+                && !self.transcript.is_empty()
+                && (self.meter["revision"].as_u64().unwrap_or_default() > 0
+                    || self.transcript != self.ui.initial_text)
+            {
                 mode = Some("final");
             } else {
                 self.ui.finishing = false;
@@ -570,6 +595,12 @@ impl Desktop {
         };
         let priority = self.ui.priority.clone();
         let requested = self.ui.hint_requested && priority.is_empty();
+        let wait_ms = self
+            .ui
+            .waiting
+            .remove(mode)
+            .filter(|_| !requested)
+            .map(|from| self.ms().saturating_sub(from));
         if mode == "hint" {
             self.ui.priority.clear();
             self.ui.hint_requested = false;
@@ -667,9 +698,9 @@ impl Desktop {
                 let first_ms = first
                     .get()
                     .map_or(elapsed, |t| t.duration_since(start).as_millis() as u64);
-                if let Ok(sample) =
-                    serde_json::from_value(json!({"first_ms":first_ms,"total_ms":elapsed}))
-                {
+                if let Ok(sample) = serde_json::from_value(
+                    json!({"wait_ms":wait_ms,"first_ms":first_ms,"total_ms":elapsed}),
+                ) {
                     let _ = crate::record_timing(
                         State(&b),
                         id,
@@ -758,6 +789,10 @@ impl Desktop {
                         }
                     }
                     "hint" => {
+                        if v.hover && v.recording {
+                            v.ui.held_hints = Some((reply.text, shown));
+                            return;
+                        }
                         let mut topics = v.topics.clone();
                         v.hints_from(&reply.text, &mut topics, &shown);
                         if let Err(e) = v.commit_topics(topics, cx) {

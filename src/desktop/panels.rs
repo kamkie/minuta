@@ -6,6 +6,30 @@ use super::{
 };
 use gpui_kit::component::text::TextView;
 
+fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
+    let (mut audio, mut usage, mut missing, mut ms, mut count) = (0., 0., 0, 0, 0);
+    let mut tasks = vec![];
+    let mut partial = false;
+    for m in rows {
+        let c = &m["costs"];
+        if !c.is_object() {
+            continue;
+        }
+        count += 1;
+        ms += m["duration"].as_u64().unwrap_or_default();
+        audio += c["audio_usd"].as_f64().unwrap_or_default();
+        usage += c["llm_usd"].as_f64().unwrap_or_default();
+        missing += c["missing"].as_u64().unwrap_or_default() + u64::from(c["audio_usd"].is_null());
+        partial |= c["partial_audio"] == true;
+        tasks.extend(c["tasks"].as_array().into_iter().flatten());
+    }
+    (
+        json!({"audio_usd":audio,"llm_usd":usage,"missing":missing,"partial_audio":partial,"tasks":tasks}),
+        ms,
+        count,
+    )
+}
+
 fn name(p: Page) -> &'static str {
     t(match p {
         Page::Notes => "My notes",
@@ -214,7 +238,7 @@ impl Desktop {
                         .child(self.button("picker/", t("Back"), false, cx))
                         .child(self.button("models", t("Refresh"), false, cx)),
                 )
-                .child(self.field("model_search", t("Search models")));
+                .child(self.field("model_search", t("Search or enter a model ID")));
             let mut services = row().flex_wrap().gap(px(3.)).child(self.button(
                 "provider/all",
                 t("All"),
@@ -251,6 +275,12 @@ impl Desktop {
             }
             let raw = self.get("model_search", cx);
             let query = norm(&raw);
+            if self.ui.picker != "browse" {
+                let selected = self.get(&self.ui.picker, cx);
+                if !selected.is_empty() && norm(&selected).contains(&query) {
+                    d = d.child(self.button("picker/", format!("✓ {selected}"), false, cx));
+                }
+            }
             if self.ui.picker != "browse"
                 && !raw.trim().is_empty()
                 && !self.models.contains_key(raw.trim())
@@ -317,10 +347,8 @@ impl Desktop {
             ),
             ("whisper", t("Whisper · local, per phrase").into()),
         ];
-        for (id, kind) in &self.models {
-            if *kind == "speech" && !options.iter().any(|o| o.0 == id) {
-                options.push((id, format!("{} · {id}", brand(id))));
-            }
+        if !options.iter().any(|o| o.0 == speech) {
+            options.insert(0, (&speech, format!("{} · {speech}", t("Saved selection"))));
         }
         let mut d = column()
             .gap(px(8.))
@@ -329,8 +357,28 @@ impl Desktop {
             .child(self.account(false, cx))
             .child(t("Transcript"))
             .child(self.menu("speech", &speech, options, cx));
-        if let Some(rate) = self.prices["audio"][&speech]["rate"].as_f64() {
-            d = d.child(self.small(format!("{rate:.6} USD/min")));
+        if speech != "whisper" {
+            let info = &self.prices["audio"][&speech];
+            let mut labels = vec![];
+            if let Some(rate) = info["rate"].as_f64() {
+                labels.push(format!("{rate:.6} {}", t("USD/min per channel")));
+                if info["live"] != true {
+                    labels.push(t("Built-in rates").into());
+                }
+            } else {
+                labels.push(t("unpriced").into());
+            }
+            if self.models.keys().any(|id| brand(id) == brand(&speech)) {
+                labels.push(
+                    t(if self.models.get(&speech) == Some(&"speech") {
+                        "Listed by provider"
+                    } else {
+                        "Not listed by provider"
+                    })
+                    .into(),
+                );
+            }
+            d = d.child(self.small(labels.join(" · ")));
         }
         d = d.child(self.button("picker/browse", t("Browse all provider models"), false, cx));
         if speech.starts_with("gpt-") && speech.contains("live") {
@@ -401,6 +449,14 @@ impl Desktop {
         let c = self.colors();
         let mut d = column().gap(px(8.)).flex_shrink_0();
         let cfg = self.config(cx);
+        if self.prefs.shared_vocabulary.is_some() {
+            d = d.child(self.button(
+                "import-terms",
+                t("Import the previous shared vocabulary and languages into this profile"),
+                false,
+                cx,
+            ));
+        }
         for (key, label, mode) in [
             ("lang-mode", "Spoken languages", &self.prefs.lang_mode),
             ("term-mode", "Vocabulary", &self.prefs.term_mode),
@@ -509,7 +565,12 @@ impl Desktop {
         d
     }
     fn prompts(&self, cx: &Context<Self>) -> Div {
-        let mut d = column().gap(px(8.)).flex_shrink_0();
+        let mut d = column().gap(px(8.)).flex_shrink_0().child(self.toggle(
+            "metrics",
+            t("Show live costs, response times and audio levels"),
+            self.prefs.metrics,
+            cx,
+        ));
         for (id, label) in [
             ("hint", "Hints"),
             ("ask", "Questions"),
@@ -728,7 +789,7 @@ impl Desktop {
                         card = card.child(item.quote.clone());
                         controls = controls.child(self.button(
                             format!("evidence/{n}"),
-                            t("Evidence"),
+                            tr("Evidence", "Dowody"),
                             false,
                             cx,
                         ));
@@ -829,9 +890,9 @@ impl Desktop {
                         self.button(
                             format!("include-q/{i}"),
                             if q.question_in_note {
-                                t("Remove from note")
+                                t("Remove from notes")
                             } else {
-                                t("Add question to note")
+                                t("Add question to notes")
                             },
                             q.question_in_note,
                             cx,
@@ -854,9 +915,9 @@ impl Desktop {
                                 self.button(
                                     format!("include-a/{i}"),
                                     if q.in_note {
-                                        t("Remove from note")
+                                        t("Remove from notes")
                                     } else {
-                                        t("Add answer to note")
+                                        t("Add to notes")
                                     },
                                     q.in_note,
                                     cx,
@@ -957,7 +1018,12 @@ impl Desktop {
                         .child("×")
                     }),
                 )
-                .child(self.button("qa-prompt", t("Prompt"), self.ui.show_prompt, cx))
+                .child(self.button(
+                    "qa-prompt",
+                    tr("Prompt", "Instrukcja"),
+                    self.ui.show_prompt,
+                    cx,
+                ))
                 .child(div().flex_1())
                 .child(
                     self.control("ask", t("Ask"), false, self.processing.is_none(), cx)
@@ -984,7 +1050,18 @@ impl Desktop {
             for (k, v) in super::meeting::values(data, self.ms()) {
                 d = d.child(row().justify_between().child(k).child(v));
             }
+            if data["missing"].as_u64().unwrap_or_default() > 0 {
+                d = d.child(self.small(format!(
+                    "{}{}{}",
+                    t("No usage or rate data for "),
+                    data["missing"],
+                    t(" requests. They are excluded from the total.")
+                )));
+            }
             d = d.child(heading(t("Meeting analysis"), c.muted));
+            if data["tasks"].as_array().is_none_or(Vec::is_empty) {
+                d = d.child(self.small(t("No model responses.")));
+            }
             for task in data["tasks"].as_array().into_iter().flatten() {
                 let label = t(match task["mode"].as_str().unwrap_or_default() {
                     "memory" => "Conversation analysis",
@@ -1093,7 +1170,7 @@ impl Desktop {
                 )));
             }
         } else {
-            let mut options = vec![("", t("All").into())];
+            let mut options = vec![("", t("All meetings").into())];
             for m in &self.spending {
                 if let Some(month) = m["id"].as_str().and_then(|id| id.get(..6))
                     && !options.iter().any(|o| o.0 == month)
@@ -1104,34 +1181,57 @@ impl Desktop {
             d = d
                 .child(t("Period"))
                 .child(self.menu("period", &self.ui.period, options, cx));
-            let mut sum = 0.;
-            for m in &self.spending {
-                if !m["id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .starts_with(&self.ui.period)
-                {
+            let rows = self
+                .spending
+                .iter()
+                .filter(|m| {
+                    m["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(&self.ui.period)
+                })
+                .collect::<Vec<_>>();
+            let (total, ms, count) = aggregate(&rows);
+            if count > 0 {
+                for (name, value) in super::meeting::values(&total, ms) {
+                    d = d.child(row().justify_between().child(name).child(value));
+                }
+            }
+            d = d.child(self.small(format!(
+                "{}{count}{}{}{}",
+                t("Priced meetings: "),
+                t(" of "),
+                rows.len(),
+                t(". Older meetings without data are excluded.")
+            )));
+            if total["missing"] != 0 {
+                d = d.child(self.small(t("The total excludes unpriced items.")));
+            }
+            for m in rows {
+                let cost = &m["costs"];
+                d = d
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .child(m["title"].as_str().unwrap_or_default().to_owned()),
+                    )
+                    .child(self.small(view::stamp(m["id"].as_str().unwrap_or_default())));
+                if cost.is_null() {
+                    d = d.child(self.small(t("No cost data")));
                     continue;
                 }
-                let cost = &m["costs"];
-                let total = cost["audio_usd"].as_f64().unwrap_or_default()
-                    + cost["llm_usd"].as_f64().unwrap_or_default();
-                sum += total;
-                d = d
-                    .child(div().child(m["title"].as_str().unwrap_or_default().to_owned()))
-                    .child(self.small(format!(
-                        "{}  ·  {total:.4} USD  {}",
-                        clock(m["duration"].as_u64().unwrap_or_default()),
-                        if cost["partial_audio"] == true || cost["audio_usd"].is_null() {
-                            t("Partial total")
-                        } else {
-                            ""
-                        }
-                    )));
+                for (name, value) in
+                    super::meeting::values(cost, m["duration"].as_u64().unwrap_or_default())
+                {
+                    d = d.child(
+                        row()
+                            .justify_between()
+                            .child(self.small(name))
+                            .child(self.small(value)),
+                    );
+                }
             }
-            d = d
-                .child(heading(format!("{} {sum:.4} USD", t("Total ≈")), c.other))
-                .child(self.button("prices", tr("Update prices", "Odśwież ceny"), false, cx));
+            d = d.child(self.button("prices", tr("Update prices", "Odśwież ceny"), false, cx));
         }
         d.child(self.small(t("Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
     }
@@ -1140,7 +1240,7 @@ impl Desktop {
         let mut d = column().gap(px(8.)).flex_shrink_0();
         let c = self.colors();
         let Some(rows) = self.review["rows"].as_array() else {
-            return d.child(t("Loading…"));
+            return d.child(tr("Loading…", "Wczytywanie…"));
         };
         let mut filters = row().gap(px(6.)).flex_wrap();
         for (key, label, count) in [
@@ -1195,7 +1295,12 @@ impl Desktop {
             for (i, (ms, person, text)) in compare.gaps.iter().enumerate() {
                 d = d
                     .child(self.small(format!("{}  {person} · {text}", clock(*ms))))
-                    .child(self.button(format!("gap/{i}"), t("Insert turn"), false, cx));
+                    .child(self.button(
+                        format!("gap/{i}"),
+                        tr("Insert turn", "Dodaj wypowiedź"),
+                        false,
+                        cx,
+                    ));
             }
         }
         let mut found = false;
@@ -1235,6 +1340,14 @@ impl Desktop {
                 card = card.child(self.small(format!("Teams · {person} · {line}")));
             }
             if self.editing == Some(i) {
+                if self.speaker_target.is_some() {
+                    card = card.child(self.field("speaker", t("Speaker"))).child(
+                        row()
+                            .gap(px(5.))
+                            .child(self.button("speaker", t("Save"), false, cx))
+                            .child(self.button("unknown", t("Others"), false, cx)),
+                    );
+                }
                 card = card.child(self.field("edit", t("Turn text"))).child(
                     row()
                         .gap(px(5.))
@@ -1274,13 +1387,6 @@ impl Desktop {
             Page::Topics => self.topics_view(cx),
             Page::Keys => self.keys(cx),
             Page::Review => self.quality(cx),
-            Page::Notes => d
-                .child(
-                    Textarea::new(&self.areas["manual"])
-                        .h(px(230.))
-                        .aria_label(t("My notes")),
-                )
-                .child(self.chosen()),
             Page::Speaker => d
                 .child(
                     self.speaker_target
@@ -1342,10 +1448,19 @@ impl Desktop {
                     if self.recording {
                         d = d.child(
                             row()
-                                .child(self.button(format!("pin/{i}"), t("Pin"), h.pinned, cx))
+                                .child(self.button(
+                                    format!("pin/{i}"),
+                                    tr("Pin", "Przypnij"),
+                                    h.pinned,
+                                    cx,
+                                ))
                                 .child(self.button(
                                     format!("hide/{i}"),
-                                    if h.hidden { t("Restore") } else { t("Dismiss") },
+                                    if h.hidden {
+                                        tr("Restore", "Przywróć")
+                                    } else {
+                                        tr("Dismiss", "Odrzuć")
+                                    },
                                     false,
                                     cx,
                                 )),
@@ -1357,25 +1472,104 @@ impl Desktop {
             Page::Tools => {
                 d=d.child(t("Local · USD 0")).child(self.small(t("Open the transcript in Teams and keep the meeting window visible. Compare these entries with the ones in Teams.")));
                 if let Some(info) = &self.probe {
+                    let (status, note) = match info["status"].as_str().unwrap_or_default() {
+                        "starting" => (t("Checking Teams…"), t("")),
+                        "no_window" => (
+                            t("No visible Teams window"),
+                            t("Open Teams for desktop and restore the meeting window."),
+                        ),
+                        "no_call" => (
+                            t("Teams is visible, but no meeting was found"),
+                            t("Check that the meeting window and Leave button are visible."),
+                        ),
+                        "no_panel" => (
+                            t("Transcript panel not found"),
+                            t("Choose “Show transcript” in the meeting window."),
+                        ),
+                        "empty" => (
+                            t("Panel visible · no speech"),
+                            t("Wait for the first words to appear in the panel."),
+                        ),
+                        "unrecognized" => (
+                            t("Panel visible · no match"),
+                            t(
+                                "Could not identify a name and a turn. Check that both are visible in Teams.",
+                            ),
+                        ),
+                        "active" => (t("Panel visible · latest speaker"), t("")),
+                        "stale" => (
+                            t("Panel visible · no new speech"),
+                            t("Latest entries below. Waiting for new data."),
+                        ),
+                        "ambiguous" => (
+                            t("Multiple panels open"),
+                            t("Leave the transcript visible in just one meeting."),
+                        ),
+                        "error" => (
+                            t("UI Automation read error"),
+                            t("Check whether Teams is responding."),
+                        ),
+                        _ => (
+                            t("UI Automation read error"),
+                            t("Check whether Teams is responding."),
+                        ),
+                    };
+                    let rows = info["rows"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
                     d = d
-                        .child(div().child(format!(
-                            "{}   ·   {} ms",
-                            info["status"].as_str().unwrap_or_default(),
-                            info["age_ms"]
+                        .child(div().font_weight(FontWeight::BOLD).child(status))
+                        .child(self.small(format!(
+                            "{}{}",
+                            t("Visible windows · "),
+                            info["windows"].as_u64().unwrap_or_default()
+                        )));
+                    if info["status"] == "active" {
+                        if let Some(last) = rows.last() {
+                            d = d.child(last["name"].as_str().unwrap_or_default().to_owned());
+                        }
+                    } else {
+                        d = d.child(note)
+                    }
+                    let age = if rows.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "{}{}{}",
+                            t("Last change "),
+                            info["age_ms"].as_u64().unwrap_or_default() / 1000,
+                            t(" s ago · ")
+                        )
+                    };
+                    d = d
+                        .child(self.small(format!(
+                            "{age}{}{}{}",
+                            t("Read "),
+                            info["read_ms"].as_u64().unwrap_or_default() / 1000,
+                            t(" s ago")
                         )))
                         .child(heading(t("Recent entries"), self.colors().muted));
-                    if let Some(rows) = info["rows"].as_array() {
-                        for r in rows {
-                            d = d.child(format!(
-                                "{} · {}",
+                    if rows.is_empty() {
+                        d = d.child(self.small(t("Waiting for Teams data.")));
+                    }
+                    for r in rows.iter().rev() {
+                        d = d
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                "{}  {}",
                                 r["name"].as_str().unwrap_or_default(),
-                                r["text"].as_str().unwrap_or_default()
-                            ));
-                        }
+                                r["time"].as_str().unwrap_or_default()
+                            )))
+                            .child(r["text"].as_str().unwrap_or_default().to_owned());
                     }
                     d = d.child(self.field("phrase", t("Check speaker match")));
-                    if let Some(name) = info["matched"].as_str() {
-                        d = d.child(name.to_string());
+                    if !self.get("phrase", cx).trim().is_empty() {
+                        d = d.child(
+                            info["matched"]
+                                .as_str()
+                                .map(|name| format!("{}{name}", t("Match · ")))
+                                .unwrap_or_else(|| t("No reliable match · Others").into()),
+                        );
                     }
                 }
                 d.child(self.button("close", t("End test"), true, cx))
@@ -1504,6 +1698,18 @@ impl Desktop {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name(p)),
                 );
+            if p == Page::Prompts {
+                let cadence = |field| match self.get(field, cx).parse::<u64>().unwrap_or_default() {
+                    0 => tr("manual", "ręcznie").to_string(),
+                    n if n.is_multiple_of(60) => format!("{} min", n / 60),
+                    n => format!("{n} s"),
+                };
+                header = header.child(self.small(format!(
+                    "{} / {}",
+                    cadence("hint_seconds"),
+                    cadence("summary_seconds")
+                )));
+            }
             if p == Page::Ask && self.ui.panels.len() == 2 {
                 header = header.child(self.button(
                     "zoom",
@@ -1524,6 +1730,15 @@ impl Desktop {
             let mut section = column().px(px(14.)).pb(px(10.)).child(header);
             if p == Page::Ask {
                 section = section.child(self.qa(cx));
+            } else if p == Page::Notes {
+                section = section
+                    .child(
+                        Textarea::new(&self.areas["manual"])
+                            .flex_1()
+                            .min_h_0()
+                            .aria_label(t("My notes")),
+                    )
+                    .child(self.chosen());
             } else {
                 section = section.child(
                     column()

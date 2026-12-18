@@ -50,8 +50,11 @@ pub(super) struct Workspace {
     pub files: Vec<(String, String)>,
     pub selected: Option<usize>,
     pub priority: String,
+    pub held_hints: Option<(String, Vec<String>)>,
+    pub waiting: BTreeMap<&'static str, u64>,
+    pub initial_text: String,
     pub expanded: [bool; 2],
-    pub undo_topic: Option<store::MeetingTopics>,
+    pub undo_topic: Option<(usize, store::Topic, bool)>,
     pub add_topic: bool,
     pub goal: bool,
     pub references: bool,
@@ -329,7 +332,10 @@ impl Desktop {
             }
             "close" => self.close_modal(w, cx),
             "zoom" => self.ui.zoom = !self.ui.zoom,
-            "hide-hints" => self.ui.no_hints = !self.ui.no_hints,
+            "hide-hints" => {
+                self.ui.no_hints = !self.ui.no_hints;
+                self.hover = false;
+            }
             "hide-notes" => self.ui.no_summary = !self.ui.no_summary,
             "fold" => self.ui.folded = !self.ui.folded,
             "show-why" => self.ui.why = !self.ui.why,
@@ -414,17 +420,52 @@ impl Desktop {
                 }
             }
             "undo-topic" => {
-                if let Some(old) = self.ui.undo_topic.clone() {
-                    self.set("goal", old.goal.clone(), w, cx);
-                    self.commit_topics(old, cx)?;
+                if let Some((index, old, removed)) = self.ui.undo_topic.clone() {
+                    let mut current = self.topics.clone();
+                    if removed {
+                        if !current
+                            .topics
+                            .iter()
+                            .any(|t| t.title.eq_ignore_ascii_case(&old.title))
+                        {
+                            if let Some(list) = current.memory["removed"].as_array_mut() {
+                                list.retain(|v| v.as_str() != Some(&old.title.to_lowercase()));
+                            }
+                            current.topics.insert(index.min(current.topics.len()), old);
+                        }
+                    } else if let Some(topic) = current.topics.iter_mut().find(|t| {
+                        if let Some(id) = old.fields.get("id") {
+                            t.fields.get("id") == Some(id)
+                        } else {
+                            t.title == old.title
+                        }
+                    }) {
+                        topic.status = old.status;
+                        if let Some(value) = old.fields.get("manual") {
+                            topic.fields.insert("manual".into(), value.clone());
+                        } else {
+                            topic.fields.remove("manual");
+                        }
+                    }
+                    self.commit_topics(current, cx)?;
                     self.ui.undo_topic = None;
                 }
             }
             "delete-topic" if i < self.topics.topics.len() => {
                 let mut updated = self.topics.clone();
-                updated.topics.remove(i);
-                self.ui.undo_topic = Some(self.topics.clone());
+                let item = updated.topics.remove(i);
+                if !updated.memory.is_object() {
+                    updated.memory = json!({});
+                }
+                let mut removed = updated.memory["removed"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                removed.push(json!(item.title.to_lowercase()));
+                updated.memory["removed"] = json!(removed);
                 self.commit_topics(updated, cx)?;
+                self.ui.undo_topic = Some((i, item, true));
+                self.ui.selected = None;
             }
             "group" if i < 2 => self.ui.expanded[i] = !self.ui.expanded[i],
             "bring" if self.recording && self.prefs.analysis => {

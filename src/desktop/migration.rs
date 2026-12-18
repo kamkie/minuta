@@ -141,6 +141,12 @@ impl Preferences {
                 self.fields.insert(field.into(), value.clone());
             }
         }
+        if m.contains_key("languages") || m.contains_key("keywords") {
+            self.shared_vocabulary = Some((
+                m.get("languages").cloned().unwrap_or_default(),
+                m.get("keywords").cloned().unwrap_or_default(),
+            ));
+        }
         for account in ["", "personal", "work"] {
             let mut profile = Map::new();
             for service in ["openai", "gemini", "claude"] {
@@ -187,11 +193,7 @@ impl Preferences {
                 }
             }
             let v = if account.is_empty() { "local" } else { account };
-            let vocabulary = |key: &str| {
-                m.get(&format!("vocabulary.{v}.{key}"))
-                    .or_else(|| m.get(key).filter(|_| account == self.account))
-                    .cloned()
-            };
+            let vocabulary = |key: &str| m.get(&format!("vocabulary.{v}.{key}")).cloned();
             profile.insert(
                 "languages".into(),
                 vocabulary("languages").unwrap_or_else(|| "pl, en".into()),

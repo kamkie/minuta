@@ -188,6 +188,8 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let local = (account.is_empty() || self.prefs.account.is_empty())
+            && self.get("speech", cx) == "whisper";
         self.persist(cx)?;
         self.prefs.account = account.into();
         self.prefs.restore_profile();
@@ -207,7 +209,16 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_else(|| match key {
                     "languages" => "pl, en".into(),
-                    "speech" => "whisper".into(),
+                    "speech" if local => "whisper".into(),
+                    "speech"
+                        if self.accounts[account][0] == ""
+                            && self.accounts[account][1]
+                                .as_str()
+                                .is_some_and(|v| !v.is_empty()) =>
+                    {
+                        "gemini-transcribe-live-1".into()
+                    }
+                    "speech" => "gpt-live-transcribe".into(),
                     _ => String::new(),
                 });
             self.set(key, saved, w, cx);
@@ -458,6 +469,13 @@ impl Desktop {
                 }
                 self.learn(w, cx);
                 self.persist(cx)?;
+            }
+            "import-terms" => {
+                if let Some((langs, words)) = self.prefs.shared_vocabulary.take() {
+                    self.set("languages", langs, w, cx);
+                    self.set("words", words, w, cx);
+                    self.apply(cx)?;
+                }
             }
             "term-add" | "language-add" | "lang-remove" | "term-remove" => {
                 let is_term = key.starts_with("term");

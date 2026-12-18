@@ -21,10 +21,21 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         .sum::<f64>();
     vec![
         (
-            t("Transcript"),
+            t(if cost["partial_audio"] == true {
+                "Transcript segment"
+            } else {
+                "Transcript"
+            }),
             speech.map_or_else(|| t("rate unavailable").into(), amount),
         ),
-        ("LLM", amount(llm)),
+        (
+            "LLM",
+            if llm == 0. && cost["missing"].as_u64().unwrap_or_default() > 0 {
+                t("unpriced").into()
+            } else {
+                amount(llm)
+            },
+        ),
         (
             t(if partial {
                 "Partial total"
@@ -400,7 +411,7 @@ impl Desktop {
             .on_hover(cx.listener(|v, hover, _, _| v.hover = *hover));
         if count == 0 {
             items = items.child(self.small(if self.processing.is_some() {
-                t("Preparing a hint…")
+                tr("Preparing a hint…", "Przygotowuję podpowiedź…")
             } else if self.prefs.automatic {
                 t("Listening for a useful moment to speak.")
             } else {
@@ -493,10 +504,20 @@ impl Desktop {
                         }))
                     }))
                     .child(
-                        self.control(format!("pin/{i}"), t("Pin"), h.pinned, true, cx)
-                            .size(px(23.))
-                            .p_0()
-                            .child("⚐"),
+                        self.control(
+                            format!("pin/{i}"),
+                            if h.pinned {
+                                tr("Unpin", "Odepnij")
+                            } else {
+                                tr("Pin", "Przypnij")
+                            },
+                            h.pinned,
+                            true,
+                            cx,
+                        )
+                        .size(px(23.))
+                        .p_0()
+                        .child("⚐"),
                     )
                     .child(
                         self.button(format!("hide/{i}"), "×", false, cx)
@@ -749,7 +770,7 @@ impl Desktop {
                         )
                         .bg(rgb(self.primary()))
                         .text_color(rgb(self.ink()))
-                        .child(icon("resume", 15.))
+                        .child(icon("resume", 15.).text_color(rgb(self.ink())))
                         .child(t("Resume")),
                     ),
             )
