@@ -39,6 +39,17 @@ fn replay_controls(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).shown, [true, false, false]);
         assert_eq!(view.read(cx).list.item_count(), 18);
         window.render_frame(cx);
+        window.click(("pin", 0usize), cx);
+        assert!(!view.read(cx).pinned[0]);
+        view.update(cx, |v, cx| {
+            for _ in 0..399 {
+                v.advance(cx);
+            }
+        });
+        assert!(view.read(cx).shown[0]);
+        view.update(cx, |v, cx| v.advance(cx));
+        assert!(!view.read(cx).shown[0]);
+        window.render_frame(cx);
         window.click("collapse", cx);
         assert!(view.read(cx).collapsed);
         window.click("refresh", cx);

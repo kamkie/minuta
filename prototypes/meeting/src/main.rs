@@ -124,7 +124,7 @@ struct Meeting {
     seen: [bool; 3],
     pinned: [bool; 3],
     shown: [bool; 3],
-    hint_tick: usize,
+    hint_tick: [usize; 3],
     split: f32,
     dragging: bool,
     metrics: bool,
@@ -167,7 +167,7 @@ impl Meeting {
             seen: [true, true, false],
             pinned: [false; 3],
             shown: [true, true, false],
-            hint_tick: tick,
+            hint_tick: [tick; 3],
             split: 0.55,
             dragging: false,
             metrics: false,
@@ -187,8 +187,10 @@ impl Meeting {
             let count = self.list.item_count();
             self.list.splice(count - 1..count, 2);
         }
-        if self.tick - self.hint_tick >= 400 {
-            self.shown = self.pinned;
+        for (i, started) in self.hint_tick.iter().enumerate() {
+            if !self.pinned[i] && self.tick - started >= 400 {
+                self.shown[i] = false;
+            }
         }
         cx.notify();
     }
@@ -208,7 +210,7 @@ impl Meeting {
                 self.stopped = true;
                 self.paused = false;
                 self.tick = 0;
-                self.hint_tick = 0;
+                self.hint_tick.fill(0);
                 self.pinned = [false; 3];
                 self.shown = [true, true, false];
                 self.seen = self.shown;
@@ -230,7 +232,7 @@ impl Meeting {
             History => self.history = !self.history,
             Suggest => {
                 self.history = false;
-                self.hint_tick = self.tick;
+                self.hint_tick.fill(self.tick);
                 let next = self.shown.iter().position(|v| !v).unwrap_or(0);
                 self.shown = self.pinned;
                 self.shown[next] = true;
@@ -240,6 +242,7 @@ impl Meeting {
             }
             Pin(i) => {
                 self.pinned[i] = !self.pinned[i];
+                self.hint_tick[i] = self.tick;
                 self.shown[i] = true;
             }
             Dismiss(i) => {
@@ -544,7 +547,6 @@ impl Meeting {
 
     fn hints(&self, compact: bool, cx: &Context<Self>) -> Div {
         let c = self.colors();
-        let remaining = 60usize.saturating_sub((self.tick - self.hint_tick) * 150 / 1000);
         let count = self.shown.iter().filter(|v| **v).count();
         let header = row()
             .gap(px(5.))
@@ -579,6 +581,7 @@ impl Meeting {
             }) {
                 continue;
             }
+            let remaining = 60usize.saturating_sub((self.tick - self.hint_tick[i]) * 150 / 1000);
             let pinned = self.pinned[i];
             let label = row()
                 .h(px(20.))
