@@ -1,8 +1,8 @@
 //! Keep short answers in context. Each lane revises only its current block.
 use crate::{audio::Packet, whisper};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,12 +38,28 @@ const QUIET_SPEECH: whisper::Detection = whisper::Detection {
 const MAX_SAMPLES: usize = 16 * 24_000;
 
 #[derive(Clone, Default)]
-pub struct Activity(Arc<[AtomicU64; 2]>);
+pub struct Activity(Arc<[Mutex<VecDeque<u64>>; 2]>);
 impl Activity {
     pub fn observe(&self, p: &Packet) {
         if QUIET_SPEECH.voiced(p) {
-            self.0[p.source].store(p.ms + 1, Ordering::Relaxed);
+            let mut times = self.0[p.source].lock().unwrap();
+            // The context window, gap and pending packet queue fit in a minute.
+            if times.len() == 1200 {
+                times.pop_front();
+            }
+            times.push_back(p.ms);
         }
+    }
+
+    // Capture can be ahead of decoding. A later reply cannot break the
+    // context of a phrase already in the queue.
+    fn between(&self, source: usize, from: u64, until: u64) -> bool {
+        self.0[source]
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .any(|&t| (from..=until).contains(&t))
     }
 }
 
@@ -55,11 +71,11 @@ struct Block {
     published: String,
 }
 impl Block {
-    fn append(&mut self, ms: u64, pcm: &[i16], other: u64) {
+    fn append(&mut self, ms: u64, pcm: &[i16], speaker_changed: bool) {
         // Keep the original samples and a bounded amount of silence around each
         // phrase. A speaker change, long gap or full window starts a new row.
         if self.pcm.is_empty()
-            || other > self.start
+            || speaker_changed
             || ms.saturating_sub(self.end) > 12_000
             || self.pcm.len() + pcm.len() > MAX_SAMPLES
         {
@@ -114,14 +130,15 @@ pub async fn stream(
     let root = whisper::runtime()?;
     let mut block = Block::default();
     while let Some((ms, pcm)) = whisper::next_turn(rx, QUIET_SPEECH).await {
-        block.append(ms, &pcm, activity.0[1 - source].load(Ordering::Relaxed));
+        let changed = activity.between(1 - source, block.start, ms);
+        block.append(ms, &pcm, changed);
         let mut result = decode(&root, &block.pcm, language).await;
         if !block.published.is_empty()
             && let Ok(next) = &result
             && !extends(&block.published, next)
         {
             block = Block::default();
-            block.append(ms, &pcm, 0);
+            block.append(ms, &pcm, false);
             result = decode(&root, &block.pcm, language).await;
         }
         if let Ok(text) = &result {
@@ -138,6 +155,21 @@ pub async fn stream(
 mod tests {
     use super::*;
     #[test]
+    fn future_replies_do_not_split_queued_phrases() {
+        let activity = Activity::default();
+        for ms in [9000, 13000, 16000] {
+            activity.observe(&Packet {
+                source: 1,
+                ms,
+                pcm: vec![100; 1200],
+            });
+        }
+        assert!(!activity.between(1, 10000, 11500));
+        assert!(activity.between(1, 10000, 14000));
+        assert!(!activity.between(0, 10000, 14000));
+    }
+
+    #[test]
     fn revisions_must_add_speech_and_keep_context() {
         assert!(extends(
             "Dzień dobry, zaczynamy.",
@@ -151,14 +183,14 @@ mod tests {
     #[test]
     fn short_phrases_keep_context_until_the_speaker_changes() {
         let mut b = Block::default();
-        b.append(100, &[1; 2400], 0);
-        b.append(5200, &[2; 2400], 0);
+        b.append(100, &[1; 2400], false);
+        b.append(5200, &[2; 2400], false);
         assert_eq!((b.start, b.end, b.pcm.len()), (100, 5300, 4800));
-        b.append(7200, &[3; 2400], 5600);
+        b.append(7200, &[3; 2400], true);
         assert_eq!((b.start, b.end, b.pcm.len()), (7200, 7300, 2400));
-        b.append(25000, &[4; 2400], 5600);
+        b.append(25000, &[4; 2400], false);
         assert_eq!(b.start, 25000);
-        b.append(26000, &vec![1; MAX_SAMPLES], 0);
+        b.append(26000, &vec![1; MAX_SAMPLES], false);
         assert_eq!(b.start, 26000);
     }
 
