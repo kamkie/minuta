@@ -324,16 +324,21 @@ impl Desktop {
         d
     }
     fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
-        let mut d = row().flex_1().min_w_0().justify_end().gap(px(5.));
         let running =
             self.processing == Some(mode) || (mode == "hint" && self.processing == Some("memory"));
-        if running {
-            d = d.child(
-                gpui_kit::component::spinner::Spinner::new()
-                    .with_size(px(13.))
-                    .color(rgb(self.colors().accent).into()),
-            );
-        }
+        // Wrap header actions around the whole group. Keep its slots even between updates.
+        let mut d = row()
+            .flex_grow_1()
+            .flex_shrink_0()
+            .justify_end()
+            .gap(px(5.))
+            .child(div().size(px(13.)).when(running, |slot| {
+                slot.child(
+                    gpui_kit::component::spinner::Spinner::new()
+                        .with_size(px(13.))
+                        .color(rgb(self.colors().accent).into()),
+                )
+            }));
         if self.prefs.metrics {
             let timing = self
                 .ui
@@ -344,23 +349,20 @@ impl Desktop {
             d = d.child(
                 self.button("panel/bill", timing, false, cx)
                     .h(px(22.))
+                    .min_w(px(44.))
+                    .px(px(4.))
                     .text_size(px(11.))
                     .bg(rgb(self.colors().soft)),
             );
         }
+        if mode != "hint" && !self.prefs.metrics {
+            return d;
+        }
         let paused = self.paused || (mode == "hint" && self.reading_hints());
-        if paused && (mode == "hint" || self.prefs.metrics) {
-            d = d.child(
-                self.small(t("Paused"))
-                    .id(if mode == "hint" {
-                        "hints-paused"
-                    } else {
-                        "notes-paused"
-                    })
-                    .test_support()
-                    .truncate()
-                    .text_color(rgb(self.colors().accent)),
-            );
+        let label = if paused {
+            t("Paused").to_owned()
+        } else if self.prefs.metrics && running {
+            format!("{} s", self.ui.work_seconds)
         } else if self.prefs.metrics {
             let last = if mode == "hint" {
                 self.last_hint
@@ -371,22 +373,38 @@ impl Desktop {
                 .get(&format!("{mode}_seconds"), cx)
                 .parse::<u64>()
                 .unwrap_or_default();
-            if running {
-                d = d.child(self.small(format!("{} s…", self.ui.work_seconds)));
-            } else if every > 0 {
-                d = d.child(self.small(format!(
+            if every > 0 {
+                format!(
                     "{} s",
                     every.saturating_sub(self.ms().saturating_sub(last) / 1000)
-                )));
+                )
+            } else {
+                String::new()
             }
-        }
-        d
+        } else {
+            String::new()
+        };
+        let id = match (mode, paused) {
+            ("hint", true) => "hints-paused",
+            ("hint", false) => "hints-timer",
+            (_, true) => "notes-paused",
+            (_, false) => "notes-timer",
+        };
+        d.child(
+            self.small(label.clone())
+                .id(id)
+                .aria_label(label)
+                .test_support()
+                .min_w(px(if self.prefs.polish { 74. } else { 44. }))
+                .whitespace_nowrap()
+                .when(paused, |d| d.text_color(rgb(self.colors().accent))),
+        )
     }
     fn advice(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = self.colors();
         let count = self.hints.iter().filter(|h| !h.hidden).count();
         let mut header = row()
-            .gap(px(5.))
+            .gap(px(3.))
             .flex_shrink_0()
             .flex_wrap()
             .child(heading(
@@ -495,21 +513,10 @@ impl Desktop {
                 words = words.child(
                     row()
                         .gap(px(7.))
-                        .when(timers_paused, |row| {
-                            row.child(
-                                div()
-                                    .id(("hint-pause", i))
-                                    .test_support()
-                                    .aria_label(t("Paused"))
-                                    .flex_shrink_0()
-                                    .w(px(7.))
-                                    .h(px(9.))
-                                    .border_x_2()
-                                    .border_color(rgb(c.accent)),
-                            )
-                        })
                         .child(
                             div()
+                                .id(("hint-track", i))
+                                .test_support()
                                 .flex_1()
                                 .h(px(4.))
                                 .rounded_full()
@@ -522,8 +529,24 @@ impl Desktop {
                                     )),
                                 ),
                         )
+                        .child(div().flex_shrink_0().w(px(7.)).h(px(9.)).when(
+                            timers_paused,
+                            |slot| {
+                                slot.child(
+                                    div()
+                                        .id(("hint-pause", i))
+                                        .test_support()
+                                        .aria_label(t("Paused"))
+                                        .size_full()
+                                        .border_x_2()
+                                        .border_color(rgb(c.accent)),
+                                )
+                            },
+                        ))
                         .child(
-                            self.small(format!("{} s", h.remaining.as_secs_f32().ceil() as u64)),
+                            self.small(format!("{} s", h.remaining.as_secs_f32().ceil() as u64))
+                                .min_w(px(29.))
+                                .text_right(),
                         ),
                 );
             }
@@ -715,7 +738,7 @@ impl Desktop {
                 side = side.child(
                     self.live_notes(cx)
                         .when(!self.ui.folded || !a, |d| d.flex_1())
-                        .when(self.ui.folded && a, |d| d.h(px(44.))),
+                        .when(self.ui.folded && a, |d| d.min_h(px(44.)).flex_shrink_0()),
                 );
             }
             panes = panes.child(side);

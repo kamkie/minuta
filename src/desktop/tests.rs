@@ -536,10 +536,36 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_eq!(w.find_all("hints-paused").len(), 1);
         assert!(w.find_all("notes-paused").is_empty());
+        let paused_hint = w.find("hints-paused").bounds();
+        let track = w.find(("hint-track", 1usize)).bounds();
         w.hover("pause", cx);
         w.render_frame(cx);
         assert!(w.find_all("hints-paused").is_empty());
+        assert_eq!(w.find("hints-timer").bounds(), paused_hint);
+        assert_eq!(w.find(("hint-track", 1usize)).bounds(), track);
+        let layout = |w: &gpui_kit::Window| {
+            ["hints-timer", "notes-timer", "hint", "fold", "hint-list"]
+                .map(|id| w.find(id).bounds())
+        };
+        let idle = layout(w);
+        for (mode, timer, seconds) in [
+            ("hint", "hints-timer", 1),
+            ("memory", "hints-timer", 12),
+            ("summary", "notes-timer", 123),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.processing = Some(mode);
+                v.ui.work_seconds = seconds;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let label = format!("{seconds} s");
+            assert_eq!(w.find(timer).label(), Some(label.as_str()));
+            assert_eq!(layout(w), idle);
+        }
         entity.update(cx, |v, cx| {
+            v.processing = None;
+            v.ui.work_seconds = 0;
             v.automate(second, w, cx);
             assert_eq!(v.hints[1].remaining.as_secs(), 29);
             v.paused = true;
