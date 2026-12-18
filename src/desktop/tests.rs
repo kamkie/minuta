@@ -323,6 +323,43 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.prefs.analysis = true;
             v.meter = serde_json::json!({"preview":"Others · Next question?","ms":45000});
             v.captions("[00:02] Ja · Test".into(), cx);
+            v.prefs.automatic = false;
+            v.prefs.auto_notes = false;
+            v.hints.sort_by_key(|h| !h.pinned);
+            assert!(v.hints[0].pinned);
+            v.hints[1].hidden = false;
+            v.hints[1].remaining = std::time::Duration::from_secs(30);
+        });
+        w.render_frame(cx);
+        let second = std::time::Duration::from_secs(1);
+        assert!(w.find_all("hints-paused").is_empty());
+        w.hover("hint-list", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).hover);
+        assert_eq!(w.find_all("hints-paused").len(), 1);
+        assert!(w.find_all(("hint-pause", 0usize)).is_empty());
+        assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
+        entity.update(cx, |v, cx| {
+            v.automate(second, w, cx);
+            assert_eq!(v.hints[1].remaining.as_secs(), 30);
+            v.prefs.metrics = true;
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("hints-paused").len(), 1);
+        assert!(w.find_all("notes-paused").is_empty());
+        w.hover("pause", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("hints-paused").is_empty());
+        entity.update(cx, |v, cx| {
+            v.automate(second, w, cx);
+            assert_eq!(v.hints[1].remaining.as_secs(), 29);
+            v.paused = true;
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
+        entity.update(cx, |v, _| {
+            v.paused = false;
+            v.prefs.metrics = false;
         });
         w.render_frame(cx);
         w.click("hide-hints", cx);

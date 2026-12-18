@@ -333,6 +333,21 @@ impl Desktop {
                     .text_size(px(11.))
                     .bg(rgb(self.colors().soft)),
             );
+        }
+        let paused = self.paused || (mode == "hint" && self.hover);
+        if paused && (mode == "hint" || self.prefs.metrics) {
+            d = d.child(
+                self.small(t("Paused"))
+                    .id(if mode == "hint" {
+                        "hints-paused"
+                    } else {
+                        "notes-paused"
+                    })
+                    .test_support()
+                    .truncate()
+                    .text_color(rgb(self.colors().accent)),
+            );
+        } else if self.prefs.metrics {
             let last = if mode == "hint" {
                 self.last_hint
             } else {
@@ -405,10 +420,14 @@ impl Desktop {
             .text_size(px(12.)),
         );
         let mut items = column()
-            .id("hint")
+            .id("hint-list")
+            .test_support()
             .overflow_y_scroll()
             .flex_1()
-            .on_hover(cx.listener(|v, hover, _, _| v.hover = *hover));
+            .on_hover(cx.listener(|v, hover, _, cx| {
+                v.hover = *hover && v.hints.iter().any(|h| !h.hidden && !h.pinned);
+                cx.notify();
+            }));
         if count == 0 {
             items = items.child(self.small(if self.processing.is_some() {
                 tr("Preparing a hint…", "Przygotowuję podpowiedź…")
@@ -468,6 +487,19 @@ impl Desktop {
                 words = words.child(
                     row()
                         .gap(px(7.))
+                        .when(self.hover || self.paused, |row| {
+                            row.child(
+                                div()
+                                    .id(("hint-pause", i))
+                                    .test_support()
+                                    .aria_label(t("Paused"))
+                                    .flex_shrink_0()
+                                    .w(px(7.))
+                                    .h(px(9.))
+                                    .border_x_2()
+                                    .border_color(rgb(c.accent)),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -482,7 +514,9 @@ impl Desktop {
                                     )),
                                 ),
                         )
-                        .child(self.small(format!("{} s", h.remaining.as_secs()))),
+                        .child(
+                            self.small(format!("{} s", h.remaining.as_secs_f32().ceil() as u64)),
+                        ),
                 );
             }
             text = text.child(words);
