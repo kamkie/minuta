@@ -958,6 +958,80 @@ fn splitter_keyboard_adjustment(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn live_audio_offer_and_interleaved_turns(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        let original = entity.read(cx).prefs.ids.clone();
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.meter = serde_json::json!({"preview":"Ja · One more thing\nAda · Go ahead"});
+            let text = concat!(
+                "[00:02] Ada · What about Friday?\n",
+                "[00:03] Ja · Yes.\n",
+                "[00:05] Ja · After lunch.\n",
+                "[00:08] Ada · Great."
+            );
+            let mut rows = crate::store::TranscriptTurn::legacy(text);
+            let spans = [
+                (2000, 6000, 1),
+                (3100, 3800, 0),
+                (5000, 8000, 0),
+                (8000, 9000, 1),
+            ];
+            for (row, (start, end, source)) in rows.iter_mut().zip(spans) {
+                row.span = Some(crate::store::TurnSpan { start, end, source });
+            }
+            assert_eq!(
+                super::meeting::overlaps(&rows),
+                vec![
+                    Some((2000, 8000)),
+                    Some((2000, 8000)),
+                    Some((2000, 8000)),
+                    None
+                ]
+            );
+            v.update_captions(text.into(), rows, cx);
+            let mut devices = vec![
+                ("default-mic".into(), "Mic".into(), true),
+                ("default-output".into(), "Output".into(), false),
+            ];
+            v.session.audio.baseline(devices.clone(), [None, None]);
+            devices.push(("usb".into(), "USB headset".into(), false));
+            v.session.audio.update(
+                devices,
+                [None, Some("usb".into())],
+                [vec!["desk".into()], vec!["speakers".into()]],
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            w.find("audio-offer")
+                .label()
+                .unwrap()
+                .contains("USB headset")
+        );
+        assert_eq!(entity.read(cx).prefs.ids, original);
+        w.click("KeepDevice(\"usb\")", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("audio-offer").is_empty());
+        assert_eq!(entity.read(cx).prefs.ids, original);
+        assert!(
+            w.find(("overlap", 2usize))
+                .label()
+                .unwrap()
+                .contains("00:03.100")
+        );
+        assert!(w.find_all(("overlap", 4usize)).is_empty());
+        assert_ne!(
+            w.find(("draft", 0usize)).label(),
+            w.find(("draft", 1usize)).label()
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn correction_icon_explains_the_edit_on_hover_and_click(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

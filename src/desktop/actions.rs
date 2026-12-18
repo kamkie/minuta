@@ -30,6 +30,8 @@ pub(super) enum UiAction {
     Pause,
     Stop,
     ApplyAudio,
+    SwitchDevice(String),
+    KeepDevice(String),
     Device(usize),
     Speech(String),
     Add(usize),
@@ -396,6 +398,17 @@ impl Desktop {
                 }
             }
         }
+        let groups = meeting::overlaps(&rows);
+        if let Some(changed) = self
+            .overlaps
+            .iter()
+            .zip(&groups)
+            .take(same)
+            .position(|(a, b)| a != b)
+        {
+            self.list.remeasure_items(changed..same);
+        }
+        self.overlaps = std::rc::Rc::new(groups);
         if ids {
             self.list.remeasure_items(same..lines.len());
         } else {
@@ -613,10 +626,15 @@ impl Desktop {
         self.task(
             w,
             cx,
-            |b| async move { crate::start(&b, title, cfg, ids, teams, pair, resume).await },
+            |b| async move {
+                let devices = crate::audio::devices();
+                let defaults = crate::audio::defaults();
+                let id = crate::start(&b, title, cfg, ids, teams, pair, resume).await?;
+                Ok((id, devices, defaults))
+            },
             |v, r, w, cx| {
                 v.busy = None;
-                if let Ok(id) = r {
+                if let Ok((id, devices, defaults)) = r {
                     let resume = v.id.is_some();
                     v.id = Some(id);
                     v.editing = None;
@@ -630,6 +648,7 @@ impl Desktop {
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
                     v.begin_session();
+                    v.session.audio.baseline(devices, defaults);
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
                     v.last_summary = v.ms();
@@ -783,6 +802,9 @@ impl Desktop {
             }
             cx.notify();
         }
+        if self.recording && self.busy.is_none() && self.session.audio.started() {
+            self.check_audio(now, w, cx);
+        }
         if self.recording && !self.sampling && self.busy.is_none() {
             self.sampling = true;
             let generation = self.generation;
@@ -884,9 +906,10 @@ impl Desktop {
         }
         self.ui.devices = ids;
     }
-    fn devices_changed(
+    pub(super) fn devices_changed(
         &mut self,
         ids: Vec<String>,
+        offer: Option<(String, Vec<String>)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -901,13 +924,20 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                crate::switch_audio(&b, id, ids.clone()).await?;
-                Ok(ids)
+                let (switched, physical) = offer.unzip();
+                crate::switch_audio(&b, id, physical.unwrap_or_else(|| ids.clone())).await?;
+                Ok((ids, switched))
             },
             |v, r, _, cx| {
                 v.busy = None;
-                if let Ok(ids) = r {
+                v.log(if r.is_ok() {
+                    "audio_switched"
+                } else {
+                    "audio_switch_failed"
+                });
+                if let Ok((ids, switched)) = r {
                     v.ui.remove(Page::Audio);
+                    v.session.audio.applied(switched.as_deref());
                     v.prefs.ids = ids;
                     v.last_signal = [v.ms(); 2];
                     if let Err(e) = v.persist(cx) {
@@ -1238,7 +1268,14 @@ impl Desktop {
                 if self.ui.devices.is_empty() {
                     return Err(t("Choose at least one device.").into());
                 }
-                self.devices_changed(self.ui.devices.clone(), w, cx)?;
+                self.devices_changed(self.ui.devices.clone(), None, w, cx)?;
+            }
+            A::KeepDevice(key) if self.recording => {
+                self.session.audio.dismiss(&key);
+                self.log("audio_kept");
+            }
+            A::SwitchDevice(key) if self.recording && self.busy.is_none() => {
+                self.switch_device(key, w, cx)?;
             }
             A::Device(index) if self.busy.is_none() => self.toggle_device(index),
             A::Speech(arg) if idle => {

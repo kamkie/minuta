@@ -3,6 +3,7 @@ mod actions;
 mod assistant;
 mod billing;
 mod conversation;
+mod devices;
 mod documents;
 mod hints;
 mod meeting;
@@ -260,6 +261,7 @@ struct Desktop {
     sampling: bool,
     generation: u64,
     turns: std::rc::Rc<Vec<store::TranscriptTurn>>,
+    overlaps: std::rc::Rc<Vec<Option<(u64, u64)>>>,
     transcript: String,
     lines: std::rc::Rc<Vec<String>>,
     list: ListState,
@@ -508,6 +510,7 @@ impl Desktop {
             sampling: false,
             generation: 0,
             turns: Default::default(),
+            overlaps: Default::default(),
             transcript: String::new(),
             lines: Default::default(),
             list,

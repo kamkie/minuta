@@ -39,6 +39,12 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Switch microphone to" => "Przełączyć mikrofon na",
+        "Switch computer audio to" => "Przełączyć dźwięk komputera na",
+        "Switch" => "Przełącz",
+        "Keep current" => "Zachowaj obecne",
+        "Review devices" => "Sprawdź urządzenia",
+        "Overlapping audio" => "Nakładające się wypowiedzi",
         "Automatic correction" => "Automatyczna korekta",
         "Manual edit" => "Ręczna zmiana",
         "Transcript repair" => "Naprawa transkrypcji",

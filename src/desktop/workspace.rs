@@ -82,6 +82,7 @@ pub(super) struct MeetingSession {
     pub queued: BTreeMap<&'static str, Option<QuestionDraft>>,
     pub corrected_terms: Vec<String>,
     pub deferred_sync: bool,
+    pub audio: devices::DeviceWatch,
     pub hint_requested: bool,
     pub correction: Option<u64>,
     pub hint_block: Option<&'static str>,

@@ -748,3 +748,32 @@ fn hint_continuity_after_early_overlap() {
     c.last_mic_ms = Some(11600);
     assert!(c.interrupted());
 }
+
+#[test]
+fn simultaneous_drafts_hide_only_the_duplicate_and_preserve_both_finals() {
+    let mut c = Captions {
+        offset_ms: 5000,
+        ..Default::default()
+    };
+    let mic = (0, "a".to_string());
+    c.partial
+        .insert((1, "b".into()), "We need to book a meeting room".into());
+    c.partial.insert(mic.clone(), "BOOK a meeting room.".into());
+    assert!(!c.preview().contains("Ja ·"));
+    c.partial
+        .insert(mic, "Book a meeting room tomorrow.".into());
+    assert!(
+        c.preview()
+            .starts_with("Ja · Book a meeting room tomorrow.\n")
+    );
+    assert_eq!(c.partial.len(), 2);
+    c.spans.insert((2000, 0), (3000, 500));
+    c.spans.insert((1000, 1), (4000, 2200));
+    c.insert(2000, 0, "Yes");
+    c.insert(1000, 1, "Are we ready?");
+    let turns = c.turns();
+    assert_eq!(turns[0].turn_id, 2);
+    let span = turns[0].span.unwrap();
+    assert_eq!((span.start, span.end, span.source), (6000, 9000, 1));
+    assert_eq!(turns[1].span.unwrap().start, 7000);
+}

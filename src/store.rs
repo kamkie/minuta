@@ -403,8 +403,17 @@ pub struct Correction {
     pub source: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnSpan {
+    pub start: u64,
+    pub end: u64,
+    pub source: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptTurn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<TurnSpan>,
     pub turn_id: u64,
     pub raw_text: String,
     pub display_text: String,
@@ -416,6 +425,7 @@ impl TranscriptTurn {
     pub fn new(turn_id: u64, text: &str) -> Self {
         Self {
             turn_id,
+            span: None,
             raw_text: text.into(),
             display_text: text.into(),
             correction: None,
@@ -511,8 +521,12 @@ pub fn document(dir: &Path) -> Result<Document> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(message(e)),
     };
+    let mut turns = load_turns(dir, &transcript)?;
+    if turns.iter().any(|r| r.span.is_none()) {
+        crate::quality::restore_spans(dir, &transcript, &mut turns);
+    }
     Ok(Document {
-        turns: load_turns(dir, &transcript)?,
+        turns,
         costs: crate::costs::Report::load(dir),
         summary: match fs::read_to_string(dir.join("summary.md")) {
             Ok(text) => text,

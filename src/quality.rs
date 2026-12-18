@@ -288,6 +288,32 @@ pub struct Archive {
     latest: String,
     model: String,
 }
+// Older turn files have no recording times. Use the existing audio index only
+// when it still describes this transcript and the timestamps are measured.
+pub fn restore_spans(dir: &Path, text: &str, rows: &mut [store::TranscriptTurn]) {
+    let Some(archive) = fs::read(dir.join("quality.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Archive>(&b).ok())
+    else {
+        return;
+    };
+    if !archive.sheet.render().lines().eq(text.lines()) {
+        return;
+    }
+    for (row, t) in rows
+        .iter_mut()
+        .zip(archive.sheet.turns.iter().filter(|t| !t.line.is_empty()))
+    {
+        if row.span.is_none() && !t.estimated && t.end > t.start {
+            row.span = Some(store::TurnSpan {
+                start: t.start,
+                end: t.end,
+                source: t.source,
+            });
+        }
+    }
+}
+
 impl Archive {
     pub fn load(dir: &Path, text: &str, duration: u64, language: &str) -> Result<Self> {
         let mut data: Self = match fs::read(dir.join("quality.json")) {
@@ -1009,6 +1035,16 @@ mod tests {
         c.lines.insert((0, 0), "Co dalej?".into());
         let settings:Settings=serde_json::from_value(serde_json::json!({"model":"gpt-live-transcribe","account":"work","languages":["pl","en"],"delay":"medium","keywords":[],"context":""})).unwrap();
         capture(&dir, &c, file, &settings).unwrap();
+        let mut legacy = store::TranscriptTurn::legacy(&c.transcript());
+        restore_spans(&dir, &c.transcript(), &mut legacy);
+        let measured = legacy[1].span.unwrap();
+        assert_eq!(
+            (measured.start, measured.end, measured.source),
+            (65000, 65100, 0)
+        );
+        let mut mismatched = store::TranscriptTurn::legacy("different");
+        restore_spans(&dir, "different", &mut mismatched);
+        assert!(mismatched[0].span.is_none());
         let mut a = Archive::load(&dir, &c.transcript(), 67000, "pl").unwrap();
         assert_eq!(a.view()["issues"], 1);
         let t = &a.sheet.turns[2];
