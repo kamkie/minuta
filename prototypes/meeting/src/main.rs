@@ -7,6 +7,7 @@ pub mod audio;
 mod metrics;
 mod recording;
 mod replay;
+mod speech;
 mod studio;
 #[path = "../../../src/whisper.rs"]
 pub mod whisper;

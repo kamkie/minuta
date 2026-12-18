@@ -13,13 +13,15 @@ The executable is `target/release/minuta-meeting.exe`. The prototype has its own
 
 ## Record a meeting
 
-Put the existing `whisper` directory beside the EXE or set `MINUTA_HOME` to the directory containing it. The recorder starts in **Audio only** mode if it cannot find the runtime. Choose **Local Whisper** for on-device transcription with automatic language detection. No provider account is needed.
+Put the existing `whisper` directory beside the EXE or set `MINUTA_HOME` to the directory containing it. The recorder starts in **Audio only** mode if it cannot find the runtime. With Whisper installed, **Polski** is the initial speech language. Choose **English** for English speech or **Auto** for language detection. The prototype remembers the last language in `%LOCALAPPDATA%\Minuta-GPUI\language.txt`, including for benchmarks. Explicit language selection helps with short or quiet answers. No provider account is needed.
 
 GPUI lets whisper.cpp use hardware acceleration when available. The [b5130 release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5130) includes a Windows x64 CUDA 12.4 build. For the GPU experiment, I put its `whisper-cli.exe` and DLLs together in the prototype’s `whisper` folder with the same `model.bin` used by the CPU build. The Tauri app keeps its existing CPU setting.
 
-1. Choose the default microphone, default Windows output or both. System audio captures all apps playing through that output. Let participants know before you record.
-2. Select **Start recording**. Use **Pause** to leave a break out of the recording. Select **Resume** to continue.
+1. Choose your microphone and the Windows output used by your meeting app. Use **On** or **Off** to toggle each source. System audio captures all apps playing through that output. Let participants know before you record.
+2. Select **Start recording**. Use **Pause** to leave a break out of the recording. Select **Resume** to continue. You can switch devices during recording. If a source shows **No signal** while someone is speaking, check its device and level.
 3. Select **Stop** and wait for pending speech to finish. **Open folder** shows the WAV, performance report and, with Whisper enabled, the transcript.
+
+**Recordings** opens the archive before a session. The recorder keeps up to 16 seconds of recent audio per source for recognition. Short captions can change as new speech arrives. A speaker change, long gap or full window starts a new row. The transcript file follows these revisions. The performance report counts caption updates, so the turn count can exceed the number of rows.
 
 Recordings go to `%LOCALAPPDATA%\Minuta-GPUI\Meetings\<timestamp>`. The original Minuta archive and preferences stay separate. The live view uses the two audio sources as speaker labels. Cloud models, Teams matching, speaker identification and generated notes remain in the Tauri app.
 

@@ -2,6 +2,7 @@ use super::{DARK as C, Glyph, caption_row, column, heading, icon, row, time, wav
 use crate::{
     metrics::Metrics,
     recording::{self, Caption, Command, Event, Session, Source},
+    speech::Language,
 };
 use gpui_kit::{base::TextSelectionHandle, prelude::*, *};
 use std::{
@@ -41,6 +42,14 @@ pub struct Studio {
     session: Option<Session>,
     phase: Phase,
     enabled: [bool; 2],
+    devices: Vec<(String, String, bool)>,
+    ids: [String; 2],
+    picker: Option<usize>,
+    switching: bool,
+    language: Language,
+    settings: Result<PathBuf, String>,
+    last_signal: [u64; 2],
+    notice: Option<String>,
     local: bool,
     file: bool,
     mono: bool,
@@ -60,10 +69,28 @@ impl Studio {
     pub fn new(benchmark: Option<PathBuf>, seconds: Option<u64>, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(120.));
         list.set_follow_mode(FollowMode::Tail);
+        let settings = recording::home();
         let mut view = Self {
             session: None,
             phase: Phase::Ready,
             enabled: [true, true],
+            ids: ["default-mic".into(), "default-output".into()],
+            devices: if benchmark.is_some() {
+                Vec::new()
+            } else {
+                crate::audio::devices()
+            },
+            picker: None,
+            switching: false,
+            notice: None,
+            last_signal: [0; 2],
+            language: settings
+                .as_ref()
+                .ok()
+                .and_then(|p| fs::read_to_string(p.join("language.txt")).ok())
+                .and_then(|s| Language::parse(&s))
+                .unwrap_or(Language::Polish),
+            settings,
             local: benchmark.is_some() || crate::whisper::check().is_ok(),
             file: benchmark.is_some(),
             mono: false,
@@ -88,7 +115,7 @@ impl Studio {
         if self.session.is_some() {
             return;
         }
-        match recording::start(source, self.local) {
+        match recording::start(source, self.local, self.language) {
             Ok(session) => self.session = Some(session),
             Err(e) => {
                 self.warn(e.to_string());
@@ -97,6 +124,10 @@ impl Studio {
             }
         }
         self.phase = Phase::Starting;
+        self.last_signal = [0; 2];
+        self.notice = None;
+        self.picker = None;
+        self.switching = false;
         self.warning = None;
         self.warnings = 0;
         self.elapsed = 0;
@@ -141,7 +172,19 @@ impl Studio {
                     self.phase = Phase::Recording;
                 }
             }
+            Event::Selected(result) => {
+                self.switching = false;
+                match result {
+                    Ok(ids) => self.apply_sources(ids),
+                    Err(e) => self.notice = Some(e),
+                }
+            }
             Event::Meter(ms, levels) => {
+                for (i, level) in levels.iter().enumerate() {
+                    if *level > 0.001 {
+                        self.last_signal[i] = ms;
+                    }
+                }
                 self.elapsed = ms;
                 self.levels = levels;
                 self.peaks.rotate_left(1);
@@ -151,9 +194,8 @@ impl Studio {
                 self.metrics.delays.push(delay);
                 self.metrics.turns[line.source] += 1;
                 let mut lines = self.lines.borrow_mut();
-                let index = lines.partition_point(|c| c.ms <= line.ms);
-                lines.insert(index, line);
-                self.list.splice(index..index, 1);
+                let (index, replace) = recording::upsert(&mut lines, line);
+                self.list.splice(index..index + usize::from(replace), 1);
             }
             Event::Warning(s) => self.warn(s),
             Event::Draining => {
@@ -187,6 +229,8 @@ impl Studio {
                 .draining
                 .map_or(0, |t| t.elapsed().as_millis() as u64);
             self.levels = [0.; 2];
+            self.switching = false;
+            self.notice = None;
             if (self.folder.is_some() || self.file)
                 && let Err(e) = self.write_report()
             {
@@ -220,9 +264,12 @@ impl Studio {
                     .to_string(),
             )
         };
-        let report = self
+        let mut report = self
             .metrics
             .report(self.elapsed, self.warnings, self.local, self.file);
+        if self.local {
+            report["language"] = self.language.code().into();
+        }
         fs::File::create_new(path)
             .and_then(|mut f| writeln!(f, "{report:#}"))
             .map_err(|e| e.to_string())
@@ -233,7 +280,7 @@ impl Studio {
             return true;
         }
         if self.warning.is_none() {
-            self.warning = Some(
+            self.notice = Some(
                 "Stop recording and wait for the files to finish saving before closing.".into(),
             );
         }
@@ -241,15 +288,39 @@ impl Studio {
         false
     }
 
+    fn sources(&self) -> [Option<String>; 2] {
+        std::array::from_fn(|i| self.enabled[i].then(|| self.ids[i].clone()))
+    }
+    fn apply_sources(&mut self, ids: [Option<String>; 2]) {
+        for (i, id) in ids.into_iter().enumerate() {
+            self.enabled[i] = id.is_some();
+            if let Some(id) = id {
+                self.ids[i] = id;
+            }
+            self.levels[i] = 0.;
+            self.last_signal[i] = self.elapsed;
+        }
+    }
+    fn select(&mut self, ids: [Option<String>; 2]) {
+        self.picker = None;
+        self.notice = None;
+        if let Some(s) = &self.session {
+            if ids.iter().all(Option::is_none) {
+                self.notice = Some("Use Pause to mute both sources.".into());
+            } else if !self.switching {
+                self.switching = s.commands.send(Command::Select(ids)).is_ok();
+            }
+        } else {
+            self.apply_sources(ids);
+        }
+    }
+    fn can_select(&self) -> bool {
+        !self.file && !self.switching && !matches!(self.phase, Phase::Starting | Phase::Finishing)
+    }
     fn press(&mut self, id: &str, cx: &mut Context<Self>) {
         match id {
             "start" if self.session.is_none() && !self.file && self.enabled.contains(&true) => {
-                let ids = ["default-mic", "default-output"]
-                    .into_iter()
-                    .zip(self.enabled)
-                    .filter(|(_, on)| *on)
-                    .map(|(id, _)| id.to_owned())
-                    .collect();
+                let ids = self.sources().into_iter().flatten().collect();
                 self.begin(Source::Devices(ids), cx);
             }
             "pause" if matches!(self.phase, Phase::Recording | Phase::Paused) => {
@@ -271,17 +342,47 @@ impl Studio {
                     self.phase = Phase::Finishing;
                 }
             }
-            "mic" | "output" if self.session.is_none() => {
+            "mic" | "output" if self.can_select() => {
                 let i = usize::from(id == "output");
-                self.enabled[i] = !self.enabled[i];
+                let mut ids = self.sources();
+                ids[i] = (!self.enabled[i]).then(|| self.ids[i].clone());
+                self.select(ids);
             }
-            "speech" if self.session.is_none() => self.local = !self.local,
+            "pick-mic" | "pick-output" if self.can_select() => {
+                let i = usize::from(id == "pick-output");
+                if self.picker == Some(i) {
+                    self.picker = None;
+                } else {
+                    self.devices = crate::audio::devices();
+                    self.picker = Some(i);
+                }
+            }
+            "pl" | "en" | "auto" if !self.file && self.session.is_none() => {
+                self.language = Language::parse(id).unwrap();
+                self.local = true;
+                self.notice = None;
+                if let Err(e) = self.settings.clone().and_then(|p| {
+                    fs::create_dir_all(&p)
+                        .and_then(|_| fs::write(p.join("language.txt"), id))
+                        .map_err(|e| e.to_string())
+                }) {
+                    self.notice = Some(e);
+                }
+            }
+            "speech" if !self.file && self.session.is_none() => self.local = false,
             "follow" => self.list.set_follow_mode(FollowMode::Tail),
             "folder" => {
-                if let Some(path) = &self.folder
-                    && let Err(e) = std::process::Command::new("explorer.exe").arg(path).spawn()
-                {
-                    self.warn(e.to_string());
+                let path = self
+                    .folder
+                    .clone()
+                    .map(Ok)
+                    .unwrap_or_else(|| recording::home().map(|p| p.join("Meetings")));
+                if let Err(error) = path.and_then(|path| {
+                    fs::create_dir_all(&path)
+                        .and_then(|_| std::process::Command::new("explorer.exe").arg(path).spawn())
+                        .map_err(|e| e.to_string())
+                }) {
+                    self.notice = Some(error);
                 }
             }
             _ => {}
@@ -390,45 +491,114 @@ impl Studio {
     }
 
     fn panel(&self, cx: &Context<Self>) -> Div {
-        let editable = !self.file && self.session.is_none();
+        let editable = self.can_select();
         let mut sources = column()
-            .p(px(18.))
-            .gap(px(13.))
+            .p(px(14.))
+            .gap(px(8.))
             .bg(rgb(C.hint))
             .child(heading("AUDIO SOURCES", C.other));
-        for (i, (id, name, glyph)) in [
-            ("mic", "Microphone", Glyph::Mic),
-            ("output", "System audio", Glyph::Volume2),
+        for (i, (id, name, glyph, pick)) in [
+            ("mic", "Microphone", Glyph::Mic, "pick-mic"),
+            ("output", "System audio", Glyph::Volume2, "pick-output"),
         ]
         .into_iter()
         .enumerate()
         {
-            sources = sources
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(icon(glyph, 17.))
-                        .child(div().flex_1().child(name))
-                        .child(
-                            self.button(
-                                id,
-                                if self.enabled[i] { "On" } else { "Off" },
-                                editable,
-                                cx,
-                            )
-                            .h(px(25.))
-                            .when(!self.enabled[i], |d| d.text_color(rgb(C.muted))),
-                        ),
-                )
-                .child(
-                    div().h(px(5.)).rounded_full().bg(rgb(C.line)).child(
-                        div()
-                            .rounded_full()
-                            .h_full()
-                            .bg(rgb(C.other))
-                            .w(relative(self.levels[i].sqrt())),
-                    ),
+            let silent = self.phase == Phase::Recording
+                && self.enabled[i]
+                && self.elapsed.saturating_sub(self.last_signal[i]) >= 5000;
+            let mut line = row()
+                .gap(px(7.))
+                .child(icon(glyph, 16.))
+                .child(div().flex_1().child(name));
+            if silent {
+                line = line.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xffc48a))
+                        .child("No signal"),
                 );
+            }
+            if !self.file {
+                line = line.child(
+                    self.button(id, if self.enabled[i] { "On" } else { "Off" }, editable, cx)
+                        .aria_label(if i == 0 {
+                            "Toggle microphone"
+                        } else {
+                            "Toggle system audio"
+                        })
+                        .h(px(24.))
+                        .when(!self.enabled[i], |d| d.text_color(rgb(C.muted))),
+                );
+            }
+            sources = sources.child(line);
+            if !self.file {
+                let label = self
+                    .devices
+                    .iter()
+                    .find(|(key, _, _)| *key == self.ids[i])
+                    .map_or("Device disconnected", |(_, name, _)| name);
+                sources = sources.child(
+                    self.button(pick, "", editable, cx)
+                        .aria_label(if i == 0 {
+                            "Choose microphone"
+                        } else {
+                            "Choose output device"
+                        })
+                        .px(px(7.))
+                        .h(px(29.))
+                        .child(div().flex_1().truncate().child(label.to_owned()))
+                        .child(icon(Glyph::ChevronDown, 14.)),
+                );
+                if self.picker == Some(i) {
+                    let mut choices = column()
+                        .id("devices")
+                        .max_h(px(165.))
+                        .overflow_y_scroll()
+                        .bg(rgb(C.rail))
+                        .rounded(px(7.));
+                    for (n, (key, name, _)) in self
+                        .devices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, mic))| *mic == (i == 0))
+                    {
+                        let key = key.clone();
+                        choices = choices.child(
+                            div()
+                                .id(("device", n))
+                                .role(Role::Button)
+                                .aria_label(name.clone())
+                                .test_support()
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .p(px(8.))
+                                .text_size(px(13.))
+                                .when(key == self.ids[i], |d| d.text_color(rgb(C.accent)))
+                                .hover(|d| d.bg(rgb(C.soft)))
+                                .child(name.clone())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.can_select() {
+                                        let mut ids = v.sources();
+                                        ids[i] = Some(key.clone());
+                                        v.select(ids);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    sources = sources.child(choices);
+                }
+            }
+            sources = sources.child(
+                div().h(px(5.)).rounded_full().bg(rgb(C.line)).child(
+                    div()
+                        .rounded_full()
+                        .h_full()
+                        .bg(rgb(C.other))
+                        .w(relative(self.levels[i].sqrt())),
+                ),
+            );
         }
         sources = sources.child(div().text_size(px(12.)).text_color(rgb(C.muted)).child(
             if self.file {
@@ -437,14 +607,16 @@ impl Studio {
                 } else {
                     "Archived stereo WAV · real time"
                 }
+            } else if self.switching {
+                "Switching audio sources…"
             } else {
-                "Windows defaults · system audio includes all apps"
+                "System audio includes all apps on this output."
             },
         ));
         let m = &self.metrics;
         let mut metrics = column()
-            .p(px(18.))
-            .gap(px(14.))
+            .p(px(14.))
+            .gap(px(9.))
             .child(heading("PERFORMANCE", C.muted));
         for (label, value) in [
             (
@@ -493,12 +665,14 @@ impl Studio {
                 .text_size(px(12.))
                 .child("CPU is averaged over one core. Memory and CPU exclude Whisper processes."),
         );
-        column()
-            .w(px(314.))
-            .flex_shrink_0()
-            .bg(rgb(C.panel))
-            .child(sources)
-            .child(metrics)
+        column().w(px(314.)).flex_shrink_0().bg(rgb(C.panel)).child(
+            column()
+                .id("session-panel")
+                .overflow_y_scroll()
+                .flex_1()
+                .child(sources.flex_shrink_0())
+                .child(metrics.flex_shrink_0()),
+        )
     }
 }
 
@@ -523,19 +697,48 @@ impl Render for Studio {
                         "Minuta"
                     }),
             );
-        if self.folder.is_some() {
-            header = header.child(self.button("folder", "Open folder", true, cx));
+        if !self.file {
+            header = header.child(
+                self.button(
+                    "folder",
+                    if self.folder.is_some() {
+                        "Open folder"
+                    } else {
+                        "Recordings"
+                    },
+                    true,
+                    cx,
+                )
+                .child(icon(Glyph::Folder, 15.)),
+            );
         }
-        header = header.child(self.button(
-            "speech",
-            if self.local {
-                "Local Whisper"
+        if self.session.is_none() && !self.file {
+            header = header.child(heading("SPEECH", C.muted));
+            for (id, label) in [
+                ("pl", "Polski"),
+                ("en", "English"),
+                ("auto", "Auto"),
+                ("speech", "Audio only"),
+            ] {
+                let active = if self.local {
+                    id == self.language.code()
+                } else {
+                    id == "speech"
+                };
+                header = header.child(
+                    self.button(id, label, true, cx)
+                        .px(px(9.))
+                        .when(active, |d| d.bg(rgb(C.accent)).text_color(rgb(C.bg))),
+                );
+            }
+        } else {
+            let mode = if self.local {
+                format!("Whisper · {}", self.language.code().to_uppercase())
             } else {
-                "Audio only"
-            },
-            !self.file && self.session.is_none(),
-            cx,
-        ));
+                "Audio only".to_owned()
+            };
+            header = header.child(div().text_color(rgb(C.other)).child(mode));
+        }
         let mut transcript = column().flex_1().p(px(16.)).gap(px(12.)).bg(rgb(C.panel));
         let mut title = row()
             .h(px(24.))
@@ -545,7 +748,7 @@ impl Render for Studio {
                 div()
                     .text_color(rgb(C.other))
                     .text_size(px(12.))
-                    .child(format!("{} turns", self.lines.borrow().len())),
+                    .child(format!("{} captions", self.list.item_count())),
             );
         if !self.list.is_following_tail() {
             title = title.child(self.button("follow", "Follow ↓", true, cx));
@@ -553,7 +756,11 @@ impl Render for Studio {
         transcript = transcript.child(title);
         if self.lines.borrow().is_empty() {
             let status = match self.phase {
-                Phase::Ready => "Choose your audio sources, then start recording.",
+                Phase::Ready if !self.enabled.contains(&true) => {
+                    "Turn on at least one audio source."
+                }
+                Phase::Ready if !self.local => "Audio only. Choose a speech language for captions.",
+                Phase::Ready => "Choose your devices and speech language, then start recording.",
                 Phase::Finished | Phase::Failed => "No captions were saved.",
                 _ if !self.local => "Recording audio only.",
                 _ => "Listening for a complete phrase…",
@@ -566,7 +773,7 @@ impl Render for Studio {
                     .text_color(rgb(C.muted))
                     .gap(px(13.))
                     .child(icon(Glyph::Mic, 28.))
-                    .child(status),
+                    .child(div().text_center().child(status)),
             );
         } else {
             let selection = self.selection.clone();
@@ -605,7 +812,7 @@ impl Render for Studio {
             .text_color(rgb(C.text))
             .child(header)
             .child(self.deck(cx));
-        if let Some(error) = &self.warning {
+        if let Some(error) = self.warning.as_ref().or(self.notice.as_ref()) {
             screen = screen.child(
                 div()
                     .mt(px(8.))
@@ -618,7 +825,7 @@ impl Render for Studio {
         } else if self.file {
             "Read-only replay · Performance report only".into()
         } else {
-            "Recordings stay on this PC in Minuta-GPUI  /  Meetings".into()
+            "Local recording · Short captions update as more speech arrives.".into()
         };
         screen
             .child(
@@ -647,7 +854,7 @@ impl Render for Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caption, Event, Studio};
+    use super::{Caption, Event, Language, Studio};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
     #[gpui_kit::test]
@@ -660,15 +867,38 @@ mod tests {
             Root::new(studio, window, cx)
         });
         let studio = view.unwrap();
+        let settings = tempfile::tempdir().unwrap();
         cx.update_window(window.into(), |_, window, cx| {
+            studio.update(cx, |v, _| v.settings = Ok(settings.path().into()));
             window.render_frame(cx);
+            window.click("speech", cx);
+            assert!(!studio.read(cx).local);
+            for (id, lang) in [
+                ("en", Language::English),
+                ("auto", Language::Auto),
+                ("pl", Language::Polish),
+            ] {
+                window.click(id, cx);
+                assert!(studio.read(cx).local);
+                assert_eq!(studio.read(cx).language, lang);
+                assert_eq!(
+                    std::fs::read_to_string(settings.path().join("language.txt")).unwrap(),
+                    id
+                );
+            }
+            window.click("pick-mic", cx);
+            assert_eq!(studio.read(cx).picker, Some(0));
+            window.click("pick-mic", cx);
+            window.click("pick-output", cx);
+            assert_eq!(studio.read(cx).picker, Some(1));
+            window.click("pick-output", cx);
             window.click("mic", cx);
             window.click("output", cx);
             assert_eq!(studio.read(cx).enabled, [false, false]);
             window.click("start", cx);
             assert!(studio.read(cx).session.is_none());
             studio.update(cx, |v, cx| {
-                for (ms, source) in [(5000, 1), (2000, 0)] {
+                for (ms, source) in [(5000, 1), (2000, 0), (2000, 0)] {
                     v.event(Event::Caption(
                         Caption {
                             ms,
@@ -684,7 +914,7 @@ mod tests {
             let v = studio.read(cx);
             assert_eq!(v.list.item_count(), 2);
             assert_eq!(v.lines.borrow()[0].ms, 2000);
-            assert_eq!(v.metrics.turns, [1, 1]);
+            assert_eq!(v.metrics.turns, [2, 1]);
         })
         .unwrap();
     }

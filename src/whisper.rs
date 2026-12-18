@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, time::timeout};
 
-fn runtime() -> Result<PathBuf> {
+pub(crate) fn runtime() -> Result<PathBuf> {
     let root = crate::runtime_dir("whisper").ok_or(crate::i18n::tr(
         "App folder not found.",
         "Brak folderu aplikacji.",
@@ -36,8 +36,7 @@ pub fn check() -> Result<()> {
     runtime().map(|_| ())
 }
 
-// One queue per source. Keep 250 ms before speech, end on 600 ms of silence
-// or after eight seconds even in a continuously noisy room.
+// Each source has its own queue. Limit continuous speech to eight seconds.
 #[derive(Default)]
 struct Turn {
     packets: VecDeque<Packet>,
@@ -46,19 +45,18 @@ struct Turn {
 }
 
 impl Turn {
-    fn push(&mut self, packet: Packet) -> bool {
-        let power = packet.pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
-        let voiced = power > 115 * 115 * packet.pcm.len() as i64;
+    fn push(&mut self, packet: Packet, detection: Detection) -> bool {
+        let voiced = detection.voiced(&packet);
         self.packets.push_back(packet);
         if voiced {
             self.active = true;
             self.quiet = 0;
         } else if self.active {
             self.quiet += 1;
-        } else if self.packets.len() > 5 {
+        } else if self.packets.len() > detection.preroll {
             self.packets.pop_front();
         }
-        self.quiet >= 12 || self.packets.len() >= 160
+        self.quiet >= detection.silence || self.packets.len() >= 160
     }
 
     fn finish(&mut self) -> Option<(u64, Vec<i16>)> {
@@ -106,7 +104,7 @@ fn language(languages: &[String]) -> &str {
     }
 }
 
-async fn recognize(
+pub(crate) async fn recognize(
     root: &Path,
     audio: &[u8],
     lang: &str,
@@ -187,6 +185,57 @@ async fn recognize(
         .map_err(|_| crate::i18n::tr("Whisper is not responding.", "Whisper nie odpowiada."))?
 }
 
+#[derive(Clone, Copy)]
+pub struct Detection {
+    pub threshold: i64,
+    pub preroll: usize,
+    pub silence: usize,
+}
+
+impl Detection {
+    pub fn voiced(self, packet: &Packet) -> bool {
+        let power = packet.pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+        power > self.threshold.pow(2) * packet.pcm.len() as i64
+    }
+}
+
+const STANDARD: Detection = Detection {
+    threshold: 115,
+    preroll: 5,
+    silence: 12,
+};
+
+pub async fn next_turn(
+    rx: &mut mpsc::Receiver<Packet>,
+    detection: Detection,
+) -> Option<(u64, Vec<i16>)> {
+    let mut turn = Turn::default();
+    loop {
+        match timeout(Duration::from_millis(750), rx.recv()).await {
+            Ok(Some(packet)) => {
+                if !turn.push(packet, detection) {
+                    continue;
+                }
+            }
+            Ok(None) => return turn.finish(),
+            Err(_) => {} // Flush speech on pause without waiting for resume.
+        }
+        if let Some(phrase) = turn.finish() {
+            return Some(phrase);
+        }
+    }
+}
+
+pub(crate) fn prepare_audio(pcm: &[i16]) -> Result<Vec<u8>> {
+    wav(pcm).map_err(|e| {
+        localized_format!(
+            crate::i18n::current(),
+            "Audio preparation error: {e}",
+            "Błąd przygotowania audio: {e}"
+        )
+    })
+}
+
 pub async fn stream(
     rx: &mut mpsc::Receiver<Packet>,
     allow_gpu: bool,
@@ -194,37 +243,16 @@ pub async fn stream(
     mut publish: impl FnMut(u64, u64, Result<String>) -> Result<()>,
 ) -> Result<()> {
     let root = runtime()?;
-    let mut turn = Turn::default();
-    loop {
-        let closed = match timeout(Duration::from_millis(750), rx.recv()).await {
-            Ok(Some(packet)) => {
-                if !turn.push(packet) {
-                    continue;
-                }
-                false
-            }
-            Ok(None) => true,
-            Err(_) => false, // Pause: transcribe the pending phrase without waiting for resume.
-        };
-        if let Some((ms, pcm)) = turn.finish() {
-            let end = ms + pcm.len() as u64 / 24;
-            let (languages, prompt) = prepare(ms, end);
-            let audio = wav(&pcm).map_err(|e| {
-                localized_format!(
-                    crate::i18n::current(),
-                    "Audio preparation error: {e}",
-                    "Błąd przygotowania audio: {e}"
-                )
-            })?;
-            let result = recognize(&root, &audio, language(&languages), &prompt, allow_gpu).await;
-            if !matches!(&result, Ok(text) if text.is_empty()) {
-                publish(ms, end, result)?;
-            }
-        }
-        if closed {
-            return Ok(());
+    while let Some((ms, pcm)) = next_turn(rx, STANDARD).await {
+        let end = ms + pcm.len() as u64 / 24;
+        let (languages, prompt) = prepare(ms, end);
+        let audio = prepare_audio(&pcm)?;
+        let result = recognize(&root, &audio, language(&languages), &prompt, allow_gpu).await;
+        if !matches!(&result, Ok(text) if text.is_empty()) {
+            publish(ms, end, result)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -243,19 +271,19 @@ mod tests {
     fn segments_have_preroll_and_flush_on_silence_or_end() {
         let mut turn = Turn::default();
         for i in 0..30 {
-            assert!(!turn.push(frame(i * 50, 0)));
+            assert!(!turn.push(frame(i * 50, 0), STANDARD));
         }
         assert_eq!(turn.packets.len(), 5);
-        assert!(!turn.push(frame(1500, 1000)));
+        assert!(!turn.push(frame(1500, 1000), STANDARD));
         for i in 1..=12 {
-            assert_eq!(turn.push(frame(1500 + i * 50, 0)), i == 12);
+            assert_eq!(turn.push(frame(1500 + i * 50, 0), STANDARD), i == 12);
         }
         let (ms, pcm) = turn.finish().unwrap();
         assert_eq!(ms, 1250);
         assert_eq!(pcm.len(), 18 * 1200);
-        turn.push(frame(2150, 0));
+        turn.push(frame(2150, 0), STANDARD);
         assert!(turn.finish().is_none());
-        turn.push(frame(2200, 500));
+        turn.push(frame(2200, 500), STANDARD);
         assert_eq!(turn.finish().unwrap().0, 2200);
     }
 
@@ -263,7 +291,7 @@ mod tests {
     fn continuous_speech_is_capped_and_resampled() {
         let mut turn = Turn::default();
         for i in 0..160 {
-            assert_eq!(turn.push(frame(i * 50, i16::MIN)), i == 159);
+            assert_eq!(turn.push(frame(i * 50, i16::MIN), STANDARD), i == 159);
         }
         let data = wav(&turn.finish().unwrap().1).unwrap();
         let reader = hound::WavReader::new(Cursor::new(data)).unwrap();

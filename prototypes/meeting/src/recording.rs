@@ -1,6 +1,7 @@
 //! The recorder and both Whisper lanes run off the GPUI thread.
 use crate::{
     audio::{Packet, Recorder},
+    speech::{self, Language},
     whisper,
 };
 use std::{
@@ -19,6 +20,7 @@ pub enum Source {
 
 pub enum Command {
     Pause(bool),
+    Select([Option<String>; 2]),
     Stop,
 }
 
@@ -32,6 +34,7 @@ pub struct Caption {
 pub enum Event {
     Started(Option<PathBuf>, bool),
     Meter(u64, [f32; 2]),
+    Selected(Result<[Option<String>; 2], String>),
     Caption(Caption, u64),
     Warning(String),
     Draining,
@@ -43,7 +46,7 @@ pub struct Session {
     pub worker: thread::JoinHandle<Result<(), String>>,
 }
 
-pub fn start(source: Source, transcribe: bool) -> io::Result<Session> {
+pub fn start(source: Source, transcribe: bool, language: Language) -> io::Result<Session> {
     let (commands, rx) = mpsc::channel();
     let (tx, events) = mpsc::channel();
     let worker = thread::Builder::new()
@@ -54,7 +57,7 @@ pub fn start(source: Source, transcribe: bool) -> io::Result<Session> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            rt.block_on(run(source, transcribe, rx, tx))
+            rt.block_on(run(source, transcribe, language, rx, tx))
         })?;
     Ok(Session {
         commands,
@@ -148,6 +151,7 @@ fn caption_delay(wall: Duration, end_ms: u64, resumes: &[(u64, Duration)]) -> u6
 async fn run(
     source: Source,
     transcribe: bool,
+    language: Language,
     commands: Receiver<Command>,
     events: Sender<Event>,
 ) -> Result<(), String> {
@@ -175,31 +179,28 @@ async fn run(
     let mut lanes = Vec::new();
     let mut jobs = tokio::task::JoinSet::new();
     let (results, recognized) = mpsc::channel();
+    let activity = speech::Activity::default();
     if transcribe {
         for index in 0..2 {
             let (tx, mut rx) = tokio::sync::mpsc::channel(240);
             lanes.push(tx);
             let results = results.clone();
+            let activity = activity.clone();
             jobs.spawn(async move {
-                whisper::stream(
-                    &mut rx,
-                    true,
-                    |_, _| (Vec::new(), String::new()),
-                    |ms, end, result| {
-                        results
-                            .send(result.map(|text| {
-                                (
-                                    Caption {
-                                        ms,
-                                        source: index,
-                                        text,
-                                    },
-                                    end,
-                                )
-                            }))
-                            .map_err(|e| e.to_string())
-                    },
-                )
+                speech::stream(index, &mut rx, language, activity, |ms, end, result| {
+                    results
+                        .send(result.map(|text| {
+                            (
+                                Caption {
+                                    ms,
+                                    source: index,
+                                    text,
+                                },
+                                end,
+                            )
+                        }))
+                        .map_err(|e| e.to_string())
+                })
                 .await
             });
         }
@@ -221,8 +222,7 @@ async fn run(
                 Err(e) => warn(e),
                 Ok((line, end)) => {
                     if let Some(dir) = &dir {
-                        let i = captions.partition_point(|c: &Caption| c.ms <= line.ms);
-                        captions.insert(i, line.clone());
+                        upsert(&mut captions, line.clone());
                         if let Err(e) = save(dir, &captions) {
                             warn(e.to_string())
                         }
@@ -239,6 +239,15 @@ async fn run(
     loop {
         let stop = match commands.recv_timeout(Duration::from_millis(10)) {
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Ok(Command::Select(ids)) => {
+                if let Some(r) = &mut recorder {
+                    let selected = r
+                        .select(ids.iter().flatten().cloned().collect())
+                        .map(|()| ids);
+                    let _ = events.send(Event::Selected(selected));
+                }
+                false
+            }
             Ok(Command::Pause(value)) => {
                 if let Some(r) = &recorder {
                     r.pause(value);
@@ -257,6 +266,9 @@ async fn run(
         };
         let mut done = stop;
         let mut forward = |packet: Packet| {
+            if transcribe {
+                activity.observe(&packet);
+            }
             if transcribe && lanes[packet.source].try_send(packet).is_err() {
                 warn("Transcription is behind. A caption may be missing.".into());
             }
@@ -315,6 +327,7 @@ async fn run(
         // The writer emits the remaining 100 ms as it finalizes the WAV.
         if transcribe {
             for p in packets.try_iter() {
+                activity.observe(&p);
                 if lanes[p.source].send(p).await.is_err() {
                     warn("Transcription ended early.".into());
                 }
@@ -335,6 +348,21 @@ async fn run(
         save(dir, &captions).map_err(|e| e.to_string())?;
     }
     last_error.map_or(Ok(()), Err)
+}
+
+// File checkpoints and the virtual list use the same identity and ordering.
+pub fn upsert(lines: &mut Vec<Caption>, line: Caption) -> (usize, bool) {
+    let key = (line.ms, line.source);
+    match lines.binary_search_by_key(&key, |row| (row.ms, row.source)) {
+        Ok(i) => {
+            lines[i] = line;
+            (i, true)
+        }
+        Err(i) => {
+            lines.insert(i, line);
+            (i, false)
+        }
+    }
 }
 
 fn save(dir: &Path, lines: &[Caption]) -> io::Result<()> {
@@ -367,6 +395,24 @@ mod tests {
         assert_eq!(caption_delay(ms(5500), 2000, &resumes[..1]), 3500);
         assert_eq!(caption_delay(ms(11000), 5500, &resumes), 2500);
         assert_eq!(caption_delay(ms(11000), 6500, &resumes), 500);
+    }
+
+    #[test]
+    fn revisions_keep_other_sources_and_replace_the_live_row() {
+        let mut lines = Vec::new();
+        for (source, text) in [(1, "remote"), (0, "draft"), (0, "corrected")] {
+            upsert(
+                &mut lines,
+                Caption {
+                    ms: 30,
+                    source,
+                    text: text.into(),
+                },
+            );
+        }
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "corrected");
+        assert_eq!(lines[1].text, "remote");
     }
 
     fn fixture(path: &Path, frames: usize) {
@@ -410,7 +456,7 @@ mod tests {
         let path = dir.path().join("audio.wav");
         fixture(&path, 2400);
         let original = fs::read(&path).unwrap();
-        let session = start(Source::File(path.clone(), None), false).unwrap();
+        let session = start(Source::File(path.clone(), None), false, Language::Polish).unwrap();
         session.worker.join().unwrap().unwrap();
         let events: Vec<_> = session.events.try_iter().collect();
         assert!(matches!(events[0], Event::Started(None, false)));
