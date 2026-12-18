@@ -32,6 +32,8 @@ cargo fmt --check
 
 `--freeze` holds the recording at the initial frame for screenshots. The screen starts at 1100 × 820 logical pixels. The two other comparison sizes are 760 × 600 and 1440 × 820.
 
-The paired Tauri capture uses the current [meeting UI](../../ui/) in WebView2 with a test startup routine. Both frontends use [the same fixture](src/replay.rs) at 150 ms intervals. The reference sends the meter through Tauri IPC and renders it with the existing poll, transcript, waveform, hints and summary functions. The two versions use different font metrics and icons. Compare wrapping, reading position, and how much of each pane fits on screen.
+For the PR comparison I ran a local WebView2 harness using the [Tauri meeting UI](../../ui/) from commit a780166. I replaced startup with sample data and routed the meter through Tauri IPC, keeping the existing poll, transcript, waveform, hints and summary functions. Both frontends read [the same fixture](src/replay.rs) at 150 ms intervals. The harness was a temporary test build. This package runs only the GPUI side.
+
+The two versions use different font metrics and icons. Compare wrapping, reading position and how much of each pane fits on screen. The transcript uses total minutes and seconds, following [the live transcript format](../../src/live.rs).
 
 Resource measurements from this replay describe UI work alone. Capture, transcription, speaker detection, archive loading and model requests are outside the comparison.
