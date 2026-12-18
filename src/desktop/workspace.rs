@@ -7,6 +7,13 @@ pub(super) struct QueuedQuestion {
     pub account: String,
     pub model: String,
 }
+pub(super) fn hint_key(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 type Prepared = (store::MeetingTopics, Vec<(String, String)>, String);
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -50,7 +57,7 @@ pub(super) struct Workspace {
     pub files: Vec<(String, String)>,
     pub selected: Option<usize>,
     pub priority: String,
-    pub held_hints: Option<(String, Vec<String>)>,
+    pub held_hints: Vec<(String, Vec<String>)>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
     pub expanded: [bool; 2],
@@ -426,10 +433,10 @@ impl Desktop {
                         if !current
                             .topics
                             .iter()
-                            .any(|t| t.title.eq_ignore_ascii_case(&old.title))
+                            .any(|t| hint_key(&t.title) == hint_key(&old.title))
                         {
                             if let Some(list) = current.memory["removed"].as_array_mut() {
-                                list.retain(|v| v.as_str() != Some(&old.title.to_lowercase()));
+                                list.retain(|v| v.as_str() != Some(&hint_key(&old.title)));
                             }
                             current.topics.insert(index.min(current.topics.len()), old);
                         }
@@ -461,7 +468,7 @@ impl Desktop {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                removed.push(json!(item.title.to_lowercase()));
+                removed.push(json!(hint_key(&item.title)));
                 updated.memory["removed"] = json!(removed);
                 self.commit_topics(updated, cx)?;
                 self.ui.undo_topic = Some((i, item, true));

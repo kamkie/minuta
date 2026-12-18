@@ -101,7 +101,7 @@ impl Desktop {
         self.ui.files.clear();
         self.ui.selected = None;
         self.ui.priority.clear();
-        self.ui.held_hints = None;
+        self.ui.held_hints.clear();
         self.ui.waiting.clear();
         self.ui.expanded = Default::default();
         self.ui.undo_topic = None;
@@ -842,8 +842,23 @@ impl Desktop {
             }
             "topic" => {
                 let mut topics = self.topics.clone();
-                let title = self.get("topic", cx);
-                if !title.trim().is_empty() {
+                let title = self.get("topic", cx).trim().to_owned();
+                let normalized = hint_key(&title);
+                if normalized.is_empty() {
+                    return Ok(());
+                }
+                if let Some(at) = topics
+                    .topics
+                    .iter()
+                    .position(|topic| hint_key(&topic.title) == normalized)
+                {
+                    if !matches!(topics.topics[at].status, store::TopicStatus::Open) {
+                        self.command("reopen", &at.to_string(), w, cx)?;
+                    }
+                } else {
+                    if let Some(removed) = topics.memory["removed"].as_array_mut() {
+                        removed.retain(|key| key.as_str() != Some(&normalized));
+                    }
                     topics.topics.push(store::Topic {
                         title,
                         status: store::TopicStatus::Open,
@@ -851,8 +866,10 @@ impl Desktop {
                         quote: String::new(),
                         fields: Default::default(),
                     });
+                    self.commit_topics(topics, cx)?;
+                    self.ui.undo_topic = None;
                 }
-                self.commit_topics(topics, cx)?;
+                self.ui.add_topic = false;
                 self.set("topic", "", w, cx);
             }
             "cover" | "later" | "reopen" => {
@@ -1015,7 +1032,7 @@ impl Desktop {
                             .topics
                             .topics
                             .iter_mut()
-                            .find(|t| t.title.eq_ignore_ascii_case(&title))
+                            .find(|t| hint_key(&t.title) == hint_key(&title))
                         {
                             item
                         } else {
@@ -1044,7 +1061,7 @@ impl Desktop {
                             .as_array()
                             .cloned()
                             .unwrap_or_default();
-                        let text = h.text.to_lowercase();
+                        let text = hint_key(&h.text);
                         dismissed.retain(|d| *d != text);
                         if h.hidden {
                             dismissed.push(json!(text));

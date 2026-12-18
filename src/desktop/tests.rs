@@ -152,16 +152,43 @@ fn controls_and_archive(cx: &mut TestAppContext) {
                 crate::store::TopicStatus::Deferred
             ));
             v.topics.memory["cursor"] = serde_json::json!([19, 22]);
+            v.click("undo-topic", w, cx);
+            v.click("later/0", w, cx);
             v.set("topic", "Another", w, cx);
             v.click("topic", w, cx);
+            assert!(v.ui.undo_topic.is_none());
             v.click("undo-topic", w, cx);
+            assert!(matches!(
+                v.topics.topics[0].status,
+                crate::store::TopicStatus::Deferred
+            ));
+            v.click("reopen/0", w, cx);
+            v.click("delete-topic/1", w, cx);
+            v.set("topic", "Another?", w, cx);
+            v.click("topic", w, cx);
+            assert_eq!(v.topics.memory["removed"], serde_json::json!([]));
+            v.set("topic", "Another", w, cx);
+            v.click("topic", w, cx);
+            assert_eq!(v.topics.topics.len(), 2);
             assert_eq!(v.topics.memory["cursor"], serde_json::json!([19, 22]));
-            assert_eq!(v.topics.topics[1].title, "Another");
+            assert_eq!(v.topics.topics[1].title, "Another?");
             v.click("delete-topic/1", w, cx);
             v.topics.memory["phase"] = serde_json::json!("listening");
             v.click("undo-topic", w, cx);
             assert_eq!(v.topics.memory["phase"], "listening");
-            assert_eq!(v.topics.topics[1].title, "Another");
+            assert_eq!(v.topics.topics[1].title, "Another?");
+            v.hover = true;
+            for text in ["Question A", "Question B"] {
+                v.ui.held_hints.push((
+                    serde_json::json!({"text":text,"kind":"ask"}).to_string(),
+                    vec![],
+                ));
+            }
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.hints.len(), 1);
+            v.hover = false;
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.hints.len(), 3);
             v.set("ask_prompt", "custom text", w, cx);
             v.persist(cx).unwrap();
             assert!(!v.prefs.fields.contains_key("hint_prompt"));
@@ -175,7 +202,11 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             assert!(v.hints[0].hidden);
             v.click("undo-hint", w, cx);
             v.restore_hints();
-            assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            assert!(
+                v.hints
+                    .iter()
+                    .any(|h| h.pinned && !h.hidden && h.text == "Test")
+            );
             v.suggestions = vec![
                 serde_json::json!({"kind":"language","value":"ru","confident":true}),
                 serde_json::json!({"kind":"term","value":"GPUI","confident":true}),

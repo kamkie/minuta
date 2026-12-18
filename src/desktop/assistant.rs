@@ -52,17 +52,15 @@ fn merge_memory(topics: &mut store::MeetingTopics, transcript: &str, raw: &str) 
         let title = change["title"].as_str().unwrap_or_default().trim();
         let topic = topics.topics.iter_mut().find(|t| {
             change["id"].is_string() && t.fields.get("id") == Some(&change["id"])
-                || !title.is_empty() && t.title.eq_ignore_ascii_case(title)
+                || !title.is_empty() && hint_key(&t.title) == hint_key(title)
         });
         let item = if let Some(item) = topic {
             item
         } else {
             if title.is_empty()
-                || topics.memory["removed"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|v| v.as_str() == Some(&title.to_lowercase()))
-                })
+                || topics.memory["removed"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(&hint_key(title))))
             {
                 continue;
             }
@@ -309,7 +307,7 @@ impl Desktop {
             if topics.memory["dismissed"].as_array().is_some_and(|items| {
                 items
                     .iter()
-                    .any(|d| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&h.text)))
+                    .any(|d| d.as_str().is_some_and(|s| hint_key(s) == hint_key(&h.text)))
             }) {
                 continue;
             }
@@ -348,11 +346,11 @@ impl Desktop {
         }
     }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.hover
-            && let Some((raw, shown)) = self.ui.held_hints.take()
-        {
+        if !self.hover && !self.ui.held_hints.is_empty() {
             let mut topics = self.topics.clone();
-            self.hints_from(&raw, &mut topics, &shown);
+            for (raw, shown) in std::mem::take(&mut self.ui.held_hints) {
+                self.hints_from(&raw, &mut topics, &shown);
+            }
             if let Err(e) = self.commit_topics(topics, cx) {
                 self.message = e;
             }
@@ -790,7 +788,7 @@ impl Desktop {
                     }
                     "hint" => {
                         if v.hover && v.recording {
-                            v.ui.held_hints = Some((reply.text, shown));
+                            v.ui.held_hints.push((reply.text, shown));
                             return;
                         }
                         let mut topics = v.topics.clone();
