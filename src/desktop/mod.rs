@@ -189,7 +189,6 @@ enum Page {
     Ask,
     Hints,
     Topics,
-    Review,
     Models,
     Prompts,
     Costs,

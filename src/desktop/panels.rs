@@ -43,7 +43,6 @@ fn name(p: Page) -> &'static str {
         Page::Language => "Languages and vocabulary",
         Page::History => "Hint history",
         Page::Speaker => "Who said this?",
-        Page::Review => "Quality review",
         Page::Locale => "Interface language",
         Page::Update => "Updates",
         Page::Tools => "Test Teams",
@@ -1315,10 +1314,55 @@ impl Desktop {
         d.child(self.small(t("Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
     }
 
-    fn quality(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn hint_history(&self, cx: &Context<Self>) -> Div {
+        let mut d = column()
+            .gap(px(9.))
+            .flex_shrink_0()
+            .child(self.field("hint_filter", t("Search hints")));
+        let query = norm(&self.get("hint_filter", cx));
+        let mut found = false;
+        for item in self.topics.memory["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+        {
+            let Some(h) = assistant::hint_from(item) else {
+                continue;
+            };
+            if !norm(&format!("{} {}", h.text, h.why)).contains(query.trim()) {
+                continue;
+            }
+            found = true;
+            let kind = h.label();
+            let meta = item["at"]
+                .as_u64()
+                .map(|t| format!("{} · {kind}", clock(t)))
+                .unwrap_or_else(|| kind.into());
+            d = d
+                .child(self.small(meta))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(h.text));
+            if !h.why.is_empty() {
+                d = d.child(self.small(h.why));
+            }
+        }
+        if !found {
+            d = d.child(self.small(t(if query.trim().is_empty() {
+                "No hints yet."
+            } else {
+                "No matching hints."
+            })));
+        }
+        d
+    }
+
+    pub(super) fn quality(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap(px(8.)).flex_shrink_0();
         let c = self.colors();
         let Some(rows) = self.review["rows"].as_array() else {
+            if !self.working() && !self.ui.inspect_pending {
+                return d.child(self.button("retry-quality", t("Retry"), false, cx));
+            }
             return d.child(tr("Loading…", "Wczytywanie…"));
         };
         let mut filters = row().gap(px(6.)).flex_wrap();
@@ -1467,7 +1511,6 @@ impl Desktop {
             Page::Costs => self.costs(cx),
             Page::Topics => self.topics_view(cx),
             Page::Keys => self.keys(cx),
-            Page::Review => self.quality(cx),
             Page::Speaker => d
                 .child(
                     self.speaker_target
@@ -1505,44 +1548,7 @@ impl Desktop {
                         .child(self.button("locale/en", "English", !self.prefs.polish, cx))
                         .child(self.button("locale/pl", "Polski", self.prefs.polish, cx)),
                 ),
-            Page::History => {
-                d = d.child(self.field("hint_filter", t("Search hints")));
-                let query = norm(&self.get("hint_filter", cx));
-                let mut found = false;
-                for item in self.topics.memory["history"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .rev()
-                {
-                    let Some(h) = assistant::hint_from(item) else {
-                        continue;
-                    };
-                    if !norm(&format!("{} {}", h.text, h.why)).contains(query.trim()) {
-                        continue;
-                    }
-                    found = true;
-                    let kind = h.label();
-                    let meta = item["at"]
-                        .as_u64()
-                        .map(|t| format!("{} · {kind}", clock(t)))
-                        .unwrap_or_else(|| kind.into());
-                    d = d
-                        .child(self.small(meta))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(h.text));
-                    if !h.why.is_empty() {
-                        d = d.child(self.small(h.why));
-                    }
-                }
-                if !found {
-                    d = d.child(self.small(t(if query.trim().is_empty() {
-                        "No hints yet."
-                    } else {
-                        "No matching hints."
-                    })));
-                }
-                d
-            }
+            Page::History => self.hint_history(cx),
             Page::Tools => {
                 d=d.child(t("Local · USD 0")).child(self.small(t("Open the transcript in Teams and keep the meeting window visible. Compare these entries with the ones in Teams.")));
                 if let Some(info) = &self.probe {
@@ -1680,7 +1686,6 @@ impl Desktop {
     ) -> impl IntoElement {
         let c = self.colors();
         let size: f32 = match p {
-            Page::Review => 780.,
             Page::History | Page::Tools => 625.,
             _ => 460.,
         };

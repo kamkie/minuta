@@ -428,7 +428,7 @@ impl Desktop {
                 self.ui.finishing = false;
                 self.set("pair", "", w, cx);
                 let mut title = self.get("title", cx);
-                if title.is_empty() && !self.ui.suggested.is_empty() {
+                if title.trim().is_empty() && !self.ui.suggested.is_empty() {
                     let new = self.ui.suggested.clone();
                     match crate::rename_meeting(
                         &self.backend,
@@ -442,13 +442,8 @@ impl Desktop {
                         Err(e) => self.message = e,
                     }
                 }
-                if title.is_empty() {
-                    title = self
-                        .history
-                        .iter()
-                        .find(|m| Some(&m.id) == self.id.as_ref())
-                        .map(|m| m.title.clone())
-                        .unwrap_or_else(|| t("Meeting").into())
+                if title.trim().is_empty() {
+                    title = self.meeting_heading(cx);
                 }
                 self.set("title", title.clone(), w, cx);
                 self.set("title_edit", title, w, cx);
@@ -1093,8 +1088,9 @@ impl Desktop {
                     _ => {
                         v.summary = reply.text;
                         if mode == "final" {
-                            v.ui.tab = Tab::Brief;
-                            v.close_modal(w, cx);
+                            if !v.ui.finishing {
+                                v.ui.tab = Tab::Brief;
+                            }
                             v.reload(w, cx);
                         }
                         if let Some(title) = reply.suggested_title {

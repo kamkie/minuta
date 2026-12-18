@@ -194,6 +194,7 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         let v = entity.read(cx);
         assert_eq!(v.id.as_deref(), Some(id), "{}", v.message);
         assert_eq!(v.get("manual", cx), "Draft");
+        assert_eq!(v.meeting_heading(cx), "Review");
         assert_eq!(v.lines.len(), 1);
         entity.update(cx, |v, cx| {
             v.set("openai_key", "sensitive", w, cx);
@@ -392,17 +393,36 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             entity.update(cx, |v, cx| v.select_panel(page, w, cx));
             w.render_frame(cx);
         }
-        entity.update(cx, |v, cx| {
+        entity.update(cx, |v, _| {
             v.ui.hidden = true;
-            v.click("modal/review", w, cx);
+            v.processing = Some("final");
+            v.ui.finishing = true;
         });
+        w.render_frame(cx);
+        w.click("tab/quality", cx);
+        entity.update(cx, |v, cx| {
+            assert!(v.ui.inspect_pending && v.busy.is_none());
+            v.processing = None;
+            v.ui.finishing = false;
+            v.inspect_if_ready(w, cx);
+        });
+        assert!(entity.read(cx).ui.tab == super::Tab::Quality);
+        assert!(entity.read(cx).ui.modal.is_none());
     })
     .unwrap();
     settle(cx);
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
         assert!(entity.read(cx).review.is_object());
-        w.click("close", cx);
+        assert_eq!(w.find_all("quality-tab").len(), 1);
+        w.click("tab/history", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).ui.tab == super::Tab::History);
+        assert!(entity.read(cx).ui.modal.is_none());
+        assert_eq!(w.find_all("history-tab").len(), 1);
+        assert!(w.find_all("quality-tab").is_empty());
+        w.click("tab/brief", cx);
+        assert!(entity.read(cx).ui.tab == super::Tab::Brief);
         entity.update(cx, |v, cx| {
             v.recording = true;
             assert!(!v.can_close(cx));
@@ -416,6 +436,14 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.busy = None;
             v.processing = Some("final");
             v.ui.finishing = true;
+            v.set("title", "", w, cx);
+            assert_eq!(v.meeting_heading(cx), "Review");
+            let saved = std::mem::take(&mut v.history);
+            assert_eq!(v.meeting_heading(cx), "Meeting 2025-01-02 · 03:04");
+            assert!(v.get("title", cx).is_empty());
+            v.history = saved;
+            v.set("title", "Entered title", w, cx);
+            assert_eq!(v.meeting_heading(cx), "Entered title");
             v.ui.work_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
             v.update_activity(std::time::Instant::now(), cx);
             assert!(!v.can_close(cx));
@@ -453,6 +481,29 @@ fn controls_and_archive(cx: &mut TestAppContext) {
             v.hints[1].remaining = std::time::Duration::from_secs(30);
         });
         w.render_frame(cx);
+        let preview_height = |view: &Desktop| {
+            view.list
+                .bounds_for_item(view.lines.len())
+                .unwrap()
+                .size
+                .height
+        };
+        let single = preview_height(entity.read(cx));
+        entity.update(cx, |v, cx| {
+            v.meter["preview"] = serde_json::json!(format!(
+                "Others · {}",
+                "The speaker continues talking. ".repeat(5)
+            ));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(preview_height(entity.read(cx)) > single);
+        entity.update(cx, |v, cx| {
+            v.meter["preview"] = serde_json::json!("Others · Next question?");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(preview_height(entity.read(cx)), single);
         let second = std::time::Duration::from_secs(1);
         assert!(w.find_all("hints-paused").is_empty());
         w.hover("hint-list", cx);

@@ -170,8 +170,10 @@ impl Desktop {
                     return div().into_any_element();
                 }
                 let (speaker, words) = preview.split_once(" · ").unwrap_or(("", &preview));
-                return row()
+                return div()
+                    .flex()
                     .w_full()
+                    .line_height(px(22.))
                     .gap(px(9.))
                     .bg(rgb(c.soft))
                     .rounded(px(5.))
@@ -183,6 +185,7 @@ impl Desktop {
                     .child(
                         div()
                             .w(px(42.))
+                            .flex_shrink_0()
                             .text_size(px(12.))
                             .text_color(rgb(c.accent))
                             .font_family("Consolas")
@@ -192,9 +195,11 @@ impl Desktop {
                         div()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(c.other))
+                            .max_w(relative(0.35))
+                            .truncate()
                             .child(lang.speaker(speaker).to_owned()),
                     )
-                    .child(div().flex_1().child(words.to_owned()))
+                    .child(div().min_w_0().flex_1().child(words.to_owned()))
                     .into_any_element();
             };
             let (stamp, speaker, text) = actions::split_line(line);
@@ -733,6 +738,28 @@ impl Desktop {
         }
         d
     }
+    // Keep the draft empty until a suggested title can be applied after Stop.
+    pub(super) fn meeting_heading(&self, cx: &App) -> String {
+        let title = self.get("title", cx);
+        if !title.trim().is_empty() {
+            return title;
+        }
+        let Some(id) = self.id.as_deref() else {
+            return t("New meeting").into();
+        };
+        if let Some(meeting) = self
+            .history
+            .iter()
+            .find(|m| m.id == id && !m.title.trim().is_empty())
+        {
+            return meeting.title.clone();
+        }
+        // The sidebar refresh runs asynchronously when a recording starts.
+        chrono::NaiveDateTime::parse_from_str(id, "%Y%m%d%H%M%S%3f")
+            .map(crate::default_meeting_title)
+            .unwrap_or_else(|_| t("Meeting").into())
+    }
+
     pub(super) fn result_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = self.colors();
         let compact = width < 530. || h < 700.;
@@ -779,7 +806,7 @@ impl Desktop {
                             .line_clamp(2)
                             .text_size(px(if compact { 23. } else { 34. }))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.get("title", cx)),
+                            .child(self.meeting_heading(cx)),
                     )
                     .child(
                         self.control("edit-title", t("Rename meeting"), false, true, cx)
@@ -817,6 +844,8 @@ impl Desktop {
             ("tab/brief", "Notes", Tab::Brief),
             ("tab/full", "Transcript", Tab::Full),
             ("tab/questions", "Questions", Tab::Questions),
+            ("tab/quality", "Quality", Tab::Quality),
+            ("tab/history", "Hint history", Tab::History),
         ] {
             let mut name = t(key).to_owned();
             if tab == Tab::Questions && !self.questions.is_empty() {
@@ -827,18 +856,29 @@ impl Desktop {
                     .px(px(if compact { 5. } else { 11. })),
             );
         }
-        tabs = tabs.child(
-            self.button("modal/review", t("Quality"), false, cx)
-                .px(px(6.)),
-        );
-        if !self.hints.is_empty() {
-            tabs = tabs.child(self.button("modal/history", t("Hint history"), false, cx));
-        }
         d = d.child(tabs);
 
         match self.ui.tab {
             Tab::Full => d.child(self.turns(false, cx)),
             Tab::Questions => d.child(self.qa(cx)),
+            Tab::Quality | Tab::History => {
+                let (id, content) = if self.ui.tab == Tab::Quality {
+                    ("quality-tab", self.quality(cx))
+                } else {
+                    ("history-tab", self.hint_history(cx))
+                };
+                d.child(
+                    column()
+                        .id(id)
+                        .test_support()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(15.))
+                        .bg(rgb(c.panel))
+                        .rounded(px(12.))
+                        .child(content),
+                )
+            }
             Tab::Brief => {
                 let manual = self.get("manual", cx);
                 let mut body = column()

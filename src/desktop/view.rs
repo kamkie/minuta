@@ -465,12 +465,7 @@ impl Desktop {
                     .child(icon("toggleMeetings", 17.).text_color(rgb(c.accent))),
             );
         let title = if self.recording {
-            let name = self.get("title", cx);
-            if name.trim().is_empty() {
-                t("New meeting").into()
-            } else {
-                name
-            }
+            self.meeting_heading(cx)
         } else if small {
             String::new()
         } else {

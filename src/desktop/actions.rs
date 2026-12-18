@@ -143,6 +143,7 @@ impl Desktop {
     }
     fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.quality_filter.clear();
+        self.ui.inspect_pending = false;
         self.ui.comparison = Default::default();
         self.ui.tab = Tab::Brief;
         self.ui.rename = false;
@@ -198,7 +199,16 @@ impl Desktop {
         self.captions(String::new(), cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
-            "title", "goal", "context", "pair", "manual", "question", "topic", "speaker", "edit",
+            "title",
+            "goal",
+            "context",
+            "pair",
+            "manual",
+            "question",
+            "topic",
+            "speaker",
+            "edit",
+            "hint_filter",
         ] {
             self.set(k, "", w, cx);
         }
@@ -323,6 +333,7 @@ impl Desktop {
                     v.last_hint = v.ms();
                     v.last_summary = v.ms();
                     v.review = Value::Null;
+                    v.ui.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
                     v.ui.initial_text = v.transcript.clone();
                     v.meter["revision"] = Value::Null;
@@ -535,6 +546,7 @@ impl Desktop {
             self.sync_models(w, cx);
         }
         self.automate(dt, w, cx);
+        self.inspect_if_ready(w, cx);
     }
     pub(super) fn level(&self, i: usize) -> f32 {
         (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)
@@ -704,6 +716,15 @@ impl Desktop {
         self.sync_hints();
         Ok(())
     }
+    pub(super) fn inspect_if_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.inspect_pending && !self.working() {
+            self.ui.inspect_pending = false;
+            if self.ui.tab == Tab::Quality && !self.recording && self.review.is_null() {
+                self.review(Edit::Inspect, w, cx);
+            }
+        }
+    }
+
     pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
@@ -796,9 +817,6 @@ impl Desktop {
                 self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx));
             }
             _ => {}
-        }
-        if page == Page::Review && !self.recording && self.id.is_some() && self.busy.is_none() {
-            self.review(Edit::Inspect, w, cx);
         }
         if page == Page::Costs {
             self.task(
@@ -1057,8 +1075,11 @@ impl Desktop {
                         if !self.topics.topics.is_empty() {
                             self.save_topics(cx)?;
                         }
-                        if self.ui.modal == Some(Page::Review) {
-                            self.review(Edit::Inspect, w, cx)
+                        if !self.recording {
+                            self.review = Value::Null;
+                            if self.ui.tab == Tab::Quality {
+                                self.review(Edit::Inspect, w, cx);
+                            }
                         }
                     }
                     if self.ui.modal == Some(Page::Speaker) {

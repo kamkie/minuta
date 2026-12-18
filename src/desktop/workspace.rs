@@ -22,6 +22,8 @@ pub(super) enum Tab {
     Brief,
     Full,
     Questions,
+    Quality,
+    History,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Split {
@@ -36,6 +38,7 @@ pub(super) struct Workspace {
     pub modal: Option<Page>,
     pub zoom: bool,
     pub tab: Tab,
+    pub inspect_pending: bool,
     pub rename: bool,
     pub suggested: String,
     pub saved_sidebar: bool,
@@ -215,7 +218,12 @@ impl Desktop {
                 "rename"
             } else if focused("language_search") {
                 "language-add"
-            } else if focused("speaker") {
+            } else if focused("speaker")
+                && (self.ui.modal == Some(Page::Speaker)
+                    || self.ui.modal.is_none()
+                        && self.ui.tab == Tab::Quality
+                        && self.editing.is_some())
+            {
                 "speaker"
             } else {
                 return;
@@ -277,11 +285,12 @@ impl Desktop {
         if self.probe.take().is_some() {
             let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
-        self.ui.modal = None;
+        w.focus(&self.focus, cx);
+        if self.ui.modal.take() == Some(Page::Speaker) {
+            self.editing = None;
+            self.speaker_target = None;
+        }
         self.ui.menu.clear();
-        self.editing = None;
-        self.speaker_target = None;
-        self.set("hint_filter", "", w, cx);
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
     }
     pub(super) fn select_panel(&mut self, p: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -350,8 +359,7 @@ impl Desktop {
             }
             "modal" => {
                 let page = match arg {
-                    "review" if idle => Page::Review,
-                    "history" => Page::History,
+                    "history" if self.recording => Page::History,
                     "locale" if idle => Page::Locale,
                     "updates" if idle => Page::Update,
                     "teams" if idle => Page::Tools,
@@ -378,18 +386,28 @@ impl Desktop {
                     self.ui.undone = None;
                 }
             }
-            "tab" => {
+            "tab" if !self.recording && self.id.is_some() => {
+                w.focus(&self.focus, cx);
                 self.ui.tab = match arg {
                     "full" => Tab::Full,
                     "questions" => {
                         self.ui.answer_scroll.scroll_to_bottom();
                         Tab::Questions
                     }
+                    "quality" => Tab::Quality,
+                    "history" => {
+                        self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx));
+                        Tab::History
+                    }
                     _ => Tab::Brief,
+                };
+                if self.ui.tab == Tab::Quality && self.review.is_null() {
+                    self.ui.inspect_pending = true;
+                    self.inspect_if_ready(w, cx);
                 }
             }
             "edit-title" if idle => {
-                self.set("title_edit", self.get("title", cx), w, cx);
+                self.set("title_edit", self.meeting_heading(cx), w, cx);
                 self.ui.rename = true;
             }
             "cancel-title" => self.ui.rename = false,
@@ -536,6 +554,7 @@ impl Desktop {
                 }
             }
             "period" => self.ui.period = arg.into(),
+            "retry-quality" if idle => self.review(crate::quality::Action::Inspect, w, cx),
             "review-filter" => self.ui.quality_filter = arg.into(),
             "clear-image" => self.ui.image = None,
             "cancel-edit" => self.editing = None,

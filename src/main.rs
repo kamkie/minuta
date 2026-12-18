@@ -487,6 +487,15 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
     fs::remove_dir(dir).unwrap();
 }
 
+fn default_meeting_title(start: chrono::NaiveDateTime) -> String {
+    start
+        .format(crate::i18n::tr(
+            "Meeting %Y-%m-%d · %H:%M",
+            "Spotkanie %d.%m · %H:%M",
+        ))
+        .to_string()
+}
+
 async fn start(
     app: &App,
     title: String,
@@ -524,11 +533,7 @@ async fn start(
             let meeting = Meeting {
                 id: id.clone(),
                 title: if title.trim().is_empty() {
-                    now.format(crate::i18n::tr(
-                        "Meeting %Y-%m-%d · %H:%M",
-                        "Spotkanie %d.%m · %H:%M",
-                    ))
-                    .to_string()
+                    default_meeting_title(now.naive_local())
                 } else {
                     title.trim().to_owned()
                 },
