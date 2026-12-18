@@ -1344,6 +1344,12 @@ impl Desktop {
                     .failed
                     .retain(|v| *v != key && !(key == "hint" && *v == "memory"));
                 self.request(key, w, cx)?;
+                if key == "hint"
+                    && self.last_analysis != self.transcript
+                    && !self.streams.contains_key("memory")
+                {
+                    self.request("memory", w, cx)?;
+                }
             }
             A::Pin(index) | A::Hide(index) => {
                 self.change_hint(index, matches!(action, A::Pin(_)), cx)?

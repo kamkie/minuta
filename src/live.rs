@@ -305,69 +305,26 @@ use crate::store::{Correction, TranscriptTurn};
 // Limit suppression to a single short, isolated script intrusion. A full
 // phrase, a quoted foreign term and mixed-language configurations pass through.
 fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
+    const LATIN: &[&str] = &[
+        "pl", "en", "fr", "es", "de", "it", "pt", "nl", "cs", "sk", "da", "fi", "sv", "no", "ro",
+        "hu", "tr", "vi", "id", "lt", "lv", "et", "hr", "sl",
+    ];
     if languages.is_empty()
-        || !languages.iter().all(|l| {
-            matches!(
-                l.split('-').next(),
-                Some(
-                    "pl" | "en"
-                        | "fr"
-                        | "es"
-                        | "de"
-                        | "it"
-                        | "pt"
-                        | "nl"
-                        | "cs"
-                        | "sk"
-                        | "da"
-                        | "fi"
-                        | "sv"
-                        | "no"
-                        | "ro"
-                        | "hu"
-                        | "tr"
-                        | "vi"
-                        | "id"
-                        | "lt"
-                        | "lv"
-                        | "et"
-                        | "hr"
-                        | "sl"
-                )
-            )
-        })
+        || !languages
+            .iter()
+            .all(|l| LATIN.contains(&l.split('-').next().unwrap_or_default()))
     {
         return;
     }
     static FOREIGN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[\p{Devanagari}\p{Hiragana}\p{Katakana}\p{Han}\p{Hangul}\p{Arabic}\p{Cyrillic}\p{Hebrew}\p{Thai}\p{Bengali}][^\s\p{P}]*").unwrap()
+        regex::Regex::new(r"^[\p{Devanagari}\p{Hiragana}\p{Katakana}\p{Han}\p{Hangul}\p{Arabic}\p{Cyrillic}\p{Hebrew}\p{Thai}\p{Bengali}\p{M}]{1,10}$").unwrap()
     });
     let text = &row.raw_text;
-    let mut hits = FOREIGN.find_iter(text);
-    let Some(hit) = hits.next() else { return };
-    let word = hit.as_str();
-    let left = &text[..hit.start()];
-    let right = &text[hit.end()..];
-    if hits.next().is_some()
-        || word.chars().count() > 10
-        || word.chars().any(|c| c.is_ascii_alphanumeric())
-        || left.ends_with(|c: char| !c.is_whitespace())
-        || right.starts_with(|c: char| !c.is_whitespace() && !".,!?".contains(c))
-        || (text.split_whitespace().count() > 1
-            && (!left.trim().is_empty()
-                && !right.trim_matches([' ', '.', ',', '!', '?']).is_empty()
-                || text.split_whitespace().count() < 4))
-    {
+    let word = text.trim().trim_end_matches(['.', ',', '!', '?']);
+    if !FOREIGN.is_match(word) || !word.chars().any(char::is_alphabetic) {
         return;
     }
-    let cleaned = format!(
-        "{} {}",
-        left.trim(),
-        right.trim_start_matches([' ', '.', ',', '!', '?'])
-    )
-    .trim()
-    .to_owned();
-    row.display_text = cleaned;
+    row.display_text.clear();
     row.correction = Some(Correction {
         heard: word.into(),
         likely: String::new(),

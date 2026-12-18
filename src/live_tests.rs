@@ -717,6 +717,8 @@ fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
     c.insert(1000, 0, "あの");
     c.insert(1800, 1, "W tekście jest 東京 i Berlin.");
     c.insert(1900, 1, "これはテストです。よろしくお願いします。");
+    c.insert(1920, 1, "The next stop is 東京.");
+    c.insert(1950, 1, "東京 is the next stop.");
     let rows = c.turns();
     assert_eq!(rows[0].turn_id, 2);
     assert_eq!(rows[1].turn_id, 1);

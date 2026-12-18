@@ -539,7 +539,7 @@ impl Desktop {
         } else if self.recording && !self.paused && self.prefs.analysis {
             let ms = self.ms();
             let preview = self.meter["preview"].as_str().unwrap_or_default();
-            if preview.is_empty() {
+            if preview.is_empty() || preview.lines().any(|l| l.starts_with("Ja · ")) {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
             }
