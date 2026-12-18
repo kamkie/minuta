@@ -133,6 +133,18 @@ impl FileInput {
     }
 }
 
+// Audio timestamps stop during pauses. A turn ending before a pause can
+// still be in Whisper's queue while the recording clock is stopped.
+fn caption_delay(wall: Duration, end_ms: u64, resumes: &[(u64, Duration)]) -> u64 {
+    let prior = resumes
+        .iter()
+        .rev()
+        .find(|(at, _)| *at < end_ms)
+        .map_or(Duration::ZERO, |(_, total)| *total);
+    wall.saturating_sub(prior + Duration::from_millis(end_ms))
+        .as_millis() as u64
+}
+
 async fn run(
     source: Source,
     transcribe: bool,
@@ -154,6 +166,8 @@ async fn run(
             (None, Some(FileInput::open(&path, seconds)?), None)
         }
     };
+    let started = Instant::now();
+    let mut resumes = Vec::new();
     let mono = file
         .as_ref()
         .is_some_and(|input| input.reader.spec().channels == 1);
@@ -201,7 +215,7 @@ async fn run(
         }
     };
     let mut captions = Vec::new();
-    let mut publish = |now: u64, warn: &mut dyn FnMut(String)| {
+    let mut publish = |resumes: &[(u64, Duration)], warn: &mut dyn FnMut(String)| {
         for result in recognized.try_iter() {
             match result {
                 Err(e) => warn(e),
@@ -213,12 +227,12 @@ async fn run(
                             warn(e.to_string())
                         }
                     }
-                    let _ = events.send(Event::Caption(line, now.saturating_sub(end)));
+                    let delay = caption_delay(started.elapsed(), end, resumes);
+                    let _ = events.send(Event::Caption(line, delay));
                 }
             }
         }
     };
-    let started = Instant::now();
     let mut paused = false;
     let mut hold = Duration::ZERO;
     let mut since = started;
@@ -234,6 +248,7 @@ async fn run(
                 }
                 if !value && paused {
                     hold += since.elapsed();
+                    resumes.push((elapsed, hold));
                 }
                 paused = value;
                 false
@@ -279,7 +294,7 @@ async fn run(
             done |= input.frames >= input.limit;
             elapsed = elapsed.min(input.limit / 24);
         }
-        publish(elapsed, &mut warn);
+        publish(&resumes, &mut warn);
         if done || last_meter.elapsed() >= Duration::from_millis(140) {
             let levels = match &recorder {
                 Some(r) => r.levels(),
@@ -293,7 +308,6 @@ async fn run(
         }
     }
     let _ = events.send(Event::Draining);
-    let draining = Instant::now();
     if let Some(r) = recorder.take() {
         if let Err(e) = r.stop() {
             warn(e);
@@ -312,9 +326,9 @@ async fn run(
         if let Err(e) = joined.map_err(|e| e.to_string()).and_then(|r| r) {
             warn(e);
         }
-        publish(elapsed + draining.elapsed().as_millis() as u64, &mut warn);
+        publish(&resumes, &mut warn);
     }
-    publish(elapsed + draining.elapsed().as_millis() as u64, &mut warn);
+    publish(&resumes, &mut warn);
     if let Some(dir) = &dir
         && transcribe
     {
@@ -344,6 +358,17 @@ fn save(dir: &Path, lines: &[Caption]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_delay_counts_only_pauses_after_the_segment_ended() {
+        let ms = Duration::from_millis;
+        // A 3s pause at audio time 2s, then a 1s pause at audio time 6s.
+        let resumes = [(2000, ms(3000)), (6000, ms(4000))];
+        assert_eq!(caption_delay(ms(4500), 2000, &[]), 2500);
+        assert_eq!(caption_delay(ms(5500), 2000, &resumes[..1]), 3500);
+        assert_eq!(caption_delay(ms(11000), 5500, &resumes), 2500);
+        assert_eq!(caption_delay(ms(11000), 6500, &resumes), 500);
+    }
+
     fn fixture(path: &Path, frames: usize) {
         let mut wav = hound::WavWriter::create(
             path,
