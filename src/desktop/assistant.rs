@@ -411,10 +411,10 @@ impl Desktop {
                 && self.prefs.automatic
                 && !self.transcript.is_empty()
                 && (self.last_analysis != self.transcript
-                    || self.topics.memory["reviews"]
-                        .as_array()
-                        .is_some_and(|r| !r.is_empty()))
-                && !self.ui.failed.contains(&"hint")
+                    || (!self.ui.failed.contains(&"hint")
+                        && self.topics.memory["reviews"]
+                            .as_array()
+                            .is_some_and(|r| !r.is_empty())))
                 && !self.ui.failed.contains(&"memory")
             {
                 mode = Some("memory");

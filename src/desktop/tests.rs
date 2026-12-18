@@ -512,6 +512,20 @@ fn controls_and_archive(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             assert!(!v.can_close(cx));
             v.recording = false;
+            v.prefs.automatic = true;
+            v.ui.finishing = true;
+            v.ui.failed = vec!["hint"];
+            v.last_analysis = v.transcript.clone();
+            v.topics.memory["reviews"] = serde_json::json!([{"id":"pending"}]);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(v.processing.is_none() && !v.ui.finishing);
+
+            // A late caption still requires memory even after hints have failed.
+            // Inspect dispatch before the single-threaded runtime polls the request.
+            v.ui.finishing = true;
+            v.captions(format!("{}\n[00:45] Ada · Last word", v.transcript), cx);
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.processing, Some("memory"));
         });
     })
     .unwrap();
