@@ -7,6 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
+const MISSING_SPEECH_MS: u64 = 650;
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Turn {
     pub start: u64,
@@ -69,7 +71,7 @@ impl Turn {
             Some("alfabet")
         } else if text.starts_with("[niepotwierdzone]") {
             Some("niepotwierdzone")
-        } else if self.voiced >= 650 && self.line.is_empty() {
+        } else if self.voiced >= MISSING_SPEECH_MS && self.line.is_empty() {
             Some("brak tekstu")
         } else if self.voiced >= 3000 && text.split_whitespace().count() as u64 * 1500 < self.voiced
         {
@@ -79,6 +81,9 @@ impl Turn {
         }
     }
     fn clip(&self, dir: &Path) -> Result<Vec<i16>> {
+        Ok(self.read_clip(dir, false)?.pcm)
+    }
+    fn read_clip(&self, dir: &Path, automatic: bool) -> Result<recording::RepairClip> {
         let valid = recording::stem(&self.file).is_some_and(|stem| {
             stem == "audio"
                 || stem
@@ -90,12 +95,17 @@ impl Turn {
                 crate::i18n::tr("Missing recording range.", "Brak zakresu nagrania.").into(),
             );
         }
-        recording::clip(
-            &dir.join(&self.file),
-            self.source,
-            self.start - self.offset,
-            self.end - self.start,
-        )
+        let path = dir.join(&self.file);
+        let start = self.start - self.offset;
+        let length = self.end - self.start;
+        if automatic && self.source == 0 {
+            recording::repair_mic(&path, start, length)
+        } else {
+            Ok(recording::RepairClip {
+                pcm: recording::clip(&path, self.source, start, length)?,
+                echo_reduced: false,
+            })
+        }
     }
 }
 
@@ -532,6 +542,22 @@ fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<(
     Ok(())
 }
 
+fn has_repair_speech(clip: &recording::RepairClip) -> bool {
+    let Some((_, _, voiced)) = speech_range(&clip.pcm) else {
+        return false;
+    };
+    // Echo can make an empty turn qualify for repair. Recheck the remaining
+    // speech, keeping even a short reply above twice the live speech threshold.
+    !clip.echo_reduced
+        || voiced >= MISSING_SPEECH_MS
+        || clip
+            .pcm
+            .as_chunks::<1200>()
+            .0
+            .iter()
+            .any(|frame| live::rms(frame) > 2. * 115.)
+}
+
 // Steady hum can exceed the normal speech threshold for minutes.
 // Check for changing energy within the voiced frames themselves.
 fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
@@ -709,8 +735,8 @@ impl Archive {
             if turn.end <= turn.start {
                 continue;
             }
-            let pcm = range.clip(dir)?;
-            if pcm.len() < 3600 || (turn.line.is_empty() && speech_range(&pcm).is_none()) {
+            let clip = range.read_clip(dir, latest)?;
+            if clip.pcm.len() < 3600 || (turn.line.is_empty() && !has_repair_speech(&clip)) {
                 continue;
             }
             let mut s = settings.clone();
@@ -719,7 +745,7 @@ impl Archive {
                 s.context.extend(previous.text().chars().take(350));
             }
             let mut sent = 0;
-            let result = live::replay(&s, &pcm, &mut sent).await;
+            let result = live::replay(&s, &clip.pcm, &mut sent).await;
             if sent > 0 {
                 bill(sent)?
             }
@@ -1023,6 +1049,95 @@ mod tests {
         for (turn, expected) in sheet.turns.iter().zip([10, 21, 12]) {
             assert_eq!(turn.clip(dir).unwrap(), vec![expected; 24000]);
         }
+    }
+
+    #[test]
+    fn automatic_mic_repair_matches_live_filter_across_segment_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("audio-0002.wav");
+        let mut wav = hound::WavWriter::create(&path, crate::audio::SPEC).unwrap();
+        let mut seed = 41_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 >> 18) as i16
+        };
+        let output: Vec<_> = (0..48000).map(|_| noise()).collect();
+        let mut mic = Vec::new();
+        for (i, &sample) in output.iter().enumerate() {
+            let echo = i.checked_sub(141 * 24).map_or(0, |j| output[j] / 8);
+            let reply = if (36000..40800).contains(&i) {
+                noise()
+            } else {
+                0
+            };
+            mic.push(echo + reply);
+            wav.write_sample(echo + reply).unwrap();
+            wav.write_sample(sample).unwrap();
+        }
+        wav.finalize().unwrap();
+        let live: Vec<_> = crate::audio::replay_packets(&path)
+            .into_iter()
+            .filter(|p| p.source == 0)
+            .flat_map(|p| p.pcm)
+            .collect();
+        assert!(live[30000..36000].iter().all(|&x| x == 0));
+        assert_eq!(live[36000..40800], mic[36000..40800]);
+        for file in ["audio-0002.wav", "audio-0002.flac"] {
+            if file.ends_with(".flac") {
+                recording::compress(&path).unwrap();
+            }
+            let mut turn = Turn {
+                file: file.into(),
+                offset: 10000,
+                start: 11257,
+                end: 11843,
+                ..Turn::default()
+            };
+            let range = 1257 * 24..1843 * 24;
+            let filtered = turn.read_clip(dir, true).unwrap();
+            assert!(filtered.echo_reduced);
+            assert_eq!(filtered.pcm, live[range.clone()]);
+            assert_eq!(turn.clip(dir).unwrap(), mic[range.clone()]);
+            turn.source = 1;
+            assert_eq!(turn.read_clip(dir, true).unwrap().pcm, output[range]);
+        }
+    }
+
+    #[test]
+    fn weak_echo_remnants_do_not_trigger_repair_but_a_short_reply_can() {
+        let mut clip = recording::RepairClip {
+            pcm: [vec![0; 12000], vec![70; 2400], vec![150; 2400]].concat(),
+            echo_reduced: true,
+        };
+        assert!(!has_repair_speech(&clip));
+        clip.echo_reduced = false;
+        assert!(has_repair_speech(&clip));
+        clip.echo_reduced = true;
+        clip.pcm.extend([500; 1200]);
+        assert!(has_repair_speech(&clip));
+    }
+
+    #[test]
+    fn automatic_repair_keeps_mono_samples_up_to_the_recording_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audio.wav");
+        let mut wav = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                ..crate::audio::SPEC
+            },
+        )
+        .unwrap();
+        for i in 0..2401i16 {
+            wav.write_sample(i).unwrap();
+        }
+        wav.finalize().unwrap();
+        assert_eq!(
+            recording::repair_mic(&path, 37, 100).unwrap().pcm,
+            (888..2401).collect::<Vec<i16>>()
+        );
     }
 
     #[test]

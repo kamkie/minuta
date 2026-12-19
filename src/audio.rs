@@ -669,6 +669,22 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum()
 }
 
+/// Run archived stereo frames through the same mic filter as live capture.
+pub(crate) fn filtered_mic(stereo: &[i16]) -> Vec<i16> {
+    let mut playback = PlaybackEcho::new();
+    let mut frames = [[0.; 2]; PACKET_FRAMES];
+    let mut pcm = Vec::with_capacity(stereo.len() / 2);
+    for chunk in stereo.as_chunks::<2>().0.chunks(PACKET_FRAMES) {
+        let batch = &mut frames[..chunk.len()];
+        for (frame, pair) in batch.iter_mut().zip(chunk) {
+            *frame = pair.map(|s| s as f32 / i16::MAX as f32);
+        }
+        let gain = playback.mic_gain(batch);
+        pcm.extend(batch.iter().map(|frame| pcm16(frame[0] * gain)));
+    }
+    pcm
+}
+
 #[cfg(test)]
 pub fn replay_packets(path: &Path) -> Vec<Packet> {
     let samples = crate::recording::replay(path)

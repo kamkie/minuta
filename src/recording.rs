@@ -160,8 +160,49 @@ pub fn duration_ms(path: &Path) -> Result<u64> {
 }
 
 pub fn clip(path: &Path, source: usize, start_ms: u64, length_ms: u64) -> Result<Vec<i16>> {
+    let (channels, samples) = read_frames(path, start_ms, length_ms.min(30000))?;
+    Ok(samples
+        .into_iter()
+        .skip(source % channels)
+        .step_by(channels)
+        .collect())
+}
+
+pub struct RepairClip {
+    pub pcm: Vec<i16>,
+    pub echo_reduced: bool,
+}
+
+pub fn repair_mic(path: &Path, start_ms: u64, length_ms: u64) -> Result<RepairClip> {
+    // Start on the recording's 50 ms grid. One second covers the delay
+    // search, correlation windows and remembered reflection before the clip.
+    let start = start_ms.saturating_sub(1000) / 50 * 50;
+    let lead = start_ms - start;
+    let length = length_ms.min(30000);
+    let (channels, samples) = read_frames(path, start, (lead + length).div_ceil(50) * 50)?;
+    let skip = lead as usize * 24;
+    let count = length as usize * 24;
+    if channels == 1 {
+        return Ok(RepairClip {
+            pcm: samples.into_iter().skip(skip).take(count).collect(),
+            echo_reduced: false,
+        });
+    }
+    let pcm: Vec<_> = crate::audio::filtered_mic(&samples)
+        .into_iter()
+        .skip(skip)
+        .take(count)
+        .collect();
+    let echo_reduced = pcm
+        .iter()
+        .zip(samples.as_chunks::<2>().0.iter().skip(skip))
+        .any(|(&mic, frame)| mic != frame[0]);
+    Ok(RepairClip { pcm, echo_reduced })
+}
+
+fn read_frames(path: &Path, start_ms: u64, length_ms: u64) -> Result<(usize, Vec<i16>)> {
     let start = start_ms.saturating_mul(24);
-    let count = length_ms.min(30000) as usize * 24;
+    let count = length_ms as usize * 24;
     let validate = |channels: usize, rate: u32, bits: u32, frames: u64| -> Result<()> {
         if !(1..=2).contains(&channels) || rate != SPEC.sample_rate || bits != 16 {
             return Err(tr(
@@ -185,13 +226,12 @@ pub fn clip(path: &Path, source: usize, start_ms: u64, length_ms: u64) -> Result
             reader.total_samples().unwrap_or_default(),
         )?;
         reader.seek(start).map_err(|e| e.to_string())?;
-        reader
+        let samples = reader
             .into_iter()
-            .skip(source % channels)
-            .step_by(channels)
-            .take(count)
+            .take(count * channels)
             .map(|s| s.map(|v| v as i16).map_err(|e| e.to_string()))
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((channels, samples))
     } else {
         let mut wav = WavReader::open(path).map_err(|e| e.to_string())?;
         let spec = wav.spec();
@@ -203,12 +243,12 @@ pub fn clip(path: &Path, source: usize, start_ms: u64, length_ms: u64) -> Result
             wav.duration().into(),
         )?;
         wav.seek(start as u32).map_err(|e| e.to_string())?;
-        wav.samples::<i16>()
-            .skip(source % channels)
-            .step_by(channels)
-            .take(count)
+        let samples = wav
+            .samples::<i16>()
+            .take(count * channels)
             .collect::<hound::Result<_>>()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((channels, samples))
     }
 }
 
