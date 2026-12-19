@@ -241,7 +241,7 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
             crate::audio::EchoMode::Classic,
         ] {
             w.click(format!("Echo({mode:?})"), cx);
-            assert_eq!(entity.read(cx).config(cx).echo, mode);
+            assert_eq!(*entity.read(cx).backend.echo.lock().unwrap(), mode);
             assert_eq!(
                 Preferences::load(&entity.read(cx).backend.root)
                     .unwrap()
@@ -1255,7 +1255,6 @@ async fn record_and_resume_loopback() {
     let mut previous = 0;
     for _ in 0..2 {
         let cfg = Settings {
-            echo: Default::default(),
             model: "whisper".into(),
             account: "personal".into(),
             languages: vec!["pl".into()],

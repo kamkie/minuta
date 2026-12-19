@@ -307,6 +307,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
         launched,
         probe: Default::default(),
         recording: Default::default(),
+        echo: Default::default(),
         processing: Default::default(),
         billing: Default::default(),
         question: Default::default(),

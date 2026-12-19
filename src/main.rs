@@ -56,6 +56,7 @@ struct App {
     launched: Instant,
     probe: Mutex<Option<teams::Watcher>>,
     recording: Mutex<Option<Session>>,
+    echo: audio::EchoControl,
     processing: Mutex<bool>,
     billing: Mutex<Option<(String, costs::Report)>>,
     question: tokio::sync::Mutex<()>,
@@ -587,7 +588,7 @@ async fn start(
                 fs::create_dir(&dir).map_err(|e| e.to_string())?;
                 (dir.join("audio.wav"), costs::Report::new(&settings.model))
             };
-            let recorder = match Recorder::start(&path, ids, tx, settings.echo) {
+            let recorder = match Recorder::start(&path, ids, tx, app.echo.clone()) {
                 Ok(r) => r,
                 Err(e) => {
                     if !resuming {

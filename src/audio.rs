@@ -157,7 +157,7 @@ impl Recorder {
         path: &Path,
         ids: Choices,
         tx: SyncSender<Packet>,
-        echo: EchoMode,
+        echo: EchoControl,
     ) -> Result<Self, String> {
         let mut recorder = Self {
             streams: HashMap::new(),
@@ -165,7 +165,6 @@ impl Recorder {
             next_key: 0,
             writer: None,
         };
-        recorder.set_echo(echo);
         recorder.select(ids)?;
         let file = File::create_new(path).map_err(|e| {
             localized_format!(
@@ -178,7 +177,7 @@ impl Recorder {
         let state = recorder.mix.clone();
         let writer = thread::Builder::new()
             .spawn(move || {
-                save(wav, &state, tx).map_err(|e| {
+                save(wav, &state, tx, &echo).map_err(|e| {
                     let message = write_error(e);
                     state.lock().unwrap().error = Some(message.clone());
                     message
@@ -249,10 +248,6 @@ impl Recorder {
             }
         }
         routes
-    }
-
-    pub fn set_echo(&self, mode: EchoMode) {
-        self.mix.lock().unwrap().echo = mode;
     }
 
     pub fn mic_signal(&self) -> bool {
@@ -388,7 +383,6 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Default)]
 struct Mix {
-    echo: EchoMode,
     route_generation: usize,
     mic_signal: bool,
     started: Option<Instant>,
@@ -741,22 +735,24 @@ fn write_error(e: hound::Error) -> String {
     )
 }
 
+pub type EchoControl = Arc<Mutex<EchoMode>>;
+
 fn save(
     mut wav: hound::WavWriter<impl std::io::Write + std::io::Seek>,
     mix: &Shared,
     tx: SyncSender<Packet>,
+    echo: &EchoControl,
 ) -> hound::Result<()> {
     let mut playback = Processor::default();
     let mut checkpoint = 0;
     loop {
-        let (first, samples, done, enabled, mode, generation) = {
+        let (first, samples, done, enabled, generation) = {
             let mut state = mix.lock().unwrap();
             (
                 state.written,
                 state.take(Instant::now()),
                 state.done,
                 state.enabled,
-                state.echo,
                 state.route_generation,
             )
         };
@@ -766,7 +762,7 @@ fn save(
         // A single-channel recording has no echo reference.
         playback.select(
             if enabled == [true, true] {
-                mode
+                *echo.lock().unwrap()
             } else {
                 EchoMode::Classic
             },
@@ -863,7 +859,7 @@ mod tests {
         }
         let mut bytes = std::io::Cursor::new(Vec::new());
         let (tx, rx) = sync_channel(1);
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
         let packet = rx.recv().unwrap();
         assert_eq!(packet.pcm.len(), 1200);
         assert!(packet.pcm[..240].iter().all(|&s| s == 16384));
@@ -909,7 +905,7 @@ mod tests {
         }
         let (tx, rx) = sync_channel(40);
         let mut bytes = std::io::Cursor::new(Vec::new());
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
         let mut detector = crate::live::Detector::default();
         for (i, batch) in frames.chunks_exact(n).enumerate() {
             let mic = rx.recv().unwrap();
@@ -1073,7 +1069,7 @@ mod tests {
                 state.done = true;
             }
             let mut bytes = std::io::Cursor::new(Vec::new());
-            save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+            save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
             assert!(mix.lock().unwrap().error.is_some());
             bytes.set_position(0);
             let wav = hound::WavReader::new(bytes).unwrap();

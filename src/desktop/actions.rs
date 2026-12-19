@@ -247,7 +247,6 @@ impl Desktop {
     }
     pub(super) fn config(&self, cx: &App) -> live::Settings {
         live::Settings {
-            echo: self.prefs.echo,
             account: self.prefs.account.clone(),
             model: self.get("speech", cx).trim().into(),
             languages: entries(&self.get("languages", cx).to_lowercase()),
@@ -630,6 +629,7 @@ impl Desktop {
             return Err(reason);
         }
         self.persist(cx)?;
+        *self.backend.echo.lock().unwrap() = self.prefs.echo;
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
         if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
@@ -1242,9 +1242,7 @@ impl Desktop {
             A::Stop => self.stop(w, cx),
             A::Echo(mode) if self.busy.is_none() => {
                 self.prefs.echo = mode;
-                if let Some(session) = self.backend.recording.lock().unwrap().as_ref() {
-                    session.recorder.set_echo(mode);
-                }
+                *self.backend.echo.lock().unwrap() = mode;
                 self.persist(cx)?;
             }
             A::MoveDevice(..) | A::AudioEnabled(_) | A::WindowsAudio(_) | A::ForgetDevice(..)
