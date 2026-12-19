@@ -701,11 +701,10 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
                         ).to_string());
                     }
                 }
-                Err(e) => compression_error = Some(localized_format!(
-                    crate::i18n::current(),
-                    "Could not finish FLAC conversion. Kept the WAV recording. {e}",
-                    "Nie udało się zakończyć konwersji do FLAC. Zachowano nagranie WAV. {e}"
-                )),
+                Err(_) => compression_error = Some(crate::i18n::tr(
+                    "Could not finish FLAC conversion. Kept the WAV recording.",
+                    "Nie udało się zakończyć konwersji do FLAC. Zachowano nagranie WAV."
+                ).to_string()),
             }
         }
         let folder=dir.clone();
