@@ -6,9 +6,34 @@ use flac_codec::{
 use hound::WavReader;
 use std::{
     fs,
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Seek, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
 };
+
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FileDispositionInfo, SetFileInformationByHandle,
+    },
+};
+
+// Bind cleanup to the open file, even if Minuta exits during conversion.
+fn delete_on_close(file: &fs::File, delete: bool) -> windows::core::Result<()> {
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(delete),
+    };
+    // SAFETY: the borrowed handle and disposition buffer remain valid for this call.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    }
+}
 
 pub fn stem(file: &str) -> Option<&str> {
     file.strip_suffix(".wav")
@@ -27,14 +52,45 @@ pub fn compress(path: &Path) -> Result<Outcome> {
 type Conversion<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn convert(path: &Path) -> Conversion<Outcome> {
-    let mut wav = WavReader::open(path)?;
+    // Reserve deletion rights before reading so cleanup cannot remove a replacement file.
+    let mut source = None;
+    for delay in [0, 50, 150, 300] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        match fs::File::options()
+            .access_mode((FILE_GENERIC_READ | DELETE).0)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+        {
+            Ok(file) => {
+                source = Some(file);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(32) => continue,
+            Err(_) => break,
+        }
+    }
+    let source = match source {
+        Some(file) => file,
+        None => fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?,
+    };
+    let mut wav = WavReader::new(BufReader::new(&source))?;
     if wav.spec() != SPEC {
         return Err("Invalid recording".into());
     }
     if wav.duration() == 0 {
         return Ok(Outcome::Empty);
     }
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let mut temp = tempfile::Builder::new().make_in(path.parent().unwrap(), |name| {
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0)
+            .open(name)
+    })?;
+    delete_on_close(temp.as_file(), true)?;
     {
         let mut output = BufWriter::new(temp.as_file_mut());
         let mut writer = FlacSampleWriter::new(
@@ -61,23 +117,17 @@ fn convert(path: &Path) -> Conversion<Outcome> {
     }
     temp.as_file().sync_all()?;
     wav.seek(0)?;
-    verify(&mut wav, temp.path())?;
+    temp.as_file_mut().rewind()?;
+    verify(&mut wav, temp.as_file())?;
+    delete_on_close(temp.as_file(), false)?;
     temp.persist_noclobber(path.with_extension("flac"))?;
-    drop(wav);
-    // A player or scanner can temporarily deny deletion on Windows.
-    for delay in [0, 50, 150, 300] {
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(Outcome::Compressed { wav_kept: false }),
-            Err(e) if e.raw_os_error() == Some(32) => continue,
-            Err(_) => break,
-        }
-    }
-    Ok(Outcome::Compressed { wav_kept: true })
+    Ok(Outcome::Compressed {
+        wav_kept: delete_on_close(&source, true).is_err(),
+    })
 }
 
-fn verify(wav: &mut WavReader<BufReader<fs::File>>, path: &Path) -> Conversion<()> {
-    let reader = FlacSampleReader::open(path)?;
+fn verify(wav: &mut WavReader<impl std::io::Read>, file: &fs::File) -> Conversion<()> {
+    let reader = FlacSampleReader::new(BufReader::new(file))?;
     if reader.channel_count() != 2
         || reader.sample_rate() != SPEC.sample_rate
         || reader.bits_per_sample() != 16
@@ -235,7 +285,13 @@ mod tests {
         let original = fs::read(&flac).unwrap();
         write_wav(&wav, 1);
         let replacement = fs::read(&wav).unwrap();
-        assert!(verify(&mut WavReader::open(&wav).unwrap(), &flac).is_err());
+        assert!(
+            verify(
+                &mut WavReader::open(&wav).unwrap(),
+                &fs::File::open(&flac).unwrap()
+            )
+            .is_err()
+        );
         assert!(compress(&wav).is_err());
         assert_eq!(fs::read(&flac).unwrap(), original);
         assert_eq!(fs::read(&wav).unwrap(), replacement);
