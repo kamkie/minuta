@@ -79,9 +79,11 @@ fn cancel(
             capture[i] = m;
         }
         pipeline.handle_render_frame(&render).ok()?;
-        if !pipeline.process_capture_frame(&capture, out).ok()?
-            || !out.iter().all(|v| v.is_finite())
-        {
+        if !pipeline.process_capture_frame(&capture, out).ok()? {
+            // The graph is still buffering. Keep adapting on the next frame.
+            out.copy_from_slice(&capture);
+        }
+        if !out.iter().all(|v| v.is_finite()) {
             return None;
         }
     }
