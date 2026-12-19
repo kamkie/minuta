@@ -213,6 +213,26 @@ pub fn clip(path: &Path, source: usize, start_ms: u64, length_ms: u64) -> Result
 }
 
 #[cfg(test)]
+pub fn replay(path: &Path) -> Box<dyn Iterator<Item = i16>> {
+    if path.extension().is_some_and(|ext| ext == "flac") {
+        let reader = FlacSampleReader::open(path).unwrap();
+        assert_eq!(
+            (
+                reader.channel_count(),
+                reader.bits_per_sample(),
+                reader.sample_rate()
+            ),
+            (2, 16, SPEC.sample_rate)
+        );
+        Box::new(reader.into_iter().map(|s| s.unwrap() as i16))
+    } else {
+        let reader = WavReader::open(path).unwrap();
+        assert_eq!(reader.spec(), SPEC);
+        Box::new(reader.into_samples::<i16>().map(|s| s.unwrap()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -265,9 +285,11 @@ mod tests {
         let flac = wav.with_extension("flac");
         write_wav(&wav, i16::MIN);
         let expected = clip(&wav, 1, 4011, 2000).unwrap();
+        let original: Vec<_> = replay(&wav).collect();
         let bytes = fs::metadata(&wav).unwrap().len();
         compress(&wav).unwrap();
         assert!(!wav.exists());
+        assert!(replay(&flac).eq(original));
         assert!(fs::metadata(&flac).unwrap().len() < bytes);
         assert_eq!(duration_ms(&flac).unwrap(), 5000);
         assert_eq!(clip(&flac, 1, 4011, 2000).unwrap(), expected);

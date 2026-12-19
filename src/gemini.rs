@@ -669,10 +669,10 @@ mod tests {
     #[ignore = "Replay the computer channel of a local stereo Minuta recording"]
     fn replay_boundaries() {
         let path = std::env::var("MINUTA_REPLAY_WAV").unwrap();
-        let mut wav = hound::WavReader::open(path).unwrap();
-        assert_eq!((wav.spec().channels, wav.spec().sample_rate), (2, 24000));
         let mut a = Audio::default();
-        let mut samples = wav.samples::<i16>().skip(1).step_by(2).map(|s| s.unwrap());
+        let mut samples = crate::recording::replay(std::path::Path::new(&path))
+            .skip(1)
+            .step_by(2);
         let mut elapsed = 0;
         let mut count = 0;
         let mut limit = 0;

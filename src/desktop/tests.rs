@@ -1907,7 +1907,12 @@ fn commentary_recording_replay(cx: &mut TestAppContext) {
     let mut checkpoints = 0;
     let mut mixed = 0;
     let mut last = 0;
-    for p in audio::replay_packets(&dir.join("audio.wav")) {
+    let audio_path = if dir.join("audio.wav").exists() {
+        dir.join("audio.wav")
+    } else {
+        dir.join("audio.flac")
+    };
+    for p in audio::replay_packets(&audio_path) {
         energy[p.source] += p.pcm.iter().map(|s| s.unsigned_abs() as u64).sum::<u64>();
         last = last.max(p.ms);
         let n = doc

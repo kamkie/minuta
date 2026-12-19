@@ -671,11 +671,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(test)]
 pub fn replay_packets(path: &Path) -> Vec<Packet> {
-    let mut wav = hound::WavReader::open(path).unwrap();
-    assert_eq!(wav.spec(), SPEC);
-    let samples = wav
-        .samples::<i16>()
-        .map(|v| v.unwrap() as f32 / i16::MAX as f32)
+    let samples = crate::recording::replay(path)
+        .map(|v| v as f32 / i16::MAX as f32)
         .collect::<Vec<_>>();
     let frames = samples.as_chunks::<2>().0;
     let (tx, rx) = std::sync::mpsc::sync_channel(2 * frames.len().div_ceil(PACKET_FRAMES));
