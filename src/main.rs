@@ -691,7 +691,8 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let mut file = audio_file;
         if let Some(task) = compression {
             match task.await.map_err(|e| e.to_string()).and_then(|r| r) {
-                Ok(()) => file = file.replace(".wav", ".flac"),
+                Ok(recording::Outcome::Empty) => {}
+                Ok(recording::Outcome::Compressed) => file = file.replace(".wav", ".flac"),
                 Err(e) => compression_error = Some(localized_format!(
                     crate::i18n::current(),
                     "Could not finish FLAC conversion. Kept the WAV recording. {e}",

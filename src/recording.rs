@@ -15,16 +15,24 @@ pub fn stem(file: &str) -> Option<&str> {
         .or_else(|| file.strip_suffix(".flac"))
 }
 
-pub fn compress(path: &Path) -> Result<()> {
+pub enum Outcome {
+    Empty,
+    Compressed,
+}
+
+pub fn compress(path: &Path) -> Result<Outcome> {
     convert(path).map_err(|e| e.to_string())
 }
 
 type Conversion<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn convert(path: &Path) -> Conversion<()> {
+fn convert(path: &Path) -> Conversion<Outcome> {
     let mut wav = WavReader::open(path)?;
-    if wav.spec() != SPEC || wav.duration() == 0 {
+    if wav.spec() != SPEC {
         return Err("Invalid recording".into());
+    }
+    if wav.duration() == 0 {
+        return Ok(Outcome::Empty);
     }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     {
@@ -57,7 +65,7 @@ fn convert(path: &Path) -> Conversion<()> {
     temp.persist_noclobber(path.with_extension("flac"))?;
     drop(wav);
     fs::remove_file(path)?;
-    Ok(())
+    Ok(Outcome::Compressed)
 }
 
 fn verify(wav: &mut WavReader<BufReader<fs::File>>, path: &Path) -> Conversion<()> {
@@ -158,6 +166,19 @@ mod tests {
                 .unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn empty_segment_stays_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("audio.wav");
+        hound::WavWriter::create(&wav, SPEC)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert!(matches!(compress(&wav), Ok(Outcome::Empty)));
+        assert_eq!(duration_ms(&wav).unwrap(), 0);
+        assert!(!wav.with_extension("flac").exists());
     }
 
     #[test]
