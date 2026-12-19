@@ -54,7 +54,7 @@ impl Processor {
             *out = frame[0];
         }
         if matches!(self.mode, EchoMode::Subtract | EchoMode::Nlms) {
-            let fit = self.alignment.update(frames, &mic);
+            let fit = self.alignment.update(frames, &mic, self.mode);
             if self.mode == EchoMode::Nlms {
                 self.nlms.apply(&self.alignment.history, fit, &mut mic);
             } else {
@@ -137,7 +137,7 @@ impl Processor {
 }
 
 impl Alignment {
-    fn update(&mut self, frames: &[[f32; 2]], mic: &[f32]) -> Option<(usize, f32)> {
+    fn update(&mut self, frames: &[[f32; 2]], mic: &[f32], mode: EchoMode) -> Option<(usize, f32)> {
         const MAX: usize = DELAY * 3;
         // Keep the FIR tail before the delay search window, including at 250 ms.
         self.history.resize(TAPS + MAX + PACKET_FRAMES, 0.);
@@ -159,8 +159,19 @@ impl Alignment {
                 .map(|p| p[0] + p[1] + p[2])
                 .collect::<Vec<_>>()
         };
-        let m = down(mic);
-        let r = down(history);
+        let mut m = down(mic);
+        let mut r = down(history);
+        let nlms = mode == EchoMode::Nlms;
+        if nlms {
+            // Room reflections weaken the direct match. Compare transients
+            // so that unrelated sustained vowels don't dominate the search.
+            for samples in [&mut m, &mut r] {
+                for i in (1..samples.len()).rev() {
+                    samples[i] -= samples[i - 1];
+                }
+                samples[0] = 0.;
+            }
+        }
         let power = dot(&m, &m);
         if power == 0. {
             return None;
@@ -176,14 +187,19 @@ impl Alignment {
             }
         }
         // Reject accidental matches and limit subtraction during double talk.
-        if best < 0.4f32.powi(2) * power {
+        let minimum = if nlms { 0.30f32 } else { 0.4 };
+        if best < minimum.powi(2) * power {
             return None;
         }
-        let mut score = 0.7f32.powi(2) * dot(mic, mic);
+        let mic_power = dot(mic, mic);
+        let mut score = if nlms { 0.15f32 } else { 0.7 }.powi(2) * mic_power;
         let mut fit = None;
         for i in start.saturating_sub(3)..=(start + 3).min(DELAY * 3) {
             let reference = &history[i..i + PACKET_FRAMES];
             let level = dot(reference, reference);
+            if nlms && mic_power > super::MAX_ECHO_POWER * level {
+                continue;
+            }
             let cross = dot(mic, reference);
             if level > 0. && cross * cross > score * level {
                 score = cross * cross / level;
@@ -193,8 +209,9 @@ impl Alignment {
         let (index, gain) = fit?;
         self.candidate = Some(index);
         // A single packet can match an unrelated vowel at one of many lags.
+        let tolerance = if nlms { 3 * super::JITTER } else { 3 };
         prior
-            .filter(|old| old.abs_diff(index) <= 3)
+            .filter(|old| old.abs_diff(index) <= tolerance)
             .map(|_| (index, gain))
     }
 }
@@ -216,7 +233,9 @@ impl Nlms {
         mic: &mut [f32; PACKET_FRAMES],
     ) {
         if let Some((index, gain)) = fit
-            && self.anchor.is_none_or(|old| old.abs_diff(index) > 3)
+            && self
+                .anchor
+                .is_none_or(|old| old.abs_diff(index) > 3 * super::JITTER)
         {
             self.anchor = Some(index);
             self.weights = vec![0.; TAPS];
@@ -226,26 +245,31 @@ impl Nlms {
         // Oldest sample first. The last tap never reaches future playback.
         let start = anchor + Self::lead(anchor) + 1;
         let mut residual = [0.; PACKET_FRAMES];
+        // Predict this packet with the previous coefficients. A local reply
+        // must not train the filter that is used to subtract from that reply.
+        let mut next = [0.; TAPS];
+        next.copy_from_slice(&self.weights);
         for (i, x) in history[start..]
             .windows(TAPS)
             .take(PACKET_FRAMES)
             .enumerate()
         {
-            let error = mic[i] - dot(&self.weights, x);
-            residual[i] = error;
+            residual[i] = mic[i] - dot(&self.weights, x);
             // Freeze learning on uncertain alignment (including double talk).
             // Regularization limits the update during gaps in playback.
             if fit.is_some() {
+                let error = mic[i] - dot(&next, x);
                 let step = 0.35 * error / (dot(x, x) + 0.001);
-                for (w, &sample) in self.weights.iter_mut().zip(x) {
+                for (w, &sample) in next.iter_mut().zip(x) {
                     *w += step * sample;
                 }
             }
         }
+        self.weights.copy_from_slice(&next);
         // A stale path must not add playback when a device goes quiet.
         const FRAME: usize = RATE as usize / 100;
         for (raw, clean) in mic.chunks_mut(FRAME).zip(residual.chunks(FRAME)) {
-            if dot(clean, clean) < dot(raw, raw) {
+            if dot(clean, clean) < 0.9 * dot(raw, raw) {
                 raw.copy_from_slice(clean);
             }
         }
