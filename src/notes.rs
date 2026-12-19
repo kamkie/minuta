@@ -396,6 +396,68 @@ fn model_page(service: &str, body: &Value) -> Result<(ModelList, Option<String>)
     Ok((ids, next.filter(|s| !s.is_empty()).map(str::to_owned)))
 }
 
+pub struct Account<'a> {
+    pub root: &'a std::path::Path,
+    pub profile: &'a str,
+}
+
+fn plan_models(data: &Value) -> Result<ModelList, String> {
+    let models: ModelList = data["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str())
+        .filter(|id| !id.is_empty() && provider(id) == "openai" && *id != "whisper")
+        .map(|id| (id.to_owned(), "analysis"))
+        .collect();
+    if models.is_empty() {
+        return Err(crate::i18n::tr(
+            "No ChatGPT models available.",
+            "Brak dostępnych modeli ChatGPT.",
+        )
+        .into());
+    }
+    Ok(models)
+}
+
+pub async fn catalog(
+    root: &std::path::Path,
+    service: &str,
+    account: &str,
+) -> Result<ModelList, String> {
+    if service == "openai"
+        && let Some(token) = crate::chatgpt::access(root, account, true).await?
+    {
+        let error = crate::i18n::tr(
+            "Could not load ChatGPT models. Check your account.",
+            "Nie udało się pobrać modeli ChatGPT. Sprawdź konto.",
+        );
+        let body: Value = CLIENT
+            .as_ref()
+            .map_err(|_| error)?
+            .get("https://api.openai.com/v1/models")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| error)?
+            .json()
+            .await
+            .map_err(|_| error)?;
+        let mut models = plan_models(&body)?;
+        if crate::live::provider_key(service, account).is_ok()
+            && let Ok(api) = list_models(service.into(), account.into()).await
+        {
+            models.extend(api.into_iter().filter(|(_, kind)| *kind == "speech"));
+        }
+        Ok(models)
+    } else {
+        list_models(service.into(), account.into()).await
+    }
+}
+
 pub async fn list_models(service: String, account: String) -> Result<ModelList, String> {
     let key = crate::live::provider_key(&service, &account)?;
     let client = CLIENT.as_ref().map_err(|_| {
@@ -569,6 +631,7 @@ fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, Stri
 }
 
 pub struct Reply {
+    pub plan: bool,
     pub text: Result<String, String>,
     pub charge: crate::pricing::Charge,
 }
@@ -614,6 +677,7 @@ impl OpenAiEvents {
                         )
                         .into());
                     }
+                    Some("error") if plan_limit(&event) => return Ok(Some(event)),
                     Some("error") => {
                         return Err(crate::i18n::tr(
                             "OpenAI stream error.",
@@ -737,9 +801,22 @@ pub async fn compose<F: Future<Output = Result<String, Failure>>>(
     }
 }
 
+fn plan_limit(value: &Value) -> bool {
+    const LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+    value["error"]["code"] == LIMIT || value["code"] == LIMIT
+}
+
+fn plan_body(body: &mut Value) {
+    body["stream"] = json!(true);
+    if body["input"].is_string() {
+        let text = body["input"].take();
+        body["input"] = json!([{"role":"user","content":text}]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn ask(
-    key: &str,
+    account: &Account<'_>,
     model: &str,
     mode: &str,
     prompt: &str,
@@ -756,6 +833,16 @@ pub async fn ask(
         "claude" => "Claude",
         _ => "OpenAI",
     };
+    let token = if service == "openai" {
+        crate::chatgpt::access(account.root, account.profile, false).await?
+    } else {
+        None
+    };
+    let plan = token.is_some();
+    let key = match token {
+        Some(token) => token,
+        None => crate::live::provider_key(service, account.profile)?,
+    };
     let key = key.trim();
     if key.is_empty() {
         return Err(localized_format!(
@@ -765,17 +852,25 @@ pub async fn ask(
         )
         .into());
     }
-    let body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
+    let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
     if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
         && let Some(result) = session
             .send(key, dir, lane, &body, turns, &on_delta)
             .await?
     {
+        if plan && plan_limit(&result) {
+            crate::chatgpt::pause(account.root, account.profile, key).await?;
+            return Err(crate::chatgpt::limit().into());
+        }
         return Ok(Reply {
+            plan,
             charge: crate::pricing::price(model, &result),
             text: response_text(service, &result, mode),
         });
+    }
+    if plan {
+        plan_body(&mut body);
     }
     let client = CLIENT.as_ref().map_err(|_| {
         localized_format!(
@@ -821,9 +916,23 @@ pub async fn ask(
     })?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        if matches!(status, 400 | 413 | 422)
-            && input_too_long(status, &response.text().await.unwrap_or_default())
-        {
+        let error = response.text().await.unwrap_or_default();
+        if plan {
+            let code = serde_json::from_str::<Value>(&error).unwrap_or_default();
+            if plan_limit(&code) {
+                crate::chatgpt::pause(account.root, account.profile, key).await?;
+                return Err(crate::chatgpt::limit().into());
+            }
+            if matches!(status, 401 | 403) {
+                return Err(crate::i18n::tr(
+                    "Check ChatGPT sign-in and plan permissions in Accounts.",
+                    "Sprawdź logowanie i uprawnienia planu ChatGPT w panelu Konta.",
+                )
+                .to_owned()
+                .into());
+            }
+        }
+        if matches!(status, 400 | 413 | 422) && input_too_long(status, &error) {
             return Err(Failure::TooLong);
         }
         return Err(match status {
@@ -866,7 +975,12 @@ pub async fn ask(
             )
         })?
     };
+    if plan && plan_limit(&result) {
+        crate::chatgpt::pause(account.root, account.profile, key).await?;
+        return Err(crate::chatgpt::limit().into());
+    }
     Ok(Reply {
+        plan,
         charge: crate::pricing::price(model, &result),
         text: response_text(service, &result, mode),
     })
@@ -875,6 +989,45 @@ pub async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_catalog_and_streamed_input() {
+        assert!(plan_limit(
+            &json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}})
+        ));
+        assert!(!plan_limit(
+            &json!({"error":{"code":"rate_limit_exceeded"}})
+        ));
+        let ids = plan_models(&json!({"models":[
+            {"slug":"gpt-6.1-sol","visibility":"list"},
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"gemini-other","visibility":"list"}
+        ]}))
+        .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids["gpt-6.1-sol"], "analysis");
+        for mode in ["memory", "hint", "digest", "final", "ask"] {
+            let mut body = request_body(
+                "gpt-6.1-sol",
+                mode,
+                "",
+                "history",
+                "words",
+                "question",
+                &Extra::default(),
+            )
+            .unwrap();
+            let input = body["input"].clone();
+            plan_body(&mut body);
+            assert_eq!(body["input"][0]["content"], input);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["store"], false);
+        }
+        let mut image = json!({"input":[{"role":"user","content":[{"type":"input_image"}]}]});
+        let original = image["input"].clone();
+        plan_body(&mut image);
+        assert_eq!(original, image["input"]);
+    }
 
     #[tokio::test]
     async fn whole_meeting_first_then_ordered_parts_on_size_errors_only() {

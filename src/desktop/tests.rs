@@ -1907,3 +1907,41 @@ fn commentary_recording_replay(cx: &mut TestAppContext) {
         invalid.len()
     );
 }
+
+#[gpui_kit::test]
+fn chatgpt_plan_covers_analysis_but_never_audio(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = true;
+            v.accounts = serde_json::json!({
+                "personal":["","",""],"whisper":true,
+                "chatgpt":{"personal":{"allowed":true,"plan":true}}
+            });
+            v.set("speech", "whisper", w, cx);
+            for field in super::settings::MODELS.into_iter().skip(1) {
+                v.set(field, "gpt-6.1-sol", w, cx)
+            }
+            assert_eq!(v.configured_services().collect::<Vec<_>>(), ["openai"]);
+            assert_eq!(v.needs(cx), None);
+            v.set("speech", "gpt-transcribe", w, cx);
+            assert!(v.needs(cx).unwrap().contains("OpenAI"));
+            v.set("speech", "whisper", w, cx);
+            v.accounts["chatgpt"]["personal"]["allowed"] = false.into();
+            assert!(v.needs(cx).is_some());
+            v.accounts["personal"][0] = "Windows".into();
+            assert!(v.needs(cx).is_some());
+            v.accounts["chatgpt"]["personal"]["plan"] = false.into();
+            assert_eq!(v.needs(cx), None);
+            v.click(A::Panel(Page::Keys), w, cx);
+        });
+        w.render_frame(cx);
+        w.click("ChatLogin(false)", cx);
+        assert!(entity.read(cx).ui.login_cancel.is_some());
+        w.render_frame(cx);
+        w.click("CancelLogin", cx);
+    });
+    f.settle(cx);
+    assert!(cx.update(|cx| f.entity.read(cx).idle()));
+}

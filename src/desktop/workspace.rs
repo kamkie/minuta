@@ -114,6 +114,7 @@ pub(super) struct Workspace {
     pub handle: Option<Split>,
     pub layout_revision: u64,
     pub key_profile: String,
+    pub login_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     pub picker: String,
     pub filter: String,
     pub menu: String,

@@ -108,6 +108,11 @@ pub(super) enum UiAction {
     Ignore(usize),
     Profile(String),
     KeyAccount(String),
+    ChatLogin(bool),
+    CancelLogin,
+    ChatLogout,
+    ChatPlan(bool),
+    ChatUsage,
     SaveKey(&'static str),
     RemoveKey(&'static str),
     Picker(&'static str),
@@ -1122,11 +1127,16 @@ impl Desktop {
         match page {
             Page::Audio => self.check_audio(Instant::now(), w, cx),
             Page::Keys => {
-                self.ui.key_profile = if self.prefs.account.is_empty() {
-                    "personal".into()
-                } else {
-                    self.prefs.account.clone()
-                };
+                if self.ui.login_cancel.is_none() {
+                    self.ui.key_profile = if self.prefs.account.is_empty() {
+                        "personal".into()
+                    } else {
+                        self.prefs.account.clone()
+                    };
+                }
+                let profile = &self.ui.key_profile;
+                self.accounts["chatgpt"][profile] =
+                    crate::chatgpt::status(&self.backend.root, profile);
                 self.clear_keys(w, cx);
             }
             Page::Models => self.ui.picker.clear(),

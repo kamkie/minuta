@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -25,7 +25,7 @@ const IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub struct Session {
-    sender: Arc<OnceLock<mpsc::UnboundedSender<Request>>>,
+    connection: Arc<Mutex<Option<Connection>>>,
     reset: Arc<AtomicBool>,
 }
 
@@ -59,7 +59,36 @@ struct Request {
     invalidate: bool,
 }
 
+struct Connection {
+    credential: [u8; 32],
+    sender: mpsc::UnboundedSender<Request>,
+}
+
 impl Session {
+    // Parent IDs and billing belong to the authenticated connection. A token refresh
+    // or a manual change of billing source must start with a fresh board snapshot.
+    fn channel(
+        &self,
+        key: &str,
+        connect: impl FnOnce() -> mpsc::UnboundedSender<Request>,
+    ) -> mpsc::UnboundedSender<Request> {
+        use sha2::{Digest, Sha256};
+        let credential: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let mut current = self.connection.lock().unwrap();
+        if let Some(active) = current.as_ref()
+            && active.credential == credential
+            && !active.sender.is_closed()
+        {
+            return active.sender.clone();
+        }
+        let sender = connect();
+        *current = Some(Connection {
+            credential,
+            sender: sender.clone(),
+        });
+        sender
+    }
+
     // A reply may finish on the wire and subsequently fail local validation.
     pub fn invalidate(&self) {
         self.reset.store(true, Ordering::Release);
@@ -74,7 +103,7 @@ impl Session {
         turns: &[Value],
         on_delta: &impl Fn(&str),
     ) -> Result<Option<Value>, String> {
-        let tx = self.sender.get_or_init(|| {
+        let tx = self.channel(key, || {
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(run(
                 rx,
@@ -226,6 +255,22 @@ impl Lanes {
         self.queued.remove(i)
     }
     fn event(&mut self, mut e: Value, dir: &Path) -> bool {
+        if super::plan_limit(&e) || super::plan_limit(&e["response"]) {
+            let error = if super::plan_limit(&e) {
+                e
+            } else {
+                e["response"].take()
+            };
+            for request in self
+                .active
+                .drain()
+                .map(|(_, r)| r)
+                .chain(self.queued.drain(..))
+            {
+                let _ = request.tx.send(Event::Done(error.clone()));
+            }
+            return false;
+        }
         let Some(id) = e["stream_id"].as_str() else {
             return e["type"] != "error";
         };
@@ -614,7 +659,7 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let session = Session::default();
-        session.sender.set(tx).unwrap();
+        session.channel("key", || tx);
         tokio::spawn(run(
             rx,
             dir.path().into(),
@@ -633,6 +678,37 @@ mod tests {
         assert_eq!(result, None);
         assert!(body.get("stream_id").is_none());
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn refresh_or_billing_change_drops_the_old_authenticated_channel() {
+        let session = Session::default();
+        let (first, mut rx) = mpsc::unbounded_channel();
+        session.channel("plan", || first);
+        session.channel("plan", || panic!("same credential should reuse the socket"));
+        assert!(!rx.is_closed());
+        let (next, _rx) = mpsc::unbounded_channel();
+        session.channel("api", || next);
+        assert!(rx.is_closed());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_limit_stops_pending_lanes_without_http_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lanes = Lanes::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lanes
+            .queued
+            .push_back(Request::new("ask", &json!({"input":"{}"}), &[], tx));
+        assert!(!lanes.event(
+            json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded"}}),
+            dir.path()
+        ));
+        let Event::Done(body) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(super::super::plan_limit(&body));
     }
 
     #[test]

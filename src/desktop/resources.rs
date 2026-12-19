@@ -120,8 +120,8 @@ pub(super) fn t(key: &str) -> &str {
         "Give concise, distinct suggestions I can say directly. Prioritize a reply, then gaps and useful follow-ups." => {
             "Zaproponuj różne, krótkie wypowiedzi. Najpierw daj konkretną odpowiedź, potem wskaż luki i zaproponuj, o co dopytać."
         }
-        "Analysis reads new turns before hints. Both models incur charges. On demand runs both manually." => {
-            "Analiza uwzględnia nowe wypowiedzi przed podpowiedziami. Oba modele są płatne. Tryb ręczny uruchamia oba na żądanie."
+        "Analysis reads new turns before hints. Both use your plan or API balance. On demand runs both manually." => {
+            "Analiza uwzględnia nowe wypowiedzi przed podpowiedziami. Oba modele korzystają z planu lub salda API. Tryb ręczny uruchamia oba na żądanie."
         }
         "Topics" => "Tematy",
         "Conversation analysis" => "Analiza rozmowy",
@@ -157,6 +157,31 @@ pub(super) fn t(key: &str) -> &str {
         "Prompts" => "Prompty",
         "Audio" => "Dźwięk",
         "Costs and response times" => "Koszty i czasy odpowiedzi",
+        "Accounts" => "Konta",
+        "Profile" => "Profil",
+        "ChatGPT and API keys" => "ChatGPT i klucze API",
+        "ChatGPT plan · Accounts" => "Plan ChatGPT · Konta",
+        "ChatGPT plan" => "Plan ChatGPT",
+        "OpenAI analysis" => "Analiza OpenAI",
+        "ChatGPT plan unavailable" => "Plan ChatGPT niedostępny",
+        "ChatGPT plan paused" => "Wstrzymano użycie planu ChatGPT",
+        "Using ChatGPT plan" => "Korzystasz z planu ChatGPT",
+        "Using paid API key" => "Korzystasz z płatnego klucza API",
+        "Sign in or add an API key below." => "Zaloguj się lub dodaj klucz API poniżej.",
+        "Continue with ChatGPT" => "Kontynuuj z ChatGPT",
+        "Use ChatGPT plan" => "Użyj planu ChatGPT",
+        "Switch to paid API key" => "Przełącz na płatny klucz API",
+        "Manage usage" => "Zarządzaj użyciem",
+        "Manage ChatGPT usage" => "Zarządzaj użyciem ChatGPT",
+        "Sign out" => "Wyloguj",
+        "Finish signing in in your browser." => "Dokończ logowanie w przeglądarce.",
+        "Cancel sign-in" => "Anuluj logowanie",
+        "Waiting for ChatGPT…" => "Czekam na ChatGPT…",
+        "Updating account…" => "Aktualizuję konto…",
+        "Use another ChatGPT account" => "Użyj innego konta ChatGPT",
+        "ChatGPT covers analysis only. Use local Whisper or a provider key for transcription. Switching to paid API use is manual." => {
+            "Plan ChatGPT obejmuje tylko analizę. Do transkrypcji użyj lokalnego Whisper lub klucza dostawcy. Na płatne API przełączasz się ręcznie."
+        }
         "API keys" => "Klucze API",
         "New meeting" => "Nowe spotkanie",
         "Test Teams" => "Sprawdź Teams",

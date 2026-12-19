@@ -93,7 +93,9 @@ impl Desktop {
         let mut d = column()
             .gap_2p5()
             .flex_shrink_0()
-            .child(self.account(true, cx));
+            .child(self.account(true, cx))
+            .child(self.chat_account(cx))
+            .child(heading(t("API keys"), cx.theme().colors.muted_foreground).mt_2());
         for (i, (key, label)) in PROVIDERS.iter().enumerate() {
             let status = self.accounts[&self.ui.key_profile][i]
                 .as_str()
@@ -214,26 +216,30 @@ impl Desktop {
                 kind == "analysis"
             };
             let cost = &self.prices["text"][id];
-            let subtitle = if let Some(rate) = self.prices["audio"][id]["rate"].as_f64() {
-                format!("{} · {rate} USD/min", brand(id))
-            } else if !cost.is_null() {
-                format!(
-                    "{} · {} / {} USD · 1M",
-                    brand(id),
-                    cost["input"],
-                    cost["output"]
-                )
-            } else {
-                format!(
-                    "{} · {}",
-                    brand(id),
-                    t(match kind {
-                        "speech" => "Transcript",
-                        "analysis" => "Analysis",
-                        _ => "Other",
-                    })
-                )
-            };
+            let subtitle =
+                if self.uses_plan() && kind == "analysis" && crate::notes::provider(id) == "openai"
+                {
+                    t("ChatGPT plan").into()
+                } else if let Some(rate) = self.prices["audio"][id]["rate"].as_f64() {
+                    format!("{} · {rate} USD/min", brand(id))
+                } else if !cost.is_null() {
+                    format!(
+                        "{} · {} / {} USD · 1M",
+                        brand(id),
+                        cost["input"],
+                        cost["output"]
+                    )
+                } else {
+                    format!(
+                        "{} · {}",
+                        brand(id),
+                        t(match kind {
+                            "speech" => "Transcript",
+                            "analysis" => "Analysis",
+                            _ => "Other",
+                        })
+                    )
+                };
             d = d.child(
                 self.control(
                     A::Choose(id.to_owned()),
@@ -254,7 +260,7 @@ impl Desktop {
             );
         }
         if self.prefs.account.is_empty() {
-            d = d.child(self.small(t("Choose an API account.")));
+            d = d.child(self.small(t("Choose an account")));
         } else if !browse && raw.trim().eq_ignore_ascii_case("whisper") {
             d = d.child(self.small(t("Whisper is for transcription only.")));
         } else if !browse
@@ -274,7 +280,7 @@ impl Desktop {
             })));
         }
         if !self.prefs.account.is_empty() && self.configured_services().next().is_none() {
-            d = d.child(self.button(A::Panel(Page::Keys), t("Set API key"), cx));
+            d = d.child(self.button(A::Panel(Page::Keys), t("Accounts"), cx));
         }
 
         d
@@ -308,8 +314,17 @@ impl Desktop {
         let mut d = column()
             .gap_2()
             .flex_shrink_0()
-            .child(t("API account"))
+            .child(t("Profile"))
             .child(self.account(false, cx))
+            .child(self.button(
+                A::Panel(Page::Keys),
+                if self.uses_plan() {
+                    t("ChatGPT plan · Accounts")
+                } else {
+                    t("ChatGPT and API keys")
+                },
+                cx,
+            ))
             .child(t("Transcript"))
             .child(self.menu(A::Speech, &speech, options, cx));
         if speech != "whisper" {
@@ -323,7 +338,9 @@ impl Desktop {
             } else {
                 labels.push(t("unpriced").into());
             }
-            if self.models.keys().any(|id| brand(id) == brand(&speech)) {
+            if !(self.uses_plan() && brand(&speech) == "OpenAI")
+                && self.models.keys().any(|id| brand(id) == brand(&speech))
+            {
                 labels.push(
                     t(if self.models.get(&speech) == Some(&"speech") {
                         "Listed by provider"
@@ -408,7 +425,14 @@ impl Desktop {
                 let label = if value.is_empty() {
                     t("Choose a model").to_owned()
                 } else {
-                    format!("{} · {value}", brand(&value))
+                    format!(
+                        "{} · {value}",
+                        if self.uses_plan() && brand(&value) == "OpenAI" {
+                            t("ChatGPT plan")
+                        } else {
+                            brand(&value)
+                        }
+                    )
                 };
                 d = d
                     .child(
@@ -419,17 +443,14 @@ impl Desktop {
                     )
                     .child(self.button(A::Picker(id), label, cx).dropdown_caret(true));
                 if id == "memory_model" {
-                    d=d.child(self.small(t("Analysis reads new turns before hints. Both models incur charges. On demand runs both manually.")));
+                    d=d.child(self.small(t("Analysis reads new turns before hints. Both use your plan or API balance. On demand runs both manually.")));
                 }
             }
         }
         if let Some(reason) = self.needs(cx) {
             d = d.child(self.small(reason));
         }
-        d.child(
-            self.button(A::Panel(Page::Keys), t("Set up API keys"), cx)
-                .primary(),
-        )
+        d
     }
     pub(super) fn terms(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;

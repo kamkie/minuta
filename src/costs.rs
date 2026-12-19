@@ -44,6 +44,8 @@ pub struct Task {
     mode: String,
     model: String,
     calls: u64,
+    #[serde(default)]
+    plan_calls: u64,
     input: u64,
     cached: u64,
     output: u64,
@@ -143,7 +145,11 @@ impl Report {
         self.repair_usd
             .unwrap_or(self.repair_ms as f64 / 60000.0 * crate::catalog::ORIGINAL_REPAIR)
     }
+    #[cfg(test)]
     pub fn add(&mut self, mode: &str, model: &str, charge: Charge) {
+        self.record(mode, model, charge, false)
+    }
+    pub fn record(&mut self, mode: &str, model: &str, charge: Charge, plan: bool) {
         let index = self
             .tasks
             .iter()
@@ -162,7 +168,9 @@ impl Report {
         task.cached += charge.cached;
         task.output += charge.output;
         task.reasoning += charge.reasoning;
-        if let Some(price) = charge.usd {
+        if plan {
+            task.plan_calls += 1;
+        } else if let Some(price) = charge.usd {
             task.usd += price;
             self.llm_usd += price;
         } else {
@@ -286,6 +294,23 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_usage_preserves_tokens_without_api_charges() {
+        let mut report = Report::default();
+        let usage = Charge {
+            input: 40,
+            output: 25,
+            cached: 5,
+            reasoning: 2,
+            usd: Some(0.05),
+        };
+        report.record("ask", "model", usage.clone(), true);
+        assert_eq!(report.llm_usd, 0.);
+        report.add("ask", "model", usage);
+        assert_eq!(report.llm_usd, 0.05);
+        assert_eq!(report.tasks[0].plan_calls, 1);
+        assert_eq!(report.tasks[0].input, 80);
+    }
     use super::*;
     #[test]
     fn missing_history_uses_the_export_language_even_after_resume() {

@@ -4,6 +4,7 @@
 mod i18n;
 mod audio;
 mod catalog;
+mod chatgpt;
 mod costs;
 mod credentials;
 mod diagnostics;
@@ -270,7 +271,10 @@ struct Session {
 
 fn accounts(app: &App) -> serde_json::Value {
     let start = Instant::now();
-    let result = account_status();
+    let mut result = account_status();
+    for account in ["personal", "work"] {
+        result["chatgpt"][account] = chatgpt::status(&app.root, account);
+    }
     diagnostics::timing(&app.root, "accounts", start, None);
     result
 }
@@ -785,7 +789,10 @@ async fn assist(
         store::read(&dir)?;
         costs::Report::load_for_update(&dir)?;
     }
-    let key = live::provider_key(notes::provider(&request.model), &request.account)?;
+    let key = notes::Account {
+        root: &app.root,
+        profile: &request.account,
+    };
     if request.mode == "final" {
         let doc = store::document(&dir)?;
         if doc.transcript.trim().is_empty() {
@@ -821,7 +828,7 @@ async fn assist(
                 )
                 .await?;
                 update_bill(app, dir, id, |report| {
-                    report.add("final", model.trim(), reply.charge);
+                    report.record("final", model.trim(), reply.charge, reply.plan);
                     Ok(())
                 })?;
                 Ok(reply.text?)
@@ -921,7 +928,7 @@ async fn assist(
     };
     let mode = if after { "followup" } else { &request.mode };
     update_bill(app, &dir, &id, |report| {
-        report.add(mode, request.model.trim(), reply.charge);
+        report.record(mode, request.model.trim(), reply.charge, reply.plan);
         Ok(())
     })?;
     save_answer?;
