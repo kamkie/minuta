@@ -11,6 +11,34 @@ fn price(v: &Value) -> String {
         .as_f64()
         .map_or_else(|| t("unpriced").into(), |x| format!("{x:.5} USD"))
 }
+// A cache hit is a reused input token. Sum the counts before dividing so
+// small calls, models and short meetings do not get disproportionate weight.
+pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
+    if !matches!(mode, "hint" | "memory") {
+        return None;
+    }
+    let (mut input, mut cached) = (0_u128, 0_u128);
+    for task in tasks.iter().filter(|task| task["mode"] == mode) {
+        let (Some(tokens), Some(hits)) = (task["input"].as_u64(), task["cached"].as_u64()) else {
+            continue;
+        };
+        if hits <= tokens {
+            input += u128::from(tokens);
+            cached += u128::from(hits);
+        }
+    }
+    (input > 0).then(|| format!("{:.1}%", 100. * cached as f64 / input as f64))
+}
+
+fn task_price(task: &Value) -> String {
+    let price = price(task);
+    let mode = task["mode"].as_str().unwrap_or_default();
+    match cache_rate(std::slice::from_ref(task), mode) {
+        Some(rate) => format!("{price} · {rate} {}", t("cached")),
+        None => price,
+    }
+}
+
 fn tokens(task: &Value) -> String {
     let mut line = format!(
         "{}{}{}{}{}{}",
@@ -133,7 +161,7 @@ impl Desktop {
             }
             for task in data["tasks"].as_array().into_iter().flatten() {
                 let label = t(match task["mode"].as_str().unwrap_or_default() {
-                    "memory" => "Conversation analysis",
+                    "memory" => "Topics",
                     "hint" => "Hints",
                     "summary" => "Live notes",
                     "final" | "digest" => "Final note",
@@ -144,9 +172,11 @@ impl Desktop {
                 d = d
                     .child(
                         row()
+                            .flex_wrap()
+                            .gap_1p5()
                             .justify_between()
                             .child(format!("{label} × {}", count(&task["calls"])))
-                            .child(price(task)),
+                            .child(task_price(task)),
                     )
                     .child(self.small(task["model"].as_str().unwrap_or_default().to_owned()));
                 let plan = count(&task["plan_calls"]);
@@ -262,6 +292,50 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_rates_weight_tokens_across_meetings_and_models() {
+        use super::super::meeting::values;
+        use serde_json::json;
+        let a = json!({"costs":{"audio_usd":0.2,"repair_ms":1000,"tasks":[
+            {"mode":"hint","model":"a","input":100,"cached":90,"usd":0.01},
+            {"mode":"memory","model":"a","input":3,"cached":1,"usd":0.02},
+            {"mode":"final","input":10000,"cached":10000,"usd":0.04}
+        ]}});
+        let b = json!({"costs":{"audio_usd":0.1,"tasks":[
+            {"mode":"hint","model":"b","input":900,"cached":0,"missing":1,"calls":1},
+            {"mode":"memory","model":"b","input":7,"cached":6},
+            {"mode":"ask","input":50,"cached":50}
+        ]}});
+        let tasks = &a["costs"]["tasks"];
+        assert_eq!(super::task_price(&tasks[0]), "0.01000 USD · 90.0% cached");
+        assert_eq!(super::task_price(&tasks[1]), "0.02000 USD · 33.3% cached");
+        assert_eq!(super::task_price(&tasks[2]), "0.04000 USD");
+        assert_eq!(
+            super::task_price(&b["costs"]["tasks"][0]),
+            "unpriced · 0.0% cached"
+        );
+        let (cost, ms, _) = super::aggregate(&[&a, &b]);
+        let rows = values(&cost, ms);
+        assert!(rows.contains(&("Hint cache", "9.0%".into())));
+        assert!(rows.contains(&("Topic cache", "70.0%".into())));
+        assert_eq!(rows.iter().filter(|(_, s)| s.ends_with('%')).count(), 2);
+    }
+
+    #[test]
+    fn cache_rates_require_valid_usage_and_a_supported_task() {
+        use serde_json::json;
+        for task in [
+            json!({"mode":"hint","input":0,"cached":0}),
+            json!({"mode":"memory","input":100}),
+            json!({"mode":"memory","input":10,"cached":11}),
+            json!({"mode":"repair","input":100,"cached":10}),
+            json!({"mode":"digest","input":100,"cached":10}),
+            json!({"mode":"followup","input":100,"cached":10}),
+        ] {
+            assert_eq!(super::task_price(&task), super::price(&task));
+        }
+    }
+
     #[test]
     fn live_rate_and_saved_totals_use_separate_model_charges() {
         use super::super::meeting::values;

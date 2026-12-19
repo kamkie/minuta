@@ -250,6 +250,13 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
             },
         ),
     ]);
+    if let Some(tasks) = cost["tasks"].as_array() {
+        for (mode, label) in [("hint", t("Hint cache")), ("memory", t("Topic cache"))] {
+            if let Some(rate) = super::billing::cache_rate(tasks, mode) {
+                rows.push((label, rate));
+            }
+        }
+    }
     rows
 }
 
