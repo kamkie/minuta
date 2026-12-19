@@ -71,7 +71,7 @@ impl Turn {
     }
 }
 
-fn wav(pcm: &[i16]) -> hound::Result<Vec<u8>> {
+pub(crate) fn wav(pcm: &[i16]) -> hound::Result<Vec<u8>> {
     let mut buffer = Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(
         &mut buffer,

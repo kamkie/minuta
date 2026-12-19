@@ -300,18 +300,62 @@ impl Desktop {
     pub(super) fn audio(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let routes = self.audio_routes();
-        let mut panel = column().gap_3().flex_shrink_0().child(
-            column()
-                .gap_1()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t("Device priority")),
+        use crate::audio::EchoMode;
+        let mut modes = row().gap_1().flex_wrap();
+        for (mode, label) in [
+            (EchoMode::Classic, t("Classic")),
+            (EchoMode::Subtract, t("Subtraction")),
+            (EchoMode::Aec3, "AEC3"),
+            (EchoMode::Nlms, "NLMS"),
+        ] {
+            modes = modes.child(
+                self.control(
+                    A::Echo(mode),
+                    label,
+                    self.prefs.echo == mode,
+                    self.busy.is_none(),
+                    cx,
                 )
-                .child(self.small(t(
-                    "Drag to reorder. Minuta uses the first available device in each list.",
-                ))),
-        );
+                .label(label),
+            );
+        }
+        let mut panel = column()
+            .gap_3()
+            .flex_shrink_0()
+            .child(
+                column()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Echo cancellation")),
+                    )
+                    .child(modes)
+                    .child(
+                        self.small(if self.recording && routes.iter().any(Option::is_none) {
+                            t("Echo cancellation needs both microphone and computer audio.")
+                        } else if self.recording
+                            && self.prefs.echo == EchoMode::Aec3
+                            && self.meter["echo_fallback"] == true
+                        {
+                            t("AEC3 is unavailable. Classic is active.")
+                        } else {
+                            t("Switch during live transcription. Saved audio stays unchanged.")
+                        }),
+                    ),
+            )
+            .child(
+                column()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Device priority")),
+                    )
+                    .child(self.small(t(
+                        "Drag to reorder. Minuta uses the first available device in each list.",
+                    ))),
+            );
         for (i, p) in self.prefs.audio.iter().enumerate() {
             let title = if i == 0 {
                 t("Microphones · Me")

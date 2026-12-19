@@ -30,6 +30,7 @@ pub(super) enum UiAction {
     Stop,
     MoveDevice(usize, String, String),
     AudioEnabled(usize),
+    Echo(crate::audio::EchoMode),
     WindowsAudio(usize),
     ForgetDevice(usize, String),
     Speech(String),
@@ -628,6 +629,7 @@ impl Desktop {
             return Err(reason);
         }
         self.persist(cx)?;
+        *self.backend.echo.lock().unwrap() = self.prefs.echo;
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
         if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
@@ -1238,6 +1240,11 @@ impl Desktop {
                 self.log(if self.paused { "pause" } else { "continue" });
             }
             A::Stop => self.stop(w, cx),
+            A::Echo(mode) if self.busy.is_none() => {
+                self.prefs.echo = mode;
+                *self.backend.echo.lock().unwrap() = mode;
+                self.persist(cx)?;
+            }
             A::MoveDevice(..) | A::AudioEnabled(_) | A::WindowsAudio(_) | A::ForgetDevice(..)
                 if self.busy.is_none() =>
             {

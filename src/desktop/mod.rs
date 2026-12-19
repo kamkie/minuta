@@ -73,6 +73,7 @@ struct Preferences {
     #[serde(rename = "ids", skip_serializing_if = "Vec::is_empty")]
     legacy_ids: Vec<String>,
     audio: devices::Priorities,
+    echo: crate::audio::EchoMode,
     fields: BTreeMap<String, String>,
     glossary: BTreeMap<String, String>,
     automatic: bool,
@@ -103,6 +104,7 @@ impl Default for Preferences {
             account: String::new(),
             legacy_ids: vec![],
             audio: Default::default(),
+            echo: Default::default(),
             fields: BTreeMap::new(),
             glossary: BTreeMap::new(),
             automatic: true,
@@ -305,6 +307,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
         launched,
         probe: Default::default(),
         recording: Default::default(),
+        echo: Default::default(),
         processing: Default::default(),
         billing: Default::default(),
         question: Default::default(),

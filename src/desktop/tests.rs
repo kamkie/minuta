@@ -234,6 +234,23 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     f.run(cx, |entity, w, cx| {
         w.within("toolbar").click("toolbar/Panel(Audio)", cx);
         assert!(entity.read(cx).ui.visible(Page::Audio));
+        entity.update(cx, |v, _| v.recording = true);
+        for mode in [
+            crate::audio::EchoMode::Subtract,
+            crate::audio::EchoMode::Aec3,
+            crate::audio::EchoMode::Nlms,
+            crate::audio::EchoMode::Classic,
+        ] {
+            w.click(format!("Echo({mode:?})"), cx);
+            assert_eq!(*entity.read(cx).backend.echo.lock().unwrap(), mode);
+            assert_eq!(
+                Preferences::load(&entity.read(cx).backend.root)
+                    .unwrap()
+                    .echo,
+                mode
+            );
+        }
+        entity.update(cx, |v, _| v.recording = false);
         w.within("toolbar").click("toolbar/Panel(Audio)", cx);
         assert!(!entity.read(cx).ui.docked());
         w.within("rail").click("rail/Panel(Language)", cx);

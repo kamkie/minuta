@@ -39,6 +39,18 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Echo cancellation" => "Eliminacja echa",
+        "Classic" => "Klasyczna",
+        "Subtraction" => "Odejmowanie",
+        "Echo cancellation needs both microphone and computer audio." => {
+            "Eliminacja echa wymaga mikrofonu i dźwięku komputera."
+        }
+        "AEC3 is unavailable. Classic is active." => {
+            "AEC3 jest niedostępne. Działa tryb klasyczny."
+        }
+        "Switch during live transcription. Saved audio stays unchanged." => {
+            "Możesz zmieniać tryb w trakcie transkrypcji. Nagranie pozostaje bez zmian."
+        }
         "Device priority" => "Priorytety urządzeń",
         "Drag to reorder. Minuta uses the first available device in each list." => {
             "Przeciągnij, aby zmienić kolejność. Minuta używa pierwszego dostępnego urządzenia z każdej listy."

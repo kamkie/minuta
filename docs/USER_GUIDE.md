@@ -72,7 +72,14 @@ Open **Audio** and drag a device higher in its list or use the arrows. Minuta sa
 
 Minuta checks for changes every two seconds during setup and recording. A missing device keeps its rank and appears as **Offline**. Use × to forget it. Recording can start with one working channel. If all devices disconnect during a meeting, Minuta keeps the recording clock running and resumes capture when audio returns. Gaps during a switch can contain silence.
 
-Minuta compares microphone audio with recent playback before transcription. It also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo recording keeps both original channels. Headphones can help when room reflections still reach the microphone.
+In **Audio → Echo cancellation**, switch modes during a meeting. Minuta remembers your choice. Filtering uses computer audio as a reference and affects the microphone sent to live transcription. The stereo recording keeps both original channels.
+
+- **Classic** (default) turns down or mutes short microphone segments that match playback.
+- **Subtraction** estimates the delay and volume of a single playback copy and subtracts it. Try it when quiet interruptions disappear.
+- **AEC3** uses a Rust port of WebRTC's adaptive echo canceller. Try it for reflections. Allow a few seconds for the filter to adjust after switching modes or devices. Minuta falls back to Classic if the processor returns an error.
+- **NLMS** learns several delayed copies of playback with a 32 ms adaptive filter. It needs a consistent echo to start learning. It pauses learning when it loses the match and keeps applying the learned filter where it reduces microphone energy.
+
+Minuta also hides a duplicate microphone draft while the same phrase is visible on the computer channel.
 
 > [!IMPORTANT]
 > System audio includes every application playing through the active output. Check your devices and let participants know before you start recording.
