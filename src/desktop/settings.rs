@@ -163,6 +163,10 @@ fn quick_model<'a>(ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
 impl Desktop {
     pub(super) fn configured_services(&self) -> impl Iterator<Item = &'static str> + '_ {
         PROVIDERS.iter().enumerate().filter_map(|(i, (key, _))| {
+            if *key == "openai" && self.uses_plan() {
+                return (self.accounts["chatgpt"][&self.prefs.account]["allowed"] == true)
+                    .then_some(*key);
+            }
             self.accounts[&self.prefs.account][i]
                 .as_str()
                 .is_some_and(|v| !v.is_empty())
@@ -171,19 +175,29 @@ impl Desktop {
     }
 
     fn recommended(&self, source: &str) -> Option<&str> {
-        quick_model(
-            self.models
-                .iter()
-                .filter(|(id, kind)| **kind == "analysis" && crate::notes::provider(id) == source)
-                .map(|(id, _)| id.as_str()),
-        )
+        let mut ids = self
+            .models
+            .iter()
+            .filter(|(id, kind)| **kind == "analysis" && crate::notes::provider(id) == source)
+            .map(|(id, _)| id.as_str());
+        quick_model(ids.clone()).or_else(|| {
+            if source == "openai" && self.uses_plan() {
+                ids.next()
+            } else {
+                None
+            }
+        })
     }
 
     pub(super) fn suggest_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.recording || !self.prefs.analysis || self.prefs.account.is_empty() {
             return;
         }
-        let preferred = crate::notes::provider(&self.get("speech", cx));
+        let preferred = if self.uses_plan() {
+            "openai"
+        } else {
+            crate::notes::provider(&self.get("speech", cx))
+        };
         let source = self
             .configured_services()
             .min_by_key(|key| *key != preferred);
@@ -246,7 +260,7 @@ impl Desktop {
             return Some(t("Whisper files missing. Run whisper.ps1.").into());
         }
         if p.account.is_empty() && (p.analysis || speech != "whisper") {
-            return Some(t("Choose an API account.").into());
+            return Some(t("Choose an account").into());
         }
         let mut missing = Vec::new();
         for field in MODELS {
@@ -256,6 +270,12 @@ impl Desktop {
             let model = self.get(field, cx);
             if model.is_empty() {
                 return Some(t("Choose analysis models.").into());
+            }
+            if field != "speech" && crate::notes::provider(&model) == "openai" && self.uses_plan() {
+                if self.accounts["chatgpt"][&p.account]["allowed"] != true {
+                    return Some(t("ChatGPT plan unavailable").into());
+                }
+                continue;
             }
             if model == "whisper" {
                 continue;
@@ -323,7 +343,14 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_else(|| match key {
                     "languages" => "pl, en".into(),
-                    "speech" if local => "whisper".into(),
+                    "speech"
+                        if local
+                            || (self.uses_plan()
+                                && self.accounts["whisper"] == true
+                                && self.accounts[account][0] == "") =>
+                    {
+                        "whisper".into()
+                    }
                     "speech"
                         if self.accounts[account][0] == ""
                             && self.accounts[account][1]
@@ -398,6 +425,12 @@ impl Desktop {
                 if speech_only && key == "claude" {
                     return None;
                 }
+                if key == "openai"
+                    && self.uses_plan()
+                    && self.accounts["chatgpt"][&profile]["allowed"] == true
+                {
+                    return Some(key);
+                }
                 self.accounts[&profile][i]
                     .as_str()
                     .filter(|v| !v.is_empty())
@@ -408,6 +441,7 @@ impl Desktop {
             return;
         }
         self.ui.loading = Some(profile.clone());
+        let chat = self.accounts["chatgpt"][&profile].clone();
         let force = !self.ui.picker.is_empty();
         if !self.recording {
             self.task(
@@ -425,12 +459,12 @@ impl Desktop {
         self.task(
             w,
             cx,
-            |_| async move {
+            |b| async move {
                 let mut errors = vec![];
                 let mut results = BTreeMap::new();
                 let mut refreshed = vec![];
                 for name in enabled {
-                    match crate::notes::list_models(name.to_string(), profile.clone()).await {
+                    match crate::notes::catalog(&b.root, name, &profile).await {
                         Ok(data) => {
                             refreshed.push(name);
                             results.extend(data);
@@ -438,14 +472,18 @@ impl Desktop {
                         Err(e) => errors.push(format!("{name} · {e}")),
                     }
                 }
-                Ok((profile, results, errors, refreshed))
+                Ok((profile, results, errors, refreshed, chat))
             },
             |v, r, w, cx| {
                 v.ui.loading = None;
-                if let Ok((profile, results, errors, refreshed)) = r {
-                    if v.prefs.account != profile {
+                if let Ok((profile, results, errors, refreshed, chat)) = r {
+                    if v.prefs.account != profile || v.accounts["chatgpt"][&profile] != chat {
                         v.fetch_models(w, cx);
                         return;
+                    }
+                    if !errors.is_empty() && v.uses_plan() {
+                        v.accounts["chatgpt"][&profile] =
+                            crate::chatgpt::status(&v.backend.root, &profile);
                     }
                     v.models
                         .retain(|id, _| !refreshed.contains(&crate::notes::provider(id)));
@@ -475,8 +513,17 @@ impl Desktop {
     ) -> Result<()> {
         let idle = self.idle();
         match action {
+            A::ChatUsage => cx.open_url(crate::chatgpt::USAGE),
+            A::CancelLogin => {
+                if let Some(cancel) = self.ui.login_cancel.take() {
+                    let _ = cancel.send(());
+                }
+            }
+            A::ChatLogin(_) | A::ChatLogout if idle => self.chat_action(action, w, cx)?,
+            A::ChatPlan(_) if !self.working() => self.chat_action(action, w, cx)?,
             A::Profile(arg) if idle => self.set_profile(&arg, w, cx)?,
             A::KeyAccount(arg) if idle => {
+                self.accounts["chatgpt"][&arg] = crate::chatgpt::status(&self.backend.root, &arg);
                 self.ui.key_profile = arg;
                 self.clear_keys(w, cx);
             }

@@ -3,6 +3,7 @@ mod actions;
 mod assistant;
 mod billing;
 mod board;
+mod chat_account;
 mod conversation;
 mod devices;
 mod documents;
@@ -638,11 +639,12 @@ impl Desktop {
                         let configured = ["personal", "work"]
                             .into_iter()
                             .filter(|key| {
-                                v.accounts[*key].as_array().is_some_and(|values| {
-                                    values
-                                        .iter()
-                                        .any(|x| x.as_str().is_some_and(|v| !v.is_empty()))
-                                })
+                                v.accounts["chatgpt"][*key]["allowed"] == true
+                                    || v.accounts[*key].as_array().is_some_and(|values| {
+                                        values
+                                            .iter()
+                                            .any(|x| x.as_str().is_some_and(|v| !v.is_empty()))
+                                    })
                             })
                             .collect::<Vec<_>>();
                         if !cfg!(test)

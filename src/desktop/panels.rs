@@ -9,7 +9,7 @@ pub(super) fn name(p: Page) -> &'static str {
         Page::Audio => "Audio",
         Page::Prompts => "Prompts",
         Page::Costs => "Costs and response times",
-        Page::Keys => "API keys",
+        Page::Keys => "Accounts",
         Page::Language => "Languages and vocabulary",
         Page::History => "Hint history",
         Page::Speaker => "Who said this?",

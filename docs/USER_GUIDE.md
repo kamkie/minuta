@@ -12,7 +12,17 @@ The instructions below use English button names. To change the interface, select
 
 ### Accounts and models
 
-In **Models and account**, choose a personal or work profile. Under **API keys**, save a key for each cloud provider you intend to use. Windows Credential Manager stores it under `Minuta/<provider>/<profile>`. Saved keys take precedence over environment variables.
+In **Models and account**, choose a personal or work profile. Open **Accounts** from the key icon. Each profile has its own ChatGPT sign-in and API keys.
+
+1. Select **Continue with ChatGPT** and authorize plan usage in the browser. Return to Minuta and check for **Using ChatGPT plan** and your email.
+2. Choose **Whisper** for local transcription or add a provider key for cloud transcription. ChatGPT plan usage covers OpenAI meeting analysis, including image questions on compatible models. Cloud audio and transcript repair still need a provider key.
+3. In **Models and account**, select analysis models available to the signed-in account. Minuta preserves existing selections. Change any saved model that your plan cannot use.
+
+Plan requests use the allowance or credits you have enabled in [ChatGPT usage settings](https://chatgpt.com/settings/usage). **Manage usage** opens those settings. When ChatGPT reports a plan limit, Minuta pauses plan requests. Select **Use ChatGPT plan** after the limit resets. To use an OpenAI API key instead, save it and select **Switch to paid API key**. This changes future OpenAI analysis requests for the profile. Minuta never retries a failed plan request against your key automatically.
+
+**Sign out** removes local session tokens. Minuta keeps the registration for the next sign-in. Select **Use another ChatGPT account** after signing out to replace it. Windows protects ChatGPT sessions for the current Windows user alongside the app settings, outside the meetings folder.
+
+Under **API keys**, save keys for any providers you want to use directly. Windows Credential Manager stores each key under `Minuta/<provider>/<profile>`. Saved keys take precedence over environment variables.
 
 | Feature | Options |
 | --- | --- |
@@ -20,7 +30,7 @@ In **Models and account**, choose a personal or work profile. Under **API keys**
 | Transcribe completed phrases | OpenAI `gpt-transcribe` or local Whisper |
 | Conversation analysis, hints, questions, live notes, final summary | OpenAI, Gemini, or Claude |
 
-Each profile remembers its transcription model and five analysis models. You can change the analysis models during a call. The transcript menu keeps the recommended options above, local Whisper and your saved choice handy. Select **Browse all provider models** to find additional transcription models. Search by name, filter by provider or choose **All uses** to see everything returned by the providers. Rows for other uses are informational. Select analysis models in their own fields, where the current selection and quick suggestions appear first.
+Each profile remembers its transcription model and four analysis models. You can change the analysis models during a call. The transcript menu keeps the recommended options above, local Whisper and your saved choice handy. Select **Browse all provider models** to find additional transcription models. Search by name, filter by provider or choose **All uses** to see everything returned by the providers. Rows for other uses are informational. Select analysis models in their own fields, where the current selection and quick suggestions appear first.
 
 Minuta loads cached lists immediately, checks for changes hourly outside recordings and fetches fresh lists after key changes. With analysis off, automatic checks cover cloud transcription providers only when cloud transcription is selected. If a refresh fails, the previous list stays available. You can enter a custom analysis model ID. IDs starting with `gemini-` or `claude-` select those providers. Other IDs select OpenAI. A listed model may still require access.
 
@@ -120,7 +130,7 @@ When computer audio continues under several microphone turns, Minuta gives your 
 
 The hints header shows when Minuta is listening, processing, waiting, retrying or paused. With metrics enabled, a countdown appears for pending work and changes to a status when the interval expires. Each visible hint keeps its own lifetime.
 
-The **Conversation analysis** model updates topics and highlights together. With automatic analysis running, edits to **My notes** are sent as personal context after a short pause. Hints and questions can use the current text immediately. OpenAI uses one Responses WebSocket with storage disabled. Hints and questions branch from the latest completed analysis. If the connection drops, Minuta can rebuild context from recent turns, notes and the board. Gemini, Claude and the OpenAI fallback use HTTP.
+The **Conversation analysis** model updates topics and highlights together. With automatic analysis running, edits to **My notes** are sent as personal context after a short pause. Hints and questions can use the current text immediately. OpenAI uses one Responses WebSocket with storage disabled. Hints and questions branch from the latest completed analysis. If the connection drops, Minuta can rebuild context from recent turns, notes and the board. A new ChatGPT access token or a switch between plan and API billing starts a fresh connection. Gemini, Claude and the OpenAI transport fallback use HTTP. OpenAI keeps the selected billing method when it falls back to HTTP.
 
 With analysis off, you can still write notes and track topics manually.
 
@@ -184,7 +194,7 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |
 
-**Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history.
+**Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history. ChatGPT plan calls count toward token and request totals and are excluded from estimated API charges. Check ChatGPT for actual plan and credit usage.
 
 For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_setup` and `startup_ready` times both start when Minuta enters its main function. They mark native setup and the point when the interface unlocks. Account checks and audio device detection run in parallel. The meeting list loads in the background. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
 

@@ -1354,6 +1354,11 @@ impl Desktop {
                     }
                     reply
                 });
+                if reply.is_err() && v.uses_plan() {
+                    let profile = &v.prefs.account;
+                    v.accounts["chatgpt"][profile] =
+                        crate::chatgpt::status(&v.backend.root, profile);
+                }
                 if current && let Err(e) = &reply {
                     v.message = e.clone();
                 }
@@ -1762,7 +1767,11 @@ mod tests {
             context: json!({"phase":"listening"}),
             ..Default::default()
         };
-        let key = crate::live::provider_key("openai", "personal").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let key = crate::notes::Account {
+            root: &temp.path().join("Spotkania"),
+            profile: "personal",
+        };
         let reply = crate::notes::ask(
             &key,
             "gpt-6.1-terra",

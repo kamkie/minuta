@@ -285,7 +285,7 @@ impl Desktop {
             )
             .child(list.overflow_y_scrollbar());
         for (id, glyph, label) in [
-            (A::Panel(Page::Keys), Glyph::KeyRound, t("API keys")),
+            (A::Panel(Page::Keys), Glyph::KeyRound, t("Accounts")),
             (A::Panel(Page::Costs), Glyph::ChartColumn, t("API costs")),
             (A::All, Glyph::Folder, t("Meetings folder")),
             (A::Modal(Page::Update), Glyph::Download, t("Updates")),
@@ -340,7 +340,7 @@ impl Desktop {
             (Glyph::SquareTerminal, Page::Prompts, "Prompts"),
             (Glyph::Mic, Page::Audio, "Audio"),
             (Glyph::ChartColumn, Page::Costs, "Costs and response times"),
-            (Glyph::KeyRound, Page::Keys, "API keys"),
+            (Glyph::KeyRound, Page::Keys, "Accounts"),
         ] {
             let key = match page {
                 Page::Hints => A::HideHints,
@@ -842,11 +842,17 @@ impl Desktop {
                 super::settings::brand(&config.model)
             )
         };
+        let mut paid_api = !local;
         if self.prefs.analysis {
             let mut providers = Vec::new();
             for key in settings::MODELS.into_iter().skip(1) {
                 let model = self.get(key, cx);
-                let name = super::settings::brand(&model);
+                let name = if self.uses_plan() && super::settings::brand(&model) == "OpenAI" {
+                    t("ChatGPT plan")
+                } else {
+                    paid_api |= !model.is_empty();
+                    super::settings::brand(&model)
+                };
                 if !model.is_empty() && !providers.contains(&name) {
                     providers.push(name);
                 }
@@ -862,7 +868,7 @@ impl Desktop {
                 notice.push_str(t("Full notes also include your own notes, vocabulary and selected questions or answers. "));
             }
         }
-        if !local || self.prefs.analysis {
+        if paid_api {
             notice.push_str(t("API usage incurs charges. "));
         }
         notice.push_str(t("Let participants know you are recording."));
@@ -922,7 +928,9 @@ impl Desktop {
             )
             .child(self.small(notice).mt_2p5());
         if let Some(reason) = self.needs(cx) {
-            let key = if reason.starts_with(t("Missing API key")) {
+            let key = if reason.starts_with(t("Missing API key"))
+                || reason == t("ChatGPT plan unavailable")
+            {
                 A::Panel(Page::Keys)
             } else {
                 A::Settings
