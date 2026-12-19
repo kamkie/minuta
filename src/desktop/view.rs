@@ -627,6 +627,8 @@ impl Desktop {
                 t("Ready to record")
             } else if self.paused {
                 t("Paused")
+            } else if self.waiting_for_mic() {
+                t("Waiting for mic")
             } else {
                 t("Recording")
             }

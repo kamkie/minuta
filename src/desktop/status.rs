@@ -7,6 +7,14 @@ use super::{
 use gpui_kit::component::spinner::Spinner;
 
 impl Desktop {
+    pub(super) fn waiting_for_mic(&self) -> bool {
+        self.recording
+            && !self.paused
+            && self.busy.is_none()
+            && self.devices.active[0].is_some()
+            && self.meter["mic_signal"] == false
+    }
+
     pub(super) fn idle(&self) -> bool {
         !self.recording && !self.working()
     }
@@ -106,6 +114,23 @@ impl Desktop {
                             .text_xs()
                             .child(format!("{progress}{time}")),
                     ),
+            );
+        }
+        if self.waiting_for_mic() {
+            lines = lines.child(
+                row()
+                    .id("waiting-for-mic")
+                    .test_support()
+                    .mt_2()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(c.danger.opacity(0.15))
+                    .child(Spinner::new().with_size(px(16.)).color(c.danger))
+                    .child(div().flex_1().child(t(
+                        "No microphone signal yet. Check that your microphone is on.",
+                    ))),
             );
         }
         let warning = self

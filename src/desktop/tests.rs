@@ -946,6 +946,27 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn mic_warning_clears_on_first_signal(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.devices.active[0] = Some("Mic".into());
+            v.meter = serde_json::json!({"mic_signal":false});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("waiting-for-mic").len(), 1);
+        entity.update(cx, |v, cx| {
+            v.meter["mic_signal"] = true.into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("waiting-for-mic").is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

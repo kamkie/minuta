@@ -351,7 +351,9 @@ impl Desktop {
                     }
                     self.session.hint_due =
                         (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
-                    if mic || words.trim().is_empty() {
+                    if mic && self.prefs.listen && board::mic_only(&rows) {
+                        self.session.hinted = text.clone();
+                    } else if mic || words.trim().is_empty() {
                         self.hint_blocked(
                             "hint_skipped",
                             if mic { "user_turn" } else { "no_turn" },
@@ -676,6 +678,7 @@ impl Desktop {
                     v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
 
+                    v.meter["mic_signal"] = json!(false);
                     v.meter["revision"] = Value::Null;
                     v.log(if resume { "resume" } else { "start" });
                     if let Err(e) = v.save_topics(cx) {
