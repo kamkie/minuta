@@ -511,6 +511,8 @@ struct PlaybackEcho {
     mic: Vec<f32>,
     output: Vec<f32>,
     last: [f32; 2],
+    room_delay: usize,
+    remaining: u8, // Includes the packet that establishes the delay.
 }
 
 impl PlaybackEcho {
@@ -519,10 +521,13 @@ impl PlaybackEcho {
             mic: vec![0.; WINDOW],
             output: vec![0.; WINDOW + DELAY],
             last: [0.; 2],
+            room_delay: 0,
+            remaining: 0,
         }
     }
 
-    fn echo(&mut self, frames: &[[f32; 2]]) -> bool {
+    fn mic_gain(&mut self, frames: &[[f32; 2]]) -> f32 {
+        self.remaining = self.remaining.saturating_sub(1);
         self.mic.copy_within(BLOCK.., 0);
         self.output.copy_within(BLOCK.., 0);
         let tail = WINDOW - BLOCK;
@@ -536,20 +541,24 @@ impl PlaybackEcho {
             self.output[DELAY + tail + i] = next[1] - self.last[1];
             self.last = next;
         }
-        let current = &self.mic[tail..];
-        let energy = dot(current, current);
+        let energy = dot(&self.mic[tail..], &self.mic[tail..]);
         if energy == 0. || self.output[tail..].iter().all(|&s| s == 0.) {
-            return false;
+            return 1.;
         }
         // Find a stable acoustic delay over 350 ms. Check the current 50 ms
         // separately so a greeting or interruption can immediately break through.
         // A room reflection rarely matches sample-for-sample. Check a shorter
         // window too, with a tighter level guard on the current packet.
         let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
-        let loud = mic_power > frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
-        if self.room_echo(energy) {
-            return true;
+        let speech_power = frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        let loud = mic_power > speech_power;
+        // A packet above twice the speech threshold would still trigger speech
+        // at half amplitude. Preserve it in full on uncertain room matches.
+        let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
+        if gain == 0. {
+            return 0.;
         }
+        let current = &self.mic[tail..];
         let current_match: f32 = if loud { 0.9 } else { 0.13 };
         let power = dot(&self.mic, &self.mic);
         let mut reference = dot(&self.output[..WINDOW], &self.output[..WINDOW]);
@@ -572,13 +581,13 @@ impl PlaybackEcho {
                 energy <= MAX_ECHO_POWER * level
                     && dot(current, samples).powi(2) >= current_match.powi(2) * energy * level
             }) {
-                return true;
+                return 0.;
             }
         }
-        false
+        gain
     }
 
-    fn room_echo(&self, energy: f32) -> bool {
+    fn room_gain(&mut self, energy: f32, allow_softening: bool) -> f32 {
         // Match the previous 150 ms and the current 50 ms independently at one delay.
         // A new local voice must break through immediately, even over playback.
         const HISTORY: usize = 4 * BLOCK;
@@ -589,6 +598,7 @@ impl PlaybackEcho {
         let current = &mic[HISTORY - BLOCK..];
         let past = &mic[..HISTORY - BLOCK];
         let power = dot(past, past);
+        let mut gain = 1.;
         let mut reference = dot(
             &self.output[WINDOW - BLOCK..WINDOW],
             &self.output[WINDOW - BLOCK..WINDOW],
@@ -601,9 +611,16 @@ impl PlaybackEcho {
             if i > 0 {
                 reference += recent[BLOCK - 1].powi(2) - playback[HISTORY - BLOCK - 1].powi(2);
             }
-            if energy > reference * ROOM_POWER
-                || dot(current, recent).powi(2) < 0.18f32.powi(2) * energy * reference
-            {
+            let delay = DELAY - i;
+            // Allow 8 ms of drift around a confirmed reflection for half a second.
+            let nearby =
+                allow_softening && self.remaining > 0 && self.room_delay.abs_diff(delay) <= 64;
+            let limit = if nearby { MAX_ECHO_POWER } else { ROOM_POWER };
+            if energy > reference * limit {
+                continue;
+            }
+            let score = dot(current, recent).powi(2);
+            if score < 0.18f32.powi(2) * energy * reference {
                 continue;
             }
             let prior = &playback[..HISTORY - BLOCK];
@@ -611,16 +628,31 @@ impl PlaybackEcho {
             // If playback was nearly a direct copy, a drop in correlation
             // can be an interruption. Leave those delays to the direct test.
             let prior_match = dot(past, prior).powi(2);
-            if power > 0.
-                && power <= MAX_ECHO_POWER * level
+            if power == 0.
+                || power > MAX_ECHO_POWER * level
+                || prior_match >= 0.85f32.powi(2) * power * level
+            {
+                continue;
+            }
+            if energy <= reference * ROOM_POWER
                 && prior_match >= 0.19f32.powi(2) * power * level
-                && prior_match < 0.85f32.powi(2) * power * level
                 && energy * level <= 2. * power * reference
             {
-                return true;
+                self.room_delay = delay;
+                self.remaining = 11;
+                return 0.;
+            }
+            // A weaker match may contain a quiet interruption. Reduce the
+            // recognition level without muting it or refreshing the delay.
+            if nearby
+                && score >= 0.25f32.powi(2) * energy * reference
+                && prior_match >= 0.15f32.powi(2) * power * level
+                && energy * level <= 3. * power * reference
+            {
+                gain = 0.5;
             }
         }
-        false
+        gain
     }
 }
 
@@ -667,14 +699,15 @@ fn transmit(
     let mut delivered = true;
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
-        let echo = playback.echo(batch);
+        let mic_gain = playback.mic_gain(batch);
         for (source, active) in enabled.iter().copied().enumerate() {
             // Drain any audio captured just before a group was disabled.
             if active || batch.iter().any(|frame| frame[source] != 0.0) {
                 let mut pcm = vec![0; PACKET_FRAMES];
-                if source != 0 || !echo {
+                let gain = if source == 0 { mic_gain } else { 1. };
+                if gain != 0. {
                     for (out, frame) in pcm.iter_mut().zip(batch) {
-                        *out = pcm16(frame[source]);
+                        *out = pcm16(frame[source] * gain);
                     }
                 }
                 // A slow or disconnected transcriber must never stall local recording.
@@ -895,12 +928,12 @@ mod tests {
                 .collect();
             for batch in frames.chunks(PACKET_FRAMES) {
                 if batch.iter().any(|v| v[0] != 0.) {
-                    assert!(playback.echo(batch));
+                    assert_eq!(playback.mic_gain(batch), 0.);
                 } else {
-                    playback.echo(batch);
+                    playback.mic_gain(batch);
                 }
             }
-            assert!(!playback.echo(&[[0.2, 0.02]; PACKET_FRAMES]));
+            assert_eq!(playback.mic_gain(&[[0.2, 0.02]; PACKET_FRAMES]), 1.);
         }
     }
 
@@ -927,15 +960,48 @@ mod tests {
                     [echo + voice, sample]
                 })
                 .collect();
-            let muted = filter.echo(&frames);
+            let gain = filter.mic_gain(&frames);
             if (7..14).contains(&i) {
-                caught += usize::from(muted);
+                caught += usize::from(gain == 0.);
             }
             if i >= 14 {
-                assert!(!muted);
+                assert_eq!(gain, 1.);
             }
         }
         assert!(caught >= 6);
+    }
+
+    #[test]
+    fn only_a_recent_matching_reflection_softens_a_louder_copy() {
+        let mut seed = 41u32;
+        let signal: Vec<f32> = (0..PACKET_FRAMES * 30)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 0.03 / i32::MAX as f32
+            })
+            .collect();
+        let mut filter = PlaybackEcho::new();
+        for (i, chunk) in signal.chunks(PACKET_FRAMES).enumerate() {
+            let frames: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(j, &sample)| {
+                    let n = i * PACKET_FRAMES + j;
+                    let delayed = |ms| n.checked_sub(ms * 24usize).map_or(0., |k| signal[k]);
+                    let scale = if i < 10 { 0.10 } else { 0.16 };
+                    let echo = scale * (delayed(145) + delayed(153) + delayed(169));
+                    let reply = if i == 14 { 0.5 * signal[n - 400] } else { 0. };
+                    [echo + reply, sample]
+                })
+                .collect();
+            let gain = filter.mic_gain(&frames);
+            match i {
+                9 => assert_eq!(gain, 0.),
+                12 | 13 => assert_eq!(gain, 0.5),
+                14 | 24.. => assert_eq!(gain, 1.),
+                _ => {}
+            }
+        }
     }
 
     #[test]
