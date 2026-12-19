@@ -241,6 +241,10 @@ impl Recorder {
         routes
     }
 
+    pub fn mic_signal(&self) -> bool {
+        self.mix.lock().unwrap().mic_signal
+    }
+
     pub fn levels(&self) -> [f32; 2] {
         let mix = self.mix.lock().unwrap();
         mix.peaks.map(|peak| match peak {
@@ -370,6 +374,7 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Default)]
 struct Mix {
+    mic_signal: bool,
     started: Option<Instant>,
     previous: Duration,
     peaks: [Option<(f32, Instant)>; 2],
@@ -384,6 +389,9 @@ struct Mix {
 
 impl Mix {
     fn route(&mut self, routes: HashMap<usize, usize>, now: Instant) {
+        self.mic_signal &= routes
+            .iter()
+            .any(|(key, group)| *group == 0 && self.tracks.contains_key(key));
         let end = frames(self.elapsed(now));
         self.enabled = [false; 2];
         self.tracks = routes
@@ -408,6 +416,7 @@ impl Mix {
         if paused {
             self.previous = self.elapsed(now);
             self.started = None;
+            self.mic_signal = false;
             self.peaks = [None; 2];
             let end = frames(self.previous);
             self.pending.truncate(end.saturating_sub(self.written));
@@ -464,6 +473,7 @@ impl Mix {
             peak = peak.max(mixed.abs());
         }
         self.peaks[index] = Some((peak.min(1.0), now));
+        self.mic_signal |= index == 0 && peak >= 1.0 / 32767.0;
         *position = end;
     }
 
@@ -736,6 +746,21 @@ mod tests {
         let mut mix = Mix::default();
         mix.route(HashMap::from([(0, 0), (1, 1)]), Instant::now());
         mix
+    }
+
+    #[test]
+    fn mic_signal_waits_for_nonzero_input() {
+        let mut mix = routed();
+        let start = Instant::now();
+        let tick = Duration::from_millis(10);
+        mix.pause(false, start);
+        mix.add(0, &[0.; 240], start + tick, tick);
+        mix.add(1, &[0.5; 240], start + tick, tick);
+        assert!(!mix.mic_signal);
+        mix.add(0, &[0.1; 240], start + tick * 2, tick);
+        assert!(mix.mic_signal);
+        mix.pause(true, start + tick * 3);
+        assert!(!mix.mic_signal);
     }
 
     #[test]

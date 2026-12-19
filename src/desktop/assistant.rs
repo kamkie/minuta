@@ -276,6 +276,13 @@ impl Sent {
         })
     }
 }
+fn hint_focus<'a>(rows: &'a [TranscriptTurn], preview: &str) -> Option<&'a TranscriptTurn> {
+    if board::mic_only(rows) {
+        return rows.last().filter(|_| !remote_preview(preview));
+    }
+    board::focus(rows)
+}
+
 fn remote_preview(preview: &str) -> bool {
     !preview.is_empty()
         && preview.lines().all(|l| {
@@ -634,7 +641,7 @@ impl Desktop {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
             }
-            let focus = board::focus(&self.turns);
+            let focus = hint_focus(&self.turns, preview);
             let mixed = focus.is_some();
             let fresh_comment = focus.is_some_and(|row| {
                 self.prefs.listen
@@ -1066,8 +1073,8 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
-        let commentary =
-            board::focus(&self.turns).filter(|_| priority.is_empty() && !self.session.finishing);
+        let commentary = hint_focus(&self.turns, preview)
+            .filter(|_| priority.is_empty() && !self.session.finishing);
         let interim = if commentary.is_none()
             && !self.session.finishing
             && (self.session.hint_requested
@@ -1623,6 +1630,29 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+    #[gpui_kit::test]
+    fn mic_only_hints_refresh_after_each_pause(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        let (text, rows) = super::board::tests::sample();
+        let lines = text.lines().collect::<Vec<_>>();
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.prefs.automatic = true;
+                v.prefs.listen = true;
+                v.begin_session();
+                for i in 1..=2 {
+                    v.meter = json!({"ms":rows[i].span.unwrap().end + 1000});
+                    v.update_captions(lines[1..=i].join("\n"), rows[1..=i].to_vec(), cx);
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                    assert_eq!(v.session.commentary_sent, Some(rows[i].turn_id));
+                    assert!(v.session.hint_run.take().unwrap().commentary);
+                    v.streams.remove("hint");
+                }
+            });
+        });
+    }
+
     #[gpui_kit::test]
     fn commentary_outranks_interleaved_media_without_replying_to_self(
         cx: &mut gpui_kit::TestAppContext,

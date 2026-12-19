@@ -52,6 +52,10 @@ pub(super) fn commentary(rows: &[TranscriptTurn]) -> bool {
     count >= 2 && overlap >= 5500 && (duration * 3 >= 2 * (end - start) || overlap >= 10000)
 }
 
+pub(super) fn mic_only(rows: &[TranscriptTurn]) -> bool {
+    !rows.is_empty() && rows.iter().all(|r| r.span.is_some_and(|s| s.source == 0))
+}
+
 pub(super) fn focus(rows: &[TranscriptTurn]) -> Option<&TranscriptTurn> {
     if !commentary(rows) {
         return None;

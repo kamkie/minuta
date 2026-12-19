@@ -374,6 +374,10 @@ pub(super) fn t(key: &str) -> &str {
         "Search or enter a model ID" => "Szukaj modelu lub wpisz ID",
         "Paused" => "Wstrzymano",
         "Recording" => "Nagrywanie",
+        "Waiting for mic" => "Czekam na mikrofon",
+        "No microphone signal yet. Check that your microphone is on." => {
+            "Brak sygnału z mikrofonu. Sprawdź, czy mikrofon jest włączony."
+        }
         "Your recordings and notes will appear here." => {
             "Tutaj znajdziesz swoje nagrania i notatki."
         }
