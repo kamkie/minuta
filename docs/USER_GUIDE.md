@@ -114,7 +114,7 @@ Select the history icon above the live hints or **Hint history** in a saved meet
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
 - **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
-- **Topics** combines tracked subjects and generated highlights. Each collapsed row shows one subject. Expand it to see related observations, decisions, requests, open questions and supporting quotes. A number beside a title counts related facts. Select an evidence timestamp to jump to that turn. Use **Covered**, **Later**, **Reopen** or **Remove** on the subject as a whole. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
+- **Topics** combines tracked subjects and generated highlights. Open and deferred topics always show their details. Use **Show covered** to see completed topics. A number beside a title counts related facts. Use the buttons below the details to change the topic status, request a hint, jump to the transcript or remove the topic. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
 
 When computer audio continues under several microphone turns, Minuta gives your commentary priority. It uses overlap duration to distinguish narration from ordinary interruptions. While this pattern lasts, automatic suggestions focus on your comments, and computer speech cannot close topics. Playback stays in the transcript. Select **Get hint** for a suggestion on demand.
 
@@ -130,13 +130,14 @@ For a single final summary, set live notes to **On demand** and enable **Summari
 
 Before a call, open **Meeting goal and topics**. During recording, select the clipboard icon in the **Live notes** header for your goal and reference files. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned hints are saved in the meeting’s local `topics.json`. Pins reappear when you resume the meeting. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
 
-During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Expand a topic to see what the speaker said and any remaining questions.
+During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 
 Open topics appear first. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
 
 - Select **＋ Add topic** to keep track of a question yourself.
-- Expand a row to inspect the intent, known facts and transcript excerpts. **Bring back** asks for a way to return to the subject.
-- The check mark moves a row to **Covered**. The clock moves it to **Later**. Expand either group to reopen a topic. You can undo the latest manual status change or removal.
+- **Get hint** suggests how to return to the subject. **Show in transcript** jumps to the supporting turn. When there are several, choose a **Transcript** button by its timestamp.
+- **Mark covered** moves the topic to **Covered**. **Defer** moves it to **Later**. **Reopen** returns it to **Open**.
+- **Remove topic** removes the subject and its related notes. You can undo the latest manual status change or removal.
 
 **Reference files** accepts UTF-8 TXT, MD and CSV files, such as a release plan or a career path. Minuta ranks excerpts locally using the recent transcript, goal, questions and open gaps. It sends up to four matching excerpts of 600 characters each, including filenames and line numbers, to analysis, hints and questions. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
 
