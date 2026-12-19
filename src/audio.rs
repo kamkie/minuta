@@ -409,7 +409,11 @@ impl Mix {
             .iter()
             .any(|(key, group)| *group == 0 && self.tracks.contains_key(key));
         let end = frames(self.elapsed(now));
-        self.route_generation += 1;
+        if routes.len() != self.tracks.len() || routes.iter().any(|(key, group)| {
+            self.tracks.get(key).map(|(old,_)| old) != Some(group)
+        }) {
+            self.route_generation += 1;
+        }
         self.enabled = [false; 2];
         self.tracks = routes
             .into_iter()
