@@ -195,11 +195,14 @@ impl Request {
         }
         // Only the socket copy is reshaped. HTTP fallback keeps its original prompt.
         let instructions = body["instructions"].as_str().unwrap_or_default();
-        let task = instructions
+        let mut task = instructions
             .strip_prefix(super::MEETING_INSTRUCTIONS)
             .unwrap_or(instructions)
             .trim_start_matches('\n')
             .to_owned();
+        if lane == "hints" && snapshot["guidance"]["direct"] == true {
+            task.push_str("\nTreat a short follow-up adding a new detail after Ja's acknowledgment as a request for confirmation, even without a question mark. Give a reply cue that explicitly addresses the new detail.");
+        }
         input.as_array_mut().unwrap().insert(
             0,
             json!({"role":"developer","content":[{"type":"input_text"}]}),
@@ -618,6 +621,7 @@ mod tests {
         for (lane, mode) in [("board", "memory"), ("hints", "hint"), ("ask", "ask")] {
             let extra = Extra {
                 skip_highlights: true,
+                guidance: json!({"direct":lane=="hints"}),
                 thread: vec![json!({"answer":"history content"})],
                 requirements: vec!["document content".into()],
                 ..Default::default()
@@ -646,6 +650,7 @@ mod tests {
             assert!(task.contains(&custom) && task.contains("requirements"));
             assert_eq!(task.contains("Omit highlights"), lane == "board");
             assert_eq!(task.contains("qa_history"), lane == "ask");
+            assert_eq!(task.contains("short follow-up"), lane == "hints");
             for value in [
                 "history content",
                 "meeting content",
