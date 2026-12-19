@@ -42,7 +42,13 @@ pub(super) fn t(key: &str) -> &str {
         "Echo cancellation" => "Eliminacja echa",
         "Classic" => "Klasyczna",
         "Subtraction" => "Odejmowanie",
-        "Switch anytime during live transcription. Saved audio stays unchanged." => {
+        "Echo cancellation needs both microphone and computer audio." => {
+            "Eliminacja echa wymaga mikrofonu i dźwięku komputera."
+        }
+        "AEC3 is unavailable. Classic is active." => {
+            "AEC3 jest niedostępne. Działa tryb klasyczny."
+        }
+        "Switch during live transcription. Saved audio stays unchanged." => {
             "Możesz zmieniać tryb w trakcie transkrypcji. Nagranie pozostaje bez zmian."
         }
         "Device priority" => "Priorytety urządzeń",

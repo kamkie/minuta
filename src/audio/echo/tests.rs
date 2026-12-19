@@ -27,10 +27,13 @@ fn switches_in_place_and_subtracts_an_inverted_copy() {
             assert!(out.iter().all(|x| x.abs() < 1e-5));
         }
     }
-    filter.select(Subtract,1);
+    filter.select(Subtract, 1);
     for _ in 0..10 {
-        let frames:Vec<_>=(0..PACKET_FRAMES).map(|_|[noise(),noise()]).collect();
-        assert_eq!(filter.process(&frames).as_slice(),frames.iter().map(|x|x[0]).collect::<Vec<_>>());
+        let frames: Vec<_> = (0..PACKET_FRAMES).map(|_| [noise(), noise()]).collect();
+        assert_eq!(
+            filter.process(&frames).as_slice(),
+            frames.iter().map(|x| x[0]).collect::<Vec<_>>()
+        );
     }
     filter.select(Aec3, 0);
     let mut energy = 0.;

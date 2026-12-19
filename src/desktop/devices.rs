@@ -330,9 +330,18 @@ impl Desktop {
                             .child(t("Echo cancellation")),
                     )
                     .child(modes)
-                    .child(self.small(t(
-                        "Switch anytime during live transcription. Saved audio stays unchanged.",
-                    ))),
+                    .child(
+                        self.small(if self.recording && routes.iter().any(Option::is_none) {
+                            t("Echo cancellation needs both microphone and computer audio.")
+                        } else if self.recording
+                            && self.prefs.echo == EchoMode::Aec3
+                            && self.meter["echo_fallback"] == true
+                        {
+                            t("AEC3 is unavailable. Classic is active.")
+                        } else {
+                            t("Switch during live transcription. Saved audio stays unchanged.")
+                        }),
+                    ),
             )
             .child(
                 column()

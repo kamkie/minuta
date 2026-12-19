@@ -250,6 +250,10 @@ impl Recorder {
         routes
     }
 
+    pub fn echo_fallback(&self) -> bool {
+        self.mix.lock().unwrap().echo_fallback
+    }
+
     pub fn mic_signal(&self) -> bool {
         self.mix.lock().unwrap().mic_signal
     }
@@ -384,6 +388,7 @@ fn frames(time: Duration) -> usize {
 #[derive(Default)]
 struct Mix {
     route_generation: usize,
+    echo_fallback: bool,
     mic_signal: bool,
     started: Option<Instant>,
     previous: Duration,
@@ -403,9 +408,11 @@ impl Mix {
             .iter()
             .any(|(key, group)| *group == 0 && self.tracks.contains_key(key));
         let end = frames(self.elapsed(now));
-        if routes.len() != self.tracks.len() || routes.iter().any(|(key, group)| {
-            self.tracks.get(key).map(|(old,_)| old) != Some(group)
-        }) {
+        if routes.len() != self.tracks.len()
+            || routes
+                .iter()
+                .any(|(key, group)| self.tracks.get(key).map(|(old, _)| old) != Some(group))
+        {
             self.route_generation += 1;
         }
         self.enabled = [false; 2];
@@ -777,6 +784,7 @@ fn save(
                 .into()
             });
         }
+        mix.lock().unwrap().echo_fallback = playback.fallback();
         checkpoint += samples.len();
         for [mic, system] in samples {
             wav.write_sample(pcm16(mic))?;
@@ -859,7 +867,13 @@ mod tests {
         }
         let mut bytes = std::io::Cursor::new(Vec::new());
         let (tx, rx) = sync_channel(1);
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
+        save(
+            hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+            &mix,
+            tx,
+            &Default::default(),
+        )
+        .unwrap();
         let packet = rx.recv().unwrap();
         assert_eq!(packet.pcm.len(), 1200);
         assert!(packet.pcm[..240].iter().all(|&s| s == 16384));
@@ -905,7 +919,13 @@ mod tests {
         }
         let (tx, rx) = sync_channel(40);
         let mut bytes = std::io::Cursor::new(Vec::new());
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
+        save(
+            hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+            &mix,
+            tx,
+            &Default::default(),
+        )
+        .unwrap();
         let mut detector = crate::live::Detector::default();
         for (i, batch) in frames.chunks_exact(n).enumerate() {
             let mic = rx.recv().unwrap();
@@ -1069,7 +1089,13 @@ mod tests {
                 state.done = true;
             }
             let mut bytes = std::io::Cursor::new(Vec::new());
-            save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx, &Default::default()).unwrap();
+            save(
+                hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+                &mix,
+                tx,
+                &Default::default(),
+            )
+            .unwrap();
             assert!(mix.lock().unwrap().error.is_some());
             bytes.set_position(0);
             let wav = hound::WavReader::new(bytes).unwrap();
