@@ -8,14 +8,12 @@ use gpui_kit::component::text::TextView;
 pub(super) enum NotesSection {
     Personal,
     Topics,
-    Highlights,
     Goal,
 }
 
 pub(super) struct NotesView {
     personal_closed: bool,
     topics_closed: bool,
-    highlights_closed: bool,
     goal_open: bool,
     scroll: ScrollHandle,
     editor: ScrollAnchor,
@@ -27,7 +25,6 @@ impl Default for NotesView {
         Self {
             personal_closed: false,
             topics_closed: false,
-            highlights_closed: false,
             goal_open: false,
             editor: ScrollAnchor::for_handle(scroll.clone()),
             selected: ScrollAnchor::for_handle(scroll.clone()),
@@ -134,7 +131,6 @@ impl Desktop {
                 }
                 &mut state.topics_closed
             }
-            NotesSection::Highlights => &mut state.highlights_closed,
             NotesSection::Goal => &mut state.goal_open,
         };
         *toggle = !*toggle;
@@ -184,12 +180,6 @@ impl Desktop {
                     }
                     text[range].split_whitespace().collect::<Vec<_>>().join(" ")
                 }
-                A::TrackItem(i) => self
-                    .topics
-                    .highlights
-                    .get(i)
-                    .map(|h| h.text.clone())
-                    .unwrap_or_default(),
                 A::TrackHighlight(i) => self
                     .summary
                     .lines()
@@ -260,64 +250,9 @@ impl Desktop {
             .child(label)
     }
 
-    pub(super) fn board_items(&self, cx: &Context<Self>) -> Div {
-        let mut d = column().gap_1p5().flex_shrink_0();
-        let notes = self.get("manual", cx);
-        for (i, h) in self.topics.highlights.iter().enumerate() {
-            if conversation::duplicates_note(&h.text, &notes)
-                || tracked(&h.text, &self.topics.topics)
-            {
-                continue;
-            }
-            let mut line = row()
-                .items_start()
-                .gap_1()
-                .child(Self::badge(h.kind, cx))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .whitespace_normal()
-                        .child(h.text.clone()),
-                );
-            if self.recording {
-                line = line.child(
-                    self.control(
-                        A::TrackItem(i),
-                        tr("Track as topic", "Dodaj jako temat"),
-                        false,
-                        true,
-                        cx,
-                    )
-                    .size(px(24.))
-                    .p_0()
-                    .child("＋"),
-                );
-            }
-            let details = [&h.owner, &h.deadline]
-                .into_iter()
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            d = d.child(
-                column()
-                    .id(("board-item", i))
-                    .test_support()
-                    .flex_shrink_0()
-                    .child(line)
-                    .when(!details.is_empty(), |el| el.child(self.small(details))),
-            );
-        }
-        d
-    }
-
-    fn highlights_view(&self, cx: &Context<Self>) -> Div {
+    fn legacy_notes(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().gap_1().flex_shrink_0();
-        if !self.topics.highlights.is_empty() {
-            return self.board_items(cx);
-        }
         let text = self.summary.as_str();
         if text.is_empty() {
             return d.child(self.small(t("Decisions, tasks and open questions will appear here.")));
@@ -476,7 +411,7 @@ impl Desktop {
             .iter()
             .filter(|v| conversation::open(v))
             .count();
-        let topics = self
+        let mut topics = self
             .note_section(
                 NotesSection::Topics,
                 format!("{} · {count}", t("Topics")),
@@ -495,6 +430,9 @@ impl Desktop {
                 )
                 .secondary(),
             );
+        if ai {
+            topics = topics.child(self.button(A::Summary, t("Refresh"), cx).secondary());
+        }
         body = body.child(topics);
         if !state.topics_closed {
             body = body
@@ -505,19 +443,8 @@ impl Desktop {
                         .anchor_scroll(Some(state.editor.clone())),
                 )
                 .child(self.topic_list(cx));
-        }
-        if ai {
-            let highlights = self
-                .note_section(
-                    NotesSection::Highlights,
-                    tr("Highlights", "Ustalenia").into(),
-                    state.highlights_closed,
-                    cx,
-                )
-                .child(self.button(A::Summary, t("Refresh"), cx).secondary());
-            body = body.child(highlights);
-            if !state.highlights_closed {
-                body = body.child(self.highlights_view(cx));
+            if ai && !self.summary.is_empty() {
+                body = body.child(self.legacy_notes(cx));
             }
         }
         panel.child(body)

@@ -254,9 +254,11 @@ impl Lanes {
                     .as_str()
                     .or_else(|| result["error"]["code"].as_str())
                     .or_else(|| e["code"].as_str());
-                if lane == "board" {
-                    self.parent = None;
-                }
+                let previous = if lane == "board" {
+                    self.parent.take()
+                } else {
+                    None
+                };
                 if code == Some("previous_response_not_found") && r.continued && !r.streamed {
                     responses(dir, "previous_response_not_found", Some(lane));
                     r.retried = true;
@@ -268,6 +270,23 @@ impl Lanes {
                         && result["status"] == "completed"
                         && let Some(id) = result["id"].as_str()
                     {
+                        // The board's local recovery window moves forward. Keep an
+                        // index of older turns this chain already contains so a
+                        // broader question window sends only the missing speech.
+                        if r.continued
+                            && let Some(mut old) = previous
+                        {
+                            let current = r.snapshot["transcript"].as_array_mut().unwrap();
+                            if let Some(first) = current.first().and_then(|t| t["index"].as_u64()) {
+                                current.extend(
+                                    old.snapshot["transcript"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .drain(..)
+                                        .filter(|t| t["index"].as_u64().is_some_and(|i| i < first)),
+                                );
+                            }
+                        }
                         self.parent = Some(Parent {
                             id: id.into(),
                             checkpoint: result["usage"]["input_tokens"]
@@ -432,7 +451,7 @@ mod tests {
         let body =
             json!({"model":"gpt-6-luna","stream":true,"store":false,"input":data.to_string()});
         let turns = (0..n)
-            .map(|id| json!({"turn_id":id,"speaker":"Ja","text":format!("Turn {id}")}))
+            .map(|id| json!({"turn_id":id,"index":id,"speaker":"Ja","text":format!("Turn {id}")}))
             .collect::<Vec<_>>();
         tx.send(Request::new(lane, &body, &turns, reply)).unwrap();
         rx
@@ -518,7 +537,7 @@ mod tests {
         let delta = read(&mut ws, "board", Some("id-board")).await;
         assert_eq!(
             delta["transcript"],
-            json!([{"turn_id":1,"speaker":"Ja","text":"Turn 1"}])
+            json!([{"turn_id":1,"index":1,"speaker":"Ja","text":"Turn 1"}])
         );
         assert_eq!(delta["[My note]"], "edited");
         send(&mut ws,json!({"type":"error","stream_id":"ask","error":{"code":"previous_response_not_found"}})).await;
@@ -538,6 +557,34 @@ mod tests {
         let delta = read(&mut ws, "board", Some("id-board")).await;
         assert!(delta.get("[My note]").is_none());
         done(&mut ws, "board", &mut next).await;
+    }
+
+    #[tokio::test]
+    async fn questions_include_the_backlog_beyond_the_board_window() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut board = submit(&tx, "board", 12, "");
+        let mut ws = accept(&server).await;
+        read(&mut ws, "board", None).await;
+        done(&mut ws, "board", &mut board).await;
+        let (reply, mut board) = mpsc::unbounded_channel();
+        let turns = (1..13)
+            .map(|id| json!({"turn_id":id,"index":id,"speaker":"Ja","text":format!("Turn {id}")}))
+            .collect::<Vec<_>>();
+        tx.send(Request::new(
+            "board",
+            &json!({"input":"{}","store":false}),
+            &turns,
+            reply,
+        ))
+        .unwrap();
+        let delta = read(&mut ws, "board", Some("id-board")).await;
+        assert_eq!(delta["transcript"].as_array().unwrap().len(), 1);
+        done(&mut ws, "board", &mut board).await;
+        let mut ask = submit(&tx, "ask", 35, "");
+        let delta = read(&mut ws, "ask", Some("id-board")).await;
+        assert_eq!(delta["transcript"].as_array().unwrap().len(), 22);
+        assert_eq!(delta["transcript"][0]["turn_id"], 13);
+        done(&mut ws, "ask", &mut ask).await;
     }
 
     #[tokio::test]

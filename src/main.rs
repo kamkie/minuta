@@ -153,6 +153,12 @@ fn open_meeting(app: &App, id: String) -> Result<SavedMeeting> {
     })
 }
 
+fn export_live_notes(app: &App, id: &str) -> Result<()> {
+    let dir = store::folder(&app.root, id)?;
+    let _guard = app.billing.lock().unwrap();
+    store::export(&dir).map(|_| ())
+}
+
 fn save_topics(app: &App, id: String, memory: store::MeetingTopics) -> Result<()> {
     let dir = store::folder(&app.root, &id)?;
     let _guard = app.billing.lock().unwrap();

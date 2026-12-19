@@ -714,7 +714,7 @@ fn hint_reveals_offscreen_evidence_in_the_shared_notes_panel(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn simultaneous_drafts_and_long_topic_titles_wrap_inside_their_panes(cx: &mut TestAppContext) {
+fn drafts_wrap_and_collapsed_topic_titles_stay_on_one_line(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
@@ -750,10 +750,11 @@ fn simultaneous_drafts_and_long_topic_titles_wrap_inside_their_panes(cx: &mut Te
                     .width
         );
         let title = w.find(("topic-title", 0usize)).bounds();
-        assert!(title.size.height > px(19.));
+        assert!(title.size.height <= px(23.));
         assert!(title.right() <= w.find("Cover(0)").bounds().left());
         w.click("ExpandTopic(0)", cx);
         w.render_frame(cx);
+        assert!(w.find(("topic-title", 0usize)).bounds().size.height > title.size.height);
         assert_eq!(w.find_all(("topic-detail", 0usize)).len(), 1);
     });
 }
@@ -1753,4 +1754,156 @@ fn audio_drag_rank_fallback_reconnect_and_reset(cx: &mut TestAppContext) {
             [None, Some("speakers".into())]
         );
     });
+}
+
+// Reuse saved ASR boundaries, provider evidence and the WAV clock locally.
+// The fixture stays outside the repository. No calls to a model are required.
+#[gpui_kit::test]
+#[ignore = "uses MINUTA_COMMENTARY_DIR with a dual-track recording and legacy board"]
+fn commentary_recording_replay(cx: &mut TestAppContext) {
+    use super::{board, conversation};
+    use crate::{audio, store};
+    use serde_json::{Value, json};
+    let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap());
+    let doc = store::document(&dir).unwrap();
+    let mut state = store::topics(&dir).unwrap();
+    let original = state.highlights.len();
+    let prior = state.topics.len();
+    assert!(original > 0);
+    let events = std::fs::read_to_string(dir.join("app.log"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()["event"].clone())
+        .collect::<Vec<_>>();
+    let mut energy = [0u64; 2];
+    let mut checkpoints = 0;
+    let mut mixed = 0;
+    let mut last = 0;
+    for p in audio::replay_packets(&dir.join("audio.wav")) {
+        energy[p.source] += p.pcm.iter().map(|s| s.unsigned_abs() as u64).sum::<u64>();
+        last = last.max(p.ms);
+        let n = doc
+            .turns
+            .iter()
+            .take_while(|r| r.span.unwrap().end <= p.ms)
+            .count();
+        if p.source == 0 && n > 0 {
+            checkpoints += 1;
+            if let Some(row) = board::focus(&doc.turns[..n]) {
+                assert_eq!(row.span.unwrap().source, 0);
+                mixed += 1;
+            }
+        }
+    }
+    assert!(energy.iter().all(|n| *n > 0) && mixed * 2 > checkpoints);
+    let invalid = state
+        .topics
+        .iter()
+        .filter(|t| {
+            matches!(t.status, store::TopicStatus::Covered)
+                && t.fields
+                    .get("question")
+                    .is_some_and(|q| q["speaker"] == "Ja")
+                && t.fields.get("manual") == Some(&Value::Bool(false))
+        })
+        .map(|t| t.fields["id"].clone())
+        .collect::<Vec<_>>();
+    assert!(!invalid.is_empty());
+    // Replay the archived proposals one turn at a time through the production
+    // evidence gate. Count only items from the same audio track as their quotes.
+    let mut replay = store::MeetingTopics::default();
+    let mut accepted = [0usize; 2];
+    let mut suppressed = 0;
+    for (i, r) in doc.turns.iter().enumerate() {
+        let prefix = &doc.turns[..=i];
+        let source = r.span.unwrap().source;
+        let facts = state
+            .highlights
+            .iter()
+            .filter(|h| h.turn_id == r.turn_id)
+            .collect::<Vec<_>>();
+        let data = json!({"phase":"discussion","changes":[],"highlights":facts});
+        let before = replay.topics.clone();
+        super::assistant::merge_memory(
+            &mut replay,
+            &doc.transcript,
+            prefix,
+            &data.to_string(),
+            i..i + 1,
+            &[],
+            &before,
+        )
+        .unwrap();
+        if source == 1 && board::commentary(prefix) {
+            assert!(replay.highlights.is_empty());
+            suppressed += facts.len();
+        }
+        accepted[source] += replay.highlights.len();
+        board::consolidate(&mut replay, prefix, &doc.transcript, "", false);
+    }
+    assert!(suppressed > 0 && accepted[0] > accepted[1]);
+    println!(
+        "replayed live proposals: accepted {accepted:?}, suppressed {suppressed} playback facts, {} rows",
+        replay.topics.len()
+    );
+    conversation::reconcile_turns(&mut state, &doc.transcript, &doc.turns);
+    board::consolidate(
+        &mut state,
+        &doc.turns,
+        &doc.transcript,
+        &store::read(&dir).unwrap().manual,
+        true,
+    );
+    assert!(invalid.iter().all(|id| {
+        state
+            .topics
+            .iter()
+            .any(|t| t.fields.get("id") == Some(id) && conversation::open(t))
+    }));
+    assert!(state.topics.len() < prior + original && state.highlights.is_empty());
+    let facts = state.topics.iter().map(|t| t.related.len()).sum::<usize>();
+    assert_eq!(facts, original);
+    let file = tempfile::tempdir().unwrap();
+    store::save_topics(file.path(), &state).unwrap();
+    let saved = store::topics(file.path()).unwrap();
+    assert_eq!(saved.topics.len(), state.topics.len());
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            v.prefs.metrics = true;
+            v.prefs.automatic = true;
+            v.prefs.listen = true;
+            v.update_captions(doc.transcript.clone(), doc.turns.clone(), cx);
+            v.topics = saved;
+            let mut observed = 0;
+            for e in events.iter().filter(|e| {
+                matches!(
+                    e["kind"].as_str(),
+                    Some("hint_skipped" | "hint_deferred" | "hint_started")
+                )
+            }) {
+                v.meter = json!({"ms":e["ms"],"interrupted":e["reason"]=="overlap"});
+                if e["kind"] == "hint_started" {
+                    v.last_hint = v.ms();
+                }
+                let label = v.hint_status(cx);
+                assert!(!label.is_empty() && label != "0 s");
+                observed += 1;
+            }
+            assert!(observed > 0);
+            v.meter = json!({"ms":last});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_ne!(w.find("hints-timer").label(), Some("0 s"));
+        assert!(w.find_all("ToggleNotes(Highlights)").is_empty());
+    });
+    println!(
+        "replayed {last} ms, commentary {mixed}/{checkpoints} frames, {prior} topics + {original} highlights -> {} rows, {facts} retained facts, {} unrelated closures reopened",
+        state.topics.len(),
+        invalid.len()
+    );
 }

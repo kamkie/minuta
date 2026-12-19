@@ -114,14 +114,17 @@ Select the history icon above the live hints or **Hint history** in a saved meet
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
 - **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
-- **Topics** counts open subjects. Add one yourself or expand a card to review the evidence. Selecting a linked hint opens the corresponding card in this panel.
-- **Highlights** labels decisions, actions, questions, deferred items and observations. Each item must have a quote from a completed turn. Use **＋** to draft a topic or **Refresh** to review recent turns again. Minuta saves highlights alongside the topics and shows them when you reopen the meeting. Earlier Markdown notes remain readable.
+- **Topics** combines tracked subjects and generated highlights. Each collapsed row shows one subject. Expand it to see related observations, decisions, requests, open questions and supporting quotes. A number beside a title counts related facts. Select an evidence timestamp to jump to that turn. Use **Covered**, **Later**, **Reopen** or **Remove** on the subject as a whole. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
+
+When computer audio continues under several microphone turns, Minuta gives your commentary priority. It uses overlap duration to distinguish narration from ordinary interruptions. While this pattern lasts, automatic suggestions focus on your comments, and computer speech cannot close topics. Playback stays in the transcript. Select **Get hint** for a suggestion on demand.
+
+The hints header shows when Minuta is listening, processing, waiting, retrying or paused. With metrics enabled, a countdown appears for pending work and changes to a status when the interval expires. Each visible hint keeps its own lifetime.
 
 The **Conversation analysis** model updates topics and highlights together. With automatic analysis running, edits to **My notes** are sent as personal context after a short pause. Hints and questions can use the current text immediately. OpenAI uses one Responses WebSocket with storage disabled. Hints and questions branch from the latest completed analysis. If the connection drops, Minuta can rebuild context from recent turns, notes and the board. Gemini, Claude and the OpenAI fallback use HTTP.
 
 With analysis off, you can still write notes and track topics manually.
 
-For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final Markdown summary is saved separately from the live highlights.
+For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. When full notes are off, the Markdown export includes the live board. A completed final summary takes its place in the export.
 
 ### Meeting goal and topics
 

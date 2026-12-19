@@ -2,6 +2,7 @@
 mod actions;
 mod assistant;
 mod billing;
+mod board;
 mod conversation;
 mod devices;
 mod documents;

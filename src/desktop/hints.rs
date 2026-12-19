@@ -16,6 +16,7 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub checks_only: bool,
     pub review_followup: bool,
+    pub commentary: bool,
     pub requested: bool,
     pub skip_reply: bool,
     pub reword: bool,
@@ -133,7 +134,13 @@ impl HintRun {
                 continue;
             };
             if self.checks_only
-                || (self.skip_reply && h.kind == "reply")
+                || ((self.skip_reply || self.commentary) && h.kind == "reply")
+                || self.commentary
+                    && state.topics.iter().any(|t| {
+                        t.fields.get("id").is_some_and(|id| *id == h.topic)
+                            && t.fields.contains_key("evidence")
+                            && !super::board::local(t)
+                    })
                 || (self.review_followup && !matches!(h.kind.as_str(), "ask" | "clarify"))
             {
                 continue;

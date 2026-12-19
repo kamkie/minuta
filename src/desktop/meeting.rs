@@ -652,24 +652,15 @@ impl Desktop {
         let paused = self.paused || (mode == "hint" && self.reading_hints());
         let label = if paused {
             t("Paused").to_owned()
-        } else if self.prefs.metrics
-            && let Some(reply) = operation
-        {
-            format!("{} s", reply.started.elapsed().as_secs())
-        } else if self.prefs.metrics && mode == "hint" {
-            let last = self.last_hint;
-            let every = self
-                .get(&format!("{mode}_seconds"), cx)
-                .parse::<u64>()
-                .unwrap_or_default();
-            if every > 0 {
-                format!(
-                    "{} s",
-                    every.saturating_sub(self.ms().saturating_sub(last) / 1000)
-                )
+        } else if let Some(reply) = operation {
+            let secs = reply.started.elapsed().as_secs();
+            if self.prefs.metrics && secs > 0 {
+                format!("{secs} s")
             } else {
-                String::new()
+                tr("Working…", "Pracuję…").into()
             }
+        } else if mode == "hint" {
+            self.hint_status(cx)
         } else {
             String::new()
         };
@@ -684,7 +675,7 @@ impl Desktop {
                 .id(id)
                 .aria_label(label)
                 .test_support()
-                .min_w(px(if self.prefs.polish { 74. } else { 44. }))
+                .min_w(px(if self.prefs.polish { 78. } else { 56. }))
                 .whitespace_nowrap()
                 .when(paused, |d| {
                     d.text_color(Self::timer_color(mode == "hint", cx))
@@ -712,7 +703,7 @@ impl Desktop {
         }
         header = header.child(
             self.control(A::Modal(Page::History), t("Hint history"), false, true, cx)
-                .size(px(28.))
+                .size(px(24.))
                 .p_0()
                 .child(icon(Glyph::RotateCcwClock, 16., cx)),
         );
@@ -727,6 +718,7 @@ impl Desktop {
                     }),
                     cx,
                 )
+                .px_1()
                 .selected(self.session.why)
                 .toggled(self.session.why),
             );
@@ -741,6 +733,7 @@ impl Desktop {
                 },
                 cx,
             )
+            .px_1()
             .secondary(),
         );
         let mut items = column()
@@ -1182,10 +1175,8 @@ impl Desktop {
                 if !self.summary.is_empty() {
                     body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
                 }
-                if !self.topics.highlights.is_empty() {
-                    body = body
-                        .child(heading(tr("Highlights", "Ustalenia"), c.primary))
-                        .child(self.board_items(cx));
+                if !self.topics.topics.is_empty() && !self.ui.visible(Page::Topics) {
+                    body = body.child(self.topic_list(cx));
                 }
                 body = body.child(self.chosen());
                 if self.session.finishing || self.streams.contains_key("final") {
@@ -1196,9 +1187,9 @@ impl Desktop {
                 }
                 body = body.child(self.small(if self.transcript.is_empty() {
                     t("No transcript. Find the recording in the meeting files.")
-                } else if self.summary.is_empty() && !self.topics.highlights.is_empty() {
+                } else if self.summary.is_empty() && !self.topics.topics.is_empty() {
                     tr(
-                        "Live highlights saved with this meeting.",
+                        "Live notes saved with this meeting.",
                         "Ustalenia zapisano razem ze spotkaniem.",
                     )
                 } else if self.summary.is_empty() {

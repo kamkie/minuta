@@ -97,9 +97,11 @@ fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usiz
         let Some(id) = h["turn_id"].as_u64() else {
             continue;
         };
-        let Some(raw) = turns[new.clone()]
+        let Some(raw) = turns
+            .get(new.clone())
+            .unwrap_or_default()
             .iter()
-            .find(|t| t["turn_id"] == id)
+            .find(|t| t["turn_id"] == id && t["background"] != true)
             .and_then(|t| t["text"].as_str())
         else {
             continue;
@@ -121,6 +123,9 @@ fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usiz
             }
         };
         let item = Highlight {
+            subject: field(h, "subject", 120),
+            topic: field(h, "topic", 120),
+            replaces: field(h, "replaces", 480),
             kind,
             text,
             turn_id: id,
@@ -128,13 +133,10 @@ fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usiz
             owner: detail("owner"),
             deadline: detail("deadline"),
         };
-        let replaces = field(h, "replaces", 480);
-        if let Some(old) = items
-            .iter_mut()
-            .find(|v| hint_key(&v.text) == hint_key(&item.text) || v.text == replaces)
+        if !items
+            .iter()
+            .any(|old| old.turn_id == id && hint_key(&old.text) == hint_key(&item.text))
         {
-            *old = item;
-        } else {
             items.push(item);
         }
     }
@@ -203,6 +205,9 @@ pub(super) fn merge(
         let Some(turn) = turns.get(index) else {
             continue;
         };
+        if turn["background"] == true {
+            continue;
+        }
         let quote = field(change, "quote", 600);
         if hint_key(&quote).is_empty() || !turn["text"].as_str().is_some_and(|s| s.contains(&quote))
         {
@@ -284,6 +289,7 @@ pub(super) fn merge(
             Topic {
                 title,
                 status: TopicStatus::Open,
+                related: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields,
@@ -412,7 +418,9 @@ pub(super) fn verify_sent(
                 && item.fields == old.fields
                 && item.quote == old.quote
             {
+                let related = std::mem::take(&mut item.related);
                 *item = candidate;
+                item.related = related;
             }
         } else if !removed(&state.memory, &candidate.title)
             && !state
@@ -473,6 +481,10 @@ pub(super) fn reconcile_turns(
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
+        topic.related.retain(|h| {
+            rows.iter()
+                .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))
+        });
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {
             if let Some(v) = topic.fields.get_mut(key)

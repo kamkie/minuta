@@ -72,7 +72,6 @@ pub(super) enum UiAction {
     ToggleNotes(NotesSection),
     TrackNote,
     TrackHighlight(usize),
-    TrackItem(usize),
     ShowWhy,
     UndoHint,
     Tab(Tab),
@@ -96,6 +95,7 @@ pub(super) enum UiAction {
     Bring(usize),
     ExpandTopic(usize),
     Evidence(usize),
+    TurnEvidence(u64),
     Period(String),
     RetryQuality,
     ReviewFilter(&'static str),
@@ -556,7 +556,7 @@ impl Desktop {
                     v.meter = json!({"ms":m.duration,"costs":saved.document.costs});
                     v.set("title", m.title, w, cx);
                     v.set("context", m.context, w, cx);
-                    v.set("manual", m.manual, w, cx);
+                    v.set("manual", m.manual.clone(), w, cx);
                     v.set("goal", saved.topics.goal.clone(), w, cx);
                     v.topic_error = saved.topics_error;
                     v.session.questions_error = saved.questions_error.clone();
@@ -568,6 +568,7 @@ impl Desktop {
                     v.questions = saved.questions;
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
+                    board::consolidate(&mut v.topics, &v.turns, &v.transcript, &m.manual, true);
                     v.list.set_follow_mode(FollowMode::Normal);
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);
@@ -1535,6 +1536,7 @@ impl Desktop {
                     self.topics.topics.push(store::Topic {
                         title,
                         status: store::TopicStatus::Open,
+                        related: vec![],
                         detail: h.why.clone(),
                         quote: String::new(),
                         fields: Default::default(),
@@ -1596,6 +1598,7 @@ impl Desktop {
             topics.topics.push(store::Topic {
                 title,
                 status: store::TopicStatus::Open,
+                related: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields: Default::default(),
