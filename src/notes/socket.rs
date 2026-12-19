@@ -95,16 +95,23 @@ impl Session {
         self.reset.store(true, Ordering::Release);
     }
 
-    pub(super) async fn send(
-        &self,
-        key: &str,
-        dir: &Path,
-        lane: &'static str,
-        body: &Value,
-        turns: &[Value],
-        on_delta: &impl Fn(&str),
-    ) -> Result<Option<Value>, String> {
-        let tx = self.channel(key, || {
+    // Start the handshake during speech. The first request still selects
+    // its current credential and controls what is sent to the model.
+    pub async fn warm(&self, dir: PathBuf, profile: String) {
+        let Some(root) = dir.parent() else { return };
+        let key = match crate::chatgpt::access(root, &profile, false).await {
+            Ok(Some(token)) => token,
+            Ok(None) => match crate::live::provider_key("openai", &profile) {
+                Ok(key) => key,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        self.connect(key.trim(), &dir);
+    }
+
+    fn connect(&self, key: &str, dir: &Path) -> mpsc::UnboundedSender<Request> {
+        self.channel(key, || {
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(run(
                 rx,
@@ -114,7 +121,19 @@ impl Session {
                 ROLLOVER,
             ));
             tx
-        });
+        })
+    }
+
+    pub(super) async fn send(
+        &self,
+        key: &str,
+        dir: &Path,
+        lane: &'static str,
+        body: &Value,
+        turns: &[Value],
+        on_delta: &impl Fn(&str),
+    ) -> Result<Option<Value>, String> {
+        let tx = self.connect(key, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
         request.invalidate = self.reset.swap(false, Ordering::AcqRel);
@@ -406,8 +425,9 @@ async fn run(
 ) {
     let mut lanes = Lanes::default();
     let mut reconnect = false;
+    let mut initial = true;
     loop {
-        if lanes.queued.is_empty() {
+        if !std::mem::take(&mut initial) && lanes.queued.is_empty() {
             let Some(r) = rx.recv().await else {
                 return;
             };
@@ -591,7 +611,10 @@ mod tests {
     async fn shared_prefix_and_per_turn_instructions() {
         use crate::notes::{Extra, request_body};
         let (_dir, server, tx) = setup(ROLLOVER).await;
-        let mut connection = None;
+        let mut ws = timeout(Duration::from_secs(3), accept(&server))
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_millis(40), ws.next()).await.is_err());
         for (lane, mode) in [("board", "memory"), ("hints", "hint"), ("ask", "ask")] {
             let extra = Extra {
                 skip_highlights: true,
@@ -618,11 +641,7 @@ mod tests {
                 reply,
             ))
             .unwrap();
-            if connection.is_none() {
-                connection = Some(accept(&server).await);
-            }
-            let ws = connection.as_mut().unwrap();
-            let frame = read_frame(ws, lane, (lane != "board").then_some("id-board")).await;
+            let frame = read_frame(&mut ws, lane, (lane != "board").then_some("id-board")).await;
             let task = frame["input"][0]["content"][0]["text"].as_str().unwrap();
             assert!(task.contains(&custom) && task.contains("requirements"));
             assert_eq!(task.contains("Omit highlights"), lane == "board");
@@ -640,7 +659,7 @@ mod tests {
             if lane == "ask" {
                 assert!(data.contains("history content") && data.contains("question content"));
             }
-            done(ws, lane, &mut rx).await;
+            done(&mut ws, lane, &mut rx).await;
         }
     }
 
