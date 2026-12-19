@@ -75,6 +75,8 @@ For a local regression with a saved mixed-audio meeting from the earlier flat bo
 
 To replay only the local turn detector, set `MINUTA_REPLAY_WAV` to a stereo 24 kHz Minuta WAV or FLAC recording and run `cargo test --locked --release gemini::tests::replay_boundaries -- --ignored --nocapture`. The output gives counts and durations. For a live Gemini test, `gemini::tests::synthetic_stream` sends up to 27.5 seconds of a generated 24 kHz mono PCM16 speech fixture (`MINUTA_SYNTHETIC_WAV`) using the personal Gemini profile. Set `MINUTA_SYNTHETIC_MODEL` to `gemini-transcribe-live-1` or `gemini-3.5-transcribe-live`. This test uses the API and can incur charges.
 
+To compare echo modes locally, set `MINUTA_REPLAY_WAV` to a stereo 24 kHz meeting WAV or FLAC and run `cargo test --locked --release compare_echo -- --ignored --nocapture`. The test analyzes up to two minutes, counting 50 ms microphone packets above 115 RMS before and after filtering. It also uses playback to simulate two reflections and overlapping speech. Compare echo energy and the correlation with the injected voice separately. These measurements do not establish transcript accuracy.
+
 ## Submit a pull request
 
 Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Commit changes to Cargo.lock with dependency updates.

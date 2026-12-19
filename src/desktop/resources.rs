@@ -39,6 +39,12 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Echo cancellation" => "Eliminacja echa",
+        "Classic" => "Klasyczna",
+        "Subtraction" => "Odejmowanie",
+        "Switch anytime during live transcription. Saved audio stays unchanged." => {
+            "Możesz zmieniać tryb w trakcie transkrypcji. Nagranie pozostaje bez zmian."
+        }
         "Device priority" => "Priorytety urządzeń",
         "Drag to reorder. Minuta uses the first available device in each list." => {
             "Przeciągnij, aby zmienić kolejność. Minuta używa pierwszego dostępnego urządzenia z każdej listy."

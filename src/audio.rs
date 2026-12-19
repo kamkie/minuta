@@ -12,6 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod echo;
+pub use echo::EchoMode;
+use echo::Processor;
+
 const RATE: u32 = 24_000;
 const PACKET_FRAMES: usize = RATE as usize / 20;
 
@@ -149,13 +153,19 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(path: &Path, ids: Choices, tx: SyncSender<Packet>) -> Result<Self, String> {
+    pub fn start(
+        path: &Path,
+        ids: Choices,
+        tx: SyncSender<Packet>,
+        echo: EchoMode,
+    ) -> Result<Self, String> {
         let mut recorder = Self {
             streams: HashMap::new(),
             mix: Shared::default(),
             next_key: 0,
             writer: None,
         };
+        recorder.set_echo(echo);
         recorder.select(ids)?;
         let file = File::create_new(path).map_err(|e| {
             localized_format!(
@@ -239,6 +249,10 @@ impl Recorder {
             }
         }
         routes
+    }
+
+    pub fn set_echo(&self, mode: EchoMode) {
+        self.mix.lock().unwrap().echo = mode;
     }
 
     pub fn mic_signal(&self) -> bool {
@@ -374,6 +388,8 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Default)]
 struct Mix {
+    echo: EchoMode,
+    route_generation: usize,
     mic_signal: bool,
     started: Option<Instant>,
     previous: Duration,
@@ -393,6 +409,7 @@ impl Mix {
             .iter()
             .any(|(key, group)| *group == 0 && self.tracks.contains_key(key));
         let end = frames(self.elapsed(now));
+        self.route_generation += 1;
         self.enabled = [false; 2];
         self.tracks = routes
             .into_iter()
@@ -677,7 +694,7 @@ pub fn replay_packets(path: &Path) -> Vec<Packet> {
     let frames = samples.as_chunks::<2>().0;
     let (tx, rx) = std::sync::mpsc::sync_channel(2 * frames.len().div_ceil(PACKET_FRAMES));
     assert!(transmit(
-        &mut PlaybackEcho::new(),
+        &mut Processor::default(),
         &tx,
         [true, true],
         0,
@@ -687,7 +704,7 @@ pub fn replay_packets(path: &Path) -> Vec<Packet> {
 }
 
 fn transmit(
-    playback: &mut PlaybackEcho,
+    playback: &mut Processor,
     tx: &SyncSender<Packet>,
     enabled: [bool; 2],
     first: usize,
@@ -696,16 +713,13 @@ fn transmit(
     let mut delivered = true;
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
-        let mic_gain = playback.mic_gain(batch);
+        let mic = playback.process(batch);
         for (source, active) in enabled.iter().copied().enumerate() {
             // Drain any audio captured just before a group was disabled.
             if active || batch.iter().any(|frame| frame[source] != 0.0) {
                 let mut pcm = vec![0; PACKET_FRAMES];
-                let gain = if source == 0 { mic_gain } else { 1. };
-                if gain != 0. {
-                    for (out, frame) in pcm.iter_mut().zip(batch) {
-                        *out = pcm16(frame[source] * gain);
-                    }
+                for (i, frame) in batch.iter().enumerate() {
+                    pcm[i] = pcm16(if source == 0 { mic[i] } else { frame[1] });
                 }
                 // A slow or disconnected transcriber must never stall local recording.
                 delivered &= tx.try_send(Packet { source, ms, pcm }).is_ok();
@@ -728,21 +742,32 @@ fn save(
     mix: &Shared,
     tx: SyncSender<Packet>,
 ) -> hound::Result<()> {
-    let mut playback = PlaybackEcho::new();
+    let mut playback = Processor::default();
     let mut checkpoint = 0;
     loop {
-        let (first, samples, done, enabled) = {
+        let (first, samples, done, enabled, mode, generation) = {
             let mut state = mix.lock().unwrap();
             (
                 state.written,
                 state.take(Instant::now()),
                 state.done,
                 state.enabled,
+                state.echo,
+                state.route_generation,
             )
         };
         if done && samples.is_empty() {
             return wav.finalize();
         }
+        // A single-channel recording has no echo reference.
+        playback.select(
+            if enabled == [true, true] {
+                mode
+            } else {
+                EchoMode::Classic
+            },
+            generation,
+        );
         if !transmit(&mut playback, &tx, enabled, first, &samples) {
             mix.lock().unwrap().error.get_or_insert_with(|| {
                 crate::i18n::tr(
@@ -1012,7 +1037,7 @@ mod tests {
         mix.add(1, &[-0.25; 2400], start + period, period);
         assert!(mix.take(start + period).is_empty());
         let data = mix.take(start + Duration::from_millis(210));
-        let mut playback = PlaybackEcho::new();
+        let mut playback = Processor::default();
         transmit(&mut playback, &tx, [true, true], 0, &data);
         for (source, ms, value) in [(0, 0, 16384), (1, 0, -8192), (0, 50, 16384), (1, 50, -8192)] {
             let packet = rx.try_recv().unwrap();

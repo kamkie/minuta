@@ -139,6 +139,7 @@ fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
 
 fn config() -> Settings {
     Settings {
+        echo: Default::default(),
         account: "test".into(),
         model: "gpt-live-transcribe".into(),
         languages: vec!["pl".into(), "en".into()],

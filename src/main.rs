@@ -587,7 +587,7 @@ async fn start(
                 fs::create_dir(&dir).map_err(|e| e.to_string())?;
                 (dir.join("audio.wav"), costs::Report::new(&settings.model))
             };
-            let recorder = match Recorder::start(&path, ids, tx) {
+            let recorder = match Recorder::start(&path, ids, tx, settings.echo) {
                 Ok(r) => r,
                 Err(e) => {
                     if !resuming {

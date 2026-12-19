@@ -31,6 +31,8 @@ mod tests;
 
 #[derive(Clone, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub echo: crate::audio::EchoMode,
     pub account: String,
     pub model: String,
     pub languages: Vec<String>,
