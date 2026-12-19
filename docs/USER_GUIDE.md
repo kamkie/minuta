@@ -167,7 +167,7 @@ While notes are being prepared, the heading shows the title from the meeting lis
 
 Click a remote speaker in the transcript to correct the name or select **Others**. A channel-wide correction also covers earlier segments of a saved meeting and preserves manual edits. Speaker changes update the transcript and its Markdown copy. Regenerate notes separately to incorporate corrections.
 
-Switch between **Notes**, **Transcript**, **Questions**, **Quality** and **Hint history** using the tabs below the meeting title.
+Open **Final note** for the generated summary or **Detailed notes** for the topic cards, personal notes and selected questions and answers. If a meeting has details but no final summary, Minuta opens **Detailed notes** first. The same row also contains **Transcript**, **Questions**, **Quality** and **Hint history**.
 
 Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
@@ -204,7 +204,9 @@ Minuta estimates each channel separately using the samples sent to the provider.
 
 With a configured cloud provider, Minuta checks the public [LiteLLM price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) daily outside recordings. This download from GitHub sends no API keys, model selections or meeting data. Minuta saves the last successful list locally and uses built-in estimates for missing entries where available. Rate changes leave saved charges intact.
 
-Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded. Post-meeting questions count toward the total but not the hourly average. Pauses are excluded from recorded time.
+**Live LLM** covers conversation analysis, hints, live notes and questions asked during recording. **Live rate** combines those charges with transcription per recorded hour, excluding pauses. **Final note** includes processing long meetings in parts. Final notes and post-meeting questions are listed separately and count toward the total. **Other LLM** covers charges without a known task.
+
+Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded.
 
 ## Updates
 

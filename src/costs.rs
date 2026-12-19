@@ -75,6 +75,46 @@ struct Timing {
     last: Sample,
 }
 
+#[derive(Default)]
+pub(crate) struct Subtotal {
+    pub usd: f64,
+    pub missing: u64,
+    pub present: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ModelCosts {
+    pub live: Subtotal,
+    pub final_note: Subtotal,
+    pub followup: Subtotal,
+    pub other: Subtotal,
+}
+
+impl ModelCosts {
+    pub fn from_tasks<'a>(total: f64, tasks: impl Iterator<Item = (&'a str, f64, u64)>) -> Self {
+        let mut costs = Self::default();
+        let mut accounted = 0.;
+        for (mode, usd, missing) in tasks {
+            let group = match mode {
+                "memory" | "hint" | "ask" | "summary" => &mut costs.live,
+                "final" | "digest" => &mut costs.final_note,
+                "followup" => &mut costs.followup,
+                _ => &mut costs.other,
+            };
+            group.present = true;
+            group.usd += usd;
+            group.missing += missing;
+            accounted += usd;
+        }
+        // Older totals may include charges with no per-task breakdown.
+        if total - accounted > 1e-9 {
+            costs.other.present = true;
+            costs.other.usd += total - accounted;
+        }
+        costs
+    }
+}
+
 impl Report {
     pub fn new(speech: &str) -> Self {
         let mut bill = Self {
@@ -247,17 +287,34 @@ impl Report {
             || lang.text("rate unavailable", "brak stawki").into(),
             |v| format!("{v:.6} USD"),
         );
-        let llm = if self.missing > 0 {
-            localized_format!(
+        let costs = ModelCosts::from_tasks(
+            self.llm_usd,
+            self.tasks
+                .iter()
+                .map(|t| (t.mode.as_str(), t.usd, t.missing)),
+        );
+        let mut llm = String::new();
+        for (name, group) in [
+            (lang.text("Live LLM", "LLM na żywo"), costs.live),
+            (lang.text("Final note", "Notatka końcowa"), costs.final_note),
+            (
+                lang.text("Post-meeting questions", "Pytania po spotkaniu"),
+                costs.followup,
+            ),
+            (lang.text("Other LLM", "Pozostałe LLM"), costs.other),
+        ] {
+            if group.present {
+                llm.push_str(&format!("- {name} — {:.6} USD\n", group.usd));
+            }
+        }
+        if self.missing > 0 {
+            llm.push_str(&localized_format!(
                 lang,
-                "{:.6} USD ({} unpriced requests)",
-                "{:.6} USD (bez wyceny dla {} wywołań)",
-                self.llm_usd,
+                "- Unpriced requests — {}\n",
+                "- Wywołania bez wyceny — {}\n",
                 self.missing
-            )
-        } else {
-            format!("{:.6} USD", self.llm_usd)
-        };
+            ));
+        }
         let total = self.audio_usd.unwrap_or_default() + self.llm_usd;
         let label = if self.partial_audio || self.audio_usd.is_none() || self.missing > 0 {
             lang.text("Partial total", "Suma częściowa")
@@ -285,8 +342,8 @@ impl Report {
         };
         localized_format!(
             lang,
-            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}- Analysis — {llm}\n- {label} — {total:.6} USD\n\n",
-            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}- Analiza — {llm}\n- {label} — {total:.6} USD\n\n",
+            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n\n",
+            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n\n",
             speech
         )
     }
@@ -294,6 +351,37 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exports_split_model_costs_in_both_languages() {
+        use crate::i18n::Language;
+        let mut report = Report::new("whisper");
+        for (mode, usd) in [
+            ("hint", 0.1),
+            ("summary", 0.2),
+            ("final", 0.4),
+            ("followup", 0.05),
+        ] {
+            report.add(
+                mode,
+                "model",
+                Charge {
+                    input: 10,
+                    cached: 0,
+                    output: 4,
+                    reasoning: 0,
+                    usd: Some(usd),
+                },
+            );
+        }
+        let en = report.markdown(Language::English);
+        assert!(en.contains("Live LLM — 0.300000 USD"));
+        assert!(en.contains("Final note — 0.400000 USD"));
+        assert!(en.contains("Post-meeting questions — 0.050000 USD"));
+        let pl = report.markdown(Language::Polish);
+        assert!(pl.contains("Notatka końcowa — 0.400000 USD"));
+        assert!(pl.contains("LLM na żywo — 0.300000 USD"));
+    }
+
     #[test]
     fn plan_usage_preserves_tokens_without_api_charges() {
         let mut report = Report::default();

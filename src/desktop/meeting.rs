@@ -184,30 +184,47 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         || cost["partial_audio"] == true
         || cost["missing"].as_u64().unwrap_or_default() > 0;
     let total = speech.unwrap_or_default() + llm;
-    let later = cost["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|v| v["mode"] == "followup")
-        .filter_map(|v| v["usd"].as_f64())
-        .sum::<f64>();
-    vec![
-        (
-            t(if cost["partial_audio"] == true {
-                "Transcript segment"
-            } else {
-                "Transcript"
-            }),
-            speech.map_or_else(|| t("rate unavailable").into(), amount),
-        ),
-        (
-            "LLM",
-            if llm == 0. && cost["missing"].as_u64().unwrap_or_default() > 0 {
-                t("unpriced").into()
-            } else {
-                amount(llm)
-            },
-        ),
+    let costs = crate::costs::ModelCosts::from_tasks(
+        llm,
+        cost["tasks"].as_array().into_iter().flatten().map(|task| {
+            (
+                task["mode"].as_str().unwrap_or_default(),
+                task["usd"].as_f64().unwrap_or_default(),
+                task["missing"].as_u64().unwrap_or_default(),
+            )
+        }),
+    );
+    let live = speech.unwrap_or_default() + costs.live.usd;
+    let partial_live = speech.is_none()
+        || cost["partial_audio"] == true
+        || costs.live.missing > 0
+        || costs.other.present;
+    let mut rows = vec![(
+        t(if cost["partial_audio"] == true {
+            "Transcript segment"
+        } else {
+            "Transcript"
+        }),
+        speech.map_or_else(|| t("rate unavailable").into(), amount),
+    )];
+    for (name, group) in [
+        (t("Live LLM"), costs.live),
+        (t("Final note"), costs.final_note),
+        (t("Post-meeting questions"), costs.followup),
+        (t("Other LLM"), costs.other),
+    ] {
+        if group.present {
+            rows.push((
+                name,
+                if group.usd == 0. && group.missing > 0 {
+                    t("unpriced").into()
+                } else {
+                    amount(group.usd)
+                },
+            ));
+        }
+    }
+    rows.extend([
         (
             t(if partial {
                 "Partial total"
@@ -221,17 +238,19 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
             },
         ),
         (
-            t(if partial { "Partial rate" } else { "Average" }),
-            if ms == 0 || partial && total <= later {
+            t(if partial_live {
+                "Partial live rate"
+            } else {
+                "Live rate"
+            }),
+            if ms == 0 || partial_live && live == 0. {
                 "—".into()
             } else {
-                format!(
-                    "{:.3} USD/h",
-                    (total - later).max(0.) * 3600000. / ms as f64
-                )
+                format!("{:.3} USD/h", live * 3600000. / ms as f64)
             },
         ),
-    ]
+    ]);
+    rows
 }
 
 impl Desktop {
@@ -1038,6 +1057,22 @@ impl Desktop {
             .unwrap_or_else(|_| t("Meeting").into())
     }
 
+    fn has_details(&self, cx: &App) -> bool {
+        !self.topics.topics.is_empty()
+            || !self.get("manual", cx).trim().is_empty()
+            || self
+                .questions
+                .iter()
+                .any(|q| q.question_in_note || q.in_note && q.answer.is_some())
+    }
+
+    pub(super) fn select_saved_notes(&mut self, cx: &App) {
+        if self.session.tab == Tab::Brief && self.summary.trim().is_empty() && self.has_details(cx)
+        {
+            self.session.tab = Tab::Details;
+        }
+    }
+
     pub(super) fn result_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let compact = width < 530. || h < 700.;
@@ -1116,7 +1151,8 @@ impl Desktop {
             .child(self.bill(cx));
         let mut tabs = row().flex_wrap().gap_1p5().mb_2().flex_shrink_0();
         for (id, key, tab) in [
-            (A::Tab(Tab::Brief), "Notes", Tab::Brief),
+            (A::Tab(Tab::Brief), "Final note", Tab::Brief),
+            (A::Tab(Tab::Details), "Detailed notes", Tab::Details),
             (A::Tab(Tab::Full), "Transcript", Tab::Full),
             (A::Tab(Tab::Questions), "Questions", Tab::Questions),
             (A::Tab(Tab::Quality), "Quality", Tab::Quality),
@@ -1160,44 +1196,48 @@ impl Desktop {
                         ),
                 )
             }
-            Tab::Brief => {
-                let manual = self.get("manual", cx);
-                let mut body = column()
-                    .id("brief")
+            Tab::Brief | Tab::Details => {
+                let details = self.session.tab == Tab::Details;
+                let panel = column()
+                    .id(if details { "saved-details" } else { "brief" })
+                    .test_support()
                     .flex_1()
-                    .gap_3p5()
                     .p_4()
                     .bg(c.popover)
                     .rounded_xl();
-                if !manual.is_empty() {
-                    body = body.child(heading(t("My notes"), c.primary)).child(manual);
+                let mut body = column().id("note-body").flex_1().gap_3p5();
+                if details {
+                    if !self.has_details(cx) {
+                        body = body.child(self.small(t("No detailed notes for this meeting.")));
+                    }
+                    let manual = self.get("manual", cx);
+                    if !manual.trim().is_empty() {
+                        body = body.child(heading(t("My notes"), c.primary)).child(manual);
+                    }
+                    if !self.topics.topics.is_empty() {
+                        body = body.child(self.topic_list(cx));
+                    }
+                    return d.child(panel.child(body.child(self.chosen()).overflow_y_scrollbar()));
                 }
                 if !self.summary.is_empty() {
                     body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
                 }
-                if !self.topics.topics.is_empty() && !self.ui.visible(Page::Topics) {
-                    body = body.child(self.topic_list(cx));
-                }
-                body = body.child(self.chosen());
                 if self.session.finishing || self.streams.contains_key("final") {
                     if !self.output("final").is_empty() {
                         body = body.child(self.small(self.output("final").to_owned()));
                     }
-                    return d.child(body.overflow_y_scrollbar());
+                    return d.child(panel.child(body.overflow_y_scrollbar()));
                 }
                 body = body.child(self.small(if self.transcript.is_empty() {
                     t("No transcript. Find the recording in the meeting files.")
-                } else if self.summary.is_empty() && !self.topics.topics.is_empty() {
-                    tr(
-                        "Live notes saved with this meeting.",
-                        "Ustalenia zapisano razem ze spotkaniem.",
-                    )
+                } else if self.summary.is_empty() && self.has_details(cx) {
+                    t("No final note. Open Detailed notes.")
                 } else if self.summary.is_empty() {
                     t("No summary. Open the transcript.")
                 } else {
                     t("AI summary · Minuta.md")
                 }));
-                d.child(body.overflow_y_scrollbar())
+                d.child(panel.child(body.overflow_y_scrollbar()))
             }
         }
     }

@@ -20,6 +20,7 @@ type Prepared = (store::MeetingTopics, Vec<(String, String)>, String);
 pub(super) enum Tab {
     #[default]
     Brief,
+    Details,
     Full,
     Questions,
     Quality,
