@@ -220,7 +220,12 @@ pub(super) fn t(key: &str) -> &str {
         "Save" => "Zapisz",
         "Meeting files" => "Pliki spotkania",
         "Resume" => "Wznów",
-        "Notes" => "Notatka",
+        "Final note" => "Notatka końcowa",
+        "Detailed notes" => "Notatki szczegółowe",
+        "No detailed notes for this meeting." => "Brak szczegółowych notatek z tego spotkania.",
+        "No final note. Open Detailed notes." => {
+            "Brak notatki końcowej. Otwórz notatki szczegółowe."
+        }
         "Transcript" => "Transkrypcja",
         "Quality" => "Jakość",
         "No saved questions yet. Ask about this meeting." => {
@@ -330,7 +335,6 @@ pub(super) fn t(key: &str) -> &str {
         "Hints, questions and summaries" => "Podpowiedzi, pytania i podsumowania",
         "Hints" => "Podpowiedzi",
         "Questions during and after meetings" => "Pytania podczas i po spotkaniu",
-        "Final summary" => "Podsumowanie końcowe",
         "Set up API keys" => "Ustaw klucze API",
         "Spoken languages" => "Języki rozmowy",
         "Add automatically" => "Dodawaj automatycznie",
@@ -415,8 +419,10 @@ pub(super) fn t(key: &str) -> &str {
         "unpriced" => "brak wyceny",
         "Partial total" => "Suma częściowa",
         "Total ≈" => "Razem ≈",
-        "Partial rate" => "Stawka częściowa",
-        "Average" => "Średnio",
+        "Live LLM" => "LLM na żywo",
+        "Other LLM" => "Pozostałe LLM",
+        "Partial live rate" => "Koszt na żywo (częściowy)",
+        "Live rate" => "Koszt na żywo",
         "Wait" => "Czekanie",
         "First text" => "Pierwszy tekst",
         "Total" => "Całość",

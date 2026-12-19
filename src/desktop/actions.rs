@@ -575,6 +575,7 @@ impl Desktop {
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     board::consolidate(&mut v.topics, &v.turns, &v.transcript, &m.manual, true);
+                    v.select_saved_notes(cx);
                     v.list.set_follow_mode(FollowMode::Normal);
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);

@@ -88,7 +88,7 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
         audio += c["audio_usd"].as_f64().unwrap_or_default();
         usage += c["llm_usd"].as_f64().unwrap_or_default();
         missing += c["missing"].as_u64().unwrap_or_default() + u64::from(c["audio_usd"].is_null());
-        partial |= c["partial_audio"] == true;
+        partial |= c["partial_audio"] == true || c["audio_usd"].is_null();
         tasks.extend(c["tasks"].as_array().into_iter().flatten());
     }
     (
@@ -136,9 +136,10 @@ impl Desktop {
                     "memory" => "Conversation analysis",
                     "hint" => "Hints",
                     "summary" => "Live notes",
-                    "final" => "Final summary",
+                    "final" | "digest" => "Final note",
                     "ask" => "Live questions",
-                    _ => "Post-meeting questions",
+                    "followup" => "Post-meeting questions",
+                    _ => "Other LLM",
                 });
                 d = d
                     .child(
@@ -261,6 +262,33 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_rate_and_saved_totals_use_separate_model_charges() {
+        use super::super::meeting::values;
+        use serde_json::json;
+        let meeting = json!({"duration":1_800_000,"costs":{
+            "audio_usd":0.2,"llm_usd":0.75,"tasks":[
+                {"mode":"memory","usd":0.1},{"mode":"hint","usd":0.15},
+                {"mode":"ask","usd":0.05},{"mode":"final","usd":0.3},
+                {"mode":"digest","usd":0.1},{"mode":"followup","usd":0.05}
+            ]
+        }});
+        let (cost, ms, _) = super::aggregate(&[&meeting, &meeting]);
+        let rows = values(&cost, ms);
+        assert!(rows.contains(&("Live LLM", "0.6000 USD".into())));
+        assert!(rows.contains(&("Final note", "0.8000 USD".into())));
+        assert!(rows.contains(&("Post-meeting questions", "0.1000 USD".into())));
+        assert!(rows.contains(&("Total ≈", "1.9000 USD".into())));
+        assert!(rows.contains(&("Live rate", "1.000 USD/h".into())));
+
+        let partial = json!({"audio_usd":0.2,"llm_usd":0.15,"missing":1,
+            "tasks":[{"mode":"final","usd":0,"missing":1}]});
+        let rows = values(&partial, 0);
+        assert!(rows.contains(&("Other LLM", "0.1500 USD".into())));
+        assert!(rows.contains(&("Final note", "unpriced".into())));
+        assert!(rows.contains(&("Partial live rate", "—".into())));
+    }
+
     #[test]
     fn costs_show_rates_and_active_channels() {
         use super::{audio_lines, price, tokens};

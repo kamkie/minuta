@@ -9,7 +9,10 @@ impl Desktop {
             .child(self.button(A::AddToggle, t("＋ Add topic"), cx))
             .child(self.topic_editor(cx))
             .child(self.goal_view(cx))
-            .child(self.topic_list(cx))
+            .when(
+                self.recording || self.id.is_none() || self.session.tab != Tab::Details,
+                |panel| panel.child(self.topic_list(cx)),
+            )
             .child(self.references_view(cx))
     }
 

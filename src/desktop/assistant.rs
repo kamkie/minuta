@@ -608,6 +608,7 @@ impl Desktop {
                 mode = Some("final");
             } else {
                 self.session.finishing = false;
+                self.select_saved_notes(cx);
                 if self.summary.is_empty()
                     && !self.topics.topics.is_empty()
                     && let Some(id) = &self.id

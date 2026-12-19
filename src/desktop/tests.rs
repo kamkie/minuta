@@ -473,6 +473,38 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext) {
+    use super::Tab;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.summary = "## Release plan\n\nReady for review.".into();
+            v.topics.topics = serde_json::from_value(serde_json::json!([
+                {"title":"Release date","status":"open","detail":"Confirm Friday."}
+            ]))
+            .unwrap();
+            v.session.tab = Tab::Brief;
+            v.select_saved_notes(cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("brief").len(), 1);
+        assert!(w.find_all(("topic-title", 0usize)).is_empty());
+        w.click("Tab(Details)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("saved-details").len(), 1);
+        assert_eq!(w.find_all(("topic-title", 0usize)).len(), 1);
+        assert!(w.find_all("brief").is_empty());
+        w.click("Tab(Brief)", cx);
+        entity.update(cx, |v, cx| {
+            v.summary.clear();
+            v.select_saved_notes(cx);
+            assert_eq!(v.session.tab, Tab::Details);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn saved_tabs_defer_inspection_and_reset_review(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
