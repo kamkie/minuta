@@ -692,7 +692,15 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         if let Some(task) = compression {
             match task.await.map_err(|e| e.to_string()).and_then(|r| r) {
                 Ok(recording::Outcome::Empty) => {}
-                Ok(recording::Outcome::Compressed) => file = file.replace(".wav", ".flac"),
+                Ok(recording::Outcome::Compressed { wav_kept }) => {
+                    file = file.replace(".wav", ".flac");
+                    if wav_kept {
+                        compression_error = Some(crate::i18n::tr(
+                            "FLAC saved. The original WAV could not be removed.",
+                            "Zapisano FLAC. Nie udało się usunąć oryginalnego pliku WAV."
+                        ).to_string());
+                    }
+                }
                 Err(e) => compression_error = Some(localized_format!(
                     crate::i18n::current(),
                     "Could not finish FLAC conversion. Kept the WAV recording. {e}",

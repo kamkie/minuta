@@ -17,7 +17,7 @@ pub fn stem(file: &str) -> Option<&str> {
 
 pub enum Outcome {
     Empty,
-    Compressed,
+    Compressed { wav_kept: bool },
 }
 
 pub fn compress(path: &Path) -> Result<Outcome> {
@@ -64,8 +64,16 @@ fn convert(path: &Path) -> Conversion<Outcome> {
     verify(&mut wav, temp.path())?;
     temp.persist_noclobber(path.with_extension("flac"))?;
     drop(wav);
-    fs::remove_file(path)?;
-    Ok(Outcome::Compressed)
+    // A player or scanner can temporarily deny deletion on Windows.
+    for delay in [0, 50, 150, 300] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(Outcome::Compressed { wav_kept: false }),
+            Err(e) if e.raw_os_error() == Some(32) => continue,
+            Err(_) => break,
+        }
+    }
+    Ok(Outcome::Compressed { wav_kept: true })
 }
 
 fn verify(wav: &mut WavReader<BufReader<fs::File>>, path: &Path) -> Conversion<()> {
@@ -166,6 +174,25 @@ mod tests {
                 .unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn locked_wav_does_not_invalidate_published_flac() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("audio.wav");
+        write_wav(&wav, 4);
+        let _lock = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&wav)
+            .unwrap();
+        assert!(matches!(
+            compress(&wav),
+            Ok(Outcome::Compressed { wav_kept: true })
+        ));
+        assert!(wav.exists());
+        assert_eq!(duration_ms(&wav.with_extension("flac")).unwrap(), 5000);
     }
 
     #[test]
