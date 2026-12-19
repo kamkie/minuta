@@ -7,6 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
+const MISSING_SPEECH_MS: u64 = 650;
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Turn {
     pub start: u64,
@@ -69,7 +71,7 @@ impl Turn {
             Some("alfabet")
         } else if text.starts_with("[niepotwierdzone]") {
             Some("niepotwierdzone")
-        } else if self.voiced >= 650 && self.line.is_empty() {
+        } else if self.voiced >= MISSING_SPEECH_MS && self.line.is_empty() {
             Some("brak tekstu")
         } else if self.voiced >= 3000 && text.split_whitespace().count() as u64 * 1500 < self.voiced
         {
@@ -79,9 +81,9 @@ impl Turn {
         }
     }
     fn clip(&self, dir: &Path) -> Result<Vec<i16>> {
-        self.read_clip(dir, false)
+        Ok(self.read_clip(dir, false)?.pcm)
     }
-    fn read_clip(&self, dir: &Path, automatic: bool) -> Result<Vec<i16>> {
+    fn read_clip(&self, dir: &Path, automatic: bool) -> Result<recording::RepairClip> {
         let valid = recording::stem(&self.file).is_some_and(|stem| {
             stem == "audio"
                 || stem
@@ -99,7 +101,10 @@ impl Turn {
         if automatic && self.source == 0 {
             recording::repair_mic(&path, start, length)
         } else {
-            recording::clip(&path, self.source, start, length)
+            Ok(recording::RepairClip {
+                pcm: recording::clip(&path, self.source, start, length)?,
+                echo_reduced: false,
+            })
         }
     }
 }
@@ -537,6 +542,20 @@ fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<(
     Ok(())
 }
 
+fn has_repair_speech(clip: &recording::RepairClip) -> bool {
+    let Some((_, _, voiced)) = speech_range(&clip.pcm) else {
+        return false;
+    };
+    // Echo can make an empty turn qualify for repair. Recheck the remaining
+    // speech, keeping even a short reply above twice the live speech threshold.
+    !clip.echo_reduced
+        || voiced >= MISSING_SPEECH_MS
+        || clip
+            .pcm
+            .chunks_exact(1200)
+            .any(|frame| live::rms(frame) > 2. * 115.)
+}
+
 // Steady hum can exceed the normal speech threshold for minutes.
 // Check for changing energy within the voiced frames themselves.
 fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
@@ -714,8 +733,8 @@ impl Archive {
             if turn.end <= turn.start {
                 continue;
             }
-            let pcm = range.read_clip(dir, latest)?;
-            if pcm.len() < 3600 || (turn.line.is_empty() && speech_range(&pcm).is_none()) {
+            let clip = range.read_clip(dir, latest)?;
+            if clip.pcm.len() < 3600 || (turn.line.is_empty() && !has_repair_speech(&clip)) {
                 continue;
             }
             let mut s = settings.clone();
@@ -724,7 +743,7 @@ impl Archive {
                 s.context.extend(previous.text().chars().take(350));
             }
             let mut sent = 0;
-            let result = live::replay(&s, &pcm, &mut sent).await;
+            let result = live::replay(&s, &clip.pcm, &mut sent).await;
             if sent > 0 {
                 bill(sent)?
             }
@@ -1074,11 +1093,27 @@ mod tests {
                 ..Turn::default()
             };
             let range = 1257 * 24..1843 * 24;
-            assert_eq!(turn.read_clip(dir, true).unwrap(), live[range.clone()]);
+            let filtered = turn.read_clip(dir, true).unwrap();
+            assert!(filtered.echo_reduced);
+            assert_eq!(filtered.pcm, live[range.clone()]);
             assert_eq!(turn.clip(dir).unwrap(), mic[range.clone()]);
             turn.source = 1;
-            assert_eq!(turn.read_clip(dir, true).unwrap(), output[range]);
+            assert_eq!(turn.read_clip(dir, true).unwrap().pcm, output[range]);
         }
+    }
+
+    #[test]
+    fn weak_echo_remnants_do_not_trigger_repair_but_a_short_reply_can() {
+        let mut clip = recording::RepairClip {
+            pcm: [vec![0; 12000], vec![70; 2400], vec![150; 2400]].concat(),
+            echo_reduced: true,
+        };
+        assert!(!has_repair_speech(&clip));
+        clip.echo_reduced = false;
+        assert!(has_repair_speech(&clip));
+        clip.echo_reduced = true;
+        clip.pcm.extend([500; 1200]);
+        assert!(has_repair_speech(&clip));
     }
 
     #[test]
@@ -1098,7 +1133,7 @@ mod tests {
         }
         wav.finalize().unwrap();
         assert_eq!(
-            recording::repair_mic(&path, 37, 100).unwrap(),
+            recording::repair_mic(&path, 37, 100).unwrap().pcm,
             (888..2401).collect::<Vec<i16>>()
         );
     }

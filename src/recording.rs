@@ -168,23 +168,36 @@ pub fn clip(path: &Path, source: usize, start_ms: u64, length_ms: u64) -> Result
         .collect())
 }
 
-pub fn repair_mic(path: &Path, start_ms: u64, length_ms: u64) -> Result<Vec<i16>> {
+pub struct RepairClip {
+    pub pcm: Vec<i16>,
+    pub echo_reduced: bool,
+}
+
+pub fn repair_mic(path: &Path, start_ms: u64, length_ms: u64) -> Result<RepairClip> {
     // Start on the recording's 50 ms grid. One second covers the delay
     // search, correlation windows and remembered reflection before the clip.
     let start = start_ms.saturating_sub(1000) / 50 * 50;
     let lead = start_ms - start;
     let length = length_ms.min(30000);
     let (channels, samples) = read_frames(path, start, (lead + length).div_ceil(50) * 50)?;
-    let pcm = if channels == 2 {
-        crate::audio::filtered_mic(&samples)
-    } else {
-        samples
-    };
-    Ok(pcm
+    let skip = lead as usize * 24;
+    let count = length as usize * 24;
+    if channels == 1 {
+        return Ok(RepairClip {
+            pcm: samples.into_iter().skip(skip).take(count).collect(),
+            echo_reduced: false,
+        });
+    }
+    let pcm: Vec<_> = crate::audio::filtered_mic(&samples)
         .into_iter()
-        .skip(lead as usize * 24)
-        .take(length as usize * 24)
-        .collect())
+        .skip(skip)
+        .take(count)
+        .collect();
+    let echo_reduced = pcm
+        .iter()
+        .zip(samples.chunks_exact(2).skip(skip))
+        .any(|(&mic, frame)| mic != frame[0]);
+    Ok(RepairClip { pcm, echo_reduced })
 }
 
 fn read_frames(path: &Path, start_ms: u64, length_ms: u64) -> Result<(usize, Vec<i16>)> {
