@@ -532,6 +532,135 @@ fn processing_and_close_warnings(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn live_notes_keep_manual_text_and_track_reviewed_topics(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let note = "Plan środy\nŁódź i Gdańsk\nAdres biura";
+    let line = "Łódź i Gdańsk";
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.select_panel(Page::Topics, w, cx);
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = false;
+            v.begin_session();
+            v.set("manual", note, w, cx);
+            let start = note.find(line).unwrap();
+            v.areas["manual"].update(cx, |editor, cx| {
+                editor.set_selections(vec![(start..start + line.len(), false)], cx);
+            });
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("rail/Panel(Topics)").is_empty());
+        assert_eq!(w.find_all("Goal").len(), 1);
+        assert!(w.find_all("Summary").is_empty());
+        w.click("ToggleNotes(Goal)", cx);
+        w.render_frame(cx);
+        w.click("TrackNote", cx);
+        w.render_frame(cx);
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.get("topic", cx), line);
+            assert!(v.topics.topics.is_empty());
+            v.set("topic", "Uzgodnić trasę", w, cx);
+        });
+        w.click("Topic", cx);
+        w.render_frame(cx);
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.topics.topics[0].title, "Uzgodnić trasę");
+            assert_eq!(v.get("manual", cx), note);
+            assert_eq!(
+                crate::store::topics(&v.backend.root.join(ID))
+                    .unwrap()
+                    .topics
+                    .len(),
+                1
+            );
+            let cursor = note.find("Gdańsk").unwrap();
+            v.areas["manual"].update(cx, |editor, cx| {
+                editor.set_selections(vec![(cursor..cursor, false)], cx);
+            });
+            v.click(A::TrackNote, w, cx);
+            assert_eq!(v.get("topic", cx), line);
+            v.set("topic", "", w, cx);
+            v.ui.add_topic = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            v.summary = "## Plan\n- Uzgodnić trasę\n- Kolejne kroki".into();
+            v.session.selected = None;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("TrackHighlight(1)").is_empty());
+        w.click("TrackHighlight(2)", cx);
+        w.render_frame(cx);
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.get("topic", cx), "Kolejne kroki");
+            v.summary = "- Updated automatically".into();
+            v.click(A::TrackHighlight(0), w, cx);
+            assert_eq!(v.get("topic", cx), "Kolejne kroki");
+            v.click(A::Topic, w, cx);
+            assert_eq!(v.topics.topics[1].title, "Kolejne kroki");
+            v.click(A::Later(1), w, cx);
+            v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
+            v.click(A::HideNotes, w, cx);
+            v.reveal_topic(1, w);
+            assert!(v.session.expanded[0]);
+            assert!(!v.ui.docked());
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("topic-detail", 1usize)).len(), 1);
+        w.click("rail/HideNotes", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("manual-editor").is_empty());
+        w.click("rail/HideNotes", cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).get("manual", cx), note);
+        assert_eq!(entity.read(cx).summary, "- Updated automatically");
+    });
+}
+
+#[gpui_kit::test]
+fn hint_reveals_offscreen_evidence_in_the_shared_notes_panel(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.prefs.analysis = true;
+            v.sidebar = false;
+            v.begin_session();
+            v.ui.no_notes = true;
+            v.prefs.automatic = false;
+            v.topics.topics = (0..20)
+                .map(|i| {
+                    let raw = serde_json::json!({
+                        "title":format!("Follow up {i}"),"id":format!("item-{i}"),
+                        "status":"open","detail":"Check schedule"
+                    });
+                    serde_json::from_value(raw).unwrap()
+                })
+                .collect();
+            let mut hint = sample_hint("When does it start?");
+            hint.topic = "item-19".into();
+            v.hints = vec![hint];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("idea", 0usize), cx);
+        for _ in 0..2 {
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+        }
+        let card = w.find(("topic-title", 19usize)).bounds();
+        let body = w.find("notes-body").bounds();
+        assert!(
+            card.top() >= body.top() && card.bottom() <= body.bottom(),
+            "{card:?} in {body:?}"
+        );
+        assert_eq!(entity.read(cx).session.selected, Some(19));
+        assert!(!entity.read(cx).ui.docked());
+    });
+}
+
+#[gpui_kit::test]
 fn simultaneous_drafts_and_long_topic_titles_wrap_inside_their_panes(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -539,7 +668,7 @@ fn simultaneous_drafts_and_long_topic_titles_wrap_inside_their_panes(cx: &mut Te
             v.recording = true;
             v.sidebar = false;
             v.prefs.analysis = false;
-            v.ui.show(Page::Topics);
+            v.begin_session();
             let long = concat!(
                 "The opening date of the library and the schedule of ",
                 "upcoming events for local schools and families"
@@ -722,9 +851,13 @@ fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
         w.click("rail/HideHints", cx);
         w.click("Fold", cx);
         assert!(entity.read(cx).ui.folded);
-        w.within("rail").click("rail/Panel(Notes)", cx);
+        assert!(w.find_all("rail/Panel(Notes)").is_empty());
+        assert!(w.find_all("rail/Panel(Topics)").is_empty());
+        w.click("Fold", cx);
+        w.render_frame(cx);
         w.within("rail").click("rail/Panel(Ask)", cx);
-        assert!(entity.read(cx).ui.visible(Page::Notes) && entity.read(cx).ui.visible(Page::Ask));
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        assert_eq!(w.find_all("notes-body").len(), 1);
         w.render_frame(cx);
         entity.update(cx, |v, cx| {
             assert!(!v.can_close(cx));

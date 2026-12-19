@@ -3,7 +3,6 @@ use super::*;
 
 pub(super) fn name(p: Page) -> &'static str {
     t(match p {
-        Page::Notes => "My notes",
         Page::Ask => "Questions",
         Page::Topics => "Topics",
         Page::Models => "Models and account",
@@ -304,15 +303,6 @@ impl Desktop {
             let mut section = column().px_3p5().pb_2p5().child(header);
             if p == Page::Ask {
                 section = section.child(self.qa(cx));
-            } else if p == Page::Notes {
-                section = section
-                    .child(
-                        Textarea::new(&self.areas["manual"])
-                            .flex_1()
-                            .min_h_0()
-                            .aria_label(t("My notes")),
-                    )
-                    .child(self.chosen());
             } else {
                 section = section.child(
                     column()

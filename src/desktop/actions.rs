@@ -69,6 +69,9 @@ pub(super) enum UiAction {
     HideHints,
     HideNotes,
     Fold,
+    ToggleNotes(NotesSection),
+    TrackNote,
+    TrackHighlight(usize),
     ShowWhy,
     UndoHint,
     Tab(Tab),
@@ -494,6 +497,9 @@ impl Desktop {
         self.reply = None;
         self.summary.clear();
         self.questions.clear();
+        self.ui.add_topic = false;
+        self.ui.goal = false;
+        self.ui.references = false;
         self.topics = Default::default();
         self.topic_error = None;
         self.editing = None;
@@ -572,6 +578,8 @@ impl Desktop {
         );
     }
     pub(super) fn begin_session(&mut self) {
+        self.ui.start_notes();
+        self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
         self.generation += 1;
         self.streams.clear();
         let ms = self.ms();
@@ -685,7 +693,6 @@ impl Desktop {
         self.session.stopping = true;
         self.ui.work_started = Some(Instant::now());
         self.ui.work_seconds = 0;
-        self.ui.remove(Page::Notes);
         self.ui.remove(Page::Ask);
         self.session.image = None;
         self.hover = false;
@@ -1124,7 +1131,6 @@ impl Desktop {
                 self.clear_keys(w, cx);
             }
             Page::Models => self.ui.picker.clear(),
-            Page::Notes => self.areas["manual"].update(cx, |e, cx| e.focus(w, cx)),
             Page::Ask => {
                 self.ui.answer_scroll.scroll_to_bottom();
                 self.areas["question"].update(cx, |e, cx| e.focus(w, cx));
@@ -1573,7 +1579,7 @@ impl Desktop {
         if normalized.is_empty() {
             return Ok(());
         }
-        if let Some(at) = topics
+        let index = if let Some(at) = topics
             .topics
             .iter()
             .position(|topic| hint_key(&topic.title) == normalized)
@@ -1581,6 +1587,7 @@ impl Desktop {
             if !matches!(topics.topics[at].status, store::TopicStatus::Open) {
                 self.command(A::Reopen(at), w, cx)?;
             }
+            at
         } else {
             if let Some(removed) = topics.memory["removed"].as_array_mut() {
                 removed.retain(|key| key.as_str() != Some(&normalized));
@@ -1594,8 +1601,12 @@ impl Desktop {
             });
             self.commit_topics(topics, cx)?;
             self.session.undo_topic = None;
-        }
+            self.topics.topics.len() - 1
+        };
         self.ui.add_topic = false;
+        if self.recording {
+            self.reveal_topic(index, w);
+        }
         self.set("topic", "", w, cx);
         Ok(())
     }

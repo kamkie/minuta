@@ -6,6 +6,7 @@ mod conversation;
 mod devices;
 mod documents;
 mod hints;
+mod live_notes;
 mod meeting;
 mod panels;
 mod preferences;
@@ -20,6 +21,7 @@ mod topics;
 mod view;
 mod workspace;
 use actions::{Flag, UiAction as A};
+use live_notes::NotesSection;
 use resources::{prompt, t};
 use workspace::*;
 
@@ -208,7 +210,6 @@ enum Page {
     Update,
     History,
     Locale,
-    Transcript,
     Speaker,
 }
 
@@ -461,7 +462,7 @@ impl Desktop {
                         TextareaState::new(window, cx)
                             .placeholder(placeholder(name))
                             .rows(match name {
-                                "manual" => 8,
+                                "manual" => 3,
                                 "question" => 2,
                                 _ => 4,
                             })

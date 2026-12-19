@@ -109,15 +109,25 @@ Pin a hint to keep its exact wording at the top until you unpin or dismiss it. Y
 
 Select the history icon above the live hints or **Hint history** in a saved meeting. Search the meeting’s past suggestions by wording or explanation. The list includes expired and addressed suggestions with their original times. Earlier meetings show the entries retained in their local `topics.json`.
 
+### Live notes
+
+The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
+
+- **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
+- **Topics** counts open subjects. Add one yourself or expand a card to review the evidence. Selecting a linked hint opens the corresponding card in this panel.
+- **Highlights** shows generated working notes. Click **＋** beside a bullet to draft a topic. A bullet that exactly matches a tracked title, detail, known fact or open question appears only in the topic. Custom layouts such as tables and nested lists keep their Markdown formatting. **Refresh** updates the generated notes and leaves your text and topic draft intact.
+
+With analysis off, you can still write notes and track topics manually.
+
 For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
 
 ### Meeting goal and topics
 
-Open **Meeting goal and topics** before or during a call. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned hints are saved in the meeting’s local `topics.json`. Pins reappear when you resume the meeting. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
+Before a call, open **Meeting goal and topics**. During recording, select the clipboard icon in the **Live notes** header for your goal and reference files. Select **Change** to describe your role and objective, or leave it blank for Minuta to infer them from the conversation. The goal, topics, supporting excerpts, recent suggestions and pinned hints are saved in the meeting’s local `topics.json`. Pins reappear when you resume the meeting. Ask, live notes and final notes share the goal and topic state. The assistant distinguishes suggested wording from a question actually asked in the transcript.
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Expand a topic to see what the speaker said and any remaining questions.
 
-**Open** shows unresolved issues first. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
+Open topics appear first. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
 
 - Select **＋ Add topic** to keep track of a question yourself.
 - Expand a row to inspect the intent, known facts and transcript excerpts. **Bring back** asks for a way to return to the subject.
