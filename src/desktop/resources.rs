@@ -6,10 +6,10 @@ pub(super) fn prompt(key: &str) -> &'static str {
             "Reply in the language of the question. Start with a direct answer. Cite relevant statements and identify any missing facts needed to reach a conclusion."
         }
         "summary_prompt" => {
-            "Write in English, preserving technical terms. List decisions, tasks with owners and deadlines, and open questions as bullet points. Omit empty sections."
+            "Write in English. Group related observations under clear topic titles. Capture decisions, actions, owners, deadlines and open questions. Update earlier facts when someone confirms or corrects them."
         }
         "hint_prompt" => {
-            "Give concise, distinct suggestions I can say directly. Prioritize a reply, then gaps and useful follow-ups."
+            "Give one concise cue I can say now. Prioritize a direct reply, then a useful question or next step. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening."
         }
         "final_prompt" => {
             "Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions."
@@ -117,12 +117,20 @@ pub(super) fn t(key: &str) -> &str {
         "Questions" => "Pytania",
         "Hint" => "Podpowiedź",
         "Live notes" => "Notatka na żywo",
-        "Give concise, distinct suggestions I can say directly. Prioritize a reply, then gaps and useful follow-ups." => {
-            "Zaproponuj różne, krótkie wypowiedzi. Najpierw daj konkretną odpowiedź, potem wskaż luki i zaproponuj, o co dopytać."
+        "Give one concise cue I can say now. Prioritize a direct reply, then a useful question or next step. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening." => {
+            "Podpowiedz jedno krótkie zdanie, które mogę teraz powiedzieć. Najpierw zaproponuj odpowiedź, potem przydatne pytanie lub kolejny krok. Uwzględnij, co zmieniło się od ostatniej podpowiedzi. Jeśli sprawa jest już załatwiona, poczekaj na nową okazję."
         }
-        "Analysis reads new turns before hints. Both use your plan or API balance. On demand runs both manually." => {
-            "Analiza uwzględnia nowe wypowiedzi przed podpowiedziami. Oba modele korzystają z planu lub salda API. Tryb ręczny uruchamia oba na żądanie."
+        "Topics and hints run separately. Edit each prompt in Prompts. Higher effort may increase latency and cost." => {
+            "Tematy i podpowiedzi są generowane osobno. Instrukcje dla obu zadań znajdziesz w sekcji Prompty. Większy wysiłek może wydłużyć czas odpowiedzi i zwiększyć koszt."
         }
+        "Topics and live notes" => "Tematy i notatki na żywo",
+        "Effort" => "Wysiłek",
+        "Auto" => "Autom.",
+        "Default" => "Domyślny",
+        "None" => "Brak",
+        "High" => "Wysoki",
+        "Very high" => "Bardzo wysoki",
+        "Maximum" => "Maksymalny",
         "Topics" => "Tematy",
         "Conversation analysis" => "Analiza rozmowy",
         "Meeting goal" => "Cel spotkania",
@@ -366,8 +374,8 @@ pub(super) fn t(key: &str) -> &str {
         "Reply in the language of the question. Start with a direct answer. Cite relevant statements and identify any missing facts needed to reach a conclusion." => {
             "Odpowiedz w języku pytania. Zacznij od konkretnej odpowiedzi. Przywołaj istotne wypowiedzi i zaznacz, czego brakuje do rozstrzygnięcia sprawy."
         }
-        "Write in English, preserving technical terms. List decisions, tasks with owners and deadlines, and open questions as bullet points. Omit empty sections." => {
-            "Pisz po polsku, zachowując angielskie terminy techniczne. Wypunktuj ustalenia, zadania z właścicielami i terminami oraz otwarte pytania. Pomiń puste sekcje."
+        "Write in English. Group related observations under clear topic titles. Capture decisions, actions, owners, deadlines and open questions. Update earlier facts when someone confirms or corrects them." => {
+            "Pisz po polsku. Grupuj powiązane obserwacje pod czytelnymi tytułami tematów. Zapisuj decyzje, zadania, osoby odpowiedzialne, terminy i otwarte pytania. Aktualizuj fakty, kiedy ktoś je potwierdzi lub skoryguje."
         }
         "Full notes" => "Pełna notatka",
         "Summarize when the meeting ends" => "Podsumuj przy zakończeniu spotkania",

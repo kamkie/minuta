@@ -73,7 +73,11 @@ impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter().any(|r| {
             r.turn_id == self.turn_id
-                && format!(" {} ", hint_key(&r.raw_text)).contains(&format!(" {} ", self.quote))
+                && format!(
+                    " {} ",
+                    hint_key(r.manual_edit.as_deref().unwrap_or(&r.raw_text))
+                )
+                .contains(&format!(" {} ", self.quote))
         })
     }
 }
@@ -450,7 +454,6 @@ impl Desktop {
             if answer.valid(&self.turns)
                 && let Some(h) = self.hints.iter_mut().find(|h| h.hint_id == answer.hint_id)
                 && !h.pinned
-                && h.topic.is_empty()
                 && h.text == answer.text
             {
                 h.hidden = true;
@@ -907,7 +910,6 @@ impl Desktop {
             .filter(|h| {
                 !h.hidden
                     && !h.pinned
-                    && h.topic.is_empty()
                     && !self
                         .session
                         .addressed
@@ -943,7 +945,9 @@ impl Desktop {
             self.session.observed_note = Some(extra.manual.clone());
             self.session.note_due = None;
         }
-        let model = self.get(&format!("{mode}_model"), cx);
+        let field = format!("{mode}_model");
+        let model = self.get(&field, cx);
+        extra.effort = self.prefs.effort(&field, &model).to_owned();
         if (self.recording || self.session.finishing)
             && matches!(mode, "memory" | "ask" | "hint")
             && crate::notes::provider(&model) == "openai"
@@ -1211,9 +1215,30 @@ impl Desktop {
             ..Default::default()
         });
 
-        Some(
-            json!({"commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),"direct":direct && !requested && !self.session.finishing,"priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,"requested":requested,"while_listening":listening,"review_followup":review_followup,"current":current,"reword":reword,"pinned":self.topics.memory["pins"],"dismissed":self.topics.memory["dismissed"]}),
-        )
+        let models = ["memory_model", "hint_model"].map(|field| {
+            let model = self.get(field, cx);
+            let mode = field.trim_end_matches("_model");
+            let effort =
+                crate::notes::effort::resolve(&model, mode, self.prefs.effort(field, &model));
+            let last = self.meter["costs"]["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|task| task["mode"] == mode && task["model"] == model)
+                .map(|task| &task["timing"]["last"]["total_ms"]);
+            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last})
+        });
+        Some(json!({
+            "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
+            "direct":direct && !requested && !self.session.finishing,
+            "priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,
+            "requested":requested,"while_listening":listening,"review_followup":review_followup,
+            "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
+            "dismissed":self.topics.memory["dismissed"],
+            "resolved":self.topics.memory["resolved_hints"],
+            "minuta":{"models":models,"elapsed_ms":self.ms(),"automatic_hints":self.prefs.automatic,
+                "live_notes":self.prefs.auto_notes,"transcription":self.get("speech",cx)}
+        }))
     }
     fn extra(
         &self,
@@ -1318,6 +1343,10 @@ impl Desktop {
             _ => "request_started",
         };
         let mut event = json!({"kind":kind,"mode":mode,"request_id":sent.tag.request_id,"revision":sent.tag.snapshot_revision});
+        event["model"] = json!(model);
+        event["effort"] = json!(
+            crate::notes::effort::resolve(&model, mode, &request.extra.effort).unwrap_or("default")
+        );
         if mode == "hint"
             && let Some(run) = &self.session.hint_run
         {
@@ -1571,6 +1600,16 @@ impl Desktop {
         }
         let manual = self.get("manual", cx);
         board::consolidate(&mut topics, &sent.rows, &sent.snapshot, &manual, false);
+        for answer in &addressed {
+            if answer.valid(&self.turns)
+                && let Some(h) = self
+                    .hints
+                    .iter()
+                    .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
+            {
+                hints::remember_resolution(&mut topics, h, answer.turn_id, &answer.quote);
+            }
+        }
         topics.memory["cursor"] = json!(sent.cursor);
         if self.transcript != sent.snapshot {
             conversation::reconcile_turns(&mut topics, &self.transcript, &self.turns);
@@ -1654,6 +1693,32 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+    #[gpui_kit::test]
+    fn answered_hint_can_retire_independently_of_its_topic(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.set("hint_model", "gemini-4-helium", w, cx);
+                v.set("memory_model", "gpt-6.1-terra", w, cx);
+                v.recording = true;
+                v.begin_session();
+                v.captions("[00:05] Ja · Ada signs off.".into(),cx);
+                v.topics = serde_json::from_value(json!({"topics":[{"title":"Release","id":"ship","status":"open"}]})).unwrap();
+                let h = super::hint_from(&json!({"kind":"ask","text":"Who signs off?","topic":"ship","intent":"approver"})).unwrap();
+                v.session.addressed = super::addressed_hints(
+                    &json!({"addressed":[{"index":0,"turn":0,"quote":"Ada signs off"}]}),
+                    &[(h.hint_id,h.text.clone(),h.intent.clone())],&v.turns,0..1);
+                v.hints.push(h);
+                v.retire_addressed();
+                assert!(v.hints[0].hidden);
+                assert!(conversation::open(&v.topics.topics[0]));
+                let g = v.guidance(String::new(), true, cx).unwrap();
+                assert_eq!(g["minuta"]["models"][1]["effort"], "minimal");
+                assert_eq!(g["minuta"]["models"][0]["effort"], "none");
+            })
+        });
+    }
+
     #[gpui_kit::test]
     fn requested_mic_hint_prefers_live_caption(cx: &mut gpui_kit::TestAppContext) {
         let f = crate::desktop::tests::Fixture::new(cx, true);

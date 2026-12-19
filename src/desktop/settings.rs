@@ -614,6 +614,22 @@ impl Desktop {
                 self.set("delay", arg, w, cx);
                 self.persist(cx)?;
             }
+            A::Effort(field, value) => {
+                let model = self.get(field, cx);
+                let levels = crate::notes::effort::levels(&model);
+                if !levels.is_empty()
+                    && (matches!(value.as_str(), "auto" | "default")
+                        || levels.contains(&value.as_str()))
+                {
+                    let profile = self
+                        .prefs
+                        .profiles
+                        .entry(self.prefs.account.clone())
+                        .or_default();
+                    profile.insert(format!("{field}:effort:{model}"), value);
+                    self.persist(cx)?;
+                }
+            }
             A::HintTime(arg) => {
                 self.prefs.automatic = arg != "0";
                 self.set("hint_seconds", arg, w, cx);
@@ -724,6 +740,13 @@ pub(super) const MODELS: [&str; 5] = [
     "final_model",
 ];
 impl Preferences {
+    pub(super) fn effort(&self, field: &str, model: &str) -> &str {
+        self.profiles
+            .get(&self.account)
+            .and_then(|p| p.get(&format!("{field}:effort:{model}")))
+            .map_or("auto", String::as_str)
+    }
+
     pub(super) fn restore_profile(&mut self) {
         for name in MODELS.into_iter().chain(["languages"]) {
             self.fields.remove(name);

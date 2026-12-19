@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
+pub(crate) mod effort;
 mod socket;
 use serde_json::{Value, json};
 pub use socket::Session;
@@ -27,6 +28,7 @@ pub fn provider(model: &str) -> &'static str {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Extra {
+    pub effort: String,
     pub image: Option<String>,
     pub last_qa: Option<String>,
     pub recent_hints: Vec<String>,
@@ -221,9 +223,12 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             instructions.push_str("\nThis update is for topics and checks only. Omit highlights.");
         }
         if !prompt.trim().is_empty() {
-            instructions.push_str("\nHighlight wording preferences (keep JSON): ");
+            instructions.push_str("\nTopic and live note preferences (keep JSON): ");
             instructions.push_str(prompt);
         }
+    }
+    if mode == "hint" && extra.guidance["direct"] != true {
+        instructions.push_str("\nYou are Minuta's live meeting assistant. guidance.minuta describes the current app settings and last measured request durations. Use those facts when the user discusses Minuta itself. guidance.resolved records completed hints and transcript evidence. Compare the latest turn with the topic's known facts, open gaps, personal notes, current hints and resolved actions. Prefer a genuinely new decision, missing detail or testable next step. Acknowledge a completed check by moving to its implications. If the best suggestion would merely paraphrase the speaker, repeat an earlier recommendation or ask to log an observation already recorded, return checks only.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\n[My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
@@ -241,7 +246,7 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
     }
     let input = input.to_string();
     let model = model.trim();
-    Ok(match provider(model) {
+    let mut body = match provider(model) {
         "gemini" => {
             if !model
                 .bytes()
@@ -257,14 +262,10 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             if let Some(data) = image {
                 parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
             }
-            let mut payload = json!({
+            json!({
                 "systemInstruction": {"parts":[{"text":instructions}]},
                 "contents": [{"role":"user","parts":parts}],
-            });
-            if model == "gemini-4-neon" && matches!(mode, "hint" | "memory") {
-                payload["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":"LOW"}});
-            }
-            payload
+            })
         }
         "claude" => {
             let content = match image {
@@ -297,14 +298,11 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             if matches!(mode, "hint" | "ask") {
                 payload["stream"] = json!(true);
             }
-            if (model == "gpt-6-luna" && matches!(mode, "hint" | "ask" | "memory"))
-                || (model == "gpt-6.1-terra" && matches!(mode, "hint" | "memory"))
-            {
-                payload["reasoning"] = json!({"effort":"none"});
-            }
             payload
         }
-    })
+    };
+    effort::apply(&mut body, model, mode, &extra.effort);
+    Ok(body)
 }
 
 type ModelList = std::collections::BTreeMap<String, &'static str>;
@@ -1423,6 +1421,49 @@ mod tests {
         assert_eq!(input, &claude["messages"][0]["content"]);
         assert_eq!(claude["model"], "claude-test");
         assert!(body("gemini-bad/path").is_err());
+    }
+
+    #[test]
+    fn effort_reaches_each_provider_and_respects_the_model() {
+        let build = |model, mode, effort: &str| {
+            request_body(
+                model,
+                mode,
+                "",
+                "",
+                "Test",
+                "Why?",
+                &Extra {
+                    effort: effort.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let gemini = |mode, effort| {
+            build("gemini-4-helium",mode,effort)["generationConfig"]["thinkingConfig"]["thinkingLevel"].clone()
+        };
+        assert_eq!(gemini("hint", "auto"), "MINIMAL");
+        assert_eq!(gemini("memory", "high"), "HIGH");
+        assert!(gemini("hint", "default").is_null());
+        assert_eq!(
+            build("gpt-6.1-terra", "hint", "low")["reasoning"]["effort"],
+            "low"
+        );
+        assert_eq!(
+            build("gpt-6.3-astra", "digest", "max")["reasoning"]["effort"],
+            "max"
+        );
+        assert!(
+            build("gpt-6.3-astra", "final", "none")
+                .get("reasoning")
+                .is_none()
+        );
+        assert_eq!(
+            build("claude-sonnet-5-5", "ask", "medium")["output_config"]["effort"],
+            "medium"
+        );
+        assert!(build("custom", "memory", "high").get("reasoning").is_none());
     }
 
     #[test]
