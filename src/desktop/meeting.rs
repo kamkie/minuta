@@ -1198,14 +1198,14 @@ impl Desktop {
             }
             Tab::Brief | Tab::Details => {
                 let details = self.session.tab == Tab::Details;
-                let mut body = column()
+                let panel = column()
                     .id(if details { "saved-details" } else { "brief" })
                     .test_support()
                     .flex_1()
-                    .gap_3p5()
                     .p_4()
                     .bg(c.popover)
                     .rounded_xl();
+                let mut body = column().id("note-body").flex_1().gap_3p5();
                 if details {
                     if !self.has_details(cx) {
                         body = body.child(self.small(t("No detailed notes for this meeting.")));
@@ -1217,7 +1217,7 @@ impl Desktop {
                     if !self.topics.topics.is_empty() {
                         body = body.child(self.topic_list(cx));
                     }
-                    return d.child(body.child(self.chosen()).overflow_y_scrollbar());
+                    return d.child(panel.child(body.child(self.chosen()).overflow_y_scrollbar()));
                 }
                 if !self.summary.is_empty() {
                     body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
@@ -1226,7 +1226,7 @@ impl Desktop {
                     if !self.output("final").is_empty() {
                         body = body.child(self.small(self.output("final").to_owned()));
                     }
-                    return d.child(body.overflow_y_scrollbar());
+                    return d.child(panel.child(body.overflow_y_scrollbar()));
                 }
                 body = body.child(self.small(if self.transcript.is_empty() {
                     t("No transcript. Find the recording in the meeting files.")
@@ -1237,7 +1237,7 @@ impl Desktop {
                 } else {
                     t("AI summary · Minuta.md")
                 }));
-                d.child(body.overflow_y_scrollbar())
+                d.child(panel.child(body.overflow_y_scrollbar()))
             }
         }
     }
