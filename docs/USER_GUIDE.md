@@ -72,7 +72,7 @@ Open **Audio** and drag a device higher in its list or use the arrows. Minuta sa
 
 Minuta checks for changes every two seconds during setup and recording. A missing device keeps its rank and appears as **Offline**. Use × to forget it. Recording can start with one working channel. If all devices disconnect during a meeting, Minuta keeps the recording clock running and resumes capture when audio returns. Gaps during a switch can contain silence.
 
-Minuta compares microphone audio with recent playback before transcription. It also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo WAV keeps both original channels. Headphones can help when room reflections still reach the microphone.
+Minuta compares microphone audio with recent playback before transcription. It also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo recording keeps both original channels. Headphones can help when room reflections still reach the microphone.
 
 > [!IMPORTANT]
 > System audio includes every application playing through the active output. Check your devices and let participants know before you start recording.
@@ -179,11 +179,13 @@ Select **Quality** to review short, missing, unconfirmed, or unexpected-script t
 
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 
-**Resume** records another segment with the current devices and models, preserving the timeline, notes, questions, and costs. Audio files are numbered from `audio-0002.wav`. Minuta backs up the earlier export as `Minuta-przed-0002.md` before updating it.
+**Resume** records another segment with the current devices and models, preserving the timeline, notes, questions, and costs. New segments are numbered from `audio-0002.flac`. Minuta backs up the earlier export as `Minuta-przed-0002.md` before updating it.
 
 ## Data and API costs
 
-**Meetings folder** opens `%LOCALAPPDATA%\io.github.kamkie.minuta\Spotkania`. Each meeting has its own folder. New stereo WAVs use about 346 MB per hour. If a connection drops, local WAV recording continues and captions may have gaps.
+**Meetings folder** opens `%LOCALAPPDATA%\io.github.kamkie.minuta\Spotkania`. Each meeting has its own folder. Minuta records stereo WAV audio (about 346 MB per hour). If a connection drops, recording continues and captions may have gaps.
+
+When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` for the first segment). Keep room for both files during conversion. Minuta compares every decoded sample with the WAV before removing it. If conversion fails, Minuta keeps the WAV and shows a warning. Earlier WAV recordings remain unchanged and work alongside new FLAC segments.
 
 | Feature | What it sends |
 | --- | --- |

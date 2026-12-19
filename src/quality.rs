@@ -1,6 +1,7 @@
 //! Persistent alignment between transcript lines and the actual recording clock.
 use crate::{
     live::{self, Captions, Settings},
+    recording,
     store::{self, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -78,41 +79,23 @@ impl Turn {
         }
     }
     fn clip(&self, dir: &Path) -> Result<Vec<i16>> {
-        let valid = self.file == "audio.wav"
-            || self
-                .file
-                .strip_prefix("audio-")
-                .and_then(|v| v.strip_suffix(".wav"))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let valid = recording::stem(&self.file).is_some_and(|stem| {
+            stem == "audio"
+                || stem
+                    .strip_prefix("audio-")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
         if !valid || self.source > 1 || self.end <= self.start || self.start < self.offset {
             return Err(
                 crate::i18n::tr("Missing recording range.", "Brak zakresu nagrania.").into(),
             );
         }
-        let mut wav = hound::WavReader::open(dir.join(&self.file)).map_err(|e| e.to_string())?;
-        let spec = wav.spec();
-        let channels = spec.channels as usize;
-        if !(1..=2).contains(&channels) || spec.sample_rate != 24000 || spec.bits_per_sample != 16 {
-            return Err(crate::i18n::tr(
-                "Unsupported recording format.",
-                "Nieobsługiwany format nagrania.",
-            )
-            .into());
-        }
-        let start = (self.start - self.offset).saturating_mul(24);
-        if start >= u64::from(wav.duration()) {
-            return Err(
-                crate::i18n::tr("Outside the recording.", "Fragment poza nagraniem.").into(),
-            );
-        }
-        wav.seek(start as u32).map_err(|e| e.to_string())?;
-        let samples = (self.end - self.start).min(30000) as usize * 24;
-        wav.samples::<i16>()
-            .skip(self.source % channels)
-            .step_by(channels)
-            .take(samples)
-            .collect::<hound::Result<_>>()
-            .map_err(|e| e.to_string())
+        recording::clip(
+            &dir.join(&self.file),
+            self.source,
+            self.start - self.offset,
+            self.end - self.start,
+        )
     }
 }
 
@@ -190,28 +173,34 @@ impl Sheet {
             end = start;
         }
         rows.reverse();
-        let mut files = vec![(0, "audio.wav".to_owned())];
+        let first = if dir.join("audio.wav").exists() {
+            "audio.wav"
+        } else {
+            "audio.flac"
+        };
+        let mut files = vec![(0, first.to_owned())];
         let mut parts: Vec<_> = fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
                 let file = entry.file_name().to_str()?.to_owned();
-                let n = file
+                let n = recording::stem(&file)?
                     .strip_prefix("audio-")?
-                    .strip_suffix(".wav")?
                     .parse::<u64>()
                     .ok()?;
                 Some((n, file))
             })
             .collect();
-        parts.sort();
+        // Both files may exist if a stop was interrupted after publication.
+        parts.sort_by_key(|(n, file)| (*n, file.ends_with(".flac")));
+        parts.dedup_by_key(|(n, _)| *n);
         for (_, file) in parts {
             let (offset, previous) = files.last().unwrap();
-            let Ok(wav) = hound::WavReader::open(dir.join(previous)) else {
+            let Ok(ms) = recording::duration_ms(&dir.join(previous)) else {
                 break;
             };
-            files.push((offset + u64::from(wav.duration()) / 24, file));
+            files.push((offset + ms, file));
         }
         let mut gaps = Vec::new();
         for row in &mut rows {
@@ -356,7 +345,7 @@ impl Archive {
             }
             data.undo = None;
             // A previous stop may have saved the resumed transcript but
-            // failed to index the additional WAV. Preserve the known prefix.
+            // failed to index the additional segment. Preserve the known prefix.
             let tail = lines.collect::<Vec<_>>().join("\n");
             if !tail.is_empty() {
                 let extra = Sheet::legacy(dir, &tail, duration);
@@ -500,11 +489,10 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     archive.save(dir)
 }
 
-// Independently check the local WAV for speech skipped during disconnection,
+// Independently check the local recording for speech skipped during disconnection,
 // queue overflow or shutdown. Only uncovered intervals need to be decoded.
 fn add_gaps(dir: &Path, file: &str, c: &Captions, sheet: &mut Sheet) -> Result<()> {
-    let wav = hound::WavReader::open(dir.join(file)).map_err(|e| e.to_string())?;
-    let end = c.offset_ms + u64::from(wav.duration()) / 24;
+    let end = c.offset_ms + recording::duration_ms(&dir.join(file))?;
     let mut added = Vec::new();
     for source in 0..2 {
         let mut cursor = c.offset_ms;
@@ -1007,6 +995,36 @@ mod tests {
         assert_eq!(store::document(&dir).unwrap().transcript, text);
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn mixed_archive_preserves_segment_offsets_and_channels() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for (i, name) in ["audio.wav", "audio-0002.wav", "audio-0003.wav"]
+            .iter()
+            .enumerate()
+        {
+            let path = dir.join(name);
+            let mut wav = hound::WavWriter::create(&path, crate::audio::SPEC).unwrap();
+            for _ in 0..24000 {
+                wav.write_sample(10 + i as i16).unwrap();
+                wav.write_sample(20 + i as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            if i != 0 {
+                recording::compress(&path).unwrap();
+            }
+        }
+        assert_eq!(
+            crate::next_segment(dir).unwrap(),
+            dir.join("audio-0004.wav")
+        );
+        let sheet = Sheet::legacy(dir, "[00:00] Ja · A\n[00:01] Ewa · B\n[00:02] Ja · C", 3000);
+        assert_eq!(sheet.turns.len(), 3);
+        for (turn, expected) in sheet.turns.iter().zip([10, 21, 12]) {
+            assert_eq!(turn.clip(dir).unwrap(), vec![expected; 24000]);
+        }
+    }
+
     #[test]
     fn resumed_session_recovers_missing_turn_from_correct_side() {
         let dir = fixture();

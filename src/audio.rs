@@ -24,7 +24,7 @@ pub struct Packet {
     pub pcm: Vec<i16>,
 }
 
-const SPEC: hound::WavSpec = hound::WavSpec {
+pub(crate) const SPEC: hound::WavSpec = hound::WavSpec {
     channels: 2,
     sample_rate: RATE,
     bits_per_sample: 16,
