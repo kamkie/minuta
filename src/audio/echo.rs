@@ -9,6 +9,7 @@ pub enum EchoMode {
     Classic,
     Subtract,
     Aec3,
+    Nlms,
 }
 
 #[derive(Default)]
@@ -16,7 +17,9 @@ pub(super) struct Processor {
     mode: EchoMode,
     generation: usize,
     classic: Option<PlaybackEcho>,
-    subtraction: Subtraction,
+    alignment: Alignment,
+    previous: Option<(usize, f32)>,
+    nlms: Nlms,
     adaptive: Option<linear::LinearPipeline>,
 }
 
@@ -50,8 +53,13 @@ impl Processor {
         for (out, frame) in mic.iter_mut().zip(frames) {
             *out = frame[0];
         }
-        if self.mode == EchoMode::Subtract {
-            self.subtraction.apply(frames, &mut mic);
+        if matches!(self.mode, EchoMode::Subtract | EchoMode::Nlms) {
+            let fit = self.alignment.update(frames, &mic);
+            if self.mode == EchoMode::Nlms {
+                self.nlms.apply(&self.alignment.history, fit, &mut mic);
+            } else {
+                self.subtract(frames.len(), fit, &mut mic);
+            }
             return mic;
         }
         if let Some(pipeline) = self.adaptive.as_mut() {
@@ -97,23 +105,14 @@ fn cancel(
 // Fit one delayed, signed copy of playback to the microphone. Search at
 // 8 kHz, then refine at the capture rate so we can subtract actual samples.
 #[derive(Default)]
-struct Subtraction {
+struct Alignment {
     history: Vec<f32>,
     candidate: Option<usize>,
-    previous: Option<(usize, f32)>,
 }
 
-impl Subtraction {
-    fn apply(&mut self, frames: &[[f32; 2]], mic: &mut [f32; PACKET_FRAMES]) {
-        const MAX: usize = DELAY * 3;
-        self.history.resize(MAX + PACKET_FRAMES, 0.);
-        self.history.copy_within(PACKET_FRAMES.., 0);
-        let tail = &mut self.history[MAX..];
-        tail.fill(0.);
-        for (out, frame) in tail.iter_mut().zip(frames) {
-            *out = frame[1];
-        }
-        let fit = self.fit(mic);
+impl Processor {
+    fn subtract(&mut self, len: usize, fit: Option<(usize, f32)>, mic: &mut [f32; PACKET_FRAMES]) {
+        let history = &self.alignment.history[TAPS..];
         let previous = self.previous.take();
         self.previous = fit;
         if fit.is_none() && previous.is_none() {
@@ -123,10 +122,9 @@ impl Subtraction {
         // or ends. Bound the tail so a silent mic never receives playback.
         let fade = RATE as usize / 200;
         let limit = (dot(mic, mic) / PACKET_FRAMES as f32).sqrt() * 2.;
-        for (i, sample) in mic.iter_mut().take(frames.len()).enumerate() {
-            let estimate = |p: Option<(usize, f32)>| {
-                p.map_or(0., |(start, gain)| self.history[start + i] * gain)
-            };
+        for (i, sample) in mic.iter_mut().take(len).enumerate() {
+            let estimate =
+                |p: Option<(usize, f32)>| p.map_or(0., |(start, gain)| history[start + i] * gain);
             let weight = (i.min(fade) as f32) / (fade as f32);
             let old = if fit.is_none() {
                 estimate(previous).clamp(-limit, limit)
@@ -136,10 +134,22 @@ impl Subtraction {
             *sample -= old * (1. - weight) + estimate(fit) * weight;
         }
     }
+}
 
-    fn fit(&mut self, mic: &[f32]) -> Option<(usize, f32)> {
+impl Alignment {
+    fn update(&mut self, frames: &[[f32; 2]], mic: &[f32]) -> Option<(usize, f32)> {
+        const MAX: usize = DELAY * 3;
+        // Keep the FIR tail before the delay search window, including at 250 ms.
+        self.history.resize(TAPS + MAX + PACKET_FRAMES, 0.);
+        self.history.copy_within(PACKET_FRAMES.., 0);
+        let history = &mut self.history[TAPS..];
+        let tail = &mut history[MAX..];
+        tail.fill(0.);
+        for (out, frame) in tail.iter_mut().zip(frames) {
+            *out = frame[1];
+        }
         let prior = self.candidate.take();
-        if self.history.iter().all(|&x| x == 0.) {
+        if history.iter().all(|&x| x == 0.) {
             return None;
         }
         let down = |x: &[f32]| {
@@ -150,7 +160,7 @@ impl Subtraction {
                 .collect::<Vec<_>>()
         };
         let m = down(mic);
-        let r = down(&self.history);
+        let r = down(history);
         let power = dot(&m, &m);
         if power == 0. {
             return None;
@@ -172,7 +182,7 @@ impl Subtraction {
         let mut score = 0.7f32.powi(2) * dot(mic, mic);
         let mut fit = None;
         for i in start.saturating_sub(3)..=(start + 3).min(DELAY * 3) {
-            let reference = &self.history[i..i + PACKET_FRAMES];
+            let reference = &history[i..i + PACKET_FRAMES];
             let level = dot(reference, reference);
             let cross = dot(mic, reference);
             if level > 0. && cross * cross > score * level {
@@ -186,6 +196,63 @@ impl Subtraction {
         prior
             .filter(|old| old.abs_diff(index) <= 3)
             .map(|_| (index, gain))
+    }
+}
+
+// 32 ms at 24 kHz. Leave 2 ms before the strongest path for earlier arrivals.
+const TAPS: usize = RATE as usize * 32 / 1000;
+
+#[derive(Default)]
+struct Nlms {
+    anchor: Option<usize>,
+    weights: Vec<f32>,
+}
+
+impl Nlms {
+    fn apply(
+        &mut self,
+        history: &[f32],
+        fit: Option<(usize, f32)>,
+        mic: &mut [f32; PACKET_FRAMES],
+    ) {
+        if let Some((index, gain)) = fit
+            && self.anchor.is_none_or(|old| old.abs_diff(index) > 3)
+        {
+            self.anchor = Some(index);
+            self.weights = vec![0.; TAPS];
+            self.weights[TAPS - 1 - Self::lead(index)] = gain;
+        }
+        let Some(anchor) = self.anchor else { return };
+        // Oldest sample first. The last tap never reaches future playback.
+        let start = anchor + Self::lead(anchor) + 1;
+        let mut residual = [0.; PACKET_FRAMES];
+        for (i, x) in history[start..]
+            .windows(TAPS)
+            .take(PACKET_FRAMES)
+            .enumerate()
+        {
+            let error = mic[i] - dot(&self.weights, x);
+            residual[i] = error;
+            // Freeze learning on uncertain alignment (including double talk).
+            // Regularization limits the update during gaps in playback.
+            if fit.is_some() {
+                let step = 0.35 * error / (dot(x, x) + 0.001);
+                for (w, &sample) in self.weights.iter_mut().zip(x) {
+                    *w += step * sample;
+                }
+            }
+        }
+        // A stale path must not add playback when a device goes quiet.
+        const FRAME: usize = RATE as usize / 100;
+        for (raw, clean) in mic.chunks_mut(FRAME).zip(residual.chunks(FRAME)) {
+            if dot(clean, clean) < dot(raw, raw) {
+                raw.copy_from_slice(clean);
+            }
+        }
+    }
+
+    fn lead(index: usize) -> usize {
+        (DELAY * 3 - index).min(RATE as usize / 500)
     }
 }
 

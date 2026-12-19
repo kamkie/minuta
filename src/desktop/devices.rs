@@ -306,6 +306,7 @@ impl Desktop {
             (EchoMode::Classic, t("Classic")),
             (EchoMode::Subtract, t("Subtraction")),
             (EchoMode::Aec3, "AEC3"),
+            (EchoMode::Nlms, "NLMS"),
         ] {
             modes = modes.child(
                 self.control(

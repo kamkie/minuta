@@ -238,6 +238,7 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
         for mode in [
             crate::audio::EchoMode::Subtract,
             crate::audio::EchoMode::Aec3,
+            crate::audio::EchoMode::Nlms,
             crate::audio::EchoMode::Classic,
         ] {
             w.click(format!("Echo({mode:?})"), cx);

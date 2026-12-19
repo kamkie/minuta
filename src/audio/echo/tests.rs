@@ -66,20 +66,133 @@ fn switches_in_place_and_subtracts_an_inverted_copy() {
 }
 
 #[test]
-#[ignore = "local stereo recording specified by MINUTA_REPLAY_WAV"]
-fn compare_echo() {
+fn nlms_learns_reflections_and_freezes_during_an_interruption() {
+    let mut seed = 41u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as i32 as f32 / i32::MAX as f32 * 0.3
+    };
+    let signal: Vec<_> = (0..40 * PACKET_FRAMES).map(|_| noise()).collect();
+    for delay in [0, 1501, DELAY * 3] {
+        let mut processor = Processor::default();
+        processor.select(Nlms, 0);
+        for (n, chunk) in signal.as_chunks::<PACKET_FRAMES>().0.iter().enumerate() {
+            let mut frames = [[0.; 2]; PACKET_FRAMES];
+            for (i, &sample) in chunk.iter().enumerate() {
+                let at = |d| {
+                    (n * PACKET_FRAMES + i)
+                        .checked_sub(d)
+                        .map_or(0., |j| signal[j])
+                };
+                frames[i] = [
+                    0.2 * at(delay) - 0.08 * at(delay + 312) + 0.04 * at(delay + 541),
+                    sample,
+                ];
+            }
+            let out = processor.process(&frames);
+            if n >= 32 {
+                let power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
+                assert!(dot(&out, &out) < 0.001 * power, "delay {delay} packet {n}");
+            }
+        }
+        let weights = processor.nlms.weights.clone();
+        let speech: Vec<_> = (0..PACKET_FRAMES).map(|_| [noise(), noise()]).collect();
+        let out = processor.process(&speech);
+        assert_eq!(processor.nlms.weights, weights);
+        let error = speech
+            .iter()
+            .zip(out)
+            .map(|(p, y)| (y - p[0]).powi(2))
+            .sum::<f32>();
+        assert!(error < 0.1 * dot(&out, &out));
+        assert_eq!(processor.process(&[[0., 0.2]; 17]), [0.; PACKET_FRAMES]);
+        processor.select(Nlms, 1);
+        assert!(processor.nlms.anchor.is_none());
+        assert!(processor.alignment.history.is_empty());
+    }
+}
+
+const MODES: [EchoMode; 4] = [Classic, Subtract, Aec3, Nlms];
+
+#[tokio::test]
+#[ignore = "local stereo meeting and Whisper runtime"]
+async fn compare_whisper_modes() {
+    let samples = replay_samples();
+    let clip = samples
+        .as_chunks::<2>()
+        .0
+        .chunks(25 * RATE as usize)
+        .max_by_key(|clip| {
+            clip.as_chunks::<PACKET_FRAMES>()
+                .0
+                .iter()
+                .filter(|batch| {
+                    (0..2).all(|ch| batch.iter().map(|p| p[ch] * p[ch]).sum::<f32>() > 0.015)
+                })
+                .count()
+        })
+        .unwrap();
+    let root = crate::whisper::runtime().unwrap();
+    let words = async |pcm: Vec<i16>| {
+        let wav = crate::whisper::wav(&pcm).unwrap();
+        crate::whisper::recognize(&root, &wav, "pl", "")
+            .await
+            .unwrap()
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let channel = |ch: usize| clip.iter().map(|p| super::super::pcm16(p[ch])).collect();
+    let system = words(channel(1)).await;
+    let raw = words(channel(0)).await;
+    let shared = |a: &[String], b: &[String]| {
+        a.windows(3)
+            .filter(|x| b.windows(3).any(|y| y == *x))
+            .count()
+    };
+    for mode in MODES {
+        let mut processor = Processor::default();
+        processor.select(mode, 0);
+        let pcm = clip
+            .chunks(PACKET_FRAMES)
+            .flat_map(|batch| processor.process(batch).map(super::super::pcm16))
+            .collect();
+        assert!(!processor.fallback());
+        let text = words(pcm).await;
+        println!(
+            "words {mode:?} raw={} sys={} raw_dup={} out={} dup={} common={}",
+            raw.len(),
+            system.len(),
+            shared(&raw, &system),
+            text.len(),
+            shared(&text, &system),
+            shared(&raw, &text)
+        );
+    }
+}
+
+fn replay_samples() -> Vec<f32> {
     let path = std::path::PathBuf::from(std::env::var_os("MINUTA_REPLAY_WAV").unwrap());
-    let samples: Vec<_> = crate::recording::replay(&path)
+    crate::recording::replay(&path)
         .take(2 * RATE as usize * 120)
         .map(|s| s as f32 / 32768.)
-        .collect();
+        .collect()
+}
+
+#[test]
+#[ignore = "local stereo recording specified by MINUTA_REPLAY_WAV"]
+fn compare_echo() {
+    let samples = replay_samples();
     let frames = samples.as_chunks::<2>().0;
-    for mode in [Classic, Subtract, Aec3] {
+    for mode in MODES {
         let mut real = Processor::default();
         let mut simulated = Processor::default();
         real.select(mode, 0);
         simulated.select(mode, 0);
         let mut active = 0;
+        let mut changed = 0;
         let mut original = 0;
         let mut playback = 0;
         let mut before = 0.;
@@ -90,6 +203,12 @@ fn compare_echo() {
         let threshold = PACKET_FRAMES as f32 * (115. / 32767f32).powi(2);
         for (i, batch) in frames.as_chunks::<PACKET_FRAMES>().0.iter().enumerate() {
             let out = real.process(batch);
+            changed += usize::from(
+                batch
+                    .iter()
+                    .zip(out)
+                    .any(|(p, y)| super::super::pcm16(p[0]) != super::super::pcm16(y)),
+            );
             original += usize::from(batch.iter().map(|x| x[0] * x[0]).sum::<f32>() > threshold);
             active += usize::from(dot(&out, &out) > threshold);
             playback += usize::from(batch.iter().map(|x| x[1] * x[1]).sum::<f32>() > threshold);
@@ -138,7 +257,7 @@ fn compare_echo() {
         }
         let estimated = correlation.into_iter().fold(0., f64::max);
         println!(
-            "{mode:?} packets={} playback={playback} raw={original} active={active} echo_in={before} echo_out={after} voice_in={voice} local_cross={estimated} mixed_out={overlap}",
+            "{mode:?} packets={} playback={playback} raw={original} active={active} echo_in={before} echo_out={after} voice_in={voice} local_cross={estimated} mixed_out={overlap} changed={changed}",
             frames.len() / PACKET_FRAMES
         );
     }

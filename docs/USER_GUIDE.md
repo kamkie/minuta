@@ -77,6 +77,7 @@ In **Audio → Echo cancellation**, switch modes during a meeting. Minuta rememb
 - **Classic** (default) turns down or mutes short microphone segments that match playback.
 - **Subtraction** estimates the delay and volume of a single playback copy and subtracts it. Try it when quiet interruptions disappear.
 - **AEC3** uses a Rust port of WebRTC's adaptive echo canceller. Try it for reflections. Allow a few seconds for the filter to adjust after switching modes or devices. Minuta falls back to Classic if the processor returns an error.
+- **NLMS** learns several delayed copies of playback with a 32 ms adaptive filter. It needs a consistent echo to start learning. It pauses learning when it loses the match and keeps applying the learned filter where it reduces microphone energy.
 
 Minuta also hides a duplicate microphone draft while the same phrase is visible on the computer channel.
 
