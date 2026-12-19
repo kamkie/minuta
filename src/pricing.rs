@@ -47,7 +47,10 @@ pub(crate) fn bundled(model: &str, input: u64) -> Option<(f64, f64, f64)> {
                 "gpt-4o-mini" => (0.15, 0.075, 0.6),
                 "gemini-4-carbon" | "gemini-4-argon" => (4., 0.2, 20.),
                 "gemini-4-neon" => (3., 0.15, 15.),
-                "gemini-4-hydrogen" => (1.5, 0.075, 7.5),
+                "gemini-4-hydrogen"
+                | "gemini-4-helium"
+                | "gemini-helium"
+                | "gemini-4-helium-eap" => (1.5, 0.075, 7.5),
                 "gemini-3.8-flash" | "gemini-3.6-flash" => {
                     if chrono::Utc::now().date_naive().year() < 2027 {
                         (0.75, 0.075, 3.75)
@@ -202,6 +205,18 @@ mod tests {
         assert_eq!(c.reasoning, 500);
         assert!((c.usd.unwrap() - 0.002015).abs() < 1e-12);
         assert_eq!(bundled("gpt-6-luna", 272001), Some((0.2, 0.02, 0.75)));
+    }
+
+    #[test]
+    fn helium_alias_prices_reasoning_once() {
+        let c = price(
+            "gemini-4-helium",
+            &json!({"usageMetadata":{
+                "promptTokenCount":47932, "candidatesTokenCount":2809, "thoughtsTokenCount":28179
+            }}),
+        );
+        assert_eq!(c.output, 30988);
+        assert!((c.usd.unwrap() - 0.304308).abs() < 1e-10);
     }
 
     #[test]

@@ -39,6 +39,42 @@ fn profiles_keep_independent_models_and_vocabulary() {
     assert_eq!(saved.glossary["work"], "Acme");
 }
 
+#[gpui_kit::test]
+fn effort_and_prompts_are_independent_per_task(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            let model = "gpt-6.1-terra";
+            for field in ["memory_model", "hint_model"] {
+                v.set(field, model, w, cx);
+            }
+            v.set("summary_prompt", "Keep milestones", w, cx);
+            v.set("hint_prompt", "Suggest an owner", w, cx);
+            v.click(A::Effort("memory_model", "high".into()), w, cx);
+            v.click(A::Effort("hint_model", "none".into()), w, cx);
+            let mut p = Preferences::load(&v.backend.root).unwrap();
+            assert_eq!(p.effort("memory_model", model), "high");
+            assert_eq!(p.effort("hint_model", model), "none");
+            assert_eq!(p.effort("hint_model", "gemini-4-helium"), "auto");
+            assert_eq!(p.fields["summary_prompt"], "Keep milestones");
+            assert_eq!(p.fields["hint_prompt"], "Suggest an owner");
+            p.account = "work".into();
+            assert_eq!(p.effort("memory_model", model), "auto");
+            v.select_panel(Page::Models, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        entity.update(cx, |v, cx| {
+            v.select_panel(Page::Prompts, w, cx);
+            v.click(A::Prompt("summary"), w, cx);
+            v.click(A::Prompt("hint"), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+    });
+}
+
 #[test]
 fn every_polish_label_has_a_translation() {
     crate::i18n::set_ui_language("pl");

@@ -26,6 +26,12 @@ pub(super) struct HintRun {
 fn wording(text: &str) -> String {
     let key = hint_key(text);
     for phrase in [
+        "sprawdźmy czy ",
+        "sprawdź czy ",
+        "let s check whether ",
+        "let s check if ",
+        "check whether ",
+        "check if ",
         "can you please ",
         "could you please ",
         "would you please ",
@@ -93,6 +99,34 @@ pub(super) fn remember(state: &mut MeetingTopics, h: &Hint, ms: u64) {
     state.memory["history"].as_array_mut().unwrap().push(stored);
 }
 
+pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: u64, quote: &str) {
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    let records = &mut state.memory["resolved_hints"];
+    if !records.is_array() {
+        *records = json!([]);
+    }
+    let items = records.as_array_mut().unwrap();
+    items.retain(|v| v["text"] != h.text);
+    items.push(json!({"text":h.text, "intent":h.intent, "topic":h.topic,
+        "turn_id":turn_id,"quote":quote.split_whitespace().take(32).collect::<Vec<_>>().join(" ")}));
+    items.drain(..items.len().saturating_sub(12));
+}
+
+fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
+    state.memory["resolved_hints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|s| wording(s) == wording(&h.text))
+                || !h.intent.is_empty() && item["topic"] == h.topic && item["intent"] == h.intent
+        })
+}
+
 impl HintRun {
     fn target(&self, item: &Value, h: &Hint) -> Option<&(usize, Hint)> {
         if let Some(index) = item["update"].as_u64() {
@@ -134,6 +168,10 @@ impl HintRun {
                 continue;
             };
             if self.checks_only
+                || (!self.requested
+                    && h.kind != "reply"
+                    && h.kind != "revisit"
+                    && resolved(state, &h))
                 || ((self.skip_reply || self.commentary) && h.kind == "reply")
                 || self.commentary
                     && state.topics.iter().any(|t| {
@@ -338,6 +376,32 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_intents_survive_reopen_until_the_evidence_changes() {
+        let mut state = MeetingTopics::default();
+        let old =
+            hint_from(&json!({"kind":"ask","text":"Who signs off?","intent":"approver"})).unwrap();
+        remember_resolution(&mut state, &old, 1, "ada signs off");
+        let mut loaded: MeetingTopics =
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let mut run = HintRun {
+            invited: true,
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let again = r#"{"kind":"ask","text":"Who approves this?","intent":"approver"}"#;
+        run.publish(again, &mut loaded, &mut live, 1);
+        assert!(live.is_empty());
+        let text = "[00:01] Ja · We still need approval.";
+        conversation::reconcile_turns(
+            &mut loaded,
+            text,
+            &crate::store::TranscriptTurn::legacy(text),
+        );
+        run.publish(again, &mut loaded, &mut live, 2);
+        assert_eq!(live.len(), 1);
+    }
 
     #[test]
     fn streams_complete_records_once_and_keeps_interactive_changes() {

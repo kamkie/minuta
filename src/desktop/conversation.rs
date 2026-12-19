@@ -475,6 +475,21 @@ pub(super) fn reconcile_turns(
     text: &str,
     rows: &[crate::store::TranscriptTurn],
 ) {
+    if let Some(resolved) = state
+        .memory
+        .get_mut("resolved_hints")
+        .and_then(Value::as_array_mut)
+    {
+        resolved.retain(|item| {
+            rows.iter().rev().any(|r| {
+                item["turn_id"] == r.turn_id
+                    && item["quote"].as_str().is_some_and(|quote| {
+                        let source = r.manual_edit.as_deref().unwrap_or(&r.raw_text);
+                        format!(" {} ", hint_key(source)).contains(&format!(" {quote} "))
+                    })
+            })
+        });
+    }
     state.highlights.retain(|h| {
         rows.iter()
             .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))

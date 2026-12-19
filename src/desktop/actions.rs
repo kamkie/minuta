@@ -123,6 +123,7 @@ pub(super) enum UiAction {
     ChooseFirst,
     Delay(String),
     HintTime(String),
+    Effort(&'static str, String),
     NoteTime(String),
     LangMode(String),
     TermMode(String),

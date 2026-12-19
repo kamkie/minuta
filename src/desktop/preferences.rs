@@ -5,7 +5,7 @@ use super::*;
 impl Desktop {
     pub(super) fn menu(
         &self,
-        choice: fn(String) -> A,
+        choice: impl Fn(String) -> A,
         current: &str,
         options: Vec<(&str, String)>,
         cx: &Context<Self>,
@@ -416,10 +416,10 @@ impl Desktop {
             ));
         if p.analysis {
             for (id, title) in [
-                ("memory_model", "Conversation analysis"),
+                ("memory_model", "Topics and live notes"),
                 ("hint_model", "Hints"),
                 ("ask_model", "Questions during and after meetings"),
-                ("final_model", "Final summary"),
+                ("final_model", "Final note"),
             ] {
                 let value = self.get(id, cx);
                 let label = if value.is_empty() {
@@ -434,16 +434,62 @@ impl Desktop {
                         }
                     )
                 };
-                d = d
-                    .child(
-                        div()
-                            .mt_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t(title)),
-                    )
-                    .child(self.button(A::Picker(id), label, cx).dropdown_caret(true));
-                if id == "memory_model" {
-                    d=d.child(self.small(t("Analysis reads new turns before hints. Both use your plan or API balance. On demand runs both manually.")));
+                let mut header = row().mt_2().justify_between().child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t(title)),
+                );
+                let mut controls = row().gap_2().child(
+                    div().flex_1().min_w_0().child(
+                        self.control(A::Picker(id), label.clone(), false, true, cx)
+                            .w_full()
+                            .dropdown_caret(true)
+                            .child(div().min_w_0().truncate().child(label)),
+                    ),
+                );
+                let levels = crate::notes::effort::levels(&value);
+                if !levels.is_empty() {
+                    let mode = id.trim_end_matches("_model");
+                    let name = |level: &str| match level {
+                        "none" => t("None"),
+                        "minimal" => t("Minimal"),
+                        "low" => t("Low"),
+                        "medium" => t("Medium"),
+                        "high" => t("High"),
+                        "xhigh" => t("Very high"),
+                        "max" => t("Maximum"),
+                        _ => t("Default"),
+                    };
+                    let auto = crate::notes::effort::automatic(&value, mode);
+                    let mut options = vec![(
+                        "auto",
+                        auto.map_or_else(
+                            || t("Default").into(),
+                            |v| format!("{} · {}", t("Auto"), name(v)),
+                        ),
+                    )];
+                    if auto.is_some() {
+                        options.push(("default", t("Default").into()));
+                    }
+                    options.extend(levels.iter().map(|&v| (v, name(v).to_owned())));
+                    let selected = self.prefs.effort(id, &value);
+                    let current = if options.iter().any(|(k, _)| *k == selected) {
+                        selected
+                    } else {
+                        "auto"
+                    };
+                    header = header.child(self.small(t("Effort")));
+                    controls = controls.child(div().w(px(144.)).child(self.menu(
+                        |level| A::Effort(id, level),
+                        current,
+                        options,
+                        cx,
+                    )));
+                }
+                d = d.child(header).child(controls);
+                if id == "hint_model" {
+                    d = d.child(self.small(t("Topics and hints run separately. Edit each prompt in Prompts. Higher effort may increase latency and cost.")));
                 }
             }
         }
@@ -568,8 +614,8 @@ impl Desktop {
         for (id, label) in [
             ("hint", "Hints"),
             ("ask", "Questions"),
-            ("summary", "Live notes"),
-            ("final", "Full notes"),
+            ("summary", "Topics and live notes"),
+            ("final", "Final note"),
         ] {
             let open = self.ui.prompt.split_whitespace().any(|p| p == id);
             let task = if id == "summary" { "memory" } else { id };
