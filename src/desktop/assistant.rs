@@ -644,6 +644,20 @@ impl Desktop {
         } else if self.recording && !self.paused && self.prefs.analysis {
             let ms = self.ms();
             let preview = self.meter["preview"].as_str().unwrap_or_default();
+            if !preview.is_empty()
+                && !self.prefs.account.is_empty()
+                && self.session.socket_account.is_empty()
+                && self.prefs.automatic
+                && crate::notes::provider(&self.get("hint_model", cx)) == "openai"
+                && let Some(id) = &self.id
+            {
+                self.session.socket_account = self.prefs.account.clone();
+                let socket = self.session.socket.clone();
+                let profile = self.prefs.account.clone();
+                let dir = self.backend.root.join(id);
+                self.runtime
+                    .spawn(async move { socket.warm(dir, profile).await });
+            }
             if preview.is_empty() || preview.lines().any(|l| l.starts_with("Ja · ")) {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
@@ -943,8 +957,10 @@ impl Desktop {
                 sent.rows.len()
             };
             let start = match mode {
-                "ask" => history_start(&sent.snapshot, 48_000),
-                "hint" => history_start(&sent.snapshot, 6_000),
+                "ask" if model == self.get("memory_model", cx) => {
+                    history_start(&sent.snapshot, 48_000)
+                }
+                "hint" | "ask" => history_start(&sent.snapshot, 6_000),
                 _ => end.saturating_sub(12).min(sent.first),
             }
             .min(end);

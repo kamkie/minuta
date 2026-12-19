@@ -1580,7 +1580,10 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
     use serde_json::json;
     use std::time::{Duration, Instant};
     let folder = std::path::PathBuf::from(std::env::var_os("MINUTA_SYNTHETIC_DIR").unwrap());
+    let hint_model =
+        std::env::var("MINUTA_REPLAY_HINT_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
     let mut latencies = vec![];
+    let mut missing = vec![];
     for name in ["scenario_normal", "scenario_swapped"] {
         let f = Fixture::new(cx, true);
         let mut packets = crate::audio::replay_packets(&folder.join(format!("{name}.wav")))
@@ -1596,7 +1599,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                 v.prefs.account = "personal".into();
                 v.prefs.automatic = true;
                 v.prefs.auto_notes = true;
-                v.set("hint_model", "gpt-6-luna", w, cx);
+                v.set("hint_model", &hint_model, w, cx);
                 v.set("memory_model", "gpt-6.1-terra", w, cx);
                 v.begin_session();
                 v.sampling = true;
@@ -1680,7 +1683,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
             .unwrap()
             .lines()
         {
-            if row.contains("responses_ws") {
+            if row.contains("responses_ws") || row.contains("hint_lifecycle") {
                 println!("{row}");
             }
         }
@@ -1703,7 +1706,11 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                 .find(|&&ms| ms >= end && ms < next)
                 .map(|ms| ms - end);
             println!("{name} {} latency_ms={delay:?}", event["id"]);
-            latencies.push(delay.expect("missing expected hint"));
+            if let Some(ms) = delay {
+                latencies.push(ms);
+            } else {
+                missing.push(format!("{name} {}", event["id"]));
+            }
         }
         for e in events
             .iter()
@@ -1725,6 +1732,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         );
         assert!(!seen.is_empty());
     }
+    assert!(missing.is_empty(), "missing expected hints: {missing:?}");
     latencies.sort_unstable();
     println!(
         "{} expected hints, median {} ms",
