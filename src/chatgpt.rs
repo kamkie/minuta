@@ -751,23 +751,25 @@ mod tests {
         .unwrap();
         let mut h = Header::new(Algorithm::RS256);
         h.kid = Some("test".into());
+        let nonce = random().unwrap();
+        let different_nonce = random().unwrap();
         let encode_claims = |iss: &str, exp: i64| {
             encode(
                 &h,
-                &json!({"iss":iss,"sub":"alice","nonce":"xyz","aud":"client","exp":exp}),
+                &json!({"iss":iss,"sub":"alice","nonce":nonce,"aud":"client","exp":exp}),
                 &EncodingKey::from_rsa_der(key.to_pkcs1_der().unwrap().as_bytes()),
             )
             .unwrap()
         };
         let exp = Utc::now().timestamp() + 300;
         let token = encode_claims(ISSUER, exp);
-        assert!(verify(&token, &jwks, "client", "xyz", "alice").is_ok());
-        assert!(verify(&token, &jwks, "wrong", "xyz", "").is_err());
-        assert!(verify(&token, &jwks, "client", "wrong", "").is_err());
-        assert!(verify(&token, &jwks, "client", "xyz", "bob").is_err());
-        assert!(verify(&encode_claims("other", exp), &jwks, "client", "xyz", "").is_err());
-        assert!(verify(&encode_claims(ISSUER, 1), &jwks, "client", "xyz", "").is_err());
-        assert!(verify(&format!("{token}a"), &jwks, "client", "xyz", "").is_err());
+        assert!(verify(&token, &jwks, "client", &nonce, "alice").is_ok());
+        assert!(verify(&token, &jwks, "wrong", &nonce, "").is_err());
+        assert!(verify(&token, &jwks, "client", &different_nonce, "").is_err());
+        assert!(verify(&token, &jwks, "client", &nonce, "bob").is_err());
+        assert!(verify(&encode_claims("other", exp), &jwks, "client", &nonce, "").is_err());
+        assert!(verify(&encode_claims(ISSUER, 1), &jwks, "client", &nonce, "").is_err());
+        assert!(verify(&format!("{token}a"), &jwks, "client", &nonce, "").is_err());
     }
 
     #[tokio::test]
