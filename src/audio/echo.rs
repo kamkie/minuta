@@ -95,6 +95,8 @@ fn cancel(
 #[derive(Default)]
 struct Subtraction {
     history: Vec<f32>,
+    candidate: Option<usize>,
+    previous: Option<(usize,f32)>,
 }
 
 impl Subtraction {
@@ -107,9 +109,25 @@ impl Subtraction {
         for (out, frame) in tail.iter_mut().zip(frames) {
             *out = frame[1];
         }
-        if frames.len() < PACKET_FRAMES || self.history.iter().all(|&x| x == 0.) {
-            return;
+        let fit = self.fit(mic);
+        let previous = self.previous.take();
+        self.previous = fit;
+        if fit.is_none() && previous.is_none() {return;}
+        // Crossfade the estimates over 5 ms, including when a match starts
+        // or ends. Bound the tail so a silent mic never receives playback.
+        let fade = RATE as usize / 200;
+        let limit = (dot(mic,mic) / PACKET_FRAMES as f32).sqrt()*2.;
+        for (i,sample) in mic.iter_mut().take(frames.len()).enumerate() {
+            let estimate = |p:Option<(usize,f32)>| p.map_or(0.,|(start,gain)|self.history[start+i]*gain);
+            let weight = (i.min(fade) as f32)/(fade as f32);
+            let old = if fit.is_none() { estimate(previous).clamp(-limit,limit) } else {estimate(previous)};
+            *sample -= old*(1.-weight)+estimate(fit)*weight;
         }
+    }
+
+    fn fit(&mut self, mic: &[f32]) -> Option<(usize,f32)> {
+        let prior = self.candidate.take();
+        if self.history.iter().all(|&x|x==0.) {return None;}
         let down = |x: &[f32]| {
             x.as_chunks::<3>()
                 .0
@@ -121,7 +139,7 @@ impl Subtraction {
         let r = down(&self.history);
         let power = dot(&m, &m);
         if power == 0. {
-            return;
+            return None;
         }
         let mut best = 0.;
         let mut start = 0;
@@ -134,25 +152,24 @@ impl Subtraction {
             }
         }
         // Reject accidental matches and limit subtraction during double talk.
-        if best < 0.25f32.powi(2) * power {
-            return;
+        if best < 0.4f32.powi(2) * power {
+            return None;
         }
-        let mut score = 0.25f32.powi(2) * dot(mic, mic);
+        let mut score = 0.7f32.powi(2) * dot(mic, mic);
         let mut fit = None;
-        for i in start.saturating_sub(3)..=(start + 3).min(MAX) {
+        for i in start.saturating_sub(3)..=(start + 3).min(DELAY * 3) {
             let reference = &self.history[i..i + PACKET_FRAMES];
             let level = dot(reference, reference);
             let cross = dot(mic, reference);
             if level > 0. && cross * cross > score * level {
                 score = cross * cross / level;
-                fit = Some((reference, (cross / level).clamp(-1., 1.)));
+                fit = Some((i, (cross / level).clamp(-1., 1.)));
             }
         }
-        if let Some((reference, gain)) = fit {
-            for (sample, echo) in mic.iter_mut().zip(reference) {
-                *sample -= gain * echo;
-            }
-        }
+        let (index, gain) = fit?;
+        self.candidate = Some(index);
+        // A single packet can match an unrelated vowel at one of many lags.
+        prior.filter(|old|old.abs_diff(index)<=3).map(|_|(index,gain))
     }
 }
 
