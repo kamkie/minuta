@@ -109,7 +109,9 @@ impl Subtraction {
             return;
         }
         let down = |x: &[f32]| {
-            x.chunks_exact(3)
+            x.as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| p[0] + p[1] + p[2])
                 .collect::<Vec<_>>()
         };

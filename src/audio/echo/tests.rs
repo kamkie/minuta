@@ -80,7 +80,7 @@ fn compare_echo() {
         let mut voice = 0.;
         let mut correlation = [0f64; 481];
         let threshold = PACKET_FRAMES as f32 * (115. / 32767f32).powi(2);
-        for (i, batch) in frames.chunks_exact(PACKET_FRAMES).enumerate() {
+        for (i, batch) in frames.as_chunks::<PACKET_FRAMES>().0.iter().enumerate() {
             let out = real.process(batch);
             original += usize::from(batch.iter().map(|x| x[0] * x[0]).sum::<f32>() > threshold);
             active += usize::from(dot(&out, &out) > threshold);
