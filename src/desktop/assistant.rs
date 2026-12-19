@@ -943,8 +943,10 @@ impl Desktop {
                 sent.rows.len()
             };
             let start = match mode {
-                "ask" => history_start(&sent.snapshot, 48_000),
-                "hint" => history_start(&sent.snapshot, 6_000),
+                "ask" if model == self.get("memory_model", cx) => {
+                    history_start(&sent.snapshot, 48_000)
+                }
+                "hint" | "ask" => history_start(&sent.snapshot, 6_000),
                 _ => end.saturating_sub(12).min(sent.first),
             }
             .min(end);

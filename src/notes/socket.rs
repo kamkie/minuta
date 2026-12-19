@@ -148,6 +148,7 @@ impl Session {
 
 struct Parent {
     id: String,
+    model: String,
     checkpoint: bool,
     snapshot: Value,
 }
@@ -171,6 +172,17 @@ impl Request {
         if input.is_string() {
             input = json!([{"role":"user","content":[{"type":"input_text"}]}]);
         }
+        // Only the socket copy is reshaped. HTTP fallback keeps its original prompt.
+        let instructions = body["instructions"].as_str().unwrap_or_default();
+        let task = instructions
+            .strip_prefix(super::MEETING_INSTRUCTIONS)
+            .unwrap_or(instructions)
+            .trim_start_matches('\n');
+        input.as_array_mut().unwrap().insert(
+            0,
+            json!({"role":"developer","content":[{"type":"input_text","text":task}]}),
+        );
+        body["instructions"] = json!(super::MEETING_INSTRUCTIONS);
         body["input"] = input;
         body.as_object_mut().unwrap().remove("stream");
         body["type"] = json!("response.create");
@@ -189,6 +201,7 @@ impl Request {
         }
     }
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
+        let parent = parent.filter(|p| self.body["model"] == p.model);
         let mut data = self.snapshot.clone();
         if let Some(parent) = parent {
             let prev = &parent.snapshot;
@@ -234,7 +247,7 @@ impl Request {
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
         self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
-        self.body["input"][0]["content"][0]["text"] = json!(data.to_string());
+        self.body["input"][1]["content"][0]["text"] = json!(data.to_string());
         Message::Text(self.body.to_string().into())
     }
 }
@@ -299,12 +312,13 @@ impl Lanes {
                     .as_str()
                     .or_else(|| result["error"]["code"].as_str())
                     .or_else(|| e["code"].as_str());
-                let previous = if lane == "board" {
+                let missing = code == Some("previous_response_not_found") && r.continued;
+                let previous = if lane == "board" || missing {
                     self.parent.take()
                 } else {
                     None
                 };
-                if code == Some("previous_response_not_found") && r.continued && !r.streamed {
+                if missing && !r.streamed {
                     responses(dir, "previous_response_not_found", Some(lane));
                     r.retried = true;
                     self.queued.push_front(r);
@@ -334,6 +348,7 @@ impl Lanes {
                         }
                         self.parent = Some(Parent {
                             id: id.into(),
+                            model: r.body["model"].as_str().unwrap().into(),
                             checkpoint: result["usage"]["input_tokens"]
                                 .as_u64()
                                 .unwrap_or_default()
@@ -506,7 +521,7 @@ mod tests {
             .await
             .unwrap()
     }
-    async fn read(ws: &mut Server, lane: &str, parent: Option<&str>) -> Value {
+    async fn read_frame(ws: &mut Server, lane: &str, parent: Option<&str>) -> Value {
         let msg = timeout(Duration::from_secs(3), ws.next())
             .await
             .unwrap()
@@ -518,7 +533,14 @@ mod tests {
         assert!(value.get("stream").is_none());
         assert_eq!(value["stream_id"], lane);
         assert_eq!(value["previous_response_id"], json!(parent));
-        serde_json::from_str(value["input"][0]["content"][0]["text"].as_str().unwrap()).unwrap()
+        assert_eq!(value["instructions"], crate::notes::MEETING_INSTRUCTIONS);
+        assert_eq!(value["input"][0]["role"], "developer");
+        assert_eq!(value["input"][1]["role"], "user");
+        value
+    }
+    async fn read(ws: &mut Server, lane: &str, parent: Option<&str>) -> Value {
+        let value = read_frame(ws, lane, parent).await;
+        serde_json::from_str(value["input"][1]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
     async fn send(ws: &mut Server, event: Value) {
         ws.send(Message::Text(event.to_string().into()))
@@ -550,6 +572,116 @@ mod tests {
             lifetime,
         ));
         (dir, server, tx)
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_and_per_turn_instructions() {
+        use crate::notes::{Extra, request_body};
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut connection = None;
+        for (lane, mode) in [("board", "memory"), ("hints", "hint"), ("ask", "ask")] {
+            let extra = Extra {
+                skip_highlights: true,
+                thread: vec![json!({"answer":"history content"})],
+                requirements: vec!["document content".into()],
+                ..Default::default()
+            };
+            let custom = format!("custom {mode}");
+            let body = request_body(
+                "gpt-6.1-terra",
+                mode,
+                &custom,
+                "",
+                "",
+                "question content",
+                &extra,
+            )
+            .unwrap();
+            let (reply, mut rx) = mpsc::unbounded_channel();
+            tx.send(Request::new(
+                lane,
+                &body,
+                &[json!({"index":0,"text":"meeting content"})],
+                reply,
+            ))
+            .unwrap();
+            if connection.is_none() {
+                connection = Some(accept(&server).await);
+            }
+            let ws = connection.as_mut().unwrap();
+            let frame = read_frame(ws, lane, (lane != "board").then_some("id-board")).await;
+            let task = frame["input"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(task.contains(&custom) && task.contains("requirements"));
+            assert_eq!(task.contains("Omit highlights"), lane == "board");
+            assert_eq!(task.contains("qa_history"), lane == "ask");
+            for value in [
+                "history content",
+                "meeting content",
+                "question content",
+                "document content",
+            ] {
+                assert!(!task.contains(value));
+            }
+            let data = frame["input"][1]["content"][0]["text"].as_str().unwrap();
+            assert!(!data.contains(&custom));
+            if lane == "ask" {
+                assert!(data.contains("history content") && data.contains("question content"));
+            }
+            done(ws, lane, &mut rx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_fork_parent_is_discarded_for_both_lanes() {
+        for lane in ["hints", "ask"] {
+            let (_dir, server, tx) = setup(ROLLOVER).await;
+            let mut board = submit(&tx, "board", 1, "");
+            let mut ws = accept(&server).await;
+            read(&mut ws, "board", None).await;
+            done(&mut ws, "board", &mut board).await;
+            let mut fork = submit(&tx, lane, 2, "");
+            read(&mut ws, lane, Some("id-board")).await;
+            send(
+                &mut ws,
+                json!({"type":"error","stream_id":lane,"code":"previous_response_not_found"}),
+            )
+            .await;
+            read(&mut ws, lane, None).await;
+            done(&mut ws, lane, &mut fork).await;
+            let mut next = submit(&tx, lane, 3, "");
+            assert_eq!(
+                read(&mut ws, lane, None).await["transcript"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            done(&mut ws, lane, &mut next).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn other_models_get_a_snapshot_without_consuming_the_board_parent() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut board = submit(&tx, "board", 1, "");
+        let mut ws = accept(&server).await;
+        read(&mut ws, "board", None).await;
+        done(&mut ws, "board", &mut board).await;
+        for lane in ["hints", "ask"] {
+            let (reply, mut rx) = mpsc::unbounded_channel();
+            let data = json!({"topics":[{"title":"Release"}],"context":{"phase":"discussion"}});
+            let body = json!({"model":"gpt-6.1-terra","store":false,"input":data.to_string()});
+            let turns = [json!({"turn_id":0,"index":0,"speaker":"Ja","text":"Turn 0"})];
+            tx.send(Request::new(lane, &body, &turns, reply)).unwrap();
+            let seed = read(&mut ws, lane, None).await;
+            assert_eq!(seed["transcript"], json!(turns));
+            assert_eq!(seed["topics"], data["topics"]);
+            assert_eq!(seed["context"], data["context"]);
+            done(&mut ws, lane, &mut rx).await;
+        }
+        let mut next = submit(&tx, "ask", 2, "");
+        read(&mut ws, "ask", Some("id-board")).await;
+        done(&mut ws, "ask", &mut next).await;
     }
 
     #[tokio::test]
@@ -617,7 +749,7 @@ mod tests {
             .collect::<Vec<_>>();
         tx.send(Request::new(
             "board",
-            &json!({"input":"{}","store":false}),
+            &json!({"model":"gpt-6-luna","input":"{}","store":false}),
             &turns,
             reply,
         ))

@@ -92,6 +92,11 @@ pub fn take_title(summary: &mut String) -> Option<String> {
     Some(title)
 }
 
+const MEETING_INSTRUCTIONS: &str = "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
+     Uwzględnij oznaczenia mówców. Znak (?) oznacza niepewne przypisanie wypowiedzi. \
+     Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
+     materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.";
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -209,12 +214,7 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             );
         }
     };
-    let mut instructions = format!(
-        "Pomagasz uczestnikowi spotkania. Rozmówcy mogą zmieniać język w trakcie rozmowy. \
-         Uwzględnij oznaczenia mówców. Znak (?) oznacza niepewne przypisanie wypowiedzi. \
-         Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
-         materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.\n{task}"
-    );
+    let mut instructions = format!("{MEETING_INSTRUCTIONS}\n{task}");
     if mode == "memory" {
         instructions = task;
         if extra.skip_highlights {
