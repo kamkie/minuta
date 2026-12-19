@@ -550,8 +550,11 @@ impl PlaybackEcho {
         // A room reflection rarely matches sample-for-sample. Check a shorter
         // window too, with a tighter level guard on the current packet.
         let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
-        let loud = mic_power > frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
-        let gain = self.room_gain(energy);
+        let speech_power = frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        let loud = mic_power > speech_power;
+        // A packet above twice the speech threshold would still trigger speech
+        // at half amplitude. Preserve it in full on uncertain room matches.
+        let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
         if gain == 0. {
             return 0.;
         }
@@ -584,7 +587,7 @@ impl PlaybackEcho {
         gain
     }
 
-    fn room_gain(&mut self, energy: f32) -> f32 {
+    fn room_gain(&mut self, energy: f32, allow_softening: bool) -> f32 {
         // Match the previous 150 ms and the current 50 ms independently at one delay.
         // A new local voice must break through immediately, even over playback.
         const HISTORY: usize = 4 * BLOCK;
@@ -610,7 +613,8 @@ impl PlaybackEcho {
             }
             let delay = DELAY - i;
             // Allow 8 ms of drift around a confirmed reflection for half a second.
-            let nearby = self.remaining > 0 && self.room_delay.abs_diff(delay) <= 64;
+            let nearby =
+                allow_softening && self.remaining > 0 && self.room_delay.abs_diff(delay) <= 64;
             let limit = if nearby { MAX_ECHO_POWER } else { ROOM_POWER };
             if energy > reference * limit {
                 continue;
@@ -973,7 +977,7 @@ mod tests {
         let signal: Vec<f32> = (0..PACKET_FRAMES * 30)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed as i32 as f32) * 0.1 / i32::MAX as f32
+                (seed as i32 as f32) * 0.03 / i32::MAX as f32
             })
             .collect();
         let mut filter = PlaybackEcho::new();
