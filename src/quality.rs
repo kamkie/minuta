@@ -79,6 +79,9 @@ impl Turn {
         }
     }
     fn clip(&self, dir: &Path) -> Result<Vec<i16>> {
+        self.read_clip(dir, false)
+    }
+    fn read_clip(&self, dir: &Path, automatic: bool) -> Result<Vec<i16>> {
         let valid = recording::stem(&self.file).is_some_and(|stem| {
             stem == "audio"
                 || stem
@@ -90,12 +93,14 @@ impl Turn {
                 crate::i18n::tr("Missing recording range.", "Brak zakresu nagrania.").into(),
             );
         }
-        recording::clip(
-            &dir.join(&self.file),
-            self.source,
-            self.start - self.offset,
-            self.end - self.start,
-        )
+        let path = dir.join(&self.file);
+        let start = self.start - self.offset;
+        let length = self.end - self.start;
+        if automatic && self.source == 0 {
+            recording::repair_mic(&path, start, length)
+        } else {
+            recording::clip(&path, self.source, start, length)
+        }
     }
 }
 
@@ -709,7 +714,7 @@ impl Archive {
             if turn.end <= turn.start {
                 continue;
             }
-            let pcm = range.clip(dir)?;
+            let pcm = range.read_clip(dir, latest)?;
             if pcm.len() < 3600 || (turn.line.is_empty() && speech_range(&pcm).is_none()) {
                 continue;
             }
@@ -1023,6 +1028,79 @@ mod tests {
         for (turn, expected) in sheet.turns.iter().zip([10, 21, 12]) {
             assert_eq!(turn.clip(dir).unwrap(), vec![expected; 24000]);
         }
+    }
+
+    #[test]
+    fn automatic_mic_repair_matches_live_filter_across_segment_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("audio-0002.wav");
+        let mut wav = hound::WavWriter::create(&path, crate::audio::SPEC).unwrap();
+        let mut seed = 41_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 >> 18) as i16
+        };
+        let output: Vec<_> = (0..48000).map(|_| noise()).collect();
+        let mut mic = Vec::new();
+        for (i, &sample) in output.iter().enumerate() {
+            let echo = i.checked_sub(141 * 24).map_or(0, |j| output[j] / 8);
+            let reply = if (36000..40800).contains(&i) {
+                noise()
+            } else {
+                0
+            };
+            mic.push(echo + reply);
+            wav.write_sample(echo + reply).unwrap();
+            wav.write_sample(sample).unwrap();
+        }
+        wav.finalize().unwrap();
+        let live: Vec<_> = crate::audio::replay_packets(&path)
+            .into_iter()
+            .filter(|p| p.source == 0)
+            .flat_map(|p| p.pcm)
+            .collect();
+        assert!(live[30000..36000].iter().all(|&x| x == 0));
+        assert_eq!(live[36000..40800], mic[36000..40800]);
+        for file in ["audio-0002.wav", "audio-0002.flac"] {
+            if file.ends_with(".flac") {
+                recording::compress(&path).unwrap();
+            }
+            let mut turn = Turn {
+                file: file.into(),
+                offset: 10000,
+                start: 11257,
+                end: 11843,
+                ..Turn::default()
+            };
+            let range = 1257 * 24..1843 * 24;
+            assert_eq!(turn.read_clip(dir, true).unwrap(), live[range.clone()]);
+            assert_eq!(turn.clip(dir).unwrap(), mic[range.clone()]);
+            turn.source = 1;
+            assert_eq!(turn.read_clip(dir, true).unwrap(), output[range]);
+        }
+    }
+
+    #[test]
+    fn automatic_repair_keeps_mono_samples_up_to_the_recording_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audio.wav");
+        let mut wav = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                ..crate::audio::SPEC
+            },
+        )
+        .unwrap();
+        for i in 0..2401i16 {
+            wav.write_sample(i).unwrap();
+        }
+        wav.finalize().unwrap();
+        assert_eq!(
+            recording::repair_mic(&path, 37, 100).unwrap(),
+            (888..2401).collect::<Vec<i16>>()
+        );
     }
 
     #[test]
