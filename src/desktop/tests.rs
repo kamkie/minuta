@@ -387,6 +387,59 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
  });
 }
 #[gpui_kit::test]
+fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            v.suggestions = [
+                "Minuta",
+                "GPUI",
+                "Tokio",
+                "Serde",
+                "Whisper",
+                "ExtraLongVocabularyCandidateWithNoSpaces",
+                "Rust",
+            ]
+            .into_iter()
+            .map(|s| serde_json::json!({"kind":"term","value":s}))
+            .collect();
+            v.prefs.term_mode = "ask".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let strip = w.find("term-strip").bounds();
+        assert_eq!(super::settings::pill_count(330., 7, false), 3);
+        assert_eq!(super::settings::pill_count(540., 7, true), 5);
+        assert!(w.find(("term-pill", 2usize)).bounds().right() <= strip.right());
+        assert!(w.find_all(("term-pill", 3usize)).is_empty());
+        w.click("pill/Add(1)", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).get("words", cx).contains("GPUI"));
+        w.click("pill/Ignore(0)", cx);
+        w.render_frame(cx);
+        w.click("strip/Forget(0)", cx);
+        w.render_frame(cx);
+        assert!(!entity.read(cx).get("words", cx).contains("GPUI"));
+        assert_eq!(entity.read(cx).pending_terms(cx)[0].1, "Tokio");
+        entity.update(cx, |v, cx| {
+            v.ui.no_notes = true;
+            v.ui.no_hints = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let last = w.find(("term-pill", 6usize)).bounds();
+        let more = w.find("strip/Panel(Language)").bounds();
+        assert!(
+            last.right() <= more.left() && more.right() <= w.find("term-strip").bounds().right()
+        );
+        w.click("strip/Panel(Language)", cx);
+        assert!(entity.read(cx).ui.visible(Page::Language));
+    });
+}
+#[gpui_kit::test]
 fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -794,7 +847,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
         for (mode, timer, seconds) in [
             ("hint", "hints-timer", 1),
             ("memory", "hints-timer", 12),
-            ("summary", "notes-timer", 123),
+            ("memory", "notes-timer", 123),
         ] {
             entity.update(cx, |v, cx| {
                 v.streams.clear();
@@ -805,7 +858,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 cx.notify();
             });
             w.render_frame(cx);
-            let label = if mode == "memory" {
+            let label = if timer == "hints-timer" && mode == "memory" {
                 idle_hint.clone()
             } else {
                 format!("{seconds} s")
@@ -939,7 +992,7 @@ fn speaker_dialog_and_update_guard(cx: &mut TestAppContext) {
             assert!(v.ui.modal.is_none());
             v.busy = None;
             v.streams
-                .insert("summary", super::Reply::new(std::sync::mpsc::channel().1));
+                .insert("memory", super::Reply::new(std::sync::mpsc::channel().1));
             v.click(A::Edit(0), w, cx);
             assert_eq!(v.ui.modal, Some(Page::Speaker));
             v.streams.clear();
@@ -988,7 +1041,7 @@ fn resume_and_parallel_requests(cx: &mut TestAppContext) {
             v.click(A::Ask, w, cx);
             assert_eq!(
                 v.streams.keys().copied().collect::<Vec<_>>(),
-                ["ask", "memory", "summary"]
+                ["ask", "memory"]
             );
             assert!(v.get("question", cx).is_empty() && v.session.image.is_none());
             let sent = v.session.active_question.clone().unwrap();
@@ -1294,9 +1347,8 @@ fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppConte
             assert_eq!(v.session.addressed.len(), 1);
             assert_ne!(v.last_analysis, v.transcript);
             assert_ne!(v.session.hinted, v.transcript);
-            assert_ne!(v.session.last_summary, v.transcript);
             v.automate(std::time::Duration::ZERO, w, cx);
-            assert!(v.streams.contains_key("memory") && v.streams.contains_key("summary"));
+            assert!(v.streams.contains_key("memory") && !v.streams.contains_key("summary"));
         })
     });
 }
@@ -1439,6 +1491,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
     use serde_json::json;
     use std::time::{Duration, Instant};
     let folder = std::path::PathBuf::from(std::env::var_os("MINUTA_SYNTHETIC_DIR").unwrap());
+    let mut latencies = vec![];
     for name in ["scenario_normal", "scenario_swapped"] {
         let f = Fixture::new(cx, true);
         let mut packets = crate::audio::replay_packets(&folder.join(format!("{name}.wav")))
@@ -1453,7 +1506,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                 v.recording = true;
                 v.prefs.account = "personal".into();
                 v.prefs.automatic = true;
-                v.prefs.auto_notes = false;
+                v.prefs.auto_notes = true;
                 v.set("hint_model", "gpt-6-luna", w, cx);
                 v.set("memory_model", "gpt-6.1-terra", w, cx);
                 v.begin_session();
@@ -1504,7 +1557,12 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                     }
                     drop(c);
                     v.tick(w, cx);
-                    assert!(v.session.failed.is_empty(), "{}", v.message);
+                    assert!(
+                        v.session.failed.is_empty(),
+                        "{:?} {}",
+                        v.session.failed,
+                        v.message
+                    );
                 });
                 w.render_frame(cx);
                 for h in entity.read(cx).hints.iter().filter(|h| !h.hidden) {
@@ -1523,6 +1581,20 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         }
         drop(tx);
         f.rt.block_on(worker).unwrap();
+        let dir = cx.update(|cx| f.entity.read(cx).backend.root.join(ID));
+        println!(
+            "{name} LIVE {}",
+            serde_json::to_string(&crate::costs::Report::load(&dir)).unwrap()
+        );
+        crate::diagnostics::flush();
+        for row in std::fs::read_to_string(dir.join("app.log"))
+            .unwrap()
+            .lines()
+        {
+            if row.contains("responses_ws") {
+                println!("{row}");
+            }
+        }
         let truth: serde_json::Value =
             serde_json::from_slice(&std::fs::read(folder.join("ground_truth.json")).unwrap())
                 .unwrap();
@@ -1542,6 +1614,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                 .find(|&&ms| ms >= end && ms < next)
                 .map(|ms| ms - end);
             println!("{name} {} latency_ms={delay:?}", event["id"]);
+            latencies.push(delay.expect("missing expected hint"));
         }
         for e in events
             .iter()
@@ -1563,6 +1636,13 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         );
         assert!(!seen.is_empty());
     }
+    latencies.sort_unstable();
+    println!(
+        "{} expected hints, median {} ms",
+        latencies.len(),
+        latencies[latencies.len() / 2]
+    );
+    assert!(latencies[latencies.len() / 2] < 2000);
 }
 
 #[test]

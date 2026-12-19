@@ -278,11 +278,7 @@ impl Desktop {
                     n if n.is_multiple_of(60) => format!("{} min", n / 60),
                     n => format!("{n} s"),
                 };
-                header = header.child(self.small(format!(
-                    "{} / {}",
-                    cadence("hint_seconds"),
-                    cadence("summary_seconds")
-                )));
+                header = header.child(self.small(cadence("hint_seconds")));
             }
             if p == Page::Ask && self.ui.panels.len() == 2 {
                 header = header.child(self.button(

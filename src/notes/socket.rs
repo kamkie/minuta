@@ -1,0 +1,601 @@
+//! One reader and one connection per live meeting. Only the board advances
+//! the shared parent. A fork holds that parent until the server accepts it.
+use super::{Duration, Value, json};
+use crate::diagnostics::responses;
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const ROLLOVER: Duration = Duration::from_secs(57 * 60);
+const IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Default)]
+pub struct Session {
+    sender: Arc<OnceLock<mpsc::UnboundedSender<Request>>>,
+    reset: Arc<AtomicBool>,
+}
+
+pub(super) fn lane(model: &str, mode: &str) -> Option<&'static str> {
+    if super::provider(model) != "openai" {
+        return None;
+    }
+    match mode {
+        "memory" => Some("board"),
+        "hint" => Some("hints"),
+        "ask" => Some("ask"),
+        _ => None,
+    }
+}
+
+enum Event {
+    Text(String),
+    Done(Value),
+    Failed,
+}
+struct Request {
+    lane: &'static str,
+    body: Value,
+    snapshot: Value,
+    tx: mpsc::UnboundedSender<Event>,
+    started: Instant,
+    waiting: bool,
+    continued: bool,
+    streamed: bool,
+    retried: bool,
+    invalidate: bool,
+}
+
+impl Session {
+    // A reply may finish on the wire and subsequently fail local validation.
+    pub fn invalidate(&self) {
+        self.reset.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn send(
+        &self,
+        key: &str,
+        dir: &Path,
+        lane: &'static str,
+        body: &Value,
+        turns: &[Value],
+        on_delta: &impl Fn(&str),
+    ) -> Result<Option<Value>, String> {
+        let tx = self.sender.get_or_init(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(run(
+                rx,
+                dir.into(),
+                key.into(),
+                "wss://api.openai.com/v1/responses".into(),
+                ROLLOVER,
+            ));
+            tx
+        });
+        let (reply, mut rx) = mpsc::unbounded_channel();
+        let mut request = Request::new(lane, body, turns, reply);
+        request.invalidate = self.reset.swap(false, Ordering::AcqRel);
+        let _ = tx.send(request);
+        let mut partial = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                Event::Text(s) => {
+                    partial = true;
+                    on_delta(&s);
+                }
+                Event::Done(result) => return Ok(Some(result)),
+                Event::Failed => {
+                    return Err(
+                        crate::i18n::tr("OpenAI stream error.", "Błąd strumienia OpenAI.").into(),
+                    );
+                }
+            }
+        }
+        // Never concatenate a second answer onto a partially published reply.
+        if partial {
+            return Err(crate::i18n::tr(
+                "Lost the connection to OpenAI.",
+                "Przerwano połączenie z OpenAI.",
+            )
+            .into());
+        }
+        responses(dir, "http_fallback", Some(lane));
+        Ok(None)
+    }
+}
+
+struct Parent {
+    id: String,
+    checkpoint: bool,
+    snapshot: Value,
+}
+impl Request {
+    fn new(
+        lane: &'static str,
+        body: &Value,
+        turns: &[Value],
+        tx: mpsc::UnboundedSender<Event>,
+    ) -> Self {
+        let mut body = body.clone();
+        let mut input = body["input"].take();
+        let mut snapshot: Value = serde_json::from_str(
+            input
+                .as_str()
+                .or_else(|| input[0]["content"][0]["text"].as_str())
+                .unwrap(),
+        )
+        .unwrap();
+        snapshot["transcript"] = json!(turns);
+        if input.is_string() {
+            input = json!([{"role":"user","content":[{"type":"input_text"}]}]);
+        }
+        body["input"] = input;
+        body.as_object_mut().unwrap().remove("stream");
+        body["type"] = json!("response.create");
+        body["stream_id"] = json!(lane);
+        Self {
+            lane,
+            body,
+            snapshot,
+            tx,
+            started: Instant::now(),
+            waiting: false,
+            continued: false,
+            streamed: false,
+            retried: false,
+            invalidate: false,
+        }
+    }
+    fn frame(&mut self, parent: Option<&Parent>) -> Message {
+        let mut data = self.snapshot.clone();
+        if let Some(parent) = parent {
+            let prev = &parent.snapshot;
+            let old = prev["transcript"].as_array().unwrap();
+            data["transcript"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| !old.contains(t));
+            // The parent already contains earlier topics. Send just local changes,
+            // including assigned IDs, review outcomes and manual removals.
+            if let Some(old) = prev["topics"].as_array()
+                && let Some(topics) = data["topics"].as_array_mut()
+            {
+                let removed = old
+                    .iter()
+                    .filter_map(|t| t["id"].as_str())
+                    .filter(|id| !topics.iter().any(|t| t["id"] == *id))
+                    .collect::<Vec<_>>();
+                topics.retain(|t| !old.contains(t));
+                if topics.is_empty() {
+                    data.as_object_mut().unwrap().remove("topics");
+                }
+                if !removed.is_empty() {
+                    data["removed_topic_ids"] = json!(removed);
+                }
+            }
+            // The parent's output already contains generated focus and highlights.
+            data.as_object_mut().unwrap().remove("context");
+            data.as_object_mut().unwrap().remove("highlights");
+            for name in [
+                "previous",
+                "goal",
+                "[My note]",
+                "requirements",
+                "active_hints",
+            ] {
+                if data[name] == prev[name] {
+                    data.as_object_mut().unwrap().remove(name);
+                }
+            }
+        }
+        self.continued = parent.is_some();
+        self.waiting = self.continued && self.lane != "board";
+        self.started = Instant::now();
+        self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
+        self.body["input"][0]["content"][0]["text"] = json!(data.to_string());
+        Message::Text(self.body.to_string().into())
+    }
+}
+
+#[derive(Default)]
+struct Lanes {
+    queued: VecDeque<Request>,
+    active: HashMap<&'static str, Request>,
+    parent: Option<Parent>,
+}
+
+impl Lanes {
+    fn next(&mut self) -> Option<Request> {
+        let i = self.queued.iter().position(|r| {
+            !self.active.contains_key(r.lane)
+                && (r.lane != "board" || !self.active.values().any(|a| a.waiting))
+        })?;
+        self.queued.remove(i)
+    }
+    fn event(&mut self, mut e: Value, dir: &Path) -> bool {
+        let Some(id) = e["stream_id"].as_str() else {
+            return e["type"] != "error";
+        };
+        let Some(r) = self.active.get_mut(id) else {
+            return true;
+        };
+        let lane = r.lane;
+        r.started = Instant::now();
+        match e["type"].as_str() {
+            Some("response.in_progress") => {
+                if r.waiting {
+                    responses(dir, "fork_hit", Some(lane));
+                    r.waiting = false;
+                }
+            }
+            Some("response.output_text.delta") if lane != "board" => {
+                if let Some(s) = e["delta"].as_str().filter(|s| !s.is_empty()) {
+                    r.streamed = true;
+                    let _ = r.tx.send(Event::Text(s.into()));
+                }
+            }
+            Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
+                let mut r = self.active.remove(lane).unwrap();
+                let result = e["response"].take();
+                let code = e["error"]["code"]
+                    .as_str()
+                    .or_else(|| result["error"]["code"].as_str())
+                    .or_else(|| e["code"].as_str());
+                if lane == "board" {
+                    self.parent = None;
+                }
+                if code == Some("previous_response_not_found") && r.continued && !r.streamed {
+                    responses(dir, "previous_response_not_found", Some(lane));
+                    r.retried = true;
+                    self.queued.push_front(r);
+                } else if result.is_object() {
+                    // Bound billed history even on busy meetings with no disconnects.
+                    // Keep the latest response available for forks until the next board update.
+                    if lane == "board"
+                        && result["status"] == "completed"
+                        && let Some(id) = result["id"].as_str()
+                    {
+                        self.parent = Some(Parent {
+                            id: id.into(),
+                            checkpoint: result["usage"]["input_tokens"]
+                                .as_u64()
+                                .unwrap_or_default()
+                                >= 8192,
+                            snapshot: r.snapshot,
+                        });
+                    }
+                    let _ = r.tx.send(Event::Done(result));
+                } else if matches!(
+                    code,
+                    Some(
+                        "invalid_api_key"
+                            | "insufficient_quota"
+                            | "rate_limit_exceeded"
+                            | "model_not_found"
+                    )
+                ) {
+                    let _ = r.tx.send(Event::Failed);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+    fn reset(&mut self) {
+        self.parent = None;
+        for (_, mut r) in self.active.drain() {
+            if !r.streamed && !r.retried {
+                r.retried = true;
+                self.queued.push_back(r);
+            }
+        }
+    }
+}
+
+async fn run(
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    dir: PathBuf,
+    key: String,
+    url: String,
+    lifetime: Duration,
+) {
+    let mut lanes = Lanes::default();
+    let mut reconnect = false;
+    loop {
+        if lanes.queued.is_empty() {
+            let Some(r) = rx.recv().await else {
+                return;
+            };
+            lanes.queued.push_back(r);
+        }
+        let Ok(mut request) = url.as_str().into_client_request() else {
+            return;
+        };
+        let Ok(auth) = format!("Bearer {key}").parse() else {
+            return;
+        };
+        request.headers_mut().insert("Authorization", auth);
+        let Ok(Ok((mut ws, _))) = timeout(Duration::from_secs(5), connect_async(request)).await
+        else {
+            responses(&dir, "unavailable", None);
+            lanes.queued.clear();
+            // Fall back immediately for the rest of this burst.
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                tokio::select! {
+                    _=sleep_until(until)=>break,
+                    r=rx.recv()=>if r.is_none(){return;},
+                }
+            }
+            continue;
+        };
+        responses(
+            &dir,
+            if reconnect { "reconnect" } else { "connected" },
+            None,
+        );
+        reconnect = true;
+        let expires = Instant::now() + lifetime;
+        'socket: loop {
+            if Instant::now() < expires {
+                while let Some(mut r) = lanes.next() {
+                    let lane = r.lane;
+                    if r.invalidate
+                        || lane == "board" && lanes.parent.as_ref().is_some_and(|p| p.checkpoint)
+                    {
+                        lanes.parent = None;
+                        responses(&dir, "checkpoint", Some(lane));
+                    }
+                    let parent = lanes.parent.as_ref().filter(|_| !r.retried);
+                    let frame = r.frame(parent);
+                    responses(
+                        &dir,
+                        if r.waiting {
+                            "fork"
+                        } else if r.continued {
+                            "continue"
+                        } else {
+                            "seed"
+                        },
+                        Some(lane),
+                    );
+                    lanes.active.insert(lane, r);
+                    if !matches!(
+                        timeout(Duration::from_secs(5), ws.send(frame)).await,
+                        Ok(Ok(()))
+                    ) {
+                        break 'socket;
+                    }
+                }
+            } else if lanes.active.is_empty() {
+                responses(&dir, "rollover", None);
+                let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+                break;
+            }
+            let deadline = lanes
+                .active
+                .values()
+                .map(|r| r.started + IDLE)
+                .min()
+                .unwrap_or(expires);
+            tokio::select! {
+                r=rx.recv()=>if let Some(r)=r {lanes.queued.push_back(r);}else{
+                    responses(&dir,"closed",None);
+                    let _=timeout(Duration::from_secs(1),ws.close(None)).await;
+                    return;
+                },
+                _=sleep_until(deadline)=>if !lanes.active.is_empty(){break;},
+                msg=ws.next()=>match msg{
+                    Some(Ok(Message::Text(text)))=>{
+                        let Ok(event)=serde_json::from_str(&text) else {break;};
+                        if !lanes.event(event,&dir){break;}
+                    }
+                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                    _=>{}
+                }
+            }
+        }
+        responses(&dir, "disconnected", None);
+        lanes.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
+
+    type Server = WebSocketStream<TcpStream>;
+
+    fn submit(
+        tx: &mpsc::UnboundedSender<Request>,
+        lane: &'static str,
+        n: usize,
+        note: &str,
+    ) -> mpsc::UnboundedReceiver<Event> {
+        let (reply, rx) = mpsc::unbounded_channel();
+        let data = json!({"[My note]":note,"topics":[{"title":"Release"}],"highlights":[{"text":"Friday"}]});
+        let body =
+            json!({"model":"gpt-6-luna","stream":true,"store":false,"input":data.to_string()});
+        let turns = (0..n)
+            .map(|id| json!({"turn_id":id,"speaker":"Ja","text":format!("Turn {id}")}))
+            .collect::<Vec<_>>();
+        tx.send(Request::new(lane, &body, &turns, reply)).unwrap();
+        rx
+    }
+    async fn accept(server: &TcpListener) -> Server {
+        accept_async(server.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    }
+    async fn read(ws: &mut Server, lane: &str, parent: Option<&str>) -> Value {
+        let msg = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(value["type"], "response.create");
+        assert_eq!(value["store"], false);
+        assert!(value.get("stream").is_none());
+        assert_eq!(value["stream_id"], lane);
+        assert_eq!(value["previous_response_id"], json!(parent));
+        serde_json::from_str(value["input"][0]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    async fn send(ws: &mut Server, event: Value) {
+        ws.send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+    }
+    async fn done(ws: &mut Server, lane: &str, rx: &mut mpsc::UnboundedReceiver<Event>) {
+        send(ws,json!({"type":"response.completed","stream_id":lane,"response":{"status":"completed","id":format!("id-{lane}")}})).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(Event::Done(_))
+        ));
+    }
+    async fn setup(
+        lifetime: Duration,
+    ) -> (
+        tempfile::TempDir,
+        TcpListener,
+        mpsc::UnboundedSender<Request>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run(
+            rx,
+            dir.path().into(),
+            "test".into(),
+            format!("ws://{}", server.local_addr().unwrap()),
+            lifetime,
+        ));
+        (dir, server, tx)
+    }
+
+    #[tokio::test]
+    async fn fork_barrier_and_missing_parent_recovery() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut board = submit(&tx, "board", 1, "before");
+        let mut ws = accept(&server).await;
+        assert_eq!(
+            read(&mut ws, "board", None).await["transcript"][0]["text"],
+            "Turn 0"
+        );
+        done(&mut ws, "board", &mut board).await;
+        let mut hints = submit(&tx, "hints", 2, "edited");
+        let mut ask = submit(&tx, "ask", 2, "edited");
+        let mut board = submit(&tx, "board", 2, "edited");
+        for lane in ["hints", "ask"] {
+            let fork = read(&mut ws, lane, Some("id-board")).await;
+            assert_eq!(fork["[My note]"], "edited");
+            assert_eq!(fork["transcript"].as_array().unwrap().len(), 1);
+            assert!(fork.get("topics").is_none());
+        }
+        for lane in ["hints", "ask"] {
+            assert!(timeout(Duration::from_millis(40), ws.next()).await.is_err());
+            send(
+                &mut ws,
+                json!({"type":"response.in_progress","stream_id":lane}),
+            )
+            .await;
+        }
+        let delta = read(&mut ws, "board", Some("id-board")).await;
+        assert_eq!(
+            delta["transcript"],
+            json!([{"turn_id":1,"speaker":"Ja","text":"Turn 1"}])
+        );
+        assert_eq!(delta["[My note]"], "edited");
+        send(&mut ws,json!({"type":"error","stream_id":"ask","error":{"code":"previous_response_not_found"}})).await;
+        let seed = read(&mut ws, "ask", None).await;
+        assert_eq!(seed["topics"][0]["title"], "Release");
+        assert_eq!(seed["transcript"].as_array().unwrap().len(), 2);
+        send(
+            &mut ws,
+            json!({"type":"response.output_text.delta","stream_id":"hints","delta":"hello"}),
+        )
+        .await;
+        assert!(matches!(hints.recv().await,Some(Event::Text(s)) if s=="hello"));
+        done(&mut ws, "ask", &mut ask).await;
+        done(&mut ws, "hints", &mut hints).await;
+        done(&mut ws, "board", &mut board).await;
+        let mut next = submit(&tx, "board", 3, "edited");
+        let delta = read(&mut ws, "board", Some("id-board")).await;
+        assert!(delta.get("[My note]").is_none());
+        done(&mut ws, "board", &mut next).await;
+    }
+
+    #[tokio::test]
+    async fn rollover_and_disconnect_restore_local_state() {
+        let (_dir, server, tx) = setup(Duration::from_millis(300)).await;
+        let mut board = submit(&tx, "board", 1, "mine");
+        let mut ws = accept(&server).await;
+        read(&mut ws, "board", None).await;
+        done(&mut ws, "board", &mut board).await;
+        let close = timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+        assert!(matches!(close, Some(Ok(Message::Close(_)))));
+        let mut board = submit(&tx, "board", 2, "mine");
+        let mut ws = accept(&server).await;
+        let seed = read(&mut ws, "board", None).await;
+        drop(ws);
+        let mut ws = accept(&server).await;
+        assert_eq!(read(&mut ws, "board", None).await, seed);
+        assert_eq!(seed["highlights"][0]["text"], "Friday");
+        assert_eq!(seed["[My note]"], "mine");
+        assert_eq!(seed["transcript"].as_array().unwrap().len(), 2);
+        done(&mut ws, "board", &mut board).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_socket_returns_original_http_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Session::default();
+        session.sender.set(tx).unwrap();
+        tokio::spawn(run(
+            rx,
+            dir.path().into(),
+            "key".into(),
+            format!("ws://{}", server.local_addr().unwrap()),
+            ROLLOVER,
+        ));
+        tokio::spawn(async move {
+            drop(server.accept().await.unwrap());
+        });
+        let body = json!({"stream":true,"store":false,"input":"{}"});
+        let result = session
+            .send("key", dir.path(), "hints", &body, &[], &|_| panic!())
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+        assert!(body.get("stream_id").is_none());
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn only_live_openai_uses_named_lanes() {
+        for mode in ["memory", "hint", "ask"] {
+            for model in ["gemini-example", "claude-example"] {
+                assert_eq!(lane(model, mode), None);
+            }
+        }
+        assert_eq!(lane("gpt-6-luna", "final"), None);
+        assert_eq!(lane("gpt-6-luna", "memory"), Some("board"));
+    }
+}

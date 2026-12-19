@@ -417,6 +417,25 @@ mod tests {
         assert_eq!(t.last.wait_ms, None);
     }
     #[test]
+    fn responses_usage_bills_cached_input_once_per_completed_lane() {
+        let mut report = Report::new("whisper");
+        let usage = serde_json::json!({"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},"output_tokens":30}});
+        let model = "gpt-6.1-terra";
+        let charge = crate::pricing::price(model, &usage);
+        for lane in ["memory", "hint", "ask"] {
+            report.add(lane, model, charge.clone());
+        }
+        assert_eq!(report.tasks.len(), 3);
+        assert!(
+            report
+                .tasks
+                .iter()
+                .all(|t| (t.calls, t.input, t.cached, t.output) == (1, 1200, 1024, 30))
+        );
+        assert!((report.llm_usd - 3. * charge.usd.unwrap()).abs() < 1e-10);
+    }
+
+    #[test]
     fn unknown_model_keeps_partial_total_and_persisted_breakdown() {
         let mut r = Report::new("whisper");
         for mode in ["hint", "summary", "hint"] {

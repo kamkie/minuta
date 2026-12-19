@@ -61,6 +61,19 @@ fn bullet(line: &str) -> Option<&str> {
 
 // Flat lists can share rows with topics. Retain the original Markdown
 // renderer for custom layouts such as tables, nested lists and code.
+fn tracked(item: &str, topics: &[store::Topic]) -> bool {
+    topics.iter().any(|topic| {
+        topic.title.trim() == item
+            || topic.detail.trim() == item
+            || topic.fields.get("known").and_then(Value::as_str) == Some(item)
+            || topic
+                .fields
+                .get("gaps")
+                .and_then(Value::as_array)
+                .is_some_and(|g| g.iter().any(|v| v == item))
+    })
+}
+
 fn highlights<'a>(
     text: &'a str,
     topics: &[store::Topic],
@@ -88,16 +101,7 @@ fn highlights<'a>(
         }
         let item = bullet(line)?;
         heading_pending = false;
-        if topics.iter().any(|topic| {
-            topic.title.trim() == item
-                || topic.detail.trim() == item
-                || topic.fields.get("known").and_then(Value::as_str) == Some(item)
-                || topic
-                    .fields
-                    .get("gaps")
-                    .and_then(Value::as_array)
-                    .is_some_and(|g| g.iter().any(|v| v == item))
-        }) {
+        if tracked(item, topics) {
             continue;
         }
         rows.push((index, group.take(), item));
@@ -180,6 +184,12 @@ impl Desktop {
                     }
                     text[range].split_whitespace().collect::<Vec<_>>().join(" ")
                 }
+                A::TrackItem(i) => self
+                    .topics
+                    .highlights
+                    .get(i)
+                    .map(|h| h.text.clone())
+                    .unwrap_or_default(),
                 A::TrackHighlight(i) => self
                     .summary
                     .lines()
@@ -228,23 +238,91 @@ impl Desktop {
             .child(div().flex_1().h(px(1.)).bg(c.border))
     }
 
+    pub(super) fn badge(kind: store::Kind, cx: &App) -> Div {
+        use store::Kind::*;
+        let label = match kind {
+            Decision => tr("Decision", "Decyzja"),
+            Action => tr("Action", "Zadanie"),
+            Question => tr("Question", "Pytanie"),
+            Deferred => tr("Deferred", "Odłożone"),
+            Observation => tr("Observation", "Obserwacja"),
+        };
+        let c = cx.theme().colors;
+        div()
+            .flex_shrink_0()
+            .bg(c.secondary)
+            .text_color(c.primary)
+            .rounded_md()
+            .px_1p5()
+            .py_0p5()
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+    }
+
+    pub(super) fn board_items(&self, cx: &Context<Self>) -> Div {
+        let mut d = column().gap_1p5().flex_shrink_0();
+        let notes = self.get("manual", cx);
+        for (i, h) in self.topics.highlights.iter().enumerate() {
+            if conversation::duplicates_note(&h.text, &notes)
+                || tracked(&h.text, &self.topics.topics)
+            {
+                continue;
+            }
+            let mut line = row()
+                .items_start()
+                .gap_1()
+                .child(Self::badge(h.kind, cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
+                        .child(h.text.clone()),
+                );
+            if self.recording {
+                line = line.child(
+                    self.control(
+                        A::TrackItem(i),
+                        tr("Track as topic", "Dodaj jako temat"),
+                        false,
+                        true,
+                        cx,
+                    )
+                    .size(px(24.))
+                    .p_0()
+                    .child("＋"),
+                );
+            }
+            let details = [&h.owner, &h.deadline]
+                .into_iter()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            d = d.child(
+                column()
+                    .id(("board-item", i))
+                    .test_support()
+                    .flex_shrink_0()
+                    .child(line)
+                    .when(!details.is_empty(), |el| el.child(self.small(details))),
+            );
+        }
+        d
+    }
+
     fn highlights_view(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().gap_1().flex_shrink_0();
-        let delta = self.output("summary");
-        let text = if delta.is_empty() {
-            self.summary.as_str()
-        } else {
-            delta
-        };
+        if !self.topics.highlights.is_empty() {
+            return self.board_items(cx);
+        }
+        let text = self.summary.as_str();
         if text.is_empty() {
             return d.child(self.small(t("Decisions, tasks and open questions will appear here.")));
         }
-        let Some(items) = delta
-            .is_empty()
-            .then(|| highlights(text, &self.topics.topics))
-            .flatten()
-        else {
+        let Some(items) = highlights(text, &self.topics.topics) else {
             return d.child(TextView::markdown("notes", text.to_owned()));
         };
         if items.is_empty() {
@@ -253,7 +331,11 @@ impl Desktop {
                 "Te punkty są już w tematach.",
             )));
         }
+        let manual = self.get("manual", cx);
         for (i, label, item) in items {
+            if conversation::duplicates_note(item, &manual) {
+                continue;
+            }
             if let Some(label) = label {
                 d = d.child(heading(label, c.muted_foreground).mt_1());
             }
@@ -292,7 +374,7 @@ impl Desktop {
             .flex_shrink_0()
             .flex_wrap()
             .child(heading(t("Live notes"), c.primary))
-            .when(ai, |h| h.child(self.stats("summary", cx)))
+            .when(ai, |h| h.child(self.stats("memory", cx)))
             .when(!ai, |h| h.child(div().flex_1()))
             .child(
                 self.control(

@@ -66,7 +66,12 @@ pub(super) struct MeetingSession {
     pub questions_error: Option<String>,
     pub document_revision: u64,
     pub elapsed: BTreeMap<&'static str, u64>,
-    pub last_summary: String,
+    pub socket: crate::notes::Session,
+    pub socket_account: String,
+    pub observed_note: Option<String>,
+    pub note_due: Option<u64>,
+    pub refresh_board: bool,
+    pub update_highlights: bool,
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
     pub last_preview: String,
@@ -405,7 +410,7 @@ impl Desktop {
                 self.ui.folded = false;
             }
             A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
-            A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
+            A::TrackNote | A::TrackHighlight(_) | A::TrackItem(_) => self.track_note(action, w, cx),
             A::Fold if !self.prefs.analysis || self.ui.no_hints => self.ui.no_notes = true,
             A::Fold => self.ui.folded = !self.ui.folded,
             A::ShowWhy => self.session.why = !self.session.why,

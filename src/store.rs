@@ -76,11 +76,35 @@ pub enum TopicStatus {
     Deferred,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Decision,
+    Action,
+    Question,
+    Deferred,
+    Observation,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Highlight {
+    pub kind: Kind,
+    pub text: String,
+    pub turn_id: u64,
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deadline: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct MeetingTopics {
     #[serde(default)]
     pub goal: String,
     pub topics: Vec<Topic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>,
     #[serde(default)]
     pub memory: serde_json::Value,
 }

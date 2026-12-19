@@ -1,6 +1,8 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
+mod socket;
 use serde_json::{Value, json};
+pub use socket::Session;
 use std::{sync::LazyLock, time::Duration};
 
 static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
@@ -38,6 +40,11 @@ pub struct Extra {
     pub requirements: Vec<String>,
     #[serde(skip)]
     pub thread: Vec<Value>,
+    pub manual: String,
+    pub skip_highlights: bool,
+    pub highlights: Vec<Value>,
+    #[serde(skip)]
+    pub live: Option<(Session, std::path::PathBuf, Vec<Value>)>,
 }
 
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -109,6 +116,10 @@ fn request_body(
     input["topics"] = json!(extra.topics);
     input["goal"] = json!(extra.goal.trim().chars().take(600).collect::<String>());
     input["context"] = json!(extra.context);
+    if matches!(mode, "memory" | "ask" | "hint") {
+        input["[My note]"] = json!(extra.manual);
+        input["highlights"] = json!(extra.highlights);
+    }
     let mut image = None;
     let task = match mode {
         "memory" => {
@@ -116,12 +127,10 @@ fn request_body(
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
             input["active_hints"] = json!(extra.active_hints);
-            r#"Maintain shared meeting memory from completed turns. Ja is the user. Classify the current moment as discussion, tangent, return, waiting (someone is answering) or listening (story, media, overheard speech). Infer the user's role and purpose from their own speech, direct requests and goal. Preserve the purpose and unresolved issues across tangents. Use the conversation language for values.
-Return one JSON object with phase, role, purpose, focus, changes (array), and corrections (array). For high-confidence ASR errors in names or domain terms supported by meeting context, supply {"turn_id":123,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Matches the project name in the goal","confidence":0.98}. Use the stable turn_id from the turn, exact heard substring, a minimal replacement and numeric confidence from 0 to 1. Preserve multilingual speech and speaker intent. Use [] when uncertain. Each change represents one independently answerable part. Split compound questions, even when one quote supports many parts. Include all relevant gaps. Use the existing id for an update. A new topic needs a short title, intent and a concrete reason for the user to follow up. A named entity, curiosity about a story or casual aside alone belongs in notes. While listening to a presentation or media, capture substantive subjects as they develop, including when the user has left the goal blank. Use an open or partial change with a concise title, intent, known facts, an exact supporting quote and any outstanding gaps. Reuse its id as the same subject develops. An ongoing subject can have empty gaps. For a tangent use an empty changes array.
-Change fields: id (existing only), title, intent (original objective), asked (numeric turn index where the actual request was spoken, if any), turn (numeric index of new evidence >= first_new), quote (exact substring from that turn), state, known (cumulative facts), gaps (array of remaining questions). Use transcript indices, including zero. Suggested questions are distinct from spoken ones.
-States: open, partial, answered, negative, deferred. A mention, a missing part or an ambiguous speaker leaves a gap. An explicit negative answer can settle the question without proving competence. Deferred needs explicit postponement. Match the answer to the original intent and speaker. An answer to one part leaves other parts open. Keep earlier facts and apply corrections. Use answered, negative or deferred only with a precise known result and empty gaps.
-Also review active_hints, the standalone suggestions still on screen. When a new completed turn answers the question or carries out the suggested action, return its index and the exact evidence in addressed. A mention, a plan to do it later or reading a suggestion aloud leaves it open. Use an empty array when nothing was addressed.
-Example: {"phase":"discussion","role":"facilitator","purpose":"Plan delivery","focus":"Release","addressed":[{"index":0,"turn":3,"quote":"Testing finishes Thursday"}],"changes":[{"title":"Sign-off","intent":"Identify approver","asked":2,"turn":3,"quote":"Testing finishes Thursday","state":"partial","known":"Test date agreed","gaps":["Who signs off?"]}]}"#.to_owned()
+            r#"Maintain a meeting board in the conversation language. Ja is the user. Return one compact JSON object like {"phase":"discussion","changes":[],"highlights":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes array. Include focus, role, purpose only when changed. Use listening for presentations/media. Keep purpose across tangents. Use only new transcript indices >= first_new as evidence, quote exact raw substrings. Output only changes, omit empty optional fields.
+changes entries: {id (existing only),title,intent,kind,asked (spoken request index),turn (evidence index),quote,state,known,gaps:[]}. Track independently answerable gaps relevant to Ja and substantive subjects when listening even without goal. Reuse IDs, preserve facts. Use lowercase state. open/partial needs gaps or ongoing presentation facts. answered, negative or deferred needs explicit matching evidence, known result and no gaps. No topic changes on tangents.
+Independently include highlights for concrete outcomes, requests, open questions and significant observations even when a topic changes. Use {"kind":"action","text":"Repair search","turn_id":123,"quote":"Please fix search"} with optional owner, deadline and replaces (prior text). Skip duplicates of [My note]. Use stable turn_id. For both lists kind is one of: decision only for explicit confirmed agreement, action for requests to fix/do something (even questions), deferred for postponed evaluation, question for open questions, observation for tentative remarks or brainstorming. Include only stated owners/deadlines.
+addressed entries: {index (active_hints),turn,quote} when carried out or answered, not planned or read aloud. corrections entries: {turn_id,heard,likely,reason,confidence:0.98} only minimal high-confidence name/term repairs supported by context, exact heard substring."#.to_owned()
         }
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
@@ -205,6 +214,19 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
          Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
          materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.\n{task}"
     );
+    if mode == "memory" {
+        instructions = task;
+        if extra.skip_highlights {
+            instructions.push_str("\nThis update is for topics and checks only. Omit highlights.");
+        }
+        if !prompt.trim().is_empty() {
+            instructions.push_str("\nHighlight wording preferences (keep JSON): ");
+            instructions.push_str(prompt);
+        }
+    }
+    if matches!(mode, "memory" | "hint" | "ask") {
+        instructions.push_str("\n[My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
+    }
     if matches!(mode, "memory" | "hint" | "ask") && !extra.requirements.is_empty() {
         input["requirements"] = json!(extra.requirements);
         instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
@@ -743,6 +765,17 @@ pub async fn ask(
         .into());
     }
     let body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
+    if let Some((session, dir, turns)) = &extra.live
+        && let Some(lane) = socket::lane(model, mode)
+        && let Some(result) = session
+            .send(key, dir, lane, &body, turns, &on_delta)
+            .await?
+    {
+        return Ok(Reply {
+            charge: crate::pricing::price(model, &result),
+            text: response_text(service, &result, mode),
+        });
+    }
     let client = CLIENT.as_ref().map_err(|_| {
         localized_format!(
             crate::i18n::current(),

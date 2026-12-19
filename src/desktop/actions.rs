@@ -72,6 +72,7 @@ pub(super) enum UiAction {
     ToggleNotes(NotesSection),
     TrackNote,
     TrackHighlight(usize),
+    TrackItem(usize),
     ShowWhy,
     UndoHint,
     Tab(Tab),
@@ -294,7 +295,7 @@ impl Desktop {
         if self.recording && !relabeled && !display_only {
             self.session.latest_change_ms = ms;
             self.session.hint_block = None;
-            for key in ["summary", "hint", "memory"] {
+            for key in ["hint", "memory"] {
                 self.session.waiting.entry(key).or_insert(ms);
             }
             let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
@@ -366,7 +367,6 @@ impl Desktop {
                 &mut self.session.initial_text,
                 &mut self.last_analysis,
                 &mut self.session.hinted,
-                &mut self.session.last_summary,
             ] {
                 if *anchor == self.transcript {
                     anchor.clone_from(&text);
@@ -389,6 +389,7 @@ impl Desktop {
             });
             if !compatible {
                 self.session.revision += 1;
+                self.session.socket.invalidate();
                 self.session.held_hints.clear();
                 self.session.undone = None;
                 if !self.reading_hints() {
@@ -509,7 +510,6 @@ impl Desktop {
 
         self.last_analysis.clear();
         self.last_hint = 0;
-        self.last_summary = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
         self.update_captions(String::new(), vec![], cx);
@@ -593,7 +593,6 @@ impl Desktop {
             ignored: old.ignored,
             learned: old.learned,
             hinted: self.transcript.clone(),
-            last_summary: self.transcript.clone(),
             initial_text: self.transcript.clone(),
             memory_due: ms,
             preview_ms: ms,
@@ -668,7 +667,6 @@ impl Desktop {
                     v.devices.reset_retry();
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
-                    v.last_summary = v.ms();
                     v.review = Value::Null;
                     v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
@@ -743,7 +741,7 @@ impl Desktop {
                 if v.generation != generation {
                     return;
                 }
-                // A question or live summary may have finished writing during Stop.
+                // A question may have finished writing during Stop.
                 if v.session.document_revision != revision {
                     v.reload(w, cx);
                     return;
@@ -1339,7 +1337,10 @@ impl Desktop {
                 let key = match action {
                     A::Ask => "ask",
                     A::Hint => "hint",
-                    A::Summary => "summary",
+                    A::Summary => {
+                        self.session.refresh_board = true;
+                        "memory"
+                    }
                     _ => "final",
                 };
                 if key == "hint" {

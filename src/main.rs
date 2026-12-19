@@ -872,7 +872,10 @@ async fn assist(
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
         Some(index)
-    } else if text.trim().is_empty() && !(request.mode == "hint" && request.extra.has_interim()) {
+    } else if text.trim().is_empty()
+        && request.mode != "memory"
+        && !(request.mode == "hint" && request.extra.has_interim())
+    {
         return Err(crate::i18n::tr(
             "No speech to analyze yet.",
             "Jeszcze nie ma wypowiedzi do analizy.",
@@ -916,29 +919,15 @@ async fn assist(
         Ok(())
     })?;
     save_answer?;
-    let response = reply.text.map(|mut text| {
-        let suggested_title = if task == "summary" {
-            notes::take_title(&mut text)
-        } else {
-            None
-        };
-        AssistReply {
-            text,
-            suggested_title,
-        }
+    let response = reply.text.map(|text| AssistReply {
+        text,
+        suggested_title: None,
     });
     if asking && !after {
         let _billing = app.billing.lock().unwrap();
         store::export(&dir)?;
     }
     response
-}
-
-fn save_summary(app: &App, id: &str, text: &str) -> Result<()> {
-    let dir = store::folder(&app.root, id)?;
-    let _billing = app.billing.lock().unwrap();
-    store::replace(&dir.join("summary.md"), text)?;
-    store::export(&dir).map(|_| ())
 }
 
 fn main() {

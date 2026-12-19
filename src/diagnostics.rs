@@ -94,6 +94,13 @@ fn queue(dir: &Path, event: Value) -> io::Result<oneshot::Receiver<io::Result<()
     Ok(rx)
 }
 
+pub fn responses(dir: &Path, event: &'static str, lane: Option<&'static str>) {
+    let _ = queue(
+        dir,
+        json!({"kind":"responses_ws","event":event,"stream_id":lane}),
+    );
+}
+
 pub fn timing(root: &Path, kind: &'static str, start: std::time::Instant, count: Option<usize>) {
     if let Some(dir) = root.parent() {
         let _ = queue(

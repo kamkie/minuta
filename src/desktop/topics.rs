@@ -153,6 +153,13 @@ impl Desktop {
                     .rounded_lg()
                     .bg(c.muted)
                     .child(bar);
+                if let Some(kind) = item
+                    .fields
+                    .get("kind")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                {
+                    card = card.child(row().px_2().pb_1().child(Self::badge(kind, cx)));
+                }
                 if selected {
                     let gaps: Vec<_> = item
                         .fields

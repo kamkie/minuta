@@ -567,15 +567,13 @@ impl Desktop {
                 self.set("delay", arg, w, cx);
                 self.persist(cx)?;
             }
-            A::HintTime(ref arg) | A::NoteTime(ref arg) => {
-                let field = if matches!(action, A::HintTime(_)) {
-                    self.prefs.automatic = arg != "0";
-                    "hint_seconds"
-                } else {
-                    self.prefs.auto_notes = arg != "0";
-                    "summary_seconds"
-                };
-                self.set(field, arg.clone(), w, cx);
+            A::HintTime(arg) => {
+                self.prefs.automatic = arg != "0";
+                self.set("hint_seconds", arg, w, cx);
+                self.persist(cx)?;
+            }
+            A::NoteTime(arg) => {
+                self.prefs.auto_notes = arg != "0";
                 self.persist(cx)?;
             }
             A::LangMode(ref arg) | A::TermMode(ref arg) => {
@@ -665,12 +663,17 @@ impl Desktop {
     }
 }
 
-pub(super) const MODELS: [&str; 6] = [
+pub(super) fn pill_count(width: f32, total: usize, undo: bool) -> usize {
+    // Reserve room for the drawer, its count and the latest undo.
+    let available = width - 56. - if undo { 30. } else { 0. };
+    total.min(5).min((available / 87.) as usize)
+}
+
+pub(super) const MODELS: [&str; 5] = [
     "speech",
     "memory_model",
     "hint_model",
     "ask_model",
-    "summary_model",
     "final_model",
 ];
 impl Preferences {

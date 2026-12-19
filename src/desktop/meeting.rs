@@ -273,7 +273,117 @@ impl Desktop {
         }
         div().my_1p5().flex_shrink_0().child(bar.child(items))
     }
-    fn turns(&self, live: bool, cx: &Context<Self>) -> Div {
+    fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let suggestions = self.pending_terms(cx);
+        let undo = self.session.learned.first();
+        let count = super::settings::pill_count(width, suggestions.len(), undo.is_some());
+        let mut strip = row()
+            .id("term-strip")
+            .test_support()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(c.border)
+            .h(px(36.))
+            .gap(px(4.));
+        for (i, value) in suggestions.iter().take(count) {
+            let action = if self.suggestions[*i]["kind"] == "language" {
+                t("Add language?")
+            } else {
+                t("Add")
+            };
+            strip = strip.child(
+                row()
+                    .id(("term-pill", *i))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded_full()
+                    .bg(c.secondary)
+                    .pl_1p5()
+                    .pr_0p5()
+                    .h(px(26.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .child(value.clone()),
+                    )
+                    .child(
+                        self.control_in(
+                            "pill/",
+                            A::Add(*i),
+                            format!("{action} {value}"),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .p_0()
+                        .size(px(20.))
+                        .text_color(c.primary)
+                        .child("+"),
+                    )
+                    .child(
+                        self.control_in(
+                            "pill/",
+                            A::Ignore(*i),
+                            format!("{} {value}", t("Skip")),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .p_0()
+                        .size(px(20.))
+                        .child("×"),
+                    ),
+            );
+        }
+        if count == 0 {
+            strip = strip.child(div().flex_1());
+        }
+        if let Some((_, value)) = undo {
+            strip = strip.child(
+                self.control_in(
+                    "strip/",
+                    A::Forget(0),
+                    format!("{}{}{}", t("Added "), value, t(" · Undo")),
+                    false,
+                    true,
+                    cx,
+                )
+                .p_0()
+                .size(px(26.))
+                .child("↶"),
+            );
+        }
+        let n = suggestions.len() - count;
+        let label = if n > 0 {
+            format!("+{n} ›")
+        } else if count == 0 {
+            t("Vocabulary ›").to_owned()
+        } else {
+            "•••".to_owned()
+        };
+        div().flex_shrink_0().child(
+            strip.child(
+                self.control_in(
+                    "strip/",
+                    A::Panel(Page::Language),
+                    format!("{} (+{n})", t("Vocabulary")),
+                    false,
+                    true,
+                    cx,
+                )
+                .label(label)
+                .px_0p5()
+                .text_xs()
+                .text_color(c.muted_foreground),
+            ),
+        )
+    }
+    fn turns(&self, live: bool, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().flex_1().bg(c.popover).px_3().py_2p5().gap_2();
         if live {
@@ -477,61 +587,7 @@ impl Desktop {
         .w_full();
         d = d.child(transcript);
         if live {
-            let mut learning = row()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(c.border)
-                .h(px(36.))
-                .gap_1p5();
-            let suggestions = self.pending_terms(cx);
-            if let Some((i, value)) = suggestions.first() {
-                learning = learning
-                    .child(self.small(t(if self.suggestions[*i]["kind"] == "language" {
-                        "Add language?"
-                    } else {
-                        "Add to vocabulary?"
-                    })))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(c.primary)
-                            .child(value.clone()),
-                    )
-                    .child(
-                        self.button(A::Add(*i), t("Add"), cx)
-                            .bg(c.secondary)
-                            .h(px(23.))
-                            .px_1(),
-                    )
-                    .child(self.button(A::Ignore(*i), t("Skip"), cx).px_1());
-            } else {
-                if let Some((_, value)) = self.session.learned.first() {
-                    learning = learning.child(self.button(
-                        A::Forget(0),
-                        format!("{}{}{}", t("Added "), value, t(" · Undo")),
-                        cx,
-                    ));
-                }
-                learning = learning.child(div().flex_1());
-            }
-            let n = suggestions.len().saturating_sub(1);
-            d = d.child(
-                learning.child(
-                    self.button(
-                        A::Panel(Page::Language),
-                        if n > 0 {
-                            format!("{}{n}) ›", t("Vocabulary (+"))
-                        } else {
-                            t("Vocabulary ›").to_owned()
-                        },
-                        cx,
-                    )
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .px_0p5(),
-                ),
-            );
+            d = d.child(self.vocabulary_strip(width - 28., cx));
         }
         d
     }
@@ -600,12 +656,8 @@ impl Desktop {
             && let Some(reply) = operation
         {
             format!("{} s", reply.started.elapsed().as_secs())
-        } else if self.prefs.metrics {
-            let last = if mode == "hint" {
-                self.last_hint
-            } else {
-                self.last_summary
-            };
+        } else if self.prefs.metrics && mode == "hint" {
+            let last = self.last_hint;
             let every = self
                 .get(&format!("{mode}_seconds"), cx)
                 .parse::<u64>()
@@ -908,7 +960,17 @@ impl Desktop {
             .bg(view::panel_edge(cx))
             .gap(px(2.))
             .when(narrow, |d| d.flex_col())
-            .child(self.turns(true, cx));
+            .child(self.turns(
+                true,
+                if wide {
+                    width * 0.424
+                } else if narrow || !(a || n) {
+                    width
+                } else {
+                    width * 0.5
+                },
+                cx,
+            ));
         if wide {
             panes = panes
                 .child(self.advice(width * 0.263, cx).w(relative(0.263)))
@@ -1080,7 +1142,7 @@ impl Desktop {
         d = d.child(tabs);
 
         match self.session.tab {
-            Tab::Full => d.child(self.turns(false, cx)),
+            Tab::Full => d.child(self.turns(false, width, cx)),
             Tab::Questions => d.child(self.qa(cx)),
             Tab::Quality | Tab::History => {
                 let (id, content) = if self.session.tab == Tab::Quality {
@@ -1120,6 +1182,11 @@ impl Desktop {
                 if !self.summary.is_empty() {
                     body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
                 }
+                if !self.topics.highlights.is_empty() {
+                    body = body
+                        .child(heading(tr("Highlights", "Ustalenia"), c.primary))
+                        .child(self.board_items(cx));
+                }
                 body = body.child(self.chosen());
                 if self.session.finishing || self.streams.contains_key("final") {
                     if !self.output("final").is_empty() {
@@ -1129,6 +1196,11 @@ impl Desktop {
                 }
                 body = body.child(self.small(if self.transcript.is_empty() {
                     t("No transcript. Find the recording in the meeting files.")
+                } else if self.summary.is_empty() && !self.topics.highlights.is_empty() {
+                    tr(
+                        "Live highlights saved with this meeting.",
+                        "Ustalenia zapisano razem ze spotkaniem.",
+                    )
                 } else if self.summary.is_empty() {
                     t("No summary. Open the transcript.")
                 } else {
