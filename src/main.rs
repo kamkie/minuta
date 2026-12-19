@@ -14,6 +14,7 @@ mod live;
 mod notes;
 mod pricing;
 mod quality;
+mod recording;
 mod speakers;
 mod store;
 mod teams;
@@ -385,6 +386,10 @@ fn next_segment(dir: &std::path::Path) -> Result<PathBuf> {
         let audio = dir.join(format!("audio-{n:04}.wav"));
         let backup = dir.join(format!("Minuta-przed-{n:04}.md"));
         if audio.try_exists().map_err(|e| e.to_string())?
+            || audio
+                .with_extension("flac")
+                .try_exists()
+                .map_err(|e| e.to_string())?
             || backup.try_exists().map_err(|e| e.to_string())?
         {
             continue;
@@ -676,19 +681,42 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let result = async {
         let dir = store::folder(&app.root, &meeting.id)?;
         let save = store::save(&dir, &meeting);
+        let path = dir.join(&audio_file);
+        let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
         let transcript = live::finish_transcript(&feed, &dir).await;
         let c = std::mem::take(&mut *feed.lock().unwrap());
         let settings=_settings.borrow().clone();
+        let mut compression_error = None;
+        let mut file = audio_file;
+        if let Some(task) = compression {
+            match task.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(recording::Outcome::Empty) => {}
+                Ok(recording::Outcome::Compressed { wav_kept }) => {
+                    file = file.replace(".wav", ".flac");
+                    if wav_kept {
+                        compression_error = Some(crate::i18n::tr(
+                            "FLAC saved. The original WAV could not be removed.",
+                            "Zapisano FLAC. Nie udało się usunąć oryginalnego pliku WAV."
+                        ).to_string());
+                    }
+                }
+                Err(_) => compression_error = Some(crate::i18n::tr(
+                    "Could not finish FLAC conversion. Kept the WAV recording.",
+                    "Nie udało się zakończyć konwersji do FLAC. Zachowano nagranie WAV."
+                ).to_string()),
+            }
+        }
         let folder=dir.clone();
         let (c,quality)=tokio::task::spawn_blocking(move||{
-            let result=quality::capture(&folder,&c,&audio_file,&settings);
+            let result=quality::capture(&folder,&c,&file,&settings);
             (c,result)
         }).await.map_err(|e|e.to_string())?;
         let mut errors: Vec<_> = [
             save.err(),
             transcript,
             audio.err(),
+            compression_error,
             streamed
                 .err()
                 .map(|_| crate::i18n::tr("Transcript save interrupted.", "Przerwano zapis transkrypcji.").to_string()),

@@ -1279,6 +1279,14 @@ async fn record_and_resume_loopback() {
         tokio::time::sleep(Duration::from_millis(320)).await;
         let result = crate::stop(&app, "Draft".into()).await.unwrap();
         assert!(result["error"].is_null(), "{result}");
+        let stem = if resume.is_some() {
+            "audio-0002"
+        } else {
+            "audio"
+        };
+        let segment = app.root.join(&id).join(stem);
+        assert!(segment.with_extension("flac").is_file());
+        assert!(!segment.with_extension("wav").exists());
         let m = crate::store::read(&app.root.join(&id)).unwrap();
         assert!(m.duration > at);
         assert_eq!(m.manual, "Draft");
@@ -1287,14 +1295,6 @@ async fn record_and_resume_loopback() {
     }
     let dir = app.root.join(resume.unwrap());
     assert!(dir.join("Minuta.md").is_file());
-    assert_eq!(
-        std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .filter(|f| f.path().extension().is_some_and(|x| x == "wav"))
-            .count(),
-        2
-    );
 }
 
 #[gpui_kit::test]
@@ -1943,7 +1943,12 @@ fn commentary_recording_replay(cx: &mut TestAppContext) {
     let mut checkpoints = 0;
     let mut mixed = 0;
     let mut last = 0;
-    for p in audio::replay_packets(&dir.join("audio.wav")) {
+    let audio_path = if dir.join("audio.wav").exists() {
+        dir.join("audio.wav")
+    } else {
+        dir.join("audio.flac")
+    };
+    for p in audio::replay_packets(&audio_path) {
         energy[p.source] += p.pcm.iter().map(|s| s.unsigned_abs() as u64).sum::<u64>();
         last = last.max(p.ms);
         let n = doc

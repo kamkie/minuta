@@ -24,7 +24,7 @@ pub struct Packet {
     pub pcm: Vec<i16>,
 }
 
-const SPEC: hound::WavSpec = hound::WavSpec {
+pub(crate) const SPEC: hound::WavSpec = hound::WavSpec {
     channels: 2,
     sample_rate: RATE,
     bits_per_sample: 16,
@@ -671,11 +671,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(test)]
 pub fn replay_packets(path: &Path) -> Vec<Packet> {
-    let mut wav = hound::WavReader::open(path).unwrap();
-    assert_eq!(wav.spec(), SPEC);
-    let samples = wav
-        .samples::<i16>()
-        .map(|v| v.unwrap() as f32 / i16::MAX as f32)
+    let samples = crate::recording::replay(path)
+        .map(|v| v as f32 / i16::MAX as f32)
         .collect::<Vec<_>>();
     let frames = samples.as_chunks::<2>().0;
     let (tx, rx) = std::sync::mpsc::sync_channel(2 * frames.len().div_ceil(PACKET_FRAMES));
