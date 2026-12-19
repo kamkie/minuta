@@ -48,6 +48,7 @@ enum Event {
 }
 struct Request {
     lane: &'static str,
+    task: String,
     body: Value,
     snapshot: Value,
     tx: mpsc::UnboundedSender<Event>,
@@ -149,6 +150,7 @@ impl Session {
 struct Parent {
     id: String,
     model: String,
+    task: String,
     checkpoint: bool,
     snapshot: Value,
 }
@@ -177,10 +179,11 @@ impl Request {
         let task = instructions
             .strip_prefix(super::MEETING_INSTRUCTIONS)
             .unwrap_or(instructions)
-            .trim_start_matches('\n');
+            .trim_start_matches('\n')
+            .to_owned();
         input.as_array_mut().unwrap().insert(
             0,
-            json!({"role":"developer","content":[{"type":"input_text","text":task}]}),
+            json!({"role":"developer","content":[{"type":"input_text"}]}),
         );
         body["instructions"] = json!(super::MEETING_INSTRUCTIONS);
         body["input"] = input;
@@ -189,6 +192,7 @@ impl Request {
         body["stream_id"] = json!(lane);
         Self {
             lane,
+            task,
             body,
             snapshot,
             tx,
@@ -202,6 +206,14 @@ impl Request {
     }
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
         let parent = parent.filter(|p| self.body["model"] == p.model);
+        // A board continuation already has the complete task in its history.
+        // A seed, retry, or change in wording needs the full developer message.
+        let task = if self.lane == "board" && parent.is_some_and(|p| p.task == self.task) {
+            "Continue the same meeting board task with this update. Return the next JSON delta."
+        } else {
+            &self.task
+        };
+        self.body["input"][0]["content"][0]["text"] = json!(task);
         let mut data = self.snapshot.clone();
         if let Some(parent) = parent {
             let prev = &parent.snapshot;
@@ -349,6 +361,7 @@ impl Lanes {
                         self.parent = Some(Parent {
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
+                            task: r.task,
                             checkpoint: result["usage"]["input_tokens"]
                                 .as_u64()
                                 .unwrap_or_default()
@@ -629,6 +642,35 @@ mod tests {
             }
             done(ws, lane, &mut rx).await;
         }
+    }
+
+    #[tokio::test]
+    async fn board_reuses_only_unchanged_instructions_and_restores_them_on_retry() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let submit_board = |instructions: &str| {
+            let (reply, rx) = mpsc::unbounded_channel();
+            let body = json!({"model":"gpt-6.1-terra","input":"{}","store":false,"instructions":instructions});
+            tx.send(Request::new("board", &body, &[], reply)).unwrap();
+            rx
+        };
+        let mut first = submit_board("Include highlights");
+        let mut ws = accept(&server).await;
+        let seed = read_frame(&mut ws, "board", None).await;
+        done(&mut ws, "board", &mut first).await;
+        let mut same = submit_board("Include highlights");
+        let delta = read_frame(&mut ws, "board", Some("id-board")).await;
+        assert_ne!(delta["input"][0], seed["input"][0]);
+        send(
+            &mut ws,
+            json!({"type":"error","stream_id":"board","code":"previous_response_not_found"}),
+        )
+        .await;
+        assert_eq!(read_frame(&mut ws, "board", None).await, seed);
+        done(&mut ws, "board", &mut same).await;
+        let mut changed = submit_board("Omit highlights");
+        let update = read_frame(&mut ws, "board", Some("id-board")).await;
+        assert_eq!(update["input"][0]["content"][0]["text"], "Omit highlights");
+        done(&mut ws, "board", &mut changed).await;
     }
 
     #[tokio::test]
