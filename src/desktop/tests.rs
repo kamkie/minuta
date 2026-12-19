@@ -656,7 +656,7 @@ fn live_notes_keep_manual_text_and_track_reviewed_topics(cx: &mut TestAppContext
             v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
             v.click(A::HideNotes, w, cx);
             v.reveal_topic(1, w);
-            assert!(v.session.expanded[0]);
+            assert!(!v.session.show_covered);
             assert!(!v.ui.docked());
         });
         w.render_frame(cx);
@@ -714,7 +714,7 @@ fn hint_reveals_offscreen_evidence_in_the_shared_notes_panel(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn drafts_wrap_and_collapsed_topic_titles_stay_on_one_line(cx: &mut TestAppContext) {
+fn drafts_and_open_topic_titles_wrap_without_hiding_details(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
@@ -750,12 +750,79 @@ fn drafts_wrap_and_collapsed_topic_titles_stay_on_one_line(cx: &mut TestAppConte
                     .width
         );
         let title = w.find(("topic-title", 0usize)).bounds();
-        assert!(title.size.height <= px(23.));
-        assert!(title.right() <= w.find("Cover(0)").bounds().left());
-        w.click("ExpandTopic(0)", cx);
-        w.render_frame(cx);
-        assert!(w.find(("topic-title", 0usize)).bounds().size.height > title.size.height);
+        assert!(title.size.height > px(23.));
+        assert!(title.right() <= w.find(("topic-card", 0usize)).bounds().right());
+        assert!(title.bottom() <= w.find("Cover(0)").bounds().top());
+        assert!(w.find_all("Bring(0)").is_empty());
         assert_eq!(w.find_all(("topic-detail", 0usize)).len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.begin_session();
+            v.ui.no_hints = true;
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.captions("[00:01] Ja · Release\n[00:02] Ada · Friday".into(), cx);
+            let topics = serde_json::json!({"topics":[
+                {"title":"Release","id":"a","status":"open","detail":"Confirm date",
+                 "evidence":{"turn_id":1,"quote":"Release","speaker":"Ja"},
+                 "related":[{"kind":"observation","turn_id":2,"text":"Proposed date","quote":"Friday"}]},
+                {"title":"Budget","id":"b","status":"open","detail":"Pending cost"},
+                {"title":"Planning","id":"c","status":"deferred","detail":"Next week"},
+                {"title":"Review","id":"d","status":"covered","detail":"Done"}
+            ]});
+            v.topics = serde_json::from_value(topics).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for n in 0..3usize {
+            assert_eq!(w.find_all(("topic-detail",n)).len(),1);
+            assert_eq!(w.find_all(("topic-actions",n)).len(),1);
+        }
+        assert!(w.find_all(("topic-card",3usize)).is_empty());
+        let bar=w.find(("topic-actions",0usize)).bounds();
+        assert!(bar.top()>=w.find(("topic-detail",0usize)).bounds().bottom());
+        for (id,label) in [
+            ("Cover(0)", "Mark covered"),
+            ("Later(0)", "Defer"),
+            ("Bring(0)", "Get hint"),
+            ("topic-0/TurnEvidence(1)", "Transcript 00:01"),
+            ("topic-0/TurnEvidence(2)", "Transcript 00:02"),
+            ("DeleteTopic(0)", "Remove topic"),
+        ]{
+            assert_eq!(w.find_all(id).len(),1);
+            let button=w.find(id);
+            assert_eq!(button.label(),Some(label));
+            let bounds=button.bounds();
+            assert!(
+                bounds.top() >= bar.top() && bounds.bottom() <= bar.bottom()
+                    && bounds.left() >= bar.left() && bounds.right() <= bar.right(),
+                "{id} {bounds:?} in {bar:?}"
+            );
+        }
+        w.click("Later(0)",cx);
+        w.render_frame(cx);
+        assert!(w.find_all("Later(0)").is_empty());
+        assert_eq!(w.find("Reopen(0)").label(),Some("Reopen"));
+        assert_eq!(w.find_all(("topic-detail",1usize)).len(),1);
+        entity.update(cx,|v,cx|v.click(A::ToggleCovered,w,cx));
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
+        assert!(w.find_all("Cover(3)").is_empty());
+        assert_eq!(w.find_all("Reopen(3)").len(),1);
+        entity.update(cx,|v,cx|{
+            v.click(A::Reopen(3),w,cx);
+            v.click(A::ToggleCovered,w,cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
     });
 }
 

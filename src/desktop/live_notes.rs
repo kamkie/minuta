@@ -147,12 +147,13 @@ impl Desktop {
         self.ui.folded = false;
         self.ui.notes.topics_closed = false;
         self.session.selected = Some(i);
-        if let Some(item) = self.topics.topics.get(i) {
-            match item.status {
-                store::TopicStatus::Deferred => self.session.expanded[0] = true,
-                store::TopicStatus::Covered => self.session.expanded[1] = true,
-                _ => {}
-            }
+        if self
+            .topics
+            .topics
+            .get(i)
+            .is_some_and(|item| matches!(item.status, store::TopicStatus::Covered))
+        {
+            self.session.show_covered = true;
         }
         reveal_after_layout(w, self.ui.notes.selected.clone());
     }
@@ -409,7 +410,7 @@ impl Desktop {
             .topics
             .topics
             .iter()
-            .filter(|v| conversation::open(v))
+            .filter(|v| !matches!(v.status, store::TopicStatus::Covered))
             .count();
         let mut topics = self
             .note_section(

@@ -50,7 +50,7 @@ pub(super) struct MeetingSession {
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
-    pub expanded: [bool; 2],
+    pub show_covered: bool,
     pub undo_topic: Option<(usize, store::Topic, bool)>,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
@@ -559,20 +559,13 @@ impl Desktop {
                 self.session.undo_topic = Some((i, item, true));
                 self.session.selected = None;
             }
-            A::Group(i) if i < 2 => self.session.expanded[i] = !self.session.expanded[i],
+            A::ToggleCovered => self.session.show_covered = !self.session.show_covered,
             A::Bring(i) if self.recording && self.prefs.analysis => {
                 self.save_topics(cx)?;
                 if let Some(topic) = self.topics.topics.get(i) {
                     self.session.priority = topic.fields["id"].as_str().unwrap_or_default().into();
                     self.ui.no_hints = false;
                     self.click(A::Hint, w, cx);
-                }
-            }
-            A::ExpandTopic(i) => {
-                self.session.selected = if self.session.selected == Some(i) {
-                    None
-                } else {
-                    Some(i)
                 }
             }
             A::TurnEvidence(id) => {
