@@ -30,7 +30,6 @@ impl Desktop {
             }
             Some("hint") => tr("Preparing hints…", "Przygotowuję podpowiedzi…"),
             Some("ask") => t("Preparing an answer…"),
-            Some("summary") => tr("Updating live notes…", "Aktualizuję notatkę na żywo…"),
             Some("final") => tr(
                 "Preparing full meeting notes…",
                 "Przygotowuję pełną notatkę ze spotkania…",

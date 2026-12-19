@@ -8,14 +8,12 @@ use gpui_kit::component::text::TextView;
 pub(super) enum NotesSection {
     Personal,
     Topics,
-    Highlights,
     Goal,
 }
 
 pub(super) struct NotesView {
     personal_closed: bool,
     topics_closed: bool,
-    highlights_closed: bool,
     goal_open: bool,
     scroll: ScrollHandle,
     editor: ScrollAnchor,
@@ -27,7 +25,6 @@ impl Default for NotesView {
         Self {
             personal_closed: false,
             topics_closed: false,
-            highlights_closed: false,
             goal_open: false,
             editor: ScrollAnchor::for_handle(scroll.clone()),
             selected: ScrollAnchor::for_handle(scroll.clone()),
@@ -61,6 +58,19 @@ fn bullet(line: &str) -> Option<&str> {
 
 // Flat lists can share rows with topics. Retain the original Markdown
 // renderer for custom layouts such as tables, nested lists and code.
+fn tracked(item: &str, topics: &[store::Topic]) -> bool {
+    topics.iter().any(|topic| {
+        topic.title.trim() == item
+            || topic.detail.trim() == item
+            || topic.fields.get("known").and_then(Value::as_str) == Some(item)
+            || topic
+                .fields
+                .get("gaps")
+                .and_then(Value::as_array)
+                .is_some_and(|g| g.iter().any(|v| v == item))
+    })
+}
+
 fn highlights<'a>(
     text: &'a str,
     topics: &[store::Topic],
@@ -88,16 +98,7 @@ fn highlights<'a>(
         }
         let item = bullet(line)?;
         heading_pending = false;
-        if topics.iter().any(|topic| {
-            topic.title.trim() == item
-                || topic.detail.trim() == item
-                || topic.fields.get("known").and_then(Value::as_str) == Some(item)
-                || topic
-                    .fields
-                    .get("gaps")
-                    .and_then(Value::as_array)
-                    .is_some_and(|g| g.iter().any(|v| v == item))
-        }) {
+        if tracked(item, topics) {
             continue;
         }
         rows.push((index, group.take(), item));
@@ -130,7 +131,6 @@ impl Desktop {
                 }
                 &mut state.topics_closed
             }
-            NotesSection::Highlights => &mut state.highlights_closed,
             NotesSection::Goal => &mut state.goal_open,
         };
         *toggle = !*toggle;
@@ -228,23 +228,36 @@ impl Desktop {
             .child(div().flex_1().h(px(1.)).bg(c.border))
     }
 
-    fn highlights_view(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn badge(kind: store::Kind, cx: &App) -> Div {
+        use store::Kind::*;
+        let label = match kind {
+            Decision => tr("Decision", "Decyzja"),
+            Action => tr("Action", "Zadanie"),
+            Question => tr("Question", "Pytanie"),
+            Deferred => tr("Deferred", "Odłożone"),
+            Observation => tr("Observation", "Obserwacja"),
+        };
+        let c = cx.theme().colors;
+        div()
+            .flex_shrink_0()
+            .bg(c.secondary)
+            .text_color(c.primary)
+            .rounded_md()
+            .px_1p5()
+            .py_0p5()
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+    }
+
+    fn legacy_notes(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().gap_1().flex_shrink_0();
-        let delta = self.output("summary");
-        let text = if delta.is_empty() {
-            self.summary.as_str()
-        } else {
-            delta
-        };
+        let text = self.summary.as_str();
         if text.is_empty() {
             return d.child(self.small(t("Decisions, tasks and open questions will appear here.")));
         }
-        let Some(items) = delta
-            .is_empty()
-            .then(|| highlights(text, &self.topics.topics))
-            .flatten()
-        else {
+        let Some(items) = highlights(text, &self.topics.topics) else {
             return d.child(TextView::markdown("notes", text.to_owned()));
         };
         if items.is_empty() {
@@ -253,7 +266,11 @@ impl Desktop {
                 "Te punkty są już w tematach.",
             )));
         }
+        let manual = self.get("manual", cx);
         for (i, label, item) in items {
+            if conversation::duplicates_note(item, &manual) {
+                continue;
+            }
             if let Some(label) = label {
                 d = d.child(heading(label, c.muted_foreground).mt_1());
             }
@@ -292,7 +309,7 @@ impl Desktop {
             .flex_shrink_0()
             .flex_wrap()
             .child(heading(t("Live notes"), c.primary))
-            .when(ai, |h| h.child(self.stats("summary", cx)))
+            .when(ai, |h| h.child(self.stats("memory", cx)))
             .when(!ai, |h| h.child(div().flex_1()))
             .child(
                 self.control(
@@ -394,7 +411,7 @@ impl Desktop {
             .iter()
             .filter(|v| conversation::open(v))
             .count();
-        let topics = self
+        let mut topics = self
             .note_section(
                 NotesSection::Topics,
                 format!("{} · {count}", t("Topics")),
@@ -413,6 +430,9 @@ impl Desktop {
                 )
                 .secondary(),
             );
+        if ai {
+            topics = topics.child(self.button(A::Summary, t("Refresh"), cx).secondary());
+        }
         body = body.child(topics);
         if !state.topics_closed {
             body = body
@@ -423,19 +443,8 @@ impl Desktop {
                         .anchor_scroll(Some(state.editor.clone())),
                 )
                 .child(self.topic_list(cx));
-        }
-        if ai {
-            let highlights = self
-                .note_section(
-                    NotesSection::Highlights,
-                    tr("Highlights", "Ustalenia").into(),
-                    state.highlights_closed,
-                    cx,
-                )
-                .child(self.button(A::Summary, t("Refresh"), cx).secondary());
-            body = body.child(highlights);
-            if !state.highlights_closed {
-                body = body.child(self.highlights_view(cx));
+            if ai && !self.summary.is_empty() {
+                body = body.child(self.legacy_notes(cx));
             }
         }
         panel.child(body)

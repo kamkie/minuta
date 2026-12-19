@@ -71,6 +71,8 @@ To check discovery, set `MINUTA_CATALOG_PROFILE` to `personal` or `work` and `MI
 
 To measure live hints with synthetic Polish speech, set `MINUTA_SYNTHETIC_DIR` to a folder containing `scenario_normal.wav`, `scenario_swapped.wav` and `ground_truth.json` with event timings. Run `cargo test --locked --release polish_hint_replay -- --ignored --nocapture`. This sends both stereo fixtures through dual OpenAI transcription sessions and uses the personal profile for live analysis and hints. It incurs API charges. The test prints synthetic captions, visible hints and end-of-question latency.
 
+For a local regression with a saved mixed-audio meeting from the earlier flat board format, set `MINUTA_COMMENTARY_DIR` to a recording folder containing the stereo WAV, timed turns, diagnostics, topics and observations with a mic question incorrectly closed by overlapping playback. Run `cargo test --locked --release commentary_recording_replay -- --ignored --nocapture`. The test uses the recorded recognition output and replays the original evidence locally. It writes the resulting board to a temporary directory.
+
 To replay only the local turn detector, set `MINUTA_REPLAY_WAV` to a stereo 24 kHz Minuta recording and run `cargo test --locked --release gemini::tests::replay_boundaries -- --ignored --nocapture`. The output gives counts and durations. For a live Gemini test, `gemini::tests::synthetic_stream` sends up to 27.5 seconds of a generated 24 kHz mono PCM16 speech fixture (`MINUTA_SYNTHETIC_WAV`) using the personal Gemini profile. Set `MINUTA_SYNTHETIC_MODEL` to `gemini-transcribe-live-1` or `gemini-3.5-transcribe-live`. This test uses the API and can incur charges.
 
 ## Submit a pull request

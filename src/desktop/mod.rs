@@ -2,6 +2,7 @@
 mod actions;
 mod assistant;
 mod billing;
+mod board;
 mod conversation;
 mod devices;
 mod documents;
@@ -127,10 +128,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("ask_model", ""),
     ("hint_model", ""),
     ("memory_model", ""),
-    ("summary_model", ""),
     ("final_model", ""),
     ("hint_seconds", "15"),
-    ("summary_seconds", "180"),
     ("hint_prompt", ""),
     ("ask_prompt", ""),
     ("summary_prompt", ""),
@@ -278,7 +277,6 @@ struct Desktop {
     hover: bool,
     last_tick: Instant,
     last_hint: u64,
-    last_summary: u64,
     last_analysis: String,
     suggestions: Vec<Value>,
     editing: Option<usize>,
@@ -527,7 +525,6 @@ impl Desktop {
             hover: false,
             last_tick: Instant::now(),
             last_hint: 0,
-            last_summary: 0,
             last_analysis: String::new(),
             suggestions: vec![],
             editing: None,

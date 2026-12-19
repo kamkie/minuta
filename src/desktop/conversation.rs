@@ -1,7 +1,7 @@
 //! Apply proposed changes only against the completed turns sent for analysis.
 use super::{
     actions, hint_key,
-    store::{MeetingTopics, Topic, TopicStatus},
+    store::{Highlight, Kind, MeetingTopics, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -42,6 +42,106 @@ pub(super) fn removed(memory: &Value, title: &str) -> bool {
         .is_some_and(|list| list.iter().any(|s| *s == key))
 }
 
+// Use the whole raw turn for modality. A short quote alone can hide a
+// question, negation or qualification immediately before the quoted words.
+fn classify(proposed: Kind, raw: &str, quote: &str) -> Kind {
+    use Kind::*;
+    let words = format!(" {} ", hint_key(raw));
+    let has = |phrases: &str| {
+        phrases
+            .split('|')
+            .any(|p| words.contains(&format!(" {p} ")))
+    };
+    let later = has("later|next week|tomorrow|później|jutro|za tydzień");
+    if has(
+        "defer|deferred|postpone|postponed|put off|park this|wrócimy do|odkładamy|odłóżmy|przekładamy",
+    ) || later
+        && has(
+            "revisit|evaluate|assess|decide|review|evaluation|ocenimy|ocena|zdecydujemy|sprawdzimy",
+        )
+    {
+        return Deferred;
+    }
+    let request = has(
+        "please fix|please do|please send|please add|please update|fix this|fix it|fix the|napraw|popraw|wyślij|zrób|dodaj|przygotuj|proszę o",
+    ) || has("can you|could you|would you|will you|możesz|please")
+        && has(
+            "fix|do|update|send|implement|add|change|remove|prepare|check|review|create|deploy|repair|resolve|handle|naprawić|poprawić|zrobić|wysłać|przygotować|dodać|sprawdzić|wdrożyć",
+        );
+    if request {
+        return Action;
+    }
+    if proposed == Decision {
+        if raw.contains(['?', '？']) {
+            return Question;
+        }
+        let tentative = has(
+            "maybe|might|could|should|if|perhaps|thinking|brainstorm|not|haven t|hasn t|didn t|isn t|never|no|would|consider|suppose|może|chyba|czy|jeśli|nie|gdyby|rozważmy|zastanawiam",
+        );
+        let proof = format!(" {} ", hint_key(quote));
+        let confirmed="agreed|we agree|we decided|we have decided|confirmed|approved|we will go with|decision is|we re going with|ustalone|ustaliliśmy|ustalamy|zgoda|potwierdzam|zdecydowaliśmy|decydujemy|zatwierdzam|uzgodniliśmy|postanowiliśmy".split('|').any(|p|proof.contains(&format!(" {p} ")));
+        if tentative || !confirmed {
+            return Observation;
+        }
+    }
+    proposed
+}
+
+pub(super) fn duplicates_note(text: &str, notes: &str) -> bool {
+    let key = hint_key(text);
+    notes.lines().any(|line| hint_key(line) == key)
+}
+
+fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usize>, data: &Value) {
+    for h in data["highlights"].as_array().into_iter().flatten() {
+        let Some(id) = h["turn_id"].as_u64() else {
+            continue;
+        };
+        let Some(raw) = turns
+            .get(new.clone())
+            .unwrap_or_default()
+            .iter()
+            .find(|t| t["turn_id"] == id && t["background"] != true)
+            .and_then(|t| t["text"].as_str())
+        else {
+            continue;
+        };
+        let text = field(h, "text", 480);
+        let quote = field(h, "quote", 600);
+        let Ok(kind) = serde_json::from_value(h["kind"].clone()) else {
+            continue;
+        };
+        if hint_key(&text).is_empty() || hint_key(&quote).is_empty() || !raw.contains(&quote) {
+            continue;
+        }
+        let kind = classify(kind, raw, &quote);
+        let detail = |key| {
+            if kind == Kind::Action {
+                field(h, key, 120)
+            } else {
+                String::new()
+            }
+        };
+        let item = Highlight {
+            subject: field(h, "subject", 120),
+            topic: field(h, "topic", 120),
+            replaces: field(h, "replaces", 480),
+            kind,
+            text,
+            turn_id: id,
+            quote,
+            owner: detail("owner"),
+            deadline: detail("deadline"),
+        };
+        if !items
+            .iter()
+            .any(|old| old.turn_id == id && hint_key(&old.text) == hint_key(&item.text))
+        {
+            items.push(item);
+        }
+    }
+}
+
 pub(super) fn merge(
     state: &mut MeetingTopics,
     before: &[Topic],
@@ -49,7 +149,16 @@ pub(super) fn merge(
     new: Range<usize>,
     data: &Value,
 ) -> Option<()> {
-    let changes = data["changes"].as_array()?;
+    let changes = match data.get("changes") {
+        Some(list) => list.as_array()?.as_slice(),
+        None if data["highlights"].is_array()
+            || data["addressed"].is_array()
+            || data["corrections"].is_array() =>
+        {
+            &[]
+        }
+        None => return None,
+    };
     let phase = field(data, "phase", 24).to_lowercase();
     if !matches!(
         phase.as_str(),
@@ -60,6 +169,7 @@ pub(super) fn merge(
     if !state.memory.is_object() {
         state.memory = json!({});
     }
+    merge_highlights(&mut state.highlights, turns, new.clone(), data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
     for key in ["focus", "role", "purpose"] {
@@ -95,6 +205,9 @@ pub(super) fn merge(
         let Some(turn) = turns.get(index) else {
             continue;
         };
+        if turn["background"] == true {
+            continue;
+        }
         let quote = field(change, "quote", 600);
         if hint_key(&quote).is_empty() || !turn["text"].as_str().is_some_and(|s| s.contains(&quote))
         {
@@ -176,6 +289,7 @@ pub(super) fn merge(
             Topic {
                 title,
                 status: TopicStatus::Open,
+                related: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields,
@@ -190,6 +304,23 @@ pub(super) fn merge(
             item.detail = intent;
             state.topics.push(item.clone());
         }
+        let proposed = if status == "deferred" {
+            Kind::Deferred
+        } else {
+            serde_json::from_value(change["kind"].clone()).unwrap_or(if quote.contains('?') {
+                Kind::Question
+            } else {
+                Kind::Observation
+            })
+        };
+        item.fields.insert(
+            "kind".into(),
+            json!(classify(
+                proposed,
+                turn["text"].as_str().unwrap_or_default(),
+                &quote
+            )),
+        );
         item.fields.insert("manual".into(), json!(false));
         item.fields
             .insert("evidence".into(), evidence(turn, &quote));
@@ -287,7 +418,9 @@ pub(super) fn verify_sent(
                 && item.fields == old.fields
                 && item.quote == old.quote
             {
+                let related = std::mem::take(&mut item.related);
                 *item = candidate;
+                item.related = related;
             }
         } else if !removed(&state.memory, &candidate.title)
             && !state
@@ -342,8 +475,16 @@ pub(super) fn reconcile_turns(
     text: &str,
     rows: &[crate::store::TranscriptTurn],
 ) {
+    state.highlights.retain(|h| {
+        rows.iter()
+            .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))
+    });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
+        topic.related.retain(|h| {
+            rows.iter()
+                .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))
+        });
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {
             if let Some(v) = topic.fields.get_mut(key)
@@ -359,7 +500,7 @@ pub(super) fn reconcile_turns(
             }
             topic.detail.clear();
             topic.quote.clear();
-            for key in ["known", "progress", "gaps", "evidence", "asked"] {
+            for key in ["known", "progress", "gaps", "evidence", "asked", "kind"] {
                 topic.fields.remove(key);
             }
         }
@@ -436,6 +577,55 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_confirmed_raw_evidence_can_be_a_decision() {
+        use Kind::*;
+        for (raw, proposed, expected) in [
+            ("Do we even need search in hints?", Decision, Question),
+            ("Maybe we agreed too soon.", Decision, Observation),
+            ("Thinking out loud, add search", Decision, Observation),
+            ("We agreed to ship Friday.", Decision, Decision),
+            ("Could you fix the search?", Question, Action),
+            ("Czy możesz to poprawić?", Question, Action),
+            ("Odkładamy ocenę na maj.", Decision, Deferred),
+            ("Let's evaluate later.", Decision, Deferred),
+            ("Czy już zdecydowaliśmy?", Decision, Question),
+        ] {
+            assert_eq!(classify(proposed, raw, raw), expected, "{raw}");
+        }
+        assert_eq!(
+            classify(Decision, "We have not agreed yet.", "agreed"),
+            Observation
+        );
+    }
+
+    #[test]
+    fn typed_highlights_validate_quotes_and_survive_reopen() {
+        let mut state = MeetingTopics::default();
+        let data = json!({"phase":"discussion","changes":[],"highlights":[
+            {"turn_id":77,"quote":"fix this","kind":"question","text":"Repair search","owner":"Ada","deadline":"Friday"},
+            {"turn_id":77,"quote":"unspoken","kind":"decision","text":"Approved"},
+            {"turn_id":99,"quote":"fix this","kind":"action","text":"Other turn"},
+            {"turn_id":77,"quote":"fix this","kind":"guess","text":"Invalid"}
+        ]});
+        let turns = [json!({"turn_id":77,"text":"Ada, could you fix this by Friday?"})];
+        for _ in 0..2 {
+            merge(&mut state, &[], &turns, 0..1, &data).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_topics(dir.path(), &state).unwrap();
+        let mut state = crate::store::topics(dir.path()).unwrap();
+        assert_eq!(state.highlights.len(), 1);
+        let h = &state.highlights[0];
+        assert_eq!(h.kind, Kind::Action);
+        assert_eq!(
+            (&*h.owner, &*h.deadline, h.turn_id, &*h.quote),
+            ("Ada", "Friday", 77, "fix this")
+        );
+        assert!(duplicates_note(&h.text, "Other\n- Repair search."));
+        reconcile_turns(&mut state, "", &[]);
+        assert!(state.highlights.is_empty());
+    }
     fn turns() -> Vec<Value> {
         vec![
             json!({"index":0,"time":"49:43","speaker":"Ja","text":"Which databases? Who designed the schema?"}),

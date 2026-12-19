@@ -95,6 +95,7 @@ pub(super) enum UiAction {
     Bring(usize),
     ExpandTopic(usize),
     Evidence(usize),
+    TurnEvidence(u64),
     Period(String),
     RetryQuality,
     ReviewFilter(&'static str),
@@ -294,7 +295,7 @@ impl Desktop {
         if self.recording && !relabeled && !display_only {
             self.session.latest_change_ms = ms;
             self.session.hint_block = None;
-            for key in ["summary", "hint", "memory"] {
+            for key in ["hint", "memory"] {
                 self.session.waiting.entry(key).or_insert(ms);
             }
             let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
@@ -366,7 +367,6 @@ impl Desktop {
                 &mut self.session.initial_text,
                 &mut self.last_analysis,
                 &mut self.session.hinted,
-                &mut self.session.last_summary,
             ] {
                 if *anchor == self.transcript {
                     anchor.clone_from(&text);
@@ -389,6 +389,7 @@ impl Desktop {
             });
             if !compatible {
                 self.session.revision += 1;
+                self.session.socket.invalidate();
                 self.session.held_hints.clear();
                 self.session.undone = None;
                 if !self.reading_hints() {
@@ -509,7 +510,6 @@ impl Desktop {
 
         self.last_analysis.clear();
         self.last_hint = 0;
-        self.last_summary = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
         self.update_captions(String::new(), vec![], cx);
@@ -556,7 +556,7 @@ impl Desktop {
                     v.meter = json!({"ms":m.duration,"costs":saved.document.costs});
                     v.set("title", m.title, w, cx);
                     v.set("context", m.context, w, cx);
-                    v.set("manual", m.manual, w, cx);
+                    v.set("manual", m.manual.clone(), w, cx);
                     v.set("goal", saved.topics.goal.clone(), w, cx);
                     v.topic_error = saved.topics_error;
                     v.session.questions_error = saved.questions_error.clone();
@@ -568,6 +568,7 @@ impl Desktop {
                     v.questions = saved.questions;
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
+                    board::consolidate(&mut v.topics, &v.turns, &v.transcript, &m.manual, true);
                     v.list.set_follow_mode(FollowMode::Normal);
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);
@@ -593,7 +594,6 @@ impl Desktop {
             ignored: old.ignored,
             learned: old.learned,
             hinted: self.transcript.clone(),
-            last_summary: self.transcript.clone(),
             initial_text: self.transcript.clone(),
             memory_due: ms,
             preview_ms: ms,
@@ -668,7 +668,6 @@ impl Desktop {
                     v.devices.reset_retry();
                     v.last_signal = [v.ms(); 2];
                     v.last_hint = v.ms();
-                    v.last_summary = v.ms();
                     v.review = Value::Null;
                     v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
@@ -743,7 +742,7 @@ impl Desktop {
                 if v.generation != generation {
                     return;
                 }
-                // A question or live summary may have finished writing during Stop.
+                // A question may have finished writing during Stop.
                 if v.session.document_revision != revision {
                     v.reload(w, cx);
                     return;
@@ -1339,7 +1338,10 @@ impl Desktop {
                 let key = match action {
                     A::Ask => "ask",
                     A::Hint => "hint",
-                    A::Summary => "summary",
+                    A::Summary => {
+                        self.session.refresh_board = true;
+                        "memory"
+                    }
                     _ => "final",
                 };
                 if key == "hint" {
@@ -1534,6 +1536,7 @@ impl Desktop {
                     self.topics.topics.push(store::Topic {
                         title,
                         status: store::TopicStatus::Open,
+                        related: vec![],
                         detail: h.why.clone(),
                         quote: String::new(),
                         fields: Default::default(),
@@ -1595,6 +1598,7 @@ impl Desktop {
             topics.topics.push(store::Topic {
                 title,
                 status: store::TopicStatus::Open,
+                related: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields: Default::default(),

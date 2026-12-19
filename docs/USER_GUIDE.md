@@ -74,7 +74,7 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
 - Each profile and the no-account mode have their own vocabulary.
-- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. Review or undo suggestions during a call.
+- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The count opens the full list.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
 ## Teams speakers
@@ -97,7 +97,7 @@ Select **Get hint** to ask for a suggestion even while listening or waiting for 
 
 Choose a fast **Hints** model independently of **Conversation analysis** in **Models and account**. Hints use the latest completed analysis and new speaker-labelled turns while conversation analysis runs in parallel. Conversation analysis reads completed turns in batches and remembers questions, answers, and unresolved parts. The separate **Hints** model checks proposed resolutions against the original question and quoted evidence, then suggests what to say. Both calls are billed. The checks can make mistakes, especially when speaker labels are uncertain.
 
-**Prompts** lets you edit wording preferences, include the latest question and answer, and choose a refresh interval. The fallback interval defaults to 15 seconds for hints and three minutes for live notes. Automatic hints can arrive in bursts and average up to four requests per minute over time. Between updates, analysis can run as often as every five seconds when there is new speech. Automatic mode also processes outstanding turns when you stop. Choose **On demand** to request hints manually. When catching up after a long gap, analysis may need multiple requests.
+**Prompts** lets you edit wording preferences, include the latest question and answer, and choose a refresh interval. The fallback interval for hints defaults to 15 seconds. Live notes update with completed turns and edits to **My notes**. Automatic hints can arrive in bursts and average up to four requests per minute over time. Between updates, analysis can run as often as every five seconds when there is new speech. Automatic mode also processes outstanding turns when you stop. Choose **On demand** to request hints manually. When catching up after a long gap, analysis may need multiple requests.
 
 The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
 
@@ -114,12 +114,17 @@ Select the history icon above the live hints or **Hint history** in a saved meet
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
 - **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
-- **Topics** counts open subjects. Add one yourself or expand a card to review the evidence. Selecting a linked hint opens the corresponding card in this panel.
-- **Highlights** shows generated working notes. Click **＋** beside a bullet to draft a topic. A bullet that exactly matches a tracked title, detail, known fact or open question appears only in the topic. Custom layouts such as tables and nested lists keep their Markdown formatting. **Refresh** updates the generated notes and leaves your text and topic draft intact.
+- **Topics** combines tracked subjects and generated highlights. Each collapsed row shows one subject. Expand it to see related observations, decisions, requests, open questions and supporting quotes. A number beside a title counts related facts. Select an evidence timestamp to jump to that turn. Use **Covered**, **Later**, **Reopen** or **Remove** on the subject as a whole. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
+
+When computer audio continues under several microphone turns, Minuta gives your commentary priority. It uses overlap duration to distinguish narration from ordinary interruptions. While this pattern lasts, automatic suggestions focus on your comments, and computer speech cannot close topics. Playback stays in the transcript. Select **Get hint** for a suggestion on demand.
+
+The hints header shows when Minuta is listening, processing, waiting, retrying or paused. With metrics enabled, a countdown appears for pending work and changes to a status when the interval expires. Each visible hint keeps its own lifetime.
+
+The **Conversation analysis** model updates topics and highlights together. With automatic analysis running, edits to **My notes** are sent as personal context after a short pause. Hints and questions can use the current text immediately. OpenAI uses one Responses WebSocket with storage disabled. Hints and questions branch from the latest completed analysis. If the connection drops, Minuta can rebuild context from recent turns, notes and the board. Gemini, Claude and the OpenAI fallback use HTTP.
 
 With analysis off, you can still write notes and track topics manually.
 
-For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. The final result replaces the working notes only after completion.
+For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. When full notes are off, the Markdown export includes the live board. A completed final summary takes its place in the export.
 
 ### Meeting goal and topics
 
@@ -173,7 +178,7 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 | --- | --- |
 | Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
 | Conversation analysis | New transcript turns with recent context, working notes, goal, topics, active standalone hints and matching reference excerpts |
-| Hints | Recent transcript, working notes, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual hints and automatic listening follow-ups can include the last 2,000 characters of live captions. |
+| Hints | Recent transcript, personal notes, highlights, goal, topics, references, recent hints, candidate updates and optionally the last question and answer. Manual hints and automatic listening follow-ups can include the last 2,000 characters of live captions. |
 | Questions, live notes | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |

@@ -59,6 +59,8 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
 pub struct Topic {
     pub title: String,
     pub status: TopicStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<Highlight>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -76,11 +78,41 @@ pub enum TopicStatus {
     Deferred,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Decision,
+    Action,
+    Question,
+    Deferred,
+    Observation,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Highlight {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub topic: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub replaces: String,
+    pub kind: Kind,
+    pub text: String,
+    pub turn_id: u64,
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deadline: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct MeetingTopics {
     #[serde(default)]
     pub goal: String,
     pub topics: Vec<Topic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>, // Legacy flat notes and incoming proposals, folded into topics on load/merge.
     #[serde(default)]
     pub memory: serde_json::Value,
 }
@@ -744,6 +776,44 @@ fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
     if !doc.summary.is_empty() {
         text.push_str(&format!("{}\n\n", doc.summary));
     }
+    if doc.summary.is_empty()
+        && let Ok(board) = topics(dir)
+    {
+        let mut lines = String::new();
+        for topic in &board.topics {
+            let status = match topic.status {
+                TopicStatus::Open => lang.text("Open", "Otwarte"),
+                TopicStatus::Deferred => lang.text("Later", "Później"),
+                TopicStatus::Covered => lang.text("Covered", "Omówione"),
+            };
+            lines.push_str(&format!("- **{}** ({status})\n", topic.title));
+            if !topic.detail.is_empty() && topic.detail != topic.title {
+                lines.push_str(&format!("  - {}\n", topic.detail));
+            }
+            for h in &topic.related {
+                let info = [h.owner.as_str(), h.deadline.as_str()]
+                    .into_iter()
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if h.text != topic.title && h.text != topic.detail {
+                    lines.push_str(&format!("  - {}\n", h.text));
+                }
+                if !info.is_empty() {
+                    lines.push_str(&format!("  - {info}\n"));
+                }
+            }
+        }
+        for h in &board.highlights {
+            lines.push_str(&format!("- {}\n", h.text));
+        }
+        if !lines.is_empty() {
+            text.push_str(&format!(
+                "## {}\n\n{lines}\n",
+                lang.text("Live notes", "Notatki na żywo")
+            ));
+        }
+    }
     text.push_str(answers);
     if !doc.transcript.is_empty() {
         text.push_str(&format!(
@@ -849,6 +919,42 @@ mod tests {
         assert!(document(&dir).unwrap().transcript.ends_with(expected));
         assert!(document(&dir).unwrap().transcript.contains("Jan · Cześć!"));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn live_board_is_exported_once_when_final_notes_are_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        save(
+            dir,
+            &Meeting {
+                id: "20261214120000999".into(),
+                title: "Demo".into(),
+                language: "en".into(),
+                context: String::new(),
+                duration: 25000,
+                manual: "Private draft".into(),
+            },
+        )
+        .unwrap();
+        fs::write(dir.join("transcript.txt"), "[00:01] Ja · Please fix it").unwrap();
+        let state:MeetingTopics=serde_json::from_value(serde_json::json!({"topics":[{"title":"Keyboard shortcut","status":"open","related":[
+            {"kind":"action","text":"Repair bindings","turn_id":1,"quote":"fix","owner":"Sam","deadline":"Friday"}]}]})).unwrap();
+        save_topics(dir, &state).unwrap();
+        export(dir).unwrap();
+        let text = fs::read_to_string(dir.join("Minuta.md")).unwrap();
+        for word in [
+            "Private draft",
+            "Keyboard shortcut",
+            "Repair bindings",
+            "Sam",
+            "Friday",
+        ] {
+            assert_eq!(text.matches(word).count(), 1);
+        }
+        fs::write(dir.join("summary.md"), "Final version").unwrap();
+        export(dir).unwrap();
+        let text = fs::read_to_string(dir.join("Minuta.md")).unwrap();
+        assert!(text.contains("Final version") && !text.contains("Repair bindings"));
     }
     #[test]
     fn only_selected_answers_reach_the_export_and_manual_edits_survive() {

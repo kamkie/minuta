@@ -79,7 +79,7 @@ impl Desktop {
         let mut d = column().gap_1p5().flex_shrink_0();
         use store::TopicStatus::*;
         for (group, label) in ["Open", "Later", "Covered"].into_iter().enumerate() {
-            let rows = self
+            let mut rows = self
                 .topics
                 .topics
                 .iter()
@@ -88,6 +88,8 @@ impl Desktop {
                     matches!((group, &t.status), (0, Open) | (1, Deferred) | (2, Covered))
                 })
                 .collect::<Vec<_>>();
+            // Change display order only. Action targets keep their storage indices.
+            rows.sort_by_key(|(_, t)| !board::local(t) && t.fields.contains_key("evidence"));
             if group == 0 && !self.recording {
                 d = d.child(heading(
                     format!("{} · {}", t(label), rows.len()),
@@ -105,26 +107,38 @@ impl Desktop {
             }
             for (n, item) in rows {
                 let selected = self.session.selected == Some(n);
+                let kind = item
+                    .fields
+                    .get("kind")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
                 let header = self
                     .control(A::ExpandTopic(n), item.title.clone(), selected, true, cx)
                     .h_auto()
-                    .py_1p5()
+                    .py_0p5()
                     .flex_1()
                     .min_w_0()
                     .flex_shrink_1()
                     .child(
-                        left_row().child(if selected { "⌄" } else { "›" }).child(
-                            div()
-                                .id(("topic-title", n))
-                                .test_support()
-                                .min_w_0()
-                                .flex_1()
-                                .whitespace_normal()
-                                .line_height(px(19.))
-                                .child(item.title.clone()),
-                        ),
+                        left_row()
+                            .min_w_0()
+                            .child(if selected { "⌄" } else { "›" })
+                            .when_some(kind, |r, k| r.child(Self::badge(k, cx)))
+                            .child(
+                                div()
+                                    .id(("topic-title", n))
+                                    .test_support()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when(selected, |d| d.whitespace_normal())
+                                    .when(!selected, |d| d.truncate())
+                                    .line_height(px(19.))
+                                    .child(item.title.clone()),
+                            ),
                     );
                 let mut bar = row().w_full().min_w_0().gap_0p5().child(header);
+                if item.related.len() > 1 {
+                    bar = bar.child(self.small(format!("· {}", item.related.len())).px_1());
+                }
                 if group == 0 {
                     for (key, label, glyph) in [("cover", "Covered", "✓"), ("later", "Later", "◷")]
                     {
@@ -186,6 +200,65 @@ impl Desktop {
                     }
                     for gap in gaps {
                         details = details.child(self.small(format!("• {gap}")));
+                    }
+                    let manual = self.get("manual", cx);
+                    for (j, fact) in item.related.iter().enumerate() {
+                        if conversation::duplicates_note(&fact.text, &manual) {
+                            continue;
+                        }
+                        let metadata = [fact.owner.as_str(), fact.deadline.as_str()]
+                            .into_iter()
+                            .filter(|v| !v.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        if fact.text != item.title && !shown.contains(&fact.text.as_str()) {
+                            details = details.child(
+                                row()
+                                    .gap_1()
+                                    .items_start()
+                                    .child(Self::badge(fact.kind, cx))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .whitespace_normal()
+                                            .child(fact.text.clone()),
+                                    ),
+                            );
+                        }
+                        if !metadata.is_empty() {
+                            details = details.child(self.small(metadata));
+                        }
+                        if fact.quote != item.quote
+                            && let Some(i) =
+                                self.turns.iter().position(|v| v.turn_id == fact.turn_id)
+                            && let Some(line) = self.lines.get(i)
+                        {
+                            let (time, who, _) = actions::split_line(line);
+                            details = details.child(
+                                row()
+                                    .gap_1()
+                                    .items_start()
+                                    .child(
+                                        self.control_in(
+                                            &format!("quote-{n}-{j}/"),
+                                            A::TurnEvidence(fact.turn_id),
+                                            tr("Evidence", "Dowody"),
+                                            false,
+                                            true,
+                                            cx,
+                                        )
+                                        .label(time.to_string())
+                                        .text_xs()
+                                        .px_0p5(),
+                                    )
+                                    .child(div().min_w_0().flex_1().child(self.small(format!(
+                                        "{} · {}",
+                                        crate::i18n::current().speaker(who),
+                                        fact.quote
+                                    )))),
+                            );
+                        }
                     }
                     card = card.child(details);
                     let mut quoted = false;

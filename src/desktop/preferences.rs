@@ -402,7 +402,6 @@ impl Desktop {
                 ("memory_model", "Conversation analysis"),
                 ("hint_model", "Hints"),
                 ("ask_model", "Questions during and after meetings"),
-                ("summary_model", "Live notes"),
                 ("final_model", "Final summary"),
             ] {
                 let value = self.get(id, cx);
@@ -552,7 +551,8 @@ impl Desktop {
             ("final", "Full notes"),
         ] {
             let open = self.ui.prompt.split_whitespace().any(|p| p == id);
-            let model = self.get(&format!("{id}_model"), cx);
+            let task = if id == "summary" { "memory" } else { id };
+            let model = self.get(&format!("{task}_model"), cx);
             d = d.child(
                 self.control(A::Prompt(id), t(label), open, true, cx)
                     .h(px(58.))
@@ -563,19 +563,22 @@ impl Desktop {
                     ),
             );
             if open {
-                if id == "hint" || id == "summary" {
-                    let values = if id == "hint" {
-                        vec!["3", "5", "8", "15", "30", "0"]
-                    } else {
-                        vec!["20", "40", "45", "90", "120", "180", "300", "600", "0"]
-                    };
+                if id == "summary" {
+                    d = d.child(self.menu(
+                        A::NoteTime,
+                        if self.prefs.auto_notes { "1" } else { "0" },
+                        vec![
+                            ("1", tr("With new turns", "Po nowych wypowiedziach").into()),
+                            ("0", t("On demand").into()),
+                        ],
+                        cx,
+                    ));
+                }
+                if id == "hint" {
+                    let values = vec!["3", "5", "8", "15", "30", "0"];
                     d = d.child(t("Frequency")).child(
                         self.menu(
-                            if id == "hint" {
-                                A::HintTime
-                            } else {
-                                A::NoteTime
-                            },
+                            A::HintTime,
                             &self.get(&format!("{id}_seconds"), cx),
                             values
                                 .into_iter()

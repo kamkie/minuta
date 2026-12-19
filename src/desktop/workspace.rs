@@ -66,7 +66,12 @@ pub(super) struct MeetingSession {
     pub questions_error: Option<String>,
     pub document_revision: u64,
     pub elapsed: BTreeMap<&'static str, u64>,
-    pub last_summary: String,
+    pub socket: crate::notes::Session,
+    pub socket_account: String,
+    pub observed_note: Option<String>,
+    pub note_due: Option<u64>,
+    pub refresh_board: bool,
+    pub update_highlights: bool,
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
     pub last_preview: String,
@@ -74,6 +79,7 @@ pub(super) struct MeetingSession {
     pub urgent: bool,
     pub interrupted: bool,
     pub hint_due: Option<u64>,
+    pub commentary_sent: Option<u64>,
     pub hint_budget_ms: u64,
     pub latest_change_ms: u64,
     pub revision: u64,
@@ -567,6 +573,14 @@ impl Desktop {
                     None
                 } else {
                     Some(i)
+                }
+            }
+            A::TurnEvidence(id) => {
+                if let Some(index) = self.turns.iter().position(|r| r.turn_id == id) {
+                    if !self.recording {
+                        self.session.tab = Tab::Full;
+                    }
+                    self.list.scroll_to_reveal_item(index);
                 }
             }
             A::Evidence(i) => {
