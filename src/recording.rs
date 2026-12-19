@@ -195,7 +195,7 @@ pub fn repair_mic(path: &Path, start_ms: u64, length_ms: u64) -> Result<RepairCl
         .collect();
     let echo_reduced = pcm
         .iter()
-        .zip(samples.chunks_exact(2).skip(skip))
+        .zip(samples.as_chunks::<2>().0.iter().skip(skip))
         .any(|(&mic, frame)| mic != frame[0]);
     Ok(RepairClip { pcm, echo_reduced })
 }

@@ -552,7 +552,9 @@ fn has_repair_speech(clip: &recording::RepairClip) -> bool {
         || voiced >= MISSING_SPEECH_MS
         || clip
             .pcm
-            .chunks_exact(1200)
+            .as_chunks::<1200>()
+            .0
+            .iter()
             .any(|frame| live::rms(frame) > 2. * 115.)
 }
 
