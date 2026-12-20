@@ -863,24 +863,13 @@ impl Captions {
         let before = self.prefix.lines().count();
         if index < before {
             crate::store::relabel(&mut self.prefix, index, expected, name)?;
-        } else if local(name) {
-            let (&(ms, _), _) = self
-                .lines
-                .iter()
-                .nth(index - before)
-                .filter(|((_, src), _)| *src == 0)
-                .ok_or(crate::i18n::tr(
-                    "The turn has changed.",
-                    "Wypowiedź uległa zmianie.",
-                ))?;
-            self.mute.labels.insert(ms, name.to_owned());
         } else {
             let mut row = before;
             let (&(ms, _), _) = self
                 .lines
                 .iter()
                 .find(|&(&(_, src), text)| {
-                    let found = row == index && src == 1;
+                    let found = row == index && src == usize::from(!local(name));
                     row += text.split('\n').count();
                     found
                 })
@@ -888,6 +877,9 @@ impl Captions {
                     "The turn has changed.",
                     "Wypowiedź uległa zmianie.",
                 ))?;
+            if local(name) {
+                self.mute.labels.insert(ms,name.to_owned());
+            } else {
             self.corrections.insert(ms, name.to_owned());
             self.tentative.remove(&ms);
             // Invalidate dependent guesses even for an old turn or a closed panel.
@@ -901,6 +893,7 @@ impl Captions {
                     }
                 }
             }
+        }
         }
         self.revision += 1;
         self.checkpoint(dir);
