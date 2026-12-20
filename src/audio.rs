@@ -437,6 +437,7 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub struct CaptureStats {
+    trimmed_frames: u64,
     input_frames: u64,
     gap_frames: u64,
     discarded_frames: u64,
@@ -509,18 +510,20 @@ impl Mix {
 
     fn add(&mut self, key: usize, samples: &[f32], now: Instant, delay: Duration) {
         let Some(started) = self.started else { return };
+        let Some((group, position)) = self.tracks.get_mut(&key) else {
+            return;
+        };
+        let index = *group;
+        let stats = &mut self.stats[index];
         // Discard any prefix captured before start or during a pause.
         let active = now.duration_since(started);
         let skip = frames(delay.saturating_sub(active));
+        stats.trimmed_frames += skip.min(samples.len()) as u64;
         if skip >= samples.len() {
             return;
         }
         let samples = &samples[skip..];
         let stamp = frames(self.previous + active.saturating_sub(delay));
-        let Some((group, position)) = self.tracks.get_mut(&key) else {
-            return;
-        };
-        let index = *group;
         let cursor = *position;
         // Ignore small timestamp jitter, then resynchronize on drift or a real gap.
         let start = if cursor.abs_diff(stamp) < RATE as usize / 500 {
@@ -530,14 +533,13 @@ impl Mix {
         };
         let end = start + samples.len();
         let first = start.max(self.written).max(cursor);
-        let stats = &mut self.stats[index];
         stats.input_frames += samples.len() as u64;
         stats.discarded_frames += (first.min(end) - start) as u64;
-        stats.gap_frames += start.saturating_sub(cursor) as u64;
         if end <= self.written || end <= cursor {
             return;
         }
         if end - self.written > RATE as usize * 5 {
+            stats.discarded_frames += (end - first) as u64;
             self.error = Some(
                 crate::i18n::tr(
                     "Writing the recording cannot keep up with the audio.",
@@ -547,6 +549,7 @@ impl Mix {
             );
             return;
         }
+        stats.gap_frames += start.saturating_sub(cursor) as u64;
         self.pending
             .resize(self.pending.len().max(end - self.written), [0.0; 2]);
         let mut peak = 0.0_f32;
@@ -1265,6 +1268,20 @@ mod tests {
         assert_eq!(mix.stats[0].gap_frames, 240);
         assert_eq!(mix.stats[0].discarded_frames, 120);
         assert_eq!(mix.stats[1].input_frames, 0);
+    }
+
+    #[test]
+    fn timing_separates_start_trimming_from_writer_backlog() {
+        let mut mix = routed();
+        let now = Instant::now();
+        mix.pause(false, now);
+        mix.add(0, &[0.5; 240], now, Duration::from_secs(1));
+        mix.add(0, &[0.5; 240], now + Duration::from_secs(6), Duration::ZERO);
+        assert_eq!(mix.stats[0].trimmed_frames, 240);
+        assert_eq!(mix.stats[0].input_frames, 240);
+        assert_eq!(mix.stats[0].discarded_frames, 240);
+        assert_eq!(mix.stats[0].gap_frames, 0);
+        assert!(mix.error.is_some());
     }
 
     #[test]
