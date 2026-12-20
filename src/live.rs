@@ -456,7 +456,7 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 #[derive(Default)]
 pub struct Captions {
     pub mute: MuteHistory,
-    pub voice_commands: bool,
+
     pub languages: Vec<String>,
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
@@ -564,6 +564,9 @@ impl Captions {
         }
         if changed {self.revision+=1;}
         changed
+    }
+    pub fn split_mic_block(&self,previous:u64)->bool {
+        self.mute.state==Some(true) || self.mute.intervals.last().is_some_and(|&(_,end)|end>=previous) || self.mute.labels.contains_key(&previous)
     }
     fn awaiting_mute(&self,start:u64)->bool {
         self.mute.state==Some(true) && self.mute.intervals.last().is_some_and(|&(from,through)|{
@@ -1513,7 +1516,7 @@ pub async fn run(
     teams: crate::teams::Options,
 ) {
     feed.lock().unwrap().languages = settings.borrow().languages.clone();
-    feed.lock().unwrap().voice_commands = teams.voice;
+
     let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
     let mut stamp = 0u64;
