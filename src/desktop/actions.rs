@@ -112,6 +112,7 @@ pub(super) enum UiAction {
     RetryFailed(usize),
     Forget(usize),
     Ignore(usize),
+    TermPage(usize),
     Profile(String),
     KeyAccount(String),
     ChatLogin(bool),

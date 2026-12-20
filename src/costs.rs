@@ -32,6 +32,41 @@ pub struct Report {
     pub tasks: Vec<Task>,
 }
 
+// The persisted audio total includes repair, even in older resumed meetings.
+// Split it once for all displays without repricing past work.
+pub(crate) struct AudioCharges {
+    pub transcription: Option<f64>,
+    pub repair: f64,
+    pub total: f64,
+}
+
+fn repair_price(ms: u64, saved: Option<f64>) -> f64 {
+    saved.unwrap_or(ms as f64 / 60000.0 * crate::catalog::ORIGINAL_REPAIR)
+}
+
+impl AudioCharges {
+    pub fn new(audio: Option<f64>, partial: bool, ms: u64, saved: Option<f64>) -> Self {
+        let repair = repair_price(ms, saved);
+        let total = audio.unwrap_or(repair);
+        let transcription = audio
+            .filter(|v| !partial || *v > repair)
+            .map(|v| (v - repair).max(0.));
+        Self {
+            transcription,
+            repair,
+            total,
+        }
+    }
+    pub fn from_costs(data: &serde_json::Value) -> Self {
+        Self::new(
+            data["audio_usd"].as_f64(),
+            data["partial_audio"] == true,
+            data["repair_ms"].as_u64().unwrap_or_default(),
+            data["repair_usd"].as_f64(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AudioSegment {
     model: String,
@@ -182,8 +217,7 @@ impl Report {
     }
     fn repair_total(&self) -> f64 {
         // Earlier reports stored only milliseconds at the original fixed price.
-        self.repair_usd
-            .unwrap_or(self.repair_ms as f64 / 60000.0 * crate::catalog::ORIGINAL_REPAIR)
+        repair_price(self.repair_ms, self.repair_usd)
     }
     #[cfg(test)]
     pub fn add(&mut self, mode: &str, model: &str, charge: Charge) {
@@ -272,6 +306,39 @@ impl Report {
         }
     }
     pub fn markdown(&self, lang: crate::i18n::Language) -> String {
+        self.cost_block(lang, false)
+    }
+
+    pub fn update_markdown(&self, md: &str, current: &Self) -> Option<String> {
+        use crate::i18n::Language;
+        for lang in [Language::English, Language::Polish] {
+            for legacy in [false, true] {
+                let prior = self.cost_block(lang, legacy);
+                for crlf in [false, true] {
+                    let lines = |s: &str| {
+                        if crlf {
+                            s.replace('\n', "\r\n")
+                        } else {
+                            s.to_owned()
+                        }
+                    };
+                    let block = lines(&prior);
+                    if md.contains(&block) {
+                        return Some(md.replacen(&block, &lines(&current.markdown(lang)), 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool) -> String {
+        let charges = AudioCharges::new(
+            self.audio_usd,
+            self.partial_audio,
+            self.repair_ms,
+            self.repair_usd,
+        );
         let speech = self
             .speech
             .split(" + ")
@@ -283,7 +350,12 @@ impl Report {
             })
             .collect::<Vec<_>>()
             .join(" + ");
-        let audio = self.audio_usd.map_or_else(
+        let audio = if legacy {
+            self.audio_usd
+        } else {
+            charges.transcription
+        };
+        let audio = audio.map_or_else(
             || lang.text("rate unavailable", "brak stawki").into(),
             |v| format!("{v:.6} USD"),
         );
@@ -315,7 +387,7 @@ impl Report {
                 self.missing
             ));
         }
-        let total = self.audio_usd.unwrap_or_default() + self.llm_usd;
+        let total = charges.total + self.llm_usd;
         let label = if self.partial_audio || self.audio_usd.is_none() || self.missing > 0 {
             lang.text("Partial total", "Suma częściowa")
         } else {
@@ -332,6 +404,13 @@ impl Report {
         };
         let correction = if self.repair_ms == 0 {
             String::new()
+        } else if !legacy {
+            localized_format!(
+                lang,
+                "- Transcript repair (gpt-transcribe) — {:.6} USD\n",
+                "- Naprawa transkrypcji (gpt-transcribe) — {:.6} USD\n",
+                charges.repair
+            )
         } else {
             localized_format!(
                 lang,
@@ -448,6 +527,39 @@ mod tests {
         assert_eq!(r.tasks[0].calls, 1);
         assert_eq!(r.llm_usd, 0.01);
         assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn repair_is_separate_in_new_and_upgraded_exports() {
+        use crate::i18n::Language;
+        let mut old = Report::new("gpt-live-transcribe");
+        old.audio([60_000, 0]);
+        old.repair(60_000);
+        let mut updated = old.clone();
+        updated.repair(60_000);
+        for lang in [Language::English, Language::Polish] {
+            let fresh = updated.markdown(lang);
+            assert!(fresh.contains("gpt-live-transcribe) — 0.017000 USD"));
+            assert!(fresh.contains("gpt-transcribe) — 0.009000 USD"));
+            assert!(fresh.contains("0.026000 USD"));
+            for legacy in [false, true] {
+                let prior = old.cost_block(lang, legacy);
+                let mut doc = format!("User notes\n{prior}Transcript");
+                let mut expected = format!("User notes\n{fresh}Transcript");
+                for _ in 0..2 {
+                    assert_eq!(
+                        old.update_markdown(&doc, &updated).as_ref(),
+                        Some(&expected)
+                    );
+                    assert!(
+                        old.update_markdown(&doc.replace("USD", "edited"), &updated)
+                            .is_none()
+                    );
+                    doc = doc.replace('\n', "\r\n");
+                    expected = expected.replace('\n', "\r\n");
+                }
+            }
+        }
     }
 
     #[test]

@@ -597,6 +597,12 @@ impl Desktop {
                         ))
                         .child(self.button(A::TermAdd, t("Add"), cx).primary()),
                 );
+                let (total, added) = self.vocabulary_count(cx);
+                d = d.child(self.small(format!(
+                    "{} {total} · {} {added}",
+                    t("Vocabulary entries"),
+                    t("Added this session")
+                )));
                 let query = norm(&self.get("term_filter", cx));
                 let words = entries(&self.get("words", cx));
                 if !words.is_empty() {
@@ -607,7 +613,9 @@ impl Desktop {
                         .filter(|(_, s)| norm(s).contains(&query))
                         .collect::<Vec<_>>();
                     filtered.sort_by_cached_key(|(_, s)| (self.word_badge(s).is_none(), norm(s)));
-                    d = d.child(self.small(format!("{} / {}", filtered.len(), words.len())));
+                    if !query.is_empty() {
+                        d = d.child(self.small(format!("{} / {}", filtered.len(), words.len())));
+                    }
                     if words.len() > 1000 && cfg.model.starts_with("gemini") {
                         d=d.child(self.small(t("Gemini transcription uses the first 1,000 terms added. The remaining terms stay in your vocabulary.")));
                     }
@@ -640,7 +648,14 @@ impl Desktop {
                 cx,
             ));
         }
-        for (i, word) in self.pending_terms(cx) {
+        let pending = self.pending_terms(cx);
+        if !pending.is_empty() {
+            d = d.child(heading(
+                format!("{} · {}", t("Pending suggestions"), pending.len()),
+                c.muted_foreground,
+            ));
+        }
+        for (i, word) in pending {
             d = d.child(
                 row()
                     .child(div().flex_1().child(word))

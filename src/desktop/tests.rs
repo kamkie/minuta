@@ -571,17 +571,19 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         let strip = w.find("term-strip").bounds();
-        assert_eq!(super::settings::pill_count(330., 7, false), 3);
-        assert_eq!(super::settings::pill_count(540., 7, true), 5);
-        assert!(w.find(("term-pill", 2usize)).bounds().right() <= strip.right());
         let visible = (0..7usize)
             .filter(|i| !w.find_all(("term-pill", *i)).is_empty())
             .count();
-        let expected = format!("Vocabulary entries 0 · Added this session 0\nPending suggestions 7 · Hidden from the strip {}", 7 - visible);
-        assert_eq!(
-            w.find("strip/Panel(Language)").label(),
-            Some(expected.as_str())
-        );
+        assert!((2..=5).contains(&visible));
+        let more = w.find("strip/Panel(Language)");
+        assert_eq!(more.label(), Some(format!("1–{visible} of 7").as_str()));
+        assert!(more.bounds().bottom() <= strip.bottom());
+        w.click("next/TermPage(1)", cx);
+        w.render_frame(cx);
+        assert!(w.find_all(("term-pill", 0usize)).is_empty());
+        assert_eq!(w.find_all(("term-pill", visible)).len(), 1);
+        w.click("previous/TermPage(0)", cx);
+        w.render_frame(cx);
         w.click("pill/Add(1)", cx);
         w.render_frame(cx);
         assert!(entity.read(cx).get("words", cx).contains("GPUI"));
@@ -603,15 +605,29 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        let last = w.find(("term-pill", 6usize)).bounds();
+        let visible = (2..7usize)
+            .filter(|i| !w.find_all(("term-pill", *i)).is_empty())
+            .count();
+        let last = w.find(("term-pill", visible + 1)).bounds();
         let more = w.find("strip/Panel(Language)").bounds();
         assert!(
-            (last.right() <= more.left() || last.bottom() <= more.top()) && more.right() <= w.find("term-strip").bounds().right()
+            last.right() <= more.left() && more.right() <= w.find("term-strip").bounds().right()
         );
         w.click("strip/Panel(Language)", cx);
         assert!(entity.read(cx).ui.visible(Page::Language));
     });
 }
+#[test]
+fn suggestion_pages_cover_all_items_and_clamp_after_removal_or_resize() {
+    use super::settings::term_page;
+    assert_eq!(term_page(420., 6, 0), (0, 0..3));
+    assert_eq!(term_page(420., 6, 1), (1, 3..6));
+    assert_eq!(term_page(420., 3, 1), (0, 0..3));
+    assert_eq!(term_page(800., 7, 3), (1, 5..7));
+    assert_eq!(term_page(180., 7, 3), (3, 3..4));
+    assert_eq!(term_page(180., 0, 3), (0, 0..0));
+}
+
 #[gpui_kit::test]
 fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
@@ -1759,6 +1775,14 @@ fn docked_bill_falls_back_to_global_spending(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert!(w.find_all("Prices").is_empty());
+        assert_eq!(w.find_all("transcription-charge").len(),1);
+        assert!(w.find_all("repair-charge").is_empty());
+        entity.update(cx,|v,cx|{
+            v.meter["costs"]=serde_json::json!({"speech":"gpt-live-transcribe","audio_usd":0.024,"repair_ms":3500,"repair_usd":0.00026});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("repair-charge").bounds().top()>w.find("transcription-charge").bounds().bottom());
         entity.update(cx, |v, cx| {
             v.meter["costs"] = serde_json::Value::Null;
             cx.notify();

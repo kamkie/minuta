@@ -92,6 +92,7 @@ pub(super) struct MeetingSession {
     pub active: BTreeMap<&'static str, assistant::RequestTag>,
     pub queued: BTreeMap<&'static str, Option<QuestionDraft>>,
     pub corrected_terms: Vec<String>,
+    pub term_page: usize,
     pub automatic_words: std::collections::HashSet<String>,
     pub initial_words: Option<std::collections::HashSet<String>>,
     pub hint_requested: bool,
@@ -661,6 +662,7 @@ impl Desktop {
                 self.set(field, terms.join(", "), w, cx);
                 self.apply(cx)?;
             }
+            A::TermPage(page) => self.session.term_page = page,
             A::Ignore(i) => {
                 if let Some(v) = self.suggestions.get(i) {
                     self.session
