@@ -221,7 +221,10 @@ pub(super) fn merge(
         let fact = !hint_key(&text).is_empty()
             && notes.is_some_and(|manual| !duplicates_note(&text, manual))
             && !removed(memory, &text);
-        if resolved && (known.is_empty() || !gaps.is_empty())
+        if resolved
+            && (known.is_empty()
+                || !gaps.is_empty()
+                || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)")))
             || known.is_empty() && gaps.is_empty() && !fact
             || status == "partial" && gaps.is_empty()
         {
@@ -667,6 +670,25 @@ mod tests {
         assert!(!open(&state.topics[1]));
         assert_eq!(state.topics[1].fields["evidence"]["turn_id"], 191);
         assert_eq!(state.topics[1].fields["gaps"], json!([]));
+    }
+    #[test]
+    fn provisional_attribution_supports_observations_but_not_closure() {
+        let mut turns = turns();
+        turns[1]["speaker"] = json!("Adam (?)");
+        let mut state = MeetingTopics::default();
+        let mut topic = change("Database");
+        topic["state"] = json!("open");
+        merge(
+            &mut state,
+            &[],
+            &turns,
+            0..2,
+            &json!({"phase":"discussion","changes":[topic,change("Owner")]}),
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert!(open(&state.topics[0]));
     }
     #[test]
     fn independent_gaps_and_direct_closure() {
