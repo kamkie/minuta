@@ -94,7 +94,9 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 - Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
-The microphone and computer meters span −60 to 0 dBFS with fast attack and gradual decay.\n\n## Teams speakers
+The microphone and computer meters span −60 to 0 dBFS with fast attack and gradual decay.
+
+## Teams speakers
 
 Open the transcript in desktop Teams and keep the meeting window visible. **Test Teams** shows the last six visible entries and the age of the latest change. Type a few words to test matching without recording or using an API key. The test stops when closed. If the panel is missing, restore the meeting window, open **Show transcript**, and leave just one meeting transcript visible.
 
