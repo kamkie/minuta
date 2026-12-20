@@ -210,6 +210,25 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if item["update"].is_null() && h.topic.is_empty() && h.kind != "reply" {
+                let words = super::board::keywords(&h.text);
+                let mut matches = state
+                    .topics
+                    .iter()
+                    .filter(|t| {
+                        conversation::open(t) && (!self.commentary || super::board::local(t))
+                    })
+                    .filter(|t| {
+                        let subject = super::board::keywords(&format!("{} {}", t.title, t.quote));
+                        subject.intersection(&words).take(2).count() == 2
+                    });
+                if let Some(t) = matches.next()
+                    && matches.next().is_none()
+                    && let Some(id) = t.fields.get("id").and_then(Value::as_str)
+                {
+                    h.topic = id.into();
+                }
+            }
             let original = hint_key(&h.text);
             let key = wording(&h.text);
             if !self.requested
@@ -265,25 +284,6 @@ impl HintRun {
                 if item["ttl_s"].is_null() && item["importance"].is_null() {
                     h.lifetime = old.lifetime;
                     h.remaining = h.lifetime;
-                }
-            }
-            if h.topic.is_empty() && h.kind != "reply" {
-                let words = super::board::keywords(&h.text);
-                let mut matches = state
-                    .topics
-                    .iter()
-                    .filter(|t| {
-                        conversation::open(t) && (!self.commentary || super::board::local(t))
-                    })
-                    .filter(|t| {
-                        let subject = super::board::keywords(&format!("{} {}", t.title, t.quote));
-                        subject.intersection(&words).take(2).count() == 2
-                    });
-                if let Some(t) = matches.next()
-                    && matches.next().is_none()
-                    && let Some(id) = t.fields.get("id").and_then(Value::as_str)
-                {
-                    h.topic = id.into();
                 }
             }
             let priority = !self.priority.is_empty() && self.priority == h.topic;
@@ -498,6 +498,16 @@ mod tests {
         run.publish(raw, &mut state, &mut live, 12);
         assert_eq!(live[0].topic, "audio");
         assert_eq!(live[0].remaining.as_secs(), 30);
+        live[0].intent = "compare".into();
+        remember_resolution(&mut state, &live[0], 4, "already done");
+        let mut next = vec![];
+        HintRun::default().publish(
+            r#"{"kind":"suggest","intent":"compare","text":"Test overlapping voices again."}"#,
+            &mut state,
+            &mut next,
+            14,
+        );
+        assert!(next.is_empty());
     }
 
     #[test]
