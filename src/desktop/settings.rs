@@ -630,10 +630,19 @@ impl Desktop {
                 }
             }
             A::Cadence(arg) => {
+                if arg == self.prefs.cadence {
+                    return Ok(());
+                }
+                let old = self.prefs.pace(2);
                 self.prefs.cadence = arg;
                 let now = self.ms();
-                self.session.memory_due = now;
-                self.session.hint_budget_ms = now;
+                let rescale = |at: u64| {
+                    now.saturating_add(
+                        at.saturating_sub(now).saturating_mul(self.prefs.pace(2)) / old,
+                    )
+                };
+                self.session.memory_due = rescale(self.session.memory_due);
+                self.session.hint_budget_ms = rescale(self.session.hint_budget_ms);
                 if self.session.hint_due.is_some() {
                     self.session.hint_due = Some(now + self.prefs.pace(900));
                 }

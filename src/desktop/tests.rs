@@ -2203,10 +2203,13 @@ fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
             v.prefs.account = "personal".into();
             v.recording = true;
             v.begin_session();
+            v.session.hint_budget_ms = v.ms() + 60000;
             v.click(A::Cadence("fast".into()), w, cx);
+            assert_eq!(v.session.hint_budget_ms - v.ms(), 30000);
             assert_eq!(v.prefs.pace(5000), 2500);
             assert_eq!(Preferences::load(&v.backend.root).unwrap().cadence, "fast");
             v.click(A::Cadence("economy".into()), w, cx);
+            assert_eq!(v.session.hint_budget_ms - v.ms(), 120000);
             assert_eq!(v.prefs.pace(900), 1800);
             for field in ["hint_model", "memory_model"] {
                 v.ui.picker = field.into();
