@@ -358,9 +358,6 @@ impl Desktop {
           .child(self.small(t("For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.")));
         }
         d = d.child(self.field("context", t("Meeting context")));
-        if speech.starts_with("gpt-") || speech == "whisper" {
-            d = d.child(self.toggle(Flag::Adaptive, t("Detect quiet speech"), p.adaptive, cx));
-        }
         if self.recording {
             let reason = t(
                 "Speaker settings are locked while recording or paused. Stop recording to change them.",

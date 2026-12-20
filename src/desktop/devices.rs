@@ -300,7 +300,103 @@ impl Desktop {
     pub(super) fn audio(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let routes = self.audio_routes();
-        let mut panel = column().gap_3().flex_shrink_0().child(
+        let speech = self.get("speech", cx);
+        let openai = speech.starts_with("gpt-");
+        let echo_hint = if self.recording
+            && self.prefs.echo_suppression
+            && routes.iter().any(Option::is_none)
+        {
+            t("Needs both microphone and computer audio.")
+        } else {
+            t("Live only; turn off with headphones. Saved audio stays raw.")
+        };
+        let mut processing = column()
+            .gap_1p5()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t("Microphone processing")),
+            )
+            .child(
+                column()
+                    .gap_0p5()
+                    .child(self.toggle(
+                        Flag::EchoSuppression,
+                        t("Speaker echo suppression"),
+                        self.prefs.echo_suppression,
+                        cx,
+                    ))
+                    .child(
+                        self.small(echo_hint)
+                            .id("echo-status")
+                            .test_support()
+                            .aria_label(echo_hint),
+                    ),
+            );
+        if openai {
+            use crate::live::NoiseReduction;
+            let mut modes = row().gap_1().flex_wrap();
+            for (mode, label) in [
+                (NoiseReduction::Off, t("Off")),
+                (NoiseReduction::NearField, t("Near-field")),
+                (NoiseReduction::FarField, t("Far-field")),
+            ] {
+                modes = modes.child(
+                    self.control(
+                        A::NoiseReduction(mode),
+                        label,
+                        self.prefs.noise_reduction == mode,
+                        self.busy.is_none(),
+                        cx,
+                    )
+                    .label(label),
+                );
+            }
+            processing = processing.child(
+                column()
+                    .gap_0p5()
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t("Noise reduction")),
+                            )
+                            .child(modes),
+                    )
+                    .child(self.small(t(
+                        "OpenAI mic filter: near-field for headsets, far-field for desk mics.",
+                    ))),
+            );
+        }
+        if openai || speech == "whisper" {
+            processing = processing.child(self.toggle(
+                Flag::Adaptive,
+                t("Detect quiet speech"),
+                self.prefs.adaptive,
+                cx,
+            ));
+        }
+        if openai {
+            processing = processing.child(
+                column()
+                    .gap_0p5()
+                    .child(self.toggle(
+                        Flag::MicBoost,
+                        t("Microphone boost (+12 dB)"),
+                        self.prefs.mic_boost,
+                        cx,
+                    ))
+                    .child(self.small(t(
+                        "Up to 4× for OpenAI. Keep off if speakers bleed into mic.",
+                    ))),
+            );
+        }
+        let mut panel = column().gap_3().flex_shrink_0().child(processing).child(
             column()
                 .gap_1()
                 .child(

@@ -72,12 +72,19 @@ Open **Audio** and drag a device higher in its list or use the arrows. Minuta sa
 
 Minuta checks for changes every two seconds during setup and recording. A missing device keeps its rank and appears as **Offline**. Use × to forget it. Recording can start with one working channel. If all devices disconnect during a meeting, Minuta keeps the recording clock running and resumes capture when audio returns. Gaps during a switch can contain silence.
 
-Minuta compares microphone audio with recent playback before transcription. It also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo recording keeps both original channels. Headphones can help when room reflections still reach the microphone.
+In **Audio → Microphone processing**, configure live microphone filtering without altering the saved stereo recording:
+
+- **Speaker echo suppression** (on by default) compares microphone audio with recent playback before live transcription. You can switch it on or off during a meeting — for example, turn it off when using headphones.
+- **Noise reduction** (OpenAI speech models) enables OpenAI’s microphone noise filter (**Off**, **Near-field** for headsets/close mics, or **Far-field** for desk mics and speakerphones). Changes apply live between utterances.
+- **Detect quiet speech** (OpenAI and Whisper) adapts to background noise, keeps a short lead-in and allows brief pauses.
+- **Microphone boost (+12 dB)** (OpenAI, off by default) amplifies a quiet microphone up to fourfold for live transcription without changing the saved audio. Keep it off if speaker bleed leaks into your transcript.
+
+Minuta also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo recording keeps both original channels. Headphones can help when room reflections still reach the microphone.
 
 > [!IMPORTANT]
 > System audio includes every application playing through the active output. Check your devices and let participants know before you start recording.
 
-**Detect quiet speech** adapts to background noise, keeps a short lead-in and allows pauses. It can amplify a quiet microphone up to fourfold for OpenAI without changing the saved audio. Sending more audio can increase costs. For OpenAI live captions, try medium latency when switching languages. Higher latency gives the model more context.
+For OpenAI live captions, try medium latency when switching languages. Higher latency gives the model more context.
 
 Both Gemini models keep streaming on the same connection when Minuta requests a completed caption. Minuta looks for a 400 ms pause, accepts a shorter pause after 10 seconds, and requests a split after 15 seconds of continuous speech. This can split a sentence. Google controls when the final text arrives. These breaks help hints keep up with long turns, but do not identify different voices.
 

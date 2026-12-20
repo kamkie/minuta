@@ -6,7 +6,9 @@ pub(super) enum Flag {
     Ui,
     Teams,
     Voices,
+    EchoSuppression,
     Adaptive,
+    MicBoost,
     Polish,
     Analysis,
     Metrics,
@@ -32,6 +34,7 @@ pub(super) enum UiAction {
     AudioEnabled(usize),
     WindowsAudio(usize),
     ForgetDevice(usize, String),
+    NoiseReduction(live::NoiseReduction),
     Speech(String),
     Add(usize),
     Toggle(Flag),
@@ -260,6 +263,8 @@ impl Desktop {
             delay: self.get("delay", cx),
             context: self.get("context", cx),
             adaptive: self.prefs.adaptive,
+            mic_boost: self.prefs.mic_boost,
+            noise_reduction: self.prefs.noise_reduction,
             polish_context: self.prefs.polish_context,
             voices: self.prefs.voices && self.accounts["voices"] == true,
         }
@@ -630,6 +635,10 @@ impl Desktop {
             return Err(reason);
         }
         self.persist(cx)?;
+        self.backend.echo.store(
+            self.prefs.echo_suppression,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
         if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
@@ -989,14 +998,19 @@ impl Desktop {
     }
     pub(super) fn apply(&mut self, cx: &App) -> Result<()> {
         self.persist(cx)?;
+        self.sync_live(cx)
+    }
+    fn sync_live(&self, cx: &App) -> Result<()> {
         if self.recording {
             let config = self.config(cx);
-            crate::vocabulary(
+            crate::live_settings(
                 &self.backend,
                 self.id.clone().unwrap(),
                 config.languages,
                 config.keywords,
                 config.polish_context,
+                config.mic_boost,
+                config.noise_reduction,
             )?;
         }
         Ok(())
@@ -1249,6 +1263,15 @@ impl Desktop {
                 self.log(if self.paused { "pause" } else { "continue" });
             }
             A::Stop => self.stop(w, cx),
+            A::NoiseReduction(mode) if self.busy.is_none() => {
+                let prev = self.prefs.noise_reduction;
+                self.prefs.noise_reduction = mode;
+                if let Err(e) = self.persist(cx) {
+                    self.prefs.noise_reduction = prev;
+                    return Err(e);
+                }
+                self.sync_live(cx)?;
+            }
             A::MoveDevice(..) | A::AudioEnabled(_) | A::WindowsAudio(_) | A::ForgetDevice(..)
                 if self.busy.is_none() =>
             {
@@ -1648,9 +1671,32 @@ impl Desktop {
     ) -> Result<()> {
         let flag = match arg {
             Flag::Ui => &mut self.prefs.polish,
-            Flag::Teams => &mut self.prefs.teams,
-            Flag::Voices => &mut self.prefs.voices,
-            Flag::Adaptive => &mut self.prefs.adaptive,
+            Flag::Teams if !self.recording => &mut self.prefs.teams,
+            Flag::Voices if !self.recording => &mut self.prefs.voices,
+            Flag::EchoSuppression if self.busy.is_none() => {
+                let prev = self.prefs.echo_suppression;
+                self.prefs.echo_suppression = !prev;
+                if let Err(e) = self.persist(cx) {
+                    self.prefs.echo_suppression = prev;
+                    return Err(e);
+                }
+                self.backend.echo.store(
+                    self.prefs.echo_suppression,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                return Ok(());
+            }
+            Flag::Adaptive if !self.recording => &mut self.prefs.adaptive,
+            Flag::MicBoost if self.busy.is_none() => {
+                let prev = self.prefs.mic_boost;
+                self.prefs.mic_boost = !prev;
+                if let Err(e) = self.persist(cx) {
+                    self.prefs.mic_boost = prev;
+                    return Err(e);
+                }
+                self.sync_live(cx)?;
+                return Ok(());
+            }
             Flag::Polish => &mut self.prefs.polish_context,
             Flag::Analysis if idle => &mut self.prefs.analysis,
             Flag::Metrics => &mut self.prefs.metrics,

@@ -54,6 +54,7 @@ fn runtime_dir(name: &str) -> Option<PathBuf> {
 struct App {
     root: PathBuf,
     launched: Instant,
+    echo: audio::EchoControl,
     probe: Mutex<Option<teams::Watcher>>,
     recording: Mutex<Option<Session>>,
     processing: Mutex<bool>,
@@ -329,12 +330,14 @@ async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audi
     Ok(s.recorder.routes())
 }
 
-fn vocabulary(
+fn live_settings(
     app: &App,
     id: String,
     languages: Vec<String>,
     keywords: Vec<String>,
     polish_context: bool,
+    mic_boost: bool,
+    noise_reduction: live::NoiseReduction,
 ) -> Result<()> {
     let mut slot = app.recording.lock().unwrap();
     let s = slot
@@ -347,12 +350,16 @@ fn vocabulary(
         if current.languages == languages
             && current.keywords == keywords
             && current.polish_context == polish_context
+            && current.mic_boost == mic_boost
+            && current.noise_reduction == noise_reduction
         {
             return false;
         }
         current.languages = languages;
         current.keywords = keywords;
         current.polish_context = polish_context;
+        current.mic_boost = mic_boost;
+        current.noise_reduction = noise_reduction;
         true
     });
     Ok(())
@@ -587,7 +594,7 @@ async fn start(
                 fs::create_dir(&dir).map_err(|e| e.to_string())?;
                 (dir.join("audio.wav"), costs::Report::new(&settings.model))
             };
-            let recorder = match Recorder::start(&path, ids, tx) {
+            let recorder = match Recorder::start(&path, ids, tx, app.echo.clone()) {
                 Ok(r) => r,
                 Err(e) => {
                     if !resuming {

@@ -7,7 +7,11 @@ use std::{
     fs::File,
     io::BufWriter,
     path::Path,
-    sync::{Arc, Mutex, mpsc::SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -57,6 +61,11 @@ pub struct Inventory {
 
 pub type Choices = [Vec<String>; 2];
 pub type Routes = [Option<String>; 2];
+pub type EchoControl = Arc<AtomicBool>;
+
+pub fn echo_control(enabled: bool) -> EchoControl {
+    Arc::new(AtomicBool::new(enabled))
+}
 
 pub fn devices() -> Inventory {
     let host = cpal::default_host();
@@ -149,7 +158,12 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(path: &Path, ids: Choices, tx: SyncSender<Packet>) -> Result<Self, String> {
+    pub fn start(
+        path: &Path,
+        ids: Choices,
+        tx: SyncSender<Packet>,
+        echo: EchoControl,
+    ) -> Result<Self, String> {
         let mut recorder = Self {
             streams: HashMap::new(),
             mix: Shared::default(),
@@ -168,7 +182,7 @@ impl Recorder {
         let state = recorder.mix.clone();
         let writer = thread::Builder::new()
             .spawn(move || {
-                save(wav, &state, tx).map_err(|e| {
+                save(wav, &state, tx, &echo).map_err(|e| {
                     let message = write_error(e);
                     state.lock().unwrap().error = Some(message.clone());
                     message
@@ -374,6 +388,7 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Default)]
 struct Mix {
+    route_generation: usize,
     mic_signal: bool,
     started: Option<Instant>,
     previous: Duration,
@@ -393,6 +408,13 @@ impl Mix {
             .iter()
             .any(|(key, group)| *group == 0 && self.tracks.contains_key(key));
         let end = frames(self.elapsed(now));
+        if routes.len() != self.tracks.len()
+            || routes
+                .iter()
+                .any(|(key, group)| self.tracks.get(key).map(|(old, _)| old) != Some(group))
+        {
+            self.route_generation += 1;
+        }
         self.enabled = [false; 2];
         self.tracks = routes
             .into_iter()
@@ -694,6 +716,7 @@ pub fn replay_packets(path: &Path) -> Vec<Packet> {
     let (tx, rx) = std::sync::mpsc::sync_channel(2 * frames.len().div_ceil(PACKET_FRAMES));
     assert!(transmit(
         &mut PlaybackEcho::new(),
+        true,
         &tx,
         [true, true],
         0,
@@ -704,6 +727,7 @@ pub fn replay_packets(path: &Path) -> Vec<Packet> {
 
 fn transmit(
     playback: &mut PlaybackEcho,
+    filter_echo: bool,
     tx: &SyncSender<Packet>,
     enabled: [bool; 2],
     first: usize,
@@ -712,7 +736,11 @@ fn transmit(
     let mut delivered = true;
     for (offset, batch) in samples.chunks(PACKET_FRAMES).enumerate() {
         let ms = (first + offset * PACKET_FRAMES) as u64 * 1000 / u64::from(RATE);
-        let mic_gain = playback.mic_gain(batch);
+        let mic_gain = if filter_echo {
+            playback.mic_gain(batch)
+        } else {
+            1.
+        };
         for (source, active) in enabled.iter().copied().enumerate() {
             // Drain any audio captured just before a group was disabled.
             if active || batch.iter().any(|frame| frame[source] != 0.0) {
@@ -743,23 +771,33 @@ fn save(
     mut wav: hound::WavWriter<impl std::io::Write + std::io::Seek>,
     mix: &Shared,
     tx: SyncSender<Packet>,
+    echo: &EchoControl,
 ) -> hound::Result<()> {
     let mut playback = PlaybackEcho::new();
+    let mut state_key = (echo.load(Ordering::Relaxed), 0usize);
     let mut checkpoint = 0;
     loop {
-        let (first, samples, done, enabled) = {
+        let (first, samples, done, enabled, generation) = {
             let mut state = mix.lock().unwrap();
             (
                 state.written,
                 state.take(Instant::now()),
                 state.done,
                 state.enabled,
+                state.route_generation,
             )
         };
         if done && samples.is_empty() {
             return wav.finalize();
         }
-        if !transmit(&mut playback, &tx, enabled, first, &samples) {
+        let filter_echo = echo.load(Ordering::Relaxed);
+        if (filter_echo, generation) != state_key {
+            if filter_echo {
+                playback = PlaybackEcho::new();
+            }
+            state_key = (filter_echo, generation);
+        }
+        if !transmit(&mut playback, filter_echo, &tx, enabled, first, &samples) {
             mix.lock().unwrap().error.get_or_insert_with(|| {
                 crate::i18n::tr(
                     "Some audio was skipped in the transcript. WAV recording continues.",
@@ -850,7 +888,13 @@ mod tests {
         }
         let mut bytes = std::io::Cursor::new(Vec::new());
         let (tx, rx) = sync_channel(1);
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+        save(
+            hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+            &mix,
+            tx,
+            &echo_control(true),
+        )
+        .unwrap();
         let packet = rx.recv().unwrap();
         assert_eq!(packet.pcm.len(), 1200);
         assert!(packet.pcm[..240].iter().all(|&s| s == 16384));
@@ -896,7 +940,13 @@ mod tests {
         }
         let (tx, rx) = sync_channel(40);
         let mut bytes = std::io::Cursor::new(Vec::new());
-        save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+        save(
+            hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+            &mix,
+            tx,
+            &echo_control(true),
+        )
+        .unwrap();
         let mut detector = crate::live::Detector::default();
         for (i, batch) in frames.chunks_exact(n).enumerate() {
             let mic = rx.recv().unwrap();
@@ -1029,7 +1079,7 @@ mod tests {
         assert!(mix.take(start + period).is_empty());
         let data = mix.take(start + Duration::from_millis(210));
         let mut playback = PlaybackEcho::new();
-        transmit(&mut playback, &tx, [true, true], 0, &data);
+        transmit(&mut playback, true, &tx, [true, true], 0, &data);
         for (source, ms, value) in [(0, 0, 16384), (1, 0, -8192), (0, 50, 16384), (1, 50, -8192)] {
             let packet = rx.try_recv().unwrap();
             assert_eq!((packet.source, packet.ms), (source, ms));
@@ -1037,6 +1087,7 @@ mod tests {
         }
         transmit(
             &mut playback,
+            true,
             &tx,
             [false, true],
             mix.written,
@@ -1060,7 +1111,13 @@ mod tests {
                 state.done = true;
             }
             let mut bytes = std::io::Cursor::new(Vec::new());
-            save(hound::WavWriter::new(&mut bytes, SPEC).unwrap(), &mix, tx).unwrap();
+            save(
+                hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+                &mix,
+                tx,
+                &echo_control(true),
+            )
+            .unwrap();
             assert!(mix.lock().unwrap().error.is_some());
             bytes.set_position(0);
             let wav = hound::WavReader::new(bytes).unwrap();
@@ -1131,5 +1188,63 @@ mod tests {
         assert_eq!(pcm.len(), 480);
         assert!(pcm[..240].iter().all(|&s| s == 0));
         assert!(pcm[240..].iter().all(|&s| s == 8192));
+    }
+
+    #[test]
+    fn disabling_echo_suppression_passes_mic_through_while_wav_stays_raw() {
+        let mut seed = 1u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let mut frames = vec![[0.0f32; 2]; PACKET_FRAMES * 14];
+        for frame in &mut frames {
+            frame[1] = 0.25 * noise();
+        }
+        let delay = 141 * 24;
+        for i in delay..frames.len() {
+            frames[i][0] = -0.15 * frames[i - delay][1];
+        }
+        let run = |enabled: bool| {
+            let (tx, rx) = sync_channel(64);
+            let mix = Arc::new(Mutex::new(routed()));
+            {
+                let mut state = mix.lock().unwrap();
+                state.previous = Duration::from_millis(700);
+                state.pending = VecDeque::from(frames.clone());
+                state.done = true;
+            }
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            save(
+                hound::WavWriter::new(&mut bytes, SPEC).unwrap(),
+                &mix,
+                tx,
+                &echo_control(enabled),
+            )
+            .unwrap();
+            let mic_packets: Vec<_> = rx.try_iter().filter(|p| p.source == 0).collect();
+            (mic_packets, bytes.into_inner())
+        };
+        let (filtered, wav_on) = run(true);
+        let (raw, wav_off) = run(false);
+        assert_eq!(wav_on, wav_off);
+        let filtered_last = &filtered.last().unwrap().pcm;
+        let raw_last = &raw.last().unwrap().pcm;
+        assert!(filtered_last.iter().all(|&s| s == 0));
+        assert!(raw_last.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn route_generation_changes_only_when_active_streams_change() {
+        let mut mix = Mix::default();
+        let now = Instant::now();
+        mix.route(HashMap::from([(0, 0), (1, 1)]), now);
+        assert_eq!(mix.route_generation, 1);
+        mix.route(HashMap::from([(0, 0), (1, 1)]), now);
+        assert_eq!(mix.route_generation, 1);
+        mix.route(HashMap::from([(2, 0), (1, 1)]), now);
+        assert_eq!(mix.route_generation, 2);
+        mix.route(HashMap::from([(2, 0)]), now);
+        assert_eq!(mix.route_generation, 3);
     }
 }
