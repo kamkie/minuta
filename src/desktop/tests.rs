@@ -36,7 +36,9 @@ fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
             v.meter=serde_json::json!({"muted":true,"ms":69000});
             v.captions("[01:03] Ja (muted) · Just a second.".into(),cx);
             assert!(!v.has_meeting_speech());
+            v.captions(String::new(),cx);
             v.captions("[01:06] Ada · Can we ship?".into(),cx);
+            assert!(v.session.hint_due.is_some());
             let due=v.session.hint_due;
             v.meter["ms"]=serde_json::json!(74000);
             v.captions("[01:03] Ja (muted) · Just a second.\n[01:06] Ada · Can we ship?".into(),cx);

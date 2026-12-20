@@ -423,7 +423,7 @@ impl Desktop {
                 .zip(&rows)
                 .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
         let ms = self.ms();
-        let muted_only = !ids
+        let muted_only = lines.len() > self.lines.len()
             && self.lines[same..]
                 .iter()
                 .filter(|l| !live::muted_line(l))
@@ -438,10 +438,18 @@ impl Desktop {
             let late_mic = lines
                 .iter()
                 .zip(&rows)
-                .any(|(l, r)| r.turn_id > previous_id && speech(l).1)
+                .any(|(l, r)| r.turn_id > previous_id && !live::muted_line(l) && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
-            if board::overlap(&rows) && rows.iter().any(|r| r.turn_id > previous_id) {
-                let (_, mic, words) = speech(lines.last().unwrap());
+            let last = lines
+                .iter()
+                .zip(&rows)
+                .rev()
+                .find(|(line, _)| !live::muted_line(line));
+            if board::overlap(&rows)
+                && rows.iter().any(|r| r.turn_id > previous_id)
+                && let Some((line, _)) = last
+            {
+                let (_, mic, words) = speech(line);
                 self.session.interrupted = false;
                 self.session.urgent = !mic && !late_mic && question_mark(words);
                 if (late_mic || mic || self.session.urgent)
@@ -461,7 +469,7 @@ impl Desktop {
                 if let Some(run) = &mut self.session.hint_run {
                     run.skip_reply = true;
                 }
-            } else if let Some((line, row)) = lines.last().zip(rows.last()) {
+            } else if let Some((line, row)) = last {
                 let (_, mic, words) = speech(line);
                 if self
                     .turns
