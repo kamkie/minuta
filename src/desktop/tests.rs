@@ -40,6 +40,20 @@ fn profiles_keep_independent_models_and_vocabulary() {
 }
 
 #[gpui_kit::test]
+fn switching_profiles_resets_vocabulary_additions(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.session.initial_words = Some(Default::default());
+            v.prefs.glossary.insert("work".into(), "GPUI, Serde".into());
+            v.set_profile("work", w, cx).unwrap();
+            assert_eq!(v.vocabulary_count(cx), (2, 0));
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn effort_and_prompts_are_independent_per_task(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -403,7 +417,7 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.hover=true;
             v.hints[2].pinned=true;
             v.retire_addressed();
-            assert!(!v.hints[1].hidden);
+            assert!(v.hints[1].hidden);
             v.hover=false;
             v.retire_addressed();
             assert!(v.hints[1].hidden && !v.hints[2].hidden);
@@ -430,6 +444,12 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
             v.recording = true;
             v.sidebar = false;
             v.begin_session();
+            v.session.initial_words = Some(
+                super::actions::entries(&v.get("words", cx))
+                    .iter()
+                    .map(|w| super::settings::norm(w))
+                    .collect(),
+            );
             v.suggestions = [
                 "Minuta",
                 "GPUI",
@@ -454,12 +474,14 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
         w.click("pill/Add(1)", cx);
         w.render_frame(cx);
         assert!(entity.read(cx).get("words", cx).contains("GPUI"));
+        assert_eq!(entity.read(cx).vocabulary_count(cx).1, 1);
         w.click("pill/Ignore(0)", cx);
         w.render_frame(cx);
         w.click("strip/Forget(0)", cx);
         w.render_frame(cx);
         assert!(!entity.read(cx).get("words", cx).contains("GPUI"));
         assert_eq!(entity.read(cx).pending_terms(cx)[0].1, "Tokio");
+        assert_eq!(entity.read(cx).vocabulary_count(cx).1, 0);
         entity.update(cx, |v, cx| {
             v.ui.no_notes = true;
             v.ui.no_hints = true;

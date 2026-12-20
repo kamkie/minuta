@@ -295,9 +295,17 @@ impl Desktop {
         }
         (!missing.is_empty()).then(|| format!("{}{}", t("Missing API key · "), missing.join(", ")))
     }
+    pub(super) fn vocabulary_count(&self, cx: &App) -> (usize, usize) {
+        let words = entries(&self.get("words", cx));
+        let added = self.session.initial_words.as_ref().map_or(0, |initial| {
+            words.iter().filter(|w| !initial.contains(&norm(w))).count()
+        });
+        (words.len(), added)
+    }
     pub(super) fn pending_terms(&self, cx: &App) -> Vec<(usize, String)> {
         let cfg = self.config(cx);
-        self.suggestions
+        let mut pending = self
+            .suggestions
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
@@ -317,7 +325,9 @@ impl Desktop {
                 }
                 Some((i, if lang { language(term) } else { term }.into()))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        pending.sort_by_key(|(_, term)| !self.session.corrected_terms.contains(term));
+        pending
     }
     pub(super) fn set_profile(
         &mut self,
@@ -332,6 +342,7 @@ impl Desktop {
         self.prefs.restore_profile();
         self.session.ignored.clear();
         self.session.learned.clear();
+        self.session.initial_words = None;
         self.suggestions.clear();
         self.cached_models(cx);
         self.ui.picker.clear();

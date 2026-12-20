@@ -74,14 +74,16 @@ pub(super) fn records(raw: &str) -> Vec<Value> {
     if raw.trim() == "NOOP" {
         return vec![json!({"checks":[]})];
     }
+    let valid =
+        |v: &Value| v["checks"].is_array() || v["dismiss"].is_u64() || hint_from(v).is_some();
     let mut records: Vec<_> = raw
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter(|v| v["checks"].is_array() || hint_from(v).is_some())
+        .filter(valid)
         .collect();
     if records.is_empty()
         && let Ok(v) = serde_json::from_str::<Value>(raw)
-        && (v["checks"].is_array() || hint_from(&v).is_some())
+        && valid(&v)
     {
         records.push(v);
     }
@@ -128,13 +130,56 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
 }
 
 impl HintRun {
+    pub fn dismiss(
+        &self,
+        items: &[Value],
+        sent: &[super::store::TranscriptTurn],
+        current: &[super::store::TranscriptTurn],
+        state: &mut MeetingTopics,
+        live: &mut [Hint],
+    ) {
+        for item in items {
+            let (Some(index), Some(turn), Some(quote)) = (
+                item["dismiss"].as_u64(),
+                item["turn_id"].as_u64(),
+                item["quote"].as_str(),
+            ) else {
+                continue;
+            };
+            let Some((id, old)) = self.prior.get(index as usize) else {
+                continue;
+            };
+            let Some(h) = live
+                .iter_mut()
+                .find(|h| h.hint_id == *id && !h.pinned && !h.hidden && h.text == old.text)
+            else {
+                continue;
+            };
+            let key = hint_key(quote);
+            let evidence = |row: &super::store::TranscriptTurn| {
+                row.turn_id == turn
+                    && format!(" {} ", hint_key(row.visible())).contains(&format!(" {key} "))
+                    && (!self.commentary || row.span.is_some_and(|s| s.source == 0))
+            };
+            if !key.is_empty()
+                && sent.iter().rev().take(3).any(evidence)
+                && current.iter().any(evidence)
+            {
+                h.hidden = true;
+                remember_resolution(state, h, turn, &key);
+            }
+        }
+    }
+
     fn target(&self, item: &Value, h: &Hint) -> Option<&(usize, Hint)> {
         if let Some(index) = item["update"].as_u64() {
             return self.prior.get(index as usize);
         }
         self.prior.iter().find(|(_, old)| same(old, h)).or_else(|| {
             self.prior.iter().find(|(_, old)| {
-                !h.topic.is_empty()
+                // An inferred subject links evidence but does not identify a replacement.
+                (item["topic"] == h.topic || item["id"] == h.topic)
+                    && !h.topic.is_empty()
                     && old.topic == h.topic
                     && (old.intent.is_empty() || h.intent.is_empty())
             })
@@ -167,6 +212,42 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if item["update"].is_null() && h.topic.is_empty() && h.kind != "reply" {
+                let words = super::board::keywords(&h.text);
+                let mut matches = state
+                    .topics
+                    .iter()
+                    .filter(|t| {
+                        conversation::open(t) && (!self.commentary || super::board::local(t))
+                    })
+                    .filter(|t| {
+                        let subject = super::board::keywords(&format!("{} {}", t.title, t.quote));
+                        subject.intersection(&words).take(2).count() == 2
+                    });
+                if let Some(t) = matches.next()
+                    && matches.next().is_none()
+                    && let Some(id) = t.fields.get("id").and_then(Value::as_str)
+                {
+                    h.topic = id.into();
+                }
+            }
+            let original = hint_key(&h.text);
+            let key = wording(&h.text);
+            if !self.requested
+                && [
+                    "możesz zanotować ",
+                    "czy chcesz zanotować ",
+                    "zanotuj ",
+                    "you can note down ",
+                    "would you like to note ",
+                    "do you want to note ",
+                    "take a note ",
+                ]
+                .iter()
+                .any(|prefix| original.starts_with(prefix) || key.starts_with(prefix))
+            {
+                continue;
+            }
             if self.checks_only
                 || (!self.requested
                     && h.kind != "reply"
@@ -221,7 +302,6 @@ impl HintRun {
             {
                 continue;
             }
-            let key = wording(&h.text);
             if key.is_empty()
                 || self.echoes.contains(&key)
                 || memory["dismissed"].as_array().is_some_and(|a| {
@@ -356,6 +436,7 @@ impl HintRun {
                     old.hidden = true;
                     live.push(old);
                 } else {
+                    h.remaining = h.remaining.min(live[i].remaining);
                     h.hint_id = id;
                     live[i] = h;
                 }
@@ -376,6 +457,76 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismiss_requires_current_evidence_and_respects_pins() {
+        let old = hint_from(&json!({"kind":"ask","text":"Which date?"})).unwrap();
+        let mut live = vec![old.clone()];
+        let mut state = MeetingTopics::default();
+        let run = HintRun {
+            prior: vec![(old.hint_id, old)],
+            ..Default::default()
+        };
+        let items = records(r#"{"dismiss":0,"turn_id":4,"quote":"date is irrelevant"}"#);
+        let rows = [super::super::store::TranscriptTurn::new(
+            4,
+            "The Date, is irrelevant.",
+        )];
+        run.dismiss(&items, &rows, &[], &mut state, &mut live);
+        assert!(!live[0].hidden);
+        live[0].pinned = true;
+        run.dismiss(&items, &rows, &rows, &mut state, &mut live);
+        assert!(!live[0].hidden);
+        live[0].pinned = false;
+        run.dismiss(&items, &rows, &rows, &mut state, &mut live);
+        assert!(live[0].hidden);
+        assert_eq!(state.memory["resolved_hints"][0]["turn_id"], 4);
+    }
+
+    #[test]
+    fn commentary_uses_unique_open_subject_and_skips_note_prompts() {
+        let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[{"id":"audio","status":"open","title":"Speaker attribution","quote":"compare overlapping voices","question":{"speaker":"Ja"}}]})).unwrap();
+        let mut live = vec![];
+        let mut run = HintRun {
+            invited: true,
+            commentary: true,
+            ..Default::default()
+        };
+        let raw = r#"{"kind":"clarify","text":"Czy chcesz zanotować, że to działa?"}
+{"kind":"clarify","text":"Would you like to note this?"}
+{"kind":"suggest","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
+        run.preview(raw, &state, &mut live);
+        assert_eq!(live.len(), 1);
+        run.publish(raw, &mut state, &mut live, 12);
+        assert_eq!(live[0].topic, "audio");
+        assert_eq!(live[0].remaining.as_secs(), 30);
+        live[0].intent = "compare".into();
+        let mut separate = HintRun {
+            prior: vec![(live[0].hint_id, live[0].clone())],
+            ..Default::default()
+        };
+        separate.publish(
+            r#"{"kind":"suggest","text":"Measure latency for overlapping voices."}"#,
+            &mut state,
+            &mut live,
+            13,
+        );
+        assert_eq!(
+            live.iter()
+                .filter(|h| !h.hidden && h.topic == "audio")
+                .count(),
+            2
+        );
+        remember_resolution(&mut state, &live[0], 4, "already done");
+        let mut next = vec![];
+        HintRun::default().publish(
+            r#"{"kind":"suggest","intent":"compare","text":"Test overlapping voices again."}"#,
+            &mut state,
+            &mut next,
+            14,
+        );
+        assert!(next.is_empty());
+    }
 
     #[test]
     fn resolved_intents_survive_reopen_until_the_evidence_changes() {
@@ -414,7 +565,7 @@ invalid
 {"kind":"suggest","text":"Second"#;
         run.preview(part, &state, &mut live);
         assert_eq!(live.len(), 1);
-        assert_eq!(live[0].remaining.as_secs(), 205);
+        assert_eq!(live[0].remaining.as_secs(), 120);
         live[0].pinned = true;
         let full = format!("{part}\"}}");
         run.preview(&full, &state, &mut live);
@@ -446,7 +597,7 @@ invalid
         live[1].pinned = false;
         run.publish(raw, &mut state, &mut live, 43);
         assert_eq!(live[1].text, "New");
-        assert_eq!(live[1].remaining.as_secs(), 180);
+        assert_eq!(live[1].remaining.as_secs(), 60);
         assert_eq!(state.memory["history"][0]["at"], 43);
     }
 

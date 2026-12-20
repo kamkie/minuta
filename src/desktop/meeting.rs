@@ -303,7 +303,10 @@ impl Desktop {
         let c = cx.theme().colors;
         let suggestions = self.pending_terms(cx);
         let undo = self.session.learned.first();
-        let count = super::settings::pill_count(width, suggestions.len(), undo.is_some());
+        let (total, added) = self.vocabulary_count(cx);
+        let counter = format!("{total} (+{added})");
+        let reserve = (counter.len() as f32 * 7. + 24. - 56.).max(0.);
+        let count = super::settings::pill_count(width - reserve, suggestions.len(), undo.is_some());
         let mut strip = row()
             .id("term-strip")
             .test_support()
@@ -385,19 +388,22 @@ impl Desktop {
             );
         }
         let n = suggestions.len() - count;
-        let label = if n > 0 {
-            format!("+{n} ›")
-        } else if count == 0 {
-            t("Vocabulary ›").to_owned()
+        let overflow = if n > 0 {
+            format!(" · +{n}")
         } else {
-            "•••".to_owned()
+            String::new()
+        };
+        let label = if suggestions.is_empty() && width > 220. {
+            format!("{} {counter} ›", t("Vocabulary"))
+        } else {
+            format!("{counter}{overflow} ›")
         };
         div().flex_shrink_0().child(
             strip.child(
                 self.control_in(
                     "strip/",
                     A::Panel(Page::Language),
-                    format!("{} (+{n})", t("Vocabulary")),
+                    format!("{} {counter}{overflow}", t("Vocabulary")),
                     false,
                     true,
                     cx,
