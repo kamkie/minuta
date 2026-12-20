@@ -123,7 +123,7 @@ fn memory_schema() -> Value {
     }})
 }
 
-const HINT_PROTOCOL: &str = r#"Act as Ja's live meeting coach. Answer the latest unresolved question addressed to Ja by another participant, or suggest something Ja can say, ask or clarify now in the current language. Use the goal, open gaps, interim caption and latest speech. For commentary or while listening, offer a useful conversational follow-up. Never answer Ja's own question. Ignore incidental playback. Leave observations, experiments and backlog work on the board. Skip note-taking prompts, echoes and guesses. Prefer one useful cue or silence.
+const HINT_PROTOCOL: &str = r#"Act as Ja's live meeting coach. Answer the latest unresolved question addressed to Ja by another participant, or suggest something Ja can say, ask or clarify now in the current language. Use the goal, open gaps, interim caption and latest speech. Identify the participant Ja could address and how the cue would advance that exchange. Use NOOP when Ja is thinking aloud or narrating a solo test over background media. A promise to check something alone is still a task, even in the first person. While listening to an actual presentation, suggest a useful question for the speaker. Never answer Ja's own question. Ignore incidental playback. Leave observations, experiments and backlog work on the board. Skip note-taking prompts, echoes and guesses. Prefer one useful cue or silence.
 Treat recent_hints, last_qa, pinned, dismissed and resolved hints as context, not speech. Avoid repeats. Honor priority and requested rewording. Return newline-delimited JSON, one record per cue, e.g. {"kind":"ask","topic":"existing open id","text":"Who signs off?","intent":"release-approver","why":"Owner missing","importance":"normal","ttl_s":45}. kind: reply, ask, clarify, revisit, challenge, suggest or remind. Omit topic for new subjects. Use stable distinct intent keys. Lifetime: low 15–30, normal 30–60, high 60–120 seconds. Set update to the guidance.current index only for the same intent.
 First test whether recent_evidence directly settles every part of an exact current hint. Only then emit {"dismiss":0,"intent":"release-approver","turn_id":123,"quote":"Ada signs off","resolution":"answered","reason":"Ada is the approver"} using its index, exact intent (empty if absent) and exact recent_evidence. Otherwise leave it visible. Return NOOP if silent."#;
 
@@ -185,7 +185,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
             if extra.guidance["direct"] == true {
                 input["latest_request"] = json!(transcript.lines().last());
                 format!(
-                    r#"Give Ja a single short cue in the conversation language for latest_request from the other speaker. Use earlier turns and memory for context only. Use an affirmative or negative answer only when Ja has explicitly given it. For unknown facts, needs, dates or commitments, give a neutral cue to verify the specific missing detail first, e.g. ‘Sprawdzę uprawnienia i dam znać’. Never answer Ja's own question, repeat a spoken condition or revive an earlier subject. Return one compact JSON line {{"kind":"reply","text":"..."}} (3–10 words), or NOOP for silence. Wording preferences: {prompt}"#
+                    r#"Give Ja a single short cue in the conversation language for latest_request from the other speaker. Use earlier turns and memory for context only. Use an affirmative or negative answer only when Ja has explicitly given it. For unknown facts, needs, dates or commitments, give a neutral cue to verify the specific missing detail first, e.g. ‘Sprawdzę uprawnienia i dam znać’. Use NOOP for incidental playback or Ja thinking aloud. Never answer Ja's own question, repeat a spoken condition or revive an earlier subject. Return one compact JSON line {{"kind":"reply","text":"..."}} (3–10 words), or NOOP for silence. Wording preferences: {prompt}"#
                 )
             } else {
                 format!("{HINT_PROTOCOL}\nWording preferences: {prompt}")
@@ -1506,6 +1506,9 @@ mod tests {
             assert!(hint.contains("live meeting coach"));
             assert!(hint.contains("Leave observations, experiments and backlog work on the board"));
             assert!(hint.contains("note-taking prompts"));
+            assert!(
+                hint.contains("narrating a solo test") && hint.contains("question for the speaker")
+            );
             assert!(hint.contains("Answer the latest unresolved question"));
             assert!(hint.contains("ttl_s") && hint.contains("guidance.current"));
             let analysis = body("memory");
