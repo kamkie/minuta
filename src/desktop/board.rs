@@ -77,10 +77,19 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         .iter_mut()
         .find(|old| old.text == replaces || hint_key(&old.text) == hint_key(&h.text))
     {
-        if topic
-            .fields
-            .get("evidence")
-            .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
+        let tracked = topic.fields.contains_key("question")
+            || topic.fields.contains_key("asked")
+            || topic.fields.contains_key("known")
+            || topic
+                .fields
+                .get("gaps")
+                .and_then(Value::as_array)
+                .is_some_and(|g| !g.is_empty());
+        if !tracked
+            && topic
+                .fields
+                .get("evidence")
+                .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
         {
             if topic.title == old.text {
                 topic.title = h.text.clone();
@@ -220,6 +229,22 @@ pub(super) mod tests {
         assert!(!mic_only(&rows));
     }
 
+    #[test]
+    fn correcting_a_fact_preserves_the_open_question() {
+        let mut topic: Topic = serde_json::from_value(json!({
+            "title":"Search","status":"open","kind":"question","quote":"filters",
+            "gaps":["Which filters?"],"evidence":{"turn_id":2,"quote":"filters"},
+            "related":[{"kind":"observation","turn_id":2,"text":"Search","quote":"filters"}]
+        }))
+        .unwrap();
+        let fact=serde_json::from_value(json!({"kind":"observation","turn_id":3,"text":"Last query","quote":"last query","replaces":"Search"})).unwrap();
+        attach(&mut topic, fact, json!({"turn_id":3,"quote":"last query"}));
+        assert_eq!(topic.related[0].turn_id, 3);
+        assert_eq!(topic.title, "Search");
+        assert_eq!(topic.fields["kind"], "question");
+        assert_eq!(topic.fields["evidence"]["turn_id"], 2);
+        assert_eq!(topic.quote, "filters");
+    }
     #[test]
     fn legacy_flat_notes_retain_distinct_evidence() {
         let (text, rows) = sample();
