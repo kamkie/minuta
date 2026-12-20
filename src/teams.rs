@@ -511,7 +511,7 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
                 && !headers.iter().any(|h| h.2 == name.trim())
                 && (end == i
                     || !inline_header(name, previous, stamp)
-                    || lines.get(i + 1).is_none_or(|(next, marked)| {
+                    || lines.get(i + 1).is_some_and(|(next, marked)| {
                         *marked
                             || clock_suffix(next)
                                 .is_some_and(|stamp| next.trim_start().starts_with(stamp))
@@ -631,6 +631,18 @@ mod tests {
             assert_eq!(mid.len(), 1, "{phrase}");
             assert_eq!(mid[0].text, format!("Update. {phrase} Ok."));
         }
+    }
+
+    #[test]
+    fn pending_header_is_not_part_of_the_previous_speech() {
+        let entries = parse(&lines(&[
+            "Jan",
+            "12:01",
+            "Long update.",
+            "Ania Nowak 12:08",
+        ]));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "Long update.");
     }
 
     #[test]
