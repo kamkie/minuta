@@ -114,16 +114,11 @@ pub(super) fn merge(
     if !state.memory.is_object() {
         state.memory = json!({});
     }
-    crate::discovery::merge(
-        &mut state.memory,
-        turns.get(new.clone()).unwrap_or_default(),
-        data,
-    );
-    merge_notes(
-        &mut state.memory,
-        turns.get(new.clone()).unwrap_or_default(),
-        data,
-    );
+    let available = turns
+        .get(new.start..new.end.min(turns.len()))
+        .unwrap_or_default();
+    crate::discovery::merge(&mut state.memory, available, data);
+    merge_notes(&mut state.memory, available, data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
     for key in ["focus", "role", "purpose"] {
@@ -143,7 +138,7 @@ pub(super) fn merge(
     let prior_len = state.topics.len();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
-            turns.get(new.clone())?.iter().find(|t| t["turn_id"] == id)
+            available.iter().find(|t| t["turn_id"] == id)
         } else {
             change["turn"]
                 .as_u64()
@@ -713,6 +708,25 @@ mod tests {
         question["known"] = json!("");
         question["gaps"] = json!(["Which databases?"]);
         assert!(open(&analyze(vec![question]).topics[0]));
+    }
+    #[test]
+    fn missing_tail_does_not_discard_available_turns() {
+        let turns = [json!({"index":0,"turn_id":7,"speaker":"Ja","text":"Measure latency"})];
+        let mut state = MeetingTopics::default();
+        merge(
+            &mut state,
+            &[],
+            &turns,
+            0..2,
+            &json!({"phase":"discussion","changes":[
+                {"turn_id":8,"text":"Missing","quote":"Measure"},
+                {"turn_id":7,"text":"Latency","quote":"Measure latency"}
+            ]}),
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert_eq!(state.topics[0].title, "Latency");
     }
     #[test]
     fn independent_gaps_and_direct_closure() {
