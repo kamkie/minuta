@@ -223,6 +223,8 @@ With a configured cloud provider, Minuta checks the public [LiteLLM price list](
 
 Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded.
 
+At the end of each recording segment, `capture_timing` in the meeting log reports microphone and computer timing separately. Divide the frame counts by 24,000 for seconds. `input_frames` counts incoming samples after resampling and pause trimming. `discarded_frames` counts late or overlapping samples. `gap_frames` counts jumps ahead of the previous packet, including periods when a device sends nothing. A silent sample still counts as input.
+
 ## Updates
 
 Minuta 0.5.1 and later check [GitHub Releases](https://github.com/kamkie/minuta/releases) at startup and every six hours outside recording and saving. Select **Updates** below the meeting list to check manually. When a stable update is available, choose **Download** with the version number, then **Update and restart**. Finish recording and save drafts first.
