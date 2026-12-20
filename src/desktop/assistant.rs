@@ -1822,7 +1822,10 @@ mod tests {
                 v.prefs.listen = true;
                 v.prefs.cadence = "fast".into();
                 let preview = "Ada · Which build should we ship?";
-                v.meter = json!({"ms":4000,"preview":preview});
+                let start = v.ms();
+                v.meter = json!({"ms":start+3499,"preview":preview});
+                assert!(!v.interim_due(preview));
+                v.meter["ms"] = json!(start + 4000);
                 assert!(v.interim_due(preview));
                 assert_eq!(
                     v.guidance(String::new(), false, cx).unwrap()["interim"],
