@@ -256,6 +256,19 @@ pub(super) fn merge(
             item.fields.entry("question").or_insert(q.clone());
             item.fields.insert("asked".into(), q);
         }
+        if resolved
+            && status != "deferred"
+            && item.fields.get("asked").is_some_and(|q| {
+                let same = if q["turn_id"].is_u64() {
+                    q["turn_id"] == turn["turn_id"]
+                } else {
+                    q["index"].is_u64() && q["index"] == turn["index"]
+                };
+                same && q["quote"].as_str().is_some_and(|s| s.contains('?'))
+            })
+        {
+            continue;
+        }
         let intent = field(change, "intent", 600);
         if !intent.is_empty() {
             item.fields.insert("intent".into(), json!(intent));
@@ -689,6 +702,17 @@ mod tests {
         .unwrap();
         assert_eq!(state.topics.len(), 1);
         assert!(open(&state.topics[0]));
+    }
+    #[test]
+    fn question_cannot_answer_itself() {
+        let mut question = change("Database");
+        question["turn"] = json!(0);
+        question["quote"] = json!("Which databases?");
+        assert!(analyze(vec![question.clone()]).topics.is_empty());
+        question["state"] = json!("open");
+        question["known"] = json!("");
+        question["gaps"] = json!(["Which databases?"]);
+        assert!(open(&analyze(vec![question]).topics[0]));
     }
     #[test]
     fn independent_gaps_and_direct_closure() {
