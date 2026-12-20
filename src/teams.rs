@@ -446,31 +446,55 @@ fn clock_suffix(line: &str) -> Option<&str> {
 }
 
 // Teams may flatten a label and a timestamp into one unmarked text node.
-// A complete display label or login can start a turn after any gap. For a
-// less distinctive label, require continuity with the preceding panel clock.
-fn inline_header(label: &str, _previous: &str, _stamp: &str) -> bool {
+// A bare word and a clock are indistinguishable from ordinary speech.
+// For previously unseen labels accept login markers or a multicomponent
+// display name. Mixed-case connectors also need clock continuity.
+fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
     let label = label.trim();
-    if label.contains(':') {
-        return false;
-    }
     let mut parts = label.split_whitespace();
     let Some(first) = parts.next() else {
         return false;
     };
-    let capital =
-        |part: &str| part.starts_with(char::is_uppercase) || !part.chars().any(char::is_lowercase);
-    if let Some(last) = parts.next_back() {
-        if capital(first)
-            && (capital(last) || last.ends_with(')'))
-            && parts.all(|part| capital(part) || part.chars().count() <= 3)
-        {
-            return true;
-        }
+    let Some(last) = parts.next_back() else {
+        return label.contains(['.', '@', '_'])
+            && label.chars().next().is_some_and(char::is_alphanumeric)
+            && label.ends_with(char::is_alphanumeric);
+    };
+    let capital = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() && !c.is_lowercase())
+    };
+    if !capital(first) || !capital(last) || label.contains(':') {
         return false;
     }
-    label.contains(['.', '@', '_'])
-        && label.starts_with(char::is_alphanumeric)
-        && label.ends_with(char::is_alphanumeric)
+    let mut mixed = false;
+    for part in parts {
+        if !capital(part) {
+            if part.chars().count() > 3 {
+                return false;
+            }
+            mixed = true;
+        }
+    }
+    if !mixed {
+        return true;
+    }
+    let clock = |s: &str| -> Option<u32> {
+        let mut words = s.split_whitespace();
+        let (h, m) = words.next()?.split_once(':')?;
+        let mut h = h.parse::<u32>().ok()?;
+        if let Some(suffix) = words.next() {
+            h %= 12;
+            if suffix.eq_ignore_ascii_case("pm") {
+                h += 12;
+            }
+        }
+        Some(h * 60 + m.parse::<u32>().ok()?)
+    };
+    clock(previous)
+        .zip(clock(stamp))
+        .is_some_and(|(a, b)| (b + 1440 - a % 1440) % 1440 <= 5)
 }
 
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
@@ -578,6 +602,9 @@ mod tests {
             "Jutro 14:30",
             "O 14:30",
             "Let's meet Friday 14:30",
+            "See you Friday 14:30",
+            "Back on Monday 9:30",
+            "Call me Monday 14:30",
             "Mam spotkanie z Anną 14:30",
             "około 14:30",
             "around 3:30 PM",
