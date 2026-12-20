@@ -369,13 +369,13 @@ impl Reader {
         }
         let count = windows.len();
         let mut calls = Vec::new();
-        let (status, rows) = select_panel(windows.into_iter().map(|window| {
-            let result = self.read(window, &mut calls);
-            if result.is_err() {
-                calls.push(None);
-            }
-            result
-        }));
+        // Only a detected call contributes a sample. Reading its transcript
+        // pane can fail independently of the microphone button.
+        let (status, rows) = select_panel(
+            windows
+                .into_iter()
+                .map(|window| self.read(window, &mut calls)),
+        );
         let muted = match calls.as_slice() {
             [state] => *state,
             _ => None,
