@@ -391,6 +391,7 @@ pub struct Captions {
     turns: BTreeMap<(u64, usize), TranscriptTurn>,
     next_id: u64,
     pub voices: crate::voices::Timeline,
+    pub filtered: BTreeMap<(u64, usize), String>,
     pub spans: BTreeMap<(u64, usize), (u64, u64)>,
     pub pair: bool,
     pub assigned: Option<String>,
@@ -498,11 +499,13 @@ impl Captions {
         let mut row = TranscriptTurn::new(self.next_id + 1, &text);
         script_guard(&mut row, &self.languages);
         if row.visible().trim().is_empty() {
+            self.filtered.insert(key, text);
             self.lines.remove(&key);
             self.turns.remove(&key);
             self.matches.remove(&key);
             return;
         }
+        self.filtered.remove(&key);
         self.next_id += 1;
         self.turns.insert(key, row);
         self.lines.insert(key, text);
@@ -539,6 +542,11 @@ impl Captions {
             .lines
             .get(&(ms, src))
             .map_or(0, |old| old.split_whitespace().count());
+        self.commit_line((ms, src), line.replace(['\n', '\r'], " "));
+        if self.filtered.contains_key(&(ms, src)) {
+            self.revision += 1;
+            return;
+        }
         if prior == 0 {
             self.discovery.observe_with_language(line, language);
         } else {
@@ -551,7 +559,6 @@ impl Captions {
                 self.discovery.observe_with_language(&added, language);
             }
         }
-        self.commit_line((ms, src), line.replace(['\n', '\r'], " "));
         if !self.panel.is_empty() {
             self.matches.remove(&(ms, src));
             self.align(ms);

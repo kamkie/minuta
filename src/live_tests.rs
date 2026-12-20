@@ -781,6 +781,7 @@ fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
     assert_eq!(rows[0].turn_id, 1);
     assert!(rows.iter().all(|r| !r.visible().is_empty()));
     c.insert(2100, 0, "모두");
+    assert_eq!(c.filtered[&(2100, 0)], "모두");
     c.partial.insert((0, "draft".into()), "모두".into());
     assert!(c.preview().is_empty());
     assert_eq!(c.transcript().lines().count(), 4);

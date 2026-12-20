@@ -18,6 +18,8 @@ pub struct Turn {
     file: String,
     voiced: u64,
     pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filtered: Option<String>,
     #[serde(default)]
     layer: Option<store::TranscriptTurn>,
     manual: bool,
@@ -68,11 +70,12 @@ impl Turn {
             return None;
         }
         let text = self.text();
-        if self
-            .layer
-            .as_ref()
-            .and_then(|r| r.correction.as_ref())
-            .is_some_and(|c| c.source == "script")
+        if self.filtered.is_some()
+            || self
+                .layer
+                .as_ref()
+                .and_then(|r| r.correction.as_ref())
+                .is_some_and(|c| c.source == "script")
             || unexpected(text, languages)
         {
             Some("alfabet")
@@ -459,7 +462,7 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     let text = c.transcript();
     let mut lines = text.lines().skip(c.prefix.lines().count());
     let mut spans = c.spans.clone();
-    for &key in c.lines.keys() {
+    for &key in c.lines.keys().chain(c.filtered.keys()) {
         spans.entry(key).or_insert((key.0 + 50, 0));
     }
     for ((start, source), (end, voiced)) in spans {
@@ -480,6 +483,7 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
             source,
             voiced,
             remote: c.assigned.clone(),
+            filtered: c.filtered.get(&(start, source)).cloned(),
             line,
             manual: source == 1 && c.corrections.contains_key(&start),
             offset: c.offset_ms,
