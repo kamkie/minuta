@@ -8,7 +8,7 @@ use std::{
     io::BufWriter,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
@@ -288,6 +288,10 @@ impl Recorder {
         self.mix.lock().unwrap().pause(paused, Instant::now());
     }
 
+    pub fn capture_stats(&self) -> [CaptureStats; 2] {
+        self.mix.lock().unwrap().stats
+    }
+
     pub fn stop(mut self) -> Result<(), String> {
         self.finish()
     }
@@ -311,6 +315,47 @@ impl Drop for Recorder {
     }
 }
 
+// WASAPI timestamps the first sample on the same clock as Stream::now().
+// The device's callback clock can advance in 20 ms steps even as 10 ms
+// buffers arrive. Pair the clocks once, before play, so callback jitter
+// cannot move samples on the recording timeline.
+struct CaptureClock {
+    stream: cpal::StreamInstant,
+    host: Instant,
+}
+
+impl CaptureClock {
+    fn sample(stream: &Stream) -> Self {
+        // A preemption here would offset this device for the entire recording.
+        // Use the midpoint of the tightest of three host-clock brackets.
+        let (_, clock) = std::array::from_fn::<_, 3, _>(|_| {
+            let before = Instant::now();
+            let stamp = stream.now();
+            let span = before.elapsed();
+            (
+                span,
+                Self {
+                    stream: stamp,
+                    host: before + span / 2,
+                },
+            )
+        })
+        .into_iter()
+        .min_by_key(|(span, _)| *span)
+        .unwrap();
+        clock
+    }
+
+    fn delay(&self, now: Instant, timestamp: cpal::InputStreamTimestamp) -> Duration {
+        let capture = timestamp.capture;
+        let elapsed = now.duration_since(self.host);
+        match capture.checked_duration_since(self.stream) {
+            Some(offset) => elapsed.saturating_sub(offset),
+            None => elapsed + self.stream.duration_since(capture),
+        }
+    }
+}
+
 fn input<T: SizedSample + 'static>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -326,12 +371,14 @@ where
     let mut samples = Vec::new();
     let channels = config.channels as usize;
     let rate = config.sample_rate;
-    device.build_input_stream(
+    let anchor = Arc::new(OnceLock::<CaptureClock>::new());
+    let clock = anchor.clone();
+    let stream = device.build_input_stream(
         config,
         move |data: &[T], info| {
-            let time = info.timestamp();
+            let Some(clock) = clock.get() else { return };
             let now = Instant::now();
-            let delay = time.callback.duration_since(time.capture);
+            let delay = clock.delay(now, info.timestamp());
             let mut state = mix.lock().unwrap();
             if state.started.is_none() || !state.tracks.contains_key(&index) {
                 converter = Converter::default();
@@ -350,7 +397,9 @@ where
             }
         },
         None,
-    )
+    )?;
+    anchor.get_or_init(|| CaptureClock::sample(&stream));
+    Ok(stream)
 }
 
 // Average each output interval in mono. Carry fractional input frames across callbacks.
@@ -386,8 +435,17 @@ fn frames(time: Duration) -> usize {
     (time.as_nanos() * RATE as u128 / 1_000_000_000) as usize
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct CaptureStats {
+    trimmed_frames: u64,
+    input_frames: u64,
+    gap_frames: u64,
+    discarded_frames: u64,
+}
+
 #[derive(Default)]
 struct Mix {
+    stats: [CaptureStats; 2],
     route_generation: usize,
     mic_signal: bool,
     started: Option<Instant>,
@@ -452,18 +510,20 @@ impl Mix {
 
     fn add(&mut self, key: usize, samples: &[f32], now: Instant, delay: Duration) {
         let Some(started) = self.started else { return };
+        let Some((group, position)) = self.tracks.get_mut(&key) else {
+            return;
+        };
+        let index = *group;
+        let stats = &mut self.stats[index];
         // Discard any prefix captured before start or during a pause.
         let active = now.duration_since(started);
         let skip = frames(delay.saturating_sub(active));
+        stats.trimmed_frames += skip.min(samples.len()) as u64;
         if skip >= samples.len() {
             return;
         }
         let samples = &samples[skip..];
         let stamp = frames(self.previous + active.saturating_sub(delay));
-        let Some((group, position)) = self.tracks.get_mut(&key) else {
-            return;
-        };
-        let index = *group;
         let cursor = *position;
         // Ignore small timestamp jitter, then resynchronize on drift or a real gap.
         let start = if cursor.abs_diff(stamp) < RATE as usize / 500 {
@@ -472,10 +532,14 @@ impl Mix {
             stamp
         };
         let end = start + samples.len();
+        let first = start.max(self.written).max(cursor);
+        stats.input_frames += samples.len() as u64;
+        stats.discarded_frames += (first.min(end) - start) as u64;
         if end <= self.written || end <= cursor {
             return;
         }
         if end - self.written > RATE as usize * 5 {
+            stats.discarded_frames += (end - first) as u64;
             self.error = Some(
                 crate::i18n::tr(
                     "Writing the recording cannot keep up with the audio.",
@@ -485,10 +549,11 @@ impl Mix {
             );
             return;
         }
+        stats.gap_frames += start.saturating_sub(cursor) as u64;
         self.pending
             .resize(self.pending.len().max(end - self.written), [0.0; 2]);
         let mut peak = 0.0_f32;
-        for pos in start.max(self.written).max(cursor)..end {
+        for pos in first..end {
             let sample = samples[pos - start];
             let mixed = &mut self.pending[pos - self.written][index];
             *mixed += sample;
@@ -1143,6 +1208,80 @@ mod tests {
         }
         assert_eq!(samples.len(), 24_000);
         assert!(samples.iter().all(|&s| (s - 0.25).abs() < 1e-5));
+    }
+
+    #[test]
+    fn ten_ms_mic_packets_survive_a_twenty_ms_callback_clock() {
+        let mut mix = routed();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        mix.pause(false, start);
+        let clock = CaptureClock {
+            host: start,
+            stream: cpal::StreamInstant::ZERO,
+        };
+        for i in 0..100 {
+            let stamp = cpal::InputStreamTimestamp {
+                capture: clock.stream + ms(i * 10),
+                callback: clock.stream + ms((i / 2) * 20 + 10),
+            };
+            // Alternating device delays of 10 and 0 ms, with a late pair
+            // delivered together on the host. Every packet has a distinct tag.
+            let now = start + ms((i + 1) * 10 + if i == 30 { 10 } else { 0 });
+            let tag = (i + 1) as f32 / 128.;
+            mix.add(0, &[tag; 240], now, clock.delay(now, stamp));
+        }
+        mix.done = true;
+        let pcm = mix.take(start + ms(1000));
+        assert_eq!(pcm.len(), 24000);
+        for (i, packet) in pcm.as_chunks::<240>().0.iter().enumerate() {
+            assert!(packet.iter().all(|p| p[0] == (i + 1) as f32 / 128.));
+        }
+        assert_eq!(mix.stats[0].input_frames, 24000);
+        assert_eq!(mix.stats[0].gap_frames, 0);
+        assert_eq!(mix.stats[0].discarded_frames, 0);
+    }
+
+    #[test]
+    fn capture_clock_keeps_real_gaps_and_trims_overlaps() {
+        let mut mix = routed();
+        let start = Instant::now();
+        mix.pause(false, start);
+        let ms = Duration::from_millis;
+        let clock = CaptureClock {
+            host: start + ms(5),
+            stream: cpal::StreamInstant::ZERO + ms(5),
+        };
+        let now = start + ms(45);
+        for t in [0, 20, 25] {
+            let stamp = cpal::InputStreamTimestamp {
+                capture: cpal::StreamInstant::ZERO + ms(t),
+                callback: cpal::StreamInstant::ZERO + ms(40),
+            };
+            mix.add(0, &[0.5; 240], now, clock.delay(now, stamp));
+        }
+        mix.done = true;
+        let pcm = mix.take(start + ms(35));
+        assert!(pcm[..240].iter().all(|p| p[0] == 0.5));
+        assert!(pcm[240..480].iter().all(|p| p[0] == 0.));
+        assert!(pcm[480..].iter().all(|p| p[0] == 0.5));
+        assert_eq!(mix.stats[0].gap_frames, 240);
+        assert_eq!(mix.stats[0].discarded_frames, 120);
+        assert_eq!(mix.stats[1].input_frames, 0);
+    }
+
+    #[test]
+    fn timing_separates_start_trimming_from_writer_backlog() {
+        let mut mix = routed();
+        let now = Instant::now();
+        mix.pause(false, now);
+        mix.add(0, &[0.5; 240], now, Duration::from_secs(1));
+        mix.add(0, &[0.5; 240], now + Duration::from_secs(6), Duration::ZERO);
+        assert_eq!(mix.stats[0].trimmed_frames, 240);
+        assert_eq!(mix.stats[0].input_frames, 240);
+        assert_eq!(mix.stats[0].discarded_frames, 240);
+        assert_eq!(mix.stats[0].gap_frames, 0);
+        assert!(mix.error.is_some());
     }
 
     #[test]

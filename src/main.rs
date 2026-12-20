@@ -682,11 +682,13 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         s
     };
     recorder.pause(true);
+    let capture_stats = recorder.capture_stats();
     meeting.duration = meeting.duration.saturating_add(recorder.elapsed_ms());
     meeting.manual = manual;
     let audio = recorder.stop();
     let result = async {
         let dir = store::folder(&app.root, &meeting.id)?;
+        diagnostics::capture(&dir, capture_stats);
         let save = store::save(&dir, &meeting);
         let path = dir.join(&audio_file);
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));

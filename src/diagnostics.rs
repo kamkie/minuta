@@ -135,6 +135,13 @@ fn append(dir: &Path, row: Value) -> io::Result<()> {
         .write_all(&line)
 }
 
+pub fn capture(dir: &Path, [mic, computer]: [crate::audio::CaptureStats; 2]) {
+    let _ = queue(
+        dir,
+        json!({"kind":"capture_timing","mic":mic,"computer":computer}),
+    );
+}
+
 pub fn speech(dir: &Path, event: &'static str, source: usize, ms: u64, interim: bool) {
     let _ = queue(
         dir,
