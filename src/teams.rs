@@ -434,44 +434,33 @@ fn speaker(value: &str) -> bool {
         )
 }
 
-// Without an author flag, a two-part clock embedded in speech is
-// ambiguous. Accept a new label only in the surrounding header sequence.
-fn nearby_clock(previous: &str, next: &str) -> bool {
-    fn clock(s: &str) -> Option<u32> {
-        let mut words = s.split_whitespace();
-        let (h, m) = words.next()?.split_once(':')?;
-        let mut h = h.parse::<u32>().ok()?;
-        if let Some(suffix) = words.next() {
-            h %= 12;
-            if suffix.eq_ignore_ascii_case("pm") {
-                h += 12;
-            }
-        }
-        Some(h * 60 + m.parse::<u32>().ok()?)
+// Unmarked inline headers must separate speech. Do not infer identity
+// from a speaker's spelling or the wall-clock gap between turns.
+fn clock_suffix(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let mut last = words.next_back()?;
+    if last.eq_ignore_ascii_case("am") || last.eq_ignore_ascii_case("pm") {
+        last = words.next_back()?;
     }
-    clock(previous)
-        .zip(clock(next))
-        .is_some_and(|(a, b)| (b + 1440 - a % 1440) % 1440 <= 5)
+    timestamp(last).then_some(last)
 }
 
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
     let mut headers: Vec<(usize, usize, &str, &str)> = vec![];
     for (i, (line, author)) in lines.iter().enumerate() {
-        let mut words = line.split_whitespace();
-        let mut last = words.next_back().unwrap_or_default();
-        if last.eq_ignore_ascii_case("am") || last.eq_ignore_ascii_case("pm") {
-            last = words.next_back().unwrap_or_default();
-        }
-        if timestamp(last) {
+        if let Some(last) = clock_suffix(line) {
             let (name, time) = line.rsplit_once(last).unwrap();
             let stamp = line[line.len() - time.len() - last.len()..].trim();
-            if let Some(&(_, end, _, prev)) = headers.last()
+            if let Some(&(_, end, _, _)) = headers.last()
                 && !*author
                 && !name.trim().is_empty()
                 && !name.trim_end().ends_with([',', '•'])
                 && last.matches(':').count() == 1
                 && !headers.iter().any(|h| h.2 == name.trim())
-                && (end == i || !nearby_clock(prev, stamp))
+                && (end == i
+                    || lines
+                        .get(i + 1)
+                        .is_none_or(|(next, marked)| *marked || clock_suffix(next).is_some()))
             {
                 continue;
             }
@@ -572,6 +561,23 @@ mod tests {
             assert_eq!(rows[1].name, "Thanh Do");
             assert_eq!(rows[2].name, "Kim Na");
         }
+    }
+
+    #[test]
+    fn inline_speaker_changes_after_a_long_gap() {
+        let input = lines(&[
+            "Jan",
+            "12:01",
+            "Long update.",
+            "More.",
+            "Ania Nowak 12:08",
+            "Tak.",
+        ]);
+        let entries = parse(&input);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "Long update. More.");
+        assert_eq!(entries[1].name, "Ania Nowak");
+        assert_eq!(entries[1].text, "Tak.");
     }
 
     #[test]

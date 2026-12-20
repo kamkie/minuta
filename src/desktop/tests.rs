@@ -2382,7 +2382,7 @@ fn conversation_content_is_model_classified() {
         (
             "teams headers",
             include_str!("../teams.rs")
-                .split_once("fn nearby_clock")
+                .split_once("fn clock_suffix")
                 .unwrap()
                 .1,
         ),
