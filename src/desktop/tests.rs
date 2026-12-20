@@ -22,6 +22,25 @@ fn muted_mic_preview_skips_empty_hint_without_disabling_hints(cx: &mut TestAppCo
     });
 }
 
+#[gpui_kit::test]
+fn muted_tail_preserves_answered_question_timer_after_late_remote_turn(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            let text = "[01:06] Ada · Can we ship?\n[01:10] Ja (muted) · Hmm";
+            v.captions(text.into(), cx);
+            v.session.hint_due = None;
+            v.session.urgent = false;
+            let mut rows = (*v.turns).clone();
+            rows.insert(0, crate::store::TranscriptTurn::new(3, "OK"));
+            v.update_captions(format!("[01:04] Bob · OK\n{text}"), rows, cx);
+            assert_eq!(v.session.hint_due, None);
+            assert!(!v.session.urgent);
+        })
+    });
+}
+
 #[test]
 fn muted_intents_are_typed() {
     for action in ["ask", "note", "add_topic", "hint", "ignore"] {

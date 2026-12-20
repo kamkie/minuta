@@ -472,9 +472,14 @@ impl Desktop {
             } else if let Some((line, row)) = last {
                 let (_, mic, words) = speech(line);
                 if self
-                    .turns
-                    .last()
-                    .is_none_or(|old| old.turn_id != row.turn_id || old.raw_text != row.raw_text)
+                    .lines
+                    .iter()
+                    .zip(self.turns.iter())
+                    .rev()
+                    .find(|(l, _)| !live::muted_line(l))
+                    .is_none_or(|(_, old)| {
+                        old.turn_id != row.turn_id || old.raw_text != row.raw_text
+                    })
                 {
                     self.session.interrupted = mic;
                     self.session.urgent = !mic && question_mark(words);
