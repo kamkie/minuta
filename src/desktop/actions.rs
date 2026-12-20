@@ -1250,8 +1250,12 @@ impl Desktop {
             }
             A::Stop => self.stop(w, cx),
             A::NoiseReduction(mode) if self.busy.is_none() => {
+                let prev = self.prefs.noise_reduction;
                 self.prefs.noise_reduction = mode;
-                self.apply(cx)?;
+                if let Err(e) = self.apply(cx) {
+                    self.prefs.noise_reduction = prev;
+                    return Err(e);
+                }
             }
             A::MoveDevice(..) | A::AudioEnabled(_) | A::WindowsAudio(_) | A::ForgetDevice(..)
                 if self.busy.is_none() =>
@@ -1655,16 +1659,28 @@ impl Desktop {
             Flag::Teams if !self.recording => &mut self.prefs.teams,
             Flag::Voices if !self.recording => &mut self.prefs.voices,
             Flag::EchoSuppression if self.busy.is_none() => {
-                self.prefs.echo_suppression = !self.prefs.echo_suppression;
+                let prev = self.prefs.echo_suppression;
+                self.prefs.echo_suppression = !prev;
+                if let Err(e) = self.persist(cx) {
+                    self.prefs.echo_suppression = prev;
+                    return Err(e);
+                }
                 self.backend.echo.store(
                     self.prefs.echo_suppression,
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                self.persist(cx)?;
                 return Ok(());
             }
             Flag::Adaptive if !self.recording => &mut self.prefs.adaptive,
-            Flag::MicBoost if self.busy.is_none() => &mut self.prefs.mic_boost,
+            Flag::MicBoost if self.busy.is_none() => {
+                let prev = self.prefs.mic_boost;
+                self.prefs.mic_boost = !prev;
+                if let Err(e) = self.apply(cx) {
+                    self.prefs.mic_boost = prev;
+                    return Err(e);
+                }
+                return Ok(());
+            }
             Flag::Polish => &mut self.prefs.polish_context,
             Flag::Analysis if idle => &mut self.prefs.analysis,
             Flag::Metrics => &mut self.prefs.metrics,
