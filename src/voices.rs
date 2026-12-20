@@ -109,6 +109,7 @@ impl Timeline {
 }
 
 pub async fn full_track(
+    retained: &str,
     files: &[(u64, PathBuf)],
     mut progress: impl FnMut(usize, usize),
 ) -> crate::store::Result<Timeline> {
@@ -182,7 +183,7 @@ pub async fn full_track(
     .await
     .map_err(|_| failed)?
     .map_err(|_| failed)?;
-    let mut mapped = Timeline::default();
+    let mut mapped = Timeline::resume(retained);
     for (base, len, offset) in spans_by_file {
         let end = offset.checked_add(len).ok_or(failed)?;
         let spans = timeline

@@ -636,7 +636,7 @@ impl Archive {
             files.insert(t.offset, dir.join(&t.file));
         }
         let files = files.into_iter().collect::<Vec<_>>();
-        let timeline = crate::voices::full_track(&files, progress).await?;
+        let timeline = crate::voices::full_track(&self.sheet.render(), &files, progress).await?;
         let mut changed = 0;
         for t in self.sheet.turns.iter_mut().filter(|t| t.can_attribute()) {
             if let Some(name) = timeline.label(t.start, t.end)
@@ -659,7 +659,7 @@ impl Archive {
             Action::Channel { name } => {
                 store::validate_speaker(name.trim())?;
                 for t in &mut self.sheet.turns {
-                    if t.source == 1 && t.line.is_empty() {
+                    if t.source == 1 && !t.manual {
                         t.remote = Some(name.trim().to_owned());
                     }
                     if t.source == 1 && t.parts().is_some() && !t.manual {
@@ -1010,6 +1010,9 @@ mod tests {
         assert!(!t.can_attribute());
         t.line = "[00:00] Speaker 2 (?) · Hello".into();
         assert!(t.can_attribute());
+        t.remote = Some("Speaker 2 (?)".into());
+        assert!(!t.can_attribute());
+        t.remote = None;
         t.source = 0;
         assert!(!t.can_attribute());
     }
