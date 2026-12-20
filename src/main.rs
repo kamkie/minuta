@@ -904,22 +904,22 @@ async fn assist(
     if after {
         request.previous = store::document(&dir)?.summary;
     }
+    // Remove whole rows before truncation, including the first partial line.
+    let snapshot = live::meeting_speech(&request.snapshot);
     let max = match request.mode.as_str() {
         "hint" if request.model.starts_with("gemini-") => {
-            24000 + request.snapshot.len().saturating_sub(24000) % 12000
+            24000 + snapshot.len().saturating_sub(24000) % 12000
         }
         "hint" => 6000,
         "ask" => 48000,
         _ => 24000,
     };
-    let text = &request.snapshot[request
-        .snapshot
-        .ceil_char_boundary(request.snapshot.len().saturating_sub(max))..];
+    let text = &snapshot[snapshot.ceil_char_boundary(snapshot.len().saturating_sub(max))..];
     let question_index = if asking {
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
         request.extra.thread = store::question_context(&questions, request.reply_to)?;
-        if text.trim().is_empty()
+        if request.snapshot.trim().is_empty()
             && request.extra.image.is_none()
             && request.extra.thread.is_empty()
             && request.previous.trim().is_empty()
@@ -945,7 +945,7 @@ async fn assist(
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
         Some(index)
-    } else if text.trim().is_empty()
+    } else if request.snapshot.trim().is_empty()
         && request.mode != "memory"
         && !(request.mode == "hint" && request.extra.has_interim())
     {

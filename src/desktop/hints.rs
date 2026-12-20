@@ -27,6 +27,7 @@ use super::hint_key as wording;
 pub(super) fn spoken(text: &str) -> HashSet<String> {
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(6000))..];
     tail.lines()
+        .filter(|line| !crate::live::muted_line(line))
         .flat_map(|l| {
             l.split_once('·')
                 .map_or(l, |(_, s)| s)

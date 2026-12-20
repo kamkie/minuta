@@ -613,7 +613,7 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
         }
     }
     material.push_str("\nTranskrypcja spotkania:\n");
-    material.push_str(&doc.transcript);
+    material.push_str(&crate::live::meeting_speech(&doc.transcript));
     Ok(material)
 }
 

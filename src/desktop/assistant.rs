@@ -195,7 +195,9 @@ pub(super) fn snapshot(h: &Hint) -> Value {
 
 fn turn_hash(line: &str, words: &str) -> i32 {
     let (time, speaker, _) = actions::split_line(line);
-    let channel = if live::local(speaker) {
+    let channel = if live::muted_line(line) {
+        " muted "
+    } else if live::local(speaker) {
         " mic "
     } else {
         " remote "
@@ -684,7 +686,8 @@ impl Desktop {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
             }
-            let focus = hint_focus(&self.turns, preview, self.session.hint_requested);
+            let focus = hint_focus(&self.turns, preview, self.session.hint_requested)
+                .filter(|_| self.lines.last().is_none_or(|line| !live::muted_line(line)));
             let mixed = focus.is_some();
             let fresh_comment = focus.is_some_and(|row| {
                 self.prefs.listen
@@ -1118,7 +1121,7 @@ impl Desktop {
             .iter()
             .rev()
             .take(12)
-            .filter(|line| actions::split_line(line).1 == "Ja")
+            .filter(|line| live::local(actions::split_line(line).1))
             .count();
         json!({"microphone_active":count>0,"local_turn_count":count})
     }
@@ -1139,6 +1142,8 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
+        let audible = live::meeting_speech(preview);
+        let preview = audible.trim();
         let commentary = hint_focus(&self.turns, preview, requested)
             .filter(|_| {
                 self.lines
@@ -1181,7 +1186,7 @@ impl Desktop {
                 || self
                     .lines
                     .last()
-                    .is_some_and(|l| actions::split_line(l).1 == "Ja"));
+                    .is_some_and(|l| live::local(actions::split_line(l).1)));
         let coach = commentary.is_some_and(|r| {
             requested
                 || self.prefs.listen
@@ -1241,7 +1246,7 @@ impl Desktop {
             invited: overlapping || coach || requested || listening || direct || review_followup,
             skip_reply: !direct
                 && self.lines.last().is_some_and(|l| {
-                    actions::split_line(l).1 == "Ja"
+                    live::local(actions::split_line(l).1)
                         || self.lines.iter().rev().nth(1).is_some_and(|p| {
                             let (_, speaker, words) = actions::split_line(p);
                             speaker == "Ja" && actions::question_mark(words)
@@ -1275,7 +1280,7 @@ impl Desktop {
         minuta["live_notes"] = json!(self.prefs.auto_notes);
         minuta["transcription"] = json!(self.get("speech", cx));
         Some(json!({
-            "recent_evidence":self.turns.iter().rev().take(3).map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
+            "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(_,l)|!live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,
@@ -1304,7 +1309,7 @@ impl Desktop {
                     .join(" "),
             )
         } else {
-            std::borrow::Cow::Borrowed(self.transcript.as_str())
+            live::meeting_speech(&self.transcript)
         };
         let memory = &self.topics.memory;
         let history = memory["history"]
@@ -2273,6 +2278,26 @@ mod tests {
                 .topics
                 .iter()
                 .all(|t| t.fields["evidence"]["turn_id"].is_number())
+        );
+    }
+    #[test]
+    fn muted_rows_keep_ids_but_cannot_supply_analysis_evidence() {
+        let text =
+            "[00:01] Ja · Test\n[00:02] Ja (muted) · Aside\n[00:03] Ja → Minuta · Add a topic";
+        let rows = TranscriptTurn::legacy(text);
+        let (batch, _, cursor, _) = super::batch(text, &rows, &json!({}));
+        assert_eq!(batch[0]["text"], "Test");
+        assert_eq!(batch[1]["text"], "");
+        assert_eq!(batch[2]["text"], "");
+        assert_eq!(crate::live::meeting_speech(text), "[00:01] Ja · Test\n");
+        assert_eq!(
+            super::batch(
+                &text.replace("Ja (muted)", "Ja"),
+                &rows,
+                &json!({"cursor":cursor})
+            )
+            .1,
+            1
         );
     }
     #[test]

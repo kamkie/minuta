@@ -445,7 +445,9 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
         rows.get(i).is_some_and(|r| r.raw_text.contains(quote))
             && lines.get(i).is_some_and(|l| {
                 let (time, speaker, _) = actions::split_line(l);
-                v["time"] == time && (v["speaker"] == "Ja") == (speaker == "Ja")
+                !crate::live::muted_line(l)
+                    && v["time"] == time
+                    && (v["speaker"] == "Ja") == (speaker == "Ja")
             })
     }) else {
         return false;
@@ -466,6 +468,12 @@ pub(super) fn reconcile_turns(
     text: &str,
     rows: &[crate::store::TranscriptTurn],
 ) {
+    let muted: std::collections::BTreeSet<_> = rows
+        .iter()
+        .zip(text.lines())
+        .filter(|(_, line)| crate::live::muted_line(line))
+        .map(|(r, _)| r.turn_id)
+        .collect();
     if let Some(notes) = state
         .memory
         .get_mut("spoken_notes")
@@ -473,7 +481,8 @@ pub(super) fn reconcile_turns(
     {
         notes.retain(|note| {
             rows.iter().any(|r| {
-                note["turn_id"] == r.turn_id
+                !muted.contains(&r.turn_id)
+                    && note["turn_id"] == r.turn_id
                     && note["quote"]
                         .as_str()
                         .is_none_or(|q| r.manual_edit.as_deref().unwrap_or(&r.raw_text).contains(q))
@@ -487,7 +496,7 @@ pub(super) fn reconcile_turns(
     {
         resolved.retain(|item| {
             rows.iter().rev().any(|r| {
-                item["turn_id"] == r.turn_id
+                !muted.contains(&r.turn_id) && item["turn_id"] == r.turn_id
                     && item["quote"].as_str().is_some_and(|quote| {
                         let source = r.manual_edit.as_deref().unwrap_or(&r.raw_text);
                         !quote.trim().is_empty() && (source.contains(quote) || r.visible().contains(quote)
@@ -498,14 +507,18 @@ pub(super) fn reconcile_turns(
         });
     }
     state.highlights.retain(|h| {
-        rows.iter()
-            .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))
+        rows.iter().any(|r| {
+            !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.raw_text.contains(&h.quote)
+        })
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
         topic.related.retain(|h| {
-            rows.iter()
-                .any(|r| r.turn_id == h.turn_id && r.raw_text.contains(&h.quote))
+            rows.iter().any(|r| {
+                !muted.contains(&r.turn_id)
+                    && r.turn_id == h.turn_id
+                    && r.raw_text.contains(&h.quote)
+            })
         });
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {

@@ -25,6 +25,23 @@ pub type Lanes = Vec<(usize, Option<Socket>)>;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 pub const MUTED: &str = "Ja (muted)";
 pub const COMMAND: &str = "Ja → Minuta";
+pub fn muted_line(line: &str) -> bool {
+    let body = line
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .map_or(line, |(_, body)| body);
+    body.split_once(" · ")
+        .is_some_and(|(who, _)| matches!(who, MUTED | COMMAND))
+}
+pub fn meeting_speech(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(MUTED) && !text.contains(COMMAND) {
+        return text.into();
+    }
+    text.split_inclusive('\n')
+        .filter(|line| !muted_line(line))
+        .collect::<String>()
+        .into()
+}
 pub fn local(name: &str) -> bool {
     matches!(name, "Ja" | MUTED | COMMAND)
 }

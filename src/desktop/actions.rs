@@ -405,15 +405,25 @@ impl Desktop {
             .iter()
             .map(|r| r.turn_id)
             .eq(rows.iter().map(|r| r.turn_id));
-        let relabeled = ids && same_speech(&self.transcript, &lines);
-        let display_only = ids
+        let changed_mute = ids
+            && self
+                .lines
+                .iter()
+                .zip(&lines)
+                .any(|(old, new)| live::muted_line(old) != live::muted_line(new));
+        let relabeled = !changed_mute && ids && same_speech(&self.transcript, &lines);
+        let display_only = !changed_mute
+            && ids
             && self
                 .turns
                 .iter()
                 .zip(&rows)
                 .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
         let ms = self.ms();
-        if self.recording && !relabeled && !display_only {
+        let muted_only = lines.len() > same
+            && same == self.lines.len()
+            && lines[same..].iter().all(|l| live::muted_line(l));
+        if self.recording && !relabeled && !display_only && !muted_only && !changed_mute {
             self.session.latest_change_ms = ms;
             self.session.hint_block = None;
             for key in ["hint", "memory"] {
@@ -506,7 +516,7 @@ impl Desktop {
                     stamp == prior && mic == source && extension(original, words)
                 })
             });
-            if !compatible {
+            if !compatible || changed_mute {
                 self.session.revision += 1;
                 self.session.socket.invalidate();
                 self.session.held_hints.clear();
