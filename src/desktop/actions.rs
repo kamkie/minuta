@@ -24,6 +24,7 @@ pub(super) enum UiAction {
     Follow,
     Dismiss,
     Folder,
+    CopyMeetingPath,
     New,
     Open(String),
     Rename,
@@ -1231,6 +1232,11 @@ impl Desktop {
             }
             A::Dismiss => {}
             A::Folder => crate::show_files(&self.backend, self.id.clone())?,
+            A::CopyMeetingPath => {
+                let path = store::folder(&self.backend.root, &id)?;
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                self.ui.notice = Some(t("Meeting path copied"));
+            }
             A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);

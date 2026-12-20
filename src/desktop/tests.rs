@@ -531,6 +531,25 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn copy_meeting_path_uses_the_open_recording(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        let expected = entity.read(cx).backend.root.join(ID);
+        w.click("CopyMeetingPath", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected.display().to_string())
+        );
+        assert_eq!(
+            entity.read(cx).ui.notice,
+            Some(super::t("Meeting path copied"))
+        );
+        assert!(w.find("Folder").bounds().left() >= w.find("CopyMeetingPath").bounds().right());
+    });
+}
+
+#[gpui_kit::test]
 fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext) {
     use super::Tab;
     let f = Fixture::new(cx, true);
