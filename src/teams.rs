@@ -445,19 +445,65 @@ fn clock_suffix(line: &str) -> Option<&str> {
     timestamp(last).then_some(last)
 }
 
+// Teams may flatten a label and a timestamp into one unmarked text node.
+// A complete display label or login can start a turn after any gap. For a
+// less distinctive label, require continuity with the preceding panel clock.
+fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
+    let label = label.trim();
+    if label.contains(':') {
+        return false;
+    }
+    let mut parts = label.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let capital =
+        |part: &str| part.starts_with(char::is_uppercase) || !part.chars().any(char::is_lowercase);
+    if let Some(last) = parts.next_back() {
+        if capital(first)
+            && (capital(last) || last.ends_with(')'))
+            && parts.all(|part| capital(part) || part.chars().count() <= 3)
+        {
+            return true;
+        }
+        if label.contains(char::is_uppercase) {
+            return false;
+        }
+    } else if label.contains(['.', '@', '_']) || (capital(first) && first.chars().count() >= 3) {
+        return true;
+    }
+    let clock = |s: &str| -> Option<u32> {
+        let mut words = s.split_whitespace();
+        let (h, m) = words.next()?.split_once(':')?;
+        let mut h = h.parse::<u32>().ok()?;
+        if let Some(suffix) = words.next() {
+            h %= 12;
+            if suffix.eq_ignore_ascii_case("pm") {
+                h += 12;
+            }
+        }
+        Some(h * 60 + m.parse::<u32>().ok()?)
+    };
+    // A weak label alone cannot establish a jump across hours of panel time.
+    clock(previous)
+        .zip(clock(stamp))
+        .is_some_and(|(a, b)| (b + 1440 - a % 1440) % 1440 < 60)
+}
+
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
     let mut headers: Vec<(usize, usize, &str, &str)> = vec![];
     for (i, (line, author)) in lines.iter().enumerate() {
         if let Some(last) = clock_suffix(line) {
             let (name, time) = line.rsplit_once(last).unwrap();
             let stamp = line[line.len() - time.len() - last.len()..].trim();
-            if let Some(&(_, end, _, _)) = headers.last()
+            if let Some(&(_, end, _, previous)) = headers.last()
                 && !*author
                 && !name.trim().is_empty()
                 && !name.trim_end().ends_with([',', '•'])
                 && last.matches(':').count() == 1
                 && !headers.iter().any(|h| h.2 == name.trim())
                 && (end == i
+                    || !inline_header(name, previous, stamp)
                     || lines.get(i + 1).is_none_or(|(next, marked)| {
                         *marked
                             || clock_suffix(next)
@@ -562,6 +608,9 @@ mod tests {
             assert_eq!(rows[0].text, format!("{phrase} Ok."));
             assert_eq!(rows[1].name, "Thanh Do");
             assert_eq!(rows[2].name, "Kim Na");
+            let mid = parse(&lines(&["Jan", "12:01", "Update.", phrase, "Ok."]));
+            assert_eq!(mid.len(), 1, "{phrase}");
+            assert_eq!(mid[0].text, format!("Update. {phrase} Ok."));
         }
     }
 
@@ -580,6 +629,11 @@ mod tests {
         assert_eq!(entries[0].text, "Long update. More.");
         assert_eq!(entries[1].name, "Ania Nowak");
         assert_eq!(entries[1].text, "Tak.");
+        for name in ["ania", "anna nowak", "小林"] {
+            let label = format!("{name} 12:08");
+            let entries = parse(&lines(&["Jan", "12:01", "Update.", &label, "Hello"]));
+            assert_eq!(entries[1].name, name);
+        }
     }
 
     #[test]
