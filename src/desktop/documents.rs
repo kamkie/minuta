@@ -20,21 +20,37 @@ pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> V
     }
     let focus = words(focus);
     let recent = words(&text[text.ceil_char_boundary(text.len().saturating_sub(1400))..]);
+    // Use inverse frequency over candidate chunks. A ubiquitous token
+    // should contribute less than a match unique to one reference.
     let mut ranked = vec![];
+    let mut frequency = HashMap::<String, usize>::new();
     for (file, data) in files {
         for (i, line) in data.lines().enumerate() {
             for chunk in line.trim().chars().collect::<Vec<_>>().chunks(600) {
                 let part = chunk.iter().collect::<String>();
-                let tokens = words(&part);
-                let score = tokens.intersection(&focus).count() * 4
-                    + tokens.intersection(&recent).count() * 2;
-                if score > 0 {
-                    ranked.push((score, format!("{}:{} · {}", file, i + 1, part)))
+                let mut tokens = words(&part);
+                tokens.retain(|t| focus.contains(t) || recent.contains(t));
+                if !tokens.is_empty() {
+                    for t in &tokens {
+                        *frequency.entry(t.clone()).or_default() += 1;
+                    }
+                    ranked.push((tokens, format!("{}:{} · {}", file, i + 1, part)));
                 }
             }
         }
     }
-    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    ranked.sort_by_cached_key(|(tokens, _)| {
+        std::cmp::Reverse(
+            tokens
+                .iter()
+                .map(|t| {
+                    let weight =
+                        2 * usize::from(focus.contains(t)) + usize::from(recent.contains(t));
+                    weight * 1_000_000 / frequency[t]
+                })
+                .sum::<usize>(),
+        )
+    });
     ranked.into_iter().take(4).map(|r| r.1).collect()
 }
 
@@ -419,6 +435,12 @@ mod tests {
             .unwrap();
         archive.finish().unwrap();
         assert_eq!(parse_docx(&path).unwrap(), expected);
+    }
+    #[test]
+    fn rare_reference_matches_outrank_common_overlap() {
+        let text = format!("{}unique", "alpha beta gamma\n".repeat(12));
+        let result = excerpts(&[("a".into(), text)], "", "alpha beta gamma unique");
+        assert_eq!(result[0], "a:13 · unique");
     }
     #[test]
     fn only_relevant_excerpts_and_resized_jpegs() {
