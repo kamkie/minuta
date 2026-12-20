@@ -448,7 +448,7 @@ fn clock_suffix(line: &str) -> Option<&str> {
 // Teams may flatten a label and a timestamp into one unmarked text node.
 // A complete display label or login can start a turn after any gap. For a
 // less distinctive label, require continuity with the preceding panel clock.
-fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
+fn inline_header(label: &str, _previous: &str, _stamp: &str) -> bool {
     let label = label.trim();
     if label.contains(':') {
         return false;
@@ -467,28 +467,10 @@ fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
             return true;
         }
         return false;
-    } else if label.contains(['.', '@', '_']) || (capital(first) && first.chars().count() >= 3) {
-        return true;
     }
-    if !capital(first) {
-        return false;
-    }
-    let clock = |s: &str| -> Option<u32> {
-        let mut words = s.split_whitespace();
-        let (h, m) = words.next()?.split_once(':')?;
-        let mut h = h.parse::<u32>().ok()?;
-        if let Some(suffix) = words.next() {
-            h %= 12;
-            if suffix.eq_ignore_ascii_case("pm") {
-                h += 12;
-            }
-        }
-        Some(h * 60 + m.parse::<u32>().ok()?)
-    };
-    // A weak label alone cannot establish a jump across hours of panel time.
-    clock(previous)
-        .zip(clock(stamp))
-        .is_some_and(|(a, b)| (b + 1440 - a % 1440) % 1440 < 60)
+    label.contains(['.', '@', '_'])
+        && label.starts_with(char::is_alphanumeric)
+        && label.ends_with(char::is_alphanumeric)
 }
 
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
@@ -589,6 +571,11 @@ mod tests {
             "około 12:15",
             "we start after 12:30",
             "At 14:30",
+            "Around 3:30 PM",
+            "After 14:30",
+            "Około 14:30",
+            "Before 9:00",
+            "Jutro 14:30",
             "O 14:30",
             "Let's meet Friday 14:30",
             "Mam spotkanie z Anną 14:30",
