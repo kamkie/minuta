@@ -491,6 +491,12 @@ impl Desktop {
             self.session.memory_due = self.ms();
         }
     }
+    fn interim_due(&self, preview: &str) -> bool {
+        self.prefs.listen
+            && remote_preview(preview)
+            && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(7000)
+            && self.session.last_preview != preview
+    }
     fn hint_interval(&self, cx: &App) -> u64 {
         self.prefs.pace(
             self.get("hint_seconds", cx)
@@ -682,11 +688,7 @@ impl Desktop {
                     })
                     && !preview.lines().any(|l| l.starts_with("Ja · "))
             });
-            let interim = remote_preview(preview)
-                && self.prefs.listen
-                && !preview.is_empty()
-                && ms.saturating_sub(self.session.preview_ms) >= self.prefs.pace(7000)
-                && self.session.last_preview != preview;
+            let interim = self.interim_due(preview);
             let due = if mixed {
                 fresh_comment
                     || self.session.hint_requested
@@ -1130,11 +1132,7 @@ impl Desktop {
             .filter(|_| priority.is_empty() && !self.session.finishing);
         let interim = if commentary.is_none()
             && !self.session.finishing
-            && (self.session.hint_requested
-                || (self.prefs.listen
-                    && remote_preview(preview)
-                    && self.ms().saturating_sub(self.session.preview_ms) >= 7000
-                    && preview != self.session.last_preview))
+            && (self.session.hint_requested || self.interim_due(preview))
         {
             preview
                 .chars()
@@ -1812,6 +1810,27 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn fast_interim_caption_is_sent_once(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.listen = true;
+                v.prefs.cadence = "fast".into();
+                let preview = "Ada · Which build should we ship?";
+                v.meter = json!({"ms":4000,"preview":preview});
+                assert!(v.interim_due(preview));
+                assert_eq!(
+                    v.guidance(String::new(), false, cx).unwrap()["interim"],
+                    preview
+                );
+                assert!(!v.interim_due(preview));
+            })
+        })
     }
 
     #[gpui_kit::test]
