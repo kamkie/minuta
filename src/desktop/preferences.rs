@@ -606,7 +606,7 @@ impl Desktop {
                         .enumerate()
                         .filter(|(_, s)| norm(s).contains(&query))
                         .collect::<Vec<_>>();
-                    filtered.sort_by_cached_key(|(_, s)| norm(s));
+                    filtered.sort_by_cached_key(|(_, s)| (self.word_badge(s).is_none(), norm(s)));
                     d = d.child(self.small(format!("{} / {}", filtered.len(), words.len())));
                     if words.len() > 1000 && cfg.model.starts_with("gemini") {
                         d=d.child(self.small(t("Gemini transcription uses the first 1,000 terms added. The remaining terms stay in your vocabulary.")));
@@ -614,7 +614,19 @@ impl Desktop {
                     for (i, word) in filtered {
                         d = d.child(
                             row()
-                                .child(div().flex_1().child(word.clone()))
+                                .gap_1()
+                                .child(div().min_w_0().flex_1().child(word.clone()))
+                                .when_some(self.word_badge(word), |row, badge| {
+                                    row.child(
+                                        self.small(badge)
+                                            .id(("term-badge", i))
+                                            .test_support()
+                                            .text_color(c.primary)
+                                            .bg(c.secondary)
+                                            .px_1p5()
+                                            .rounded_md(),
+                                    )
+                                })
                                 .child(self.button(A::TermRemove(i), "×", cx)),
                         );
                     }

@@ -515,7 +515,7 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.recording = false;
             v.paused = false;
             v.captions("[00:02] Ja · Question answered".into(),cx);
-            let addressed=serde_json::json!({"addressed":[{"index":0,"turn_id":1,"quote":"Question answered"},{"index":1,"turn_id":1,"quote":"Question answered"}]});
+            let addressed=serde_json::json!({"addressed":[{"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":1,"quote":"Question answered"},{"resolution":"answered","reason":"Direct answer","intent":"approver","index":1,"turn_id":1,"quote":"Question answered"}]});
             let submitted=[(v.hints[1].hint_id,"Question A".into(),String::new()),(v.hints[2].hint_id,"Question B".into(),String::new())];
             v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.turns,0..1);
             v.hover=true;
@@ -574,11 +574,22 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
         assert_eq!(super::settings::pill_count(330., 7, false), 3);
         assert_eq!(super::settings::pill_count(540., 7, true), 5);
         assert!(w.find(("term-pill", 2usize)).bounds().right() <= strip.right());
-        assert!(w.find_all(("term-pill", 3usize)).is_empty());
+        let visible = (0..7usize)
+            .filter(|i| !w.find_all(("term-pill", *i)).is_empty())
+            .count();
+        let expected = format!("Vocabulary entries 0 · Added this session 0\nPending suggestions 7 · Hidden from the strip {}", 7 - visible);
+        assert_eq!(
+            w.find("strip/Panel(Language)").label(),
+            Some(expected.as_str())
+        );
         w.click("pill/Add(1)", cx);
         w.render_frame(cx);
         assert!(entity.read(cx).get("words", cx).contains("GPUI"));
         assert_eq!(entity.read(cx).vocabulary_count(cx).1, 1);
+        assert_eq!(
+            entity.read(cx).word_badge("GPUI"),
+            Some("Added this session")
+        );
         w.click("pill/Ignore(0)", cx);
         w.render_frame(cx);
         w.click("strip/Forget(0)", cx);
@@ -595,7 +606,7 @@ fn vocabulary_strip_adapts_adds_skips_and_undoes(cx: &mut TestAppContext) {
         let last = w.find(("term-pill", 6usize)).bounds();
         let more = w.find("strip/Panel(Language)").bounds();
         assert!(
-            last.right() <= more.left() && more.right() <= w.find("term-strip").bounds().right()
+            (last.right() <= more.left() || last.bottom() <= more.top()) && more.right() <= w.find("term-strip").bounds().right()
         );
         w.click("strip/Panel(Language)", cx);
         assert!(entity.read(cx).ui.visible(Page::Language));
@@ -612,8 +623,10 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
             ];
             v.learn(w, cx);
             assert_eq!(v.get("words", cx), "GPUI");
+            assert_eq!(v.word_badge("GPUI"), Some("Added automatically"));
             assert!(!v.get("languages", cx).contains("ru"));
             v.click(A::Forget(0), w, cx);
+            assert_eq!(v.word_badge("GPUI"), None);
             v.learn(w, cx);
             assert!(v.get("words", cx).is_empty());
             v.prefs.account = "personal".into();
@@ -1038,8 +1051,6 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
             ("Cover(0)", "Mark covered"),
             ("Later(0)", "Defer"),
             ("Bring(0)", "Get hint"),
-            ("topic-0/TurnEvidence(1)", "Transcript 00:01"),
-            ("topic-0/TurnEvidence(2)", "Transcript 00:02"),
             ("DeleteTopic(0)", "Remove topic"),
         ]{
             assert_eq!(w.find_all(id).len(),1);
@@ -1051,6 +1062,16 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
                     && bounds.left() >= bar.left() && bounds.right() <= bar.right(),
                 "{id} {bounds:?} in {bar:?}"
             );
+        }
+        for (id,label) in [
+            ("topic-0/proof-1/TurnEvidence(1)","Show in transcript 00:01"),
+            ("topic-0/fact-0/TurnEvidence(2)","Show in transcript 00:02"),
+        ] {
+            let button=w.find(id);
+            assert_eq!(button.label(),Some(label));
+            assert!(button.bounds().bottom()<=bar.top());
+            w.click(id,cx);
+            w.render_frame(cx);
         }
         w.click("Later(0)",cx);
         w.render_frame(cx);
@@ -1672,7 +1693,7 @@ fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppConte
             assert_eq!(v.session.initial_text, v.transcript);
             v.hints.push(sample_hint("Confirm the date"));
             v.session.addressed = super::assistant::addressed_hints(
-                &serde_json::json!({"addressed":[{"index":0,"turn_id":1,"quote":"ship"}]}),
+                &serde_json::json!({"addressed":[{"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":1,"quote":"ship"}]}),
                 &[(0, "Can we ship?".into(), String::new())],
                 &v.turns,
                 0..1,
@@ -2133,20 +2154,22 @@ fn commentary_recording_replay() {
                     && r.visible().split_whitespace().count() > 10
             })
             .unwrap();
-        highlights.push(serde_json::json!({"subject":format!("Subject {source}"),"kind":"observation","turn_id":r.turn_id,"text":r.visible(),"quote":r.raw_text.split_whitespace().next().unwrap()}));
+        highlights.push(serde_json::json!({"title":format!("Subject {source}"),"kind":"observation","turn_id":r.turn_id,"text":r.visible(),"quote":r.raw_text.split_whitespace().next().unwrap()}));
     }
-    let data = serde_json::json!({"phase":"discussion","changes":[],"highlights":highlights});
+    let data = serde_json::json!({"phase":"discussion","changes":highlights});
     super::assistant::merge_memory(
         &mut state,
         &text,
         &rows,
         &data.to_string(),
         0..rows.len(),
-        &[],
-        &[],
+        super::assistant::MemoryContext {
+            before: &[],
+            active: &[],
+            notes: Some(""),
+        },
     )
     .unwrap();
-    super::board::consolidate(&mut state, &rows, &text, "", false);
     assert_eq!(state.topics.len(), 2);
     let mut live = vec![];
     for i in 0..2 {

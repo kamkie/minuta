@@ -68,7 +68,7 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     0
 }
 
-fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
+pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
@@ -77,11 +77,10 @@ fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         .iter_mut()
         .find(|old| old.text == replaces || hint_key(&old.text) == hint_key(&h.text))
     {
-        if topic.fields.get("standalone") == Some(&Value::Bool(true))
-            && topic
-                .fields
-                .get("evidence")
-                .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
+        if topic
+            .fields
+            .get("evidence")
+            .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
         {
             if topic.title == old.text {
                 topic.title = h.text.clone();
@@ -96,14 +95,14 @@ fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     }
 }
 
-pub(super) fn consolidate(
+/// Import the flat notes in older saved meetings. Live updates go through conversation::merge.
+pub(super) fn import_notes(
     state: &mut MeetingTopics,
     rows: &[TranscriptTurn],
     transcript: &str,
     manual: &str,
-    legacy: bool,
 ) {
-    if state.highlights.is_empty() && !legacy {
+    if state.highlights.is_empty() {
         return;
     }
     let indexed = rows
@@ -142,10 +141,7 @@ pub(super) fn consolidate(
             .max();
         if let Some((_, n)) = best {
             let target = &mut state.topics[n];
-            if legacy || conversation::open(target) {
-                attach(target, h, evidence);
-                continue;
-            }
+            attach(target, h, evidence);
             continue;
         }
         let mut fields = serde_json::Map::new();
@@ -162,7 +158,7 @@ pub(super) fn consolidate(
             serial += 1;
         };
         fields.insert("id".into(), json!(id));
-        fields.insert("standalone".into(), json!(true));
+        fields.insert("standalone".into(), json!(true)); // compatibility for old flat notes only
         fields.insert("kind".into(), json!(h.kind));
         fields.insert("evidence".into(), evidence.clone());
         let mut topic = Topic {
@@ -225,7 +221,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn updates_share_one_lifecycle_and_retain_distinct_evidence() {
+    fn legacy_flat_notes_retain_distinct_evidence() {
         let (text, rows) = sample();
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[],"highlights":[
             {"kind":"observation","turn_id":2,"subject":"Search","text":"Add search filters","quote":"search filters"},
@@ -233,7 +229,7 @@ pub(super) mod tests {
             {"kind":"question","turn_id":3,"text":"Who owns the search filters?","quote":"Search filters"},
             {"kind":"action","turn_id":2,"text":"Text I already wrote","quote":"better"}
         ]})).unwrap();
-        consolidate(&mut state, &rows, &text, "• Text I already wrote", false);
+        import_notes(&mut state, &rows, &text, "• Text I already wrote");
         assert_eq!(state.topics.len(), 2);
         assert_eq!(state.topics[0].related.len(), 2);
         let id = state.topics[0].fields["id"].clone();
@@ -241,14 +237,7 @@ pub(super) mod tests {
         state
             .highlights
             .push(serde_json::from_value(update.clone()).unwrap());
-        consolidate(&mut state, &rows, &text, "", false);
+        import_notes(&mut state, &rows, &text, "");
         assert_eq!(state.topics[0].related[1].text, "Keep the last query");
-        state.topics[0].status = TopicStatus::Deferred;
-        state
-            .highlights
-            .push(serde_json::from_value(update).unwrap());
-        consolidate(&mut state, &rows, &text, "", false);
-        assert!(matches!(state.topics[0].status, TopicStatus::Deferred));
-        assert_eq!(state.topics.len(), 2);
     }
 }

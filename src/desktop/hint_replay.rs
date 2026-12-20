@@ -5,6 +5,18 @@ use crate::notes::{Account, Extra, ask};
 #[tokio::test]
 #[ignore = "uses the personal OpenAI and Gemini profiles with a saved transcript"]
 async fn saved_hint_comparison() {
+    replay(false).await;
+}
+
+#[tokio::test]
+#[ignore = "uses the personal OpenAI profile for a shared board and hint socket"]
+async fn saved_socket_replay() {
+    replay(true).await;
+}
+
+async fn replay(socket: bool) {
+    let scratch = tempfile::tempdir().unwrap();
+    let session = crate::notes::Session::default();
     let dir = PathBuf::from(std::env::var_os("MINUTA_HINT_REPLAY").unwrap());
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
     let rows: Vec<TranscriptTurn> = serde_json::from_str(&read("turns.json")).unwrap();
@@ -16,6 +28,10 @@ async fn saved_hint_comparison() {
     let mut runs = ["gemini-4-helium", "gpt-6.1-terra"]
         .map(|model| (model, store::MeetingTopics::default(), Vec::<Hint>::new()));
     let mut previous = 0;
+    let mut costs = 0.;
+    let mut input = 0;
+    let mut cached = 0;
+    let mut calls = 0;
     let mut last_ms = 0;
     for line in read("app.log").lines() {
         let log: Value = serde_json::from_str(line).unwrap();
@@ -54,6 +70,13 @@ async fn saved_hint_comparison() {
             let extra = Extra {
                 turns: turns(&text, &batch, 0),
                 first_new: first,
+                live: socket.then(|| {
+                    (
+                        session.clone(),
+                        scratch.path().to_owned(),
+                        turns(&text, &batch, count.saturating_sub(12).min(first)),
+                    )
+                }),
                 topics: board.topics.clone(),
                 effort: "none".into(),
                 ..Default::default()
@@ -79,14 +102,19 @@ async fn saved_hint_comparison() {
                 &batch,
                 &raw,
                 first..count,
-                &[],
-                &extra.topics,
+                MemoryContext {
+                    before: &extra.topics,
+                    active: &[],
+                    notes: Some(""),
+                },
             )
             .unwrap();
-            board::consolidate(&mut board, &batch, &text, "", false);
             previous = count;
         }
         for (model, state, live) in &mut runs {
+            if socket && *model != "gpt-6.1-terra" {
+                continue;
+            }
             state.topics.clone_from(&board.topics);
             for h in &mut *live {
                 h.remaining = h
@@ -122,6 +150,17 @@ async fn saved_hint_comparison() {
                 .unwrap_or_default();
             let extra = Extra {
                 topics: state.topics.clone(),
+                live: socket.then(|| {
+                    (
+                        session.clone(),
+                        scratch.path().to_owned(),
+                        turns(
+                            &text,
+                            &batch,
+                            history_start(&text, 6000).min(count.saturating_sub(12)),
+                        ),
+                    )
+                }),
                 effort: if model.starts_with("gpt") {
                     "none"
                 } else {
@@ -155,6 +194,14 @@ async fn saved_hint_comparison() {
             )
             .await
             .unwrap_or_else(|e| panic!("{}", e.message()));
+            calls += 1;
+            if let Some(usd) = reply.charge.usd {
+                costs += usd;
+            } else if socket {
+                panic!("missing hint charge");
+            }
+            input += reply.charge.input;
+            cached += reply.charge.cached;
             let raw = reply.text.unwrap();
             let items = hints::records(&raw);
             assert!(!items.is_empty(), "{raw}");
@@ -168,4 +215,17 @@ async fn saved_hint_comparison() {
         last_ms = ms;
     }
     assert!(previous > 0);
+    if socket {
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(scratch.path().join("app.log")).unwrap();
+        let hits = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["event"]["event"] == "fork_hit")
+            .count();
+        println!(
+            "HINTS {calls} calls, {hits} fork hits, {input} input, {cached} cached, {costs:.5} USD"
+        );
+        assert!(hits > 0 && input > 0);
+    }
 }

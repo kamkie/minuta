@@ -14,8 +14,6 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub priority: String,
     pub invited: bool,
-    pub checks_only: bool,
-    pub review_followup: bool,
     pub commentary: bool,
     pub requested: bool,
     pub skip_reply: bool,
@@ -107,6 +105,24 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
         })
 }
 
+// Both model paths must identify the same suggestion and supply a direct resolution.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Resolution {
+    Answered,
+    Completed,
+    Rejected,
+    Superseded,
+}
+
+pub(super) fn resolves(item: &Value, intent: &str) -> bool {
+    (intent.is_empty() || item["intent"] == intent)
+        && serde_json::from_value::<Resolution>(item["resolution"].clone()).is_ok()
+        && item["reason"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 480)
+}
+
 impl HintRun {
     pub fn dismiss(
         &self,
@@ -136,7 +152,8 @@ impl HintRun {
             let evidence = |row: &super::store::TranscriptTurn| {
                 row.turn_id == turn && row.visible().contains(quote)
             };
-            if !quote.trim().is_empty()
+            if resolves(item, &old.intent)
+                && !quote.trim().is_empty()
                 && quote.chars().count() <= 600
                 && sent.iter().rev().take(3).any(evidence)
                 && current.iter().any(evidence)
@@ -187,13 +204,8 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
-            if self.checks_only
-                || (!self.requested
-                    && h.kind != "reply"
-                    && h.kind != "revisit"
-                    && resolved(state, &h))
+            if (!self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h))
                 || ((self.skip_reply || self.commentary) && h.kind == "reply")
-                || (self.review_followup && !matches!(h.kind.as_str(), "ask" | "clarify"))
             {
                 continue;
             }
@@ -347,8 +359,6 @@ impl HintRun {
         let selected = self.ranked(&items, state, live, false);
         let outcome = if !selected.is_empty() || self.timing.first_visible_ms.is_some() {
             "shown"
-        } else if self.checks_only {
-            "checks_only"
         } else if items.iter().any(|v| v["kind"].is_string()) {
             "filtered"
         } else {
@@ -393,6 +403,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distinct_intents_and_meta_feedback_do_not_retire_a_hint() {
+        for (intent, id, other) in [
+            ("dictionary-counter-labels", 133, "feedback"),
+            ("transcript-correction-cost", 213, "cost-bar"),
+        ] {
+            let mut item = json!({"turn_id":id,"quote":"Exact quote","intent":other,"reason":"Related","resolution":"answered"});
+            assert!(!resolves(&item, intent));
+            item["intent"] = json!(intent);
+            item["resolution"] = json!("feedback");
+            assert!(!resolves(&item, intent));
+            item["resolution"] = json!("completed");
+            assert!(resolves(&item, intent));
+        }
+    }
+
+    #[test]
     fn dismiss_requires_current_evidence_and_respects_pins() {
         let old = hint_from(&json!({"kind":"ask","text":"Which date?"})).unwrap();
         let mut live = vec![old.clone()];
@@ -401,14 +427,16 @@ mod tests {
             prior: vec![(old.hint_id, old)],
             ..Default::default()
         };
-        let items = records(r#"{"dismiss":0,"turn_id":4,"quote":"Date, is irrelevant"}"#);
+        let items = records(
+            r#"{"resolution":"answered","reason":"Direct answer","intent":"approver","dismiss":0,"turn_id":4,"quote":"Date, is irrelevant"}"#,
+        );
         let rows = [super::super::store::TranscriptTurn::new(
             4,
             "The Date, is irrelevant.",
         )];
         for quote in ["", " ", "date is irrelevant", "Date is irrelevant", "Datum"] {
             run.dismiss(
-                &[json!({"dismiss":0,"turn_id":4,"quote":quote})],
+                &[json!({"resolution":"answered","reason":"Direct answer","intent":"approver","dismiss":0,"turn_id":4,"quote":quote})],
                 &rows,
                 &rows,
                 &mut state,

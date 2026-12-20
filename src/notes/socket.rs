@@ -166,6 +166,72 @@ impl Session {
     }
 }
 
+// Forks inherit the board, never the preceding hint. Keep the full snapshot
+// for a missing-parent retry and only elide data known to that board.
+fn compact_hint(data: &mut Value, prev: &Value) {
+    let Some(g) = data["guidance"].as_object_mut() else {
+        return;
+    };
+    if let Some(minuta) = g.get_mut("minuta").and_then(Value::as_object_mut) {
+        minuta.remove("elapsed_ms");
+        if let Some(models) = minuta.get_mut("models").and_then(Value::as_array_mut) {
+            for model in models {
+                if let Some(m) = model.as_object_mut() {
+                    m.remove("last_ms");
+                }
+            }
+        }
+        minuta.retain(|key, value| prev["guidance"]["minuta"].get(key) != Some(value));
+    }
+    if let Some(items) = g.get_mut("current").and_then(Value::as_array_mut) {
+        for h in items {
+            if let Some(h) = h.as_object_mut() {
+                h.remove("remaining_s");
+                h.remove("ttl_s");
+                h.remove("why");
+            }
+        }
+    }
+    if let Some(items) = g.get_mut("resolved").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(h) = item.as_object_mut() {
+                h.remove("exact");
+                if h.get("intent")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    h.remove("text");
+                }
+            }
+        }
+    }
+    if let (Some(active), Some(current)) = (
+        prev["active_hints"].as_array(),
+        g.get("current").and_then(Value::as_array),
+    ) && active.len() == current.len()
+        && active.iter().zip(current).all(|(a, b)| {
+            a["index"] == b["index"] && a["text"] == b["text"] && a["intent"] == b["intent"]
+        })
+    {
+        g.remove("current");
+    }
+    g.retain(|_, v| {
+        !(v.is_null() || v == false || v == "" || v.as_object().is_some_and(|o| o.is_empty()))
+    });
+    if let Some(history) = data["recent_hints"].as_array_mut() {
+        let older = history.len().saturating_sub(2);
+        for entry in &mut history[..older] {
+            if let Some((_, key)) = entry
+                .as_str()
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.rsplit_once(" ["))
+            {
+                *entry = json!(format!("[{key}]"));
+            }
+        }
+    }
+}
+
 struct Parent {
     id: String,
     model: String,
@@ -230,22 +296,52 @@ impl Request {
         let parent = parent.filter(|p| self.body["model"] == p.model);
         // A board continuation already has the complete task in its history.
         // A seed, retry, or change in wording needs the full developer message.
-        let task = if self.lane == "board" && parent.is_some_and(|p| p.task == self.task) {
-            "Continue the same meeting board task with this update. Return the next JSON delta."
-        } else {
-            &self.task
+        let task = match parent {
+            Some(p) if self.lane == "board" && p.task == self.task => {
+                "Continue the same meeting board task with this update. Return the next JSON delta."
+                    .to_owned()
+            }
+            // The developer protocol persists across all continuations of a board seed.
+            None if self.lane == "board" => format!(
+                "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{}",
+                super::HINT_PROTOCOL,
+                self.task
+            ),
+            Some(p) if self.lane == "hints" => {
+                let task = self.task.replacen(super::HINT_PROTOCOL,
+                    "HINT request. Apply the HINT protocol. Use active_hints as current if unchanged. Latest guidance replaces prior flags.",1);
+                if p.task.contains(super::RESOLUTION_RULES) {
+                    task.replacen(super::RESOLUTION_RULES, "", 1)
+                } else {
+                    task
+                }
+            }
+            _ => self.task.clone(),
         };
         self.body["input"][0]["content"][0]["text"] = json!(task);
         let mut data = self.snapshot.clone();
         if let Some(parent) = parent {
             let prev = &parent.snapshot;
             let old = prev["transcript"].as_array().unwrap();
-            data["transcript"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|t| !old.contains(t));
+            // The local recovery snapshot may predate the most recent checkpoint.
+            // A hint inherits only this chain. Keep changed and newly appended turns.
+            let floor = if self.lane == "hints" {
+                old.iter().filter_map(|t| t["index"].as_u64()).min()
+            } else {
+                None
+            };
+            data["transcript"].as_array_mut().unwrap().retain(|t| {
+                t["index"]
+                    .as_u64()
+                    .zip(floor)
+                    .is_none_or(|(index, start)| index >= start)
+                    && !old.contains(t)
+            });
+            if self.lane == "hints" {
+                compact_hint(&mut data, prev);
+            }
             // The parent already contains earlier topics. Send just local changes,
-            // including assigned IDs, review outcomes and manual removals.
+            // including assigned IDs and manual removals.
             if let Some(old) = prev["topics"].as_array()
                 && let Some(topics) = data["topics"].as_array_mut()
             {
@@ -648,7 +744,7 @@ mod tests {
             let frame = read_frame(&mut ws, lane, (lane != "board").then_some("id-board")).await;
             let task = frame["input"][0]["content"][0]["text"].as_str().unwrap();
             assert!(task.contains(&custom) && task.contains("requirements"));
-            assert_eq!(task.contains("Omit highlights"), lane == "board");
+            assert_eq!(task.contains("Omit independent facts"), lane == "board");
             assert_eq!(task.contains("qa_history"), lane == "ask");
             assert_eq!(task.contains("short follow-up"), lane == "hints");
             for value in [
@@ -666,6 +762,82 @@ mod tests {
             }
             done(&mut ws, lane, &mut rx).await;
         }
+    }
+
+    #[test]
+    fn hint_fork_inherits_protocol_and_preserves_corrections_and_retry() {
+        use crate::notes::{Extra, request_body};
+        let active = json!({"index":0,"text":"Any changes?","intent":"changes"});
+        let make = |lane, mode, extra: &Extra, turns: &[Value]| {
+            let body = request_body("gpt-6.1-terra", mode, "custom", "", "", "", extra).unwrap();
+            Request::new(lane, &body, turns, mpsc::unbounded_channel().0)
+        };
+        let old = json!({"turn_id":40,"index":39,"text":"A"});
+        let board = make(
+            "board",
+            "memory",
+            &Extra {
+                active_hints: vec![active.clone()],
+                guidance: json!({"minuta":{"microphone_active":true}}),
+                ..Default::default()
+            },
+            std::slice::from_ref(&old),
+        );
+        let mut parent = Parent {
+            id: "checkpoint".into(),
+            model: "gpt-6.1-terra".into(),
+            task: board.task,
+            checkpoint: false,
+            snapshot: board.snapshot,
+        };
+        let corrected = json!({"turn_id":41,"index":40,"text":"B","display_text":"C"});
+        parent.snapshot["transcript"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"turn_id":41,"index":40,"text":"B"}));
+        let mut hint = make(
+            "hints",
+            "hint",
+            &Extra {
+                guidance: json!({"current":[active],"minuta":{"microphone_active":true,"elapsed_ms":5000,"models":[{"model":"test","last_ms":400}]},"resolved":[{"text":"long hint","intent":"owner","quote":"Ada"}],"interim":"draft"}),
+                recent_hints: vec!["Long hint [owner]".into(), "B".into(), "C".into()],
+                ..Default::default()
+            },
+            &[
+                json!({"turn_id":1,"index":0,"text":"pre-checkpoint"}),
+                old,
+                corrected.clone(),
+            ],
+        );
+        let decode = |frame: Message| {
+            let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            let data: Value =
+                serde_json::from_str(frame["input"][1]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            (
+                frame["input"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                data,
+            )
+        };
+        let (task, data) = decode(hint.frame(Some(&parent)));
+        assert!(
+            task.contains("HINT request")
+                && task.contains("custom")
+                && !task.contains(super::super::HINT_PROTOCOL)
+        );
+        assert_eq!(data["transcript"], json!([corrected]));
+        assert_eq!(data["recent_hints"], json!(["[owner]", "B", "C"]));
+        assert_eq!(
+            data["guidance"],
+            json!({"minuta":{"models":[{"model":"test"}]},"resolved":[{"intent":"owner","quote":"Ada"}],"interim":"draft"})
+        );
+        let (seed, full) = decode(hint.frame(None));
+        assert!(seed.contains(super::super::HINT_PROTOCOL));
+        assert_eq!(full, hint.snapshot);
+        assert_eq!(full["transcript"][0]["index"], 0);
     }
 
     #[tokio::test]

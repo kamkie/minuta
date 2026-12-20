@@ -149,6 +149,16 @@ pub(super) fn t(key: &str) -> &str {
         "Very high" => "Bardzo wysoki",
         "Maximum" => "Maksymalny",
         "Topics" => "Tematy",
+        "Topics & transcript corrections" => "Tematy i korekty transkrypcji",
+        "Words" => "Słowa",
+        "New" => "Nowe",
+        "Pending" => "Oczekujące",
+        "Hidden" => "Ukryte",
+        "Vocabulary entries" => "Słowa w słowniku",
+        "Added this session" => "Dodano w tej sesji",
+        "Pending suggestions" => "Oczekujące propozycje",
+        "Hidden from the strip" => "Niewidoczne na pasku",
+        "Added automatically" => "Dodano automatycznie",
         "Conversation analysis" => "Analiza rozmowy",
         "Meeting goal" => "Cel spotkania",
         "Follow the conversation" => "Na podstawie rozmowy",
@@ -491,7 +501,7 @@ pub(super) fn t(key: &str) -> &str {
         " (including cached " => " (w tym z pamięci ",
         ") · output " => ") · wyjścia ",
         " (including reasoning " => " (w tym rozumowanie ",
-        "Including repair · gpt-transcribe · " => "W tym korekta · gpt-transcribe · ",
+        "Including audio repair · gpt-transcribe · " => "W tym naprawa audio · gpt-transcribe · ",
         " · phrases sent " => " · wysłane frazy ",
         " · empty results " => " · puste wyniki ",
         " · recovered from preview " => " · zachowane z podglądu ",
@@ -613,5 +623,22 @@ pub(super) fn t(key: &str) -> &str {
             "O co chcesz zapytać? Możesz też wkleić zrzut ekranu."
         }
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::t;
+    #[test]
+    fn topic_tabs_keep_their_short_label() {
+        for (language, tab, added) in [
+            ("en", "Topics", "Added automatically"),
+            ("pl", "Tematy", "Dodano automatycznie"),
+        ] {
+            crate::i18n::set_ui_language(language);
+            assert_eq!(t("Topics"), tab);
+            assert_ne!(t("Topics & transcript corrections"), tab);
+            assert_eq!(t("Added automatically"), added);
+        }
     }
 }

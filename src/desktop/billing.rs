@@ -39,6 +39,18 @@ fn task_price(task: &Value) -> String {
     }
 }
 
+fn task_label(mode: &str) -> &str {
+    t(match mode {
+        "memory" => "Topics & transcript corrections",
+        "hint" => "Hints",
+        "summary" => "Live notes",
+        "final" | "digest" => "Final note",
+        "ask" => "Live questions",
+        "followup" => "Post-meeting questions",
+        _ => "Other LLM",
+    })
+}
+
 fn tokens(task: &Value) -> String {
     let mut line = format!(
         "{}{}{}{}{}{}",
@@ -95,7 +107,7 @@ fn audio_lines(data: &Value) -> Vec<String> {
             .unwrap_or(ms as f64 / 60000. * crate::catalog::ORIGINAL_REPAIR);
         lines.push(format!(
             "{}{:.2} s · {usd:.5} USD",
-            t("Including repair · gpt-transcribe · "),
+            t("Including audio repair · gpt-transcribe · "),
             ms as f64 / 1000.
         ));
     }
@@ -160,15 +172,7 @@ impl Desktop {
                 d = d.child(self.small(t("No model responses.")));
             }
             for task in data["tasks"].as_array().into_iter().flatten() {
-                let label = t(match task["mode"].as_str().unwrap_or_default() {
-                    "memory" => "Topics",
-                    "hint" => "Hints",
-                    "summary" => "Live notes",
-                    "final" | "digest" => "Final note",
-                    "ask" => "Live questions",
-                    "followup" => "Post-meeting questions",
-                    _ => "Other LLM",
-                });
+                let label = task_label(task["mode"].as_str().unwrap_or_default());
                 d = d
                     .child(
                         row()
@@ -361,6 +365,27 @@ mod tests {
         assert!(rows.contains(&("Other LLM", "0.1500 USD".into())));
         assert!(rows.contains(&("Final note", "unpriced".into())));
         assert!(rows.contains(&("Partial live rate", "—".into())));
+    }
+
+    #[test]
+    fn analysis_and_audio_repair_are_labeled_separately() {
+        for (locale, memory, repair) in [
+            (
+                "en",
+                "Topics & transcript corrections",
+                "Including audio repair",
+            ),
+            ("pl", "Tematy i korekty transkrypcji", "W tym naprawa audio"),
+        ] {
+            crate::i18n::set_ui_language(locale);
+            assert_eq!(super::task_label("memory"), memory);
+            let lines =
+                super::audio_lines(&serde_json::json!({"repair_ms":16000,"repair_usd":0.0012}));
+            assert_eq!(
+                lines,
+                [format!("{repair} · gpt-transcribe · 16.00 s · 0.00120 USD")]
+            );
+        }
     }
 
     #[test]

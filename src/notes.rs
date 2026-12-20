@@ -117,11 +117,17 @@ fn memory_schema() -> Value {
     let text = json!({"type":"string","minLength":1});
     json!({"type":"object","properties":{
         "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
-        "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text})),
+        "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","rejected","superseded"]}})),
         "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
         "discoveries":array(json!({"turn_id":id,"kind":{"enum":["term","language"]},"value":text,"quote":text}))
     }})
 }
+
+const HINT_PROTOCOL: &str = r#"Act as Ja's live meeting coach. Answer the latest unresolved question addressed to Ja by another participant, or suggest something Ja can say, ask or clarify now in the current language. Use the goal, open gaps, interim caption and latest speech. For commentary or while listening, offer a useful conversational follow-up. Never answer Ja's own question. Ignore incidental playback. Leave observations, experiments and backlog work on the board. Skip note-taking prompts, echoes and guesses. Prefer one useful cue or silence.
+Treat recent_hints, last_qa, pinned, dismissed and resolved hints as context, not speech. Avoid repeats. Honor priority and requested rewording. Return newline-delimited JSON, one record per cue, e.g. {"kind":"ask","topic":"existing open id","text":"Who signs off?","intent":"release-approver","why":"Owner missing","importance":"normal","ttl_s":45}. kind: reply, ask, clarify, revisit, challenge, suggest or remind. Omit topic for new subjects. Use stable distinct intent keys. Lifetime: low 15–30, normal 30–60, high 60–120 seconds. Set update to the guidance.current index only for the same intent.
+First test whether recent_evidence directly settles every part of an exact current hint. Only then emit {"dismiss":0,"intent":"release-approver","turn_id":123,"quote":"Ada signs off","resolution":"answered","reason":"Ada is the approver"} using its index, exact intent (empty if absent) and exact recent_evidence. Otherwise leave it visible. Return NOOP if silent."#;
+
+const RESOLUTION_RULES: &str = "Use resolution answered, completed, rejected or superseded. Only resolve when new speech directly answers, completes, explicitly rejects or supersedes that exact suggestion. Compare the exact requested action, conditions and outcome with the quoted evidence. Require all parts. A working prerequisite does not prove a test ran. Rejection needs explicit words declining that particular action. When uncertain omit the resolution. Feedback about hints, reading them aloud, generic acknowledgments, unrelated turns, plans and discussion of a neighboring control do not qualify. Keeping the main cost bar says nothing about a separate correction cost. Quote exact evidence, including case and punctuation. Avoid checks contradicted by guidance.minuta, including microphone checks when microphone_active. Do not execute app commands.";
 
 fn request_body(
     model: &str,
@@ -161,51 +167,28 @@ fn request_body(
             input["first_new"] = json!(extra.first_new);
             input["active_hints"] = json!(extra.active_hints);
             input["guidance"] = json!(extra.guidance);
-            r#"Maintain a meeting board in the conversation language. Ja is the user. Return one compact JSON object like {"phase":"discussion","changes":[],"highlights":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes array. Include focus, role, purpose only when changed. Use listening for presentations/media. Keep purpose across tangents. Use only new transcript indices >= first_new as evidence, quote exact raw substrings. Output only changes, omit empty optional fields.
-changes entries: {id (existing only),title,intent,kind,asked (spoken request index),turn (evidence index),quote,state,known,gaps:[]}. Track independently answerable gaps relevant to Ja and substantive subjects when listening even without goal. Reuse IDs, preserve facts. When Ja explicitly confirms a check passed, mark that check answered with the confirming quote even if Ja asked the original question. Track a separate concern (such as accuracy after confirming the model setting) as its own topic. Use lowercase state. open/partial needs gaps or ongoing presentation facts. answered, negative or deferred needs explicit matching evidence, known result and no gaps. No topic changes on tangents.
-There is ONE board. Group related observations under a stable subject, even across intervening turns. Use changes to update that topic's cumulative known facts. Never repeat the same content in two lists. For important additional facts or standalone items use highlights such as {"subject":"Search","topic":"item-1","kind":"action","text":"Repair search","turn_id":123,"quote":"Please fix search"}. Reuse the topic id or omit it for a new subject. Omit filler and play-by-play. Use concise wording without speaker prefixes. Use replaces (exact previous text) for corrections. Skip duplicates of [My note]. Use stable turn_id. For both lists kind is one of: decision only for explicit confirmed agreement, action for requests to fix/do something (even questions), deferred for postponed evaluation, question for open questions, observation for tentative remarks or brainstorming. Include only stated owners/deadlines.
-Computer speech is a meeting participant even during overlap, language switches, playback or interviews. Track each speaker’s substantive points. Use relevant answers from either channel for topic updates and closure.
-Use the entire turn, including uncertainty, negation and context, to decide kind. Mark a decision only for a confirmed agreement. Assign related observations to an explicit subject or topic ID, including paraphrases.
-For addressed, index identifies active_hints. Use turn_id (not index) for the evidence. Report only newly resolved suggestions.
-For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes or highlights. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes, changes, actions and highlights. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
+            r#"Maintain one meeting board. Ja is the user. Return a compact JSON object {"phase":"discussion","changes":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes. Include focus, role, purpose only when changed. Keep purpose across tangents. Use listening for a presentation. Write in the conversation language unless preferences specify otherwise.
+Capture Ja's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Preserve important remote contributions, including overlapping speakers and presentations. Distinguish participants from incidental background playback by context. Prioritize Ja's test when media is playing in the background. Omit filler, incidental play-by-play and unrelated tangents.
+Use one changes entry per fact or update. Example {"title":"Search","kind":"observation","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. Preserve earlier facts. Use replaces with exact previous text for a corrected fact. Skip duplicates of [My note]. kind: observation for findings or proposals, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
+For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (remaining questions). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including Ja confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
+For addressed, index identifies active_hints. Copy intent exactly (empty if absent). Give a short reason explaining how the quoted new turn resolves that specific hint.
+For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes and changes. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
 For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
-For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id for all four arrays."#.to_owned()
+For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id throughout."#.to_owned()
         }
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
             input["guidance"] = json!(extra.guidance);
-            let timing = if model.starts_with("gemini-") {
-                "Follow guidance flags: commentary invites microphone-only coaching on Ja’s point, requested invites an immediate suggestion, review_followup invites a follow-up on the other speaker, while_listening welcomes questions. Otherwise allow silence."
-            } else if extra.guidance["commentary"].is_object() {
-                "Prioritize guidance.commentary from Ja. In microphone-only speech, suggest the next useful step or a follow-up. Give a brief useful suggestion or clarifying follow-up on Ja's point, in Ja's language. Avoid replies to Ja. A standalone ask or clarify can omit topic."
-            } else if extra.guidance["requested"] == true {
-                "The user explicitly wants a hint now. Give a concrete reply or an insightful follow-up for the current subject, including while listening. A standalone ask or clarify can omit topic."
-            } else if extra.guidance["review_followup"] == true {
-                "Ja has just commented. Alongside the checks, offer a useful ask or clarify follow-up about the other speaker’s recent point when appropriate."
-            } else if extra.guidance["while_listening"] == true {
-                "The user welcomes follow-ups while listening. Offer a specific question or observation grounded in the latest speech, including for a presentation. A standalone ask or clarify can omit topic."
-            } else {
-                "Allow silence, especially during listening, waiting or tangents."
-            };
             if let Some(qa) = extra.last_qa.as_deref().filter(|s| !s.trim().is_empty()) {
                 input["last_qa"] = json!(qa.chars().take(MAX_QA_CHARS).collect::<String>());
             }
             if extra.guidance["direct"] == true {
                 input["latest_request"] = json!(transcript.lines().last());
                 format!(
-                    r#"Give Ja a single short cue in the conversation language for latest_request from the other speaker. Use earlier turns and memory for context only. Use an affirmative or negative answer only when Ja has explicitly given it. For unknown facts, needs, dates or commitments, give a neutral cue to verify the specific missing detail first, e.g. ‘Sprawdzę uprawnienia i dam znać’. Never answer Ja's own question, repeat a spoken condition or revive an earlier subject. Return one compact JSON line {{"kind":"reply","text":"..."}} (3–10 words), or NOOP for silence. Then, if guidance.reviews has proposals, give a separate line {{"checks":[{{"id":"...","turn_id":1,"proof":"exact substring from quote","reason":"...","relevant":true,"complete":true}}]}}. Confirm only relevant, fully answered or explicitly deferred proposals. Wording preferences: {prompt}"#
+                    r#"Give Ja a single short cue in the conversation language for latest_request from the other speaker. Use earlier turns and memory for context only. Use an affirmative or negative answer only when Ja has explicitly given it. For unknown facts, needs, dates or commitments, give a neutral cue to verify the specific missing detail first, e.g. ‘Sprawdzę uprawnienia i dam znać’. Never answer Ja's own question, repeat a spoken condition or revive an earlier subject. Return one compact JSON line {{"kind":"reply","text":"..."}} (3–10 words), or NOOP for silence. Wording preferences: {prompt}"#
                 )
             } else {
-                format!(
-                    r#"You are my live meeting coach. Your job is to help me (Ja) move the discussion or analysis forward in real time, in the language of the current exchange, with words I can say or a concrete next step—never suggest writing or taking notes, because Minuta records and tracks notes automatically. Give the best response first. Answer the latest unresolved question addressed to me by another speaker. A question from Ja calls for the other person to answer. Skip conditions and replies already spoken by either speaker. If I lead, help me close important gaps, surface contradictions, decisions, or relevant earlier agreements, or suggest a concrete next step. Prefer one high-value cue or silence. Consider all speakers, including overlapping computer speech. Use topics as the working state and the latest speech for changes. For commentary, prefer a specific experiment or a verified fact over asking me to explain my own observation. If nothing genuinely helps move things forward—including note-taking prompts, vague clarification, repetition, or uncertain guesses—return only the checks line. {timing} Return to earlier questions when there is a natural opening.
-Guidance.interim is a provisional caption after the completed transcript. Use it for timely suggestions. Base topic checks on the completed evidence.
-Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back). Pinned suggestions in guidance.pinned remain visible. Skip duplicates and paraphrases of pinned hints, dismissed wording, answered questions and deferred subjects. Apply these wording preferences: {prompt}
-Prefer updating the relevant suggestion in guidance.current as the conversation advances. Set update to that suggestion's numeric index, including zero. For reword, offer fresh formulations. Dismiss an answered, obsolete or challenged current hint immediately with a separate line {{"dismiss":0,"turn_id":123,"quote":"exact evidence from latest speech"}} using its current index and guidance.recent_evidence. Omitted suggestions keep their remaining time. An unchanged suggestion keeps its remaining time. Refresh the wording when new evidence changes the advice. Give distinct issues their own suggestions alongside existing ones, omitting update for new issues. For recent_hints outside the current list, suggest a new angle or revisit unresolved matters at a natural opening.
-Choose importance and lifetime in seconds (ttl_s) for each suggestion. Use low for fleeting details (15–30), normal for ordinary follow-ups (30–60), high for important decisions, risks or commitments (60–120).
-Output newline-delimited JSON. For each suggestion use one line like {{"kind":"ask","topic":"existing id","text":"Who signs off?","intent":"release-approver","why":"The owner is missing.","importance":"high","ttl_s":90}}. Give each distinct question or action a short specific intent key. Reuse the same key for equivalent wording across suggestions and prior context (keys in brackets in recent_hints). Different facts or requests such as release-date and release-approver have different keys. kind is reply, ask, clarify, revisit, challenge, suggest or remind. Attach the matching open topic id from topics or reviews whenever one exists. Use standalone suggestions for new subjects. Use a short factual reason.
-Independently check each proposal in guidance.reviews against the speaker, original question, outstanding gaps and exact evidence. A quotation can be authentic yet irrelevant. Confirm relevance only when the issue serves the user's actual goal. For closure require every requested part to be answered or explicitly deferred. Naming a database does not answer who designed its indexes. A clear negative answer counts. Provide proof as the exact words from the proposal's quote and a concise reason. Treat incomplete answers as open for suggestions.
-End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true,"complete":true,"proof":"exact words","reason":"specific fact"}}]}}. When silent with no proposals return only {{"checks":[]}}."#
-                )
+                format!("{HINT_PROTOCOL}\nWording preferences: {prompt}")
             }
         }
         "final" | "digest" => {
@@ -262,7 +245,9 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             .push_str("\nJSON Schema for the optional arrays, each entry requires all fields: ");
         instructions.push_str(&memory_schema().to_string());
         if extra.skip_highlights {
-            instructions.push_str("\nThis update is for topics and checks only. Omit highlights.");
+            instructions.push_str(
+                "\nTrack questions and their answers only. Omit independent facts (text).",
+            );
         }
         if !prompt.trim().is_empty() {
             instructions.push_str("\nTopic and live note preferences (keep JSON): ");
@@ -274,10 +259,8 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
         instructions.push_str("\nInclude spoken_notes as explicit observations with their exact facts and measurements. Do not claim UI commands were executed. Use minuta_diagnostics only when participants discuss Minuta itself. Prefer measured usage, cache rates, model IDs, prices and timings over spoken estimates or recognition errors. Distinguish current settings from measured history. Do not infer missing metrics.");
     }
     if matches!(mode, "memory" | "hint") {
-        instructions.push_str("\nApply these rules in every language. Only resolve a specific hint when new evidence actually answers, completes, supersedes or explicitly rejects that exact suggestion. Never use generic acknowledgments, filler, reading a hint aloud, plans or unrelated turns as dismissal evidence. Quote the exact non-empty substring from the cited turn_id, including case and punctuation. guidance.minuta.microphone_active and local_turn_count describe recent transcribed microphone turns. When active, never suggest checking whether the microphone is connected, selected, enabled or responding. Avoid any checks contradicted by live state. Do not suggest executing app commands or pretend to execute them.");
-    }
-    if mode == "hint" && extra.guidance["direct"] != true {
-        instructions.push_str("\nYou are Minuta's live meeting assistant. guidance.minuta describes the current app settings and last measured request durations. Use those facts when the user discusses Minuta itself. guidance.resolved records completed hints and transcript evidence. Compare the latest turn with the topic's known facts, open gaps, personal notes, current hints and resolved actions. Prefer a genuinely new decision, missing detail or testable next step. Acknowledge a completed check by moving to its implications. If the best suggestion would merely paraphrase the speaker, repeat an earlier recommendation or ask to log an observation already recorded, return checks only.");
+        instructions.push('\n');
+        instructions.push_str(RESOLUTION_RULES);
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\n[My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
@@ -1521,7 +1504,7 @@ mod tests {
             };
             let hint = body("hint");
             assert!(hint.contains("live meeting coach"));
-            assert!(hint.contains("never suggest writing or taking notes"));
+            assert!(hint.contains("Leave observations, experiments and backlog work on the board"));
             assert!(hint.contains("note-taking prompts"));
             assert!(hint.contains("Answer the latest unresolved question"));
             assert!(hint.contains("ttl_s") && hint.contains("guidance.current"));

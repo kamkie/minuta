@@ -310,9 +310,20 @@ impl Desktop {
         let suggestions = self.pending_terms(cx);
         let undo = self.session.learned.first();
         let (total, added) = self.vocabulary_count(cx);
-        let counter = format!("{total} (+{added})");
-        let reserve = (counter.len() as f32 * 7. + 24. - 56.).max(0.);
-        let count = super::settings::pill_count(width - reserve, suggestions.len(), undo.is_some());
+        let pending = suggestions.len();
+        let label = |hidden| {
+            format!(
+                "{} {total} · {} {added} · {} {pending} · {} {hidden} ›",
+                t("Words"),
+                t("New"),
+                t("Pending"),
+                t("Hidden")
+            )
+        };
+        let reserve = label(pending).chars().count() as f32 * 6.6 + 16.;
+        let count = super::settings::pill_count(width, pending, undo.is_some());
+        // Keep the suggestion capacity when the labeled counter needs its own row.
+        let stacked = width < reserve + count as f32 * 87. + if undo.is_some() { 30. } else { 0. };
         let mut strip = row()
             .id("term-strip")
             .test_support()
@@ -393,33 +404,28 @@ impl Desktop {
                 .child("↶"),
             );
         }
-        let n = suggestions.len() - count;
-        let overflow = if n > 0 {
-            format!(" · +{n}")
+        let hidden = pending - count;
+        let help = format!(
+            "{} {total} · {} {added}\n{} {pending} · {} {hidden}",
+            t("Vocabulary entries"),
+            t("Added this session"),
+            t("Pending suggestions"),
+            t("Hidden from the strip")
+        );
+        let counter = self
+            .control_in("strip/", A::Panel(Page::Language), help, false, true, cx)
+            .label(label(hidden))
+            .px_0p5()
+            .text_xs()
+            .text_color(c.muted_foreground);
+        if stacked {
+            column()
+                .flex_shrink_0()
+                .child(strip)
+                .child(row().justify_end().child(counter))
         } else {
-            String::new()
-        };
-        let label = if suggestions.is_empty() && width > 220. {
-            format!("{} {counter} ›", t("Vocabulary"))
-        } else {
-            format!("{counter}{overflow} ›")
-        };
-        div().flex_shrink_0().child(
-            strip.child(
-                self.control_in(
-                    "strip/",
-                    A::Panel(Page::Language),
-                    format!("{} {counter}{overflow}", t("Vocabulary")),
-                    false,
-                    true,
-                    cx,
-                )
-                .label(label)
-                .px_0p5()
-                .text_xs()
-                .text_color(c.muted_foreground),
-            ),
-        )
+            div().flex_shrink_0().child(strip.child(counter))
+        }
     }
     fn turns(&self, live: bool, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
