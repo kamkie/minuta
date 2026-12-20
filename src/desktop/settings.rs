@@ -241,6 +241,8 @@ impl Desktop {
                 };
                 let group = if *id == selected {
                     0
+                } else if *kind == "speech" && model_order(id).0 {
+                    100
                 } else if quick {
                     1
                 } else {
@@ -612,6 +614,12 @@ impl Desktop {
                 .map(str::to_owned);
 
                 if let Some(id) = id {
+                    if self.recording
+                        && matches!(self.ui.picker.as_str(), "hint_model" | "memory_model")
+                        && self.get(&self.ui.picker, cx) != id
+                    {
+                        self.switch_analysis_model(self.ui.picker == "hint_model");
+                    }
                     self.set(if browse { "speech" } else { &self.ui.picker }, &id, w, cx);
                     self.ui.picker.clear();
                     self.suggest_models(w, cx);
@@ -621,9 +629,24 @@ impl Desktop {
                     return Err(t("Whisper is for transcription only.").into());
                 }
             }
-            A::Delay(arg) if idle => {
-                self.set("delay", arg, w, cx);
+            A::Cadence(arg) => {
+                self.prefs.cadence = arg;
+                let now = self.ms();
+                self.session.memory_due = now;
+                self.session.hint_budget_ms = now;
+                if self.session.hint_due.is_some() {
+                    self.session.hint_due = Some(now + self.prefs.pace(900));
+                }
                 self.persist(cx)?;
+            }
+            A::Delay(arg)
+                if idle
+                    || self.recording
+                        && self.get("speech", cx).starts_with("gpt-")
+                        && self.get("speech", cx).contains("-live") =>
+            {
+                self.set("delay", arg, w, cx);
+                self.apply(cx)?;
             }
             A::Effort(field, value) => {
                 let model = self.get(field, cx);
@@ -775,6 +798,16 @@ impl Preferences {
         }
     }
 }
+impl Preferences {
+    pub(super) fn pace(&self, ms: u64) -> u64 {
+        match self.cadence.as_str() {
+            "fast" => ms / 2,
+            "economy" => ms * 2,
+            _ => ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{custom_id, quick_model};

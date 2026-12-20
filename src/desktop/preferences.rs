@@ -13,7 +13,7 @@ impl Desktop {
         let key = format!("{:?}", choice(String::new()));
         let enabled = !matches!(
             choice(String::new()),
-            A::Profile(_) | A::Speech(_) | A::Delay(_) | A::KeyAccount(_)
+            A::Profile(_) | A::Speech(_) | A::KeyAccount(_)
         ) || self.idle();
         let label = options
             .iter()
@@ -201,7 +201,9 @@ impl Desktop {
         let choices = self.model_choices(cx);
         let empty = choices.is_empty();
         for (id, kind, group) in choices {
-            let name = if group < 2 {
+            let name = if group == 100 {
+                t("Provider snapshots")
+            } else if group < 2 {
                 t("Selected and recommended")
             } else {
                 brand(id)
@@ -308,6 +310,16 @@ impl Desktop {
             ),
             ("whisper", t("Whisper · local, per phrase").into()),
         ];
+        for (id, label) in &mut options {
+            if *id != "whisper" {
+                let origin = if self.models.get(*id) == Some(&"speech") {
+                    t("Listed by provider")
+                } else {
+                    t("Built-in")
+                };
+                *label = format!("{label} · {origin}");
+            }
+        }
         if !options.iter().any(|o| o.0 == speech) {
             options.insert(0, (&speech, format!("{} · {speech}", t("Saved selection"))));
         }
@@ -327,6 +339,29 @@ impl Desktop {
             ))
             .child(t("Transcript"))
             .child(self.menu(A::Speech, &speech, options, cx));
+        if self.recording {
+            d=d.child(self.small(t("Transcript model locked until Stop. Analysis models and effort apply on the next request.")));
+            d = d.child(
+                self.small(if speech.starts_with("gpt-") && speech.contains("-live") {
+                    t("Live latency changes apply at the next pause.")
+                } else {
+                    t("Live latency is unavailable for this transcription model.")
+                }),
+            );
+        }
+        d = d
+            .child(t("Topics & Hints cadence"))
+            .child(self.menu(
+                A::Cadence,
+                &self.prefs.cadence,
+                vec![
+                    ("fast", t("Fast").into()),
+                    ("balanced", t("Balanced").into()),
+                    ("economy", t("Economy").into()),
+                ],
+                cx,
+            ))
+            .child(self.small(t("Applies live. Faster updates use more requests.")));
         if speech != "whisper" {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];

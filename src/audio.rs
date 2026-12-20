@@ -599,7 +599,7 @@ struct PlaybackEcho {
     output: Vec<f32>,
     last: [f32; 2],
     room_delay: usize,
-    remaining: u8, // Includes the packet that establishes the delay.
+    remaining: u16, // Includes the packet that establishes the delay.
 }
 
 impl PlaybackEcho {
@@ -629,7 +629,11 @@ impl PlaybackEcho {
             self.last = next;
         }
         let energy = dot(&self.mic[tail..], &self.mic[tail..]);
-        if energy == 0. || self.output[tail..].iter().all(|&s| s == 0.) {
+        if self.output[tail..].iter().all(|&s| s == 0.) {
+            self.remaining = 0;
+            return 1.;
+        }
+        if energy == 0. {
             return 1.;
         }
         // Find a stable acoustic delay over 350 ms. Check the current 50 ms
@@ -699,7 +703,7 @@ impl PlaybackEcho {
                 reference += recent[BLOCK - 1].powi(2) - playback[HISTORY - BLOCK - 1].powi(2);
             }
             let delay = DELAY - i;
-            // Allow 8 ms of drift around a confirmed reflection for half a second.
+            // Allow 8 ms of drift around a confirmed reflection through pauses while playback remains active.
             let nearby =
                 allow_softening && self.remaining > 0 && self.room_delay.abs_diff(delay) <= 64;
             let limit = if nearby { MAX_ECHO_POWER } else { ROOM_POWER };
@@ -709,6 +713,16 @@ impl PlaybackEcho {
             let score = dot(current, recent).powi(2);
             if score < 0.18f32.powi(2) * energy * reference {
                 continue;
+            }
+            // After a quiet stretch the history has no energy. A strong match
+            // at the learned delay is sufficient to suppress the first echo.
+            if past[..BLOCK].iter().all(|&s| s == 0.)
+                && self.remaining > 0
+                && self.room_delay.abs_diff(delay) <= 64
+                && energy <= reference * ROOM_POWER
+                && score >= 0.45f32.powi(2) * energy * reference
+            {
+                return 0.;
             }
             let prior = &playback[..HISTORY - BLOCK];
             let level = dot(prior, prior);
@@ -726,7 +740,7 @@ impl PlaybackEcho {
                 && energy * level <= 2. * power * reference
             {
                 self.room_delay = delay;
-                self.remaining = 11;
+                self.remaining = 500;
                 return 0.;
             }
             // A weaker match may contain a quiet interruption. Reduce the
@@ -736,7 +750,9 @@ impl PlaybackEcho {
                 && prior_match >= 0.15f32.powi(2) * power * level
                 && energy * level <= 3. * power * reference
             {
-                gain = 0.5;
+                // Residual matched playback should stay below the adaptive
+                // opening threshold, even after a long muted stretch.
+                gain = 0.15;
             }
         }
         gain
@@ -1125,8 +1141,8 @@ mod tests {
             let gain = filter.mic_gain(&frames);
             match i {
                 9 => assert_eq!(gain, 0.),
-                12 | 13 => assert_eq!(gain, 0.5),
-                14 | 24.. => assert_eq!(gain, 1.),
+                12 | 13 | 24.. => assert!(gain <= 0.15),
+                14 => assert_eq!(gain, 1.),
                 _ => {}
             }
         }
@@ -1195,6 +1211,60 @@ mod tests {
             );
             if let Some(rx) = receiver {
                 assert_eq!(rx.try_iter().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only M4 stereo playback"]
+    fn playback_gate_replay() {
+        let path = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap())
+            .join("audio.flac");
+        let mut detector = crate::live::Detector::default();
+        let mut counts = [0; 2];
+        for packet in replay_packets(&path).iter().filter(|p| p.source == 0) {
+            let on = detector.speech(&packet.pcm, false);
+            if on && (128000..202000).contains(&packet.ms) {
+                counts[usize::from(packet.ms >= 180000)] += 1;
+            }
+        }
+        println!("active packets 128-180s and 180-202s {counts:?}");
+        assert!(counts[0] > 0);
+    }
+
+    #[test]
+    fn playback_after_twenty_seconds_keeps_local_interruptions() {
+        let mut echo = PlaybackEcho::new();
+        let mut seed = 123u32;
+        let mut detector = crate::live::Detector::default();
+        let mut output = Vec::new();
+        for packet in 0..430 {
+            let mut frames = [[0.; 2]; PACKET_FRAMES];
+            for frame in &mut frames {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let sample = (seed as f32 / u32::MAX as f32 - 0.5) * 0.18;
+                output.push(sample);
+                let delayed = |ms: usize| {
+                    output
+                        .len()
+                        .checked_sub(ms * 24 + 1)
+                        .map_or(0., |i| output[i])
+                };
+                let reflection = 0.11 * delayed(145) + 0.085 * delayed(153);
+                frame[1] = sample;
+                frame[0] = if (10..410).contains(&packet) {
+                    0.
+                } else if packet == 429 {
+                    0.12 + reflection
+                } else {
+                    reflection
+                };
+            }
+            let gain = echo.mic_gain(&frames);
+            let pcm = frames.map(|p| pcm16(p[0] * gain));
+            let speech = detector.speech(&pcm, false);
+            if packet >= 410 {
+                assert_eq!(speech, packet == 429, "packet {packet} gain {gain}");
             }
         }
     }

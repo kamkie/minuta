@@ -51,6 +51,7 @@ pub(super) enum UiAction {
     Text,
     Repair,
     RepairAll,
+    ImproveSpeakers,
     Undo,
     Reply(Option<usize>),
     IncludeQ(usize),
@@ -95,7 +96,7 @@ pub(super) enum UiAction {
     DeleteRef(usize),
     UndoTopic,
     DeleteTopic(usize),
-    ToggleCovered,
+    ToggleCovered(usize),
     Bring(usize),
     Evidence(usize),
     TurnEvidence(u64),
@@ -126,6 +127,7 @@ pub(super) enum UiAction {
     Choose(String),
     ChooseFirst,
     Delay(String),
+    Cadence(String),
     HintTime(String),
     Effort(&'static str, String),
     NoteTime(String),
@@ -315,7 +317,11 @@ impl Desktop {
                 .zip(&rows)
                 .any(|(l, r)| r.turn_id > previous_id && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
-            if late_mic {
+            if board::overlap(&rows) && rows.iter().any(|r| r.turn_id > previous_id) {
+                self.session.interrupted = false;
+                self.session.urgent = false;
+                self.session.hint_due = Some(ms + self.prefs.pace(900));
+            } else if late_mic {
                 // Independent streams can finish in reverse order. A mic
                 // interruption invalidates the pending remote fragment.
                 self.session.urgent = false;
@@ -356,8 +362,8 @@ impl Desktop {
                         // Follow-ups still go through the current topic and echo checks.
                         run.skip_reply = true;
                     }
-                    self.session.hint_due =
-                        (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
+                    self.session.hint_due = (!mic && words.split_whitespace().count() >= 3)
+                        .then_some(ms + self.prefs.pace(900));
                     if mic && self.prefs.listen && board::mic_only(&rows) {
                         self.session.hinted = text.clone();
                     } else if mic || words.trim().is_empty() {
@@ -436,6 +442,21 @@ impl Desktop {
         self.turns = std::rc::Rc::new(rows);
         self.lines = std::rc::Rc::new(lines);
         self.transcript = text;
+        if self.recording {
+            let notes = board::spoken_notes(&self.turns, &self.transcript);
+            if (!notes.is_empty() || self.topics.memory["spoken_notes"].is_array())
+                && self.topics.memory["spoken_notes"] != json!(notes)
+            {
+                if !self.topics.memory.is_object() {
+                    self.topics.memory = json!({});
+                }
+                self.topics.memory["spoken_notes"] = json!(notes);
+                self.session.memory_due = ms;
+                if let Err(e) = self.save_topics(cx) {
+                    self.message = e;
+                }
+            }
+        }
     }
     pub(super) fn apply_corrections(
         &mut self,
@@ -472,6 +493,7 @@ impl Desktop {
         }
         for r in accepted {
             if let Some(c) = r.correction
+                && crate::discovery::dictionary_term(&c.likely)
                 && !self.session.corrected_terms.contains(&c.likely)
             {
                 self.session.corrected_terms.push(c.likely);
@@ -525,6 +547,7 @@ impl Desktop {
         self.last_hint = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
+        self.meter_width.fill(0.);
         self.update_captions(String::new(), vec![], cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
@@ -896,6 +919,7 @@ impl Desktop {
                         let mut peak = 0f32;
                         for i in 0..2 {
                             let level = v.level(i);
+                            v.meter_width[i] = super::meeting::meter_width(level, v.meter_width[i]);
                             if level > 0.001 {
                                 v.last_signal[i] = v.ms();
                             }
@@ -1004,15 +1028,7 @@ impl Desktop {
     fn sync_live(&self, cx: &App) -> Result<()> {
         if self.recording {
             let config = self.config(cx);
-            crate::live_settings(
-                &self.backend,
-                self.id.clone().unwrap(),
-                config.languages,
-                config.keywords,
-                config.polish_context,
-                config.mic_boost,
-                config.noise_reduction,
-            )?;
+            crate::live_settings(&self.backend, self.id.clone().unwrap(), config)?;
         }
         Ok(())
     }
@@ -1088,6 +1104,9 @@ impl Desktop {
         self.ui.progress_count = None;
         self.busy = Some(match &action {
             Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
+            Edit::ImproveSpeakers => {
+                tr("Analyzing the full recording…", "Analizuję całe nagranie…")
+            }
             Edit::Inspect => tr("Checking the transcript…", "Sprawdzam transkrypcję…"),
             _ => tr(
                 "Saving transcript changes…",
@@ -1350,6 +1369,7 @@ impl Desktop {
                 );
                 self.editing = Some(index);
             }
+            A::ImproveSpeakers if idle => self.review(Edit::ImproveSpeakers, w, cx),
             A::Text | A::Repair | A::RepairAll | A::Undo if idle => {
                 let turn = self
                     .editing

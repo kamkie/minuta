@@ -411,7 +411,8 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.session.hint_misses=0;
             v.recording = false;
             v.paused = false;
-            let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Test"},{"index":1,"turn":0,"quote":"Test"}]});
+            v.captions("[00:02] Ja · Question answered".into(),cx);
+            let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Question answered"},{"index":1,"turn":0,"quote":"Question answered"}]});
             let submitted=[(v.hints[1].hint_id,"Question A".into(),String::new()),(v.hints[2].hint_id,"Question B".into(),String::new())];
             v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.turns,0..1);
             v.hover=true;
@@ -529,6 +530,37 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
             assert_eq!(v.get("ask_model", cx), "custom-1");
         });
     });
+}
+#[gpui_kit::test]
+fn live_copy_path_in_both_languages(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [760., 1250.] {
+        cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.sidebar = false;
+                v.begin_session();
+                cx.notify();
+            });
+            for _ in 0..2 {
+                w.render_frame(cx);
+                let copy = w.find("CopyMeetingPath");
+                assert_eq!(copy.label(), Some(super::t("Copy meeting path")));
+                assert!(copy.bounds().right() <= w.find("Pause").bounds().left());
+                w.click("CopyMeetingPath", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|v| v.text()),
+                    Some(entity.read(cx).backend.root.join(ID).display().to_string())
+                );
+                assert_eq!(
+                    entity.read(cx).ui.notice,
+                    Some(super::t("Meeting path copied"))
+                );
+                entity.update(cx, |v, cx| v.click(A::Toggle(super::Flag::Ui), w, cx));
+            }
+        });
+    }
 }
 #[gpui_kit::test]
 fn copy_meeting_path_uses_the_open_recording(cx: &mut TestAppContext) {
@@ -765,7 +797,7 @@ fn live_notes_keep_manual_text_and_track_reviewed_topics(cx: &mut TestAppContext
             v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
             v.click(A::HideNotes, w, cx);
             v.reveal_topic(1, w);
-            assert!(!v.session.show_covered);
+            assert!(v.session.expanded_covered.is_none());
             assert!(!v.ui.docked());
         });
         w.render_frame(cx);
@@ -870,6 +902,7 @@ fn drafts_and_open_topic_titles_wrap_without_hiding_details(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1260.), px(1500.)));
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.recording = true;
@@ -921,14 +954,15 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
         assert!(w.find_all("Later(0)").is_empty());
         assert_eq!(w.find("Reopen(0)").label(),Some("Reopen"));
         assert_eq!(w.find_all(("topic-detail",1usize)).len(),1);
-        entity.update(cx,|v,cx|v.click(A::ToggleCovered,w,cx));
+        assert_eq!(w.find_all("ToggleCovered(3)").len(),1);
+        w.click("ToggleCovered(3)",cx);
         w.render_frame(cx);
         assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
         assert!(w.find_all("Cover(3)").is_empty());
         assert_eq!(w.find_all("Reopen(3)").len(),1);
         entity.update(cx,|v,cx|{
             v.click(A::Reopen(3),w,cx);
-            v.click(A::ToggleCovered,w,cx);
+
         });
         w.render_frame(cx);
         assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
@@ -1535,7 +1569,7 @@ fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppConte
             v.hints.push(sample_hint("Confirm the date"));
             v.session.addressed = super::assistant::addressed_hints(
                 &serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"ship"}]}),
-                &[(0, "Confirm the date".into(), String::new())],
+                &[(0, "Can we ship?".into(), String::new())],
                 &v.turns,
                 0..1,
             );
@@ -1963,161 +1997,50 @@ fn audio_drag_rank_fallback_reconnect_and_reset(cx: &mut TestAppContext) {
     });
 }
 
-// Reuse saved ASR boundaries, provider evidence and the WAV clock locally.
-// The fixture stays outside the repository. No calls to a model are required.
-#[gpui_kit::test]
-#[ignore = "uses MINUTA_COMMENTARY_DIR with a dual-track recording and legacy board"]
-fn commentary_recording_replay(cx: &mut TestAppContext) {
-    use super::{board, conversation};
-    use crate::{audio, store};
-    use serde_json::{Value, json};
-    let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap());
-    let doc = store::document(&dir).unwrap();
-    let mut state = store::topics(&dir).unwrap();
-    let original = state.highlights.len();
-    let prior = state.topics.len();
-    assert!(original > 0);
-    let events = std::fs::read_to_string(dir.join("app.log"))
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str::<Value>(s).unwrap()["event"].clone())
-        .collect::<Vec<_>>();
-    let mut energy = [0u64; 2];
-    let mut checkpoints = 0;
-    let mut mixed = 0;
-    let mut last = 0;
-    let audio_path = if dir.join("audio.wav").exists() {
-        dir.join("audio.wav")
-    } else {
-        dir.join("audio.flac")
-    };
-    for p in audio::replay_packets(&audio_path) {
-        energy[p.source] += p.pcm.iter().map(|s| s.unsigned_abs() as u64).sum::<u64>();
-        last = last.max(p.ms);
-        let n = doc
-            .turns
+#[test]
+#[ignore = "reads an archived mixed meeting via MINUTA_COMMENTARY_DIR"]
+fn commentary_recording_replay() {
+    let path = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap());
+    let text = std::fs::read_to_string(path.join("transcript.txt")).unwrap();
+    let rows = crate::store::load_turns(&path, &text).unwrap();
+    let mut state = crate::store::MeetingTopics::default();
+    let notes = super::board::spoken_notes(&rows, &text);
+    assert!(
+        notes
             .iter()
-            .take_while(|r| r.span.unwrap().end <= p.ms)
-            .count();
-        if p.source == 0 && n > 0 {
-            checkpoints += 1;
-            if let Some(row) = board::focus(&doc.turns[..n]) {
-                assert_eq!(row.span.unwrap().source, 0);
-                mixed += 1;
-            }
-        }
-    }
-    assert!(energy.iter().all(|n| *n > 0) && mixed * 2 > checkpoints);
-    let invalid = state
-        .topics
-        .iter()
-        .filter(|t| {
-            matches!(t.status, store::TopicStatus::Covered)
-                && t.fields
-                    .get("question")
-                    .is_some_and(|q| q["speaker"] == "Ja")
-                && t.fields.get("manual") == Some(&Value::Bool(false))
-        })
-        .map(|t| t.fields["id"].clone())
-        .collect::<Vec<_>>();
-    assert!(!invalid.is_empty());
-    // Replay the archived proposals one turn at a time through the production
-    // evidence gate. Count only items from the same audio track as their quotes.
-    let mut replay = store::MeetingTopics::default();
-    let mut accepted = [0usize; 2];
-    let mut suppressed = 0;
-    for (i, r) in doc.turns.iter().enumerate() {
-        let prefix = &doc.turns[..=i];
-        let source = r.span.unwrap().source;
-        let facts = state
-            .highlights
-            .iter()
-            .filter(|h| h.turn_id == r.turn_id)
-            .collect::<Vec<_>>();
-        let data = json!({"phase":"discussion","changes":[],"highlights":facts});
-        let before = replay.topics.clone();
-        super::assistant::merge_memory(
-            &mut replay,
-            &doc.transcript,
-            prefix,
-            &data.to_string(),
-            i..i + 1,
-            &[],
-            &before,
-        )
-        .unwrap();
-        if source == 1 && board::commentary(prefix) {
-            assert!(replay.highlights.is_empty());
-            suppressed += facts.len();
-        }
-        accepted[source] += replay.highlights.len();
-        board::consolidate(&mut replay, prefix, &doc.transcript, "", false);
-    }
-    assert!(suppressed > 0 && accepted[0] > accepted[1]);
-    println!(
-        "replayed live proposals: accepted {accepted:?}, suppressed {suppressed} playback facts, {} rows",
-        replay.topics.len()
+            .any(|n| n["text"].as_str().unwrap().contains("30 sekund"))
     );
-    conversation::reconcile_turns(&mut state, &doc.transcript, &doc.turns);
-    board::consolidate(
+    let mut highlights = vec![];
+    for source in 0..2 {
+        let r = rows
+            .iter()
+            .find(|r| {
+                r.span
+                    .is_some_and(|s| s.source == source && s.start >= 475000)
+                    && r.visible().split_whitespace().count() > 10
+            })
+            .unwrap();
+        highlights.push(serde_json::json!({"subject":format!("Subject {source}"),"kind":"observation","turn_id":r.turn_id,"text":r.visible(),"quote":r.raw_text.split_whitespace().next().unwrap()}));
+    }
+    let data = serde_json::json!({"phase":"discussion","changes":[],"highlights":highlights});
+    super::assistant::merge_memory(
         &mut state,
-        &doc.turns,
-        &doc.transcript,
-        &store::read(&dir).unwrap().manual,
-        true,
-    );
-    assert!(invalid.iter().all(|id| {
-        state
-            .topics
-            .iter()
-            .any(|t| t.fields.get("id") == Some(id) && conversation::open(t))
-    }));
-    assert!(state.topics.len() < prior + original && state.highlights.is_empty());
-    let facts = state.topics.iter().map(|t| t.related.len()).sum::<usize>();
-    assert_eq!(facts, original);
-    let file = tempfile::tempdir().unwrap();
-    store::save_topics(file.path(), &state).unwrap();
-    let saved = store::topics(file.path()).unwrap();
-    assert_eq!(saved.topics.len(), state.topics.len());
-    let f = Fixture::new(cx, true);
-    f.run(cx, |entity, w, cx| {
-        entity.update(cx, |v, cx| {
-            v.recording = true;
-            v.sidebar = false;
-            v.begin_session();
-            v.prefs.metrics = true;
-            v.prefs.automatic = true;
-            v.prefs.listen = true;
-            v.update_captions(doc.transcript.clone(), doc.turns.clone(), cx);
-            v.topics = saved;
-            let mut observed = 0;
-            for e in events.iter().filter(|e| {
-                matches!(
-                    e["kind"].as_str(),
-                    Some("hint_skipped" | "hint_deferred" | "hint_started")
-                )
-            }) {
-                v.meter = json!({"ms":e["ms"],"interrupted":e["reason"]=="overlap"});
-                if e["kind"] == "hint_started" {
-                    v.last_hint = v.ms();
-                }
-                let label = v.hint_status(cx);
-                assert!(!label.is_empty() && label != "0 s");
-                observed += 1;
-            }
-            assert!(observed > 0);
-            v.meter = json!({"ms":last});
-            cx.notify();
-        });
-        w.render_frame(cx);
-        assert_ne!(w.find("hints-timer").label(), Some("0 s"));
-        assert!(w.find_all("ToggleNotes(Highlights)").is_empty());
-    });
-    println!(
-        "replayed {last} ms, commentary {mixed}/{checkpoints} frames, {prior} topics + {original} highlights -> {} rows, {facts} retained facts, {} unrelated closures reopened",
-        state.topics.len(),
-        invalid.len()
-    );
+        &text,
+        &rows,
+        &data.to_string(),
+        0..rows.len(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    super::board::consolidate(&mut state, &rows, &text, "", false);
+    assert_eq!(state.topics.len(), 2);
+    let mut live = vec![];
+    for i in 0..2 {
+        let raw = serde_json::json!({"kind":"ask","topic":state.topics[i].fields["id"],"text":format!("What is the next step for subject {i}?")});
+        super::hints::HintRun::default().publish(&raw.to_string(), &mut state, &mut live, 100);
+    }
+    assert_eq!(live.len(), 2);
 }
 
 #[gpui_kit::test]
@@ -2260,5 +2183,69 @@ fn audio_processing_controls_persist_and_switch_live(cx: &mut TestAppContext) {
         assert!(!legacy.mic_boost);
         assert_eq!(legacy.noise_reduction, crate::live::NoiseReduction::Off);
         assert!(legacy.adaptive);
+    });
+}
+
+#[test]
+fn dbfs_speech_meter() {
+    assert_eq!(super::meeting::meter_width(0., 0.), 0.);
+    assert!((super::meeting::meter_width(0.08, 0.) - 0.634).abs() < 0.002);
+    assert_eq!(super::meeting::meter_width(1., 0.), 1.);
+    assert_eq!(super::meeting::meter_width(2., 0.), 1.);
+    assert_eq!(super::meeting::meter_width(0., 1.), 0.9);
+}
+
+#[gpui_kit::test]
+fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.recording = true;
+            v.begin_session();
+            v.click(A::Cadence("fast".into()), w, cx);
+            assert_eq!(v.prefs.pace(5000), 2500);
+            assert_eq!(Preferences::load(&v.backend.root).unwrap().cadence, "fast");
+            v.click(A::Cadence("economy".into()), w, cx);
+            assert_eq!(v.prefs.pace(900), 1800);
+            for field in ["hint_model", "memory_model"] {
+                v.ui.picker = field.into();
+                v.ui.filter = "analysis".into();
+                v.set(field, "gpt-6.1-terra", w, cx);
+                v.models.insert("gemini-4-helium".into(), "analysis");
+                v.accounts["personal"] = serde_json::json!(["key", "key", ""]);
+                v.session.failed.push(field.trim_end_matches("_model"));
+                v.click(A::Choose("gemini-4-helium".into()), w, cx);
+                assert_eq!(v.get(field, cx), "gemini-4-helium");
+                assert!(!v.session.failed.contains(&field.trim_end_matches("_model")));
+            }
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn dated_speech_models_are_grouped(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.accounts = serde_json::json!({"personal":["ok","ok",""]});
+            v.ui.picker = "browse".into();
+            v.ui.filter = "speech".into();
+            for id in [
+                "gpt-4o-mini-transcribe",
+                "gpt-4o-mini-transcribe-2025-03-20",
+                "gemini-transcribe-live-1",
+                "gemini-3.5-transcribe-live",
+            ] {
+                v.models.insert(id.into(), "speech");
+            }
+            let rows = v.model_choices(cx);
+            assert_eq!(rows.last().unwrap().2, 100);
+            assert_eq!(rows.iter().filter(|v| v.2 == 100).count(), 1);
+            for id in ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"] {
+                assert!(crate::catalog::audio_rate(id).is_some());
+            }
+        })
     });
 }

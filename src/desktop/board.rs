@@ -6,63 +6,59 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-// A brief interruption or a speaker switch isn't narration. Look for sustained
-// playback under multiple distinct mic turns, and let the signal age out.
-pub(super) fn commentary(rows: &[TranscriptTurn]) -> bool {
-    let Some(end) = rows
-        .iter()
-        .rev()
-        .take(12)
-        .filter_map(|r| r.span.map(|s| s.end))
-        .max()
-    else {
+pub(super) fn spoken_note(raw: &str) -> Option<&str> {
+    static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:(?:proszę|please|minuta)[, ]+)?(?:zanotuj|zapisz(?: w notat(?:ce|kach))?|zrób notatkę|note(?: down)?|take a note|(?:czy )?(?:mógłbyś|mogłabyś|możesz)\b.{0,75}?\b(?:w notatce|zanotować|zapisać).{0,35}?napisać(?:,? od razu)?)[,: ]+(?:(?:że|that)\s+)?(?:od razu,? że )?(.+)$").unwrap()
+    });
+    let fact = NOTE
+        .captures(raw.trim())?
+        .get(1)?
+        .as_str()
+        .trim()
+        .trim_end_matches('?')
+        .trim();
+    (!fact.is_empty()).then_some(fact)
+}
+pub(super) fn ui_command(text: &str) -> bool {
+    matches!(
+        hint_key(text).as_str(),
+        "zrób countdown"
+            | "zrób odliczanie"
+            | "uruchom odliczanie"
+            | "start countdown"
+            | "start a countdown"
+            | "start the countdown"
+    )
+}
+
+pub(super) fn spoken_notes(rows: &[TranscriptTurn], text: &str) -> Vec<Value> {
+    rows.iter()
+        .zip(text.lines())
+        .filter_map(|(r, line)| {
+            if !r
+                .span
+                .map_or_else(|| actions::split_line(line).1 == "Ja", |s| s.source == 0)
+            {
+                return None;
+            }
+            let fact = spoken_note(r.visible())?;
+            Some(json!({"turn_id":r.turn_id,"text":fact}))
+        })
+        .collect()
+}
+
+pub(super) fn overlap(rows: &[TranscriptTurn]) -> bool {
+    let Some(last) = rows.last().and_then(|r| r.span) else {
         return false;
     };
-    let start = end.saturating_sub(45000);
-    let spans = rows
-        .iter()
-        .rev()
-        .filter_map(|r| r.span)
-        .take_while(|s| s.end > start)
-        .collect::<Vec<_>>();
-    let remote = spans.iter().filter(|s| s.source == 1).collect::<Vec<_>>();
-    let duration = remote
-        .iter()
-        .map(|s| s.end.saturating_sub(start.max(s.start)))
-        .sum::<u64>();
-    if duration < 15000 {
-        return false;
-    }
-    let mut count = 0;
-    let mut overlap = 0;
-    for mic in spans.iter().filter(|s| s.source == 0) {
-        let together = remote
-            .iter()
-            .map(|s| {
-                s.end
-                    .min(mic.end)
-                    .saturating_sub(s.start.max(mic.start).max(start))
-            })
-            .sum::<u64>();
-        if together >= 1200 {
-            count += 1;
-            overlap += together;
-        }
-    }
-    count >= 2 && overlap >= 5500 && (duration * 3 >= 2 * (end - start) || overlap >= 10000)
+    rows.iter().rev().skip(1).any(|r| {
+        r.span
+            .is_some_and(|s| s.source != last.source && s.start < last.end && last.start < s.end)
+    })
 }
 
 pub(super) fn mic_only(rows: &[TranscriptTurn]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| r.span.is_some_and(|s| s.source == 0))
-}
-
-pub(super) fn focus(rows: &[TranscriptTurn]) -> Option<&TranscriptTurn> {
-    if !commentary(rows) {
-        return None;
-    }
-    rows.iter()
-        .rev()
-        .find(|r| r.span.is_some_and(|s| s.source == 0))
 }
 
 pub(super) fn local(topic: &Topic) -> bool {
@@ -213,31 +209,6 @@ pub(super) fn consolidate(
         .enumerate()
         .map(|(i, (r, line))| (r.turn_id, (i, r, line)))
         .collect::<HashMap<_, _>>();
-    // A previous build could mark a mic question as answered by an unrelated
-    // background clip. Preserve manual decisions and the original question.
-    if legacy {
-        for t in &mut state.topics {
-            if matches!(t.status, TopicStatus::Covered)
-                && t.fields.get("manual") == Some(&Value::Bool(false))
-                && let Some(q) = t
-                    .fields
-                    .get("question")
-                    .filter(|q| q["speaker"] == "Ja")
-                    .cloned()
-                && let Some(e) = t.fields.get("evidence")
-                && e["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
-                && let Some((i, _, _)) = e["turn_id"].as_u64().and_then(|id| indexed.get(&id))
-                && commentary(&rows[..=*i])
-            {
-                t.status = TopicStatus::Open;
-                t.detail.clear();
-                t.quote = q["quote"].as_str().unwrap_or_default().into();
-                t.fields.insert("evidence".into(), q);
-                t.fields.insert("progress".into(), json!("open"));
-                t.fields.remove("known");
-            }
-        }
-    }
     for h in std::mem::take(&mut state.highlights) {
         let Some(&(i, row, line)) = indexed.get(&h.turn_id) else {
             continue;
@@ -348,16 +319,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn commentary_requires_repeated_overlap_and_expires() {
-        let (_, mut rows) = sample();
-        assert!(!commentary(&rows[..2]));
-        assert_eq!(focus(&rows).unwrap().turn_id, 3);
-        rows[3].span = Some(TurnSpan {
-            source: 1,
-            start: 60000,
-            end: 80000,
-        });
-        assert!(!commentary(&rows));
+    fn spoken_measurements_are_notes_not_commands() {
+        let text = "Czy mógłbyś mi gdzieś tam w action albo w notatce napisać, że od razu, że to było 30 sekund?";
+        assert_eq!(spoken_note(text), Some("to było 30 sekund"));
+        assert_eq!(
+            spoken_note("Zanotuj, że test trwał 2 s."),
+            Some("test trwał 2 s.")
+        );
+        assert!(ui_command("Zrób countdown."));
+        assert!(spoken_note("Nie zapisuj nic").is_none());
+    }
+    #[test]
+    fn overlapping_remote_is_a_participant() {
+        let (_, rows) = sample();
+        assert!(mic_only(&rows[1..3]));
+        assert!(!mic_only(&rows));
     }
 
     #[test]

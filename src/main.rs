@@ -330,20 +330,21 @@ async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audi
     Ok(s.recorder.routes())
 }
 
-fn live_settings(
-    app: &App,
-    id: String,
-    languages: Vec<String>,
-    keywords: Vec<String>,
-    polish_context: bool,
-    mic_boost: bool,
-    noise_reduction: live::NoiseReduction,
-) -> Result<()> {
+fn live_settings(app: &App, id: String, next: live::Settings) -> Result<()> {
     let mut slot = app.recording.lock().unwrap();
     let s = slot
         .as_mut()
         .filter(|s| s.meeting.id == id)
         .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
+    let live::Settings {
+        languages,
+        keywords,
+        polish_context,
+        mic_boost,
+        noise_reduction,
+        delay,
+        ..
+    } = next;
     s.meeting.language = languages.join(", ");
     s.feed.lock().unwrap().languages = languages.clone();
     s.settings.send_if_modified(|current| {
@@ -352,6 +353,7 @@ fn live_settings(
             && current.polish_context == polish_context
             && current.mic_boost == mic_boost
             && current.noise_reduction == noise_reduction
+            && current.delay == delay
         {
             return false;
         }
@@ -360,6 +362,7 @@ fn live_settings(
         current.polish_context = polish_context;
         current.mic_boost = mic_boost;
         current.noise_reduction = noise_reduction;
+        current.delay = delay;
         true
     });
     Ok(())
@@ -831,6 +834,22 @@ async fn assist(
         root: &app.root,
         profile: &request.account,
     };
+    if matches!(request.mode.as_str(), "summary" | "digest" | "final")
+        && let Some(report) = costs::Report::load(&dir)
+    {
+        let mut measured = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        if let Some(tasks) = measured["tasks"].as_array_mut() {
+            for task in tasks {
+                if let Some(input) = task["input"].as_u64().filter(|n| *n > 0)
+                    && let Some(hit) = task["cached"].as_u64()
+                {
+                    task["input_cache_percent"] =
+                        serde_json::json!((hit as f64 * 1000. / input as f64).round() / 10.);
+                }
+            }
+        }
+        request.extra.diagnostics["measured"] = measured;
+    }
     if request.mode == "final" {
         let doc = store::document(&dir)?;
         if doc.transcript.trim().is_empty() {
@@ -886,6 +905,9 @@ async fn assist(
         request.previous = store::document(&dir)?.summary;
     }
     let max = match request.mode.as_str() {
+        "hint" if request.model.starts_with("gemini-") => {
+            24000 + request.snapshot.len().saturating_sub(24000) % 12000
+        }
         "hint" => 6000,
         "ask" => 48000,
         _ => 24000,
@@ -1028,6 +1050,22 @@ async fn quality_check(
         let mut warning = None;
         match action {
             quality::Action::Inspect => {}
+            quality::Action::ImproveSpeakers => {
+                let changed = archive
+                    .improve_speakers(&dir, |n, count| {
+                        let _ = on_progress.send((n, count));
+                    })
+                    .await?;
+                if changed == 0 {
+                    warning = Some(
+                        crate::i18n::tr(
+                            "No clearer speaker matches found.",
+                            "Nie znaleziono pewniejszych dopasowań mówców.",
+                        )
+                        .into(),
+                    );
+                }
+            }
             quality::Action::Repair {
                 settings,
                 latest,

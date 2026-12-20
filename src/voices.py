@@ -20,6 +20,9 @@ extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
     sherpa_onnx.SpeakerEmbeddingExtractorConfig(model="embedding.onnx", num_threads=2)
 )
 centers = []
+full_track = "--full" in sys.argv
+embeddings = []
+windows = []
 
 
 def identify(samples):
@@ -37,6 +40,9 @@ def identify(samples):
     if not np.isfinite(norm) or norm < 1e-8:
         return 0
     vector /= norm
+    if full_track:
+        embeddings.append(vector)
+        return len(embeddings)
     if centers:
         scores = np.dot(centers, vector)
         best = int(scores.argmax())
@@ -82,7 +88,41 @@ def analyze(audio, base, start, end):
             spans[-1][1] = b
         else:
             spans.append([a, b, voice])
-    print(json.dumps([end, spans]), flush=True)
+    if full_track:
+        windows.append((end, spans))
+    else:
+        print(json.dumps([end, spans]), flush=True)
+
+
+def recluster():
+    # Seed with distinct embeddings, then refine using both earlier and
+    # later speech. A weak or ambiguous match stays unattributed.
+    labels = [0]
+    if embeddings:
+        matrix = np.stack(embeddings)
+        seeds = [matrix[0]]
+        for vector in matrix[1:]:
+            if len(seeds) < 64 and np.max(np.dot(seeds, vector)) < 0.44:
+                seeds.append(vector)
+        means = np.stack(seeds)
+        for _ in range(8):
+            scores = matrix @ means.T
+            best = scores.argmax(axis=1)
+            updated = means.copy()
+            for i in range(len(means)):
+                cluster = matrix[best == i]
+                if cluster.size:
+                    center = cluster.sum(axis=0)
+                    updated[i] = center / max(np.linalg.norm(center), 1e-8)
+            if np.allclose(updated, means):
+                break
+            means = updated
+        for scores in matrix @ means.T:
+            i = int(scores.argmax())
+            ambiguous = len(scores) > 1 and scores[i] - np.partition(scores, -2)[-2] < 0.08
+            labels.append(0 if ambiguous or scores[i] < 0.44 else i + 1)
+    for end, spans in windows:
+        print(json.dumps([end, [[a, b, labels[v]] for a, b, v in spans]]), flush=True)
 
 
 def run():
@@ -104,7 +144,7 @@ def run():
         samples = (2 * pcm[:, ::2] + pcm[:, 1:2]) / (3 * 32768)
         audio = np.concatenate((audio[-159200:], samples.ravel()))
         end = ms + 50
-        if end - cursor >= 3000:
+        if end - cursor >= (9000 if full_track else 3000):
             analyze(audio, end - len(audio) // 16, cursor, end - 1000)
             cursor = end - 1000
     if end > cursor:
@@ -114,3 +154,5 @@ def run():
 if __name__ == "__main__":
     stage = "inference"
     run()
+    if full_track:
+        recluster()

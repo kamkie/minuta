@@ -155,6 +155,44 @@ const TERMS: &[&str] = &[
     "autoscaling", "namespace", "ingress", "ReplicaSet", "deployment", "pipeline",
 ];
 
+pub fn dictionary_term(value: &str) -> bool {
+    let words = value.split_whitespace().collect::<Vec<_>>();
+    if words.is_empty() || words.len() > 3 || value.chars().count() > 64 {
+        return false;
+    }
+    if TERMS
+        .iter()
+        .chain(PHRASES)
+        .any(|s| s.eq_ignore_ascii_case(value))
+        || value.eq_ignore_ascii_case("pyannote")
+    {
+        return true;
+    }
+    words.iter().all(|w| {
+        w.chars().next().is_some_and(char::is_uppercase)
+            && w.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '/'))
+            && w.len() >= 2
+            || distinctive(w)
+    })
+}
+#[test]
+fn correction_dictionary_terms() {
+    for t in [
+        "pyannote",
+        "Nvidia",
+        "Terra",
+        "Argo CD",
+        "Albatross Towers",
+        "gRPC",
+    ] {
+        assert!(dictionary_term(t));
+    }
+    for t in ["prompt od hintów", "Popraw te hinty", "spotkaniu", ""] {
+        assert!(!dictionary_term(t));
+    }
+}
+
 /// Keep product lists and acronyms out of the language detector.
 fn extract_terms(sentence: &str, terms: &mut BTreeSet<(String, bool)>) -> String {
     let mut speech = String::new();

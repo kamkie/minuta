@@ -321,6 +321,26 @@ pub(super) fn t(key: &str) -> &str {
         "Work" => "Służbowe",
         "OpenAI · gpt-transcribe (per phrase)" => "OpenAI · gpt-transcribe (po frazie)",
         "Whisper · local, per phrase" => "Whisper · lokalnie, po frazie",
+        "Transcript model locked until Stop. Analysis models and effort apply on the next request." => {
+            "Model transkrypcji jest zablokowany do zatrzymania nagrania. Modele analizy i poziom rozumowania zmienią się przy następnym żądaniu."
+        }
+        "Live latency changes apply at the next pause." => {
+            "Zmiana opóźnienia zadziała przy najbliższej przerwie w mowie."
+        }
+        "Live latency is unavailable for this transcription model." => {
+            "Ten model nie obsługuje zmiany opóźnienia w trakcie nagrania."
+        }
+        "Topics & Hints cadence" => "Częstotliwość tematów i podpowiedzi",
+        "Fast" => "Szybko",
+        "Balanced" => "Standardowo",
+        "Economy" => "Oszczędnie",
+        "Applies live. Faster updates use more requests." => {
+            "Działa na żywo. Częstsze aktualizacje zwiększają liczbę żądań."
+        }
+        "Built-in" => "Wbudowany",
+        "Provider snapshots" => "Wersje z datą od dostawcy",
+        "Spoken notes" => "Notatki głosowe",
+        "Improve speaker attribution" => "Popraw przypisanie mówców",
         "Latency" => "Opóźnienie",
         "Minimal" => "Minimalne",
         "Low" => "Małe",

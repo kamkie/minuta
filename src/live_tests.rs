@@ -777,17 +777,14 @@ fn script_guard_preserves_evidence_and_commit_order_across_late_arrivals() {
     c.insert(1920, 1, "The next stop is 東京.");
     c.insert(1950, 1, "東京 is the next stop.");
     let rows = c.turns();
-    assert_eq!(rows[0].turn_id, 2);
-    assert_eq!(rows[1].turn_id, 1);
-    assert_eq!(rows[0].raw_text, "あの");
-    assert_eq!(rows[1].raw_text, "बताओंगे");
-    assert!(
-        rows[..2]
-            .iter()
-            .all(|r| r.visible().is_empty() && r.correction.is_some())
-    );
-    assert!(rows[2..].iter().all(|r| r.raw_text == r.visible()));
-    assert!(!c.transcript().contains("बताओंगे"));
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].turn_id, 1);
+    assert!(rows.iter().all(|r| !r.visible().is_empty()));
+    c.insert(2100, 0, "모두");
+    c.partial.insert((0, "draft".into()), "모두".into());
+    assert!(c.preview().is_empty());
+    assert_eq!(c.transcript().lines().count(), 4);
+    assert_eq!(c.turns().len(), 4);
     c.languages.push("ja".into());
     c.insert(2000, 1, "あの");
     assert!(c.transcript().ends_with("あの"));
@@ -882,6 +879,9 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
                 let value: Value = serde_json::from_str(&text).unwrap();
                 if value["type"] == "session.update" {
                     let input = &value["session"]["audio"]["input"];
+                    if updates.len() == 3 {
+                        assert_eq!(input["transcription"]["delay"], "minimal");
+                    }
                     updates.push(input.get("noise_reduction").cloned());
                     ws.send(Message::text(json!({"type":"session.updated"}).to_string()))
                         .await
@@ -931,13 +931,18 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
         .await
         .unwrap()
         .unwrap();
+    updates_tx.send_modify(|s| s.delay = "minimal".into());
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     drop(tx);
     client.await.unwrap();
     let seen = server.await.unwrap();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 4);
     assert!(matches!(seen[0], None | Some(Value::Null)));
     assert_eq!(
-        &seen[1..],
+        &seen[1..3],
         &[Some(json!({"type": "near_field"})), Some(Value::Null)]
     );
 
@@ -1051,4 +1056,28 @@ async fn pre_start_noise_reduction_off_sends_explicit_null() {
     drop(tx);
     client.await.unwrap();
     assert_eq!(server.await.unwrap(), vec![(true, Value::Null)]);
+}
+
+#[test]
+fn suppressed_silence_does_not_lower_gate_before_boost() {
+    for boost in [false, true] {
+        let mut gate = Gate::new(true);
+        for i in 0..430 {
+            let value = match i {
+                0..10 => 35,
+                10..410 => 0,
+                410..429 => 65,
+                _ => 500,
+            };
+            let sent = gate.push(
+                Packet {
+                    source: 0,
+                    ms: i * 50,
+                    pcm: vec![value; 1200],
+                },
+                boost,
+            );
+            assert_eq!(sent.is_some(), i == 429);
+        }
+    }
 }

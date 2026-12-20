@@ -50,6 +50,13 @@ impl Turn {
             self.start / 1000 % 60
         )
     }
+    fn can_attribute(&self) -> bool {
+        !self.manual
+            && self.source == 1
+            && !self.line.is_empty()
+            && self.remote.is_none()
+            && crate::speakers::automatic_label(self.speaker())
+    }
     fn rename(&mut self, name: &str) {
         if !self.manual && self.source == 1 && self.parts().is_some() {
             self.line = self.format_line(name, self.text());
@@ -582,6 +589,7 @@ fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     Inspect,
+    ImproveSpeakers,
     Channel {
         name: String,
     },
@@ -606,6 +614,40 @@ pub enum Action {
 }
 
 impl Archive {
+    pub async fn improve_speakers(
+        &mut self,
+        dir: &Path,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
+        let mut files = std::collections::BTreeMap::new();
+        for t in self.sheet.turns.iter().filter(|t| t.source == 1) {
+            let stem = recording::stem(&t.file).unwrap_or_default();
+            if stem != "audio"
+                && !stem
+                    .strip_prefix("audio-")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            {
+                return Err(crate::i18n::tr(
+                    "Invalid audio segment.",
+                    "Nieprawidłowy fragment nagrania.",
+                )
+                .into());
+            }
+            files.insert(t.offset, dir.join(&t.file));
+        }
+        let files = files.into_iter().collect::<Vec<_>>();
+        let timeline = crate::voices::full_track(&files, progress).await?;
+        let mut changed = 0;
+        for t in self.sheet.turns.iter_mut().filter(|t| t.can_attribute()) {
+            if let Some(name) = timeline.label(t.start, t.end)
+                && name != t.speaker()
+            {
+                t.line = t.format_line(&name, t.text());
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
     pub fn edit(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Undo => {
@@ -740,6 +782,7 @@ impl Archive {
                 continue;
             }
             let mut s = settings.clone();
+            s.context.push_str("\nTranscribe only audible speech. Keywords guide spelling only. Return an empty transcript for silence or background playback.");
             if let Some(previous) = before {
                 s.context.push_str("\nPoprzednia wypowiedź: ");
                 s.context.extend(previous.text().chars().take(350));
@@ -750,7 +793,7 @@ impl Archive {
                 bill(sent)?
             }
             let replacement = result?;
-            if !acceptable(turn, &replacement, &self.languages) {
+            if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
             }
             let t = &mut self.sheet.turns[i];
@@ -894,7 +937,44 @@ fn clean(text: &str) -> Result<String> {
         Ok(value)
     }
 }
-fn acceptable(turn: &Turn, value: &str, languages: &[String]) -> bool {
+fn acceptable(turn: &Turn, value: &str, languages: &[String], keywords: &[String]) -> bool {
+    // Include a short margin for VAD clipping and short technical terms.
+    let ms = if turn.voiced > 0 {
+        turn.voiced
+    } else {
+        turn.end.saturating_sub(turn.start)
+    };
+    if ms > 0
+        && (value.split_whitespace().count() as u64 > 3 + ms * 6 / 1000
+            || value.chars().count() as u64 > 24 + ms * 42 / 1000)
+    {
+        return false;
+    }
+    let normalize = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let text = format!(" {} ", normalize(value));
+    let mut matched = std::collections::HashSet::new();
+    for term in keywords {
+        let term = normalize(term);
+        if !term.is_empty() && text.contains(&format!(" {term} ")) {
+            matched.insert(term);
+        }
+    }
+    let parts = value
+        .split([',', ';', '\n'])
+        .filter(|p| !p.trim().is_empty())
+        .collect::<Vec<_>>();
+    let list = parts.len() >= 5 && parts.iter().all(|p| p.split_whitespace().count() <= 3);
+    if (matched.len() >= 4 && (list || matched.len() * 2 >= text.split_whitespace().count()))
+        || (list && parts.len() >= 10)
+    {
+        return false;
+    }
     if !value.chars().any(char::is_alphanumeric)
         || unexpected(value, languages)
         || value.trim() == turn.text()
@@ -915,6 +995,107 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attribution_preserves_manual_teams_and_microphone() {
+        let mut t = Turn {
+            line: "[00:00] Rozmówcy · Hello".into(),
+            source: 1,
+            ..Default::default()
+        };
+        assert!(t.can_attribute());
+        t.manual = true;
+        assert!(!t.can_attribute());
+        t.manual = false;
+        t.line = "[00:00] Ada · Hello".into();
+        assert!(!t.can_attribute());
+        t.line = "[00:00] Speaker 2 (?) · Hello".into();
+        assert!(t.can_attribute());
+        t.source = 0;
+        assert!(!t.can_attribute());
+    }
+    #[tokio::test]
+    async fn offline_analysis_failure_keeps_transcript() {
+        let mut a = Archive::default();
+        a.sheet.turns.push(Turn {
+            file: "../audio.wav".into(),
+            source: 1,
+            line: "[00:00] Rozmówcy · Hello".into(),
+            ..Default::default()
+        });
+        let before = a.sheet.render();
+        assert!(
+            a.improve_speakers(tempfile::tempdir().unwrap().path(), |_, _| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(a.sheet.render(), before);
+    }
+    #[tokio::test]
+    #[ignore = "read-only stereo fixture with local pyannote"]
+    async fn full_track_attribution_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_ATTRIBUTION_DIR").unwrap());
+        let text = fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        let mut a = Archive::load(&dir, &text, 0, "pl,en").unwrap();
+        let before = a.sheet.turns.clone();
+        let changed = a
+            .improve_speakers(&dir, |n, _| println!("speaker analysis {n}%"))
+            .await
+            .unwrap();
+        let mut labels = std::collections::HashSet::new();
+        for (old, new) in before.iter().zip(&a.sheet.turns) {
+            if !old.can_attribute() {
+                assert_eq!(old.line, new.line);
+            }
+            assert_eq!(old.text(), new.text());
+            if new.source == 1 && new.speaker().ends_with(" (?)") {
+                labels.insert(new.speaker());
+            }
+        }
+        println!("changed {changed}, unique labels {}", labels.len());
+        assert!(changed > 0);
+    }
+    #[test]
+    #[ignore = "read-only M4 automatic repair"]
+    fn repair_dump_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap());
+        let text = fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        let dump = text
+            .lines()
+            .find_map(|s| s.strip_prefix("[03:06] Ja · "))
+            .unwrap();
+        let keys = dump
+            .trim_end_matches('.')
+            .split(", ")
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 32);
+        for voiced in [750, 20000] {
+            assert!(!acceptable(
+                &Turn {
+                    voiced,
+                    ..Default::default()
+                },
+                dump,
+                &[],
+                &keys
+            ));
+        }
+    }
+    #[test]
+    fn rejects_glossary_and_impossible_repair_rate() {
+        let keys = (0..32).map(|i| format!("Tool{i}")).collect::<Vec<_>>();
+        let mut t = Turn {
+            voiced: 750,
+            end: 4050,
+            ..Default::default()
+        };
+        assert!(!acceptable(&t, &keys.join(", "), &[], &keys));
+        assert!(!acceptable(&t, "a b c d e f g h i j", &[], &[]));
+        assert!(acceptable(&t, "Tool1 działa.", &[], &keys));
+        t.voiced = 20000;
+        assert!(!acceptable(&t, &keys.join(", "), &[], &keys));
+        assert!(!acceptable(&t, &keys[4..14].join(" "), &[], &keys));
+    }
     #[test]
     fn review_gaps_do_not_shift_speaker_edits() {
         let mut archive = Archive::default();
@@ -981,12 +1162,14 @@ mod tests {
         assert!(acceptable(
             &archive.sheet.turns[1],
             "Zwraca całą tabelę",
-            &archive.languages
+            &archive.languages,
+            &[]
         ));
         assert!(!acceptable(
             &archive.sheet.turns[1],
             "Врата в цалом",
-            &archive.languages
+            &archive.languages,
+            &[]
         ));
         assert!(!unexpected("Привіт", &["uk".into()]));
         archive
@@ -1202,7 +1385,12 @@ mod tests {
         assert!(a.sheet.render().ends_with("[01:05] Ewa · Odpowiedź"));
         let mut missed = Sheet::default();
         assert!(speech_range(&vec![200; 24000]).is_none());
-        assert!(!acceptable(&Turn::default(), "Dziękuję.", &a.languages));
+        assert!(!acceptable(
+            &Turn::default(),
+            "Dziękuję.",
+            &a.languages,
+            &[]
+        ));
         add_gaps(&dir, file, &c, &mut missed).unwrap();
         assert_eq!(missed.turns.len(), 1);
         assert_eq!(missed.turns[0].source, 1);

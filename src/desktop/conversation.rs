@@ -101,11 +101,14 @@ fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usiz
             .get(new.clone())
             .unwrap_or_default()
             .iter()
-            .find(|t| t["turn_id"] == id && t["background"] != true)
+            .find(|t| t["turn_id"] == id)
             .and_then(|t| t["text"].as_str())
         else {
             continue;
         };
+        if super::board::ui_command(raw) || super::board::spoken_note(raw).is_some() {
+            continue;
+        }
         let text = field(h, "text", 480);
         let quote = field(h, "quote", 600);
         let Ok(kind) = serde_json::from_value(h["kind"].clone()) else {
@@ -205,7 +208,10 @@ pub(super) fn merge(
         let Some(turn) = turns.get(index) else {
             continue;
         };
-        if turn["background"] == true {
+        if turn["text"]
+            .as_str()
+            .is_some_and(|s| super::board::ui_command(s) || super::board::spoken_note(s).is_some())
+        {
             continue;
         }
         let quote = field(change, "quote", 600);

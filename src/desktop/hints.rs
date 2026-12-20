@@ -13,6 +13,7 @@ pub(super) struct HintRun {
     pub prior: Vec<(usize, Hint)>,
     pub preview: Vec<usize>,
     pub priority: String,
+    pub microphone_active: bool,
     pub invited: bool,
     pub checks_only: bool,
     pub review_followup: bool,
@@ -129,6 +130,106 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
         })
 }
 
+pub(super) fn addresses(hint: &str, quote: &str) -> bool {
+    let q = hint_key(quote);
+    let h = hint_key(hint);
+    let significant = |w: &str| {
+        w.len() >= 4
+            && !matches!(
+                w,
+                "dobra"
+                    | "teraz"
+                    | "okej"
+                    | "okay"
+                    | "jest"
+                    | "tak"
+                    | "this"
+                    | "that"
+                    | "will"
+                    | "then"
+                    | "with"
+                    | "when"
+                    | "what"
+                    | "which"
+                    | "have"
+                    | "does"
+                    | "just"
+                    | "sprawdz"
+                    | "sprawdź"
+                    | "sprawdźmy"
+                    | "check"
+                    | "test"
+                    | "already"
+            )
+    };
+    if !q
+        .split_whitespace()
+        .any(|w| significant(w) || w.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    if (h.contains("kiedy") || h.contains("when") || h.contains("date"))
+        && q.split_whitespace().any(|w| {
+            w.chars().any(|c| c.is_ascii_digit())
+                || matches!(
+                    w,
+                    "piątek" | "monday" | "friday" | "jutro" | "tomorrow" | "today" | "dzisiaj"
+                )
+        })
+    {
+        return true;
+    }
+    let stem = |s: &str| s.chars().take(5).collect::<String>();
+    let keys = h
+        .split_whitespace()
+        .filter(|w| significant(w))
+        .map(stem)
+        .collect::<HashSet<_>>();
+    let shared = q
+        .split_whitespace()
+        .filter(|w| significant(w))
+        .map(stem)
+        .filter(|k| keys.contains(k))
+        .collect::<HashSet<_>>();
+    !shared.is_empty()
+        && (keys.len() <= 3
+            || shared.len() >= 2
+            || q.split_whitespace().any(|w| {
+                matches!(
+                    w,
+                    "rejected"
+                        | "cancelled"
+                        | "irrelevant"
+                        | "odrzucam"
+                        | "nieaktualne"
+                        | "wyłączyłem"
+                        | "zrobiłem"
+                        | "odtworzyłem"
+                        | "nagrałem"
+                )
+            }))
+}
+
+fn redundant_mic_check(text: &str) -> bool {
+    let s = hint_key(text);
+    (s.contains("mikrofon") || s.contains("microphone") || s.contains(" mic "))
+        && [
+            "wybran",
+            "reaguje",
+            "selected",
+            "responding",
+            "enabled",
+            "włączon",
+            "podłączon",
+            "connected",
+            "wykrywa głos",
+            "is working",
+            "mic works",
+        ]
+        .iter()
+        .any(|v| s.contains(v))
+}
+
 impl HintRun {
     pub fn dismiss(
         &self,
@@ -159,9 +260,8 @@ impl HintRun {
             let evidence = |row: &super::store::TranscriptTurn| {
                 row.turn_id == turn
                     && format!(" {} ", hint_key(row.visible())).contains(&format!(" {key} "))
-                    && (!self.commentary || row.span.is_some_and(|s| s.source == 0))
             };
-            if !key.is_empty()
+            if addresses(&h.text, quote)
                 && sent.iter().rev().take(3).any(evidence)
                 && current.iter().any(evidence)
             {
@@ -217,9 +317,7 @@ impl HintRun {
                 let mut matches = state
                     .topics
                     .iter()
-                    .filter(|t| {
-                        conversation::open(t) && (!self.commentary || super::board::local(t))
-                    })
+                    .filter(|t| conversation::open(t))
                     .filter(|t| {
                         let subject = super::board::keywords(&format!("{} {}", t.title, t.quote));
                         subject.intersection(&words).take(2).count() == 2
@@ -231,18 +329,15 @@ impl HintRun {
                     h.topic = id.into();
                 }
             }
+            if self.microphone_active && redundant_mic_check(&h.text) {
+                continue;
+            }
             if self.checks_only
                 || (!self.requested
                     && h.kind != "reply"
                     && h.kind != "revisit"
                     && resolved(state, &h))
                 || ((self.skip_reply || self.commentary) && h.kind == "reply")
-                || self.commentary
-                    && state.topics.iter().any(|t| {
-                        t.fields.get("id").is_some_and(|id| *id == h.topic)
-                            && t.fields.contains_key("evidence")
-                            && !super::board::local(t)
-                    })
                 || (self.review_followup && !matches!(h.kind.as_str(), "ask" | "clarify"))
             {
                 continue;
@@ -441,6 +536,25 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specific_hint_evidence_and_live_state() {
+        assert!(!addresses(
+            "Nagram krótką próbkę i odsłucham",
+            "No dobra, teraz okej"
+        ));
+        assert!(!addresses(
+            "Wyłącz na chwilę dźwięk odtwarzania i sprawdź mikrofon",
+            "tak mikrofon jest wybrany reaguje na głos"
+        ));
+        assert!(addresses("Who signs off?", "Ada signs off"));
+        assert!(redundant_mic_check(
+            "Sprawdź, czy mikrofon jest wybrany i reaguje na głos"
+        ));
+        assert!(!redundant_mic_check(
+            "Porównaj jakość mikrofonu z nagraniem"
+        ));
+    }
 
     #[test]
     fn dismiss_requires_current_evidence_and_respects_pins() {

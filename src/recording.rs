@@ -173,6 +173,18 @@ pub struct RepairClip {
     pub echo_reduced: bool,
 }
 
+pub fn computer_clip(path: &Path, start: u64, ms: u64) -> Result<Vec<i16>> {
+    let (channels, pcm) = read_frames(path, start, ms.min(30000))?;
+    if channels != 2 || pcm.len() != ms as usize * 48 {
+        return Err(tr(
+            "Expected a complete stereo recording.",
+            "Wymagane jest pełne nagranie stereo.",
+        )
+        .into());
+    }
+    Ok(pcm.into_iter().skip(1).step_by(2).collect())
+}
+
 pub fn repair_mic(path: &Path, start_ms: u64, length_ms: u64) -> Result<RepairClip> {
     // Start on the recording's 50 ms grid. One second covers the delay
     // search, correlation windows and remembered reflection before the clip.
