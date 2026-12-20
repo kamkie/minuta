@@ -1,7 +1,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
+mod cache;
 pub(crate) mod effort;
 mod socket;
+pub use cache::HintCache;
 use serde_json::{Value, json};
 pub use socket::Session;
 use std::{sync::LazyLock, time::Duration};
@@ -28,6 +30,11 @@ pub fn provider(model: &str) -> &'static str {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Extra {
+    #[serde(skip)]
+    pub hint_cache: Option<HintCache>,
+    pub meeting_context: String,
+    pub diagnostics: Value,
+    pub spoken_notes: Value,
     pub effort: String,
     pub image: Option<String>,
     pub last_qa: Option<String>,
@@ -99,6 +106,23 @@ const MEETING_INSTRUCTIONS: &str = "Pomagasz uczestnikowi spotkania. Rozmówcy m
      Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
      materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.";
 
+// Shared by the HTTP and socket paths. Keep optional board deltas compatible
+// with providers that support only text and with incremental JSON responses.
+fn memory_schema() -> Value {
+    let array = |fields: Value| {
+        let keys = fields.as_object().unwrap().keys().collect::<Vec<_>>();
+        json!({"type":"array","items":{"type":"object","properties":fields,"required":keys}})
+    };
+    let id = json!({"type":"integer","minimum":1});
+    let text = json!({"type":"string","minLength":1});
+    json!({"type":"object","properties":{
+        "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
+        "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text})),
+        "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
+        "discoveries":array(json!({"turn_id":id,"kind":{"enum":["term","language"]},"value":text,"quote":text}))
+    }})
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -125,6 +149,9 @@ fn request_body(
     if matches!(mode, "memory" | "ask" | "hint") {
         input["[My note]"] = json!(extra.manual);
     }
+    if matches!(mode, "memory" | "summary" | "digest" | "final") && extra.spoken_notes.is_array() {
+        input["spoken_notes"] = extra.spoken_notes.clone();
+    }
     let mut image = None;
     let task = match mode {
         "memory" => {
@@ -132,17 +159,24 @@ fn request_body(
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
             input["active_hints"] = json!(extra.active_hints);
+            input["guidance"] = json!(extra.guidance);
             r#"Maintain a meeting board in the conversation language. Ja is the user. Return one compact JSON object like {"phase":"discussion","changes":[],"highlights":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes array. Include focus, role, purpose only when changed. Use listening for presentations/media. Keep purpose across tangents. Use only new transcript indices >= first_new as evidence, quote exact raw substrings. Output only changes, omit empty optional fields.
 changes entries: {id (existing only),title,intent,kind,asked (spoken request index),turn (evidence index),quote,state,known,gaps:[]}. Track independently answerable gaps relevant to Ja and substantive subjects when listening even without goal. Reuse IDs, preserve facts. When Ja explicitly confirms a check passed, mark that check answered with the confirming quote even if Ja asked the original question. Track a separate concern (such as accuracy after confirming the model setting) as its own topic. Use lowercase state. open/partial needs gaps or ongoing presentation facts. answered, negative or deferred needs explicit matching evidence, known result and no gaps. No topic changes on tangents.
 There is ONE board. Group related observations under a stable subject, even across intervening turns. Use changes to update that topic's cumulative known facts. Never repeat the same content in two lists. For important additional facts or standalone items use highlights such as {"subject":"Search","topic":"item-1","kind":"action","text":"Repair search","turn_id":123,"quote":"Please fix search"}. Reuse the topic id or omit it for a new subject. Omit filler and play-by-play. Use concise wording without speaker prefixes. Use replaces (exact previous text) for corrections. Skip duplicates of [My note]. Use stable turn_id. For both lists kind is one of: decision only for explicit confirmed agreement, action for requests to fix/do something (even questions), deferred for postponed evaluation, question for open questions, observation for tentative remarks or brainstorming. Include only stated owners/deadlines.
-When background is true, the computer track runs under Ja's commentary. Focus on the commentary even if the other voice is louder or more recent. Background narration cannot answer questions, close topics or address hints.
-addressed entries: {index (active_hints),turn,quote} for every suggestion answered, completed, superseded by changed facts, or challenged by the user. Match the particular suggestion and quote the evidence immediately, including while its topic stays open. Distinguish plans and reading aloud from completion. corrections entries: {turn_id,heard,likely,reason,confidence:0.98} only minimal high-confidence name/term repairs supported by context, exact heard substring."#.to_owned()
+Computer speech is a meeting participant even during overlap, language switches, playback or interviews. Track each speaker’s substantive points. Use relevant answers from either channel for topic updates and closure.
+Use the entire turn, including uncertainty, negation and context, to decide kind. Mark a decision only for a confirmed agreement. Assign related observations to an explicit subject or topic ID, including paraphrases.
+For addressed, index identifies active_hints. Use turn_id (not index) for the evidence. Report only newly resolved suggestions.
+For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes or highlights. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes, changes, actions and highlights. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
+For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
+For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id for all four arrays."#.to_owned()
         }
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
             input["guidance"] = json!(extra.guidance);
-            let timing = if extra.guidance["commentary"].is_object() {
-                "Prioritize guidance.commentary from Ja. In microphone-only speech, suggest the next useful step or a follow-up. Simultaneous background narration is unrelated. Give a brief useful suggestion or clarifying follow-up on Ja's point, in Ja's language. Avoid replies to Ja, questions for the narrator and unrelated playback topics. A standalone ask or clarify can omit topic."
+            let timing = if model.starts_with("gemini-") {
+                "Follow guidance flags: commentary invites microphone-only coaching on Ja’s point, requested invites an immediate suggestion, review_followup invites a follow-up on the other speaker, while_listening welcomes questions. Otherwise allow silence."
+            } else if extra.guidance["commentary"].is_object() {
+                "Prioritize guidance.commentary from Ja. In microphone-only speech, suggest the next useful step or a follow-up. Give a brief useful suggestion or clarifying follow-up on Ja's point, in Ja's language. Avoid replies to Ja. A standalone ask or clarify can omit topic."
             } else if extra.guidance["requested"] == true {
                 "The user explicitly wants a hint now. Give a concrete reply or an insightful follow-up for the current subject, including while listening. A standalone ask or clarify can omit topic."
             } else if extra.guidance["review_followup"] == true {
@@ -162,7 +196,7 @@ addressed entries: {index (active_hints),turn,quote} for every suggestion answer
                 )
             } else {
                 format!(
-                    r#"You are my live meeting coach. Your job is to help me (Ja) move the discussion or analysis forward in real time, in the language of the current exchange, with words I can say or a concrete next step—never suggest writing or taking notes, because Minuta records and tracks notes automatically. Give the best response first. Answer the latest unresolved question addressed to me by another speaker. A question from Ja calls for the other person to answer. Skip conditions and replies already spoken by either speaker. If I lead, help me close important gaps, surface contradictions, decisions, or relevant earlier agreements, or suggest a concrete next step. Prefer one high-value cue or silence. Use topics as the working state and the latest speech for changes. For commentary, prefer a specific experiment or a verified fact over asking me to explain my own observation. If nothing genuinely helps move things forward—including note-taking prompts, vague clarification, repetition, or uncertain guesses—return only the checks line. {timing} Return to earlier questions when there is a natural opening.
+                    r#"You are my live meeting coach. Your job is to help me (Ja) move the discussion or analysis forward in real time, in the language of the current exchange, with words I can say or a concrete next step—never suggest writing or taking notes, because Minuta records and tracks notes automatically. Give the best response first. Answer the latest unresolved question addressed to me by another speaker. A question from Ja calls for the other person to answer. Skip conditions and replies already spoken by either speaker. If I lead, help me close important gaps, surface contradictions, decisions, or relevant earlier agreements, or suggest a concrete next step. Prefer one high-value cue or silence. Consider all speakers, including overlapping computer speech. Use topics as the working state and the latest speech for changes. For commentary, prefer a specific experiment or a verified fact over asking me to explain my own observation. If nothing genuinely helps move things forward—including note-taking prompts, vague clarification, repetition, or uncertain guesses—return only the checks line. {timing} Return to earlier questions when there is a natural opening.
 Guidance.interim is a provisional caption after the completed transcript. Use it for timely suggestions. Base topic checks on the completed evidence.
 Use the goal, role, focus, open topics and transcript. Treat recent_hints and last_qa as assistant context, distinct from spoken questions. Honor guidance.priority (bring this back). Pinned suggestions in guidance.pinned remain visible. Skip duplicates and paraphrases of pinned hints, dismissed wording, answered questions and deferred subjects. Apply these wording preferences: {prompt}
 Prefer updating the relevant suggestion in guidance.current as the conversation advances. Set update to that suggestion's numeric index, including zero. For reword, offer fresh formulations. Dismiss an answered, obsolete or challenged current hint immediately with a separate line {{"dismiss":0,"turn_id":123,"quote":"exact evidence from latest speech"}} using its current index and guidance.recent_evidence. Omitted suggestions keep their remaining time. An unchanged suggestion keeps its remaining time. Refresh the wording when new evidence changes the advice. Give distinct issues their own suggestions alongside existing ones, omitting update for new issues. For recent_hints outside the current list, suggest a new angle or revisit unresolved matters at a natural opening.
@@ -219,6 +253,9 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
     let mut instructions = format!("{MEETING_INSTRUCTIONS}\n{task}");
     if mode == "memory" {
         instructions = task;
+        instructions
+            .push_str("\nJSON Schema for the optional arrays, each entry requires all fields: ");
+        instructions.push_str(&memory_schema().to_string());
         if extra.skip_highlights {
             instructions.push_str("\nThis update is for topics and checks only. Omit highlights.");
         }
@@ -226,6 +263,13 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             instructions.push_str("\nTopic and live note preferences (keep JSON): ");
             instructions.push_str(prompt);
         }
+    }
+    if matches!(mode, "summary" | "digest" | "final") {
+        input["minuta_diagnostics"] = extra.diagnostics.clone();
+        instructions.push_str("\nInclude spoken_notes as explicit observations with their exact facts and measurements. Do not claim UI commands were executed. Use minuta_diagnostics only when participants discuss Minuta itself. Prefer measured usage, cache rates, model IDs, prices and timings over spoken estimates or recognition errors. Distinguish current settings from measured history. Do not infer missing metrics.");
+    }
+    if matches!(mode, "memory" | "hint") {
+        instructions.push_str("\nApply these rules in every language. Only resolve a specific hint when new evidence actually answers, completes, supersedes or explicitly rejects that exact suggestion. Never use generic acknowledgments, filler, reading a hint aloud, plans or unrelated turns as dismissal evidence. Quote the exact non-empty substring from the cited turn_id, including case and punctuation. guidance.minuta.microphone_active and local_turn_count describe recent transcribed microphone turns. When active, never suggest checking whether the microphone is connected, selected, enabled or responding. Avoid any checks contradicted by live state. Do not suggest executing app commands or pretend to execute them.");
     }
     if mode == "hint" && extra.guidance["direct"] != true {
         instructions.push_str("\nYou are Minuta's live meeting assistant. guidance.minuta describes the current app settings and last measured request durations. Use those facts when the user discusses Minuta itself. guidance.resolved records completed hints and transcript evidence. Compare the latest turn with the topic's known facts, open gaps, personal notes, current hints and resolved actions. Prefer a genuinely new decision, missing detail or testable next step. Acknowledge a completed check by moving to its implications. If the best suggestion would merely paraphrase the speaker, repeat an earlier recommendation or ask to log an observation already recorded, return checks only.");
@@ -244,6 +288,29 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
     if mode == "ask" && !extra.thread.is_empty() {
         instructions.push_str("\nPole qa_history zawiera wcześniejsze pytania i odpowiedzi, od najstarszej do najnowszej. Dopytanie dotyczy ostatniej z nich. Odróżniaj odpowiedzi asystenta od wypowiedzi uczestników.");
     }
+    let hint_parts = if provider(model) == "gemini" && mode == "hint" {
+        let map = input.as_object_mut().unwrap();
+        let stable = json!({"goal":map.remove("goal"),"meeting_context":extra.meeting_context});
+        let transcript = map.remove("transcript").unwrap();
+        let mut parts = vec![json!({"text":stable.to_string()})];
+        // Complete lines retain byte-identical boundaries as new turns arrive.
+        let mut block = String::new();
+        for line in transcript.as_str().unwrap_or_default().lines() {
+            block.push_str(line);
+            block.push('\n');
+            if block.len() >= 4096 {
+                parts.push(json!({"text":format!("transcript:\n{block}")}));
+                block.clear();
+            }
+        }
+        if !block.is_empty() {
+            parts.push(json!({"text":format!("transcript:\n{block}")}));
+        }
+        parts.push(json!({"text":input.to_string()}));
+        Some(parts)
+    } else {
+        None
+    };
     let input = input.to_string();
     let model = model.trim();
     let mut body = match provider(model) {
@@ -258,7 +325,7 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
                 )
                 .into());
             }
-            let mut parts = vec![json!({"text":input})];
+            let mut parts = hint_parts.unwrap_or_else(|| vec![json!({"text":input})]);
             if let Some(data) = image {
                 parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
             }
@@ -897,7 +964,22 @@ pub async fn ask(
         (_, "hint" | "memory") => request.timeout(Duration::from_secs(60)),
         _ => request.timeout(Duration::from_secs(240)),
     };
-    let response = request.json(&body).send().await.map_err(|e| {
+    let uncached = if service == "gemini" && mode == "hint" && !model.starts_with("gemini-4") {
+        Some(body.clone())
+    } else {
+        None
+    };
+    if service == "gemini"
+        && mode == "hint"
+        && let Some(cache) = &extra.hint_cache
+    {
+        cache.apply(client, key, model, &mut body);
+    }
+    let fallback = body["cachedContent"]
+        .is_string()
+        .then(|| request.try_clone())
+        .flatten();
+    let mut response = request.json(&body).send().await.map_err(|e| {
         if e.is_timeout() {
             localized_format!(
                 crate::i18n::current(),
@@ -912,6 +994,14 @@ pub async fn ask(
             )
         }
     })?;
+    if matches!(response.status().as_u16(), 400 | 404)
+        && let (Some(retry), Some(full), Some(cache)) = (fallback, uncached, &extra.hint_cache)
+    {
+        cache.invalidate();
+        response = retry.json(&full).send().await.map_err(|_| {
+            crate::i18n::tr("Gemini request failed.", "Żądanie Gemini nie powiodło się.").to_owned()
+        })?;
+    }
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let error = response.text().await.unwrap_or_default();
@@ -1215,11 +1305,161 @@ mod tests {
                 assert!(body.contains("Uzgodnić plan wydania"));
                 assert!(body.contains("Brakuje daty"));
                 assert_eq!(body.contains("first_new"), mode == "memory");
-                assert_eq!(body.contains("guidance"), mode == "hint");
+                assert_eq!(body.contains("guidance"), matches!(mode, "memory" | "hint"));
             }
         }
     }
 
+    #[test]
+    fn multilingual_structured_contract() {
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            for sample in [
+                "Zanotuj, że trwało to 30 sekund",
+                "Note that it took 30 seconds",
+                "Notiere bitte 30 Sekunden",
+                "Zapiš prosím 30 sekund",
+            ] {
+                let extra = Extra {
+                    turns: vec![json!({"index":0,"turn_id":41,"text":sample,"speaker":"Ja"})],
+                    guidance: json!({"minuta":{"microphone_active":true,"local_turn_count":3}}),
+                    ..Default::default()
+                };
+                for mode in ["memory", "hint"] {
+                    let payload = request_body(model, mode, "", "", sample, "", &extra)
+                        .unwrap()
+                        .to_string();
+                    for key in [
+                        "microphone_active",
+                        "local_turn_count",
+                        "generic acknowledgments",
+                        "unrelated turns",
+                        "turn_id",
+                    ] {
+                        assert!(payload.contains(key), "{key}");
+                    }
+                    if mode == "memory" {
+                        for key in [
+                            "spoken_notes",
+                            "vocabulary",
+                            "boolean",
+                            "non-executable UI command",
+                            "inflected phrases",
+                            "discoveries",
+                        ] {
+                            assert!(payload.contains(key), "{key}");
+                        }
+                    }
+                    assert!(payload.contains(sample));
+                }
+            }
+        }
+    }
+    #[test]
+    fn gemini_hint_prefix_is_stable() {
+        let payload = |tail: &str| {
+            let e = Extra {
+                meeting_context: "Project".into(),
+                goal: "Goal".into(),
+                guidance: json!({"interim":tail}),
+                recent_hints: vec![tail.into()],
+                ..Default::default()
+            };
+            request_body(
+                "gemini-4-helium",
+                "hint",
+                "",
+                "",
+                &format!("{}\n{tail}", "speaker words ".repeat(400)),
+                "",
+                &e,
+            )
+            .unwrap()
+        };
+        let a = payload("first");
+        let b = payload("second");
+        let parts = &a["contents"][0]["parts"];
+        assert_eq!(parts[0], b["contents"][0]["parts"][0]);
+        assert!(parts[0]["text"].as_str().unwrap().contains("Project"));
+        assert_eq!(parts[1], b["contents"][0]["parts"][1]);
+        assert!(
+            parts.as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("interim")
+        );
+    }
+    #[tokio::test]
+    #[ignore = "uses the configured Gemini profile and a read-only meeting"]
+    async fn gemini_cache_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap());
+        let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        let history = std::env::var_os("MINUTA_CACHE_HISTORY")
+            .map(|dir| {
+                std::fs::read_to_string(std::path::PathBuf::from(dir).join("transcript.txt"))
+                    .unwrap()
+            })
+            .unwrap_or_default();
+        let text = format!("{history}\n{text}");
+        let account = Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        let model =
+            std::env::var("MINUTA_CACHE_MODEL").unwrap_or_else(|_| "gemini-3.5-flash".into());
+        let cache = HintCache::default();
+        let mut cached = 0;
+        for i in 0..4 {
+            if i >= 2 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let extra = Extra {
+                hint_cache: Some(cache.clone()),
+                guidance: json!({"while_listening":true,"interim":format!("checkpoint {i}")}),
+                ..Default::default()
+            };
+            let r = ask(
+                &account,
+                &model,
+                "hint",
+                "",
+                "",
+                &format!("{text}\n[10:30] Ja · {i}"),
+                "",
+                &extra,
+                |_| {},
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+            r.text.unwrap();
+            println!(
+                "request {i} input {} cachedContentTokenCount {}",
+                r.charge.input, r.charge.cached
+            );
+            cached += r.charge.cached;
+            if cached > 0 {
+                break;
+            }
+        }
+        assert!(cached > 0);
+    }
+    #[test]
+    fn summaries_include_measured_diagnostics_and_notes() {
+        let extra = Extra {
+            diagnostics: json!({"input_cache_percent":89.8,"model":"gpt-6.1-terra"}),
+            spoken_notes: json!([{"text":"30 sekund"}]),
+            ..Default::default()
+        };
+        for mode in ["summary", "digest", "final"] {
+            let body = request_body("gpt-test", mode, "", "", "Azure 91%", "", &extra)
+                .unwrap()
+                .to_string();
+            assert!(
+                body.contains("89.8")
+                    && body.contains("30 sekund")
+                    && body.contains("only when participants discuss Minuta")
+            );
+        }
+    }
     #[test]
     fn hints_ground_answers_in_the_conversation_and_distinguish_prior_suggestions() {
         let extra = Extra {

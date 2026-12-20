@@ -1,68 +1,33 @@
 //! Fold quoted facts into the same durable rows as manually tracked subjects.
 use super::{
     actions, conversation, hint_key,
-    store::{Highlight, Kind, MeetingTopics, Topic, TopicStatus, TranscriptTurn},
+    store::{Highlight, MeetingTopics, Topic, TopicStatus, TranscriptTurn},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-// A brief interruption or a speaker switch isn't narration. Look for sustained
-// playback under multiple distinct mic turns, and let the signal age out.
-pub(super) fn commentary(rows: &[TranscriptTurn]) -> bool {
-    let Some(end) = rows
-        .iter()
-        .rev()
-        .take(12)
-        .filter_map(|r| r.span.map(|s| s.end))
-        .max()
-    else {
+pub(super) fn overlap(rows: &[TranscriptTurn]) -> bool {
+    let Some(last) = rows.last().and_then(|r| r.span) else {
         return false;
     };
-    let start = end.saturating_sub(45000);
-    let spans = rows
-        .iter()
-        .rev()
-        .filter_map(|r| r.span)
-        .take_while(|s| s.end > start)
-        .collect::<Vec<_>>();
-    let remote = spans.iter().filter(|s| s.source == 1).collect::<Vec<_>>();
-    let duration = remote
-        .iter()
-        .map(|s| s.end.saturating_sub(start.max(s.start)))
-        .sum::<u64>();
-    if duration < 15000 {
-        return false;
-    }
-    let mut count = 0;
-    let mut overlap = 0;
-    for mic in spans.iter().filter(|s| s.source == 0) {
-        let together = remote
-            .iter()
-            .map(|s| {
-                s.end
-                    .min(mic.end)
-                    .saturating_sub(s.start.max(mic.start).max(start))
-            })
-            .sum::<u64>();
-        if together >= 1200 {
-            count += 1;
-            overlap += together;
-        }
-    }
-    count >= 2 && overlap >= 5500 && (duration * 3 >= 2 * (end - start) || overlap >= 10000)
+    rows.iter().rev().skip(1).any(|r| {
+        r.span
+            .is_some_and(|s| s.source != last.source && s.start < last.end && last.start < s.end)
+    })
 }
 
 pub(super) fn mic_only(rows: &[TranscriptTurn]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| r.span.is_some_and(|s| s.source == 0))
 }
 
-pub(super) fn focus(rows: &[TranscriptTurn]) -> Option<&TranscriptTurn> {
-    if !commentary(rows) {
-        return None;
-    }
-    rows.iter()
-        .rev()
-        .find(|r| r.span.is_some_and(|s| s.source == 0))
+pub(super) fn topic_key(topic: &Topic) -> String {
+    topic
+        .fields
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&topic.title)
+        .to_owned()
 }
 
 pub(super) fn local(topic: &Topic) -> bool {
@@ -71,56 +36,7 @@ pub(super) fn local(topic: &Topic) -> bool {
         .any(|key| topic.fields.get(*key).is_some_and(|e| e["speaker"] == "Ja"))
 }
 
-pub(super) fn keywords(s: &str) -> HashSet<String> {
-    hint_key(s)
-        .split_whitespace()
-        .filter(|w| {
-            w.chars().count() >= 4
-                && !matches!(
-                    *w,
-                    "this"
-                        | "that"
-                        | "they"
-                        | "there"
-                        | "their"
-                        | "would"
-                        | "should"
-                        | "about"
-                        | "with"
-                        | "from"
-                        | "have"
-                        | "into"
-                        | "when"
-                        | "what"
-                        | "were"
-                        | "will"
-                        | "also"
-                        | "says"
-                        | "speaker"
-                        | "presenter"
-                        | "plans"
-                        | "very"
-                        | "just"
-                        | "than"
-                        | "then"
-                        | "more"
-                        | "only"
-                        | "other"
-                        | "something"
-                        | "teraz"
-                        | "jest"
-                        | "jako"
-                        | "które"
-                        | "tego"
-                        | "żeby"
-                        | "przez"
-                )
-        })
-        .map(|w| w.trim_end_matches('s').chars().take(7).collect())
-        .collect()
-}
-
-fn affinity(topic: &Topic, h: &Highlight, words: &HashSet<String>, mic: bool) -> usize {
+fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     if !h.topic.is_empty() && topic.fields.get("id") == Some(&json!(h.topic)) {
         return 100;
     }
@@ -149,24 +65,7 @@ fn affinity(topic: &Topic, h: &Highlight, words: &HashSet<String>, mic: bool) ->
     {
         return 80;
     }
-    // Only observations use fuzzy matching. Two separate actions or questions
-    // can share the same words, deadline or even a transcript turn.
-    if h.kind != Kind::Observation || !h.subject.is_empty() {
-        return 0;
-    }
-    let count = |s: &str| keywords(s).intersection(words).count();
-    let score = count(&topic.title)
-        .max(count(&topic.detail))
-        .max(count(&topic.quote))
-        .max(
-            topic
-                .related
-                .iter()
-                .map(|v| count(&v.text).max(count(&v.quote)))
-                .max()
-                .unwrap_or_default(),
-        );
-    if score >= 2 { score.min(50) } else { 0 }
+    0
 }
 
 fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
@@ -213,31 +112,6 @@ pub(super) fn consolidate(
         .enumerate()
         .map(|(i, (r, line))| (r.turn_id, (i, r, line)))
         .collect::<HashMap<_, _>>();
-    // A previous build could mark a mic question as answered by an unrelated
-    // background clip. Preserve manual decisions and the original question.
-    if legacy {
-        for t in &mut state.topics {
-            if matches!(t.status, TopicStatus::Covered)
-                && t.fields.get("manual") == Some(&Value::Bool(false))
-                && let Some(q) = t
-                    .fields
-                    .get("question")
-                    .filter(|q| q["speaker"] == "Ja")
-                    .cloned()
-                && let Some(e) = t.fields.get("evidence")
-                && e["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
-                && let Some((i, _, _)) = e["turn_id"].as_u64().and_then(|id| indexed.get(&id))
-                && commentary(&rows[..=*i])
-            {
-                t.status = TopicStatus::Open;
-                t.detail.clear();
-                t.quote = q["quote"].as_str().unwrap_or_default().into();
-                t.fields.insert("evidence".into(), q);
-                t.fields.insert("progress".into(), json!("open"));
-                t.fields.remove("known");
-            }
-        }
-    }
     for h in std::mem::take(&mut state.highlights) {
         let Some(&(i, row, line)) = indexed.get(&h.turn_id) else {
             continue;
@@ -259,24 +133,20 @@ pub(super) fn consolidate(
         let evidence =
             json!({"index":i,"turn_id":h.turn_id,"speaker":speaker,"time":time,"quote":h.quote});
         let mic = speaker == "Ja";
-        let words = keywords(&format!("{} {}", h.text, h.quote));
         let best = state
             .topics
             .iter()
             .enumerate()
-            .map(|(n, t)| (affinity(t, &h, &words, mic), n))
+            .map(|(n, t)| (affinity(t, &h, mic), n))
             .filter(|(score, _)| *score > 0)
             .max();
-        if let Some((score, n)) = best {
+        if let Some((_, n)) = best {
             let target = &mut state.topics[n];
             if legacy || conversation::open(target) {
                 attach(target, h, evidence);
                 continue;
             }
-            // Respect closed subjects without swallowing a new, loosely related fact.
-            if score >= 80 {
-                continue;
-            }
+            continue;
         }
         let mut fields = serde_json::Map::new();
         let mut serial = 0;
@@ -348,24 +218,18 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn commentary_requires_repeated_overlap_and_expires() {
-        let (_, mut rows) = sample();
-        assert!(!commentary(&rows[..2]));
-        assert_eq!(focus(&rows).unwrap().turn_id, 3);
-        rows[3].span = Some(TurnSpan {
-            source: 1,
-            start: 60000,
-            end: 80000,
-        });
-        assert!(!commentary(&rows));
+    fn overlapping_remote_is_a_participant() {
+        let (_, rows) = sample();
+        assert!(mic_only(&rows[1..3]));
+        assert!(!mic_only(&rows));
     }
 
     #[test]
     fn updates_share_one_lifecycle_and_retain_distinct_evidence() {
         let (text, rows) = sample();
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[],"highlights":[
-            {"kind":"observation","turn_id":2,"text":"Add search filters","quote":"search filters"},
-            {"kind":"observation","turn_id":3,"text":"Remember search filters","quote":"Search filters"},
+            {"kind":"observation","turn_id":2,"subject":"Search","text":"Add search filters","quote":"search filters"},
+            {"kind":"observation","turn_id":3,"subject":"Search","text":"Remember search filters","quote":"Search filters"},
             {"kind":"question","turn_id":3,"text":"Who owns the search filters?","quote":"Search filters"},
             {"kind":"action","turn_id":2,"text":"Text I already wrote","quote":"better"}
         ]})).unwrap();

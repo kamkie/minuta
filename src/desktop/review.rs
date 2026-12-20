@@ -38,6 +38,7 @@ impl Desktop {
         let repair = self.review["issues"].as_u64().unwrap_or_default() > 0;
         d=d.child(filters).child(row().gap_2().flex_wrap()
         .child(self.control(A::RepairAll,t("Fix automatically"),true,idle&&repair,cx).child(t("Fix automatically")))
+        .when(self.accounts["voices"]==true,|r|r.child(self.control(A::ImproveSpeakers,t("Improve speaker attribution"),false,idle && rows.iter().any(|r|r["source"]==1&&r["manual"]!=true&&r["speaker"].as_str().is_some_and(crate::speakers::automatic_label)),cx).child(t("Improve speaker attribution"))))
         .child(self.control(A::Undo,t("Undo change"),false,idle && self.review["undo"]==true,cx).child(t("Undo change")))
         .child(self.control(A::Final,t("Regenerate notes"),false,idle && self.prefs.analysis && !self.transcript.trim().is_empty(),cx).child(t("Regenerate notes"))))
         .child(self.small(t("Audio repair sends selected clips to OpenAI gpt-transcribe. Text and speaker edits leave existing notes unchanged.")));

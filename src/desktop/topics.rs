@@ -82,6 +82,17 @@ impl Desktop {
         let mut d = column().gap_1p5().flex_shrink_0();
         use store::TopicStatus::*;
         let manual = self.get("manual", cx);
+        if let Some(notes) = self.topics.memory["spoken_notes"]
+            .as_array()
+            .filter(|n| !n.is_empty())
+        {
+            d = d.child(heading(t("Spoken notes").to_owned(), c.muted_foreground));
+            for note in notes {
+                if let Some(text) = note["text"].as_str() {
+                    d = d.child(self.small(text.to_owned()));
+                }
+            }
+        }
         let sources = self
             .turns
             .iter()
@@ -110,18 +121,10 @@ impl Desktop {
                 continue;
             }
             if matches!(group, Covered) {
-                let label = if self.session.show_covered {
-                    t("Hide covered")
-                } else {
-                    t("Show covered")
-                };
-                d = d.child(
-                    self.button(A::ToggleCovered, format!("{label} · {}", rows.len()), cx)
-                        .secondary(),
-                );
-                if !self.session.show_covered {
-                    continue;
-                }
+                d = d.child(heading(
+                    format!("{} · {}", t("Covered"), rows.len()),
+                    c.muted_foreground,
+                ));
             } else if matches!(group, Deferred) || !self.recording {
                 let label = if matches!(group, Deferred) {
                     t("Later")
@@ -135,6 +138,26 @@ impl Desktop {
             }
             for (n, item) in rows {
                 let selected = self.session.selected == Some(n);
+                if matches!(group, Covered) {
+                    let expanded = self.session.expanded_covered.as_ref()
+                        == Some(&super::board::topic_key(item));
+                    d = d.child(
+                        self.control(A::ToggleCovered(n), item.title.clone(), expanded, true, cx)
+                            .w_full()
+                            .justify_start()
+                            .child(self.small(if expanded { "▾" } else { "▸" }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(item.title.clone()),
+                            ),
+                    );
+                    if !expanded {
+                        continue;
+                    }
+                }
                 let kind = item
                     .fields
                     .get("kind")
@@ -161,6 +184,8 @@ impl Desktop {
                         r.child(self.small(format!("· {}", item.related.len())))
                     });
                 let mut card = column()
+                    .id(("topic-card", n))
+                    .test_support()
                     .w_full()
                     .flex_shrink_0()
                     .gap_1()
@@ -168,7 +193,11 @@ impl Desktop {
                     .py_1p5()
                     .rounded_lg()
                     .bg(c.muted)
-                    .child(header);
+                    .when(!matches!(group, Covered), |d| d.child(header))
+                    .when(
+                        selected && self.recording && matches!(group, Covered),
+                        |d| d.anchor_scroll(Some(self.ui.notes.selected.clone())),
+                    );
                 let mut links = BTreeMap::new();
                 let gaps: Vec<_> = item
                     .fields
@@ -361,7 +390,7 @@ impl Desktop {
                     ),
                 ));
                 card = card.child(controls);
-                d = d.child(card.id(("topic-card", n)).test_support());
+                d = d.child(card);
             }
         }
         if self.session.undo_topic.is_some() {

@@ -66,6 +66,10 @@ impl Timeline {
         }
     }
 
+    pub fn reserve_labels(&mut self, retained: &str) {
+        self.offset = Self::resume(retained).offset;
+    }
+
     pub fn label(&self, start: u64, end: u64) -> Option<String> {
         if end > self.through || end <= start {
             return None;
@@ -106,6 +110,97 @@ impl Timeline {
         self.through = through;
         Ok(())
     }
+}
+
+pub async fn full_track(
+    files: &[(u64, PathBuf)],
+    mut progress: impl FnMut(usize, usize),
+) -> crate::store::Result<Timeline> {
+    use crate::i18n::tr;
+    let root = runtime().ok_or(tr(
+        "Speaker detection is unavailable.",
+        "Wykrywanie mówców jest niedostępne.",
+    ))?;
+    let failed = tr(
+        "Speaker analysis failed. The transcript is unchanged.",
+        "Analiza mówców nie powiodła się. Transkrypcja pozostała bez zmian.",
+    );
+    let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
+    cmd.current_dir(&root)
+        .args(["-I", "-B", "-u", "-c", include_str!("voices.py"), "--full"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().map_err(|_| failed)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut timeline = Timeline::default();
+    let mut last = 0u64;
+    let mut spans_by_file = Vec::new();
+    for (i, (offset, path)) in files.iter().enumerate() {
+        let length = crate::recording::duration_ms(path)?;
+        let base = last;
+        spans_by_file.push((base, length, *offset));
+        if length == 0 {
+            return Err(failed.into());
+        }
+        let mut start = 0;
+        while start < length {
+            let ms = (length - start).min(30000);
+            let audio = crate::recording::computer_clip(path, start, ms)?;
+            let mut buf = Vec::with_capacity(2408 * 600);
+            for (j, chunk) in audio.chunks(1200).enumerate() {
+                let at = base.checked_add(start + j as u64 * 50).ok_or(failed)?;
+                buf.extend_from_slice(&at.to_le_bytes());
+                for sample in chunk {
+                    buf.extend_from_slice(&sample.to_le_bytes());
+                }
+                buf.resize(buf.len() + 2 * (1200 - chunk.len()), 0);
+                last = at.checked_add(50).ok_or(failed)?;
+            }
+            timeout(Duration::from_secs(120), input.write_all(&buf))
+                .await
+                .map_err(|_| failed)?
+                .map_err(|_| failed)?;
+            start += ms;
+            progress(i * 100 + (start * 100 / length) as usize, files.len() * 100);
+        }
+    }
+    drop(input);
+    timeout(Duration::from_secs(180), async {
+        if output.next_line().await?.as_deref() != Some("ready") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        while let Some(line) = output.next_line().await? {
+            let (through, spans) = serde_json::from_str::<(u64, Vec<Span>)>(&line)?;
+            timeline.extend(through, spans)?;
+        }
+        if !child.wait().await?.success() || timeline.through != last || last == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .map_err(|_| failed)?
+    .map_err(|_| failed)?;
+    let mut mapped = Timeline::default();
+    for (base, len, offset) in spans_by_file {
+        let end = offset.checked_add(len).ok_or(failed)?;
+        let spans = timeline
+            .spans
+            .iter()
+            .filter_map(|&(a, b, id)| {
+                let start = a.max(base);
+                let stop = b.min(base + len);
+                (start < stop).then(|| (offset + (start - base), offset + (stop - base), id))
+            })
+            .collect();
+        mapped.extend(end, spans).map_err(|_| failed)?;
+    }
+    Ok(mapped)
 }
 
 fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {

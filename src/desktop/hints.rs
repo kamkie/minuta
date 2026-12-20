@@ -23,30 +23,7 @@ pub(super) struct HintRun {
     pub echoes: HashSet<String>,
     pub goal: String,
 }
-fn wording(text: &str) -> String {
-    let key = hint_key(text);
-    for phrase in [
-        "sprawdźmy czy ",
-        "sprawdź czy ",
-        "let s check whether ",
-        "let s check if ",
-        "check whether ",
-        "check if ",
-        "can you please ",
-        "could you please ",
-        "would you please ",
-        "can you ",
-        "could you ",
-        "would you ",
-        "please ",
-        "proszę ",
-    ] {
-        if let Some(t) = key.strip_prefix(phrase) {
-            return t.to_owned();
-        }
-    }
-    key
-}
+use super::hint_key as wording;
 pub(super) fn spoken(text: &str) -> HashSet<String> {
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(6000))..];
     tail.lines()
@@ -112,7 +89,7 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
     items.push(json!({"text":h.text, "intent":h.intent, "topic":h.topic,
-        "turn_id":turn_id,"quote":quote.split_whitespace().take(32).collect::<Vec<_>>().join(" ")}));
+        "turn_id":turn_id,"quote":quote,"exact":true}));
     items.drain(..items.len().saturating_sub(12));
 }
 
@@ -155,18 +132,16 @@ impl HintRun {
             else {
                 continue;
             };
-            let key = hint_key(quote);
             let evidence = |row: &super::store::TranscriptTurn| {
-                row.turn_id == turn
-                    && format!(" {} ", hint_key(row.visible())).contains(&format!(" {key} "))
-                    && (!self.commentary || row.span.is_some_and(|s| s.source == 0))
+                row.turn_id == turn && row.visible().contains(quote)
             };
-            if !key.is_empty()
+            if !quote.trim().is_empty()
+                && quote.chars().count() <= 600
                 && sent.iter().rev().take(3).any(evidence)
                 && current.iter().any(evidence)
             {
                 h.hidden = true;
-                remember_resolution(state, h, turn, &key);
+                remember_resolution(state, h, turn, quote);
             }
         }
     }
@@ -177,7 +152,6 @@ impl HintRun {
         }
         self.prior.iter().find(|(_, old)| same(old, h)).or_else(|| {
             self.prior.iter().find(|(_, old)| {
-                // An inferred subject links evidence but does not identify a replacement.
                 (item["topic"] == h.topic || item["id"] == h.topic)
                     && !h.topic.is_empty()
                     && old.topic == h.topic
@@ -212,37 +186,12 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
-            if item["update"].is_null() && h.topic.is_empty() && h.kind != "reply" {
-                let words = super::board::keywords(&h.text);
-                let mut matches = state
-                    .topics
-                    .iter()
-                    .filter(|t| {
-                        conversation::open(t) && (!self.commentary || super::board::local(t))
-                    })
-                    .filter(|t| {
-                        let subject = super::board::keywords(&format!("{} {}", t.title, t.quote));
-                        subject.intersection(&words).take(2).count() == 2
-                    });
-                if let Some(t) = matches.next()
-                    && matches.next().is_none()
-                    && let Some(id) = t.fields.get("id").and_then(Value::as_str)
-                {
-                    h.topic = id.into();
-                }
-            }
             if self.checks_only
                 || (!self.requested
                     && h.kind != "reply"
                     && h.kind != "revisit"
                     && resolved(state, &h))
                 || ((self.skip_reply || self.commentary) && h.kind == "reply")
-                || self.commentary
-                    && state.topics.iter().any(|t| {
-                        t.fields.get("id").is_some_and(|id| *id == h.topic)
-                            && t.fields.contains_key("evidence")
-                            && !super::board::local(t)
-                    })
                 || (self.review_followup && !matches!(h.kind.as_str(), "ask" | "clarify"))
             {
                 continue;
@@ -451,11 +400,21 @@ mod tests {
             prior: vec![(old.hint_id, old)],
             ..Default::default()
         };
-        let items = records(r#"{"dismiss":0,"turn_id":4,"quote":"date is irrelevant"}"#);
+        let items = records(r#"{"dismiss":0,"turn_id":4,"quote":"Date, is irrelevant"}"#);
         let rows = [super::super::store::TranscriptTurn::new(
             4,
             "The Date, is irrelevant.",
         )];
+        for quote in ["", " ", "date is irrelevant", "Date is irrelevant", "Datum"] {
+            run.dismiss(
+                &[json!({"dismiss":0,"turn_id":4,"quote":quote})],
+                &rows,
+                &rows,
+                &mut state,
+                &mut live,
+            );
+            assert!(!live[0].hidden);
+        }
         run.dismiss(&items, &rows, &[], &mut state, &mut live);
         assert!(!live[0].hidden);
         live[0].pinned = true;
@@ -468,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn commentary_uses_unique_open_subject() {
+    fn commentary_uses_explicit_open_subject() {
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[{"id":"audio","status":"open","title":"Speaker attribution","quote":"compare overlapping voices","question":{"speaker":"Ja"}}]})).unwrap();
         let mut live = vec![];
         let mut run = HintRun {
@@ -476,7 +435,7 @@ mod tests {
             commentary: true,
             ..Default::default()
         };
-        let raw = r#"{"kind":"suggest","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
+        let raw = r#"{"kind":"suggest","topic":"audio","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
         run.preview(raw, &state, &mut live);
         assert_eq!(live.len(), 1);
         run.publish(raw, &mut state, &mut live, 12);
@@ -488,7 +447,7 @@ mod tests {
             ..Default::default()
         };
         separate.publish(
-            r#"{"kind":"suggest","text":"Measure latency for overlapping voices."}"#,
+            r#"{"kind":"suggest","topic":"audio","intent":"latency","text":"Measure latency for overlapping voices."}"#,
             &mut state,
             &mut live,
             13,
@@ -502,7 +461,7 @@ mod tests {
         remember_resolution(&mut state, &live[0], 4, "already done");
         let mut next = vec![];
         HintRun::default().publish(
-            r#"{"kind":"suggest","intent":"compare","text":"Test overlapping voices again."}"#,
+            r#"{"kind":"suggest","topic":"audio","intent":"compare","text":"Test overlapping voices again."}"#,
             &mut state,
             &mut next,
             14,
@@ -624,7 +583,7 @@ invalid
             ..Default::default()
         };
         let items = records(
-            r#"{"kind":"ask","text":"Explain?"}
+            r#"{"kind":"ask","text":"Could you please explain?"}
 {"kind":"reply","text":"Say yes","intent":"confirm"}
 {"kind":"reply","text":"Say no","intent":"confirm"}
 {"kind":"reply","text":"Seen"}

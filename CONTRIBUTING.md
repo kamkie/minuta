@@ -2,6 +2,12 @@
 
 [Home](README.md) · [User guide](docs/USER_GUIDE.md) · [Continuous integration](https://github.com/kamkie/minuta/actions/workflows/ci.yml)
 
+## Conversation content
+
+**Never add regexes, phrase blocklists, or language-specific word/stop-word lists operating on spoken conversation content in Rust.** Natural-language classification belongs exclusively in LLM prompts and structured JSON schemas. Rust may enforce only language-agnostic structural invariants such as schema types, recent turn IDs, exact nonempty quotes, lengths, rates and Unicode script families. Parsing document formats, timecodes and model IDs is structural. The Windows test suite runs `conversation_content_is_model_classified` to guard this boundary.
+
+Run `cargo test --locked --release multilingual_model_replay -- --ignored --nocapture` with `MINUTA_FIXTURES` set to the parent of the December 20 recordings. The opt-in check sends selected M1, M3 and M4 excerpts plus synthetic German and Czech cases to the personal OpenAI and Gemini profiles and incurs usage charges. M1 supplies the archived spelling repair as context to test vocabulary classification.
+
 ## Build on Windows
 
 Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.
@@ -73,7 +79,9 @@ To measure live hints with synthetic Polish speech, set `MINUTA_SYNTHETIC_DIR` t
 
 To compare hint models, set `MINUTA_HINT_REPLAY` to a saved single-session meeting folder with sequential turn IDs and run `cargo test --locked --release saved_hint_comparison -- --ignored --nocapture`. This sends completed transcript prefixes to the personal OpenAI and Gemini accounts and incurs API charges. It regenerates one shared board at recorded hint request boundaries and prints suggested text, model latency and hint costs. Compare these with the original history in `topics.json`. This approximates live behavior because interim captions, concurrent analysis, UI interactions and live connections are absent.
 
-For a local regression with a saved mixed-audio meeting from the earlier flat board format, set `MINUTA_COMMENTARY_DIR` to a recording folder containing the stereo WAV or FLAC, timed turns, diagnostics, topics and observations with a mic question incorrectly closed by overlapping playback. Run `cargo test --locked --release commentary_recording_replay -- --ignored --nocapture`. The test uses the recorded recognition output and replays the original evidence locally. It writes the resulting board to a temporary directory.
+Set `MINUTA_COMMENTARY_DIR` to the December 20 dual-channel regression recording (M4) and run `cargo test --locked --release commentary_recording_replay -- --ignored` to replay participant evidence with synthetic board and hint responses locally. The same fixture supports `repair_dump_replay` and `playback_gate_replay`. Set `MINUTA_ATTRIBUTION_DIR` to M1 and `MINUTA_TEST_HOME` to the speaker runtime installation folder to run `full_track_attribution_replay` with the same flags.
+
+The opt-in `gemini_cache_replay` sends the M4 transcript through the personal Gemini profile and incurs API charges. It uses Gemini 3.5 Flash by default. Override with `MINUTA_CACHE_MODEL` and optionally set `MINUTA_CACHE_HISTORY` to another meeting folder to prepend its transcript. Use `--ignored --nocapture` to see token counts. Implicit caching can miss even with a stable prefix.
 
 To replay only the local turn detector, set `MINUTA_REPLAY_WAV` to a stereo 24 kHz Minuta WAV or FLAC recording and run `cargo test --locked --release gemini::tests::replay_boundaries -- --ignored --nocapture`. The output gives counts and durations. For a live Gemini test, `gemini::tests::synthetic_stream` sends up to 27.5 seconds of a generated 24 kHz mono PCM16 speech fixture (`MINUTA_SYNTHETIC_WAV`) using the personal Gemini profile. Set `MINUTA_SYNTHETIC_MODEL` to `gemini-transcribe-live-1` or `gemini-3.5-transcribe-live`. This test uses the API and can incur charges.
 

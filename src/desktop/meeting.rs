@@ -2,6 +2,12 @@ use super::view::{clock, column, heading, icon, row};
 use super::*;
 use gpui_kit::component::text::TextView;
 
+// Peak response is immediate. Release by 6 dB per meter tick.
+pub(super) fn meter_width(peak: f32, previous: f32) -> f32 {
+    let level = 1. + peak.clamp(0.001, 1.).log10() / 3.;
+    level.max(previous - 0.1).clamp(0., 1.)
+}
+
 // Turns arrive in start-time order, including late ASR completions. Give
 // interleaved turns a shared scale without changing the order or splitting text.
 pub(super) fn overlaps(rows: &[store::TranscriptTurn]) -> Vec<Option<(u64, u64)>> {
@@ -965,7 +971,7 @@ impl Desktop {
                                     .h_full()
                                     .rounded_full()
                                     .bg(c.primary)
-                                    .w(relative(self.level(i).sqrt())),
+                                    .w(relative(self.meter_width[i])),
                             ),
                     )
                     .when(silent, |d| {
@@ -1072,6 +1078,9 @@ impl Desktop {
 
     fn has_details(&self, cx: &App) -> bool {
         !self.topics.topics.is_empty()
+            || self.topics.memory["spoken_notes"]
+                .as_array()
+                .is_some_and(|n| !n.is_empty())
             || !self.get("manual", cx).trim().is_empty()
             || self
                 .questions

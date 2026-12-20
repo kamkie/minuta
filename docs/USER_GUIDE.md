@@ -91,14 +91,16 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
 - Each profile and the no-account mode have their own vocabulary.
-- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
+- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. Speech providers can supply language tags. Term suggestions and further language recognition use conversation analysis. With analysis off, Minuta relies on provider language tags and manual vocabulary entries. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
+
+The microphone and computer meters span −60 to 0 dBFS with fast attack and gradual decay.
 
 ## Teams speakers
 
 Open the transcript in desktop Teams and keep the meeting window visible. **Test Teams** shows the last six visible entries and the age of the latest change. Type a few words to test matching without recording or using an API key. The test stops when closed. If the panel is missing, restore the meeting window, open **Show transcript**, and leave just one meeting transcript visible.
 
-Minuta reads the visible English or Polish Teams interface through Windows UI Automation. A name marked **(?)** is tentative. The last visible speaker can lag behind the audio. After 15 seconds without a change, panel data becomes stale.
+Minuta reads the visible English or Polish Teams interface through Windows UI Automation. If Teams flattens a name and a clock into one unmarked line in the middle of a turn, Minuta keeps an unfamiliar single word with the speech unless it has a login marker or a known speaker label. This can leave a new speaker unnamed. A name marked **(?)** is tentative. The last visible speaker can lag behind the audio. After 15 seconds without a change, panel data becomes stale.
 
 For a one-on-one call, enable **One-on-one** before recording. Enter the remote speaker’s name or let Teams identify them. Minuta can apply that name to earlier computer audio. A third speaker or multiple remote speakers return matching to individual turns. You can turn off Teams names in **Models and account**.
 
@@ -110,7 +112,7 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. A question or direct request from another speaker can trigger a hint immediately. Minuta waits about 900 ms for other completed statements to settle. While listening, it can also use a changing remote caption after seven seconds. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topic checks still use completed turns. If you comment on another speaker’s point, a pending check can also suggest a follow-up when listening suggestions are on.
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. A question mark in a remote caption can trigger an immediate hint request. Other completed turns, including short exchanges, use the selected cadence (about 900 ms on Balanced). The model decides whether a reply would help. While listening, it can also use a changing remote caption after seven seconds. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topic checks still use completed turns. If you comment on another speaker’s point, a pending check can also suggest a follow-up when listening suggestions are on.
 
 Choose a fast **Hints** model independently of **Topics and live notes** in **Models and account**. Hints use the latest completed analysis and new speaker-labelled turns while conversation analysis runs in parallel. Conversation analysis reads completed turns in batches and remembers questions, answers, and unresolved parts. The separate **Hints** model checks proposed resolutions against the original question and quoted evidence, then suggests what to say. Both calls are billed. The checks can make mistakes, especially when speaker labels are uncertain.
 
@@ -130,12 +132,15 @@ Select the history icon above the live hints or **Hint history** in a saved meet
 
 ### Live notes
 
+Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 seconds” on your microphone. **Spoken notes** displays the requested fact after the next conversation analysis. The model uses the language of the request. Summary generation receives the requested measurements. Spoken interface commands such as “Zrób countdown” do not start a timer or create an action item. When you discuss Minuta itself, summaries can distinguish recorded model usage, cache rates, costs and timings from estimates in the transcript.
+
+
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
 - **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
-- **Topics** combines tracked subjects and generated highlights. Open and deferred topics always show their details. Use **Show covered** to see completed topics. A number beside a title counts related facts. Use the buttons below the details to change the topic status, request a hint, jump to the transcript or remove the topic. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
+- **Topics** combines tracked subjects and generated highlights. Open and deferred topics always show their details. Covered topics show one line each. Select a title to expand or collapse its details. A number beside a title counts related facts. Use the buttons below the details to change the topic status, request a hint, jump to the transcript or remove the topic. **Refresh** reviews recent turns. Earlier Markdown notes remain readable.
 
-When computer audio continues under several microphone turns, Minuta gives your commentary priority. It uses overlap duration to distinguish narration from ordinary interruptions. While this pattern lasts, automatic suggestions focus on your comments, and computer speech cannot close topics. Playback stays in the transcript. Select **Get hint** for a suggestion on demand.
+Computer speech participates in live topics and hints even when speakers overlap. Microphone-only recordings use individual coaching.
 
 The hints header shows when Minuta is listening, processing, waiting, retrying or paused. With metrics enabled, a countdown appears for pending work and changes to a status when the interval expires. Each visible hint keeps its own lifetime.
 
@@ -184,9 +189,11 @@ Select **Quality** to review short, missing, unconfirmed, or unexpected-script t
 - Use **Transcribe again** for one clip, **Edit text** for a local correction, or **Undo change** for the last quality edit. The original transcript is kept in `transcript-original.txt`. Select **Regenerate notes** to refresh the full notes.
 - **Compare with Teams** reads DOCX, VTT, or timestamped TXT locally. For TXT use lines like `[00:03:12] Alex · We approved the pilot.` Minuta estimates the time offset, suggests speaker matches and flags possible gaps. Review a proposed turn before adding it. Older mono recordings have approximate timing.
 
+With the local speaker runtime installed, select **Improve speaker attribution** in **Quality** to reanalyze the entire computer channel and cluster voices across the recording. Only unnamed and numbered automatic labels are eligible. Manual names and Teams matches stay intact. Use **Undo change** to revert or **Regenerate notes** to refresh the summary.
+
 ## History and follow-ups
 
-Select **Copy path** beside **Meeting files** to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows, look for the two overlapping sheets.
+Select **Copy path** beside **Pause** during recording or beside **Meeting files** afterwards to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows, look for the two overlapping sheets.
 
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 
@@ -208,6 +215,8 @@ When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` 
 | Update check | An HTTPS request to GitHub identifying the app version |
 
 **Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history. ChatGPT plan calls count toward token and request totals and are excluded from estimated API charges. Check ChatGPT for actual plan and credit usage.
+
+For Gemini hints, Minuta sends your goal, meeting context and earlier transcript before changing suggestions. On Gemini 2.5 and 3 models, repeated long requests can create a five-minute provider cache of the instructions and earlier content. Storage may incur a separate charge. Gemini 4 handles caching automatically. A repeated request can still show zero cached tokens.
 
 **Hint cache** and **Topic cache** show the share of input tokens served from cache for each task. Select the cost bar to see each model’s percentage next to its cost. Period totals divide all cached input tokens by all input tokens for that task. A measured zero shows as **0.0%**. The percentage is hidden when there are no measured input tokens. Transcript repair is measured in audio seconds and included in transcription cost.
 

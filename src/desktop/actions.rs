@@ -51,6 +51,7 @@ pub(super) enum UiAction {
     Text,
     Repair,
     RepairAll,
+    ImproveSpeakers,
     Undo,
     Reply(Option<usize>),
     IncludeQ(usize),
@@ -95,7 +96,7 @@ pub(super) enum UiAction {
     DeleteRef(usize),
     UndoTopic,
     DeleteTopic(usize),
-    ToggleCovered,
+    ToggleCovered(usize),
     Bring(usize),
     Evidence(usize),
     TurnEvidence(u64),
@@ -126,6 +127,7 @@ pub(super) enum UiAction {
     Choose(String),
     ChooseFirst,
     Delay(String),
+    Cadence(String),
     HintTime(String),
     Effort(&'static str, String),
     NoteTime(String),
@@ -193,44 +195,8 @@ pub(super) fn same_speech(old: &str, current: &[String]) -> bool {
         .eq(current.iter().map(|line| speech(line)))
 }
 
-pub(super) fn direct(words: &str) -> bool {
-    if words.contains(['?', '？']) {
-        return true;
-    }
-    let words = hint_key(words);
-    [
-        "czy ",
-        "jak ",
-        "kiedy ",
-        "dlaczego ",
-        "gdzie ",
-        "kto ",
-        "o której",
-        "co sądzisz",
-        "co myślisz",
-        "możesz ",
-        "proszę ",
-        "powiedz ",
-        "potwierdź ",
-        "wyjaśnij ",
-        "daj znać ",
-        "what ",
-        "why ",
-        "when ",
-        "where ",
-        "who ",
-        "how ",
-        "could you ",
-        "would you ",
-        "can you ",
-        "do you ",
-        "please ",
-        "tell me ",
-        "confirm ",
-        "explain ",
-    ]
-    .iter()
-    .any(|q| words.starts_with(q))
+pub(super) fn question_mark(words: &str) -> bool {
+    words.contains(['?', '？', '؟', '՞', '፧'])
 }
 
 impl Desktop {
@@ -315,7 +281,17 @@ impl Desktop {
                 .zip(&rows)
                 .any(|(l, r)| r.turn_id > previous_id && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
-            if late_mic {
+            if board::overlap(&rows) && rows.iter().any(|r| r.turn_id > previous_id) {
+                let (_, mic, words) = speech(lines.last().unwrap());
+                self.session.interrupted = false;
+                self.session.urgent = !mic && !late_mic && question_mark(words);
+                if (late_mic || mic || self.session.urgent)
+                    && let Some(run) = &mut self.session.hint_run
+                {
+                    run.skip_reply = true;
+                }
+                self.session.hint_due = Some(ms + self.prefs.pace(900));
+            } else if late_mic {
                 // Independent streams can finish in reverse order. A mic
                 // interruption invalidates the pending remote fragment.
                 self.session.urgent = false;
@@ -333,22 +309,8 @@ impl Desktop {
                     .last()
                     .is_none_or(|old| old.turn_id != row.turn_id || old.raw_text != row.raw_text)
                 {
-                    let follow_up = lines.iter().rev().nth(1).is_some_and(|l| {
-                        let (_, user, answer) = speech(l);
-                        user && matches!(
-                            hint_key(answer).as_str(),
-                            "yes" | "tak" | "ok" | "no" | "nie"
-                        )
-                    }) && (1..=4).contains(&words.split_whitespace().count())
-                        && (!words.ends_with('.')
-                            || matches!(
-                                hint_key(words).split_whitespace().next(),
-                                Some("o" | "na" | "at" | "by" | "on")
-                            )
-                            || words.contains(|c: char| c.is_ascii_digit()));
                     self.session.interrupted = mic;
-                    self.session.urgent =
-                        !mic && !words.trim().is_empty() && (direct(words) || follow_up);
+                    self.session.urgent = !mic && question_mark(words);
                     if (mic || self.session.urgent)
                         && let Some(run) = &mut self.session.hint_run
                     {
@@ -357,7 +319,7 @@ impl Desktop {
                         run.skip_reply = true;
                     }
                     self.session.hint_due =
-                        (!mic && words.split_whitespace().count() >= 3).then_some(ms + 900);
+                        (!mic && !words.trim().is_empty()).then_some(ms + self.prefs.pace(900));
                     if mic && self.prefs.listen && board::mic_only(&rows) {
                         self.session.hinted = text.clone();
                     } else if mic || words.trim().is_empty() {
@@ -472,7 +434,13 @@ impl Desktop {
         }
         for r in accepted {
             if let Some(c) = r.correction
-                && !self.session.corrected_terms.contains(&c.likely)
+                && c.vocabulary
+                && crate::discovery::dictionary_term(&c.likely)
+                && !self
+                    .session
+                    .corrected_terms
+                    .iter()
+                    .any(|v| v.to_lowercase() == c.likely.to_lowercase())
             {
                 self.session.corrected_terms.push(c.likely);
             }
@@ -493,11 +461,33 @@ impl Desktop {
         self.update_captions(text, rows, cx);
         Ok(())
     }
-    fn offer_corrections(&mut self) {
+    pub(super) fn offer_corrections(&mut self) {
+        for entry in self.topics.memory["discoveries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(i) = self
+                .suggestions
+                .iter_mut()
+                .find(|s| s["kind"] == entry["kind"] && s["value"] == entry["value"])
+            {
+                if entry["confident"] == true {
+                    i["confident"] = json!(true);
+                }
+            } else {
+                self.suggestions.push(entry.clone());
+            }
+        }
         for term in &self.session.corrected_terms {
-            if !self.suggestions.iter().any(|s| s["value"] == *term) {
+            if !self.suggestions.iter().any(|s| {
+                s["kind"] == "term"
+                    && s["value"]
+                        .as_str()
+                        .is_some_and(|v| v.to_lowercase() == term.to_lowercase())
+            }) {
                 self.suggestions
-                    .push(json!({"kind":"term","value":term,"confident":false}));
+                    .insert(0, json!({"kind":"term","value":term,"confident":false}));
             }
         }
     }
@@ -525,6 +515,7 @@ impl Desktop {
         self.last_hint = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
+        self.meter_width.fill(0.);
         self.update_captions(String::new(), vec![], cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
@@ -896,6 +887,7 @@ impl Desktop {
                         let mut peak = 0f32;
                         for i in 0..2 {
                             let level = v.level(i);
+                            v.meter_width[i] = super::meeting::meter_width(level, v.meter_width[i]);
                             if level > 0.001 {
                                 v.last_signal[i] = v.ms();
                             }
@@ -1004,15 +996,7 @@ impl Desktop {
     fn sync_live(&self, cx: &App) -> Result<()> {
         if self.recording {
             let config = self.config(cx);
-            crate::live_settings(
-                &self.backend,
-                self.id.clone().unwrap(),
-                config.languages,
-                config.keywords,
-                config.polish_context,
-                config.mic_boost,
-                config.noise_reduction,
-            )?;
+            crate::live_settings(&self.backend, self.id.clone().unwrap(), config)?;
         }
         Ok(())
     }
@@ -1088,6 +1072,9 @@ impl Desktop {
         self.ui.progress_count = None;
         self.busy = Some(match &action {
             Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
+            Edit::ImproveSpeakers => {
+                tr("Analyzing the full recording…", "Analizuję całe nagranie…")
+            }
             Edit::Inspect => tr("Checking the transcript…", "Sprawdzam transkrypcję…"),
             _ => tr(
                 "Saving transcript changes…",
@@ -1350,6 +1337,7 @@ impl Desktop {
                 );
                 self.editing = Some(index);
             }
+            A::ImproveSpeakers if idle => self.review(Edit::ImproveSpeakers, w, cx),
             A::Text | A::Repair | A::RepairAll | A::Undo if idle => {
                 let turn = self
                     .editing

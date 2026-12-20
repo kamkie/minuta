@@ -241,6 +241,8 @@ impl Desktop {
                 };
                 let group = if *id == selected {
                     0
+                } else if *kind == "speech" && model_order(id).0 {
+                    100
                 } else if quick {
                     1
                 } else {
@@ -516,6 +518,10 @@ impl Desktop {
             },
         );
     }
+    pub(super) fn delay_enabled(&self, cx: &App) -> bool {
+        let speech = self.get("speech", cx);
+        self.idle() || self.recording && speech.starts_with("gpt-") && speech.contains("-live")
+    }
     pub(super) fn settings_action(
         &mut self,
         action: A,
@@ -612,6 +618,12 @@ impl Desktop {
                 .map(str::to_owned);
 
                 if let Some(id) = id {
+                    if self.recording
+                        && matches!(self.ui.picker.as_str(), "hint_model" | "memory_model")
+                        && self.get(&self.ui.picker, cx) != id
+                    {
+                        self.switch_analysis_model(self.ui.picker == "hint_model");
+                    }
                     self.set(if browse { "speech" } else { &self.ui.picker }, &id, w, cx);
                     self.ui.picker.clear();
                     self.suggest_models(w, cx);
@@ -621,9 +633,28 @@ impl Desktop {
                     return Err(t("Whisper is for transcription only.").into());
                 }
             }
-            A::Delay(arg) if idle => {
-                self.set("delay", arg, w, cx);
+            A::Cadence(arg) => {
+                if arg == self.prefs.cadence {
+                    return Ok(());
+                }
+                let old = self.prefs.pace(2);
+                self.prefs.cadence = arg;
+                let now = self.ms();
+                let rescale = |at: u64| {
+                    now.saturating_add(
+                        at.saturating_sub(now).saturating_mul(self.prefs.pace(2)) / old,
+                    )
+                };
+                self.session.memory_due = rescale(self.session.memory_due);
+                self.session.hint_budget_ms = rescale(self.session.hint_budget_ms);
+                if self.session.hint_due.is_some() {
+                    self.session.hint_due = Some(now + self.prefs.pace(900));
+                }
                 self.persist(cx)?;
+            }
+            A::Delay(arg) if self.delay_enabled(cx) => {
+                self.set("delay", arg, w, cx);
+                self.apply(cx)?;
             }
             A::Effort(field, value) => {
                 let model = self.get(field, cx);
@@ -775,6 +806,16 @@ impl Preferences {
         }
     }
 }
+impl Preferences {
+    pub(super) fn pace(&self, ms: u64) -> u64 {
+        match self.cadence.as_str() {
+            "fast" => ms / 2,
+            "economy" => ms * 2,
+            _ => ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{custom_id, quick_model};

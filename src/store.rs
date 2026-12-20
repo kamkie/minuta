@@ -428,6 +428,8 @@ pub fn question_context(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Correction {
+    #[serde(default)]
+    pub vocabulary: bool,
     pub heard: String,
     pub likely: String,
     pub reason: String,

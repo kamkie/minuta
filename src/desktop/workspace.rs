@@ -43,6 +43,7 @@ pub(super) struct MeetingSession {
     pub selected: Option<usize>,
     pub priority: String,
     pub held_hints: Vec<(String, hints::HintRun)>,
+    pub hint_cache: crate::notes::HintCache,
     pub hint_run: Option<hints::HintRun>,
     pub analysis_misses: u8,
     pub hint_misses: u8,
@@ -51,7 +52,7 @@ pub(super) struct MeetingSession {
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
-    pub show_covered: bool,
+    pub expanded_covered: Option<String>,
     pub undo_topic: Option<(usize, store::Topic, bool)>,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
@@ -561,7 +562,13 @@ impl Desktop {
                 self.session.undo_topic = Some((i, item, true));
                 self.session.selected = None;
             }
-            A::ToggleCovered => self.session.show_covered = !self.session.show_covered,
+            A::ToggleCovered(n) => {
+                if let Some(item) = self.topics.topics.get(n) {
+                    let key = board::topic_key(item);
+                    self.session.expanded_covered =
+                        (self.session.expanded_covered.as_ref() != Some(&key)).then_some(key);
+                }
+            }
             A::Bring(i) if self.recording && self.prefs.analysis => {
                 self.save_topics(cx)?;
                 if let Some(topic) = self.topics.topics.get(i) {

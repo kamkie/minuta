@@ -10,32 +10,8 @@ type Words = HashSet<String>;
 fn words(s: &str) -> Words {
     norm(s)
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
-        .filter(|s| {
-            s.chars().count() > 1
-                && !s.chars().all(char::is_numeric)
-                && !matches!(
-                    *s,
-                    "jak"
-                        | "czy"
-                        | "the"
-                        | "and"
-                        | "dla"
-                        | "jest"
-                        | "oraz"
-                        | "sie"
-                        | "tak"
-                        | "nie"
-                        | "ja"
-                        | "to"
-                        | "na"
-                        | "do"
-                        | "po"
-                        | "co"
-                        | "od"
-                        | "rozmowcy"
-                )
-        })
-        .map(|w| w.chars().take(5).collect())
+        .filter(|s| s.chars().count() > 1 && !s.chars().all(char::is_numeric))
+        .map(str::to_owned)
         .collect()
 }
 pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> Vec<String> {
@@ -44,21 +20,34 @@ pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> V
     }
     let focus = words(focus);
     let recent = words(&text[text.ceil_char_boundary(text.len().saturating_sub(1400))..]);
+    // Use inverse frequency over candidate chunks. A ubiquitous token
+    // should contribute less than a match unique to one reference.
     let mut ranked = vec![];
+    let mut frequency = HashMap::<String, usize>::new();
     for (file, data) in files {
         for (i, line) in data.lines().enumerate() {
             for chunk in line.trim().chars().collect::<Vec<_>>().chunks(600) {
                 let part = chunk.iter().collect::<String>();
-                let tokens = words(&part);
-                let score = tokens.intersection(&focus).count() * 4
-                    + tokens.intersection(&recent).count() * 2;
-                if score > 0 {
-                    ranked.push((score, format!("{}:{} · {}", file, i + 1, part)))
+                let mut tokens = words(&part);
+                tokens.retain(|t| focus.contains(t) || recent.contains(t));
+                if !tokens.is_empty() {
+                    for t in &tokens {
+                        *frequency.entry(t.clone()).or_default() += 1;
+                    }
+                    ranked.push((tokens, format!("{}:{} · {}", file, i + 1, part)));
                 }
             }
         }
     }
-    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    ranked.sort_by_cached_key(|(tokens, _)| {
+        let score = |query: &Words| {
+            tokens
+                .intersection(query)
+                .map(|t| 1_000_000 / frequency[t])
+                .sum::<usize>()
+        };
+        std::cmp::Reverse((score(&focus), score(&recent)))
+    });
     ranked.into_iter().take(4).map(|r| r.1).collect()
 }
 
@@ -129,10 +118,7 @@ fn parse_docx(path: &Path) -> Result<Vec<Turn>> {
                 cap[1].trim().into(),
                 lines.collect::<Vec<_>>().join(" "),
             ));
-        } else if let Some(last) = out.last_mut()
-            && !first.to_lowercase().contains("transkrypcj")
-            && !first.to_lowercase().contains("stopped transcription")
-        {
+        } else if let Some(last) = out.last_mut() {
             last.2.push(' ');
             last.2.push_str(line.trim());
         }
@@ -446,6 +432,20 @@ mod tests {
             .unwrap();
         archive.finish().unwrap();
         assert_eq!(parse_docx(&path).unwrap(), expected);
+    }
+    #[test]
+    fn reference_focus_precedes_incidental_transcript_matches() {
+        let text = format!("incidental\n{}", "budget\n".repeat(5));
+        let result = excerpts(&[("a".into(), text)], "budget", "incidental");
+        assert_eq!(result.len(), 4);
+        assert!(result.iter().all(|line| line.ends_with("budget")));
+    }
+
+    #[test]
+    fn rare_reference_matches_outrank_common_overlap() {
+        let text = format!("{}unique", "alpha beta gamma\n".repeat(12));
+        let result = excerpts(&[("a".into(), text)], "", "alpha beta gamma unique");
+        assert_eq!(result[0], "a:13 · unique");
     }
     #[test]
     fn only_relevant_excerpts_and_resized_jpegs() {

@@ -434,56 +434,88 @@ fn speaker(value: &str) -> bool {
         )
 }
 
-fn inline_name(label: &str) -> bool {
-    let label = label.trim();
-    if !label.contains(char::is_whitespace) {
-        // A single login can be lowercase. Bare time qualifiers are speech.
-        return !matches!(
-            label.to_lowercase().as_str(),
-            "o" | "od"
-                | "na"
-                | "do"
-                | "po"
-                | "przed"
-                | "około"
-                | "koło"
-                | "at"
-                | "after"
-                | "before"
-                | "around"
-                | "from"
-                | "until"
-                | "by"
-        );
+// Unmarked inline headers must separate speech. Do not infer identity
+// from a speaker's spelling or the wall-clock gap between turns.
+fn clock_suffix(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let mut last = words.next_back()?;
+    if last.eq_ignore_ascii_case("am") || last.eq_ignore_ascii_case("pm") {
+        last = words.next_back()?;
     }
-    label.split_whitespace().all(|word| {
-        word.starts_with(char::is_uppercase)
-            || word.starts_with('(')
-            || matches!(
-                word,
-                "de" | "van" | "von" | "der" | "da" | "di" | "la" | "le" | "du" | "bin"
-            )
-    })
+    timestamp(last).then_some(last)
+}
+
+// Teams may flatten a label and a timestamp into one unmarked text node.
+// A bare word and a clock are indistinguishable from ordinary speech.
+// For previously unseen labels accept login markers or a multicomponent
+// display name. Mixed-case connectors also need clock continuity.
+fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
+    let label = label.trim();
+    let mut parts = label.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return label.contains(['.', '@', '_'])
+            && label.chars().next().is_some_and(char::is_alphanumeric)
+            && label.ends_with(char::is_alphanumeric);
+    };
+    let capital = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() && !c.is_lowercase())
+    };
+    if !capital(first) || !capital(last) || label.contains(':') {
+        return false;
+    }
+    let mut mixed = false;
+    for part in parts {
+        if !capital(part) {
+            if part.chars().count() > 3 {
+                return false;
+            }
+            mixed = true;
+        }
+    }
+    if !mixed {
+        return true;
+    }
+    let clock = |s: &str| -> Option<u32> {
+        let mut words = s.split_whitespace();
+        let (h, m) = words.next()?.split_once(':')?;
+        let mut h = h.parse::<u32>().ok()?;
+        if let Some(suffix) = words.next() {
+            h %= 12;
+            if suffix.eq_ignore_ascii_case("pm") {
+                h += 12;
+            }
+        }
+        Some(h * 60 + m.parse::<u32>().ok()?)
+    };
+    clock(previous)
+        .zip(clock(stamp))
+        .is_some_and(|(a, b)| (b + 1440 - a % 1440) % 1440 <= 5)
 }
 
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
-    let mut headers = vec![];
+    let mut headers: Vec<(usize, usize, &str, &str)> = vec![];
     for (i, (line, author)) in lines.iter().enumerate() {
-        let mut words = line.split_whitespace();
-        let mut last = words.next_back().unwrap_or_default();
-        if last.eq_ignore_ascii_case("am") || last.eq_ignore_ascii_case("pm") {
-            last = words.next_back().unwrap_or_default();
-        }
-        if timestamp(last) {
+        if let Some(last) = clock_suffix(line) {
             let (name, time) = line.rsplit_once(last).unwrap();
-            // Inside an existing turn, a trailing wall-clock time can be
-            // part of the speech. Check the entire candidate name.
-            if !headers.is_empty()
+            let stamp = line[line.len() - time.len() - last.len()..].trim();
+            if let Some(&(_, end, _, previous)) = headers.last()
                 && !*author
                 && !name.trim().is_empty()
                 && !name.trim_end().ends_with([',', '•'])
                 && last.matches(':').count() == 1
-                && !inline_name(name)
+                && !headers.iter().any(|h| h.2 == name.trim())
+                && (end == i
+                    || !inline_header(name, previous, stamp)
+                    || lines.get(i + 1).is_some_and(|(next, marked)| {
+                        *marked
+                            || clock_suffix(next)
+                                .is_some_and(|stamp| next.trim_start().starts_with(stamp))
+                    }))
             {
                 continue;
             }
@@ -499,12 +531,7 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
             {
                 headers.pop();
             }
-            headers.push((
-                start,
-                i + 1,
-                name,
-                line[line.len() - time.len() - last.len()..].trim(),
-            ));
+            headers.push((start, i + 1, name, stamp));
         } else if *author {
             headers.push((i, i + 1, line.as_str(), ""));
         }
@@ -563,6 +590,22 @@ mod tests {
     fn inline_names_and_clock_qualifiers_are_distinct() {
         for phrase in [
             "We start after 14:30",
+            "o 12:30",
+            "around 12:30 PM",
+            "około 12:15",
+            "we start after 12:30",
+            "At 14:30",
+            "Around 3:30 PM",
+            "After 14:30",
+            "Około 14:30",
+            "Before 9:00",
+            "Jutro 14:30",
+            "O 14:30",
+            "Let's meet Friday 14:30",
+            "See you Friday 14:30",
+            "Back on Monday 9:30",
+            "Call me Monday 14:30",
+            "Mam spotkanie z Anną 14:30",
             "około 14:30",
             "around 3:30 PM",
             "o godzinie 14:30",
@@ -584,7 +627,67 @@ mod tests {
             assert_eq!(rows[0].text, format!("{phrase} Ok."));
             assert_eq!(rows[1].name, "Thanh Do");
             assert_eq!(rows[2].name, "Kim Na");
+            let mid = parse(&lines(&["Jan", "12:01", "Update.", phrase, "Ok."]));
+            assert_eq!(mid.len(), 1, "{phrase}");
+            assert_eq!(mid[0].text, format!("Update. {phrase} Ok."));
         }
+    }
+
+    #[test]
+    fn pending_header_is_not_part_of_the_previous_speech() {
+        let entries = parse(&lines(&[
+            "Jan",
+            "12:01",
+            "Long update.",
+            "Ania Nowak 12:08",
+        ]));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "Long update.");
+    }
+
+    #[test]
+    fn inline_speaker_changes_after_a_long_gap() {
+        let input = lines(&[
+            "Jan",
+            "12:01",
+            "Long update.",
+            "More.",
+            "Ania Nowak 12:08",
+            "Tak.",
+        ]);
+        let entries = parse(&input);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "Long update. More.");
+        assert_eq!(entries[1].name, "Ania Nowak");
+        assert_eq!(entries[1].text, "Tak.");
+        for name in ["ania", "anna nowak", "小林"] {
+            let label = format!("{name} 12:08");
+            let entries = parse(&lines(&[
+                name, "11:56", "Start.", "Jan", "12:01", "Update.", &label, "Hello",
+            ]));
+            assert_eq!(entries[2].name, name);
+        }
+    }
+
+    #[test]
+    fn header_timing_supports_lowercase_and_author_metadata() {
+        let mut input = lines(&[
+            "Jan",
+            "12:01",
+            "Hello",
+            "ania 12:03",
+            "Other",
+            "At 14:30",
+            "mira 15:00",
+            "Hello",
+        ]);
+        input[3].1 = true;
+        input[6].1 = true;
+        let entries = parse(&input);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].name, "ania");
+        assert_eq!(entries[1].text, "Other At 14:30");
+        assert_eq!(entries[2].name, "mira");
     }
 
     #[test]

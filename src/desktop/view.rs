@@ -697,6 +697,13 @@ impl Desktop {
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
+            if self.id.is_some() {
+                actions = actions.child(
+                    self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
+                        .child(icon(Glyph::Copy, 16., cx))
+                        .when(width >= 1000., |b| b.child(t("Copy path"))),
+                );
+            }
             for (id, text) in [(A::Pause, pause), (A::Stop, t("Stop"))] {
                 let stop = id == A::Stop;
                 actions = actions.child(

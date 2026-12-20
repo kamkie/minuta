@@ -375,6 +375,7 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
         prefix
     };
     row.correction = Some(Correction {
+        vocabulary: false,
         heard: word.into(),
         likely: String::new(),
         reason: "script".into(),
@@ -391,6 +392,7 @@ pub struct Captions {
     turns: BTreeMap<(u64, usize), TranscriptTurn>,
     next_id: u64,
     pub voices: crate::voices::Timeline,
+    pub filtered: BTreeMap<(u64, usize), String>,
     pub spans: BTreeMap<(u64, usize), (u64, u64)>,
     pub pair: bool,
     pub assigned: Option<String>,
@@ -495,9 +497,17 @@ impl Captions {
         }
         // A new ASR decode replaces a provisional Whisper block. Relabels
         // and display corrections never allocate an identity.
-        self.next_id += 1;
-        let mut row = TranscriptTurn::new(self.next_id, &text);
+        let mut row = TranscriptTurn::new(self.next_id + 1, &text);
         script_guard(&mut row, &self.languages);
+        if row.visible().trim().is_empty() {
+            self.filtered.insert(key, text);
+            self.lines.remove(&key);
+            self.turns.remove(&key);
+            self.matches.remove(&key);
+            return;
+        }
+        self.filtered.remove(&key);
+        self.next_id += 1;
         self.turns.insert(key, row);
         self.lines.insert(key, text);
     }
@@ -527,25 +537,15 @@ impl Captions {
         if line.is_empty() {
             return;
         }
-        // A Whisper block can be extended repeatedly. Count each new phrase
-        // once even when the previous ending gains different punctuation.
-        let prior = self
-            .lines
-            .get(&(ms, src))
-            .map_or(0, |old| old.split_whitespace().count());
-        if prior == 0 {
-            self.discovery.observe_with_language(line, language);
-        } else {
-            let added = line
-                .split_whitespace()
-                .skip(prior)
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !added.is_empty() {
-                self.discovery.observe_with_language(&added, language);
-            }
-        }
+        let fresh = !self.lines.contains_key(&(ms, src));
         self.commit_line((ms, src), line.replace(['\n', '\r'], " "));
+        if self.filtered.contains_key(&(ms, src)) {
+            self.revision += 1;
+            return;
+        }
+        if fresh && let Some(language) = language {
+            self.discovery.provider_language(language);
+        }
         if !self.panel.is_empty() {
             self.matches.remove(&(ms, src));
             self.align(ms);
@@ -868,10 +868,13 @@ impl Captions {
                         .iter()
                         .any(|other| other.windows(mic.len()).any(|part| part == mic))
             })
-            .map(|((src, _), line)| {
+            .filter_map(|((src, _), line)| {
                 let mut row = TranscriptTurn::new(0, line.trim());
                 script_guard(&mut row, &self.languages);
                 let line = row.visible();
+                if line.trim().is_empty() {
+                    return None;
+                }
                 let name = if *src == 1 {
                     if let Some(name) = self.assigned.as_deref().or_else(|| {
                         crate::speakers::by_text(&self.panel, line).filter(|name| {
@@ -883,14 +886,14 @@ impl Captions {
                     }) {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
-                        return format!("{} (?) · {}", name, line.trim());
+                        return Some(format!("{} (?) · {}", name, line.trim()));
                     } else {
                         LABELS[*src]
                     }
                 } else {
                     LABELS[*src]
                 };
-                format!("{} · {}", name, line.trim())
+                Some(format!("{} · {}", name, line.trim()))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1079,10 +1082,13 @@ impl Detector {
         } else {
             f64::from(*history.select_nth_unstable(i).1)
         };
-        if self.levels.len() == 40 {
-            self.levels.pop_front();
+        // Filtered silence is not a measurement of the room noise floor.
+        if rms > 0. {
+            if self.levels.len() == 40 {
+                self.levels.pop_front();
+            }
+            self.levels.push_back(rms as u16);
         }
-        self.levels.push_back(rms as u16);
         let threshold = (noise * 2.5).clamp(42.0, 115.0);
         let weak = rms > threshold;
         let speech = rms > 115.0
@@ -1232,7 +1238,7 @@ async fn stream(
     let mut turns = Turns::default();
     let initial = settings.borrow().clone();
     let mut gate = Gate::new(initial.adaptive);
-    let responsive = source == 1 && initial.delay == "minimal";
+    let mut responsive = source == 1 && initial.delay == "minimal";
     let mut applied = (!settings.has_changed().unwrap_or(false)).then_some(initial);
     let mut closing = false;
     let mut last = Instant::now();
@@ -1250,7 +1256,7 @@ async fn stream(
                 if changed.is_err(){listening=false;continue}
                 let next=settings.borrow_and_update().clone();
                 let noise_changed=source==0 && applied.as_ref().is_none_or(|prev| next.noise_reduction!=prev.noise_reduction);
-                let text_changed=applied.as_ref().is_none_or(|prev| next.languages!=prev.languages || next.keywords!=prev.keywords || next.polish_context!=prev.polish_context);
+                let text_changed=applied.as_ref().is_none_or(|prev| next.delay!=prev.delay || next.languages!=prev.languages || next.keywords!=prev.keywords || next.polish_context!=prev.polish_context);
                 if !noise_changed && !text_changed{
                     applied=Some(next);
                     continue
@@ -1309,6 +1315,7 @@ async fn stream(
                         if (v["type"]=="session.updated" || v["type"]=="transcription_session.updated")
                             && let Some(next)=pending.take()
                         {
+                            responsive=source==1 && next.delay=="minimal";
                             applied=Some(next);
                         }
                         if turns.event(source,&v,&mut c)?{
