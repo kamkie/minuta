@@ -388,7 +388,7 @@ impl Desktop {
             d = d.child(self.small(labels.join(" · ")));
         }
         d = d.child(self.button(A::Picker("browse"), t("Browse all provider models"), cx));
-        if speech.starts_with("gpt-") && speech.contains("live") {
+        if speech.starts_with("gpt-") && speech.contains("-live") {
             d=d.child(t("Latency")).child(self.menu(A::Delay,&self.get("delay",cx),[("minimal","Minimal"),("low","Low"),("medium","Medium"),("high","High · more context"),("xhigh","Highest")].map(|(k,v)|(k,t(v).into())).to_vec(),cx))
           .child(self.small(t("For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.")));
         }
