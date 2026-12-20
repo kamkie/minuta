@@ -2,6 +2,26 @@ use super::{A, Desktop, Page, Preferences, actions::split_line, backend, view::c
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
 use super::actions::{Intent, VoiceAction};
+#[gpui_kit::test]
+fn muted_mic_preview_skips_empty_hint_without_disabling_hints(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.voice_commands = true;
+            v.prefs.analysis = true;
+            v.recording = true;
+            v.captions(String::new(), cx);
+            v.meter = serde_json::json!({"preview":"Ja · Draft", "ms":3000});
+            v.session.hint_requested = true;
+            v.request("hint", w, cx).unwrap();
+            assert_eq!(v.session.hint_block, Some("no_turn"));
+            assert!(!v.session.hint_requested);
+            assert!(!v.session.failed.contains(&"hint"));
+            assert!(!v.streams.contains_key("hint"));
+        })
+    });
+}
+
 #[test]
 fn muted_intents_are_typed() {
     for action in ["ask", "note", "add_topic", "hint", "ignore"] {

@@ -1164,6 +1164,11 @@ impl Desktop {
             live::meeting_speech(preview)
         };
         let preview = audible.trim();
+        if self.prefs.voice_commands && preview.is_empty() && !self.has_meeting_speech() {
+            self.session.hint_requested = false;
+            self.hint_blocked("hint_skipped", "no_turn");
+            return None;
+        }
         let commentary = hint_focus(&self.turns, preview, requested)
             .filter(|_| {
                 self.lines
