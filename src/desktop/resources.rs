@@ -20,7 +20,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
     GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
-    Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
+    Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
@@ -227,6 +227,9 @@ pub(super) fn t(key: &str) -> &str {
         "Cancel" => "Anuluj",
         "Save" => "Zapisz",
         "Meeting files" => "Pliki spotkania",
+        "Copy meeting path" => "Kopiuj ścieżkę do folderu spotkania",
+        "Copy path" => "Kopiuj ścieżkę",
+        "Meeting path copied" => "Skopiowano ścieżkę do folderu spotkania",
         "Resume" => "Wznów",
         "Final note" => "Notatka końcowa",
         "Detailed notes" => "Notatki szczegółowe",

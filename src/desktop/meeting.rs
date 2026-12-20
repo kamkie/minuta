@@ -1146,6 +1146,11 @@ impl Desktop {
                     .gap_1p5()
                     .child(div().flex_1().child(self.small(clock(self.ms()))))
                     .child(
+                        self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
+                            .child(icon(Glyph::Copy, 16., cx))
+                            .when(width >= 530., |b| b.child(t("Copy path"))),
+                    )
+                    .child(
                         self.control(A::Folder, t("Meeting files"), false, true, cx)
                             .child(icon(Glyph::Folder, 16., cx))
                             .child(t("Meeting files")),

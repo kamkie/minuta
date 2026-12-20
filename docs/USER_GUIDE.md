@@ -179,6 +179,8 @@ Select **Quality** to review short, missing, unconfirmed, or unexpected-script t
 
 ## History and follow-ups
 
+Select **Copy path** beside **Meeting files** to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows, look for the two overlapping sheets.
+
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 
 **Resume** records another segment with the current devices and models, preserving the timeline, notes, questions, and costs. New segments are numbered from `audio-0002.flac`. Minuta backs up the earlier export as `Minuta-przed-0002.md` before updating it.
