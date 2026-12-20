@@ -466,11 +466,12 @@ fn inline_header(label: &str, previous: &str, stamp: &str) -> bool {
         {
             return true;
         }
-        if label.contains(char::is_uppercase) {
-            return false;
-        }
+        return false;
     } else if label.contains(['.', '@', '_']) || (capital(first) && first.chars().count() >= 3) {
         return true;
+    }
+    if !capital(first) {
+        return false;
     }
     let clock = |s: &str| -> Option<u32> {
         let mut words = s.split_whitespace();
@@ -583,6 +584,10 @@ mod tests {
     fn inline_names_and_clock_qualifiers_are_distinct() {
         for phrase in [
             "We start after 14:30",
+            "o 12:30",
+            "around 12:30 PM",
+            "około 12:15",
+            "we start after 12:30",
             "At 14:30",
             "O 14:30",
             "Let's meet Friday 14:30",
@@ -631,8 +636,10 @@ mod tests {
         assert_eq!(entries[1].text, "Tak.");
         for name in ["ania", "anna nowak", "小林"] {
             let label = format!("{name} 12:08");
-            let entries = parse(&lines(&["Jan", "12:01", "Update.", &label, "Hello"]));
-            assert_eq!(entries[1].name, name);
+            let entries = parse(&lines(&[
+                name, "11:56", "Start.", "Jan", "12:01", "Update.", &label, "Hello",
+            ]));
+            assert_eq!(entries[2].name, name);
         }
     }
 
@@ -648,6 +655,7 @@ mod tests {
             "mira 15:00",
             "Hello",
         ]);
+        input[3].1 = true;
         input[6].1 = true;
         let entries = parse(&input);
         assert_eq!(entries.len(), 3);
