@@ -325,6 +325,27 @@ struct CaptureClock {
 }
 
 impl CaptureClock {
+    fn sample(stream: &Stream) -> Self {
+        // A preemption here would offset this device for the entire recording.
+        // Use the midpoint of the tightest of three host-clock brackets.
+        let (_, clock) = std::array::from_fn::<_, 3, _>(|_| {
+            let before = Instant::now();
+            let stamp = stream.now();
+            let span = before.elapsed();
+            (
+                span,
+                Self {
+                    stream: stamp,
+                    host: before + span / 2,
+                },
+            )
+        })
+        .into_iter()
+        .min_by_key(|(span, _)| *span)
+        .unwrap();
+        clock
+    }
+
     fn delay(&self, now: Instant, timestamp: cpal::InputStreamTimestamp) -> Duration {
         let capture = timestamp.capture;
         let elapsed = now.duration_since(self.host);
@@ -377,10 +398,7 @@ where
         },
         None,
     )?;
-    anchor.get_or_init(|| CaptureClock {
-        stream: stream.now(),
-        host: Instant::now(),
-    });
+    anchor.get_or_init(|| CaptureClock::sample(&stream));
     Ok(stream)
 }
 
