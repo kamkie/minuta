@@ -1242,6 +1242,8 @@ mod tests {
             };
             let hint = body("hint");
             assert!(hint.contains("live meeting coach"));
+            assert!(hint.contains("never suggest writing or taking notes"));
+            assert!(hint.contains("note-taking prompts"));
             assert!(hint.contains("Answer the latest unresolved question"));
             assert!(hint.contains("ttl_s") && hint.contains("guidance.current"));
             let analysis = body("memory");
