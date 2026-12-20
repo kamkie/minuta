@@ -2283,12 +2283,12 @@ fn conversation_content_is_model_classified() {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     #[rustfmt::skip]
     const FIELDS:&[&str]=&["question","asked","evidence","known","progress","gaps","kind","focus","role",
-        "purpose","memory_model","hint_model","memory","hint","title","goal","context","pair","manual",
+        "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","context","pair","manual",
         "topic","speaker","edit","hint_filter"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
         "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred",
-        "ru","uk","be","sr","bg","mk","kk","mn","ky","tg"];
+        "left","up","right","down","md","txt","csv","br","cr","Ja","Rozmówcy","ru","uk","be","sr","bg","mk","kk","mn","ky","tg"];
     fn string(token: &TokenTree) -> Option<String> {
         let TokenTree::Literal(l) = token else {
             return None;
@@ -2354,6 +2354,8 @@ fn conversation_content_is_model_classified() {
                                     | "gemini-"
                                     | "gpt-"
                                     | "_prompt"
+                                    | "am"
+                                    | "pm"
                                     | "_model"
                                     | "\\r\\n"
                                     | "memory"
@@ -2375,10 +2377,63 @@ fn conversation_content_is_model_classified() {
         ("assistant", include_str!("assistant.rs")),
         ("conversation", include_str!("conversation.rs")),
         ("actions", include_str!("actions.rs")),
+        ("workspace", include_str!("workspace.rs")),
+        (
+            "teams headers",
+            include_str!("../teams.rs")
+                .split_once("fn nearby_clock")
+                .unwrap()
+                .1,
+        ),
+        (
+            "reference ranking",
+            include_str!("documents.rs")
+                .split_once("type Words")
+                .unwrap()
+                .1
+                .split_once("fn jpeg")
+                .unwrap()
+                .0,
+        ),
         ("discovery", include_str!("../discovery.rs")),
     ] {
         if let Err(e) = inspect(source.parse().unwrap()) {
             panic!("{file}: {e} — classify conversation content in the model schema");
+        }
+    }
+    // The remaining production patterns parse file layouts, model IDs or
+    // Unicode script families. A new source file must not bypass the guard.
+    let mut pending = vec![std::path::PathBuf::from("src")];
+    while let Some(dir) = pending.pop() {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let file = file.unwrap();
+            let path = file.path();
+            if file.file_type().unwrap().is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|s| s != "rs") || path.ends_with("desktop/tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path)
+                .unwrap()
+                .parse::<TokenStream>()
+                .unwrap()
+                .to_string();
+            let allowed = if path.ends_with("desktop/documents.rs")
+                || path.ends_with("desktop/settings.rs")
+            {
+                3
+            } else if path.ends_with("src/live.rs") {
+                2
+            } else {
+                0
+            };
+            assert!(
+                source.matches("Regex :: new").count() <= allowed,
+                "unexpected regex in {}",
+                path.display()
+            );
         }
     }
     for bad in [
