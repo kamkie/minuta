@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn muted_fast_decode_waits_for_the_covering_sample() {
+    for confirmed in [true,false] {
+        let mut c=Captions::default();
+        let t=std::time::Instant::now();
+        c.observe_mute(0,Some((t,true)));
+        c.spans.insert((650,0),(1100,0));
+        c.insert(650,0,"test");
+        assert!(c.transcript().is_empty());
+        assert!(c.observe_mute(1300,Some((t+Duration::from_millis(1300),confirmed))));
+        assert_eq!(c.mic_label(650),if confirmed { MUTED } else { "Ja" });
+        assert_eq!(c.turns().len(),1);
+    }
+}
+
+#[test]
 fn muted_coverage_never_rewinds_on_pause() {
     let mut history=MuteHistory::default();
     let t=std::time::Instant::now();

@@ -52,6 +52,7 @@ pub struct MuteHistory {
     read: Option<std::time::Instant>,
     intervals: Vec<(u64, u64)>,
     labels: BTreeMap<u64, String>,
+    pending:BTreeMap<u64,String>,
 }
 impl MuteHistory {
     // Only extend the covered audio interval on a new UIA sample. Missing
@@ -554,26 +555,20 @@ impl Captions {
             .collect()
     }
     fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
-        let previous = self.mute.intervals.last().map_or(0, |p| p.1);
         self.mute.observe(ms, sample);
-        if self.mute.state == Some(true)
-            && self
-                .turns
-                .keys()
-                .rev()
-                .take_while(|(start, _)| ms.saturating_sub(*start) < 120_000)
-                .any(|&key| {
-                    key.1 == 0
-                        && self
-                            .spans
-                            .get(&key)
-                            .is_some_and(|&(end, _)| end > previous && self.mute.covers(key.0, end))
-                })
-        {
-            self.revision += 1;
-            return true;
+        if self.mute.pending.is_empty(){return false}
+        let mut changed=false;
+        for (start,line) in std::mem::take(&mut self.mute.pending){
+            if self.awaiting_mute(start) {self.mute.pending.insert(start,line);}
+            else { self.commit_line((start,0),line);changed=true; }
         }
-        false
+        if changed {self.revision+=1;}
+        changed
+    }
+    fn awaiting_mute(&self,start:u64)->bool {
+        self.mute.state==Some(true) && self.mute.intervals.last().is_some_and(|&(from,through)|{
+            start>=from.saturating_add(600) && self.spans.get(&(start,0)).is_some_and(|&(end,_)|end>through)
+        })
     }
     fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
@@ -615,6 +610,12 @@ impl Captions {
         true
     }
     fn commit_line(&mut self, key: (u64, usize), text: String) {
+        // A fast decode may beat the next UIA sample. Publish it once
+        // the interval covers the end or the signal is lost.
+        if key.1==0 && self.awaiting_mute(key.0) {
+            self.mute.pending.insert(key.0,text);
+            return
+        }
         if self.lines.get(&key) == Some(&text) {
             return;
         }
@@ -1677,6 +1678,10 @@ pub async fn run(
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let mut c=feed.lock().unwrap();
+        if c.observe_mute(stamp,None){c.checkpoint(&dir);}
     }
     drop(shutdown);
     drop(senders);
