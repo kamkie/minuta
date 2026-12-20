@@ -423,9 +423,11 @@ impl Desktop {
                 .zip(&rows)
                 .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
         let ms = self.ms();
-        let muted_only = lines.len() > same
-            && same == self.lines.len()
-            && lines[same..].iter().all(|l| live::muted_line(l));
+        let muted_only = !ids
+            && self.lines[same..]
+                .iter()
+                .filter(|l| !live::muted_line(l))
+                .eq(lines[same..].iter().filter(|l| !live::muted_line(l)));
         if self.recording && !relabeled && !display_only && !muted_only && !changed_mute {
             self.session.latest_change_ms = ms;
             self.session.hint_block = None;
@@ -494,7 +496,7 @@ impl Desktop {
         }
         conversation::reconcile_turns(&mut self.topics, &text, &rows);
         self.session.addressed.retain(|a| a.valid(&rows));
-        if relabeled || display_only {
+        if relabeled || display_only || muted_only {
             for anchor in [
                 &mut self.session.initial_text,
                 &mut self.last_analysis,
