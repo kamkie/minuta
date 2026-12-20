@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) fn spoken_note(raw: &str) -> Option<&str> {
     static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:(?:proszę|please|minuta)[, ]+)?(?:zanotuj|zapisz(?: w notat(?:ce|kach))?|zrób notatkę|note(?: down)?|take a note|(?:czy )?(?:mógłbyś|mogłabyś|możesz)\b.{0,75}?\b(?:w notatce|zanotować|zapisać).{0,35}?napisać(?:,? od razu)?)[,: ]+(?:(?:że|that)\s+)?(?:od razu,? że )?(.+)$").unwrap()
+        regex::Regex::new(r"(?i)^(?:(?:proszę|please|minuta)[, ]+)?(?:zanotuj|zapisz(?: w notat(?:ce|kach)|,? że)|zrób notatkę|note (?:down|that)|take a note|(?:czy )?(?:mógłbyś|mogłabyś|możesz)\b.{0,75}?\b(?:w notatce|zanotować|zapisać).{0,35}?napisać(?:,? od razu)?)[,: ]+(?:(?:że|that)\s+)?(?:od razu,? że )?(.+)$").unwrap()
     });
     let fact = NOTE
         .captures(raw.trim())?
@@ -328,6 +328,8 @@ pub(super) mod tests {
         );
         assert!(ui_command("Zrób countdown."));
         assert!(spoken_note("Nie zapisuj nic").is_none());
+        assert!(spoken_note("Zapisz plik").is_none());
+        assert!(spoken_note("Note the difference").is_none());
     }
     #[test]
     fn overlapping_remote_is_a_participant() {

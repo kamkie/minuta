@@ -92,6 +92,13 @@ pub(super) fn duplicates_note(text: &str, notes: &str) -> bool {
     notes.lines().any(|line| hint_key(line) == key)
 }
 
+fn local_command(turn: &Value) -> bool {
+    turn["speaker"] == "Ja"
+        && turn["text"]
+            .as_str()
+            .is_some_and(|s| super::board::ui_command(s) || super::board::spoken_note(s).is_some())
+}
+
 fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usize>, data: &Value) {
     for h in data["highlights"].as_array().into_iter().flatten() {
         let Some(id) = h["turn_id"].as_u64() else {
@@ -101,14 +108,11 @@ fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usiz
             .get(new.clone())
             .unwrap_or_default()
             .iter()
-            .find(|t| t["turn_id"] == id)
+            .find(|t| t["turn_id"] == id && !local_command(t))
             .and_then(|t| t["text"].as_str())
         else {
             continue;
         };
-        if super::board::ui_command(raw) || super::board::spoken_note(raw).is_some() {
-            continue;
-        }
         let text = field(h, "text", 480);
         let quote = field(h, "quote", 600);
         let Ok(kind) = serde_json::from_value(h["kind"].clone()) else {
@@ -208,10 +212,7 @@ pub(super) fn merge(
         let Some(turn) = turns.get(index) else {
             continue;
         };
-        if turn["text"]
-            .as_str()
-            .is_some_and(|s| super::board::ui_command(s) || super::board::spoken_note(s).is_some())
-        {
+        if local_command(turn) {
             continue;
         }
         let quote = field(change, "quote", 600);
@@ -598,6 +599,14 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_note_is_participant_evidence() {
+        let mut turn =
+            serde_json::json!({"speaker":"Ada","text":"Note that we approved the budget"});
+        assert!(!super::local_command(&turn));
+        turn["speaker"] = serde_json::json!("Ja");
+        assert!(super::local_command(&turn));
+    }
     #[test]
     fn only_confirmed_raw_evidence_can_be_a_decision() {
         use Kind::*;
