@@ -10,32 +10,8 @@ type Words = HashSet<String>;
 fn words(s: &str) -> Words {
     norm(s)
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
-        .filter(|s| {
-            s.chars().count() > 1
-                && !s.chars().all(char::is_numeric)
-                && !matches!(
-                    *s,
-                    "jak"
-                        | "czy"
-                        | "the"
-                        | "and"
-                        | "dla"
-                        | "jest"
-                        | "oraz"
-                        | "sie"
-                        | "tak"
-                        | "nie"
-                        | "ja"
-                        | "to"
-                        | "na"
-                        | "do"
-                        | "po"
-                        | "co"
-                        | "od"
-                        | "rozmowcy"
-                )
-        })
-        .map(|w| w.chars().take(5).collect())
+        .filter(|s| s.chars().count() > 1 && !s.chars().all(char::is_numeric))
+        .map(str::to_owned)
         .collect()
 }
 pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> Vec<String> {
@@ -129,10 +105,7 @@ fn parse_docx(path: &Path) -> Result<Vec<Turn>> {
                 cap[1].trim().into(),
                 lines.collect::<Vec<_>>().join(" "),
             ));
-        } else if let Some(last) = out.last_mut()
-            && !first.to_lowercase().contains("transkrypcj")
-            && !first.to_lowercase().contains("stopped transcription")
-        {
+        } else if let Some(last) = out.last_mut() {
             last.2.push(' ');
             last.2.push_str(line.trim());
         }

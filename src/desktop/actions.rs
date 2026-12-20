@@ -195,44 +195,8 @@ pub(super) fn same_speech(old: &str, current: &[String]) -> bool {
         .eq(current.iter().map(|line| speech(line)))
 }
 
-pub(super) fn direct(words: &str) -> bool {
-    if words.contains(['?', '？']) {
-        return true;
-    }
-    let words = hint_key(words);
-    [
-        "czy ",
-        "jak ",
-        "kiedy ",
-        "dlaczego ",
-        "gdzie ",
-        "kto ",
-        "o której",
-        "co sądzisz",
-        "co myślisz",
-        "możesz ",
-        "proszę ",
-        "powiedz ",
-        "potwierdź ",
-        "wyjaśnij ",
-        "daj znać ",
-        "what ",
-        "why ",
-        "when ",
-        "where ",
-        "who ",
-        "how ",
-        "could you ",
-        "would you ",
-        "can you ",
-        "do you ",
-        "please ",
-        "tell me ",
-        "confirm ",
-        "explain ",
-    ]
-    .iter()
-    .any(|q| words.starts_with(q))
+pub(super) fn question_mark(words: &str) -> bool {
+    words.contains(['?', '？', '؟', '՞', '፧'])
 }
 
 impl Desktop {
@@ -320,7 +284,7 @@ impl Desktop {
             if board::overlap(&rows) && rows.iter().any(|r| r.turn_id > previous_id) {
                 let (_, mic, words) = speech(lines.last().unwrap());
                 self.session.interrupted = false;
-                self.session.urgent = !mic && !late_mic && direct(words);
+                self.session.urgent = !mic && !late_mic && question_mark(words);
                 if (late_mic || mic || self.session.urgent)
                     && let Some(run) = &mut self.session.hint_run
                 {
@@ -345,22 +309,15 @@ impl Desktop {
                     .last()
                     .is_none_or(|old| old.turn_id != row.turn_id || old.raw_text != row.raw_text)
                 {
+                    // A short exchange can warrant a fast request. The model
+                    // decides whether there is anything to answer.
                     let follow_up = lines.iter().rev().nth(1).is_some_and(|l| {
-                        let (_, user, answer) = speech(l);
-                        user && matches!(
-                            hint_key(answer).as_str(),
-                            "yes" | "tak" | "ok" | "no" | "nie"
-                        )
-                    }) && (1..=4).contains(&words.split_whitespace().count())
-                        && (!words.ends_with('.')
-                            || matches!(
-                                hint_key(words).split_whitespace().next(),
-                                Some("o" | "na" | "at" | "by" | "on")
-                            )
-                            || words.contains(|c: char| c.is_ascii_digit()));
+                        let (_, user, prior) = speech(l);
+                        user && (1..=2).contains(&prior.split_whitespace().count())
+                    }) && (1..=2).contains(&words.split_whitespace().count());
                     self.session.interrupted = mic;
                     self.session.urgent =
-                        !mic && !words.trim().is_empty() && (direct(words) || follow_up);
+                        !mic && !words.trim().is_empty() && (question_mark(words) || follow_up);
                     if (mic || self.session.urgent)
                         && let Some(run) = &mut self.session.hint_run
                     {
@@ -448,21 +405,6 @@ impl Desktop {
         self.turns = std::rc::Rc::new(rows);
         self.lines = std::rc::Rc::new(lines);
         self.transcript = text;
-        if self.recording {
-            let notes = board::spoken_notes(&self.turns, &self.transcript);
-            if (!notes.is_empty() || self.topics.memory["spoken_notes"].is_array())
-                && self.topics.memory["spoken_notes"] != json!(notes)
-            {
-                if !self.topics.memory.is_object() {
-                    self.topics.memory = json!({});
-                }
-                self.topics.memory["spoken_notes"] = json!(notes);
-                self.session.memory_due = ms;
-                if let Err(e) = self.save_topics(cx) {
-                    self.message = e;
-                }
-            }
-        }
     }
     pub(super) fn apply_corrections(
         &mut self,
@@ -499,8 +441,13 @@ impl Desktop {
         }
         for r in accepted {
             if let Some(c) = r.correction
+                && c.vocabulary
                 && crate::discovery::dictionary_term(&c.likely)
-                && !self.session.corrected_terms.contains(&c.likely)
+                && !self
+                    .session
+                    .corrected_terms
+                    .iter()
+                    .any(|v| v.to_lowercase() == c.likely.to_lowercase())
             {
                 self.session.corrected_terms.push(c.likely);
             }
@@ -521,11 +468,33 @@ impl Desktop {
         self.update_captions(text, rows, cx);
         Ok(())
     }
-    fn offer_corrections(&mut self) {
+    pub(super) fn offer_corrections(&mut self) {
+        for entry in self.topics.memory["discoveries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(i) = self
+                .suggestions
+                .iter_mut()
+                .find(|s| s["kind"] == entry["kind"] && s["value"] == entry["value"])
+            {
+                if entry["confident"] == true {
+                    i["confident"] = json!(true);
+                }
+            } else {
+                self.suggestions.push(entry.clone());
+            }
+        }
         for term in &self.session.corrected_terms {
-            if !self.suggestions.iter().any(|s| s["value"] == *term) {
+            if !self.suggestions.iter().any(|s| {
+                s["kind"] == "term"
+                    && s["value"]
+                        .as_str()
+                        .is_some_and(|v| v.to_lowercase() == term.to_lowercase())
+            }) {
                 self.suggestions
-                    .push(json!({"kind":"term","value":term,"confident":false}));
+                    .insert(0, json!({"kind":"term","value":term,"confident":false}));
             }
         }
     }

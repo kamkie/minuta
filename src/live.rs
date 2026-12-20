@@ -375,6 +375,7 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
         prefix
     };
     row.correction = Some(Correction {
+        vocabulary: false,
         heard: word.into(),
         likely: String::new(),
         reason: "script".into(),
@@ -536,28 +537,14 @@ impl Captions {
         if line.is_empty() {
             return;
         }
-        // A Whisper block can be extended repeatedly. Count each new phrase
-        // once even when the previous ending gains different punctuation.
-        let prior = self
-            .lines
-            .get(&(ms, src))
-            .map_or(0, |old| old.split_whitespace().count());
+        let fresh = !self.lines.contains_key(&(ms, src));
         self.commit_line((ms, src), line.replace(['\n', '\r'], " "));
         if self.filtered.contains_key(&(ms, src)) {
             self.revision += 1;
             return;
         }
-        if prior == 0 {
-            self.discovery.observe_with_language(line, language);
-        } else {
-            let added = line
-                .split_whitespace()
-                .skip(prior)
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !added.is_empty() {
-                self.discovery.observe_with_language(&added, language);
-            }
+        if fresh && let Some(language) = language {
+            self.discovery.provider_language(language);
         }
         if !self.panel.is_empty() {
             self.matches.remove(&(ms, src));

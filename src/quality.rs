@@ -816,6 +816,7 @@ impl Archive {
             if let Some(row) = &mut t.layer {
                 row.display_text = repaired.clone();
                 row.correction = Some(store::Correction {
+                    vocabulary: false,
                     heard: row.raw_text.clone(),
                     likely: repaired.clone(),
                     reason: "repair".into(),

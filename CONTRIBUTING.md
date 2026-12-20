@@ -2,6 +2,12 @@
 
 [Home](README.md) · [User guide](docs/USER_GUIDE.md) · [Continuous integration](https://github.com/kamkie/minuta/actions/workflows/ci.yml)
 
+## Conversation content
+
+**Never add regexes, phrase blocklists, or language-specific word/stop-word lists operating on spoken conversation content in Rust.** Natural-language classification belongs exclusively in LLM prompts and structured JSON schemas. Rust may enforce only language-agnostic structural invariants such as schema types, recent turn IDs, exact nonempty quotes, lengths, rates and Unicode script families. Parsing document formats, timecodes and model IDs is structural. The Windows test suite runs `conversation_content_is_model_classified` to guard this boundary.
+
+Run `cargo test --locked --release multilingual_model_replay -- --ignored --nocapture` with `MINUTA_FIXTURES` set to the parent of the December 20 recordings. The opt-in check sends selected M1, M3 and M4 excerpts plus synthetic German and Czech cases to the personal OpenAI and Gemini profiles and incurs usage charges. M1 supplies the archived spelling repair as context to test vocabulary classification.
+
 ## Build on Windows
 
 Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.

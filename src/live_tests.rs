@@ -1,15 +1,14 @@
 use super::*;
 
 #[test]
-fn discovery_counts_only_new_words_in_revised_whisper_blocks() {
+fn discovery_counts_metadata_once_per_revised_block() {
     let mut c = Captions::default();
-    c.insert(100, 0, "GitLab.");
-    c.insert(100, 0, "GitLab, Kubernetes.");
-    c.insert(100, 0, "GitLab, Kubernetes. API.");
-    let terms = c.discovery.candidates();
-    for term in ["GitLab", "Kubernetes", "API"] {
-        assert!(terms.iter().any(|t| t.value == term && t.count == 1));
-    }
+    c.insert_language(100, 0, "GitLab.", Some("cs"));
+    c.insert_language(100, 0, "GitLab, Kubernetes.", Some("cs"));
+    let items = c.discovery.candidates();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].value, "cs");
+    assert_eq!(items[0].count, 1);
 }
 
 #[tokio::test]

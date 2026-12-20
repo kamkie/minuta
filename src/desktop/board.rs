@@ -1,51 +1,10 @@
 //! Fold quoted facts into the same durable rows as manually tracked subjects.
 use super::{
     actions, conversation, hint_key,
-    store::{Highlight, Kind, MeetingTopics, Topic, TopicStatus, TranscriptTurn},
+    store::{Highlight, MeetingTopics, Topic, TopicStatus, TranscriptTurn},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-
-pub(super) fn spoken_note(raw: &str) -> Option<&str> {
-    static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:(?:proszę|please|minuta)[, ]+)?(?:zanotuj|zapisz(?: w notat(?:ce|kach)|,? że)|zrób notatkę|note (?:down|that)|take a note|(?:czy )?(?:mógłbyś|mogłabyś|możesz)\b.{0,75}?\b(?:w notatce|zanotować|zapisać).{0,35}?napisać(?:,? od razu)?)[,: ]+(?:(?:że|that)\s+)?(?:od razu,? że )?(.+)$").unwrap()
-    });
-    let fact = NOTE
-        .captures(raw.trim())?
-        .get(1)?
-        .as_str()
-        .trim()
-        .trim_end_matches('?')
-        .trim();
-    (!fact.is_empty()).then_some(fact)
-}
-pub(super) fn ui_command(text: &str) -> bool {
-    matches!(
-        hint_key(text).as_str(),
-        "zrób countdown"
-            | "zrób odliczanie"
-            | "uruchom odliczanie"
-            | "start countdown"
-            | "start a countdown"
-            | "start the countdown"
-    )
-}
-
-pub(super) fn spoken_notes(rows: &[TranscriptTurn], text: &str) -> Vec<Value> {
-    rows.iter()
-        .zip(text.lines())
-        .filter_map(|(r, line)| {
-            if !r
-                .span
-                .map_or_else(|| actions::split_line(line).1 == "Ja", |s| s.source == 0)
-            {
-                return None;
-            }
-            let fact = spoken_note(r.visible())?;
-            Some(json!({"turn_id":r.turn_id,"text":fact}))
-        })
-        .collect()
-}
+use std::collections::HashMap;
 
 pub(super) fn overlap(rows: &[TranscriptTurn]) -> bool {
     let Some(last) = rows.last().and_then(|r| r.span) else {
@@ -77,56 +36,7 @@ pub(super) fn local(topic: &Topic) -> bool {
         .any(|key| topic.fields.get(*key).is_some_and(|e| e["speaker"] == "Ja"))
 }
 
-pub(super) fn keywords(s: &str) -> HashSet<String> {
-    hint_key(s)
-        .split_whitespace()
-        .filter(|w| {
-            w.chars().count() >= 4
-                && !matches!(
-                    *w,
-                    "this"
-                        | "that"
-                        | "they"
-                        | "there"
-                        | "their"
-                        | "would"
-                        | "should"
-                        | "about"
-                        | "with"
-                        | "from"
-                        | "have"
-                        | "into"
-                        | "when"
-                        | "what"
-                        | "were"
-                        | "will"
-                        | "also"
-                        | "says"
-                        | "speaker"
-                        | "presenter"
-                        | "plans"
-                        | "very"
-                        | "just"
-                        | "than"
-                        | "then"
-                        | "more"
-                        | "only"
-                        | "other"
-                        | "something"
-                        | "teraz"
-                        | "jest"
-                        | "jako"
-                        | "które"
-                        | "tego"
-                        | "żeby"
-                        | "przez"
-                )
-        })
-        .map(|w| w.trim_end_matches('s').chars().take(7).collect())
-        .collect()
-}
-
-fn affinity(topic: &Topic, h: &Highlight, words: &HashSet<String>, mic: bool) -> usize {
+fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     if !h.topic.is_empty() && topic.fields.get("id") == Some(&json!(h.topic)) {
         return 100;
     }
@@ -155,24 +65,7 @@ fn affinity(topic: &Topic, h: &Highlight, words: &HashSet<String>, mic: bool) ->
     {
         return 80;
     }
-    // Only observations use fuzzy matching. Two separate actions or questions
-    // can share the same words, deadline or even a transcript turn.
-    if h.kind != Kind::Observation || !h.subject.is_empty() {
-        return 0;
-    }
-    let count = |s: &str| keywords(s).intersection(words).count();
-    let score = count(&topic.title)
-        .max(count(&topic.detail))
-        .max(count(&topic.quote))
-        .max(
-            topic
-                .related
-                .iter()
-                .map(|v| count(&v.text).max(count(&v.quote)))
-                .max()
-                .unwrap_or_default(),
-        );
-    if score >= 2 { score.min(50) } else { 0 }
+    0
 }
 
 fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
@@ -240,24 +133,20 @@ pub(super) fn consolidate(
         let evidence =
             json!({"index":i,"turn_id":h.turn_id,"speaker":speaker,"time":time,"quote":h.quote});
         let mic = speaker == "Ja";
-        let words = keywords(&format!("{} {}", h.text, h.quote));
         let best = state
             .topics
             .iter()
             .enumerate()
-            .map(|(n, t)| (affinity(t, &h, &words, mic), n))
+            .map(|(n, t)| (affinity(t, &h, mic), n))
             .filter(|(score, _)| *score > 0)
             .max();
-        if let Some((score, n)) = best {
+        if let Some((_, n)) = best {
             let target = &mut state.topics[n];
             if legacy || conversation::open(target) {
                 attach(target, h, evidence);
                 continue;
             }
-            // Respect closed subjects without swallowing a new, loosely related fact.
-            if score >= 80 {
-                continue;
-            }
+            continue;
         }
         let mut fields = serde_json::Map::new();
         let mut serial = 0;
@@ -329,19 +218,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn spoken_measurements_are_notes_not_commands() {
-        let text = "Czy mógłbyś mi gdzieś tam w action albo w notatce napisać, że od razu, że to było 30 sekund?";
-        assert_eq!(spoken_note(text), Some("to było 30 sekund"));
-        assert_eq!(
-            spoken_note("Zanotuj, że test trwał 2 s."),
-            Some("test trwał 2 s.")
-        );
-        assert!(ui_command("Zrób countdown."));
-        assert!(spoken_note("Nie zapisuj nic").is_none());
-        assert!(spoken_note("Zapisz plik").is_none());
-        assert!(spoken_note("Note the difference").is_none());
-    }
-    #[test]
     fn overlapping_remote_is_a_participant() {
         let (_, rows) = sample();
         assert!(mic_only(&rows[1..3]));
@@ -352,8 +228,8 @@ pub(super) mod tests {
     fn updates_share_one_lifecycle_and_retain_distinct_evidence() {
         let (text, rows) = sample();
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[],"highlights":[
-            {"kind":"observation","turn_id":2,"text":"Add search filters","quote":"search filters"},
-            {"kind":"observation","turn_id":3,"text":"Remember search filters","quote":"Search filters"},
+            {"kind":"observation","turn_id":2,"subject":"Search","text":"Add search filters","quote":"search filters"},
+            {"kind":"observation","turn_id":3,"subject":"Search","text":"Remember search filters","quote":"Search filters"},
             {"kind":"question","turn_id":3,"text":"Who owns the search filters?","quote":"Search filters"},
             {"kind":"action","turn_id":2,"text":"Text I already wrote","quote":"better"}
         ]})).unwrap();

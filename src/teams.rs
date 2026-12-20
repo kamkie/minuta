@@ -436,34 +436,18 @@ fn speaker(value: &str) -> bool {
 
 fn inline_name(label: &str) -> bool {
     let label = label.trim();
+    let mut parts = label.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
     if !label.contains(char::is_whitespace) {
-        // A single login can be lowercase. Bare time qualifiers are speech.
-        return !matches!(
-            label.to_lowercase().as_str(),
-            "o" | "od"
-                | "na"
-                | "do"
-                | "po"
-                | "przed"
-                | "około"
-                | "koło"
-                | "at"
-                | "after"
-                | "before"
-                | "around"
-                | "from"
-                | "until"
-                | "by"
-        );
+        return first.starts_with(char::is_uppercase)
+            || first.contains(['.', '@', '_'])
+            || !first.chars().any(char::is_lowercase);
     }
-    label.split_whitespace().all(|word| {
-        word.starts_with(char::is_uppercase)
-            || word.starts_with('(')
-            || matches!(
-                word,
-                "de" | "van" | "von" | "der" | "da" | "di" | "la" | "le" | "du" | "bin"
-            )
-    })
+    let last = parts.next_back().unwrap_or_default();
+    first.starts_with(char::is_uppercase)
+        && (last.starts_with(char::is_uppercase) || last.ends_with(')'))
 }
 
 fn parse(lines: &[(String, bool)]) -> Vec<Entry> {

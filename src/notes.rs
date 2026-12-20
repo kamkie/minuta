@@ -106,6 +106,23 @@ const MEETING_INSTRUCTIONS: &str = "Pomagasz uczestnikowi spotkania. Rozmówcy m
      Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
      materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.";
 
+// Shared by the HTTP and socket paths. Keep optional board deltas compatible
+// with providers that support only text and with incremental JSON responses.
+fn memory_schema() -> Value {
+    let array = |fields: Value| {
+        let keys = fields.as_object().unwrap().keys().collect::<Vec<_>>();
+        json!({"type":"array","items":{"type":"object","properties":fields,"required":keys}})
+    };
+    let id = json!({"type":"integer","minimum":1});
+    let text = json!({"type":"string","minLength":1});
+    json!({"type":"object","properties":{
+        "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
+        "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text})),
+        "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
+        "discoveries":array(json!({"turn_id":id,"kind":{"enum":["term","language"]},"value":text,"quote":text}))
+    }})
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -142,11 +159,16 @@ fn request_body(
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
             input["active_hints"] = json!(extra.active_hints);
+            input["guidance"] = json!(extra.guidance);
             r#"Maintain a meeting board in the conversation language. Ja is the user. Return one compact JSON object like {"phase":"discussion","changes":[],"highlights":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes array. Include focus, role, purpose only when changed. Use listening for presentations/media. Keep purpose across tangents. Use only new transcript indices >= first_new as evidence, quote exact raw substrings. Output only changes, omit empty optional fields.
 changes entries: {id (existing only),title,intent,kind,asked (spoken request index),turn (evidence index),quote,state,known,gaps:[]}. Track independently answerable gaps relevant to Ja and substantive subjects when listening even without goal. Reuse IDs, preserve facts. When Ja explicitly confirms a check passed, mark that check answered with the confirming quote even if Ja asked the original question. Track a separate concern (such as accuracy after confirming the model setting) as its own topic. Use lowercase state. open/partial needs gaps or ongoing presentation facts. answered, negative or deferred needs explicit matching evidence, known result and no gaps. No topic changes on tangents.
 There is ONE board. Group related observations under a stable subject, even across intervening turns. Use changes to update that topic's cumulative known facts. Never repeat the same content in two lists. For important additional facts or standalone items use highlights such as {"subject":"Search","topic":"item-1","kind":"action","text":"Repair search","turn_id":123,"quote":"Please fix search"}. Reuse the topic id or omit it for a new subject. Omit filler and play-by-play. Use concise wording without speaker prefixes. Use replaces (exact previous text) for corrections. Skip duplicates of [My note]. Use stable turn_id. For both lists kind is one of: decision only for explicit confirmed agreement, action for requests to fix/do something (even questions), deferred for postponed evaluation, question for open questions, observation for tentative remarks or brainstorming. Include only stated owners/deadlines.
 Computer speech is a meeting participant even during overlap, language switches, playback or interviews. Track each speaker’s substantive points. Use relevant answers from either channel for topic updates and closure.
-addressed entries: {index (active_hints),turn,quote} for every suggestion answered, completed, superseded by changed facts, or challenged by the user. Require evidence specific to each hint. Generic acknowledgments and unrelated actions do not resolve hints. Match the particular suggestion and quote the evidence immediately, including while its topic stays open. Distinguish plans and reading aloud from completion. corrections entries: {turn_id,heard,likely,reason,confidence:0.98} only minimal high-confidence name/term repairs supported by context, exact heard substring."#.to_owned()
+Use the entire turn, including uncertainty, negation and context, to decide kind. Mark a decision only for a confirmed agreement. Assign related observations to an explicit subject or topic ID, including paraphrases.
+For addressed, index identifies active_hints. Use turn_id (not index) for the evidence. Report only newly resolved suggestions.
+For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes or highlights. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes, changes, actions and highlights. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
+For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
+For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id for all four arrays."#.to_owned()
         }
         "hint" => {
             input["recent_hints"] = json!(extra.recent_hints);
@@ -231,7 +253,9 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
     let mut instructions = format!("{MEETING_INSTRUCTIONS}\n{task}");
     if mode == "memory" {
         instructions = task;
-        instructions.push_str("\nSpoken notes are already captured verbatim. Keep them separate from tasks. UI commands such as start a countdown are not meeting actions. Never claim to execute them.");
+        instructions
+            .push_str("\nJSON Schema for the optional arrays, each entry requires all fields: ");
+        instructions.push_str(&memory_schema().to_string());
         if extra.skip_highlights {
             instructions.push_str("\nThis update is for topics and checks only. Omit highlights.");
         }
@@ -244,8 +268,11 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
         input["minuta_diagnostics"] = extra.diagnostics.clone();
         instructions.push_str("\nInclude spoken_notes as explicit observations with their exact facts and measurements. Do not claim UI commands were executed. Use minuta_diagnostics only when participants discuss Minuta itself. Prefer measured usage, cache rates, model IDs, prices and timings over spoken estimates or recognition errors. Distinguish current settings from measured history. Do not infer missing metrics.");
     }
+    if matches!(mode, "memory" | "hint") {
+        instructions.push_str("\nApply these rules in every language. Only resolve a specific hint when new evidence actually answers, completes, supersedes or explicitly rejects that exact suggestion. Never use generic acknowledgments, filler, reading a hint aloud, plans or unrelated turns as dismissal evidence. Quote the exact non-empty substring from the cited turn_id, including case and punctuation. guidance.minuta.microphone_active and local_turn_count describe recent transcribed microphone turns. When active, never suggest checking whether the microphone is connected, selected, enabled or responding. Avoid any checks contradicted by live state. Do not suggest executing app commands or pretend to execute them.");
+    }
     if mode == "hint" && extra.guidance["direct"] != true {
-        instructions.push_str("\nYou are Minuta's live meeting assistant. guidance.minuta describes the current app settings and last measured request durations. Use those facts when the user discusses Minuta itself. guidance.resolved records completed hints and transcript evidence. When microphone_transcribed is true, the microphone is already delivering speech. Skip basic selection and signal checks. Dismiss only for explicit evidence about this exact suggestion, never a generic acknowledgment. Compare the latest turn with the topic's known facts, open gaps, personal notes, current hints and resolved actions. Prefer a genuinely new decision, missing detail or testable next step. Acknowledge a completed check by moving to its implications. If the best suggestion would merely paraphrase the speaker, repeat an earlier recommendation or ask to log an observation already recorded, return checks only.");
+        instructions.push_str("\nYou are Minuta's live meeting assistant. guidance.minuta describes the current app settings and last measured request durations. Use those facts when the user discusses Minuta itself. guidance.resolved records completed hints and transcript evidence. Compare the latest turn with the topic's known facts, open gaps, personal notes, current hints and resolved actions. Prefer a genuinely new decision, missing detail or testable next step. Acknowledge a completed check by moving to its implications. If the best suggestion would merely paraphrase the speaker, repeat an earlier recommendation or ask to log an observation already recorded, return checks only.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\n[My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
@@ -1278,11 +1305,55 @@ mod tests {
                 assert!(body.contains("Uzgodnić plan wydania"));
                 assert!(body.contains("Brakuje daty"));
                 assert_eq!(body.contains("first_new"), mode == "memory");
-                assert_eq!(body.contains("guidance"), mode == "hint");
+                assert_eq!(body.contains("guidance"), matches!(mode, "memory" | "hint"));
             }
         }
     }
 
+    #[test]
+    fn multilingual_structured_contract() {
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            for sample in [
+                "Zanotuj, że trwało to 30 sekund",
+                "Note that it took 30 seconds",
+                "Notiere bitte 30 Sekunden",
+                "Zapiš prosím 30 sekund",
+            ] {
+                let extra = Extra {
+                    turns: vec![json!({"index":0,"turn_id":41,"text":sample,"speaker":"Ja"})],
+                    guidance: json!({"minuta":{"microphone_active":true,"local_turn_count":3}}),
+                    ..Default::default()
+                };
+                for mode in ["memory", "hint"] {
+                    let payload = request_body(model, mode, "", "", sample, "", &extra)
+                        .unwrap()
+                        .to_string();
+                    for key in [
+                        "microphone_active",
+                        "local_turn_count",
+                        "generic acknowledgments",
+                        "unrelated turns",
+                        "turn_id",
+                    ] {
+                        assert!(payload.contains(key), "{key}");
+                    }
+                    if mode == "memory" {
+                        for key in [
+                            "spoken_notes",
+                            "vocabulary",
+                            "boolean",
+                            "non-executable UI command",
+                            "inflected phrases",
+                            "discoveries",
+                        ] {
+                            assert!(payload.contains(key), "{key}");
+                        }
+                    }
+                    assert!(payload.contains(sample));
+                }
+            }
+        }
+    }
     #[test]
     fn gemini_hint_prefix_is_stable() {
         let payload = |tail: &str| {

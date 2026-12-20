@@ -91,7 +91,7 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
 - Each profile and the no-account mode have their own vocabulary.
-- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
+- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. Speech providers can supply language tags. Term suggestions and further language recognition use conversation analysis. With analysis off, Minuta relies on provider language tags and manual vocabulary entries. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
 The microphone and computer meters span −60 to 0 dBFS with fast attack and gradual decay.
@@ -132,7 +132,7 @@ Select the history icon above the live hints or **Hint history** in a saved meet
 
 ### Live notes
 
-Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 seconds” on your microphone. **Spoken notes** displays the fact when the caption completes. Summary generation receives the requested measurements. Spoken interface commands such as “Zrób countdown” do not start a timer or create an action item. When you discuss Minuta itself, summaries can distinguish recorded model usage, cache rates, costs and timings from estimates in the transcript.
+Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 seconds” on your microphone. **Spoken notes** displays the requested fact after the next conversation analysis. The model uses the language of the request. Summary generation receives the requested measurements. Spoken interface commands such as “Zrób countdown” do not start a timer or create an action item. When you discuss Minuta itself, summaries can distinguish recorded model usage, cache rates, costs and timings from estimates in the transcript.
 
 
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.

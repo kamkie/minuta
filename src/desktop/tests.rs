@@ -412,7 +412,7 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.recording = false;
             v.paused = false;
             v.captions("[00:02] Ja · Question answered".into(),cx);
-            let addressed=serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"Question answered"},{"index":1,"turn":0,"quote":"Question answered"}]});
+            let addressed=serde_json::json!({"addressed":[{"index":0,"turn_id":1,"quote":"Question answered"},{"index":1,"turn_id":1,"quote":"Question answered"}]});
             let submitted=[(v.hints[1].hint_id,"Question A".into(),String::new()),(v.hints[2].hint_id,"Question B".into(),String::new())];
             v.session.addressed=super::assistant::addressed_hints(&addressed,&submitted,&v.turns,0..1);
             v.hover=true;
@@ -1485,6 +1485,7 @@ fn correction_icon_explains_the_edit_on_hover_and_click(cx: &mut TestAppContext)
             let mut turn = crate::store::TranscriptTurn::new(47, "Meet at Harbor Hall.");
             turn.display_text = "Meet at Harbour Hall.".into();
             turn.correction = Some(crate::store::Correction {
+                vocabulary: false,
                 heard: "Harbor".into(),
                 likely: "Harbour".into(),
                 reason: "Matches the venue name.".into(),
@@ -1568,7 +1569,7 @@ fn relabel_is_free_but_growth_schedules_analysis_and_notes(cx: &mut TestAppConte
             assert_eq!(v.session.initial_text, v.transcript);
             v.hints.push(sample_hint("Confirm the date"));
             v.session.addressed = super::assistant::addressed_hints(
-                &serde_json::json!({"addressed":[{"index":0,"turn":0,"quote":"ship"}]}),
+                &serde_json::json!({"addressed":[{"index":0,"turn_id":1,"quote":"ship"}]}),
                 &[(0, "Can we ship?".into(), String::new())],
                 &v.turns,
                 0..1,
@@ -2004,12 +2005,6 @@ fn commentary_recording_replay() {
     let text = std::fs::read_to_string(path.join("transcript.txt")).unwrap();
     let rows = crate::store::load_turns(&path, &text).unwrap();
     let mut state = crate::store::MeetingTopics::default();
-    let notes = super::board::spoken_notes(&rows, &text);
-    assert!(
-        notes
-            .iter()
-            .any(|n| n["text"].as_str().unwrap().contains("30 sekund"))
-    );
     let mut highlights = vec![];
     for source in 0..2 {
         let r = rows
@@ -2270,4 +2265,120 @@ fn dated_speech_models_are_grouped(cx: &mut TestAppContext) {
             }
         })
     });
+}
+
+#[test]
+fn conversation_content_is_model_classified() {
+    // Parse Rust tokens so comments, formatting and raw strings cannot hide a
+    // constructor. These are protocol values and UI field names, never speech.
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+    #[rustfmt::skip]
+    const FIELDS:&[&str]=&["question","asked","evidence","known","progress","gaps","kind","focus","role",
+        "purpose","memory_model","hint_model","memory","hint","title","goal","context","pair","manual",
+        "topic","speaker","edit","hint_filter"];
+    #[rustfmt::skip]
+    const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
+        "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred",
+        "ru","uk","be","sr","bg","mk","kk","mn","ky","tg"];
+    fn string(token: &TokenTree) -> Option<String> {
+        let TokenTree::Literal(l) = token else {
+            return None;
+        };
+        let raw = l.to_string();
+        Some(raw[raw.find('"')? + 1..raw.rfind('"')?].into())
+    }
+    fn inspect(stream: TokenStream) -> Result<(), String> {
+        let tokens: Vec<_> = stream.into_iter().collect();
+        for (i, t) in tokens.iter().enumerate() {
+            let prev = |n| {
+                i.checked_sub(n)
+                    .map(|p| tokens[p].to_string())
+                    .unwrap_or_default()
+            };
+            if let TokenTree::Ident(name) = t
+                && matches!(
+                    name.to_string().as_str(),
+                    "Regex" | "RegexSet" | "RegexBuilder" | "regex" | "fancy_regex"
+                )
+            {
+                return Err(name.to_string());
+            }
+            if let Some(lit) = string(t) {
+                let alternative = (prev(1) == "|" && i >= 2 && string(&tokens[i - 2]).is_some())
+                    || (tokens.get(i + 1).is_some_and(|p| p.to_string() == "|")
+                        && tokens.get(i + 2).and_then(string).is_some());
+                if lit.contains('|') || (alternative && !TAGS.contains(&lit.as_str())) {
+                    return Err(lit);
+                }
+            }
+            if let TokenTree::Group(g) = t {
+                if prev(2) == "mod" && prev(1) == "tests" {
+                    continue;
+                }
+                let inside = g.stream();
+                let fields: Vec<_> = inside
+                    .clone()
+                    .into_iter()
+                    .filter_map(|t| string(&t))
+                    .collect();
+                if g.delimiter() == Delimiter::Bracket
+                    && fields.len() > 1
+                    && !fields.iter().all(|k| FIELDS.contains(&k.as_str()))
+                {
+                    return Err(format!("{fields:?}"));
+                }
+                if matches!(
+                    prev(1).as_str(),
+                    "starts_with"
+                        | "ends_with"
+                        | "contains"
+                        | "strip_prefix"
+                        | "strip_suffix"
+                        | "eq_ignore_ascii_case"
+                        | "split"
+                ) {
+                    for s in fields {
+                        if s.chars().any(char::is_alphabetic)
+                            && !matches!(
+                                s.as_str(),
+                                "Ja · "
+                                    | "gemini-"
+                                    | "gpt-"
+                                    | "_prompt"
+                                    | "_model"
+                                    | "\\r\\n"
+                                    | "memory"
+                                    | "hint"
+                            )
+                        {
+                            return Err(format!("{}({s})", prev(1)));
+                        }
+                    }
+                }
+                inspect(inside)?;
+            }
+        }
+        Ok(())
+    }
+    for (file, source) in [
+        ("board", include_str!("board.rs")),
+        ("hints", include_str!("hints.rs")),
+        ("assistant", include_str!("assistant.rs")),
+        ("conversation", include_str!("conversation.rs")),
+        ("actions", include_str!("actions.rs")),
+        ("discovery", include_str!("../discovery.rs")),
+    ] {
+        if let Err(e) = inspect(source.parse().unwrap()) {
+            panic!("{file}: {e} — classify conversation content in the model schema");
+        }
+    }
+    for bad in [
+        r#"Regex :: new("pattern")"#,
+        r#"matches!(word,"alpha" | "beta")"#,
+        r#"let names=["alpha","beta"];"#,
+        r#"text.contains("alpha")"#,
+        r#""alpha|beta".split('|')"#,
+    ] {
+        assert!(inspect(bad.parse().unwrap()).is_err(), "{bad}");
+    }
 }
