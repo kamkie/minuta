@@ -491,7 +491,7 @@ impl Desktop {
         for term in &self.session.corrected_terms {
             if !self.suggestions.iter().any(|s| s["value"] == *term) {
                 self.suggestions
-                    .insert(0, json!({"kind":"term","value":term,"confident":false}));
+                    .push(json!({"kind":"term","value":term,"confident":false}));
             }
         }
     }

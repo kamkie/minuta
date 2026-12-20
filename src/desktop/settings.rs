@@ -304,7 +304,8 @@ impl Desktop {
     }
     pub(super) fn pending_terms(&self, cx: &App) -> Vec<(usize, String)> {
         let cfg = self.config(cx);
-        self.suggestions
+        let mut pending = self
+            .suggestions
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
@@ -324,7 +325,9 @@ impl Desktop {
                 }
                 Some((i, if lang { language(term) } else { term }.into()))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        pending.sort_by_key(|(_, term)| !self.session.corrected_terms.contains(term));
+        pending
     }
     pub(super) fn set_profile(
         &mut self,
