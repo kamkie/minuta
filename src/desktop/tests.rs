@@ -1702,11 +1702,20 @@ fn short_time_followup_survives_asr_punctuation(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             v.recording = true;
             v.begin_session();
-            for phrase in ["O szesnastej?", "O, szesnastej.", "At 16:00."] {
+            for phrase in [
+                "O szesnastej?",
+                "O, szesnastej.",
+                "At 16:00.",
+                "At 4 PM tomorrow.",
+                "Dzięki.",
+                "Danke.",
+                "Děkuji.",
+            ] {
                 v.captions("[00:02] Ja · Tak,".into(), cx);
                 assert!(!v.session.urgent);
                 v.captions(format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}"), cx);
-                assert!(v.session.urgent, "{phrase}");
+                assert_eq!(v.session.urgent, phrase.ends_with('?'), "{phrase}");
+                assert_eq!(v.session.hint_due, Some(v.ms() + 900));
                 v.captions(
                     format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}\n[00:06] Ja · {phrase}"),
                     cx,

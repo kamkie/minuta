@@ -309,15 +309,8 @@ impl Desktop {
                     .last()
                     .is_none_or(|old| old.turn_id != row.turn_id || old.raw_text != row.raw_text)
                 {
-                    // A short exchange can warrant a fast request. The model
-                    // decides whether there is anything to answer.
-                    let follow_up = lines.iter().rev().nth(1).is_some_and(|l| {
-                        let (_, user, prior) = speech(l);
-                        user && (1..=2).contains(&prior.split_whitespace().count())
-                    }) && (1..=2).contains(&words.split_whitespace().count());
                     self.session.interrupted = mic;
-                    self.session.urgent =
-                        !mic && !words.trim().is_empty() && (question_mark(words) || follow_up);
+                    self.session.urgent = !mic && question_mark(words);
                     if (mic || self.session.urgent)
                         && let Some(run) = &mut self.session.hint_run
                     {
@@ -325,8 +318,8 @@ impl Desktop {
                         // Follow-ups still go through the current topic and echo checks.
                         run.skip_reply = true;
                     }
-                    self.session.hint_due = (!mic && words.split_whitespace().count() >= 3)
-                        .then_some(ms + self.prefs.pace(900));
+                    self.session.hint_due =
+                        (!mic && !words.trim().is_empty()).then_some(ms + self.prefs.pace(900));
                     if mic && self.prefs.listen && board::mic_only(&rows) {
                         self.session.hinted = text.clone();
                     } else if mic || words.trim().is_empty() {
