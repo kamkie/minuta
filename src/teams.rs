@@ -458,9 +458,11 @@ fn parse(lines: &[(String, bool)]) -> Vec<Entry> {
                 && last.matches(':').count() == 1
                 && !headers.iter().any(|h| h.2 == name.trim())
                 && (end == i
-                    || lines
-                        .get(i + 1)
-                        .is_none_or(|(next, marked)| *marked || clock_suffix(next).is_some()))
+                    || lines.get(i + 1).is_none_or(|(next, marked)| {
+                        *marked
+                            || clock_suffix(next)
+                                .is_some_and(|stamp| next.trim_start().starts_with(stamp))
+                    }))
             {
                 continue;
             }
