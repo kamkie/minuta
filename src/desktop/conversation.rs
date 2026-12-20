@@ -490,7 +490,9 @@ pub(super) fn reconcile_turns(
                 item["turn_id"] == r.turn_id
                     && item["quote"].as_str().is_some_and(|quote| {
                         let source = r.manual_edit.as_deref().unwrap_or(&r.raw_text);
-                        source.contains(quote) || r.visible().contains(quote)
+                        !quote.trim().is_empty() && (source.contains(quote) || r.visible().contains(quote)
+                            // Old archives stored a punctuation-free, normalized quote.
+                            || (item["exact"]!=true && format!(" {} ",hint_key(source)).contains(&format!(" {quote} "))))
                     })
             })
         });
@@ -601,6 +603,25 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_resolutions_survive_reopen_but_new_evidence_is_exact() {
+        let mut state = MeetingTopics {
+            memory: json!({"resolved_hints":[
+              {"turn_id":1,"quote":"ada signs off"},{"turn_id":1,"quote":"ada signs off","exact":true}
+            ]}),
+            ..Default::default()
+        };
+        reconcile(&mut state, "[00:02] Ada · Ada signs off.");
+        assert_eq!(state.memory["resolved_hints"].as_array().unwrap().len(), 1);
+        assert!(state.memory["resolved_hints"][0]["exact"].is_null());
+        reconcile(&mut state, "[00:02] Ada · No approval.");
+        assert!(
+            state.memory["resolved_hints"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn correction_requires_a_model_vocabulary_decision() {
         let row = crate::store::TranscriptTurn::new(73, "Example");

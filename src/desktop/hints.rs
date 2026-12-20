@@ -89,7 +89,7 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
     items.push(json!({"text":h.text, "intent":h.intent, "topic":h.topic,
-        "turn_id":turn_id,"quote":quote}));
+        "turn_id":turn_id,"quote":quote,"exact":true}));
     items.drain(..items.len().saturating_sub(12));
 }
 
