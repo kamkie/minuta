@@ -204,7 +204,7 @@ impl Desktop {
             Page::History => self.hint_history(cx),
             Page::Tools => self.teams_panel(cx),
             Page::Update => {
-                d = d.child(format!("Minuta {}", env!("CARGO_PKG_VERSION")));
+                d = d.child(crate::WINDOW_TITLE);
                 if let Some(version) = self.update["available"].as_str() {
                     d = d.child(format!("{}{}", t("Available "), version)).child(
                         self.button(A::Install, t("Update and restart"), cx)

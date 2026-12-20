@@ -752,9 +752,7 @@ fn launch() -> Result<()> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = format!("Minuta {}\0", env!("CARGO_PKG_VERSION"))
-            .encode_utf16()
-            .collect();
+        let title: Vec<u16> = crate::WINDOW_TITLE.encode_utf16().chain([0]).collect();
         unsafe {
             let other = FindWindowW(std::ptr::null(), title.as_ptr());
             if !other.is_null() {
@@ -784,7 +782,7 @@ fn launch() -> Result<()> {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |w, cx| {
-            w.set_window_title(&format!("Minuta {}", env!("CARGO_PKG_VERSION")));
+            w.set_window_title(crate::WINDOW_TITLE);
             let view = cx.new(|cx| Desktop::new(app, runtime, w, cx));
             let weak = view.downgrade();
             w.on_window_should_close(cx, move |_, cx| {
