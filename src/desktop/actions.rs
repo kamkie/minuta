@@ -491,7 +491,7 @@ impl Desktop {
         for term in &self.session.corrected_terms {
             if !self.suggestions.iter().any(|s| s["value"] == *term) {
                 self.suggestions
-                    .push(json!({"kind":"term","value":term,"confident":false}));
+                    .insert(0, json!({"kind":"term","value":term,"confident":false}));
             }
         }
     }
@@ -601,6 +601,8 @@ impl Desktop {
             image: old.image,
             ignored: old.ignored,
             learned: old.learned,
+            initial_words: old.initial_words,
+            corrected_terms: old.corrected_terms,
             hinted: self.transcript.clone(),
             initial_text: self.transcript.clone(),
             memory_due: ms,
@@ -671,6 +673,14 @@ impl Desktop {
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
                     v.begin_session();
+                    if v.session.initial_words.is_none() {
+                        v.session.initial_words = Some(
+                            entries(&v.get("words", cx))
+                                .iter()
+                                .map(|w| settings::norm(w))
+                                .collect(),
+                        );
+                    }
                     v.inventory(devices);
                     v.devices.active = active;
                     v.devices.reset_retry();
@@ -728,6 +738,7 @@ impl Desktop {
                     v.message = status["error"].as_str().unwrap_or_default().into();
                     if let Some(data) = status["suggestions"].as_array() {
                         v.suggestions = data.clone();
+                        v.offer_corrections();
                         v.learn(w, cx);
                     }
                 }

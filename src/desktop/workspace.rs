@@ -88,7 +88,7 @@ pub(super) struct MeetingSession {
     pub active: BTreeMap<&'static str, assistant::RequestTag>,
     pub queued: BTreeMap<&'static str, Option<QuestionDraft>>,
     pub corrected_terms: Vec<String>,
-    pub deferred_sync: bool,
+    pub initial_words: Option<std::collections::HashSet<String>>,
     pub hint_requested: bool,
     pub correction: Option<u64>,
     pub hint_block: Option<&'static str>,

@@ -152,13 +152,13 @@ fn lifetime(item: &Value) -> Duration {
         .filter(|v| v.is_finite())
         .map(|v| v.round() as u64);
     let (min, max) = match item["importance"].as_str() {
-        Some("high") => (180, 600),
-        Some("low") => (60, 119),
-        Some("normal") => (120, 179),
+        Some("high") => (60, 120),
+        Some("low") => (15, 30),
+        Some("normal") => (30, 60),
         _ => match seconds {
-            Some(0..=119) => (60, 119),
-            Some(180..) => (180, 600),
-            _ => (120, 179),
+            Some(0..=29) => (15, 30),
+            Some(60..) => (60, 120),
+            _ => (30, 60),
         },
     };
     Duration::from_secs(seconds.unwrap_or(min).clamp(min, max))
@@ -398,10 +398,6 @@ impl Desktop {
         ) || self.topics.memory["phase"] == "listening" && !self.prefs.listen
     }
     pub(super) fn sync_hints(&mut self) {
-        self.session.deferred_sync = self.hold_presentation();
-        if self.session.deferred_sync {
-            return;
-        }
         for h in &mut self.hints {
             if !h.pinned && !hints::subject_open(&self.topics, h) {
                 h.hidden = true;
@@ -447,9 +443,6 @@ impl Desktop {
     }
 
     pub(super) fn retire_addressed(&mut self) {
-        if self.hold_presentation() {
-            return;
-        }
         for answer in self.session.addressed.drain(..) {
             if answer.valid(&self.turns)
                 && let Some(h) = self.hints.iter_mut().find(|h| h.hint_id == answer.hint_id)
@@ -538,11 +531,7 @@ impl Desktop {
     }
 
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.hold_presentation() && self.session.deferred_sync {
-            self.sync_hints();
-            cx.notify();
-        }
-        if !self.hold_presentation() && !self.session.addressed.is_empty() {
+        if !self.session.addressed.is_empty() {
             self.retire_addressed();
             cx.notify();
         }
@@ -1220,15 +1209,15 @@ impl Desktop {
             let mode = field.trim_end_matches("_model");
             let effort =
                 crate::notes::effort::resolve(&model, mode, self.prefs.effort(field, &model));
-            let last = self.meter["costs"]["tasks"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let tasks = self.meter["costs"]["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let cache = billing::cache_rate(tasks,mode);
+            let last = tasks.iter()
                 .find(|task| task["mode"] == mode && task["model"] == model)
                 .map(|task| &task["timing"]["last"]["total_ms"]);
-            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last})
+            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last,"input_cache_rate":cache})
         });
         Some(json!({
+            "recent_evidence":self.turns.iter().rev().take(3).map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,
@@ -1672,6 +1661,15 @@ impl Desktop {
             .flat_map(|r| r["checks"].as_array().into_iter().flatten().cloned())
             .collect::<Vec<_>>();
         conversation::verify_sent(&mut topics, &sent.before, &checks, &sent.reviews);
+        if self.recording && !self.session.stopping && !self.session.finishing {
+            run.dismiss(
+                &records,
+                &sent.rows,
+                &self.turns,
+                &mut topics,
+                &mut self.hints,
+            );
+        }
         if self.session.finishing || !self.recording || self.session.stopping {
             run.discard(&mut self.hints);
             self.log_hint(&run, "stopped");
@@ -1689,6 +1687,10 @@ impl Desktop {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hint_replay.rs"]
+mod hint_replay;
 
 #[cfg(test)]
 mod tests {
@@ -2478,7 +2480,7 @@ mod tests {
         ));
         assert_eq!(
             lifetime(&json!({"importance":"high","ttl_s":830})).as_secs(),
-            600
+            120
         );
     }
 }

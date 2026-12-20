@@ -71,7 +71,7 @@ pub(super) fn local(topic: &Topic) -> bool {
         .any(|key| topic.fields.get(*key).is_some_and(|e| e["speaker"] == "Ja"))
 }
 
-fn keywords(s: &str) -> HashSet<String> {
+pub(super) fn keywords(s: &str) -> HashSet<String> {
     hint_key(s)
         .split_whitespace()
         .filter(|w| {

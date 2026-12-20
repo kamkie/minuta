@@ -295,6 +295,13 @@ impl Desktop {
         }
         (!missing.is_empty()).then(|| format!("{}{}", t("Missing API key · "), missing.join(", ")))
     }
+    pub(super) fn vocabulary_count(&self, cx: &App) -> (usize, usize) {
+        let words = entries(&self.get("words", cx));
+        let added = self.session.initial_words.as_ref().map_or(0, |initial| {
+            words.iter().filter(|w| !initial.contains(&norm(w))).count()
+        });
+        (words.len(), added)
+    }
     pub(super) fn pending_terms(&self, cx: &App) -> Vec<(usize, String)> {
         let cfg = self.config(cx);
         self.suggestions
