@@ -720,11 +720,46 @@ pub(super) fn run() {
     }
 }
 
+fn is_minuta_title(title: &str) -> bool {
+    title
+        .strip_prefix("Minuta ")
+        .is_some_and(|version| semver::Version::parse(version).is_ok())
+}
+
+fn restore_running_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowTextW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    // The session mutex spans builds. Look for an existing GPUI window even
+    // when its release, commit or dirty state differs from this executable.
+    let class = windows::core::w!("Zed::Window");
+    let mut other = std::ptr::null_mut();
+    let mut title = [0; 256];
+    unsafe {
+        loop {
+            other = FindWindowExW(
+                std::ptr::null_mut(),
+                other,
+                class.as_ptr(),
+                std::ptr::null(),
+            );
+            if other.is_null() {
+                return;
+            }
+            let len = GetWindowTextW(other, title.as_mut_ptr(), title.len() as i32);
+            if is_minuta_title(&String::from_utf16_lossy(&title[..len as usize])) {
+                ShowWindow(other, SW_RESTORE);
+                SetForegroundWindow(other);
+                return;
+            }
+        }
+    }
+}
+
 fn launch() -> Result<()> {
     use windows_sys::Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::CreateMutexW,
-        UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
     };
     // A replacement process must acquire the instance mutex only after its parent exits.
     if let Some(pid) = std::env::args_os().nth(1).and_then(|a| {
@@ -752,14 +787,7 @@ fn launch() -> Result<()> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = crate::WINDOW_TITLE.encode_utf16().chain([0]).collect();
-        unsafe {
-            let other = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !other.is_null() {
-                ShowWindow(other, SW_RESTORE);
-                SetForegroundWindow(other);
-            }
-        }
+        restore_running_window();
         return Ok(());
     }
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?)

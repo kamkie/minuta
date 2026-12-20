@@ -2,6 +2,18 @@ use super::{A, Desktop, Page, Preferences, actions::split_line, backend, view::c
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
 use super::actions::{Intent, VoiceAction};
+
+#[test]
+fn recognizes_running_minuta_across_builds() {
+    assert!(super::is_minuta_title(crate::WINDOW_TITLE));
+    assert!(super::is_minuta_title("Minuta 0.9.1"));
+    assert!(super::is_minuta_title(
+        "Minuta 0.9.2-pr54+1.g5632dffb8c.dirty"
+    ));
+    assert!(!super::is_minuta_title("Minuta notes"));
+    assert!(!super::is_minuta_title("Other 0.9.1"));
+}
+
 #[gpui_kit::test]
 fn muted_mic_preview_skips_empty_hint_without_disabling_hints(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
