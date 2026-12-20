@@ -177,7 +177,9 @@ impl HintRun {
         }
         self.prior.iter().find(|(_, old)| same(old, h)).or_else(|| {
             self.prior.iter().find(|(_, old)| {
-                !h.topic.is_empty()
+                // An inferred subject links evidence but does not identify a replacement.
+                (item["topic"] == h.topic || item["id"] == h.topic)
+                    && !h.topic.is_empty()
                     && old.topic == h.topic
                     && (old.intent.is_empty() || h.intent.is_empty())
             })
@@ -499,6 +501,22 @@ mod tests {
         assert_eq!(live[0].topic, "audio");
         assert_eq!(live[0].remaining.as_secs(), 30);
         live[0].intent = "compare".into();
+        let mut separate = HintRun {
+            prior: vec![(live[0].hint_id, live[0].clone())],
+            ..Default::default()
+        };
+        separate.publish(
+            r#"{"kind":"suggest","text":"Measure latency for overlapping voices."}"#,
+            &mut state,
+            &mut live,
+            13,
+        );
+        assert_eq!(
+            live.iter()
+                .filter(|h| !h.hidden && h.topic == "audio")
+                .count(),
+            2
+        );
         remember_resolution(&mut state, &live[0], 4, "already done");
         let mut next = vec![];
         HintRun::default().publish(
