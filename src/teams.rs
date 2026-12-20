@@ -67,6 +67,7 @@ fn microphone_actions_are_distinct() {
 }
 struct Snapshot {
     muted: Option<bool>,
+    completed: Instant,
     read: Instant,
     changed: Instant,
     windows: usize,
@@ -79,6 +80,7 @@ impl Snapshot {
         let now = Instant::now();
         Self {
             muted: None,
+            completed: now,
             read: now,
             changed: now,
             windows: 0,
@@ -97,6 +99,11 @@ impl Snapshot {
         self.status = status;
     }
 
+    fn microphone(&self) -> Option<(Instant, bool)> {
+        (self.completed.elapsed() <= Duration::from_millis(1800)
+            && self.read.elapsed() <= Duration::from_secs(3))
+        .then_some((self.read, self.muted?))
+    }
     fn status(&self) -> Status {
         let stalled = self.read.elapsed() > Duration::from_secs(3);
         if self.status == Status::Active
@@ -119,11 +126,7 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn microphone(&self) -> Option<(Instant, bool)> {
-        let data = self.data.lock().ok()?;
-        if data.read.elapsed() > Duration::from_millis(1500) {
-            return None;
-        }
-        Some((data.read, data.muted?))
+        self.data.lock().ok()?.microphone()
     }
 
     pub fn snapshot(&self) -> Vec<Entry> {
@@ -144,7 +147,7 @@ impl Watcher {
         // still uses snapshot(), which never supplies stale speaker labels.
         serde_json::json!({
             "status": data.status(),
-            "windows": data.windows, "muted": data.muted,
+            "windows": data.windows, "muted": data.microphone().map(|(_,m)|m),
             "age_ms": data.changed.elapsed().as_millis(),
             "read_ms": data.read.elapsed().as_millis(),
             "rows": &data.rows[data.rows.len().saturating_sub(6)..],
@@ -165,6 +168,7 @@ pub fn watch() -> Watcher {
                     let (windows, status, rows, muted) = reader.poll();
                     if let Ok(mut state) = shared.lock() {
                         state.muted = muted;
+                        state.completed = Instant::now();
                         state.update(read, windows, status, rows);
                     }
                     if rx.recv_timeout(Duration::from_millis(700))
@@ -900,6 +904,15 @@ mod tests {
                 )
             };
             let leave = child(root, w!("BUTTON"), w!("Opuść"), WINDOW_STYLE(0), 0, 0, 24)?;
+            let mic = child(
+                root,
+                w!("BUTTON"),
+                w!("Unmute (Ctrl+Shift+M)"),
+                WINDOW_STYLE(0),
+                220,
+                0,
+                24,
+            )?;
             for (x, title, name) in [
                 (0, w!("Chat"), w!("Jan")),
                 (220, w!("Transkrypcja"), w!("Ewa")),
@@ -939,7 +952,10 @@ mod tests {
                                 )?)?;
                             }
                         }
-                        3 => DestroyWindow(transcript)?,
+                        3 => {
+                            SetWindowTextW(mic, w!("Wycisz (Ctrl+Shift+M)"))?;
+                            DestroyWindow(transcript)?;
+                        }
                         _ => DestroyWindow(leave)?,
                     }
                     tx.send((root.0 as usize, GetCurrentThreadId())).unwrap();
@@ -951,22 +967,25 @@ mod tests {
         let (handle, thread_id) = rx.recv().unwrap();
         let root = HWND(handle as _);
         let results = with_reader(|reader| {
-            let mut states = vec![reader.read(root, &mut vec![])?];
+            let mut samples = vec![];
+            let mut states = vec![reader.read(root, &mut samples)?];
             for step in 1..=4 {
                 unsafe {
                     PostThreadMessageW(thread_id, WM_APP, WPARAM(step), Default::default())?;
                 }
                 rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                states.push(reader.read(root, &mut vec![])?);
+                states.push(reader.read(root, &mut samples)?);
             }
-            Ok(states)
+            Ok((states, samples))
         });
         unsafe {
             PostThreadMessageW(thread_id, WM_QUIT, Default::default(), Default::default())?;
         }
         fixture.join().unwrap()?;
+        let (states, samples) = results?;
+        assert_eq!(samples, [Some(true), Some(true), Some(true), Some(false)]);
         assert_eq!(
-            results?,
+            states,
             vec![
                 (Status::Active, parse(&lines(&["Ewa", "13:02", "Cześć 👋"]))),
                 (Status::Unrecognized, vec![]),

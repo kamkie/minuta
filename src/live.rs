@@ -68,10 +68,10 @@ impl MuteHistory {
         if muted {
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {
-                    at.saturating_duration_since(prev) <= Duration::from_millis(1500)
+                    at.saturating_duration_since(prev) <= Duration::from_millis(2000)
                 })
                 && let Some((_, end)) = self.intervals.last_mut()
-                && ms.saturating_sub(*end) <= 1500
+                && ms.saturating_sub(*end) <= 2000
             {
                 *end = ms;
             } else {
