@@ -2294,7 +2294,8 @@ fn conversation_content_is_model_classified() {
             return None;
         };
         let raw = l.to_string();
-        Some(raw[raw.find('"')? + 1..raw.rfind('"')?].into())
+        raw.get(raw.find('"')? + 1..raw.rfind('"')?)
+            .map(str::to_owned)
     }
     fn inspect(stream: TokenStream) -> Result<(), String> {
         let tokens: Vec<_> = stream.into_iter().collect();
