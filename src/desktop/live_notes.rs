@@ -153,7 +153,7 @@ impl Desktop {
             .get(i)
             .is_some_and(|item| matches!(item.status, store::TopicStatus::Covered))
         {
-            self.session.expanded_covered = Some(i);
+            self.session.expanded_covered = Some(super::board::topic_key(&self.topics.topics[i]));
         }
         reveal_after_layout(w, self.ui.notes.selected.clone());
     }

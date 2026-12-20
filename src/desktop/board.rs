@@ -61,6 +61,16 @@ pub(super) fn mic_only(rows: &[TranscriptTurn]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| r.span.is_some_and(|s| s.source == 0))
 }
 
+pub(super) fn topic_key(topic: &Topic) -> String {
+    topic
+        .fields
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&topic.title)
+        .to_owned()
+}
+
 pub(super) fn local(topic: &Topic) -> bool {
     ["question", "asked", "evidence"]
         .iter()

@@ -139,7 +139,8 @@ impl Desktop {
             for (n, item) in rows {
                 let selected = self.session.selected == Some(n);
                 if matches!(group, Covered) {
-                    let expanded = self.session.expanded_covered == Some(n);
+                    let expanded = self.session.expanded_covered.as_ref()
+                        == Some(&super::board::topic_key(item));
                     d = d.child(
                         self.control(A::ToggleCovered(n), item.title.clone(), expanded, true, cx)
                             .w_full()

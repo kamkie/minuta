@@ -52,7 +52,7 @@ pub(super) struct MeetingSession {
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
-    pub expanded_covered: Option<usize>,
+    pub expanded_covered: Option<String>,
     pub undo_topic: Option<(usize, store::Topic, bool)>,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
@@ -563,8 +563,11 @@ impl Desktop {
                 self.session.selected = None;
             }
             A::ToggleCovered(n) => {
-                self.session.expanded_covered =
-                    (self.session.expanded_covered != Some(n)).then_some(n)
+                if let Some(item) = self.topics.topics.get(n) {
+                    let key = board::topic_key(item);
+                    self.session.expanded_covered =
+                        (self.session.expanded_covered.as_ref() != Some(&key)).then_some(key);
+                }
             }
             A::Bring(i) if self.recording && self.prefs.analysis => {
                 self.save_topics(cx)?;
