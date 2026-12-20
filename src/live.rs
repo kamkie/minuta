@@ -65,6 +65,9 @@ impl MuteHistory {
         if self.read == Some(at) {
             return;
         }
+        // The audio clock can stall while UIA keeps polling. A later
+        // observation must never shorten already confirmed coverage.
+        let ms=ms.max(self.intervals.last().map_or(0, |p|p.1));
         if muted {
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {

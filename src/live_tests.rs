@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn muted_coverage_never_rewinds_on_pause() {
+    let mut history=MuteHistory::default();
+    let t=std::time::Instant::now();
+    for (i,ms) in [0,1400,1200].into_iter().enumerate(){history.observe(ms,Some((t+Duration::from_millis(i as u64*700),true)));}
+    history.observe(1000,None);
+    history.observe(900,Some((t+Duration::from_secs(3),true)));
+    assert!(history.covers(650,1350));
+    assert!(!history.covers(1350,1500));
+}
+
+#[test]
 fn muted_attribution_tracks_capture_and_survives_reload() {
     let mut c = Captions::default();
     let t = std::time::Instant::now();
