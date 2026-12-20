@@ -11,10 +11,11 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let key = format!("{:?}", choice(String::new()));
-        let enabled = !matches!(
-            choice(String::new()),
-            A::Profile(_) | A::Speech(_) | A::KeyAccount(_)
-        ) || self.idle();
+        let enabled = match choice(String::new()) {
+            A::Delay(_) => self.delay_enabled(cx),
+            A::Profile(_) | A::Speech(_) | A::KeyAccount(_) => self.idle(),
+            _ => true,
+        };
         let label = options
             .iter()
             .find(|(k, _)| *k == current)

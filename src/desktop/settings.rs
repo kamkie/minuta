@@ -518,6 +518,10 @@ impl Desktop {
             },
         );
     }
+    pub(super) fn delay_enabled(&self, cx: &App) -> bool {
+        let speech = self.get("speech", cx);
+        self.idle() || self.recording && speech.starts_with("gpt-") && speech.contains("-live")
+    }
     pub(super) fn settings_action(
         &mut self,
         action: A,
@@ -648,12 +652,7 @@ impl Desktop {
                 }
                 self.persist(cx)?;
             }
-            A::Delay(arg)
-                if idle
-                    || self.recording
-                        && self.get("speech", cx).starts_with("gpt-")
-                        && self.get("speech", cx).contains("-live") =>
-            {
+            A::Delay(arg) if self.delay_enabled(cx) => {
                 self.set("delay", arg, w, cx);
                 self.apply(cx)?;
             }

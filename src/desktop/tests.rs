@@ -2196,6 +2196,25 @@ fn dbfs_speech_meter() {
 }
 
 #[gpui_kit::test]
+fn latency_menu_matches_live_and_finishing_states(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.set("speech", "gpt-live-transcribe", w, cx);
+            assert!(v.delay_enabled(cx));
+            v.recording = true;
+            assert!(v.delay_enabled(cx));
+            v.set("speech", "gemini-transcribe-live-1", w, cx);
+            assert!(!v.delay_enabled(cx));
+            v.recording = false;
+            v.set("speech", "gpt-live-transcribe", w, cx);
+            v.session.finishing = true;
+            assert!(!v.delay_enabled(cx));
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
