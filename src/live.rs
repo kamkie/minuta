@@ -1675,7 +1675,10 @@ pub async fn run(
                 Ok(p) => {
                     stamp = p.ms;
                     if p.source == 0 && rms(&p.pcm) > 115. {
-                        feed.lock().unwrap().last_mic_ms = Some(stamp);
+                        let mut c = feed.lock().unwrap();
+                        if c.mute.state != Some(true) {
+                            c.last_mic_ms = Some(stamp);
+                        }
                     }
                     if offline {
                         activity.observe(&p);

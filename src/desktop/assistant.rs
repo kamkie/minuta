@@ -1127,7 +1127,7 @@ impl Desktop {
             .iter()
             .rev()
             .take(12)
-            .filter(|line| live::local(actions::split_line(line).1))
+            .filter(|line| actions::split_line(line).1 == "Ja")
             .count();
         json!({"microphone_active":count>0,"local_turn_count":count})
     }
@@ -1200,13 +1200,13 @@ impl Desktop {
             self.session.last_preview = preview.into();
         }
         let overlapping = board::overlap(&self.turns);
+        let mut audible_lines = self.lines.iter().rev().filter(|l| !live::muted_line(l));
+        let last = audible_lines.next();
+        let prior_line = audible_lines.next();
         let user_last = !overlapping
             && (self.meter["interrupted"] == true
                 || self.session.interrupted
-                || self
-                    .lines
-                    .last()
-                    .is_some_and(|l| live::local(actions::split_line(l).1)));
+                || last.is_some_and(|l| actions::split_line(l).1 == "Ja"));
         let coach = commentary.is_some_and(|r| {
             requested
                 || self.prefs.listen
@@ -1265,9 +1265,9 @@ impl Desktop {
             priority: priority.clone(),
             invited: overlapping || coach || requested || listening || direct || review_followup,
             skip_reply: !direct
-                && self.lines.last().is_some_and(|l| {
-                    live::local(actions::split_line(l).1)
-                        || self.lines.iter().rev().nth(1).is_some_and(|p| {
+                && last.is_some_and(|l| {
+                    actions::split_line(l).1 == "Ja"
+                        || prior_line.is_some_and(|p| {
                             let (_, speaker, words) = actions::split_line(p);
                             speaker == "Ja" && actions::question_mark(words)
                         })
