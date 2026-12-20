@@ -1814,6 +1814,34 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn overlap_keeps_remote_questions_and_stops_stale_replies(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        let (_, mut rows) = super::board::tests::sample();
+        rows[0].raw_text = "Can we ship Friday?".into();
+        rows[0].display_text = rows[0].raw_text.clone();
+        let text = "[00:00] Ada · Can we ship Friday?";
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.update_captions(text.into(), rows[..1].to_vec(), cx);
+                v.session.hint_run = Some(super::hints::HintRun::default());
+                v.update_captions(
+                    format!("{text}\n[00:04] Ja · We need better search filters."),
+                    rows[..2].to_vec(),
+                    cx,
+                );
+                assert!(v.session.hint_run.take().unwrap().skip_reply);
+                assert!(v.session.hint_due.is_some());
+                v.meter["interrupted"] = json!(true);
+                assert!(v.guidance(String::new(), false, cx).is_some());
+                let run = v.session.hint_run.take().unwrap();
+                assert!(!run.commentary && !run.checks_only);
+            })
+        })
+    }
+
     #[test]
     fn overlapping_participants_drive_topics_and_hints() {
         let (text, rows) = super::board::tests::sample();
