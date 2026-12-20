@@ -552,8 +552,10 @@ pub(super) fn corrections(
         else {
             continue;
         };
-        let Some(vocabulary) = candidate["vocabulary"].as_bool() else {
-            continue;
+        let vocabulary = match candidate.get("vocabulary") {
+            Some(Value::Bool(v)) => *v,
+            None => false,
+            _ => continue,
         };
         let heard = field(candidate, "heard", 120);
         let likely = field(candidate, "likely", 120);
@@ -643,6 +645,13 @@ mod tests {
             );
             data["corrections"][0]["vocabulary"] = json!("true");
             assert!(corrections(&data, rows).is_empty());
+            data["corrections"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("vocabulary");
+            let legacy = corrections(&data, rows);
+            assert_eq!(legacy[0].visible(), likely);
+            assert!(!legacy[0].correction.as_ref().unwrap().vocabulary);
         }
     }
 
