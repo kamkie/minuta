@@ -588,6 +588,7 @@ impl Captions {
         }
     }
     pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
+        if self.mute.intervals.is_empty(){return None;}
         self.turns.iter().find_map(|(&(ms, source), row)| {
             (source == 0
                 && !self.mute.labels.contains_key(&ms)
