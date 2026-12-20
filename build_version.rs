@@ -34,6 +34,8 @@ pub fn version(root: &Path, package: &str) -> String {
         "refs/tags",
         "--git-path",
         "packed-refs",
+        "--git-path",
+        "reftable",
     ]) {
         for path in paths.lines().filter(|path| root.join(path).exists()) {
             println!("cargo:rerun-if-changed={path}");
