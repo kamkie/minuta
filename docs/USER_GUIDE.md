@@ -223,7 +223,12 @@ With a configured cloud provider, Minuta checks the public [LiteLLM price list](
 
 Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded.
 
-At the end of each recording segment, `capture_timing` in the meeting log reports microphone and computer timing separately. Divide the frame counts by 24,000 for seconds. `input_frames` counts incoming samples after resampling and pause trimming. `discarded_frames` counts late or overlapping samples. `gap_frames` counts jumps ahead of the previous packet, including periods when a device sends nothing. A silent sample still counts as input.
+At the end of each recording segment, `capture_timing` in the meeting log reports microphone and computer timing separately. Divide the frame counts by 24,000 for seconds.
+
+- `trimmed_frames` counts samples dated before recording started or resumed.
+- `input_frames` counts incoming samples after resampling and trimming, including silent samples.
+- `discarded_frames` counts input lost to late or overlapping packets or a writer backlog.
+- `gap_frames` counts jumps forward when a packet arrives, including startup delay. It excludes trailing silence before pause or stop. Computer audio can have long gaps when nothing is playing.
 
 ## Updates
 
