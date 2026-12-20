@@ -1,9 +1,14 @@
 use std::{env, fs, path::PathBuf};
 
+mod build_version;
+
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
-    let version = env!("CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-changed=build_version.rs");
+    println!("cargo:rerun-if-changed=git-version.txt");
+    let version = build_version::version(std::path::Path::new("."), env!("CARGO_PKG_VERSION"));
+    println!("cargo:rustc-env=MINUTA_VERSION={version}");
     let file_version = format!(
         "{},{},{},0",
         env!("CARGO_PKG_VERSION_MAJOR"),

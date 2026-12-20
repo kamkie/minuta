@@ -116,8 +116,10 @@ async fn latest(client: &Client, current: &str) -> Result<Option<Update>> {
 pub async fn check_update() -> serde_json::Value {
     let result = async { latest(&client()?, CURRENT).await }.await;
     match result {
-        Ok(update) => serde_json::json!({"current":CURRENT, "available":update.map(|u| u.version)}),
-        Err(error) => serde_json::json!({"current":CURRENT, "error":error}),
+        Ok(update) => {
+            serde_json::json!({"current":crate::VERSION, "available":update.map(|u| u.version)})
+        }
+        Err(error) => serde_json::json!({"current":crate::VERSION, "error":error}),
     }
 }
 

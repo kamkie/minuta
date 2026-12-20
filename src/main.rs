@@ -43,6 +43,9 @@ use std::{fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use store::{Document, Meeting, Result};
 mod desktop;
 
+const VERSION: &str = env!("MINUTA_VERSION");
+const WINDOW_TITLE: &str = concat!("Minuta ", env!("MINUTA_VERSION"));
+
 fn runtime_dir(name: &str) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(home) = std::env::var_os("MINUTA_TEST_HOME") {

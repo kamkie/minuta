@@ -25,6 +25,23 @@ Close any running Minuta instance before launching another build.
 
 To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minuta-<version>.exe`. The script also refreshes `dist/Minuta.exe` when that copy is not running. Use `./prepare.ps1 -WithWhisper` to include the optional local speech runtime and model in `dist/whisper`. [whisper.ps1](whisper.ps1) checks both downloads against pinned SHA-256 values.
 
+### Identify a build
+
+Read the title bar or open Updates. The same version appears in Windows file properties,
+the diagnostic log and the portable filename. For example, `0.9.1+3.g12ab34cd56.dirty`
+means package 0.9.1, three commits since the nearest release tag, commit `12ab34cd56`,
+with local changes to tracked files (staged or unstaged). Run `git show 12ab34cd56`
+to inspect the commit. The ID identifies the base commit of a dirty build.
+
+- A clean checkout of the matching `v0.9.1` tag produces `Minuta-0.9.1.exe`.
+- A PR or RC package keeps its own prefix, for example `0.9.2-pr54+3.g12ab34cd56`.
+  Use `git archive` with a commit to carry its identity into an exported build.
+- Without a reachable release tag the version includes just the commit after `+`.
+  Without Git or exported metadata it ends in `+unknown`.
+
+The updater compares Cargo package versions. CI builds the PR test merge, so its
+commit ID can differ from a portable build made directly from the PR branch.
+
 ## Find the relevant code
 
 | Area | Entry points |

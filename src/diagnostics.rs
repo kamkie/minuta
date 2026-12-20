@@ -86,7 +86,7 @@ static WRITER: LazyLock<mpsc::SyncSender<Work>> = LazyLock::new(|| {
 
 fn queue(dir: &Path, event: Value) -> io::Result<oneshot::Receiver<io::Result<()>>> {
     let row = json!({"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-        "version":env!("CARGO_PKG_VERSION"),"event":event});
+        "version":crate::VERSION,"event":event});
     let (tx, rx) = oneshot::channel();
     WRITER
         .try_send(Work::Write(dir.into(), row, tx))
