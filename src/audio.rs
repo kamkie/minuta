@@ -1213,7 +1213,7 @@ mod tests {
         mix.done = true;
         let pcm = mix.take(start + ms(1000));
         assert_eq!(pcm.len(), 24000);
-        for (i, packet) in pcm.chunks_exact(240).enumerate() {
+        for (i, packet) in pcm.as_chunks::<240>().0.iter().enumerate() {
             assert!(packet.iter().all(|p| p[0] == (i + 1) as f32 / 128.));
         }
         assert_eq!(mix.stats[0].input_frames, 24000);
