@@ -90,7 +90,11 @@ pub(super) fn addressed_hints(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            let (hint_id, text, _) = active.get(usize::try_from(entry["index"].as_u64()?).ok()?)?;
+            let (hint_id, text, intent) =
+                active.get(usize::try_from(entry["index"].as_u64()?).ok()?)?;
+            if !hints::resolves(entry, intent) {
+                return None;
+            }
             let id = entry["turn_id"].as_u64()?;
             let i = rows.iter().position(|r| r.turn_id == id)?;
             let row = rows.get(i)?;
@@ -111,14 +115,18 @@ pub(super) fn addressed_hints(
         })
         .collect()
 }
+pub(super) struct MemoryContext<'a> {
+    pub active: &'a [(usize, String, String)],
+    pub before: &'a [store::Topic],
+    pub notes: Option<&'a str>,
+}
 pub(super) fn merge_memory(
     topics: &mut store::MeetingTopics,
     transcript: &str,
     rows: &[TranscriptTurn],
     raw: &str,
     new: std::ops::Range<usize>,
-    active: &[(usize, String, String)],
-    before: &[store::Topic],
+    context: MemoryContext<'_>,
 ) -> Result<(Vec<Addressed>, Vec<TranscriptTurn>)> {
     let bad = tr(
         "Invalid conversation analysis.",
@@ -131,14 +139,15 @@ pub(super) fn merge_memory(
     .map_err(|_| bad)?;
     conversation::merge(
         topics,
-        before,
+        context.before,
         &turns(transcript, &rows[..new.end], 0),
         new.clone(),
         &data,
+        context.notes,
     )
     .ok_or(bad)?;
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
-    let addressed = addressed_hints(&data, active, rows, new.clone());
+    let addressed = addressed_hints(&data, context.active, rows, new.clone());
     Ok((addressed, corrections))
 }
 
@@ -254,7 +263,6 @@ pub(super) struct RequestTag {
 struct Sent {
     tag: RequestTag,
     rows: std::rc::Rc<Vec<TranscriptTurn>>,
-    reviews: Vec<Value>,
     mode: &'static str,
     snapshot: String,
     goal: String,
@@ -469,11 +477,6 @@ impl Desktop {
         self.message = t("Could not read hints.").into();
     }
 
-    fn has_reviews(&self) -> bool {
-        self.topics.memory["reviews"]
-            .as_array()
-            .is_some_and(|r| !r.is_empty())
-    }
     pub(super) fn hint_blocked(&mut self, kind: &'static str, reason: &'static str) {
         if self.session.hint_block != Some(reason) {
             self.session.hint_block = Some(reason);
@@ -544,7 +547,7 @@ impl Desktop {
         }
         if self.prefs.metrics {
             let at = self.session.hint_due.or_else(|| {
-                (self.session.hinted != self.transcript || self.has_reviews())
+                (self.session.hinted != self.transcript)
                     .then(|| self.last_hint + self.hint_interval(cx))
             });
             if let Some(ms) = at.filter(|at| *at > now) {
@@ -620,15 +623,10 @@ impl Desktop {
                 && self.transcript != self.session.initial_text
                 && (self.prefs.automatic || self.prefs.auto_notes)
                 && self.has_meeting_speech()
-                && (self.last_analysis != self.transcript
-                    || (!self.session.failed.contains(&"hint") && self.has_reviews()))
+                && self.last_analysis != self.transcript
                 && !self.session.failed.contains(&"memory")
             {
-                mode = Some(if self.last_analysis != self.transcript {
-                    "memory"
-                } else {
-                    "hint"
-                });
+                mode = Some("memory");
             } else if std::mem::take(&mut self.end_after)
                 && self.has_meeting_speech()
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
@@ -708,10 +706,7 @@ impl Desktop {
             });
             let interim = self.interim_due(preview);
             let due = if mixed {
-                fresh_comment
-                    || self.session.hint_requested
-                    || self.has_reviews()
-                    || self.session.retry_hint_at.is_some()
+                fresh_comment || self.session.hint_requested || self.session.retry_hint_at.is_some()
             } else {
                 self.session.urgent
                     || self.session.hint_requested
@@ -720,7 +715,7 @@ impl Desktop {
                     || self.session.hint_due.map_or_else(
                         || {
                             ms.saturating_sub(self.last_hint) >= self.hint_interval(cx)
-                                && (self.session.hinted != self.transcript || self.has_reviews())
+                                && (self.session.hinted != self.transcript)
                         },
                         |at| {
                             ms >= at
@@ -769,7 +764,6 @@ impl Desktop {
                         && !board::overlap(&self.turns)
                         && !self.session.hint_requested
                         && (!interim || mixed)
-                        && !self.has_reviews()
                     {
                         self.hint_blocked("hint_deferred", "overlap");
                     } else if !budget {
@@ -953,7 +947,6 @@ impl Desktop {
         let sent = Sent {
             tag,
             rows: self.turns.clone(),
-            reviews: guidance["reviews"].as_array().cloned().unwrap_or_default(),
             mode,
             snapshot,
             before: self.topics.topics.clone(),
@@ -1001,6 +994,10 @@ impl Desktop {
             let start = match mode {
                 "ask" if model == self.get("memory_model", cx) => {
                     history_start(&sent.snapshot, 48_000)
+                }
+                // Keep recovery context for a seed. Socket forks trim to the actual board checkpoint.
+                "hint" if model == self.get("memory_model", cx) => {
+                    history_start(&sent.snapshot, 6_000).min(end.saturating_sub(12))
                 }
                 "hint" | "ask" => history_start(&sent.snapshot, 6_000),
                 _ => end.saturating_sub(12).min(sent.first),
@@ -1222,7 +1219,6 @@ impl Desktop {
             && (self.session.finishing
                 || user_last && !requested && interim.is_empty()
                 || self.quiet() && !requested && !direct && priority.is_empty() && !listening)
-            && !self.has_reviews()
         {
             self.hint_blocked(
                 "hint_skipped",
@@ -1243,22 +1239,6 @@ impl Desktop {
         {
             echoes.insert(hint_key(&q.question));
         }
-        // A review can also carry a follow-up about a recent remote point.
-        // Never answer the microphone speaker or fire a new call for this.
-        let review = !coach && user_last && !requested && interim.is_empty();
-        let review_followup = review
-            && self.meter["interrupted"] != true
-            && self.prefs.listen
-            && !self.session.finishing
-            && !self.quiet()
-            && self.lines.iter().rev().take(3).any(|l| {
-                let (_, speaker, text) = actions::split_line(l);
-                !speaker.is_empty() && !live::local(speaker) && text.split_whitespace().count() >= 3
-            })
-            && self.lines.last().is_some_and(|l| {
-                let (_, speaker, text) = actions::split_line(l);
-                speaker == "Ja" && !actions::question_mark(text)
-            });
         self.session.hint_block = None;
         self.session.hint_notice = None;
         if coach {
@@ -1268,7 +1248,7 @@ impl Desktop {
             commentary: coach,
             prior,
             priority: priority.clone(),
-            invited: overlapping || coach || requested || listening || direct || review_followup,
+            invited: overlapping || coach || requested || listening || direct,
             skip_reply: !direct
                 && last.is_some_and(|l| {
                     actions::split_line(l).1 == "Ja"
@@ -1277,8 +1257,6 @@ impl Desktop {
                             speaker == "Ja" && actions::question_mark(words)
                         })
                 }),
-            checks_only: commentary.is_some() && !coach || review && !review_followup,
-            review_followup,
             requested: requested || !priority.is_empty(),
             reword,
             echoes,
@@ -1308,8 +1286,8 @@ impl Desktop {
             "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(_,l)|!live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "direct":direct && !requested && !self.session.finishing,
-            "priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,
-            "requested":requested,"while_listening":listening,"review_followup":review_followup,
+            "priority":priority,"interim":interim,
+            "requested":requested,"while_listening":listening,
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
             "resolved":self.topics.memory["resolved_hints"],
@@ -1431,10 +1409,6 @@ impl Desktop {
                 "manual"
             } else if run.commentary {
                 "commentary"
-            } else if run.review_followup {
-                "review_followup"
-            } else if run.checks_only {
-                "review"
             } else if request.extra.guidance["direct"] == true {
                 "direct"
             } else if request.extra.guidance["while_listening"] == true {
@@ -1650,8 +1624,14 @@ impl Desktop {
             &sent.rows,
             &text,
             sent.first..sent.cursor.len(),
-            &sent.active,
-            &sent.before,
+            MemoryContext {
+                active: &sent.active,
+                before: &sent.before,
+                notes: self
+                    .session
+                    .update_highlights
+                    .then_some(self.get("manual", cx).as_str()),
+            },
         ) {
             Ok(items) => items,
             Err(e) => {
@@ -1676,11 +1656,6 @@ impl Desktop {
         };
         self.session.analysis_misses = 0;
         self.session.retry_analysis_at = None;
-        if !self.session.update_highlights {
-            topics.highlights.clone_from(&self.topics.highlights);
-        }
-        let manual = self.get("manual", cx);
-        board::consolidate(&mut topics, &sent.rows, &sent.snapshot, &manual, false);
         for answer in &addressed {
             if answer.valid(&self.turns)
                 && let Some(h) = self
@@ -1702,8 +1677,7 @@ impl Desktop {
         }
         self.log_fields(
             json!({"kind":"analysis_finished","mode":"memory","request_id":sent.tag.request_id,
-            "phase":self.topics.memory["phase"],"topics":self.topics.topics.len(),
-            "reviews":self.topics.memory["reviews"].as_array().map_or(0,Vec::len)}),
+            "phase":self.topics.memory["phase"],"topics":self.topics.topics.len()}),
         );
         if let Err(e) = self.apply_corrections(corrections, cx) {
             self.message = e;
@@ -1748,11 +1722,6 @@ impl Desktop {
             self.message.clear();
         }
         let mut topics = self.topics.clone();
-        let checks = records
-            .iter()
-            .flat_map(|r| r["checks"].as_array().into_iter().flatten().cloned())
-            .collect::<Vec<_>>();
-        conversation::verify_sent(&mut topics, &sent.before, &checks, &sent.reviews);
         if self.recording && !self.session.stopping && !self.session.finishing {
             run.dismiss(
                 &records,
@@ -1803,10 +1772,18 @@ mod tests {
             ("M3", "20261220164434187", &[7, 8, 9][..]),
             ("M4", "20261220175201149", &[16, 18, 19][..]),
             ("M4-note", "20261220175201149", &[97, 107][..]),
+            (
+                "M5-bars",
+                "20261220223419863",
+                &[5, 6, 7, 8, 9, 10, 11, 12, 13][..],
+            ),
+            ("M5-labels", "20261220223419863", &[129, 130, 133][..]),
+            ("M5-cost", "20261220223419863", &[210, 211, 213][..]),
             ("de", "", &[][..]),
             ("cs", "", &[][..]),
         ] {
             let mut active = vec![];
+            let mut intents = Vec::new();
             let (text, mut rows) = if folder.is_empty() {
                 let (words, hints) = if case == "de" {
                     (
@@ -1848,7 +1825,7 @@ mod tests {
                     .filter(|(_, r)| ids.contains(&r.turn_id))
                     .unzip();
                 assert_eq!(rows.len(), ids.len());
-                if matches!(case, "M3" | "M4") {
+                if matches!(case, "M3" | "M4" | "M5-labels" | "M5-cost") {
                     let board = store::topics(&dir).unwrap();
                     for item in board.memory["resolved_hints"]
                         .as_array()
@@ -1857,12 +1834,13 @@ mod tests {
                         .filter(|v| v["turn_id"] == *ids.last().unwrap())
                     {
                         active.push(item["text"].as_str().unwrap().to_owned());
+                        intents.push(item["intent"].as_str().unwrap_or_default().to_owned());
                     }
                     assert_eq!(active.len(), if case == "M3" { 2 } else { 1 });
                 }
                 (lines.join("\n"), rows)
             };
-            let first = if matches!(case, "M3" | "M4") {
+            let first = if matches!(case, "M3" | "M4" | "M5-labels" | "M5-cost") {
                 rows.len() - 1
             } else {
                 0
@@ -1878,7 +1856,7 @@ mod tests {
             let current = active
                 .iter()
                 .enumerate()
-                .map(|(i, h)| json!({"index":i,"text":h}))
+                .map(|(i, h)| json!({"index":i,"text":h,"intent":intents.get(i).cloned().unwrap_or_default()}))
                 .collect::<Vec<_>>();
             let extra = Extra {
                 first_new: first,
@@ -1891,7 +1869,7 @@ mod tests {
             let hints = active
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i, s.clone(), String::new()))
+                .map(|(i, s)| (i, s.clone(), intents.get(i).cloned().unwrap_or_default()))
                 .collect::<Vec<_>>();
             let mut state = store::MeetingTopics::default();
             let raw = ask(
@@ -1915,8 +1893,11 @@ mod tests {
                 &rows,
                 &raw,
                 first..rows.len(),
-                &hints,
-                &[],
+                super::MemoryContext {
+                    active: &hints,
+                    before: &[],
+                    notes: Some(""),
+                },
             )
             .unwrap();
             let notes = &state.memory["spoken_notes"];
@@ -1924,13 +1905,9 @@ mod tests {
                 && notes[0]["text"].as_str().is_some_and(|t| t.contains("30"))
                 && notes[0]["turn_id"] == if case == "M4-note" { 107 } else { 3 };
             let action = state
-                .highlights
+                .topics
                 .iter()
-                .any(|h| h.kind == store::Kind::Action)
-                || state
-                    .topics
-                    .iter()
-                    .any(|t| t.fields.get("kind").is_some_and(|k| k == "action"));
+                .any(|t| t.fields.get("kind").is_some_and(|k| k == "action"));
             println!(
                 "{case} notes={notes}, actions={action}, resolved={:?}, vocabulary={:?}",
                 answers.iter().map(|a| a.hint_id).collect::<Vec<_>>(),
@@ -1953,7 +1930,10 @@ mod tests {
                             .flatten()
                             .any(|d| d["value"] == "prompt od hintów")
                 }
-                "M3" | "M4" => answers.is_empty(),
+                "M3" | "M4" | "M5-labels" | "M5-cost" => answers.is_empty(),
+                "M5-bars" => state.topics.iter().any(|t| {
+                    t.fields["evidence"]["turn_id"] == 8 || t.related.iter().any(|h| h.turn_id == 8)
+                }),
                 "M4-note" => noted && !action,
                 _ => {
                     noted
@@ -2023,7 +2003,7 @@ mod tests {
                 v.topics = serde_json::from_value(json!({"topics":[{"title":"Release","id":"ship","status":"open"}]})).unwrap();
                 let h = super::hint_from(&json!({"kind":"ask","text":"Who signs off?","topic":"ship","intent":"approver"})).unwrap();
                 v.session.addressed = super::addressed_hints(
-                    &json!({"addressed":[{"index":0,"turn_id":1,"quote":"Ada signs off"}]}),
+                    &json!({"addressed":[{"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":1,"quote":"Ada signs off"}]}),
                     &[(h.hint_id,h.text.clone(),h.intent.clone())],&v.turns,0..1);
                 v.hints.push(h);
                 v.retire_addressed();
@@ -2138,7 +2118,7 @@ mod tests {
                 v.meter["interrupted"] = json!(true);
                 assert!(v.guidance(String::new(), false, cx).is_some());
                 let run = v.session.hint_run.take().unwrap();
-                assert!(!run.commentary && !run.checks_only);
+                assert!(!run.commentary);
             })
         })
     }
@@ -2155,11 +2135,23 @@ mod tests {
                 .all(|v| v.get("background").is_none())
         );
         let mut state = store::MeetingTopics::default();
-        let data = json!({"phase":"discussion","changes":[],"highlights":[
+        let data = json!({"phase":"discussion","changes":[
           {"kind":"observation","turn_id":4,"text":"Lunch","quote":"lunch"},
           {"kind":"observation","turn_id":3,"text":"Remember filters","quote":"last query"}]});
-        merge_memory(&mut state, &text, &rows, &data.to_string(), 0..4, &[], &[]).unwrap();
-        assert_eq!(state.highlights.len(), 2);
+        merge_memory(
+            &mut state,
+            &text,
+            &rows,
+            &data.to_string(),
+            0..4,
+            super::MemoryContext {
+                active: &[],
+                before: &[],
+                notes: Some(""),
+            },
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 2);
         let mut live = vec![];
         super::hints::HintRun::default().publish(
             r#"{"kind":"reply","text":"Which menu was approved?"}"#,
@@ -2212,41 +2204,19 @@ mod tests {
         assert_eq!(super::history_start(&text, 12), 34);
     }
     #[gpui_kit::test]
-    fn reviews_can_offer_followups_but_cannot_answer_the_microphone(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn archived_reviews_do_not_trigger_hints(cx: &mut gpui_kit::TestAppContext) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
         f.run(cx, |entity, _, cx| {
             entity.update(cx, |v, cx| {
                 v.recording = true;
                 v.prefs.listen = true;
-                let text =
-                    "[00:02] Rozmówcy · The library opens on Tuesday.\n[00:04] Ja · Sounds good.";
-                v.captions(text.into(), cx);
-                v.topics.memory = json!({"phase":"listening"});
+                v.captions(
+                    "[00:02] Rozmówcy · The library opens on Tuesday.\n[00:04] Ja · Sounds good."
+                        .into(),
+                    cx,
+                );
+                v.topics.memory = json!({"phase":"listening","reviews":[{"id":"a"}]});
                 assert!(v.guidance(String::new(), false, cx).is_none());
-                v.topics.memory["reviews"] = json!([{"id":"a"}]);
-                let g = v.guidance(String::new(), false, cx).unwrap();
-                assert_eq!(g["review_followup"], true);
-                let mut run = v.session.hint_run.take().unwrap();
-                let mut live = vec![];
-                let proposals = r#"{"kind":"reply","text":"I agree."}
-{"kind":"ask","text":"What time will the doors open?"}"#;
-                run.publish(proposals, &mut v.topics, &mut live, 200);
-                assert_eq!(live.len(), 1);
-                assert_eq!(live[0].kind, "ask");
-                for (line, listen, interrupted) in [
-                    ("My question?", true, false),
-                    ("OK.", false, false),
-                    ("OK.", true, true),
-                ] {
-                    v.captions(text.replace("Sounds good.", line), cx);
-                    v.topics.memory = json!({"phase":"listening","reviews":[{"id":"a"}]});
-                    v.prefs.listen = listen;
-                    v.meter = json!({"interrupted":interrupted});
-                    v.guidance(String::new(), false, cx).unwrap();
-                    assert!(v.session.hint_run.take().unwrap().checks_only);
-                }
             })
         });
     }
@@ -2287,8 +2257,11 @@ mod tests {
             &rows,
             &reply.text.unwrap(),
             0..rows.len(),
-            &[],
-            &[],
+            super::MemoryContext {
+                active: &[],
+                before: &[],
+                notes: Some(""),
+            },
         )
         .unwrap();
         println!(
@@ -2373,7 +2346,6 @@ mod tests {
                     mode: "memory",
                     tag: v.session.active["memory"],
                     rows: v.turns.clone(),
-                    reviews: vec![],
                     snapshot: v.transcript.clone(),
                     goal: String::new(),
                     before: vec![],
@@ -2384,7 +2356,7 @@ mod tests {
                 };
                 let id = v.turns[0].turn_id;
                 v.set("manual", "- Ship Friday\n- My draft", w, cx);
-                let answer = json!({"phase":"discussion","changes":[],"highlights":[
+                let answer = json!({"phase":"discussion","changes":[
                     {"kind":"observation","turn_id":id,"quote":"Test","text":"Ship Friday."},
                     {"kind":"question","turn_id":id,"quote":"Test","text":"What test?"}
                 ]});
@@ -2428,7 +2400,6 @@ mod tests {
                         mode,
                         tag: v.session.active[mode],
                         rows: v.turns.clone(),
-                        reviews: vec![],
                         snapshot: v.transcript.clone(),
                         goal: String::new(),
                         before: vec![],
@@ -2475,7 +2446,6 @@ mod tests {
                         mode: "hint",
                         tag: v.session.active["hint"],
                         rows: v.turns.clone(),
-                        reviews: vec![],
                         snapshot: v.transcript.clone(),
                         goal: String::new(),
                         before: vec![],
@@ -2512,7 +2482,7 @@ mod tests {
                 let cursor=super::batch(original,&v.turns,&json!({})).2;
                 let data=json!({"phase":"discussion","changes":[{"title":"Site","intent":"Which site","turn":0,"quote":"Balmatros Towers","state":"open","gaps":["When?"]}],
                 "corrections":[{"turn_id":1,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Project name","confidence":0.99,"vocabulary":true}]});
-                let (_,updates)=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,&[],&[]).unwrap();
+                let (_,updates)=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,super::MemoryContext{active:&[],before:&[],notes:Some("")}).unwrap();
                 v.topics.memory["cursor"]=json!(cursor);
                 v.apply_corrections(updates.clone(),cx).unwrap();
                 assert!(v.transcript.ends_with("Albatross Towers"));
@@ -2572,7 +2542,6 @@ mod tests {
                     mode: "hint",
                     tag: v.session.active["hint"],
                     rows: v.turns.clone(),
-                    reviews: vec![],
                     snapshot: v.transcript.clone(),
                     goal: String::new(),
                     before: vec![],
@@ -2630,7 +2599,6 @@ mod tests {
                     mode: "hint",
                     tag: v.session.active["hint"],
                     rows: v.turns.clone(),
-                    reviews: vec![],
                     snapshot: v.transcript.clone(),
                     goal: String::new(),
                     before: v.topics.topics.clone(),
@@ -2759,7 +2727,7 @@ mod tests {
     fn rewritten_answers_must_still_contain_the_quoted_words() {
         let old = "[00:02] Ada · Launch approved.";
         let answers = super::addressed_hints(
-            &json!({"addressed":[{"index":0,"turn_id":1,"quote":"Launch approved."}]}),
+            &json!({"addressed":[{"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":1,"quote":"Launch approved."}]}),
             &[(0, "Should we launch?".into(), String::new())],
             &TranscriptTurn::legacy(old),
             0..1,
@@ -2780,12 +2748,12 @@ mod tests {
         let text = "[00:01] Ja · Kiedy?\n[00:02] Ada · W piątek.\n[00:03] Ada · Później.";
         let active = [(5, "Kiedy?".into(), String::new())];
         let raw = json!({"phase":"discussion","changes":[],"addressed":[
-          {"index":0,"turn_id":1,"quote":"Kiedy?"},
-          {"index":0,"turn_id":2,"quote":"Ada"},
-          {"index":0,"turn_id":3,"quote":"Później"},
-          {"index":0,"turn_id":2,"quote":" "},
-          {"index":3,"turn_id":2,"quote":"W piątek"},
-          {"index":0,"turn_id":2,"quote":"W piątek"}
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":1,"quote":"Kiedy?"},
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":2,"quote":"Ada"},
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":3,"quote":"Później"},
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":2,"quote":" "},
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":3,"turn_id":2,"quote":"W piątek"},
+          {"resolution":"answered","reason":"Direct answer","intent":"approver","index":0,"turn_id":2,"quote":"W piątek"}
         ]});
         let (answers, _) = merge_memory(
             &mut store::MeetingTopics::default(),
@@ -2793,8 +2761,11 @@ mod tests {
             &TranscriptTurn::legacy(text),
             &raw.to_string(),
             1..2,
-            &active,
-            &[],
+            super::MemoryContext {
+                active: &active,
+                before: &[],
+                notes: Some(""),
+            },
         )
         .unwrap();
         assert_eq!(answers.len(), 1);
@@ -2802,7 +2773,7 @@ mod tests {
         assert_eq!(answers[0].text, "Kiedy?");
     }
     #[test]
-    fn checks_require_transcript_evidence_and_a_matching_review() {
+    fn memory_closes_from_matched_transcript_evidence() {
         let mut topics = store::MeetingTopics::default();
         let text = "[00:01] Ja · Kiedy?\n[00:02] Ada · W piątek.";
         assert!(
@@ -2812,8 +2783,11 @@ mod tests {
                 &TranscriptTurn::legacy(text),
                 "} bad {",
                 0..2,
-                &[],
-                &[]
+                super::MemoryContext {
+                    active: &[],
+                    before: &[],
+                    notes: Some("")
+                }
             )
             .is_err()
         );
@@ -2825,19 +2799,14 @@ mod tests {
             &TranscriptTurn::legacy(text),
             &raw,
             0..2,
-            &[],
-            &[],
+            super::MemoryContext {
+                active: &[],
+                before: &[],
+                notes: Some(""),
+            },
         )
         .unwrap();
         assert_eq!(topics.topics.len(), 1);
-        let mut check = json!({"reason":"Direct answer","id":"item-1","complete":true,"relevant":true,"proof":"Wrong"});
-        let before = topics.topics.clone();
-        let pending = topics.memory.clone();
-        conversation::verify(&mut topics, &before, &[check.clone()]);
-        assert!(matches!(topics.topics[0].status, store::TopicStatus::Open));
-        check["proof"] = json!("piątek");
-        topics.memory = pending;
-        conversation::verify(&mut topics, &before, &[check]);
         assert!(matches!(
             topics.topics[0].status,
             store::TopicStatus::Covered

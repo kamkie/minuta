@@ -184,12 +184,13 @@ fn amount(value: f64) -> String {
     format!("{value:.4} USD")
 }
 pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
-    let speech = cost["audio_usd"].as_f64();
+    let audio = crate::costs::AudioCharges::from_costs(cost);
+    let speech = audio.transcription;
     let llm = cost["llm_usd"].as_f64().unwrap_or_default();
     let partial = speech.is_none()
         || cost["partial_audio"] == true
         || cost["missing"].as_u64().unwrap_or_default() > 0;
-    let total = speech.unwrap_or_default() + llm;
+    let total = audio.total + llm;
     let costs = crate::costs::ModelCosts::from_tasks(
         llm,
         cost["tasks"].as_array().into_iter().flatten().map(|task| {
@@ -213,6 +214,9 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         }),
         speech.map_or_else(|| t("rate unavailable").into(), amount),
     )];
+    if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
+        rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
+    }
     for (name, group) in [
         (t("Live LLM"), costs.live),
         (t("Final note"), costs.final_note),
@@ -305,14 +309,29 @@ impl Desktop {
         }
         div().my_1p5().flex_shrink_0().child(bar.child(items))
     }
-    fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
         let suggestions = self.pending_terms(cx);
         let undo = self.session.learned.first();
         let (total, added) = self.vocabulary_count(cx);
-        let counter = format!("{total} (+{added})");
-        let reserve = (counter.len() as f32 * 7. + 24. - 56.).max(0.);
-        let count = super::settings::pill_count(width - reserve, suggestions.len(), undo.is_some());
+        let pending = suggestions.len();
+        let (index, page) = super::settings::term_page(width, pending, self.session.term_page);
+        let count = page.len();
+        let hidden = pending - count;
+        let range = if pending == 0 {
+            t("Vocabulary").to_owned()
+        } else if count == 1 {
+            format!("{}{}{pending}", page.start + 1, t(" of "))
+        } else {
+            format!("{}–{}{}{pending}", page.start + 1, page.end, t(" of "))
+        };
+        let help = format!(
+            "{} {total} · {} {added}\n{} {pending} · {} {hidden}",
+            t("Vocabulary entries"),
+            t("Added this session"),
+            t("Pending suggestions"),
+            t("Hidden from the strip")
+        );
         let mut strip = row()
             .id("term-strip")
             .test_support()
@@ -321,7 +340,7 @@ impl Desktop {
             .border_color(c.border)
             .h(px(36.))
             .gap(px(4.));
-        for (i, value) in suggestions.iter().take(count) {
+        for (i, value) in &suggestions[page.clone()] {
             let action = if self.suggestions[*i]["kind"] == "language" {
                 t("Add language?")
             } else {
@@ -393,32 +412,52 @@ impl Desktop {
                 .child("↶"),
             );
         }
-        let n = suggestions.len() - count;
-        let overflow = if n > 0 {
-            format!(" · +{n}")
-        } else {
-            String::new()
-        };
-        let label = if suggestions.is_empty() && width > 220. {
-            format!("{} {counter} ›", t("Vocabulary"))
-        } else {
-            format!("{counter}{overflow} ›")
-        };
-        div().flex_shrink_0().child(
-            strip.child(
-                self.control_in(
-                    "strip/",
-                    A::Panel(Page::Language),
-                    format!("{} {counter}{overflow}", t("Vocabulary")),
-                    false,
-                    true,
-                    cx,
+        let counter = self
+            .control_in(
+                "strip/",
+                A::Panel(Page::Language),
+                range.clone(),
+                false,
+                true,
+                cx,
+            )
+            .tooltip(help)
+            .label(range)
+            .px_1()
+            .text_xs()
+            .text_color(c.muted_foreground);
+        if hidden == 0 {
+            return strip.child(counter);
+        }
+        let arrow = |next: bool| {
+            let (target, label, symbol, enabled) = if next {
+                (index + 1, t("Next suggestions"), "›", page.end < pending)
+            } else {
+                (
+                    index.saturating_sub(1),
+                    t("Previous suggestions"),
+                    "‹",
+                    page.start > 0,
                 )
-                .label(label)
-                .px_0p5()
-                .text_xs()
-                .text_color(c.muted_foreground),
-            ),
+            };
+            self.control_in(
+                if next { "next/" } else { "previous/" },
+                A::TermPage(target),
+                label,
+                false,
+                enabled,
+                cx,
+            )
+            .p_0()
+            .size(px(24.))
+            .child(symbol)
+        };
+        strip.child(
+            row()
+                .flex_shrink_0()
+                .child(arrow(false))
+                .child(counter)
+                .child(arrow(true)),
         )
     }
     fn turns(&self, live: bool, width: f32, cx: &Context<Self>) -> Div {

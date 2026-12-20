@@ -1103,14 +1103,9 @@ async fn quality_check(
         {
             let path = dir.join("Minuta.md");
             if let Ok(md) = fs::read_to_string(&path)
-                && let Some(lang) = [i18n::Language::English, i18n::Language::Polish]
-                    .into_iter()
-                    .find(|lang| md.contains(&prior.markdown(*lang)))
+                && let Some(updated) = prior.update_markdown(&md, &current)
             {
-                store::replace(
-                    &path,
-                    md.replacen(&prior.markdown(lang), &current.markdown(lang), 1),
-                )?;
+                store::replace(&path, updated)?;
             }
         }
         let mut view = archive.view();

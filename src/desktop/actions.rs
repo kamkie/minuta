@@ -112,6 +112,7 @@ pub(super) enum UiAction {
     RetryFailed(usize),
     Forget(usize),
     Ignore(usize),
+    TermPage(usize),
     Profile(String),
     KeyAccount(String),
     ChatLogin(bool),
@@ -744,7 +745,7 @@ impl Desktop {
                     v.questions = saved.questions;
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
-                    board::consolidate(&mut v.topics, &v.turns, &v.transcript, &m.manual, true);
+                    board::import_notes(&mut v.topics, &v.turns, &v.transcript, &m.manual);
                     v.select_saved_notes(cx);
                     v.list.set_follow_mode(FollowMode::Normal);
                     if !v.lines.is_empty() {
@@ -771,6 +772,7 @@ impl Desktop {
             ignored: old.ignored,
             learned: old.learned,
             initial_words: old.initial_words,
+            automatic_words: old.automatic_words,
             corrected_terms: old.corrected_terms,
             hinted: self.transcript.clone(),
             initial_text: self.transcript.clone(),
@@ -1136,14 +1138,14 @@ impl Desktop {
                     "ru" | "uk" | "be" | "sr" | "bg" | "mk" | "kk" | "mn" | "ky" | "tg"
                 );
             if auto && !unexpected && value["confident"] == true {
-                changed |= self.adopt(i, w, cx);
+                changed |= self.adopt(i, true, w, cx);
             }
         }
         if changed && let Err(e) = self.apply(cx) {
             self.message = e
         }
     }
-    fn adopt(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn adopt(&mut self, i: usize, automatic: bool, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(item) = self.suggestions.get(i) else {
             return false;
         };
@@ -1158,6 +1160,11 @@ impl Desktop {
         };
         if list.iter().any(|s| s.eq_ignore_ascii_case(term)) {
             return false;
+        }
+        if automatic && key == "words" {
+            self.session
+                .automatic_words
+                .insert(super::settings::norm(term));
         }
         self.session.learned.insert(0, (key, term.into()));
         self.session.learned.truncate(4);
@@ -1195,7 +1202,6 @@ impl Desktop {
             }
             topics.memory["purpose"] = json!("");
             topics.memory["phase"] = json!("discussion");
-            topics.memory["reviews"] = json!([]);
         }
         for (i, t) in topics.topics.iter_mut().enumerate() {
             if t.fields
@@ -1454,7 +1460,7 @@ impl Desktop {
                 self.persist(cx)?;
             }
             A::Add(index) => {
-                self.adopt(index, w, cx);
+                self.adopt(index, false, w, cx);
                 self.apply(cx)?;
             }
             A::Toggle(arg) => self.toggle_setting(arg, idle, w, cx)?,

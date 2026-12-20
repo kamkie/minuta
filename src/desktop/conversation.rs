@@ -18,14 +18,13 @@ fn field(v: &Value, key: &str, limit: usize) -> String {
 fn evidence(turn: &Value, quote: &str) -> Value {
     json!({"turn_id":turn["turn_id"],"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]})
 }
-fn new_id(topics: &[Topic], reviews: &[Value]) -> String {
+fn new_id(topics: &[Topic]) -> String {
     let mut n = topics.len() + 1;
     loop {
         let id = format!("item-{n}");
         if !topics
             .iter()
             .any(|t| t.fields.get("id").is_some_and(|s| *s == id))
-            && !reviews.iter().any(|r| r["id"] == id)
         {
             return id;
         }
@@ -86,67 +85,18 @@ fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
     }
 }
 
-fn merge_highlights(items: &mut Vec<Highlight>, turns: &[Value], new: Range<usize>, data: &Value) {
-    for h in data["highlights"].as_array().into_iter().flatten() {
-        let Some(id) = h["turn_id"].as_u64() else {
-            continue;
-        };
-        let Some(raw) = turns
-            .get(new.clone())
-            .unwrap_or_default()
-            .iter()
-            .find(|t| t["turn_id"] == id)
-            .and_then(|t| t["text"].as_str())
-        else {
-            continue;
-        };
-        let text = field(h, "text", 480);
-        let quote = field(h, "quote", 600);
-        let Ok(kind) = serde_json::from_value(h["kind"].clone()) else {
-            continue;
-        };
-        if hint_key(&text).is_empty() || hint_key(&quote).is_empty() || !raw.contains(&quote) {
-            continue;
-        }
-        let detail = |key| {
-            if kind == Kind::Action {
-                field(h, key, 120)
-            } else {
-                String::new()
-            }
-        };
-        let item = Highlight {
-            subject: field(h, "subject", 120),
-            topic: field(h, "topic", 120),
-            replaces: field(h, "replaces", 480),
-            kind,
-            text,
-            turn_id: id,
-            quote,
-            owner: detail("owner"),
-            deadline: detail("deadline"),
-        };
-        if !items
-            .iter()
-            .any(|old| old.turn_id == id && hint_key(&old.text) == hint_key(&item.text))
-        {
-            items.push(item);
-        }
-    }
-}
-
 pub(super) fn merge(
     state: &mut MeetingTopics,
     before: &[Topic],
     turns: &[Value],
     new: Range<usize>,
     data: &Value,
+    notes: Option<&str>,
 ) -> Option<()> {
     let changes = match data.get("changes") {
         Some(list) => list.as_array()?.as_slice(),
         None if data["spoken_notes"].is_array()
             || data["discoveries"].is_array()
-            || data["highlights"].is_array()
             || data["addressed"].is_array()
             || data["corrections"].is_array() =>
         {
@@ -164,17 +114,11 @@ pub(super) fn merge(
     if !state.memory.is_object() {
         state.memory = json!({});
     }
-    crate::discovery::merge(
-        &mut state.memory,
-        turns.get(new.clone()).unwrap_or_default(),
-        data,
-    );
-    merge_notes(
-        &mut state.memory,
-        turns.get(new.clone()).unwrap_or_default(),
-        data,
-    );
-    merge_highlights(&mut state.highlights, turns, new.clone(), data);
+    let available = turns
+        .get(new.start..new.end.min(turns.len()))
+        .unwrap_or_default();
+    crate::discovery::merge(&mut state.memory, available, data);
+    merge_notes(&mut state.memory, available, data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
     for key in ["focus", "role", "purpose"] {
@@ -189,79 +133,72 @@ pub(super) fn merge(
     {
         memory["purpose"] = memory["focus"].clone();
     }
-    if phase == "tangent" {
-        return Some(());
-    }
-    let mut reviews = memory["reviews"].as_array().cloned().unwrap_or_default();
+    // Retire pending proposals from older archives. Memory now owns closure.
+    memory.as_object_mut()?.remove("reviews");
+    let prior_len = state.topics.len();
     for change in changes {
-        let status = field(change, "state", 16);
-        let resolved = match status.as_str() {
-            "answered" | "negative" | "deferred" => true,
-            "open" | "partial" => false,
-            _ => continue,
+        let turn = if let Some(id) = change["turn_id"].as_u64() {
+            available.iter().find(|t| t["turn_id"] == id)
+        } else {
+            change["turn"]
+                .as_u64()
+                .map(|n| n as usize)
+                .filter(|n| new.contains(n))
+                .and_then(|i| turns.get(i))
         };
-        let Some(index) = change["turn"]
-            .as_u64()
-            .map(|n| n as usize)
-            .filter(|n| new.contains(n))
-        else {
-            continue;
-        };
-        let Some(turn) = turns.get(index) else {
-            continue;
-        };
+        let Some(turn) = turn else { continue };
         let quote = field(change, "quote", 600);
         if hint_key(&quote).is_empty() || !turn["text"].as_str().is_some_and(|s| s.contains(&quote))
         {
             continue;
         }
+        let text = field(change, "text", 480);
         let title = field(change, "title", 180);
+        let title = if title.is_empty() {
+            text.clone()
+        } else {
+            title
+        };
         let key = hint_key(&title);
-        let old = before
-            .iter()
-            .find(|t| change["id"].is_string() && t.fields.get("id") == Some(&change["id"]))
-            .or_else(|| {
-                before
-                    .iter()
-                    .find(|t| !key.is_empty() && hint_key(&t.title) == key)
-            });
-        let current = old.and_then(|prior| {
-            state.topics.iter().position(|t| {
-                t.fields.get("id") == prior.fields.get("id") && t.title == prior.title
-            })
-        });
-        if let Some(prior) = old
-            && (!open(prior)
-                || current.is_none_or(|i| {
-                    !open(&state.topics[i])
-                        || state.topics[i].fields.get("manual") != prior.fields.get("manual")
-                }))
-        {
+        let id = change["id"].as_str().filter(|s| !s.is_empty());
+        let matches = |t: &Topic| match id {
+            Some(id) => t.fields.get("id").is_some_and(|v| *v == id),
+            None => !key.is_empty() && hint_key(&t.title) == key,
+        };
+        let old = before.iter().find(|t| matches(t));
+        let current = state.topics.iter().position(matches);
+        // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
+        // Several facts in one delta can still use the same newly created title.
+        if let Some(i) = current {
+            let item = &state.topics[i];
+            if !open(item)
+                || (i < prior_len && old.is_none())
+                || old.is_some_and(|prior| {
+                    !open(prior)
+                        || prior.title != item.title
+                        || prior.fields.get("id") != item.fields.get("id")
+                        || prior.fields.get("manual") != item.fields.get("manual")
+                })
+            {
+                continue;
+            }
+        } else if old.is_some() || id.is_some() || key.is_empty() || removed(memory, &title) {
             continue;
         }
-        let asked = change["asked"]
-            .as_u64()
-            .map(|n| n as usize)
-            .filter(|&n| n >= new.start.saturating_sub(3) && n <= index)
-            .and_then(|n| turns.get(n))
-            .map(|t| evidence(t, t["text"].as_str().unwrap_or_default()))
-            .or_else(|| old.and_then(|t| t.fields.get("asked").cloned()));
-        let intent = field(change, "intent", 600);
-        let remote = old.is_none()
-            && turn["speaker"] != "Ja"
-            && asked.as_ref().is_none_or(|q| q["speaker"] != "Ja");
-        // An ongoing presentation is a topic in its own right. Use the
-        // quoted transcript, not a generated hint, as evidence for it.
-        let listening = phase == "listening" && !resolved;
-        if old.is_none()
-            && (key.is_empty()
-                || intent.is_empty()
-                || removed(memory, &title)
-                || state.topics.iter().any(|t| hint_key(&t.title) == key)
-                || (remote && !listening && state.goal.trim().is_empty()))
-        {
-            continue;
-        }
+        let status = field(change, "state", 16);
+        let resolved = match status.as_str() {
+            "answered" | "negative" | "deferred" => true,
+            "open" | "partial" => false,
+            "" if !text.is_empty() => false,
+            _ => continue,
+        };
+        let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
+        let valid_fact_kind = change["kind"].is_null() || kind.is_some();
+        let kind = if status == "deferred" {
+            Kind::Deferred
+        } else {
+            kind.unwrap_or(Kind::Observation)
+        };
         let gaps = change["gaps"]
             .as_array()
             .into_iter()
@@ -271,23 +208,22 @@ pub(super) fn merge(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         let known = field(change, "known", 600);
-        if !resolved && gaps.is_empty() && (!listening || known.is_empty()) {
-            continue;
-        }
+        let fact = valid_fact_kind
+            && !hint_key(&text).is_empty()
+            && notes.is_some_and(|manual| !duplicates_note(&text, manual))
+            && !removed(memory, &text);
         if resolved
             && (known.is_empty()
                 || !gaps.is_empty()
-                || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
-                || status != "deferred"
-                    && asked.as_ref().is_some_and(|q| {
-                        q["index"] == index && q["quote"].as_str().is_some_and(|s| s.contains('?'))
-                    }))
+                || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)")))
+            || known.is_empty() && gaps.is_empty() && !fact
+            || status == "partial" && gaps.is_empty()
         {
             continue;
         }
-        let mut item = old.cloned().unwrap_or_else(|| {
+        let mut item = current.map(|i| state.topics[i].clone()).unwrap_or_else(|| {
             let mut fields = serde_json::Map::new();
-            fields.insert("id".into(), json!(new_id(&state.topics, &reviews)));
+            fields.insert("id".into(), json!(new_id(&state.topics)));
             Topic {
                 title,
                 status: TopicStatus::Open,
@@ -297,139 +233,107 @@ pub(super) fn merge(
                 fields,
             }
         });
-        if let Some(q) = asked.as_ref() {
+        if let Some(t) = change["asked"]
+            .as_u64()
+            .map(|n| n as usize)
+            .filter(|&n| {
+                n >= new.start.saturating_sub(3)
+                    && n <= turn["index"].as_u64().unwrap_or_default() as usize
+            })
+            .and_then(|n| turns.get(n))
+            .filter(|t| t["muted"] != true)
+        {
+            let q = evidence(t, t["text"].as_str().unwrap_or_default());
             item.fields.entry("question").or_insert(q.clone());
-            item.fields.insert("asked".into(), q.clone());
+            item.fields.insert("asked".into(), q);
         }
-        item.fields.entry("intent").or_insert(json!(intent));
-        if current.is_none() && !remote && resolved && asked.is_some() {
-            item.detail = intent;
-            state.topics.push(item.clone());
+        if resolved
+            && status != "deferred"
+            && item.fields.get("asked").is_some_and(|q| {
+                let same = if q["turn_id"].is_u64() {
+                    q["turn_id"] == turn["turn_id"]
+                } else {
+                    q["index"].is_u64() && q["index"] == turn["index"]
+                };
+                same && q["quote"].as_str().is_some_and(|s| s.contains('?'))
+            })
+        {
+            continue;
         }
-        let proposed = if status == "deferred" {
-            Kind::Deferred
-        } else {
-            serde_json::from_value(change["kind"].clone()).unwrap_or(Kind::Observation)
-        };
-        item.fields.insert("kind".into(), json!(proposed));
-        item.fields.insert("manual".into(), json!(false));
-        item.fields
-            .insert("evidence".into(), evidence(turn, &quote));
-        item.quote = quote;
-        item.detail = if gaps.is_empty() {
-            known.clone()
-        } else {
-            gaps.join(" · ")
-        };
-        if !known.is_empty() {
-            item.fields.insert("known".into(), json!(known));
+        let intent = field(change, "intent", 600);
+        if !intent.is_empty() {
+            item.fields.insert("intent".into(), json!(intent));
         }
-        item.fields.insert("gaps".into(), json!(gaps));
-        item.fields.insert("progress".into(), json!(status));
-        if resolved || (remote && !listening) {
-            item.status = if !resolved {
-                TopicStatus::Open
-            } else if status == "deferred" {
+        let proof = evidence(turn, &quote);
+        if fact && let Some(turn_id) = turn["turn_id"].as_u64() {
+            let detail = |key| {
+                if kind == Kind::Action {
+                    field(change, key, 120)
+                } else {
+                    String::new()
+                }
+            };
+            super::board::attach(
+                &mut item,
+                Highlight {
+                    subject: String::new(),
+                    topic: String::new(),
+                    replaces: field(change, "replaces", 480),
+                    kind,
+                    text,
+                    turn_id,
+                    quote: quote.clone(),
+                    owner: detail("owner"),
+                    deadline: detail("deadline"),
+                },
+                proof.clone(),
+            );
+        }
+        item.fields.remove("standalone");
+        // An additional observation cannot erase an outstanding question or its evidence.
+        if current.is_none() || !known.is_empty() || !gaps.is_empty() {
+            item.fields.insert("kind".into(), json!(kind));
+            item.fields.insert("evidence".into(), proof);
+            item.quote = quote;
+            if !known.is_empty() {
+                item.fields.insert("known".into(), json!(known));
+            }
+            if !gaps.is_empty() || resolved || current.is_none() {
+                item.detail = if gaps.is_empty() {
+                    known
+                } else {
+                    gaps.join(" · ")
+                };
+                item.fields.insert("gaps".into(), json!(gaps));
+                item.fields.insert(
+                    "progress".into(),
+                    json!(if status.is_empty() { "open" } else { &status }),
+                );
+            } else if !known.is_empty()
+                && item
+                    .fields
+                    .get("gaps")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                item.detail = known;
+            }
+        }
+        if resolved {
+            item.fields.insert("manual".into(), json!(false));
+            item.status = if status == "deferred" {
                 TopicStatus::Deferred
             } else {
                 TopicStatus::Covered
             };
-            let review = json!(item);
-            reviews.retain(|old| !same_review(old, &review));
-            reviews.push(review);
-        } else if let Some(i) = current {
+        }
+        if let Some(i) = current {
             state.topics[i] = item;
         } else {
             state.topics.push(item);
         }
     }
-    memory["reviews"] = json!(reviews);
     Some(())
-}
-
-fn same_review(a: &Value, b: &Value) -> bool {
-    a["id"] == b["id"]
-        && a["evidence"]["turn_id"] == b["evidence"]["turn_id"]
-        && a["quote"] == b["quote"]
-}
-
-#[cfg(test)]
-pub(super) fn verify(state: &mut MeetingTopics, before: &[Topic], checks: &[Value]) {
-    let sent = state.memory["reviews"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    verify_sent(state, before, checks, &sent)
-}
-
-pub(super) fn verify_sent(
-    state: &mut MeetingTopics,
-    before: &[Topic],
-    checks: &[Value],
-    sent: &[Value],
-) {
-    let reviews = state.memory["reviews"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for review in reviews
-        .iter()
-        .filter(|r| sent.iter().any(|old| same_review(old, r)))
-    {
-        let Some(check) = checks.iter().find(|c| {
-            c["id"].is_string()
-                && c["id"] == review["id"]
-                && (c["turn_id"].is_null() || c["turn_id"] == review["evidence"]["turn_id"])
-                && c["proof"]
-                    .as_str()
-                    .is_some_and(|p| review["quote"].as_str().is_some_and(|q| q.contains(p)))
-        }) else {
-            continue;
-        };
-        let proof = field(check, "proof", 600);
-        if check["relevant"] != true
-            || hint_key(&proof).is_empty()
-            || !review["quote"].as_str().is_some_and(|s| s.contains(&proof))
-        {
-            continue;
-        }
-        if review["status"] != "open"
-            && (check["complete"] != true || field(check, "reason", 600).is_empty())
-        {
-            continue;
-        }
-        let Ok(candidate) = serde_json::from_value::<Topic>(review.clone()) else {
-            continue;
-        };
-        let matches = |t: &Topic| t.fields.get("id") == Some(&review["id"]);
-        if let Some(old) = before.iter().find(|t| matches(t)) {
-            if let Some(item) = state.topics.iter_mut().find(|t| matches(t))
-                && open(item)
-                && open(old)
-                && item.fields == old.fields
-                && item.quote == old.quote
-            {
-                let related = std::mem::take(&mut item.related);
-                *item = candidate;
-                item.related = related;
-            }
-        } else if !removed(&state.memory, &candidate.title)
-            && !state
-                .topics
-                .iter()
-                .any(|t| matches(t) || hint_key(&t.title) == hint_key(&candidate.title))
-        {
-            state.topics.push(candidate);
-        }
-    }
-    if state.memory.is_object() {
-        state.memory["reviews"] = Value::Array(
-            reviews
-                .into_iter()
-                .filter(|r| !sent.iter().any(|old| same_review(old, r)))
-                .collect(),
-        );
-    }
 }
 
 fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn]) -> bool {
@@ -539,17 +443,6 @@ pub(super) fn reconcile_turns(
                 topic.fields.remove(key);
             }
         }
-    }
-    if let Some(reviews) = state
-        .memory
-        .get_mut("reviews")
-        .and_then(Value::as_array_mut)
-    {
-        reviews.retain_mut(|r| {
-            ["question", "asked", "evidence"]
-                .iter()
-                .all(|&key| r.get_mut(key).is_none_or(|v| refresh(v, &lines, rows)))
-        });
     }
 }
 
@@ -681,32 +574,32 @@ mod tests {
                 json!({"speaker":"Ja","turn_id":1,"text":fact}),
                 json!({"speaker":"Ada","turn_id":2,"text":fact}),
             ];
-            let data = json!({"phase":"discussion","changes":[],"spoken_notes":[
+            let data = json!({"phase":"discussion","spoken_notes":[
                 {"turn_id":1,"quote":fact,"text":fact},
                 {"turn_id":2,"quote":fact,"text":fact},
                 {"turn_id":3,"quote":fact,"text":"x"},
                 {"turn_id":1,"quote":" ","text":"x"},
                 {"turn_id":1,"quote":"unquoted","text":"x"},
                 {"turn_id":1,"quote":fact,"text":"  "}],
-                "highlights":[{"turn_id":2,"kind":"observation","text":fact,"quote":fact}]});
+                "changes":[{"turn_id":2,"kind":"observation","text":fact,"quote":fact}]});
             for _ in 0..2 {
-                merge(&mut s, &[], &turns, 0..2, &data).unwrap();
+                merge(&mut s, &[], &turns, 0..2, &data, Some("")).unwrap();
             }
             assert_eq!(
                 s.memory["spoken_notes"],
                 json!([{"turn_id":1,"quote":fact,"text":fact}])
             );
-            assert_eq!(s.highlights.len(), 1);
+            assert_eq!(s.topics[0].related.len(), 1);
             let mut stale = MeetingTopics::default();
-            merge(&mut stale, &[], &turns, 1..2, &data).unwrap();
+            merge(&mut stale, &[], &turns, 1..2, &data, Some("")).unwrap();
             assert!(stale.memory["spoken_notes"].is_null());
         }
     }
 
     #[test]
-    fn typed_highlights_validate_quotes_and_survive_reopen() {
+    fn typed_facts_validate_quotes_and_survive_reopen() {
         let mut state = MeetingTopics::default();
-        let data = json!({"phase":"discussion","changes":[],"highlights":[
+        let data = json!({"phase":"discussion","changes":[
             {"turn_id":77,"quote":"fix this","kind":"action","text":"Repair search","owner":"Ada","deadline":"Friday"},
             {"turn_id":77,"quote":"unspoken","kind":"decision","text":"Approved"},
             {"turn_id":99,"quote":"fix this","kind":"action","text":"Other turn"},
@@ -714,13 +607,13 @@ mod tests {
         ]});
         let turns = [json!({"turn_id":77,"text":"Ada, could you fix this by Friday?"})];
         for _ in 0..2 {
-            merge(&mut state, &[], &turns, 0..1, &data).unwrap();
+            merge(&mut state, &[], &turns, 0..1, &data, Some("")).unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         crate::store::save_topics(dir.path(), &state).unwrap();
         let mut state = crate::store::topics(dir.path()).unwrap();
-        assert_eq!(state.highlights.len(), 1);
-        let h = &state.highlights[0];
+        assert_eq!(state.topics[0].related.len(), 1);
+        let h = &state.topics[0].related[0];
         assert_eq!(h.kind, Kind::Action);
         assert_eq!(
             (&*h.owner, &*h.deadline, h.turn_id, &*h.quote),
@@ -728,7 +621,7 @@ mod tests {
         );
         assert!(duplicates_note(&h.text, "Other\n- Repair search."));
         reconcile_turns(&mut state, "", &[]);
-        assert!(state.highlights.is_empty());
+        assert!(state.topics[0].related.is_empty());
     }
     fn turns() -> Vec<Value> {
         vec![
@@ -747,53 +640,135 @@ mod tests {
             &turns(),
             0..2,
             &json!({"phase":"discussion","changes":changes}),
+            Some(""),
         )
         .unwrap();
         state
     }
     #[test]
-    fn only_sent_review_keys_retire() {
-        let mut state = analyze(vec![change("Database")]);
+    fn live_findings_and_closures_use_one_board() {
+        let turns = vec![
+            json!({"index":0,"turn_id":8,"speaker":"Ja","text":"The volume bars now move."}),
+            json!({"index":1,"turn_id":11,"speaker":"Ja","text":"They also use a log scale."}),
+            json!({"index":2,"turn_id":189,"speaker":"Ja","text":"Which typo?"}),
+            json!({"index":3,"turn_id":191,"speaker":"Ja","text":"It corrected Deportivo."}),
+        ];
+        let mut state = MeetingTopics::default();
+        merge(&mut state,&[],&turns,0..3,&json!({"phase":"discussion","changes":[
+            {"title":"Audio","turn_id":8,"text":"Meters move","quote":"volume bars"},
+            {"title":"Audio","turn_id":11,"text":"Logarithmic","quote":"log scale"},
+            {"title":"Correction","turn_id":189,"state":"open","gaps":["Which typo?"],"quote":"Which typo?"}
+        ]}),Some("")).unwrap();
+        assert_eq!(state.topics.len(), 2);
+        assert_eq!(state.topics[0].related.len(), 2);
+        assert!(!state.topics[0].fields.contains_key("standalone"));
         let before = state.topics.clone();
-        let sent = state.memory["reviews"].as_array().unwrap().clone();
-        let mut later = sent[0].clone();
-        later["evidence"]["turn_id"] = json!(42);
-        let mut other = sent[0].clone();
-        other["quote"] = json!("Another quote");
-        state.memory["reviews"]
-            .as_array_mut()
-            .unwrap()
-            .extend([later.clone(), other.clone()]);
-        verify_sent(&mut state, &before, &[], &sent);
-        assert_eq!(state.memory["reviews"], json!([later, other]));
+        let topic = &mut state.topics[1];
+        topic.fields.insert("progress".into(), json!("partial"));
+        let id = topic.fields["id"].clone();
+        merge(&mut state,&before,&turns,3..4,&json!({"phase":"return","changes":[
+            {"id":id,"turn_id":191,"state":"answered","known":"Deportivo","quote":"corrected Deportivo","gaps":[]},
+            {"title":"Stale","turn_id":8,"text":"Old","quote":"volume bars"}
+        ]}),Some("")).unwrap();
+        assert_eq!(state.topics.len(), 2);
+        assert!(!open(&state.topics[1]));
+        assert_eq!(state.topics[1].fields["evidence"]["turn_id"], 191);
+        assert_eq!(state.topics[1].fields["gaps"], json!([]));
     }
-
     #[test]
-    fn one_question_has_independent_gaps_and_checks() {
-        let mut state = analyze(vec![
-            change("Database"),
-            change("Schema design"),
-            change("Index design"),
-            change("Index design!"),
-        ]);
-        assert_eq!(state.topics.len(), 3);
-        assert_eq!(state.memory["reviews"].as_array().unwrap().len(), 3);
-        let before = state.topics.clone();
-        let checks=(0..3).map(|i|json!({"id":before[i].fields["id"],"proof":"PostgreSQL","complete":i!=1,"relevant":true,"reason":if i==2{""}else{"Confirmed"}})).collect::<Vec<_>>();
-        verify(&mut state, &before, &checks);
+    fn provisional_attribution_supports_observations_but_not_closure() {
+        let mut turns = turns();
+        turns[1]["speaker"] = json!("Adam (?)");
+        let mut state = MeetingTopics::default();
+        let mut topic = change("Database");
+        topic["state"] = json!("open");
+        merge(
+            &mut state,
+            &[],
+            &turns,
+            0..2,
+            &json!({"phase":"discussion","changes":[topic,change("Owner")]}),
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert!(open(&state.topics[0]));
+    }
+    #[test]
+    fn question_cannot_answer_itself() {
+        let mut question = change("Database");
+        question["turn"] = json!(0);
+        question["quote"] = json!("Which databases?");
+        assert!(analyze(vec![question.clone()]).topics.is_empty());
+        question["state"] = json!("open");
+        question["known"] = json!("");
+        question["gaps"] = json!(["Which databases?"]);
+        assert!(open(&analyze(vec![question]).topics[0]));
+    }
+    #[test]
+    fn missing_tail_does_not_discard_available_turns() {
+        let turns = [json!({"index":0,"turn_id":7,"speaker":"Ja","text":"Measure latency"})];
+        let mut state = MeetingTopics::default();
+        merge(
+            &mut state,
+            &[],
+            &turns,
+            0..2,
+            &json!({"phase":"discussion","changes":[
+                {"turn_id":8,"text":"Missing","quote":"Measure"},
+                {"turn_id":7,"text":"Latency","quote":"Measure latency"}
+            ]}),
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(state.topics.len(), 1);
+        assert_eq!(state.topics[0].title, "Latency");
+    }
+    #[test]
+    fn unfamiliar_fact_kind_does_not_discard_a_valid_answer() {
+        let mut answer = change("Database");
+        answer["kind"] = json!("answer");
+        let state = analyze(vec![answer]);
         assert!(!open(&state.topics[0]));
-        assert!(open(&state.topics[1]) && open(&state.topics[2]));
+        assert_eq!(state.topics[0].fields["kind"], "observation");
+        assert_eq!(state.topics[0].fields["known"], "Uses PostgreSQL");
+    }
+    #[test]
+    fn independent_gaps_and_direct_closure() {
+        let mut partial = change("Schema design");
+        partial["state"] = json!("partial");
+        partial["gaps"] = json!(["Who designed the schema?"]);
+        let mut invalid = change("Index design");
+        invalid["gaps"] = json!(["Who?"]);
+        let state = analyze(vec![
+            change("Database"),
+            partial,
+            invalid,
+            change("Database!"),
+        ]);
+        assert_eq!(state.topics.len(), 2);
+        assert!(state.memory["reviews"].is_null());
+        assert!(!open(&state.topics[0]) && open(&state.topics[1]));
         assert_eq!(state.topics[0].fields["question"]["time"], "49:43");
         assert_eq!(state.topics[0].fields["evidence"]["time"], "49:59");
     }
     #[test]
     fn manual_state_wins_and_corrected_automatic_evidence_reopens() {
-        let mut state = analyze(vec![change("Database"), change("Schema")]);
+        let mut question = change("Schema");
+        question["state"] = json!("open");
+        let mut state = analyze(vec![change("Database"), question]);
         let before = state.topics.clone();
         state.topics[1].status = TopicStatus::Deferred;
         state.topics[1].fields.insert("manual".into(), json!(true));
-        let checks=before.iter().map(|t|json!({"id":t.fields["id"],"proof":"PostgreSQL","complete":true,"relevant":true,"reason":"Answered"})).collect::<Vec<_>>();
-        verify(&mut state, &before, &checks);
+        merge(
+            &mut state,
+            &before,
+            &turns(),
+            0..2,
+            &json!({"phase":"discussion","changes":[change("Schema")]}),
+            Some(""),
+        )
+        .unwrap();
         assert!(matches!(state.topics[1].status, TopicStatus::Deferred));
         let text = "[49:43] Ja · Which databases? Who designed the schema?\n[49:59] Ewa · I use PostgreSQL.";
         reconcile(&mut state, text);
@@ -804,13 +779,13 @@ mod tests {
         assert!(matches!(state.topics[1].status, TopicStatus::Deferred));
     }
     #[test]
-    fn tangent_and_unrelated_remote_answers_do_not_create_an_agenda() {
+    fn quoted_remote_evidence_is_independent_of_phase_and_goal() {
         let mut state = MeetingTopics::default();
         let mut remote = turns();
         remote[0]["speaker"] = json!("Ada");
         for phase in ["listening", "tangent", "discussion"] {
-            merge(&mut state,&[],&remote,0..2,&json!({"phase":phase,"focus":"Now","purpose":"Old","changes":[change("Unrelated")]})).unwrap();
-            assert!(state.topics.is_empty());
+            merge(&mut state,&[],&remote,0..2,&json!({"phase":phase,"focus":"Now","purpose":"Old","changes":[change("Unrelated")]}), Some("")).unwrap();
+            assert_eq!(state.topics.len(), 1);
             if phase == "listening" {
                 assert_eq!(state.memory["purpose"], "Now");
             }
@@ -821,7 +796,8 @@ mod tests {
                 &[],
                 &remote,
                 0..2,
-                &json!({"phase":"invalid","changes":[]})
+                &json!({"phase":"invalid","changes":[]}),
+                Some("")
             )
             .is_none()
         );
@@ -843,6 +819,7 @@ mod tests {
             &turns,
             0..1,
             &json!({"phase":"listening","changes":[unsupported,first]}),
+            Some(""),
         )
         .unwrap();
         assert_eq!(state.topics.len(), 1);
@@ -856,6 +833,7 @@ mod tests {
             &turns,
             1..2,
             &json!({"phase":"listening","changes":[update]}),
+            Some(""),
         )
         .unwrap();
         assert_eq!(state.topics.len(), 1);
@@ -863,21 +841,15 @@ mod tests {
         assert_eq!(state.topics[0].detail, "At what time?");
     }
     #[test]
-    fn quoted_negative_answer_requires_a_second_pass() {
-        let mut state = analyze(vec![change("Design")]);
+    fn quoted_negative_answer_closes_immediately() {
+        let mut question = change("Design");
+        question["state"] = json!("open");
+        let mut state = analyze(vec![question]);
         let before = state.topics.clone();
         let mut turns = turns();
         turns.push(json!({"index":2,"speaker":"Adam","time":"50:18","text":"I did not."}));
         let changes = json!({"phase":"return","changes":[{"id":before[0].fields["id"],"state":"negative","turn":2,"known":"Someone else did","quote":"I did not."}]});
-        merge(&mut state, &before, &turns, 2..3, &changes).unwrap();
-        assert!(open(&state.topics[0]));
-        verify(
-            &mut state,
-            &before,
-            &[
-                json!({"id":before[0].fields["id"],"relevant":true,"complete":true,"proof":"did not","reason":"Explicit negative"}),
-            ],
-        );
+        merge(&mut state, &before, &turns, 2..3, &changes, Some("")).unwrap();
         assert_eq!(state.topics[0].fields["progress"], "negative");
         assert!(!open(&state.topics[0]));
     }

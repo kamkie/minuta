@@ -9,7 +9,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
             "Write in English. Group related observations under clear topic titles. Capture decisions, actions, owners, deadlines and open questions. Update earlier facts when someone confirms or corrects them."
         }
         "hint_prompt" => {
-            "Give one concise cue I can say now. Prioritize a direct reply, then a useful question or next step. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening."
+            "Give one concise cue I can say to another participant now. Prioritize a direct reply, then a useful question or clarification. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening."
         }
         "final_prompt" => {
             "Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions."
@@ -134,8 +134,8 @@ pub(super) fn t(key: &str) -> &str {
         "Questions" => "Pytania",
         "Hint" => "Podpowiedź",
         "Live notes" => "Notatka na żywo",
-        "Give one concise cue I can say now. Prioritize a direct reply, then a useful question or next step. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening." => {
-            "Podpowiedz jedno krótkie zdanie, które mogę teraz powiedzieć. Najpierw zaproponuj odpowiedź, potem przydatne pytanie lub kolejny krok. Uwzględnij, co zmieniło się od ostatniej podpowiedzi. Jeśli sprawa jest już załatwiona, poczekaj na nową okazję."
+        "Give one concise cue I can say to another participant now. Prioritize a direct reply, then a useful question or clarification. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening." => {
+            "Podpowiedz jedno krótkie zdanie, które mogę teraz powiedzieć rozmówcy. Najpierw zaproponuj odpowiedź, potem przydatne pytanie lub doprecyzowanie. Uwzględnij, co zmieniło się od ostatniej podpowiedzi. Jeśli sprawa jest już załatwiona, poczekaj na nową okazję."
         }
         "Topics and hints run separately. Edit each prompt in Prompts. Higher effort may increase latency and cost." => {
             "Tematy i podpowiedzi są generowane osobno. Instrukcje dla obu zadań znajdziesz w sekcji Prompty. Większy wysiłek może wydłużyć czas odpowiedzi i zwiększyć koszt."
@@ -149,6 +149,14 @@ pub(super) fn t(key: &str) -> &str {
         "Very high" => "Bardzo wysoki",
         "Maximum" => "Maksymalny",
         "Topics" => "Tematy",
+        "Topics & transcript corrections" => "Tematy i korekty transkrypcji",
+        "Previous suggestions" => "Poprzednie propozycje",
+        "Next suggestions" => "Następne propozycje",
+        "Vocabulary entries" => "Słowa w słowniku",
+        "Added this session" => "Dodano w tej sesji",
+        "Pending suggestions" => "Oczekujące propozycje",
+        "Hidden from the strip" => "Niewidoczne na pasku",
+        "Added automatically" => "Dodano automatycznie",
         "Conversation analysis" => "Analiza rozmowy",
         "Meeting goal" => "Cel spotkania",
         "Follow the conversation" => "Na podstawie rozmowy",
@@ -491,7 +499,7 @@ pub(super) fn t(key: &str) -> &str {
         " (including cached " => " (w tym z pamięci ",
         ") · output " => ") · wyjścia ",
         " (including reasoning " => " (w tym rozumowanie ",
-        "Including repair · gpt-transcribe · " => "W tym korekta · gpt-transcribe · ",
+        "Audio re-transcribed" => "Ponownie rozpoznane audio",
         " · phrases sent " => " · wysłane frazy ",
         " · empty results " => " · puste wyniki ",
         " · recovered from preview " => " · zachowane z podglądu ",
@@ -613,5 +621,22 @@ pub(super) fn t(key: &str) -> &str {
             "O co chcesz zapytać? Możesz też wkleić zrzut ekranu."
         }
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::t;
+    #[test]
+    fn topic_tabs_keep_their_short_label() {
+        for (language, tab, added) in [
+            ("en", "Topics", "Added automatically"),
+            ("pl", "Tematy", "Dodano automatycznie"),
+        ] {
+            crate::i18n::set_ui_language(language);
+            assert_eq!(t("Topics"), tab);
+            assert_ne!(t("Topics & transcript corrections"), tab);
+            assert_eq!(t("Added automatically"), added);
+        }
     }
 }

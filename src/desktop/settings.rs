@@ -297,6 +297,22 @@ impl Desktop {
         }
         (!missing.is_empty()).then(|| format!("{}{}", t("Missing API key · "), missing.join(", ")))
     }
+    pub(super) fn word_badge(&self, word: &str) -> Option<&'static str> {
+        let key = norm(word);
+        if self.session.automatic_words.contains(&key) {
+            Some(t("Added automatically"))
+        } else if self
+            .session
+            .initial_words
+            .as_ref()
+            .is_some_and(|initial| !initial.contains(&key))
+        {
+            Some(t("Added this session"))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn vocabulary_count(&self, cx: &App) -> (usize, usize) {
         let words = entries(&self.get("words", cx));
         let added = self.session.initial_words.as_ref().map_or(0, |initial| {
@@ -345,6 +361,8 @@ impl Desktop {
         self.session.ignored.clear();
         self.session.learned.clear();
         self.session.initial_words = None;
+        self.session.automatic_words.clear();
+        self.session.term_page = 0;
         self.suggestions.clear();
         self.cached_models(cx);
         self.ui.picker.clear();
@@ -696,7 +714,14 @@ impl Desktop {
                 let mut list = entries(&self.get(field, cx));
                 if let A::TermRemove(index) | A::LangRemove(index) = action {
                     if index < list.len() {
-                        self.session.ignored.push(list.remove(index));
+                        let removed = list.remove(index);
+                        if is_term {
+                            self.session.automatic_words.remove(&norm(&removed));
+                        }
+                        self.session
+                            .learned
+                            .retain(|(k, term)| *k != field || term != &removed);
+                        self.session.ignored.push(removed);
                     }
                 } else if is_term {
                     for value in entries(&self.get("term_input", cx)) {
@@ -768,10 +793,14 @@ impl Desktop {
     }
 }
 
-pub(super) fn pill_count(width: f32, total: usize, undo: bool) -> usize {
-    // Reserve room for the drawer, its count and the latest undo.
-    let available = width - 56. - if undo { 30. } else { 0. };
-    total.min(5).min((available / 87.) as usize)
+// Reserve the same space for Undo on every page so accepting a term
+// does not move the start of the page when the Undo button first appears.
+pub(super) fn term_page(width: f32, total: usize, page: usize) -> (usize, std::ops::Range<usize>) {
+    let capacity = (((width - 150.) / 87.) as usize).clamp(1, 5);
+    let last = total.saturating_sub(1) / capacity;
+    let page = page.min(last);
+    let start = page * capacity;
+    (page, start..(start + capacity).min(total))
 }
 
 pub(super) const MODELS: [&str; 5] = [

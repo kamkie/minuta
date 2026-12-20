@@ -68,7 +68,7 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     0
 }
 
-fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
+pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
@@ -77,7 +77,15 @@ fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         .iter_mut()
         .find(|old| old.text == replaces || hint_key(&old.text) == hint_key(&h.text))
     {
-        if topic.fields.get("standalone") == Some(&Value::Bool(true))
+        let tracked = topic.fields.contains_key("question")
+            || topic.fields.contains_key("asked")
+            || topic.fields.contains_key("known")
+            || topic
+                .fields
+                .get("gaps")
+                .and_then(Value::as_array)
+                .is_some_and(|g| !g.is_empty());
+        if !tracked
             && topic
                 .fields
                 .get("evidence")
@@ -96,14 +104,14 @@ fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     }
 }
 
-pub(super) fn consolidate(
+/// Import the flat notes in older saved meetings. Live updates go through conversation::merge.
+pub(super) fn import_notes(
     state: &mut MeetingTopics,
     rows: &[TranscriptTurn],
     transcript: &str,
     manual: &str,
-    legacy: bool,
 ) {
-    if state.highlights.is_empty() && !legacy {
+    if state.highlights.is_empty() {
         return;
     }
     let indexed = rows
@@ -142,10 +150,7 @@ pub(super) fn consolidate(
             .max();
         if let Some((_, n)) = best {
             let target = &mut state.topics[n];
-            if legacy || conversation::open(target) {
-                attach(target, h, evidence);
-                continue;
-            }
+            attach(target, h, evidence);
             continue;
         }
         let mut fields = serde_json::Map::new();
@@ -162,7 +167,7 @@ pub(super) fn consolidate(
             serial += 1;
         };
         fields.insert("id".into(), json!(id));
-        fields.insert("standalone".into(), json!(true));
+        fields.insert("standalone".into(), json!(true)); // compatibility for old flat notes only
         fields.insert("kind".into(), json!(h.kind));
         fields.insert("evidence".into(), evidence.clone());
         let mut topic = Topic {
@@ -225,7 +230,23 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn updates_share_one_lifecycle_and_retain_distinct_evidence() {
+    fn correcting_a_fact_preserves_the_open_question() {
+        let mut topic: Topic = serde_json::from_value(json!({
+            "title":"Search","status":"open","kind":"question","quote":"filters",
+            "gaps":["Which filters?"],"evidence":{"turn_id":2,"quote":"filters"},
+            "related":[{"kind":"observation","turn_id":2,"text":"Search","quote":"filters"}]
+        }))
+        .unwrap();
+        let fact=serde_json::from_value(json!({"kind":"observation","turn_id":3,"text":"Last query","quote":"last query","replaces":"Search"})).unwrap();
+        attach(&mut topic, fact, json!({"turn_id":3,"quote":"last query"}));
+        assert_eq!(topic.related[0].turn_id, 3);
+        assert_eq!(topic.title, "Search");
+        assert_eq!(topic.fields["kind"], "question");
+        assert_eq!(topic.fields["evidence"]["turn_id"], 2);
+        assert_eq!(topic.quote, "filters");
+    }
+    #[test]
+    fn legacy_flat_notes_retain_distinct_evidence() {
         let (text, rows) = sample();
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[],"highlights":[
             {"kind":"observation","turn_id":2,"subject":"Search","text":"Add search filters","quote":"search filters"},
@@ -233,7 +254,7 @@ pub(super) mod tests {
             {"kind":"question","turn_id":3,"text":"Who owns the search filters?","quote":"Search filters"},
             {"kind":"action","turn_id":2,"text":"Text I already wrote","quote":"better"}
         ]})).unwrap();
-        consolidate(&mut state, &rows, &text, "• Text I already wrote", false);
+        import_notes(&mut state, &rows, &text, "• Text I already wrote");
         assert_eq!(state.topics.len(), 2);
         assert_eq!(state.topics[0].related.len(), 2);
         let id = state.topics[0].fields["id"].clone();
@@ -241,14 +262,7 @@ pub(super) mod tests {
         state
             .highlights
             .push(serde_json::from_value(update.clone()).unwrap());
-        consolidate(&mut state, &rows, &text, "", false);
+        import_notes(&mut state, &rows, &text, "");
         assert_eq!(state.topics[0].related[1].text, "Keep the last query");
-        state.topics[0].status = TopicStatus::Deferred;
-        state
-            .highlights
-            .push(serde_json::from_value(update).unwrap());
-        consolidate(&mut state, &rows, &text, "", false);
-        assert!(matches!(state.topics[0].status, TopicStatus::Deferred));
-        assert_eq!(state.topics.len(), 2);
     }
 }

@@ -112,7 +112,7 @@ pub struct MeetingTopics {
     pub goal: String,
     pub topics: Vec<Topic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub highlights: Vec<Highlight>, // Legacy flat notes and incoming proposals, folded into topics on load/merge.
+    pub highlights: Vec<Highlight>, // Legacy flat notes, folded into topics on load.
     #[serde(default)]
     pub memory: serde_json::Value,
 }

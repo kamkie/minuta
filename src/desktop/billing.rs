@@ -39,6 +39,18 @@ fn task_price(task: &Value) -> String {
     }
 }
 
+fn task_label(mode: &str) -> &str {
+    t(match mode {
+        "memory" => "Topics & transcript corrections",
+        "hint" => "Hints",
+        "summary" => "Live notes",
+        "final" | "digest" => "Final note",
+        "ask" => "Live questions",
+        "followup" => "Post-meeting questions",
+        _ => "Other LLM",
+    })
+}
+
 fn tokens(task: &Value) -> String {
     let mut line = format!(
         "{}{}{}{}{}{}",
@@ -85,18 +97,12 @@ fn audio_lines(data: &Value) -> Vec<String> {
             t("Segment "),
             i + 1,
             s["model"].as_str().unwrap_or("—"),
-            price(s)
-        ));
-    }
-    let ms = count(&data["repair_ms"]);
-    if ms > 0 {
-        let usd = data["repair_usd"]
-            .as_f64()
-            .unwrap_or(ms as f64 / 60000. * crate::catalog::ORIGINAL_REPAIR);
-        lines.push(format!(
-            "{}{:.2} s · {usd:.5} USD",
-            t("Including repair · gpt-transcribe · "),
-            ms as f64 / 1000.
+            // A saved segment price may include repairs that have no per-segment attribution.
+            if count(&data["repair_ms"]) > 0 && s["usd"].is_number() {
+                clock(count(&s["ms"][0]) + count(&s["ms"][1]))
+            } else {
+                price(s)
+            }
         ));
     }
     lines
@@ -104,6 +110,7 @@ fn audio_lines(data: &Value) -> Vec<String> {
 
 fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
     let (mut audio, mut usage, mut missing, mut ms, mut count) = (0., 0., 0, 0, 0);
+    let (mut repair_ms, mut repair_usd) = (0u64, 0.);
     let mut tasks = vec![];
     let mut partial = false;
     for m in rows {
@@ -113,14 +120,17 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
         }
         count += 1;
         ms += m["duration"].as_u64().unwrap_or_default();
-        audio += c["audio_usd"].as_f64().unwrap_or_default();
+        let charges = crate::costs::AudioCharges::from_costs(c);
+        audio += charges.total;
+        repair_ms += c["repair_ms"].as_u64().unwrap_or_default();
+        repair_usd += charges.repair;
         usage += c["llm_usd"].as_f64().unwrap_or_default();
         missing += c["missing"].as_u64().unwrap_or_default() + u64::from(c["audio_usd"].is_null());
         partial |= c["partial_audio"] == true || c["audio_usd"].is_null();
         tasks.extend(c["tasks"].as_array().into_iter().flatten());
     }
     (
-        json!({"audio_usd":audio,"llm_usd":usage,"missing":missing,"partial_audio":partial,"tasks":tasks}),
+        json!({"audio_usd":audio,"repair_ms":repair_ms,"repair_usd":repair_usd,"llm_usd":usage,"missing":missing,"partial_audio":partial,"tasks":tasks}),
         ms,
         count,
     )
@@ -160,15 +170,7 @@ impl Desktop {
                 d = d.child(self.small(t("No model responses.")));
             }
             for task in data["tasks"].as_array().into_iter().flatten() {
-                let label = t(match task["mode"].as_str().unwrap_or_default() {
-                    "memory" => "Topics",
-                    "hint" => "Hints",
-                    "summary" => "Live notes",
-                    "final" | "digest" => "Final note",
-                    "ask" => "Live questions",
-                    "followup" => "Post-meeting questions",
-                    _ => "Other LLM",
-                });
+                let label = task_label(task["mode"].as_str().unwrap_or_default());
                 d = d
                     .child(
                         row()
@@ -216,11 +218,41 @@ impl Desktop {
                 }
                 d = d.child(self.small(tokens(task)));
             }
+            let charges = crate::costs::AudioCharges::from_costs(data);
+            let section = |label: &'static str, price: Option<f64>| {
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(heading(label, c.muted_foreground))
+                    .child(self.small(price.map_or_else(
+                        || t("rate unavailable").to_owned(),
+                        |usd| format!("{usd:.5} USD"),
+                    )))
+            };
             d = d
-                .child(heading(t("Transcript"), c.muted_foreground))
+                .child(
+                    section(t("Transcript"), charges.transcription)
+                        .id("transcription-charge")
+                        .test_support(),
+                )
                 .child(data["speech"].as_str().unwrap_or_default().to_owned());
             for line in audio_lines(data) {
                 d = d.child(self.small(line));
+            }
+            let ms = count(&data["repair_ms"]);
+            if ms > 0 {
+                d = d
+                    .child(
+                        section(t("Transcript repair"), Some(charges.repair))
+                            .id("repair-charge")
+                            .test_support(),
+                    )
+                    .child("gpt-transcribe")
+                    .child(self.small(format!(
+                        "{} · {:.2} s",
+                        t("Audio re-transcribed"),
+                        ms as f64 / 1000.
+                    )));
             }
         } else {
             let mut options = vec![("", t("All meetings").into())];
@@ -364,6 +396,58 @@ mod tests {
     }
 
     #[test]
+    fn analysis_and_audio_repair_are_labeled_separately() {
+        use super::super::meeting::values;
+        for (locale, memory, transcript, repair) in [
+            (
+                "en",
+                "Topics & transcript corrections",
+                "Transcript",
+                "Transcript repair",
+            ),
+            (
+                "pl",
+                "Tematy i korekty transkrypcji",
+                "Transkrypcja",
+                "Naprawa transkrypcji",
+            ),
+        ] {
+            crate::i18n::set_ui_language(locale);
+            assert_eq!(super::task_label("memory"), memory);
+            let data =
+                serde_json::json!({"audio_usd":0.348793333,"repair_ms":16000,"repair_usd":0.0012});
+            let rows = values(&data, 60_000);
+            assert_eq!(rows[0], (transcript, "0.3476 USD".into()));
+            assert_eq!(rows[1], (repair, "0.00120 USD".into()));
+            assert!(super::audio_lines(&data).is_empty());
+        }
+    }
+
+    #[test]
+    fn periods_split_historical_repairs_once_and_exclude_them_from_live_rate() {
+        use super::super::meeting::values;
+        use serde_json::json;
+        let old = json!({"duration":1800000,"costs":{"audio_usd":0.1045,"repair_ms":60000}});
+        let new = json!({"duration":1800000,"costs":{"audio_usd":0.207,"repair_ms":60000,"repair_usd":0.007}});
+        let (cost, ms, _) = super::aggregate(&[&old, &new]);
+        let rows = values(&cost, ms);
+        assert!(rows.contains(&("Transcript", "0.3000 USD".into())));
+        assert!(rows.contains(&("Transcript repair", "0.01150 USD".into())));
+        assert!(rows.contains(&("Total ≈", "0.3115 USD".into())));
+        assert!(rows.contains(&("Live rate", "0.300 USD/h".into())));
+        let partial = values(
+            &json!({"audio_usd":0.0045,"partial_audio":true,"repair_ms":60000}),
+            ms,
+        );
+        assert!(partial.contains(&("Transcript segment", "rate unavailable".into())));
+        assert!(partial.contains(&("Partial total", "0.0045 USD".into())));
+        let segments = super::audio_lines(
+            &json!({"repair_ms":60000,"audio_segments":[{"model":"test","ms":[30000,30000],"usd":0.1045}]}),
+        );
+        assert_eq!(segments, ["Segment 1 · test · 00:01:00"]);
+    }
+
+    #[test]
     fn costs_show_rates_and_active_channels() {
         use super::{audio_lines, price, tokens};
         use serde_json::json;
@@ -373,8 +457,7 @@ mod tests {
         let lines = audio_lines(
             &json!({"audio_ms":[1000,0],"audio_segments":[{"model":"test","usd":null}],"repair_ms":60000}),
         );
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], "Segment 1 · test · unpriced");
-        assert!(lines[2].ends_with("60.00 s · 0.00450 USD"));
     }
 }

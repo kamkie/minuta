@@ -198,7 +198,33 @@ impl Desktop {
                         selected && self.recording && matches!(group, Covered),
                         |d| d.anchor_scroll(Some(self.ui.notes.selected.clone())),
                     );
-                let mut links = BTreeMap::new();
+                let source_line = |id: u64, time: &str, who: &str, quote: &str, scope: String| {
+                    let speaker = crate::i18n::current().speaker(who);
+                    let body = [speaker, quote]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    row()
+                        .items_start()
+                        .gap_1()
+                        .child(
+                            self.control_in(
+                                &scope,
+                                A::TurnEvidence(id),
+                                format!("{} {time}", t("Show in transcript")),
+                                false,
+                                true,
+                                cx,
+                            )
+                            .label(time.to_owned())
+                            .text_xs()
+                            .text_color(c.primary)
+                            .h(px(19.))
+                            .px_0p5(),
+                        )
+                        .child(self.small(body).flex_1().min_w_0().whitespace_normal())
+                };
                 let gaps: Vec<_> = item
                     .fields
                     .get("gaps")
@@ -231,7 +257,7 @@ impl Desktop {
                 for gap in gaps {
                     details = details.child(self.small(format!("• {gap}")));
                 }
-                for fact in &item.related {
+                for (i, fact) in item.related.iter().enumerate() {
                     if conversation::duplicates_note(&fact.text, &manual) {
                         continue;
                     }
@@ -258,15 +284,18 @@ impl Desktop {
                     if !metadata.is_empty() {
                         details = details.child(self.small(metadata));
                     }
-                    if let Some(&(time, who)) = sources.get(&fact.turn_id) {
-                        links.insert(fact.turn_id, time);
-                        if fact.quote != item.quote {
-                            details = details.child(self.small(format!(
-                                "{time} · {} · {}",
-                                crate::i18n::current().speaker(who),
-                                fact.quote
-                            )));
-                        }
+                    if let Some(&(time, who)) = sources.get(&fact.turn_id)
+                        && !item.fields.get("evidence").is_some_and(|e| {
+                            e["turn_id"] == fact.turn_id && e["quote"] == fact.quote
+                        })
+                    {
+                        details = details.child(source_line(
+                            fact.turn_id,
+                            time,
+                            who,
+                            &fact.quote,
+                            format!("topic-{n}/fact-{i}/"),
+                        ));
                     }
                 }
                 card = card.child(details);
@@ -290,12 +319,19 @@ impl Desktop {
                         .or_else(|| row["quote"].as_str())
                         .unwrap_or_default();
                     if !quote.is_empty() {
-                        if let Some(id) = row["turn_id"].as_u64()
-                            && let Some(&(time, _)) = sources.get(&id)
-                        {
-                            links.insert(id, time);
-                        }
                         quoted |= quote == item.quote;
+                        if let Some(id) = row["turn_id"].as_u64()
+                            && let Some(&(time, who)) = sources.get(&id)
+                        {
+                            card = card.child(source_line(
+                                id,
+                                time,
+                                who,
+                                quote,
+                                format!("topic-{n}/proof-{}/", shown.len()),
+                            ));
+                            continue;
+                        }
                         let speaker = crate::i18n::current()
                             .speaker(row["speaker"].as_str().unwrap_or_default());
                         let parts = [row["time"].as_str().unwrap_or_default(), speaker, quote];
@@ -313,14 +349,8 @@ impl Desktop {
                 if !item.quote.is_empty() && !quoted {
                     card = card.child(self.small(item.quote.clone()));
                 }
-                let scope = format!("topic-{n}/");
                 let action = |id, label: &str, help: &str| {
-                    let prefix = if matches!(id, A::TurnEvidence(_)) {
-                        scope.as_str()
-                    } else {
-                        ""
-                    };
-                    self.control_in(prefix, id, label, false, true, cx)
+                    self.control(id, label, false, true, cx)
                         .label(label.to_owned())
                         .tooltip(help.to_owned())
                         .secondary()
@@ -370,16 +400,6 @@ impl Desktop {
                             "Przenieś temat z powrotem do otwartych",
                         ),
                     ));
-                }
-                let multiple = links.len() > 1;
-                for (id, time) in links {
-                    let label = if multiple && !time.is_empty() {
-                        format!("{} {time}", t("Transcript"))
-                    } else {
-                        t("Show in transcript").into()
-                    };
-                    let help = format!("{} {time}", t("Show in transcript"));
-                    controls = controls.child(action(A::TurnEvidence(id), &label, &help));
                 }
                 controls = controls.child(action(
                     A::DeleteTopic(n),
