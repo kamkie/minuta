@@ -342,6 +342,7 @@ impl Desktop {
         self.prefs.restore_profile();
         self.session.ignored.clear();
         self.session.learned.clear();
+        self.session.initial_words = None;
         self.suggestions.clear();
         self.cached_models(cx);
         self.ui.picker.clear();

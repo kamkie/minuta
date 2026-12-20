@@ -40,6 +40,20 @@ fn profiles_keep_independent_models_and_vocabulary() {
 }
 
 #[gpui_kit::test]
+fn switching_profiles_resets_vocabulary_additions(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.session.initial_words = Some(Default::default());
+            v.prefs.glossary.insert("work".into(), "GPUI, Serde".into());
+            v.set_profile("work", w, cx).unwrap();
+            assert_eq!(v.vocabulary_count(cx), (2, 0));
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn effort_and_prompts_are_independent_per_task(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
