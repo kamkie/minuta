@@ -91,7 +91,7 @@ async fn saved_hint_comparison() {
             for h in &mut *live {
                 h.remaining = h
                     .remaining
-                    .saturating_sub(Duration::from_millis(ms - last_ms));
+                    .saturating_sub(Duration::from_millis(ms.saturating_sub(last_ms)));
                 h.hidden |= h.remaining.is_zero() || !hints::subject_open(state, h);
             }
             let focus = hint_focus(&batch, "", false);
