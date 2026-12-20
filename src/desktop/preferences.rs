@@ -413,6 +413,7 @@ impl Desktop {
         }
         let installed = self.accounts["voices"] == true;
         d = d
+            .child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx))
             .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
             .child(self.small(t("Open the transcript in Teams to match names to speech.")))
             .child(self.check(

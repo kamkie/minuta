@@ -47,6 +47,9 @@ impl Language {
     pub fn speaker(self, name: &str) -> &str {
         match (self, name) {
             (Self::English, "Ja") => "Me",
+            (Self::English, "Ja (muted)") => "Me (muted)",
+            (Self::English, "Ja → Minuta") => "Me → Minuta",
+            (Self::Polish, "Ja (muted)") => "Ja (wyciszony)",
             (Self::English, "Rozmówcy") => "Others",
             (Self::English, "Me") => "Me (remote)",
             (Self::English, "Others") => "Others (remote)",
@@ -66,7 +69,7 @@ impl Language {
     // The raw transcript is the alignment key for quality.json, even after a
     // language change. Translate only generated labels in the Markdown view.
     pub fn transcript(self, source: &str) -> String {
-        if self == Self::Polish {
+        if self == Self::Polish && !source.contains(crate::live::MUTED) {
             return source.to_owned();
         }
         let mut result = String::with_capacity(source.len());

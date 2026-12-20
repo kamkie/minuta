@@ -98,6 +98,18 @@ The microphone and computer meters span −60 to 0 dBFS with fast attack and gra
 
 ## Teams speakers
 
+### Voice commands while muted
+
+Before recording, switch on **Voice commands when muted in Teams** in **Models and account**. Use **Test Teams** to check the microphone indicator. Keep one desktop call visible, mute in Teams and wait for **Teams muted** before speaking. Hardware mute can cut off Minuta's microphone too. Teams speaker names and the transcript pane are optional.
+
+Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The Hints model classifies muted speech when analysis is enabled, which may incur API charges.
+
+**Me** is ordinary microphone speech. **Me (muted)** marks speech captured entirely during confirmed mute. **Me → Minuta** marks a recognized command. Both remain in the recording, transcript and Markdown export. Other participants did not hear them. Click a microphone label to correct it without running a command.
+
+If Teams is minimized, the control is unreadable or the turn crosses a mute transition, Minuta can label speech as ordinary and skip the command. With analysis off, confirmed muted turns keep their muted label.
+
+### Speaker names
+
 Open the transcript in desktop Teams and keep the meeting window visible. **Test Teams** shows the last six visible entries and the age of the latest change. Type a few words to test matching without recording or using an API key. The test stops when closed. If the panel is missing, restore the meeting window, open **Show transcript**, and leave just one meeting transcript visible.
 
 Minuta reads the visible English or Polish Teams interface through Windows UI Automation. If Teams flattens a name and a clock into one unmarked line in the middle of a turn, Minuta keeps an unfamiliar single word with the speech unless it has a login marker or a known speaker label. This can leave a new speaker unnamed. A name marked **(?)** is tentative. The last visible speaker can lag behind the audio. After 15 seconds without a change, panel data becomes stale.

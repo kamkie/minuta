@@ -154,6 +154,7 @@ fn request_body(
     }
     let mut image = None;
     let task = match mode {
+        "voice" => "Classify this one muted microphone turn in any language. Return only JSON with exactly action (ask, hint, note, add_topic or ignore) and text (string). Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty.".to_owned(),
         "memory" => {
             // Numbered, complete turns from the same snapshot used to validate quotes.
             input["transcript"] = json!(extra.turns);
@@ -250,7 +251,11 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             );
         }
     };
-    let mut instructions = format!("{MEETING_INSTRUCTIONS}\n{task}");
+    let mut instructions = if mode == "voice" {
+        task.clone()
+    } else {
+        format!("{MEETING_INSTRUCTIONS}\n{task}")
+    };
     if mode == "memory" {
         instructions = task;
         instructions
@@ -311,6 +316,9 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
     } else {
         None
     };
+    if mode != "voice" {
+        instructions.push_str("\nJa (muted) and Ja → Minuta are local muted microphone turns. Other participants did not hear them. Exclude these from meeting evidence, summaries, decisions, spoken_notes, inferred answers and topic changes. Commands are handled separately.");
+    }
     let input = input.to_string();
     let model = model.trim();
     let mut body = match provider(model) {
@@ -368,6 +376,21 @@ End with one line {{"checks":[{{"id":"proposal id","turn_id":123,"relevant":true
             payload
         }
     };
+    if mode == "voice" {
+        let schema = json!({"type":"object","properties":{"action":{"type":"string","enum":["ask","hint","note","add_topic","ignore"]},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false});
+        match provider(model) {
+            "gemini" => {
+                body["generationConfig"] =
+                    json!({"responseMimeType":"application/json","responseJsonSchema":schema})
+            }
+            "claude" => {
+                body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}})
+            }
+            _ => {
+                body["text"] = json!({"format":{"type":"json_schema","name":"voice","strict":true,"schema":schema}})
+            }
+        }
+    }
     effort::apply(&mut body, model, mode, &extra.effort);
     Ok(body)
 }
@@ -1182,6 +1205,22 @@ mod tests {
         assert!(!input_too_long(400, "invalid model"));
     }
 
+    #[test]
+    fn muted_voice_uses_a_closed_action_schema() {
+        for model in ["gpt-6-luna", "gemini-3.5-flash", "claude-sonnet-4-6"] {
+            let body =
+                request_body(model, "voice", "", "", "Pytanie", "", &Extra::default()).unwrap();
+            let schema = match provider(model) {
+                "gemini" => &body["generationConfig"]["responseJsonSchema"],
+                "claude" => &body["output_config"]["format"]["schema"],
+                _ => &body["text"]["format"]["schema"],
+            };
+            assert_eq!(
+                schema["properties"]["action"]["enum"],
+                json!(["ask", "hint", "note", "add_topic", "ignore"])
+            );
+        }
+    }
     #[test]
     fn summary_title_is_separate_from_notes_and_question_instructions() {
         let mut summary = "\nTITLE: Wdrożenie iOS w piątek\r\n\r\n## Plan\n- Testy".to_string();

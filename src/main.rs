@@ -534,7 +534,7 @@ async fn start(
     title: String,
     settings: live::Settings,
     ids: audio::Choices,
-    teams: bool,
+    teams: teams::Options,
     pair: Option<String>,
     resume: Option<String>,
 ) -> Result<String> {
@@ -649,7 +649,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         report.recognition = Some(c.recognition.clone());
     }
     Some(serde_json::json!({
-        "costs":report,
+        "costs":report, "muted":c.mute.state,
         "speaker":c.panel.last().map(|row|&row.name),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
@@ -852,7 +852,7 @@ async fn assist(
     }
     if request.mode == "final" {
         let doc = store::document(&dir)?;
-        if doc.transcript.trim().is_empty() {
+        if live::meeting_speech(&doc.transcript).trim().is_empty() {
             return Err(
                 crate::i18n::tr("No meeting transcript.", "Brak transkrypcji spotkania.").into(),
             );
@@ -904,17 +904,17 @@ async fn assist(
     if after {
         request.previous = store::document(&dir)?.summary;
     }
+    // Remove whole rows before truncation, including the first partial line.
+    let snapshot = live::meeting_speech(&request.snapshot);
     let max = match request.mode.as_str() {
         "hint" if request.model.starts_with("gemini-") => {
-            24000 + request.snapshot.len().saturating_sub(24000) % 12000
+            24000 + snapshot.len().saturating_sub(24000) % 12000
         }
         "hint" => 6000,
         "ask" => 48000,
         _ => 24000,
     };
-    let text = &request.snapshot[request
-        .snapshot
-        .ceil_char_boundary(request.snapshot.len().saturating_sub(max))..];
+    let text = &snapshot[snapshot.ceil_char_boundary(snapshot.len().saturating_sub(max))..];
     let question_index = if asking {
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
@@ -946,7 +946,7 @@ async fn assist(
         store::save_questions(&dir, &questions)?;
         Some(index)
     } else if text.trim().is_empty()
-        && request.mode != "memory"
+        && !(request.mode == "memory" && !request.extra.manual.trim().is_empty())
         && !(request.mode == "hint" && request.extra.has_interim())
     {
         return Err(crate::i18n::tr(

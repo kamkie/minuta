@@ -1,14 +1,105 @@
 use super::{A, Desktop, Page, Preferences, actions::split_line, backend, view::clock};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
+use super::actions::{Intent, VoiceAction};
+#[gpui_kit::test]
+fn muted_mic_preview_skips_empty_hint_without_disabling_hints(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.voice_commands = true;
+            v.prefs.analysis = true;
+            v.recording = true;
+            v.captions(String::new(), cx);
+            v.meter = serde_json::json!({"preview":"Ja · Draft", "ms":3000});
+            v.session.hint_requested = true;
+            v.request("hint", w, cx).unwrap();
+            assert_eq!(v.session.hint_block, Some("no_turn"));
+            assert!(!v.session.hint_requested);
+            assert!(!v.session.failed.contains(&"hint"));
+            assert!(!v.streams.contains_key("hint"));
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn muted_tail_preserves_answered_question_timer_after_late_remote_turn(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            let text = "[01:06] Ada · Can we ship?\n[01:10] Ja (muted) · Hmm";
+            v.captions(text.into(), cx);
+            v.session.hint_due = None;
+            v.session.urgent = false;
+            let mut rows = (*v.turns).clone();
+            rows.insert(0, crate::store::TranscriptTurn::new(3, "OK"));
+            v.update_captions(format!("[01:04] Bob · OK\n{text}"), rows, cx);
+            assert_eq!(v.session.hint_due, None);
+            assert!(!v.session.urgent);
+        })
+    });
+}
+
+#[test]
+fn muted_intents_are_typed() {
+    for action in ["ask", "note", "add_topic", "hint", "ignore"] {
+        assert!(
+            Intent::parse(&serde_json::json!({"action":action,"text":"Test"}).to_string()).is_ok()
+        );
+    }
+    assert!(Intent::parse(r#"{"action":"stop","text":""}"#).is_err());
+    assert_eq!(
+        Intent::parse(r#"{"action":"ask","text":" "}"#)
+            .unwrap()
+            .action,
+        VoiceAction::Ignore
+    );
+}
+
+#[gpui_kit::test]
+fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
+    let fixture = super::tests::Fixture::new(cx, true);
+    fixture.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx|{
+            v.set("manual","Draft",w,cx);
+            v.set("topic","Unfinished",w,cx);
+            for (action,text) in [(VoiceAction::Note,"44 ms"),(VoiceAction::AddTopic,"Budget")] {
+                v.execute_voice(Intent{action,text:text.into()},w,cx).unwrap();
+            }
+            assert_eq!(v.get("manual",cx),"Draft\n44 ms");
+            assert_eq!(v.get("topic",cx),"Unfinished");
+            assert!(v.topics.topics.iter().any(|t|t.title=="Budget"));
+            v.prefs.voice_commands=true;
+            v.recording=true;
+            v.meter=serde_json::json!({"muted":true,"ms":69000});
+            v.captions("[01:03] Ja (muted) · Just a second.".into(),cx);
+            assert!(!v.has_meeting_speech());
+            v.captions(String::new(),cx);
+            v.captions("[01:06] Ada · Can we ship?".into(),cx);
+            assert!(v.session.hint_due.is_some());
+            let due=v.session.hint_due;
+            v.meter["ms"]=serde_json::json!(74000);
+            v.captions("[01:03] Ja (muted) · Just a second.\n[01:06] Ada · Can we ship?".into(),cx);
+            assert_eq!(v.session.hint_due,due);
+            assert_eq!(v.session.latest_change_ms,69000);
+            v.captions("[01:00] Ja · Let's start.\n[01:03] Ja (muted) · Just a second.\n[01:08] Ja → Minuta · Add a topic about budget.".into(),cx);
+        });
+        w.render_frame(cx);
+    });
+}
+
 #[test]
 fn preference_round_trip_and_caption_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Spotkania");
     let mut prefs = Preferences::load(&root).unwrap();
+    assert!(!prefs.voice_commands);
+    prefs.voice_commands = true;
     prefs.glossary.insert("work".into(), "Minuta".into());
     prefs.save(&root).unwrap();
     let saved = Preferences::load(&root).unwrap();
+    assert!(saved.voice_commands);
     assert_eq!(saved.glossary["work"], "Minuta");
     assert_eq!(split_line("[72:25] Jan · A · B"), ("72:25", "Jan", "A · B"));
     assert_eq!(split_line("plain"), ("", "", "plain"));
@@ -1334,7 +1425,7 @@ async fn record_and_resume_loopback() {
             "Loopback".into(),
             cfg,
             ids.clone(),
-            false,
+            Default::default(),
             None,
             resume.clone(),
         )
@@ -1766,8 +1857,14 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         additions.send(lanes).unwrap();
         let (_settings, updates) = tokio::sync::watch::channel(settings);
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
-        let worker =
-            f.rt.spawn(live::run(receiver, rx, feed.clone(), dir, updates, false));
+        let worker = f.rt.spawn(live::run(
+            receiver,
+            rx,
+            feed.clone(),
+            dir,
+            updates,
+            Default::default(),
+        ));
         let start = Instant::now();
         let mut revision = 0;
         let mut seen = std::collections::HashSet::new();

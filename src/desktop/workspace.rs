@@ -34,6 +34,9 @@ pub(super) enum Split {
 }
 #[derive(Default)]
 pub(super) struct MeetingSession {
+    pub voice_pending: bool,
+    pub voice_scanned: Option<u64>,
+    pub voice_seen: std::collections::BTreeSet<u64>,
     pub tab: Tab,
     pub inspect_pending: bool,
     pub rename: bool,

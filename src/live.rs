@@ -23,6 +23,75 @@ pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type Feed = Arc<Mutex<Captions>>;
 pub type Lanes = Vec<(usize, Option<Socket>)>;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
+pub const MUTED: &str = "Ja (muted)";
+pub const COMMAND: &str = "Ja → Minuta";
+pub fn muted_line(line: &str) -> bool {
+    let body = line
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .map_or(line, |(_, body)| body);
+    body.split_once(" · ")
+        .is_some_and(|(who, _)| matches!(who, MUTED | COMMAND))
+}
+pub fn meeting_speech(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(MUTED) && !text.contains(COMMAND) {
+        return text.into();
+    }
+    text.split_inclusive('\n')
+        .filter(|line| !muted_line(line))
+        .collect::<String>()
+        .into()
+}
+pub fn local(name: &str) -> bool {
+    matches!(name, "Ja" | MUTED | COMMAND)
+}
+
+#[derive(Default)]
+pub struct MuteHistory {
+    pub state: Option<bool>,
+    read: Option<std::time::Instant>,
+    intervals: Vec<(u64, u64)>,
+    labels: BTreeMap<u64, String>,
+    pending: BTreeMap<u64, String>,
+}
+impl MuteHistory {
+    // Only extend the covered audio interval on a new UIA sample. Missing
+    // samples, a paused clock or an unreadable control break continuity.
+    fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
+        let Some((at, muted)) = sample else {
+            self.state = None;
+            self.read = None;
+            return;
+        };
+        if self.read == Some(at) {
+            return;
+        }
+        // The audio clock can stall while UIA keeps polling. A later
+        // observation must never shorten already confirmed coverage.
+        let ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
+        if muted {
+            if self.state == Some(true)
+                && self.read.is_some_and(|prev| {
+                    at.saturating_duration_since(prev) <= Duration::from_millis(2000)
+                })
+                && let Some((_, end)) = self.intervals.last_mut()
+                && ms.saturating_sub(*end) <= 2000
+            {
+                *end = ms;
+            } else {
+                self.intervals.push((ms, ms));
+            }
+        }
+        self.state = Some(muted);
+        self.read = Some(at);
+    }
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let i = self
+            .intervals
+            .partition_point(|&(a, _)| a.saturating_add(600) <= start);
+        end > start && i > 0 && self.intervals[i - 1].1 >= end
+    }
+}
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
 #[cfg(test)]
@@ -386,6 +455,8 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 
 #[derive(Default)]
 pub struct Captions {
+    pub mute: MuteHistory,
+
     pub languages: Vec<String>,
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
@@ -483,7 +554,101 @@ impl Captions {
             }))
             .collect()
     }
+    fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
+        self.mute.observe(ms, sample);
+        if self.mute.pending.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (start, line) in std::mem::take(&mut self.mute.pending) {
+            if self.awaiting_mute(start) {
+                self.mute.pending.insert(start, line);
+            } else {
+                self.commit_line((start, 0), line);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+    pub fn split_mic_block(&self, previous: u64) -> bool {
+        self.mute.state == Some(true)
+            || self
+                .mute
+                .intervals
+                .last()
+                .is_some_and(|&(_, end)| end >= previous)
+            || self.mute.labels.contains_key(&previous)
+    }
+    fn awaiting_mute(&self, start: u64) -> bool {
+        self.mute.state == Some(true)
+            && self.mute.intervals.last().is_some_and(|&(from, through)| {
+                start >= from.saturating_add(600)
+                    && self
+                        .spans
+                        .get(&(start, 0))
+                        .is_some_and(|&(end, _)| end > through)
+            })
+    }
+    fn mic_label(&self, start: u64) -> &str {
+        if let Some(label) = self.mute.labels.get(&start) {
+            return label;
+        }
+        if self
+            .spans
+            .get(&(start, 0))
+            .is_some_and(|&(end, _)| self.mute.covers(start, end))
+        {
+            MUTED
+        } else {
+            LABELS[0]
+        }
+    }
+    pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
+        if self.mute.intervals.is_empty() {
+            return None;
+        }
+        self.turns.iter().find_map(|(&(ms, source), row)| {
+            (source == 0
+                && !self.mute.labels.contains_key(&ms)
+                && !seen.contains(&row.turn_id)
+                && self.mic_label(ms) == MUTED)
+                .then(|| (row.turn_id, row.raw_text.clone()))
+        })
+    }
+    pub fn command_eligible(&self, id: u64) -> bool {
+        self.turns.iter().any(|(&(start, src), row)| {
+            src == 0
+                && row.turn_id == id
+                && !self.mute.labels.contains_key(&start)
+                && self.mic_label(start) == MUTED
+        })
+    }
+    pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
+        let Some((&(start, _), _)) = self
+            .turns
+            .iter()
+            .find(|((_, src), r)| *src == 0 && r.turn_id == id)
+        else {
+            return false;
+        };
+        if self.mute.labels.contains_key(&start) || self.mic_label(start) != MUTED {
+            return false;
+        }
+        self.mute.labels.insert(start, COMMAND.into());
+        self.revision += 1;
+        self.checkpoint(dir);
+        true
+    }
     fn commit_line(&mut self, key: (u64, usize), text: String) {
+        // A fast decode may beat the next UIA sample. Publish it once
+        // the interval covers the end or the signal is lost.
+        if key.1 == 0 && self.awaiting_mute(key.0) {
+            self.mute.pending.insert(key.0, text);
+            return;
+        }
         if self.lines.get(&key) == Some(&text) {
             return;
         }
@@ -737,7 +902,7 @@ impl Captions {
                 .lines
                 .iter()
                 .find(|&(&(_, src), text)| {
-                    let found = row == index && src == 1;
+                    let found = row == index && src == usize::from(!local(name));
                     row += text.split('\n').count();
                     found
                 })
@@ -745,16 +910,20 @@ impl Captions {
                     "The turn has changed.",
                     "Wypowiedź uległa zmianie.",
                 ))?;
-            self.corrections.insert(ms, name.to_owned());
-            self.tentative.remove(&ms);
-            // Invalidate dependent guesses even for an old turn or a closed panel.
-            if self.matches.contains_key(&(ms, 1)) {
-                for (&(time, src), _) in self
-                    .lines
-                    .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
-                {
-                    if src == 1 && time != ms {
-                        self.tentative.remove(&time);
+            if local(name) {
+                self.mute.labels.insert(ms, name.to_owned());
+            } else {
+                self.corrections.insert(ms, name.to_owned());
+                self.tentative.remove(&ms);
+                // Invalidate dependent guesses even for an old turn or a closed panel.
+                if self.matches.contains_key(&(ms, 1)) {
+                    for (&(time, src), _) in self
+                        .lines
+                        .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
+                    {
+                        if src == 1 && time != ms {
+                            self.tentative.remove(&time);
+                        }
                     }
                 }
             }
@@ -824,7 +993,11 @@ impl Captions {
                     stamp / 1000 % 60,
                     name.or(voice.as_ref())
                         .map(String::as_str)
-                        .unwrap_or(LABELS[src]),
+                        .unwrap_or_else(|| if src == 0 {
+                            self.mic_label(ms)
+                        } else {
+                            LABELS[src]
+                        }),
                     line
                 )
             })
@@ -1365,12 +1538,13 @@ pub async fn run(
     feed: Feed,
     dir: PathBuf,
     settings: tokio::sync::watch::Receiver<Settings>,
-    teams: bool,
+    teams: crate::teams::Options,
 ) {
     feed.lock().unwrap().languages = settings.borrow().languages.clone();
-    let reader = teams.then(crate::teams::watch);
+
+    let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
-    let mut stamp = 0;
+    let mut stamp = 0u64;
     let offline = settings.borrow().model == "whisper";
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
@@ -1481,9 +1655,18 @@ pub async fn run(
             && checked.elapsed() >= Duration::from_millis(300)
         {
             checked = Instant::now();
-            let rows = reader.snapshot();
+            let rows = if teams.names {
+                reader.snapshot()
+            } else {
+                vec![]
+            };
             let mut c = feed.lock().unwrap();
-            if c.panel_update(rows, stamp) {
+            let updated = teams.voice && {
+                let sample = reader.microphone();
+                let age = sample.map_or(0, |(at, _)| at.elapsed().as_millis() as u64);
+                c.observe_mute(stamp.saturating_sub(age), sample)
+            };
+            if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
             }
         }
@@ -1492,7 +1675,10 @@ pub async fn run(
                 Ok(p) => {
                     stamp = p.ms;
                     if p.source == 0 && rms(&p.pcm) > 115. {
-                        feed.lock().unwrap().last_mic_ms = Some(stamp);
+                        let mut c = feed.lock().unwrap();
+                        if c.mute.state != Some(true) {
+                            c.last_mic_ms = Some(stamp);
+                        }
                     }
                     if offline {
                         activity.observe(&p);
@@ -1519,6 +1705,12 @@ pub async fn run(
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let mut c = feed.lock().unwrap();
+        if c.observe_mute(stamp, None) {
+            c.checkpoint(&dir);
+        }
     }
     drop(shutdown);
     drop(senders);

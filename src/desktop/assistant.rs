@@ -38,6 +38,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
         .skip(start)
         .map(|(index, (line, row))| {
             let (time, speaker, _) = actions::split_line(line);
+            if matches!(speaker, live::MUTED | live::COMMAND) {
+                return json!({"turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":"","muted":true});
+            }
             let mut turn = json!({
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.raw_text
             });
@@ -192,7 +195,13 @@ pub(super) fn snapshot(h: &Hint) -> Value {
 
 fn turn_hash(line: &str, words: &str) -> i32 {
     let (time, speaker, _) = actions::split_line(line);
-    let channel = if speaker == "Ja" { " mic " } else { " remote " };
+    let channel = if live::muted_line(line) {
+        " muted "
+    } else if live::local(speaker) {
+        " mic "
+    } else {
+        " remote "
+    };
     time.encode_utf16()
         .chain(channel.encode_utf16())
         .chain(words.encode_utf16())
@@ -291,8 +300,9 @@ fn hint_focus<'a>(
 fn remote_preview(preview: &str) -> bool {
     !preview.is_empty()
         && preview.lines().any(|l| {
-            l.split_once(" · ")
-                .is_some_and(|(who, words)| who != "Ja" && words.split_whitespace().count() >= 3)
+            l.split_once(" · ").is_some_and(|(who, words)| {
+                !live::local(who) && words.split_whitespace().count() >= 3
+            })
         })
 }
 impl Desktop {
@@ -551,6 +561,12 @@ impl Desktop {
                 .is_none_or(|at| Instant::now() >= at)
     }
 
+    pub(super) fn has_meeting_speech(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .any(|line| !line.trim().is_empty() && !live::muted_line(line))
+    }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
         if !self.session.addressed.is_empty() {
             self.retire_addressed();
@@ -603,7 +619,7 @@ impl Desktop {
             if self.prefs.analysis
                 && self.transcript != self.session.initial_text
                 && (self.prefs.automatic || self.prefs.auto_notes)
-                && !self.transcript.is_empty()
+                && self.has_meeting_speech()
                 && (self.last_analysis != self.transcript
                     || (!self.session.failed.contains(&"hint") && self.has_reviews()))
                 && !self.session.failed.contains(&"memory")
@@ -614,7 +630,7 @@ impl Desktop {
                     "hint"
                 });
             } else if std::mem::take(&mut self.end_after)
-                && !self.transcript.is_empty()
+                && self.has_meeting_speech()
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
                     || self.transcript != self.session.initial_text)
             {
@@ -676,7 +692,8 @@ impl Desktop {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
             }
-            let focus = hint_focus(&self.turns, preview, self.session.hint_requested);
+            let focus = hint_focus(&self.turns, preview, self.session.hint_requested)
+                .filter(|_| self.lines.last().is_none_or(|line| !live::muted_line(line)));
             let mixed = focus.is_some();
             let fresh_comment = focus.is_some_and(|row| {
                 self.prefs.listen
@@ -715,7 +732,7 @@ impl Desktop {
             };
             let waiting_preview =
                 !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
-            let changed = !self.transcript.is_empty() && self.last_analysis != self.transcript;
+            let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
             let manual = self.get("manual", cx);
             if self.session.observed_note.as_ref() != Some(&manual) {
                 if self.session.observed_note.is_some() {
@@ -747,7 +764,7 @@ impl Desktop {
                             .pace(if self.session.urgent { 45000 } else { 30000 });
                 if waiting_preview {
                     self.hint_blocked("hint_deferred", "preview");
-                } else if due && (!self.transcript.is_empty() || interim) {
+                } else if due && (self.has_meeting_speech() || interim) {
                     if self.meter["interrupted"] == true
                         && !board::overlap(&self.turns)
                         && !self.session.hint_requested
@@ -808,7 +825,7 @@ impl Desktop {
             .into());
         }
         if matches!(mode, "hint" | "memory")
-            && self.transcript.trim().is_empty()
+            && !self.has_meeting_speech()
             && !(mode == "memory" && self.session.note_due.is_some())
             && !(mode == "hint"
                 && self.meter["preview"]
@@ -1037,7 +1054,7 @@ impl Desktop {
         if draft.text.trim().is_empty() {
             return Err(t("Enter a question.").into());
         }
-        if self.transcript.is_empty() && draft.image.is_none() {
+        if !self.has_meeting_speech() && draft.image.is_none() {
             if self.recording {
                 return Err(t("Wait for the first complete turn or add an image.").into());
             }
@@ -1131,7 +1148,33 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
+        let audible = if self.prefs.voice_commands {
+            // In-progress microphone drafts have no confirmed end timestamp.
+            std::borrow::Cow::Owned(
+                preview
+                    .lines()
+                    .filter(|l| {
+                        !l.split_once(" · ")
+                            .is_some_and(|(name, _)| live::local(name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            live::meeting_speech(preview)
+        };
+        let preview = audible.trim();
+        if self.prefs.voice_commands && preview.is_empty() && !self.has_meeting_speech() {
+            self.session.hint_requested = false;
+            self.hint_blocked("hint_skipped", "no_turn");
+            return None;
+        }
         let commentary = hint_focus(&self.turns, preview, requested)
+            .filter(|_| {
+                self.lines
+                    .last()
+                    .is_none_or(|line| actions::split_line(line).1 == "Ja")
+            })
             .filter(|_| priority.is_empty() && !self.session.finishing);
         let interim = if commentary.is_none()
             && !self.session.finishing
@@ -1162,13 +1205,13 @@ impl Desktop {
             self.session.last_preview = preview.into();
         }
         let overlapping = board::overlap(&self.turns);
+        let mut audible_lines = self.lines.iter().rev().filter(|l| !live::muted_line(l));
+        let last = audible_lines.next();
+        let prior_line = audible_lines.next();
         let user_last = !overlapping
             && (self.meter["interrupted"] == true
                 || self.session.interrupted
-                || self
-                    .lines
-                    .last()
-                    .is_some_and(|l| actions::split_line(l).1 == "Ja"));
+                || last.is_some_and(|l| actions::split_line(l).1 == "Ja"));
         let coach = commentary.is_some_and(|r| {
             requested
                 || self.prefs.listen
@@ -1210,7 +1253,7 @@ impl Desktop {
             && !self.quiet()
             && self.lines.iter().rev().take(3).any(|l| {
                 let (_, speaker, text) = actions::split_line(l);
-                !speaker.is_empty() && speaker != "Ja" && text.split_whitespace().count() >= 3
+                !speaker.is_empty() && !live::local(speaker) && text.split_whitespace().count() >= 3
             })
             && self.lines.last().is_some_and(|l| {
                 let (_, speaker, text) = actions::split_line(l);
@@ -1227,9 +1270,9 @@ impl Desktop {
             priority: priority.clone(),
             invited: overlapping || coach || requested || listening || direct || review_followup,
             skip_reply: !direct
-                && self.lines.last().is_some_and(|l| {
+                && last.is_some_and(|l| {
                     actions::split_line(l).1 == "Ja"
-                        || self.lines.iter().rev().nth(1).is_some_and(|p| {
+                        || prior_line.is_some_and(|p| {
                             let (_, speaker, words) = actions::split_line(p);
                             speaker == "Ja" && actions::question_mark(words)
                         })
@@ -1262,7 +1305,7 @@ impl Desktop {
         minuta["live_notes"] = json!(self.prefs.auto_notes);
         minuta["transcription"] = json!(self.get("speech", cx));
         Some(json!({
-            "recent_evidence":self.turns.iter().rev().take(3).map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
+            "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(_,l)|!live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"reviews":self.topics.memory["reviews"],"interim":interim,
@@ -1291,7 +1334,7 @@ impl Desktop {
                     .join(" "),
             )
         } else {
-            std::borrow::Cow::Borrowed(self.transcript.as_str())
+            live::meeting_speech(&self.transcript)
         };
         let memory = &self.topics.memory;
         let history = memory["history"]
@@ -2260,6 +2303,26 @@ mod tests {
                 .topics
                 .iter()
                 .all(|t| t.fields["evidence"]["turn_id"].is_number())
+        );
+    }
+    #[test]
+    fn muted_rows_keep_ids_but_cannot_supply_analysis_evidence() {
+        let text =
+            "[00:01] Ja · Test\n[00:02] Ja (muted) · Aside\n[00:03] Ja → Minuta · Add a topic";
+        let rows = TranscriptTurn::legacy(text);
+        let (batch, _, cursor, _) = super::batch(text, &rows, &json!({}));
+        assert_eq!(batch[0]["text"], "Test");
+        assert_eq!(batch[1]["text"], "");
+        assert_eq!(batch[2]["text"], "");
+        assert_eq!(crate::live::meeting_speech(text), "[00:01] Ja · Test\n");
+        assert_eq!(
+            super::batch(
+                &text.replace("Ja (muted)", "Ja"),
+                &rows,
+                &json!({"cursor":cursor})
+            )
+            .1,
+            1
         );
     }
     #[test]

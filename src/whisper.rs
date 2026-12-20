@@ -328,7 +328,9 @@ pub async fn stream(
     let detection = if adaptive { QUIET_SPEECH } else { STANDARD };
     while let Some((ms, pcm)) = next_turn(rx, detection).await {
         let s = settings.borrow().clone();
+        // Do not extend an already classified microphone turn.
         let changed = !adaptive
+            || (source == 0 && feed.lock().unwrap().split_mic_block(block.start))
             || previous != s.languages
             || activity.between(1 - source, block.start, ms)
             || (source == 1 && s.voices);

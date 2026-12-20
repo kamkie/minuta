@@ -144,7 +144,7 @@ pub fn validate_speaker(name: &str) -> Result<()> {
         || name.chars().count() > 100
         || name.chars().any(char::is_control)
         || name.contains('·')
-        || name == "Ja"
+        || crate::live::local(name)
         || name.ends_with("(?)")
     {
         return Err(crate::i18n::tr(
@@ -156,7 +156,18 @@ pub fn validate_speaker(name: &str) -> Result<()> {
     Ok(())
 }
 pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> Result<()> {
-    validate_speaker(name)?;
+    if !crate::live::local(name) {
+        validate_speaker(name)?;
+    }
+    replace_label(text, index, expected, name, true)
+}
+fn replace_label(
+    text: &mut String,
+    index: usize,
+    expected: &str,
+    name: &str,
+    raw: bool,
+) -> Result<()> {
     let line = text
         .lines()
         .nth(index)
@@ -171,7 +182,9 @@ pub fn relabel(text: &mut String, index: usize, expected: &str, name: &str) -> R
     ))?;
     let (old, _) = rest
         .split_once(" · ")
-        .filter(|(old, _)| *old != "Ja" && stamp.starts_with('['))
+        .filter(|(old, _)| {
+            (!raw || crate::live::local(old) == crate::live::local(name)) && stamp.starts_with('[')
+        })
         .ok_or(crate::i18n::tr(
             "Select another speaker’s turn.",
             "Wybierz wypowiedź rozmówcy.",
@@ -241,11 +254,12 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
                 "The turn in Minuta.md differs from the transcript. Both files are unchanged.",
                 "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.",
             );
-            relabel(
+            replace_label(
                 &mut turns,
                 index,
                 &section.language.transcript(expected),
                 section.language.speaker(name),
+                false,
             )
             .map_err(|_| conflict)?;
             md.replace_range(section.body.., &turns);
@@ -599,7 +613,7 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
         }
     }
     material.push_str("\nTranskrypcja spotkania:\n");
-    material.push_str(&doc.transcript);
+    material.push_str(&crate::live::meeting_speech(&doc.transcript));
     Ok(material)
 }
 
@@ -846,6 +860,32 @@ mod tests {
             assert_eq!(patched, format!("Intro\r\nAnswer\n\n{body}"));
             let section = transcript_heading(&patched).unwrap();
             assert_eq!(&patched[section.body..], "[00:02] Ewa · Test\n");
+        }
+    }
+
+    #[test]
+    fn muted_corrections_keep_both_export_languages_in_sync() {
+        for (heading, language) in [
+            ("Transcript", crate::i18n::Language::English),
+            ("Transkrypcja", crate::i18n::Language::Polish),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let dir = folder.path();
+            let mut raw = "[00:01] Ja · Test".to_string();
+            fs::write(dir.join("transcript.txt"), &raw).unwrap();
+            let md = dir.join("Minuta.md");
+            fs::write(
+                &md,
+                format!("## {heading}\n\n{}", language.transcript(&raw)),
+            )
+            .unwrap();
+            for label in [crate::live::MUTED, crate::live::COMMAND, "Ja"] {
+                raw = correct_saved(dir, 0, &raw, label).unwrap();
+                assert_eq!(
+                    fs::read_to_string(&md).unwrap(),
+                    format!("## {heading}\n\n{}", language.transcript(&raw))
+                );
+            }
         }
     }
 
