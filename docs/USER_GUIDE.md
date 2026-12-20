@@ -84,7 +84,7 @@ Both Gemini models keep streaming on the same connection when Minuta requests a 
 **Languages and vocabulary** starts with Polish and English. Search by Polish or English name or language code. When both languages are present, you can toggle **Mainly Polish with switches to English** for OpenAI. This preference is independent of the interface language.
 
 - Each profile and the no-account mode have their own vocabulary.
-- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many new terms from this meeting are still saved. Select it to open the full list.
+- Choose **Add automatically**, **Suggest**, or **Manual only** separately for languages and terms. Automatic learning uses high-confidence matches from at least two separate turns. During a call, the transcript shows up to five suggestions. Select **+** to add one, **×** to skip it or **↶** to undo the last addition. The counter shows the vocabulary size and how many terms added during the current recording session are still saved. Pausing keeps the count. Reopening a saved meeting starts a fresh count. Select it to open the full list.
 - Search ignores case and Polish accents. Clearing the search restores the list. Gemini uses the first 1,000 terms, in insertion order. OpenAI applies changes after a phrase, Gemini groups them during pauses, and Whisper uses them on the next recognition.
 
 ## Teams speakers
