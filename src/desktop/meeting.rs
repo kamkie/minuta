@@ -388,13 +388,22 @@ impl Desktop {
             );
         }
         let n = suggestions.len() - count;
-        let label = format!("{counter} ›");
+        let overflow = if n > 0 {
+            format!(" · +{n}")
+        } else {
+            String::new()
+        };
+        let label = if suggestions.is_empty() && width > 220. {
+            format!("{} {counter} ›", t("Vocabulary"))
+        } else {
+            format!("{counter}{overflow} ›")
+        };
         div().flex_shrink_0().child(
             strip.child(
                 self.control_in(
                     "strip/",
                     A::Panel(Page::Language),
-                    format!("{} {counter} · +{n}…", t("Vocabulary")),
+                    format!("{} {counter}{overflow}", t("Vocabulary")),
                     false,
                     true,
                     cx,
