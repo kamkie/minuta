@@ -1,11 +1,12 @@
 use std::{fs, path::Path, process::Command};
 
 pub fn version(root: &Path, package: &str) -> String {
-    // git archive substitutes the same format that we query in a checkout.
     // An exported tree may itself live inside another checkout.
-    let source = fs::read_to_string(root.join("git-version.txt")).unwrap_or_default();
     if !root.join(".git").exists() {
-        return label(package, &source, false);
+        let source = fs::read_to_string(root.join("git-version.txt")).unwrap_or_default();
+        let mut fields = source.split_whitespace();
+        let sha = fields.next().unwrap_or_default();
+        return label(package, sha, fields.next().unwrap_or_default(), false);
     }
     let git = |args: &[&str]| {
         let output = Command::new("git")
@@ -46,31 +47,32 @@ pub fn version(root: &Path, package: &str) -> String {
             println!("cargo:rerun-if-changed={file}");
         }
     }
-    let format = source
-        .trim()
-        .trim_start_matches("$Format:")
-        .trim_end_matches('$');
-    let revision = git(&[
-        "log",
-        "-1",
-        "--no-show-signature",
-        &format!("--format={format}"),
-    ]);
-    let status = git(&["--no-optional-locks", "status", "--porcelain", "-uno"]);
-    match (revision, status) {
-        (Some(revision), Some(status)) => label(package, &revision, !status.is_empty()),
-        _ => label(package, "", false),
-    }
+    // Keep the tag filters in sync with git-version.txt for git archive.
+    let sha = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+    let Some(description) = git(&[
+        "--no-optional-locks",
+        "describe",
+        "--always",
+        "--tags",
+        "--match=v[0-9]*.[0-9]*.[0-9]*",
+        "--exclude=*[!0-9.v]*",
+        "--dirty",
+    ]) else {
+        return label(package, "", "", false);
+    };
+    label(
+        package,
+        &sha,
+        description.trim_end_matches("-dirty"),
+        description.ends_with("-dirty"),
+    )
 }
 
-fn label(package: &str, revision: &str, dirty: bool) -> String {
-    let mut fields = revision.split_whitespace();
-    let sha = fields.next().unwrap_or_default();
+fn label(package: &str, sha: &str, description: &str, dirty: bool) -> String {
     let separator = if package.contains('+') { '.' } else { '+' };
     if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return format!("{package}{separator}unknown");
     }
-    let description = fields.next().unwrap_or_default();
     if !dirty && description.strip_prefix('v') == Some(package) {
         return package.to_owned();
     }
