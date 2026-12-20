@@ -649,6 +649,31 @@ impl PlaybackEcho {
         if gain == 0. {
             return 0.;
         }
+        // A louder reflection can move between paths while the room is active.
+        // Require independent correlation in both windows at the same delay.
+        if self.remaining > 489 && mic_power <= 9. * speech_power {
+            let recent = &self.mic[WINDOW - BLOCK..];
+            let past = &self.mic[WINDOW - 4 * BLOCK..WINDOW - BLOCK];
+            let p = dot(past, past);
+            if p > 0.
+                && self.output[WINDOW - 4 * BLOCK..self.output.len() - BLOCK]
+                    .windows(4 * BLOCK)
+                    .any(|window| {
+                        let (prior, now) = window.split_at(3 * BLOCK);
+                        let r = dot(now, now);
+                        energy <= 0.36 * r
+                            && dot(recent, now).powi(2) >= 0.52f32.powi(2) * energy * r
+                            && {
+                                let level = dot(prior, prior);
+                                level > 0.
+                                    && p <= MAX_ECHO_POWER * level
+                                    && dot(past, prior).powi(2) >= 0.18f32.powi(2) * p * level
+                            }
+                    })
+            {
+                return 0.10;
+            }
+        }
         let current = &self.mic[tail..];
         let current_match: f32 = if loud { 0.9 } else { 0.13 };
         let power = dot(&self.mic, &self.mic);
@@ -705,7 +730,7 @@ impl PlaybackEcho {
             let delay = DELAY - i;
             // Allow 8 ms of drift around a confirmed reflection through pauses while playback remains active.
             let nearby =
-                allow_softening && self.remaining > 0 && self.room_delay.abs_diff(delay) <= 64;
+                allow_softening && self.remaining > 489 && self.room_delay.abs_diff(delay) <= 64;
             let limit = if nearby { MAX_ECHO_POWER } else { ROOM_POWER };
             if energy > reference * limit {
                 continue;
@@ -1141,7 +1166,8 @@ mod tests {
             let gain = filter.mic_gain(&frames);
             match i {
                 9 => assert_eq!(gain, 0.),
-                12 | 13 | 24.. => assert!(gain <= 0.15),
+                12 | 13 => assert!(gain <= 0.15),
+                24.. => assert_eq!(gain, 1.),
                 14 => assert_eq!(gain, 1.),
                 _ => {}
             }
@@ -1230,6 +1256,7 @@ mod tests {
         }
         println!("active packets 128-180s and 180-202s {counts:?}");
         assert!(counts[0] > 0);
+        assert!(counts[1] < 56);
     }
 
     #[test]
@@ -1238,7 +1265,7 @@ mod tests {
         let mut seed = 123u32;
         let mut detector = crate::live::Detector::default();
         let mut output = Vec::new();
-        for packet in 0..430 {
+        for packet in 0..431 {
             let mut frames = [[0.; 2]; PACKET_FRAMES];
             for frame in &mut frames {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1255,6 +1282,8 @@ mod tests {
                 frame[0] = if (10..410).contains(&packet) {
                     0.
                 } else if packet == 429 {
+                    0.006 * (output.len() as f32 * 0.15).sin() + reflection
+                } else if packet == 430 {
                     0.12 + reflection
                 } else {
                     reflection
@@ -1264,7 +1293,7 @@ mod tests {
             let pcm = frames.map(|p| pcm16(p[0] * gain));
             let speech = detector.speech(&pcm, false);
             if packet >= 410 {
-                assert_eq!(speech, packet == 429, "packet {packet} gain {gain}");
+                assert_eq!(speech, packet >= 429, "packet {packet} gain {gain}");
             }
         }
     }
