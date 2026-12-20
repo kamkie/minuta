@@ -1,6 +1,61 @@
 use super::*;
 
 #[test]
+fn muted_attribution_tracks_capture_and_survives_reload() {
+    let mut c = Captions::default();
+    let t = std::time::Instant::now();
+    for ms in [0, 800, 1600, 2400] {
+        c.observe_mute(ms, Some((t + Duration::from_millis(ms), true)));
+    }
+    c.observe_mute(2500, None);
+    for (start, src, end) in [
+        (50, 0, 800),
+        (800, 0, 1400),
+        (900, 1, 1600),
+        (1700, 0, 2300),
+        (2000, 0, 2900),
+    ] {
+        c.spans.insert((start, src), (end, 0));
+        c.insert(start, src, "test");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (id, _) = c.next_muted(&BTreeSet::new()).unwrap();
+    assert!(c.mark_command(id, dir.path()));
+    assert!(!c.mark_command(id, dir.path()));
+    let text = c.transcript();
+    let ordinary = text.lines().next().unwrap();
+    c.correct(dir.path(), 0, ordinary, MUTED).unwrap();
+    assert!(c.transcript().starts_with("[00:00] Ja (muted)"));
+    assert!(!c.mark_command(c.turns()[0].turn_id, dir.path()));
+    let labels: Vec<_> = text
+        .lines()
+        .map(|line| {
+            line.split_once("] ")
+                .unwrap()
+                .1
+                .split_once(" · ")
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert_eq!(labels, ["Ja", COMMAND, "Rozmówcy", MUTED, "Ja"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("transcript.txt")).unwrap(),
+        c.transcript()
+    );
+    assert!(
+        crate::i18n::Language::English
+            .transcript(&text)
+            .contains("Me → Minuta")
+    );
+    assert!(
+        crate::i18n::Language::Polish
+            .transcript(&text)
+            .contains("Ja (wyciszony)")
+    );
+}
+
+#[test]
 fn discovery_counts_metadata_once_per_revised_block() {
     let mut c = Captions::default();
     c.insert_language(100, 0, "GitLab.", Some("cs"));

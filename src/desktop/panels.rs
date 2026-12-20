@@ -30,6 +30,11 @@ impl Desktop {
     fn teams_panel(&self, cx: &Context<Self>) -> Div {
         let mut d=column().gap_2p5().flex_shrink_0().child(t("Local · USD 0")).child(self.small(t("Open the transcript in Teams and keep the meeting window visible. Compare these entries with the ones in Teams.")));
         if let Some(info) = &self.probe {
+            d = d.child(self.small(match info["muted"].as_bool() {
+                Some(true) => tr("Teams muted", "Teams wyciszone"),
+                Some(false) => tr("Teams live", "Teams · Mikrofon włączony"),
+                None => tr("Teams mic unavailable", "Brak stanu mikrofonu Teams"),
+            }));
             let (status, note) = match info["status"].as_str().unwrap_or_default() {
                 "starting" => (t("Checking Teams…"), t("")),
                 "no_window" => (
@@ -138,6 +143,22 @@ impl Desktop {
             Page::Costs => self.costs(cx),
             Page::Topics => self.topics_view(cx),
             Page::Keys => self.keys(cx),
+            Page::Speaker
+                if self
+                    .speaker_target
+                    .as_ref()
+                    .is_some_and(|(_, line)| live::local(actions::split_line(line).1)) =>
+            {
+                let lang = crate::i18n::current();
+                let mut panel = d.child(self.small(tr(
+                    "Change attribution only. No command will run.",
+                    "Zmień oznaczenie wypowiedzi. Polecenie nie zostanie wykonane.",
+                )));
+                for label in ["Ja", live::MUTED, live::COMMAND] {
+                    panel = panel.child(self.button(A::MicLabel(label), lang.speaker(label), cx));
+                }
+                panel.child(self.button(A::Close, t("Cancel"), cx))
+            }
             Page::Speaker => d
                 .child(
                     self.speaker_target

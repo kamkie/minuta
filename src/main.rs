@@ -534,7 +534,7 @@ async fn start(
     title: String,
     settings: live::Settings,
     ids: audio::Choices,
-    teams: bool,
+    teams: teams::Options,
     pair: Option<String>,
     resume: Option<String>,
 ) -> Result<String> {
@@ -649,7 +649,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         report.recognition = Some(c.recognition.clone());
     }
     Some(serde_json::json!({
-        "costs":report,
+        "costs":report, "muted":c.mute.state,
         "speaker":c.panel.last().map(|row|&row.name),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),

@@ -5,6 +5,7 @@ use crate::quality::Action as Edit;
 pub(super) enum Flag {
     Ui,
     Teams,
+    VoiceCommands,
     Voices,
     EchoSuppression,
     Adaptive,
@@ -46,6 +47,7 @@ pub(super) enum UiAction {
     Reopen(usize),
     Edit(usize),
     Speaker,
+    MicLabel(&'static str),
     Channel,
     Row(usize),
     Text,
@@ -186,7 +188,7 @@ fn extension(old: &str, new: &str) -> bool {
 
 fn speech(line: &str) -> (&str, bool, &str) {
     let (time, speaker, words) = split_line(line);
-    (time, speaker == "Ja", words)
+    (time, crate::live::local(speaker), words)
 }
 
 pub(super) fn same_speech(old: &str, current: &[String]) -> bool {
@@ -199,7 +201,149 @@ pub(super) fn question_mark(words: &str) -> bool {
     words.contains(['?', '？', '؟', '՞', '፧'])
 }
 
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum VoiceAction {
+    Ask,
+    Hint,
+    Note,
+    AddTopic,
+    Ignore,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Intent {
+    pub action: VoiceAction,
+    pub text: String,
+}
+impl Intent {
+    pub(super) fn parse(reply: &str) -> Result<Self> {
+        let mut intent: Self = serde_json::from_str(reply).map_err(|e| e.to_string())?;
+        intent.text = intent.text.trim().to_owned();
+        if intent.text.is_empty() && intent.action != VoiceAction::Hint {
+            intent.action = VoiceAction::Ignore;
+        }
+        Ok(intent)
+    }
+}
+
 impl Desktop {
+    fn route_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prefs.voice_commands
+            || self.session.voice_pending
+            || self.paused
+            || !self.can_ask()
+        {
+            return;
+        }
+        let Some(id) = self.id.clone() else { return };
+        let Some(feed) = self
+            .backend
+            .recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.meeting.id == id)
+            .map(|s| s.feed.clone())
+        else {
+            return;
+        };
+        let Some((turn, text)) = feed.lock().unwrap().next_muted(&self.session.voice_seen) else {
+            return;
+        };
+        self.session.voice_seen.insert(turn);
+        if !self.prefs.analysis {
+            return;
+        }
+        self.session.voice_pending = true;
+        let generation = self.generation;
+        let model = self.get("hint_model", cx);
+        let profile = self.prefs.account.clone();
+        let account = profile.clone();
+        let dir = self.backend.root.join(&id);
+        let path = dir.clone();
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+                let key = crate::notes::Account {
+                    root: &b.root,
+                    profile: &profile,
+                };
+                let reply = crate::notes::ask(
+                    &key,
+                    &model,
+                    "voice",
+                    "",
+                    "",
+                    &text,
+                    "",
+                    &Default::default(),
+                    |_| {},
+                )
+                .await
+                .map_err(crate::notes::Failure::message)?;
+                crate::update_bill(&b, &path, &id, |report| {
+                    report.record("voice", &model, reply.charge, reply.plan);
+                    Ok(())
+                })?;
+                Intent::parse(&reply.text?)
+            },
+            move |v, result, w, cx| {
+                if generation != v.generation {
+                    return;
+                }
+                v.session.voice_pending = false;
+                let Ok(intent) = result else { return };
+                if !v.recording
+                    || v.busy.is_some()
+                    || !v.prefs.analysis
+                    || v.prefs.account != account
+                    || intent.action == VoiceAction::Ignore
+                {
+                    return;
+                }
+                if !feed.lock().unwrap().mark_command(turn, &dir) {
+                    return;
+                }
+                if let Err(e) = v.execute_voice(intent, w, cx) {
+                    v.message = e;
+                }
+            },
+        );
+    }
+
+    pub(super) fn execute_voice(
+        &mut self,
+        intent: Intent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        match intent.action {
+            VoiceAction::Ask => {
+                let draft = QuestionDraft {
+                    text: intent.text,
+                    image: None,
+                    reply: None,
+                    ..self.question_state(cx)
+                };
+                self.request_with("ask", Some(draft), w, cx)
+            }
+            VoiceAction::Hint => self.command(A::Hint, w, cx),
+            VoiceAction::Note => {
+                let mut note = self.get("manual", cx);
+                if !note.is_empty() && !note.ends_with('\n') {
+                    note.push('\n');
+                }
+                note.push_str(&intent.text);
+                self.set("manual", note, w, cx);
+                Ok(())
+            }
+            VoiceAction::AddTopic => self.track_topic(intent.text, w, cx),
+            VoiceAction::Ignore => Ok(()),
+        }
+    }
+
     pub(super) fn persist(&mut self, cx: &App) -> Result<()> {
         self.prefs.fields = SETTINGS
             .iter()
@@ -639,7 +783,10 @@ impl Desktop {
         let title = self.get("title", cx);
         let pair = self.get("pair", cx);
         let pair = self.ui.pair.then_some(pair);
-        let teams = self.prefs.teams;
+        let teams = crate::teams::Options {
+            names: self.prefs.teams,
+            voice: self.prefs.voice_commands,
+        };
         let resume = self.id.clone();
         self.busy = Some(tr("Connecting…", "Łączenie…"));
         self.task(
@@ -881,6 +1028,7 @@ impl Desktop {
                             v.list.remeasure_items(last..last + 1);
                         }
                         v.meter = data;
+                        v.route_voice(w, cx);
                         if v.session.urgent {
                             v.automate(Duration::ZERO, w, cx);
                         }
@@ -1318,6 +1466,10 @@ impl Desktop {
                 self.speaker_target = Some((index, line.clone()));
                 self.open_modal(Page::Speaker, w, cx);
             }
+            A::MicLabel(label) if self.busy.is_none() => {
+                self.set("speaker", label, w, cx);
+                self.save_speaker(false, id, w, cx)?
+            }
             A::Speaker | A::Channel if self.busy.is_none() => {
                 self.save_speaker(action == A::Channel, id, w, cx)?
             }
@@ -1618,8 +1770,14 @@ impl Desktop {
         self.persist_pins(cx)
     }
     fn add_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let mut topics = self.topics.clone();
         let title = self.get("topic", cx).trim().to_owned();
+        self.track_topic(title, w, cx)?;
+        self.ui.add_topic = false;
+        self.set("topic", "", w, cx);
+        Ok(())
+    }
+    fn track_topic(&mut self, title: String, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let mut topics = self.topics.clone();
         let normalized = hint_key(&title);
         if normalized.is_empty() {
             return Ok(());
@@ -1649,11 +1807,9 @@ impl Desktop {
             self.session.undo_topic = None;
             self.topics.topics.len() - 1
         };
-        self.ui.add_topic = false;
         if self.recording {
             self.reveal_topic(index, w);
         }
-        self.set("topic", "", w, cx);
         Ok(())
     }
     fn toggle_setting(
@@ -1665,6 +1821,7 @@ impl Desktop {
     ) -> Result<()> {
         let flag = match arg {
             Flag::Ui => &mut self.prefs.polish,
+            Flag::VoiceCommands if !self.recording => &mut self.prefs.voice_commands,
             Flag::Teams if !self.recording => &mut self.prefs.teams,
             Flag::Voices if !self.recording => &mut self.prefs.voices,
             Flag::EchoSuppression if self.busy.is_none() => {

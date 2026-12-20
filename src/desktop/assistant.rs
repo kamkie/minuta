@@ -38,6 +38,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
         .skip(start)
         .map(|(index, (line, row))| {
             let (time, speaker, _) = actions::split_line(line);
+            if matches!(speaker, live::MUTED | live::COMMAND) {
+                return json!({"turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":"","muted":true});
+            }
             let mut turn = json!({
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.raw_text
             });
@@ -192,7 +195,11 @@ pub(super) fn snapshot(h: &Hint) -> Value {
 
 fn turn_hash(line: &str, words: &str) -> i32 {
     let (time, speaker, _) = actions::split_line(line);
-    let channel = if speaker == "Ja" { " mic " } else { " remote " };
+    let channel = if live::local(speaker) {
+        " mic "
+    } else {
+        " remote "
+    };
     time.encode_utf16()
         .chain(channel.encode_utf16())
         .chain(words.encode_utf16())
@@ -291,8 +298,9 @@ fn hint_focus<'a>(
 fn remote_preview(preview: &str) -> bool {
     !preview.is_empty()
         && preview.lines().any(|l| {
-            l.split_once(" · ")
-                .is_some_and(|(who, words)| who != "Ja" && words.split_whitespace().count() >= 3)
+            l.split_once(" · ").is_some_and(|(who, words)| {
+                !live::local(who) && words.split_whitespace().count() >= 3
+            })
         })
 }
 impl Desktop {
@@ -1132,6 +1140,11 @@ impl Desktop {
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
         let commentary = hint_focus(&self.turns, preview, requested)
+            .filter(|_| {
+                self.lines
+                    .last()
+                    .is_none_or(|line| actions::split_line(line).1 == "Ja")
+            })
             .filter(|_| priority.is_empty() && !self.session.finishing);
         let interim = if commentary.is_none()
             && !self.session.finishing
@@ -1210,7 +1223,7 @@ impl Desktop {
             && !self.quiet()
             && self.lines.iter().rev().take(3).any(|l| {
                 let (_, speaker, text) = actions::split_line(l);
-                !speaker.is_empty() && speaker != "Ja" && text.split_whitespace().count() >= 3
+                !speaker.is_empty() && !live::local(speaker) && text.split_whitespace().count() >= 3
             })
             && self.lines.last().is_some_and(|l| {
                 let (_, speaker, text) = actions::split_line(l);

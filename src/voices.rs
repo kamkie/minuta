@@ -456,7 +456,7 @@ mod tests {
             feed.clone(),
             dir.path().to_owned(),
             updates,
-            false,
+            Default::default(),
         ));
         let mut ms = 0;
         let mut starts = Vec::new();

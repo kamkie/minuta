@@ -1,14 +1,56 @@
 use super::{A, Desktop, Page, Preferences, actions::split_line, backend, view::clock};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
+use super::actions::{Intent, VoiceAction};
+#[test]
+fn muted_intents_are_typed() {
+    for action in ["ask", "note", "add_topic", "hint", "ignore"] {
+        assert!(
+            Intent::parse(&serde_json::json!({"action":action,"text":"Test"}).to_string()).is_ok()
+        );
+    }
+    assert!(Intent::parse(r#"{"action":"stop","text":""}"#).is_err());
+    assert_eq!(
+        Intent::parse(r#"{"action":"ask","text":" "}"#)
+            .unwrap()
+            .action,
+        VoiceAction::Ignore
+    );
+}
+
+#[gpui_kit::test]
+fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
+    let fixture = super::tests::Fixture::new(cx, true);
+    fixture.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx|{
+            v.set("manual","Draft",w,cx);
+            v.set("topic","Unfinished",w,cx);
+            for (action,text) in [(VoiceAction::Note,"44 ms"),(VoiceAction::AddTopic,"Budget")] {
+                v.execute_voice(Intent{action,text:text.into()},w,cx).unwrap();
+            }
+            assert_eq!(v.get("manual",cx),"Draft\n44 ms");
+            assert_eq!(v.get("topic",cx),"Unfinished");
+            assert!(v.topics.topics.iter().any(|t|t.title=="Budget"));
+            v.prefs.voice_commands=true;
+            v.recording=true;
+            v.meter=serde_json::json!({"muted":true,"ms":69000});
+            v.captions("[01:00] Ja · Let's start.\n[01:03] Ja (muted) · Just a second.\n[01:08] Ja → Minuta · Add a topic about budget.".into(),cx);
+        });
+        w.render_frame(cx);
+    });
+}
+
 #[test]
 fn preference_round_trip_and_caption_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Spotkania");
     let mut prefs = Preferences::load(&root).unwrap();
+    assert!(!prefs.voice_commands);
+    prefs.voice_commands = true;
     prefs.glossary.insert("work".into(), "Minuta".into());
     prefs.save(&root).unwrap();
     let saved = Preferences::load(&root).unwrap();
+    assert!(saved.voice_commands);
     assert_eq!(saved.glossary["work"], "Minuta");
     assert_eq!(split_line("[72:25] Jan · A · B"), ("72:25", "Jan", "A · B"));
     assert_eq!(split_line("plain"), ("", "", "plain"));
@@ -1334,7 +1376,7 @@ async fn record_and_resume_loopback() {
             "Loopback".into(),
             cfg,
             ids.clone(),
-            false,
+            Default::default(),
             None,
             resume.clone(),
         )
@@ -1766,8 +1808,14 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         additions.send(lanes).unwrap();
         let (_settings, updates) = tokio::sync::watch::channel(settings);
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
-        let worker =
-            f.rt.spawn(live::run(receiver, rx, feed.clone(), dir, updates, false));
+        let worker = f.rt.spawn(live::run(
+            receiver,
+            rx,
+            feed.clone(),
+            dir,
+            updates,
+            Default::default(),
+        ));
         let start = Instant::now();
         let mut revision = 0;
         let mut seen = std::collections::HashSet::new();

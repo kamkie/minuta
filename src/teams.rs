@@ -37,7 +37,36 @@ enum Status {
     Stale,
 }
 
+// These are Teams UI control labels, independent of meeting speech.
+fn mic_action(name: &str) -> Option<bool> {
+    let name = name.split('(').next()?.trim().to_lowercase();
+    match name.as_str() {
+        "unmute"
+        | "unmute mic"
+        | "unmute microphone"
+        | "wyłącz wyciszenie"
+        | "włącz mikrofon"
+        | "wyłącz wyciszenie mikrofonu" => Some(true),
+        "mute" | "mute mic" | "mute microphone" | "wycisz" | "wycisz mikrofon" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub names: bool,
+    pub voice: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn microphone_actions_are_distinct() {
+    assert_eq!(mic_action("Unmute (Ctrl+Shift+M)"), Some(true));
+    assert_eq!(mic_action("Wycisz (Ctrl+Shift+M)"), Some(false));
+    assert_eq!(mic_action("Mute options"), None);
+}
 struct Snapshot {
+    muted: Option<bool>,
     read: Instant,
     changed: Instant,
     windows: usize,
@@ -49,6 +78,7 @@ impl Snapshot {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            muted: None,
             read: now,
             changed: now,
             windows: 0,
@@ -88,6 +118,14 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    pub fn microphone(&self) -> Option<(Instant, bool)> {
+        let data = self.data.lock().ok()?;
+        if data.read.elapsed() > Duration::from_millis(1500) {
+            return None;
+        }
+        Some((data.read, data.muted?))
+    }
+
     pub fn snapshot(&self) -> Vec<Entry> {
         let Ok(data) = self.data.lock() else {
             return vec![];
@@ -106,7 +144,7 @@ impl Watcher {
         // still uses snapshot(), which never supplies stale speaker labels.
         serde_json::json!({
             "status": data.status(),
-            "windows": data.windows,
+            "windows": data.windows, "muted": data.muted,
             "age_ms": data.changed.elapsed().as_millis(),
             "read_ms": data.read.elapsed().as_millis(),
             "rows": &data.rows[data.rows.len().saturating_sub(6)..],
@@ -124,8 +162,9 @@ pub fn watch() -> Watcher {
             let result = with_reader(|reader| {
                 loop {
                     let read = Instant::now();
-                    let (windows, status, rows) = reader.poll();
+                    let (windows, status, rows, muted) = reader.poll();
                     if let Ok(mut state) = shared.lock() {
+                        state.muted = muted;
                         state.update(read, windows, status, rows);
                     }
                     if rx.recv_timeout(Duration::from_millis(700))
@@ -200,6 +239,7 @@ unsafe extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
 struct Reader {
     ui: IUIAutomation2,
     call: IUIAutomationCondition,
+    mic: IUIAutomationCondition,
     panel: IUIAutomationCondition,
     lines: IUIAutomationCondition,
     cache: IUIAutomationCacheRequest,
@@ -256,6 +296,20 @@ impl Reader {
                     ],
                 )?,
             )?;
+            let mic = selectors(
+                &[
+                    "Mute (Ctrl+Shift+M)",
+                    "Unmute (Ctrl+Shift+M)",
+                    "Wycisz (Ctrl+Shift+M)",
+                    "Wyłącz wyciszenie (Ctrl+Shift+M)",
+                ],
+                &[
+                    "microphone-button",
+                    "microphone-button-button",
+                    "mic-button",
+                    "mute-button",
+                ],
+            )?;
             let panel = selectors(
                 &[
                     "Transcript",
@@ -289,6 +343,7 @@ impl Reader {
             Ok(Self {
                 ui,
                 call,
+                mic,
                 panel,
                 lines,
                 cache,
@@ -296,7 +351,7 @@ impl Reader {
         }
     }
 
-    fn poll(&self) -> (usize, Status, Vec<Entry>) {
+    fn poll(&self) -> (usize, Status, Vec<Entry>, Option<bool>) {
         let mut windows: Vec<HWND> = vec![];
         unsafe {
             if EnumWindows(
@@ -305,15 +360,26 @@ impl Reader {
             )
             .is_err()
             {
-                return (0, Status::Error, vec![]);
+                return (0, Status::Error, vec![], None);
             }
         }
         let count = windows.len();
-        let (status, rows) = select_panel(windows.into_iter().map(|window| self.read(window)));
-        (count, status, rows)
+        let mut calls = Vec::new();
+        let (status, rows) = select_panel(windows.into_iter().map(|window| {
+            let result = self.read(window, &mut calls);
+            if result.is_err() {
+                calls.push(None);
+            }
+            result
+        }));
+        let muted = match calls.as_slice() {
+            [state] => *state,
+            _ => None,
+        };
+        (count, status, rows, muted)
     }
 
-    fn read(&self, window: HWND) -> Result<(Status, Vec<Entry>)> {
+    fn read(&self, window: HWND, calls: &mut Vec<Option<bool>>) -> Result<(Status, Vec<Entry>)> {
         let mut status = Status::NoPanel;
         unsafe {
             let root = self.ui.ElementFromHandle(window)?;
@@ -322,6 +388,19 @@ impl Reader {
             if root.FindAll(TreeScope_Descendants, &self.call)?.Length()? == 0 {
                 return Ok((Status::NoCall, vec![]));
             }
+            calls.push((|| {
+                let buttons = root.FindAll(TreeScope_Descendants, &self.mic).ok()?;
+                if buttons.Length().ok()? != 1 {
+                    return None;
+                }
+                let button = buttons.GetElement(0).ok()?;
+                if !button.CurrentIsEnabled().ok()?.as_bool()
+                    || button.CurrentIsOffscreen().ok()?.as_bool()
+                {
+                    return None;
+                }
+                mic_action(&String::from_utf16_lossy(&button.CurrentName().ok()?))
+            })());
             let matches = root.FindAll(TreeScope_Descendants, &self.panel)?;
             for i in 0..matches.Length()?.min(8) {
                 let mut pane = matches.GetElement(i)?;
@@ -872,13 +951,13 @@ mod tests {
         let (handle, thread_id) = rx.recv().unwrap();
         let root = HWND(handle as _);
         let results = with_reader(|reader| {
-            let mut states = vec![reader.read(root)?];
+            let mut states = vec![reader.read(root, &mut vec![])?];
             for step in 1..=4 {
                 unsafe {
                     PostThreadMessageW(thread_id, WM_APP, WPARAM(step), Default::default())?;
                 }
                 rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                states.push(reader.read(root)?);
+                states.push(reader.read(root, &mut vec![])?);
             }
             Ok(states)
         });

@@ -434,6 +434,23 @@ impl Desktop {
                 bar = bar.child(self.button(A::Follow, t("↓ Live"), cx).primary().h(px(22.)));
             }
             let mut status = vec![];
+            if self.prefs.voice_commands {
+                status.push(
+                    match self.meter["muted"].as_bool() {
+                        Some(true) if self.prefs.analysis => tr(
+                            "Teams muted · Voice commands",
+                            "Teams wyciszone · Polecenia głosowe",
+                        ),
+                        Some(true) => tr(
+                            "Teams muted · Analysis off",
+                            "Teams wyciszone · Analiza wyłączona",
+                        ),
+                        Some(false) => tr("Teams live", "Teams · Mikrofon włączony"),
+                        None => tr("Teams mic unavailable", "Brak stanu mikrofonu Teams"),
+                    }
+                    .to_owned(),
+                );
+            }
             if let Some(state) = self.meter["voices"].as_str() {
                 status.push(match state {
                     "failed" => t("pyannote unavailable").to_string(),
@@ -581,7 +598,7 @@ impl Desktop {
             if !speaker.is_empty() {
                 let name = lang.speaker(speaker).to_owned();
                 let person = div()
-                    .text_color(if speaker == "Ja" {
+                    .text_color(if live::local(speaker) {
                         c.primary
                     } else {
                         c.foreground
@@ -590,7 +607,7 @@ impl Desktop {
                     .max_w(relative(0.35))
                     .truncate()
                     .child(name.clone());
-                if speaker == "Ja" || !editable {
+                if !editable {
                     r = r.child(person);
                 } else {
                     let weak = weak.clone();

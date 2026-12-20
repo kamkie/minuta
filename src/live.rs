@@ -23,6 +23,54 @@ pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type Feed = Arc<Mutex<Captions>>;
 pub type Lanes = Vec<(usize, Option<Socket>)>;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
+pub const MUTED: &str = "Ja (muted)";
+pub const COMMAND: &str = "Ja → Minuta";
+pub fn local(name: &str) -> bool {
+    matches!(name, "Ja" | MUTED | COMMAND)
+}
+
+#[derive(Default)]
+pub struct MuteHistory {
+    pub state: Option<bool>,
+    read: Option<std::time::Instant>,
+    intervals: Vec<(u64, u64)>,
+    labels: BTreeMap<u64, String>,
+}
+impl MuteHistory {
+    // Only extend the covered audio interval on a new UIA sample. Missing
+    // samples, a paused clock or an unreadable control break continuity.
+    fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
+        let Some((at, muted)) = sample else {
+            self.state = None;
+            self.read = None;
+            return;
+        };
+        if self.read == Some(at) {
+            return;
+        }
+        if muted {
+            if self.state == Some(true)
+                && self.read.is_some_and(|prev| {
+                    at.saturating_duration_since(prev) <= Duration::from_millis(1500)
+                })
+                && let Some((_, end)) = self.intervals.last_mut()
+                && ms.saturating_sub(*end) <= 1500
+            {
+                *end = ms;
+            } else {
+                self.intervals.push((ms, ms));
+            }
+        }
+        self.state = Some(muted);
+        self.read = Some(at);
+    }
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let i = self
+            .intervals
+            .partition_point(|&(a, _)| a.saturating_add(600) <= start);
+        end > start && i > 0 && self.intervals[i - 1].1 >= end
+    }
+}
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
 #[cfg(test)]
@@ -386,6 +434,8 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 
 #[derive(Default)]
 pub struct Captions {
+    pub mute: MuteHistory,
+    pub voice_commands: bool,
     pub languages: Vec<String>,
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
@@ -482,6 +532,67 @@ impl Captions {
                 row
             }))
             .collect()
+    }
+    fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
+        let previous = self.mute.intervals.last().map_or(0, |p| p.1);
+        self.mute.observe(ms, sample);
+        if self.mute.state == Some(true)
+            && self
+                .turns
+                .keys()
+                .rev()
+                .take_while(|(start, _)| ms.saturating_sub(*start) < 120_000)
+                .any(|&key| {
+                    key.1 == 0
+                        && self
+                            .spans
+                            .get(&key)
+                            .is_some_and(|&(end, _)| end > previous && self.mute.covers(key.0, end))
+                })
+        {
+            self.revision += 1;
+            return true;
+        }
+        false
+    }
+    fn mic_label(&self, start: u64) -> &str {
+        if let Some(label) = self.mute.labels.get(&start) {
+            return label;
+        }
+        if self
+            .spans
+            .get(&(start, 0))
+            .is_some_and(|&(end, _)| self.mute.covers(start, end))
+        {
+            MUTED
+        } else {
+            LABELS[0]
+        }
+    }
+    pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
+        self.turns.iter().find_map(|(&(ms, source), row)| {
+            (source == 0
+                && !self.mute.labels.contains_key(&ms)
+                && !seen.contains(&row.turn_id)
+                && self.mic_label(ms) == MUTED)
+                .then(|| (row.turn_id, row.raw_text.clone()))
+        })
+    }
+    pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
+        let Some((&(start, _), _)) = self
+            .turns
+            .iter()
+            .find(|((_, src), r)| *src == 0 && r.turn_id == id)
+        else {
+            return false;
+        };
+        if self.mute.labels.contains_key(&start) || self.mic_label(start) != MUTED {
+            return false;
+        }
+        self.mute.labels.insert(start, COMMAND.into());
+        self.revision += 1;
+        self.checkpoint(dir);
+        true
     }
     fn commit_line(&mut self, key: (u64, usize), text: String) {
         if self.lines.get(&key) == Some(&text) {
@@ -731,6 +842,17 @@ impl Captions {
         let before = self.prefix.lines().count();
         if index < before {
             crate::store::relabel(&mut self.prefix, index, expected, name)?;
+        } else if local(name) {
+            let (&(ms, _), _) = self
+                .lines
+                .iter()
+                .nth(index - before)
+                .filter(|((_, src), _)| *src == 0)
+                .ok_or(crate::i18n::tr(
+                    "The turn has changed.",
+                    "Wypowiedź uległa zmianie.",
+                ))?;
+            self.mute.labels.insert(ms, name.to_owned());
         } else {
             let mut row = before;
             let (&(ms, _), _) = self
@@ -824,7 +946,11 @@ impl Captions {
                     stamp / 1000 % 60,
                     name.or(voice.as_ref())
                         .map(String::as_str)
-                        .unwrap_or(LABELS[src]),
+                        .unwrap_or_else(|| if src == 0 {
+                            self.mic_label(ms)
+                        } else {
+                            LABELS[src]
+                        }),
                     line
                 )
             })
@@ -890,6 +1016,8 @@ impl Captions {
                     } else {
                         LABELS[*src]
                     }
+                } else if self.mute.state == Some(true) {
+                    MUTED
                 } else {
                     LABELS[*src]
                 };
@@ -1365,12 +1493,13 @@ pub async fn run(
     feed: Feed,
     dir: PathBuf,
     settings: tokio::sync::watch::Receiver<Settings>,
-    teams: bool,
+    teams: crate::teams::Options,
 ) {
     feed.lock().unwrap().languages = settings.borrow().languages.clone();
-    let reader = teams.then(crate::teams::watch);
+    feed.lock().unwrap().voice_commands = teams.voice;
+    let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
-    let mut stamp = 0;
+    let mut stamp = 0u64;
     let offline = settings.borrow().model == "whisper";
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
@@ -1481,9 +1610,18 @@ pub async fn run(
             && checked.elapsed() >= Duration::from_millis(300)
         {
             checked = Instant::now();
-            let rows = reader.snapshot();
+            let rows = if teams.names {
+                reader.snapshot()
+            } else {
+                vec![]
+            };
             let mut c = feed.lock().unwrap();
-            if c.panel_update(rows, stamp) {
+            let updated = teams.voice && {
+                let sample = reader.microphone();
+                let age = sample.map_or(0, |(at, _)| at.elapsed().as_millis() as u64);
+                c.observe_mute(stamp.saturating_sub(age), sample)
+            };
+            if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
             }
         }
