@@ -365,6 +365,10 @@ pub async fn stream(
     mut settings: watch::Receiver<Settings>,
 ) -> LaneResult<()> {
     loop {
+        let mut applied_hints = (!settings.has_changed().unwrap_or(false)).then(|| {
+            let s = settings.borrow();
+            (s.languages.clone(), s.keywords.clone())
+        });
         let mut audio = Audio::default();
         let mut last_packet = Instant::now();
         let mut last_response = last_packet;
@@ -402,7 +406,16 @@ pub async fn stream(
                         if event.get("goAway").is_some() { break false }
                     }
                 }
-                Ok(()) = settings.changed() => audio.hints_changed(Instant::now()),
+                Ok(()) = settings.changed() => {
+                    let s = settings.borrow_and_update();
+                    if applied_hints
+                        .as_ref()
+                        .is_none_or(|(langs, terms)| s.languages != *langs || s.keywords != *terms)
+                    {
+                        applied_hints = Some((s.languages.clone(), s.keywords.clone()));
+                        audio.hints_changed(Instant::now());
+                    }
+                }
                 _ = sleep_until(deadline) => break false,
             }
         };

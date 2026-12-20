@@ -1,7 +1,7 @@
 use crate::{audio::Packet, store::Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -29,6 +29,25 @@ const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 #[path = "live_tests.rs"]
 mod tests;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseReduction {
+    #[default]
+    Off,
+    NearField,
+    FarField,
+}
+
+impl NoiseReduction {
+    fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::NearField => Some("near_field"),
+            Self::FarField => Some("far_field"),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Settings {
     pub account: String,
@@ -41,6 +60,10 @@ pub struct Settings {
     pub polish_context: bool,
     #[serde(default)]
     pub adaptive: bool,
+    #[serde(default)]
+    pub mic_boost: bool,
+    #[serde(default)]
+    pub noise_reduction: NoiseReduction,
     #[serde(default)]
     pub voices: bool,
 }
@@ -91,7 +114,7 @@ pub fn speech_model(id: &str) -> bool {
     (id.starts_with("gemini-") && has("live")) || id.starts_with("gpt-")
 }
 
-fn session(s: &Settings) -> Result<Value> {
+fn session(s: &Settings, source: usize) -> Result<Value> {
     if !s.model.starts_with("gpt-") || !speech_model(&s.model) {
         return Err(
             crate::i18n::tr("Unsupported speech model.", "Nieobsługiwany model mowy.").into(),
@@ -138,11 +161,15 @@ fn session(s: &Settings) -> Result<Value> {
     if !context.is_empty() {
         t["prompt"] = json!(context);
     }
-    Ok(
-        json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
-            "format":{"type":"audio/pcm","rate":24000},"transcription":t,"turn_detection":null
-        }}}}),
-    )
+    let mut input = json!({
+        "format":{"type":"audio/pcm","rate":24000},"transcription":t,"turn_detection":null
+    });
+    if source == 0
+        && let Some(kind) = s.noise_reduction.api_value()
+    {
+        input["noise_reduction"] = json!({"type": kind});
+    }
+    Ok(json!({"type":"session.update","session":{"type":"transcription","audio":{"input":input}}}))
 }
 
 fn api_error(event: &Value) -> LaneError {
@@ -222,11 +249,11 @@ async fn send(ws: &mut Socket, v: Value) -> LaneResult<()> {
         ))
     })
 }
-async fn connect(s: &Settings) -> LaneResult<Socket> {
+async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
         return crate::gemini::connect(s).await;
     }
-    let config = session(s)?;
+    let config = session(s, source)?;
     let mut req = ENDPOINT
         .into_client_request()
         .map_err(|_| crate::i18n::tr("Invalid API address.", "Błąd adresu API."))?;
@@ -285,14 +312,14 @@ pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
             .filter_map(|(i, active)| active.then_some((i, None)))
             .collect());
     }
-    let lane = |enabled| async move {
+    let lane = |source, enabled| async move {
         if enabled {
-            connect(s).await.map(Some)
+            connect(s, source).await.map(Some)
         } else {
             Ok(None)
         }
     };
-    let (a, b) = tokio::try_join!(lane(mic), lane(system)).map_err(|e| e.message)?;
+    let (a, b) = tokio::try_join!(lane(0, mic), lane(1, system)).map_err(|e| e.message)?;
     Ok([a, b]
         .into_iter()
         .enumerate()
@@ -1105,11 +1132,14 @@ impl Gate {
             ..Self::default()
         }
     }
-    fn push(&mut self, p: Packet) -> Option<(Value, u64)> {
+    fn push(&mut self, p: Packet, mic_boost: bool) -> Option<(Value, u64)> {
         let speech = match self.detector.as_mut() {
             Some(d) => d.speech(&p.pcm, self.start.is_some()),
             None => rms(&p.pcm) > 115.0,
         };
+        if !mic_boost && p.source == 0 {
+            self.gain = 4.0;
+        }
         self.end = p.ms + p.pcm.len() as u64 / 24;
         if speech {
             self.voiced += p.pcm.len() as u64 / 24;
@@ -1131,7 +1161,7 @@ impl Gate {
             .pre
             .drain(..)
             .flat_map(|mut p| {
-                if self.detector.is_some() && p.source == 0 {
+                if mic_boost && p.source == 0 {
                     boost(&mut p.pcm, &mut self.gain);
                 }
                 p.pcm.into_iter().flat_map(i16::to_le_bytes)
@@ -1200,35 +1230,51 @@ async fn stream(
     mut settings: tokio::sync::watch::Receiver<Settings>,
 ) -> LaneResult<()> {
     let mut turns = Turns::default();
-    let mut gate = Gate::new(settings.borrow().adaptive);
-    let responsive = source == 1 && settings.borrow().delay == "minimal";
+    let initial = settings.borrow().clone();
+    let mut gate = Gate::new(initial.adaptive);
+    let responsive = source == 1 && initial.delay == "minimal";
+    let mut applied = (!settings.has_changed().unwrap_or(false)).then_some(initial);
     let mut closing = false;
     let mut last = Instant::now();
     let period = Duration::from_secs(20);
     let mut heartbeat = tokio::time::interval_at(last + period, period);
     let mut last_response = last;
     let mut listening = true;
-    let mut updating = false;
+    let mut pending: Option<Settings> = None;
     loop {
         if closing && !turns.pending() {
             return Ok(());
         }
         tokio::select! {
-            changed=settings.changed(),if listening && !closing && !updating && gate.start.is_none()=>{
+            changed=settings.changed(),if listening && !closing && pending.is_none() && gate.start.is_none()=>{
                 if changed.is_err(){listening=false;continue}
                 let next=settings.borrow_and_update().clone();
-                let mut event=session(&next)?;
-                let input=&mut event["session"]["audio"]["input"]["transcription"];
+                let noise_changed=source==0 && applied.as_ref().is_none_or(|prev| next.noise_reduction!=prev.noise_reduction);
+                let text_changed=applied.as_ref().is_none_or(|prev| next.languages!=prev.languages || next.keywords!=prev.keywords || next.polish_context!=prev.polish_context);
+                if !noise_changed && !text_changed{
+                    applied=Some(next);
+                    continue
+                }
+                let mut event=session(&next,source)?;
+                let audio_input=&mut event["session"]["audio"]["input"];
+                let input=&mut audio_input["transcription"];
                 input["languages"]=json!(next.languages);
                 input["keywords"]=json!(next.keywords);
                 if input.get("prompt").is_none(){input["prompt"]=json!("");}
+                if noise_changed
+                    && next.noise_reduction==NoiseReduction::Off
+                    && applied.as_ref().is_some_and(|prev| prev.noise_reduction!=NoiseReduction::Off)
+                {
+                    audio_input["noise_reduction"]=Value::Null;
+                }
                 send(&mut ws,event).await?;
-                updating=true;
+                pending=Some(next);
             }
             packet=rx.recv(),if !closing=>{
                 if let Some(p)=packet{
                     last=Instant::now();
-                    if let Some((event,ms))=gate.push(p){
+                    let mic_boost=settings.borrow().mic_boost;
+                    if let Some((event,ms))=gate.push(p,mic_boost){
                         send(&mut ws,event).await?;
                         feed.lock().unwrap().sent_ms[source]+=ms;
                     }
@@ -1255,12 +1301,16 @@ async fn stream(
                     Some(Ok(Message::Text(text)))=>{
                         let v:Value=serde_json::from_str(&text).map_err(|_|crate::i18n::tr("Invalid Realtime message.", "Uszkodzony komunikat Realtime."))?;
                         let mut c=feed.lock().unwrap();
-                        if updating && v["type"]=="error"{
-                            updating=false;
-                            c.error=Some(localized_format!(crate::i18n::current(), "Could not apply language or vocabulary changes. {}", "Nie zastosowano zmian języka lub słownika. {}",code(&v)));
+                        if pending.is_some() && v["type"]=="error"{
+                            pending=None;
+                            c.error=Some(localized_format!(crate::i18n::current(), "Could not apply live audio or language settings. {}", "Nie zastosowano zmian ustawień dźwięku lub języka. {}",code(&v)));
                             continue
                         }
-                        if v["type"]=="session.updated" || v["type"]=="transcription_session.updated"{updating=false;}
+                        if (v["type"]=="session.updated" || v["type"]=="transcription_session.updated")
+                            && let Some(next)=pending.take()
+                        {
+                            applied=Some(next);
+                        }
                         if turns.event(source,&v,&mut c)?{
                             c.checkpoint(dir);
                         }
@@ -1389,7 +1439,7 @@ pub async fn run(
                             let Some(next) = reconnect(
                                 || {
                                     let latest = s.borrow_and_update().clone();
-                                    async move { connect(&latest).await }
+                                    async move { connect(&latest, i).await }
                                 },
                                 &mut stop,
                                 &f,
@@ -1499,7 +1549,7 @@ pub async fn run(
 }
 
 pub async fn replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> Result<String> {
-    let mut ws = connect(settings).await.map_err(|e| e.message)?;
+    let mut ws = connect(settings, 1).await.map_err(|e| e.message)?;
     timeout(Duration::from_secs(30), replay_clip(&mut ws, pcm, sent))
         .await
         .map_err(|_| {

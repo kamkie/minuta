@@ -67,7 +67,10 @@ struct Preferences {
     polish: bool,
     teams: bool,
     voices: bool,
+    echo_suppression: bool,
     adaptive: bool,
+    mic_boost: bool,
+    noise_reduction: live::NoiseReduction,
     polish_context: bool,
     account: String,
     #[serde(rename = "ids", skip_serializing_if = "Vec::is_empty")]
@@ -98,7 +101,10 @@ impl Default for Preferences {
             polish: false,
             teams: true,
             voices: false,
+            echo_suppression: true,
             adaptive: true,
+            mic_boost: false,
+            noise_reduction: live::NoiseReduction::Off,
             polish_context: true,
             account: String::new(),
             legacy_ids: vec![],
@@ -303,6 +309,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     Ok(Arc::new(Backend {
         root,
         launched,
+        echo: crate::audio::echo_control(true),
         probe: Default::default(),
         recording: Default::default(),
         processing: Default::default(),
@@ -409,6 +416,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Self {
         let (prefs, message) = Preferences::recover(&backend.root);
+        backend
+            .echo
+            .store(prefs.echo_suppression, std::sync::atomic::Ordering::Relaxed);
         crate::i18n::set_ui_language(if prefs.polish { "pl" } else { "en" });
         let mut fields = BTreeMap::new();
         let mut areas = BTreeMap::new();

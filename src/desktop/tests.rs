@@ -1247,6 +1247,8 @@ async fn record_and_resume_loopback() {
             context: String::new(),
             polish_context: false,
             adaptive: true,
+            mic_boost: false,
+            noise_reduction: Default::default(),
             voices: false,
         };
         let list = crate::audio::devices();
@@ -2113,4 +2115,109 @@ fn chatgpt_plan_covers_analysis_but_never_audio(cx: &mut TestAppContext) {
     });
     f.settle(cx);
     assert!(cx.update(|cx| f.entity.read(cx).idle()));
+}
+
+#[gpui_kit::test]
+fn audio_processing_controls_persist_and_switch_live(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.audio = Default::default();
+            v.inventory(device_list(&["desk"], &["speakers"]));
+            v.set("speech", "gpt-live-transcribe", w, cx);
+            v.ui.show(Page::Audio);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Defaults: echo suppression on, detect quiet speech on, mic boost off, noise reduction off.
+        assert!(entity.read(cx).prefs.echo_suppression);
+        assert!(entity.read(cx).prefs.adaptive);
+        assert!(!entity.read(cx).prefs.mic_boost);
+        assert_eq!(
+            entity.read(cx).prefs.noise_reduction,
+            crate::live::NoiseReduction::Off
+        );
+        assert!(
+            entity
+                .read(cx)
+                .backend
+                .echo
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        // Toggle controls before recording and verify persistence.
+        w.click("EchoSuppression", cx);
+        w.click("NoiseReduction(NearField)", cx);
+        w.click("MicBoost", cx);
+        w.click("Adaptive", cx);
+        w.render_frame(cx);
+        let saved = Preferences::load(&entity.read(cx).backend.root).unwrap();
+        assert!(!saved.echo_suppression);
+        assert_eq!(
+            saved.noise_reduction,
+            crate::live::NoiseReduction::NearField
+        );
+        assert!(saved.mic_boost);
+        assert!(!saved.adaptive);
+        assert!(
+            !entity
+                .read(cx)
+                .backend
+                .echo
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        // While recording: echo suppression stays live and shows the missing-channel hint
+        // when only one channel is active, while Detect quiet speech stays locked.
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.devices.active = [Some("desk".into()), None];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("EchoSuppression", cx);
+        w.click("Adaptive", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).prefs.echo_suppression);
+        assert!(
+            entity
+                .read(cx)
+                .backend
+                .echo
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(!entity.read(cx).prefs.adaptive);
+        assert_eq!(
+            w.find("echo-status").label(),
+            Some("Needs both microphone and computer audio.")
+        );
+        entity.update(cx, |v, cx| {
+            v.recording = false;
+            cx.notify();
+        });
+        // Check model-specific visibility: Whisper hides OpenAI-only noise reduction and mic boost.
+        entity.update(cx, |v, cx| {
+            v.set("speech", "whisper", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("EchoSuppression").len() == 1);
+        assert!(w.find_all("Adaptive").len() == 1);
+        assert!(w.find_all("MicBoost").is_empty());
+        assert!(w.find_all("NoiseReduction(NearField)").is_empty());
+        // Gemini hides Detect quiet speech, MicBoost, and NoiseReduction but keeps EchoSuppression.
+        entity.update(cx, |v, cx| {
+            v.set("speech", "gemini-transcribe-live-1", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("EchoSuppression").len() == 1);
+        assert!(w.find_all("Adaptive").is_empty());
+        assert!(w.find_all("MicBoost").is_empty());
+        assert!(w.find_all("NoiseReduction(NearField)").is_empty());
+        // Legacy preferences JSON without new fields loads with safe defaults.
+        let legacy: Preferences = serde_json::from_str(r#"{"adaptive":true}"#).unwrap();
+        assert!(legacy.echo_suppression);
+        assert!(!legacy.mic_boost);
+        assert_eq!(legacy.noise_reduction, crate::live::NoiseReduction::Off);
+        assert!(legacy.adaptive);
+    });
 }

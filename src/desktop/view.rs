@@ -125,6 +125,7 @@ impl Desktop {
         let enabled = match id {
             Flag::Analysis | Flag::AutoRepair => self.idle(),
             Flag::Voices | Flag::Teams | Flag::Adaptive => !self.recording,
+            Flag::EchoSuppression | Flag::MicBoost => self.busy.is_none(),
             _ => true,
         };
         Switch::new(format!("{id:?}"))

@@ -146,6 +146,8 @@ fn config() -> Settings {
         keywords: vec!["Argo CD".into()],
         context: "Sprint".into(),
         adaptive: true,
+        mic_boost: false,
+        noise_reduction: NoiseReduction::Off,
         voices: false,
         polish_context: true,
     }
@@ -156,17 +158,17 @@ fn discovered_transcription_models_use_their_session_format() {
     let mut s = config();
     s.model = "gpt-live-transcribe-2026-12-01".into();
     assert_eq!(
-        session(&s).unwrap()["session"]["audio"]["input"]["transcription"]["delay"],
+        session(&s, 0).unwrap()["session"]["audio"]["input"]["transcription"]["delay"],
         "medium"
     );
     s.model = "gpt-4o-mini-transcribe".into();
     s.languages.truncate(1);
-    let t = &session(&s).unwrap()["session"]["audio"]["input"]["transcription"];
+    let t = &session(&s, 0).unwrap()["session"]["audio"]["input"]["transcription"];
     assert_eq!(t["language"], "pl");
     assert_eq!(t["prompt"], "Sprint Argo CD");
     assert!(t.get("keywords").is_none() && t.get("languages").is_none());
     s.model = "gpt-4o-transcribe-diarize".into();
-    assert!(session(&s).is_err());
+    assert!(session(&s, 0).is_err());
 }
 
 #[tokio::test]
@@ -183,7 +185,7 @@ async fn configured_transcription_sessions() {
         }
         s.model = model;
         println!("Checking {}", s.model);
-        let mut ws = connect(&s).await.unwrap();
+        let mut ws = connect(&s, 0).await.unwrap();
         let _ = ws.close(None).await;
     }
 }
@@ -191,7 +193,7 @@ async fn configured_transcription_sessions() {
 #[test]
 fn language_hints_apply_to_same_session() {
     let mut s = config();
-    let v = session(&s).unwrap();
+    let v = session(&s, 0).unwrap();
     let t = &v["session"]["audio"]["input"]["transcription"];
     assert_eq!(t["languages"], json!(["pl", "en"]));
     let prompt = t["prompt"].as_str().unwrap();
@@ -202,21 +204,47 @@ fn language_hints_apply_to_same_session() {
     );
     s.polish_context = false;
     assert_eq!(
-        session(&s).unwrap()["session"]["audio"]["input"]["transcription"]["prompt"],
+        session(&s, 0).unwrap()["session"]["audio"]["input"]["transcription"]["prompt"],
         "Sprint"
     );
     assert_eq!(t["delay"], "medium");
     assert_eq!(t["keywords"][0], "Argo CD");
     s.model = "gpt-transcribe".into();
     assert!(
-        session(&s).unwrap()["session"]["audio"]["input"]["transcription"]
+        session(&s, 0).unwrap()["session"]["audio"]["input"]["transcription"]
             .get("delay")
             .is_none()
     );
     s.keywords.push("a\nb".into());
-    assert!(session(&s).is_err());
+    assert!(session(&s, 0).is_err());
     assert!(key("test").is_err());
 }
+
+#[test]
+fn noise_reduction_applies_only_to_microphone_session() {
+    let mut s = config();
+    assert!(
+        session(&s, 0).unwrap()["session"]["audio"]["input"]
+            .get("noise_reduction")
+            .is_none()
+    );
+    s.noise_reduction = NoiseReduction::NearField;
+    assert_eq!(
+        session(&s, 0).unwrap()["session"]["audio"]["input"]["noise_reduction"],
+        json!({"type": "near_field"})
+    );
+    assert!(
+        session(&s, 1).unwrap()["session"]["audio"]["input"]
+            .get("noise_reduction")
+            .is_none()
+    );
+    s.noise_reduction = NoiseReduction::FarField;
+    assert_eq!(
+        session(&s, 0).unwrap()["session"]["audio"]["input"]["noise_reduction"],
+        json!({"type": "far_field"})
+    );
+}
+
 #[test]
 fn quiet_mic_phrase_keeps_its_onset_and_a_pause_without_clipping() {
     let mut gate = Gate::new(true);
@@ -227,31 +255,57 @@ fn quiet_mic_phrase_keeps_its_onset_and_a_pause_without_clipping() {
         pcm: vec![v; 1200],
     };
     for i in 0..30 {
-        assert!(gate.push(packet(i, 4)).is_none());
+        assert!(gate.push(packet(i, 4), true).is_none());
     }
-    assert!(gate.push(packet(30, 65)).is_none());
-    assert!(legacy.push(packet(30, 65)).is_none());
-    assert!(legacy.push(packet(31, 65)).is_none());
-    let (msg, len) = gate.push(packet(31, 65)).unwrap();
+    assert!(gate.push(packet(30, 65), true).is_none());
+    assert!(legacy.push(packet(30, 65), true).is_none());
+    assert!(legacy.push(packet(31, 65), true).is_none());
+    let (msg, len) = gate.push(packet(31, 65), true).unwrap();
     assert_eq!(len, 400);
     let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
     assert_eq!(&bytes[bytes.len() - 2..], &260i16.to_le_bytes());
     assert_eq!(gate.start, Some(1200));
     for i in 32..45 {
-        gate.push(packet(i, 0));
+        gate.push(packet(i, 0), true);
         assert!(!gate.due());
     }
-    let (msg, _) = gate.push(packet(45, -31000)).unwrap();
+    let (msg, _) = gate.push(packet(45, -31000), true).unwrap();
     let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
     assert_eq!(&bytes[..2], &(-31000i16).to_le_bytes());
     for i in 46..59 {
-        gate.push(packet(i, 0));
+        gate.push(packet(i, 0), true);
     }
     assert!(gate.due());
     gate.reset();
     for i in 59..120 {
-        assert!(gate.push(packet(i, 1)).is_none());
+        assert!(gate.push(packet(i, 1), true).is_none());
     }
+}
+
+#[test]
+fn quiet_speech_detection_can_run_without_microphone_boost() {
+    let mut gate = Gate::new(true);
+    let packet = |n: u64, v: i16| Packet {
+        ms: n * 50,
+        source: 0,
+        pcm: vec![v; 1200],
+    };
+    for i in 0..30 {
+        assert!(gate.push(packet(i, 4), false).is_none());
+    }
+    assert!(gate.push(packet(30, 65), false).is_none());
+    let (msg, len) = gate.push(packet(31, 65), false).unwrap();
+    assert_eq!(len, 400);
+    let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(&bytes[bytes.len() - 2..], &65i16.to_le_bytes());
+    // Turning boost on mid-turn amplifies subsequent mic packets without clipping.
+    let (msg, _) = gate.push(packet(32, 65), true).unwrap();
+    let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(&bytes[..2], &260i16.to_le_bytes());
+    // Turning boost back off leaves subsequent mic packets unamplified.
+    let (msg, _) = gate.push(packet(33, 65), false).unwrap();
+    let bytes = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(&bytes[..2], &65i16.to_le_bytes());
 }
 
 #[test]
@@ -263,7 +317,7 @@ fn raised_noise_floor_closes_and_long_turns_prefer_a_pause() {
         pcm: vec![v; 1200],
     };
     for _ in 0..100 {
-        gate.push(packet(95));
+        gate.push(packet(95), false);
         if gate.due() {
             gate.reset();
         }
@@ -271,11 +325,11 @@ fn raised_noise_floor_closes_and_long_turns_prefer_a_pause() {
     assert!(gate.start.is_none());
     gate = Gate::new(true);
     for _ in 0..241 {
-        gate.push(packet(240));
+        gate.push(packet(240), false);
         assert!(!gate.due());
     }
     for _ in 0..4 {
-        gate.push(packet(0));
+        gate.push(packet(0), false);
     }
     assert!(gate.due());
 }
@@ -326,11 +380,14 @@ fn compare_detection_on_wav() {
         for (i, batch) in samples.chunks(1200).enumerate() {
             let mut pcm = batch.to_vec();
             pcm.resize(1200, 0);
-            if let Some((_, ms)) = gate.push(Packet {
-                source: 0,
-                ms: i as u64 * 50,
-                pcm,
-            }) {
+            if let Some((_, ms)) = gate.push(
+                Packet {
+                    source: 0,
+                    ms: i as u64 * 50,
+                    pcm,
+                },
+                false,
+            ) {
                 sent += ms;
             }
             if gate.due() || ((i + 1) * 1200 >= samples.len() && gate.start.is_some()) {
@@ -809,4 +866,88 @@ fn simultaneous_drafts_hide_only_the_duplicate_and_preserve_both_finals() {
     let span = turns[0].span.unwrap();
     assert_eq!((span.start, span.end, span.source), (6000, 9000, 1));
     assert_eq!(turns[1].span.unwrap().start, 7000);
+}
+
+#[tokio::test]
+async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_updates() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut updates = Vec::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "session.update" {
+                    updates.push(value["session"]["audio"]["input"]["noise_reduction"].clone());
+                    ws.send(Message::text(json!({"type":"session.updated"}).to_string()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        updates
+    });
+    let (socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let (updates_tx, updates_rx) = tokio::sync::watch::channel(config());
+    let feed = Feed::default();
+    let dir = tempfile::tempdir().unwrap();
+    let client = tokio::spawn(async move {
+        stream(socket, 0, &mut rx, &feed, dir.path(), updates_rx)
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Boost-only change must not send a WebSocket session.update.
+    updates_tx.send_modify(|s| s.mic_boost = true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Enabling NearField sends {"type": "near_field"}.
+    updates_tx.send_modify(|s| s.noise_reduction = NoiseReduction::NearField);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Turning it back Off sends explicit null.
+    updates_tx.send_modify(|s| s.noise_reduction = NoiseReduction::Off);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(tx);
+    client.await.unwrap();
+    let seen = server.await.unwrap();
+    assert_eq!(seen, vec![json!({"type": "near_field"}), Value::Null]);
+
+    // System audio (source = 1) must ignore noise_reduction and mic_boost changes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut updates = 0usize;
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "session.update" {
+                    updates += 1;
+                }
+            }
+        }
+        updates
+    });
+    let (socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let (updates_tx, updates_rx) = tokio::sync::watch::channel(config());
+    let feed = Feed::default();
+    let dir = tempfile::tempdir().unwrap();
+    let client = tokio::spawn(async move {
+        stream(socket, 1, &mut rx, &feed, dir.path(), updates_rx)
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    updates_tx.send_modify(|s| {
+        s.mic_boost = true;
+        s.noise_reduction = NoiseReduction::FarField;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(tx);
+    client.await.unwrap();
+    assert_eq!(server.await.unwrap(), 0);
 }

@@ -39,6 +39,23 @@ pub(super) fn t(key: &str) -> &str {
         return key;
     }
     match key {
+        "Microphone processing" => "Przetwarzanie mikrofonu",
+        "Speaker echo suppression" => "Eliminacja echa głośników",
+        "Needs both microphone and computer audio." => "Wymaga mikrofonu i dźwięku komputera.",
+        "Live only; turn off with headphones. Saved audio stays raw." => {
+            "Tylko na żywo; wyłącz w słuchawkach. Nagranie bez zmian."
+        }
+        "Noise reduction" => "Redukcja szumu",
+        "Off" => "Wyłączona",
+        "Near-field" => "Bliski",
+        "Far-field" => "Daleki",
+        "OpenAI mic filter: near-field for headsets, far-field for desk mics." => {
+            "Filtr OpenAI: bliski dla słuchawek, daleki dla biurka."
+        }
+        "Microphone boost (+12 dB)" => "Wzmocnienie mikrofonu (+12 dB)",
+        "Up to 4× for OpenAI. Keep off if speakers bleed into mic." => {
+            "Do 4× dla OpenAI. Wyłącz, gdy głośniki przebijają do mikrofonu."
+        }
         "Device priority" => "Priorytety urządzeń",
         "Drag to reorder. Minuta uses the first available device in each list." => {
             "Przeciągnij, aby zmienić kolejność. Minuta używa pierwszego dostępnego urządzenia z każdej listy."
