@@ -872,6 +872,7 @@ fn simultaneous_drafts_hide_only_the_duplicate_and_preserve_both_finals() {
 async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_updates() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -880,17 +881,19 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
             if let Message::Text(text) = msg {
                 let value: Value = serde_json::from_str(&text).unwrap();
                 if value["type"] == "session.update" {
-                    updates.push(value["session"]["audio"]["input"]["noise_reduction"].clone());
+                    let input = &value["session"]["audio"]["input"];
+                    updates.push(input.get("noise_reduction").cloned());
                     ws.send(Message::text(json!({"type":"session.updated"}).to_string()))
                         .await
                         .unwrap();
+                    let _ = ack_tx.send(());
                 }
             }
         }
         updates
     });
     let (socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(1);
     let (updates_tx, updates_rx) = tokio::sync::watch::channel(config());
     let feed = Feed::default();
     let dir = tempfile::tempdir().unwrap();
@@ -899,33 +902,66 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    // Boost-only change must not send a WebSocket session.update.
+    // Establish a deterministic baseline once stream() is polling.
+    updates_tx.send_modify(|s| s.languages.push("de".into()));
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // Boost-only change must not send a WebSocket session.update; pump two
+    // silent packets through the capacity-1 channel so stream() runs its loop.
     updates_tx.send_modify(|s| s.mic_boost = true);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    // Enabling NearField sends {"type": "near_field"}.
+    for ms in [0, 50] {
+        tx.send(Packet {
+            source: 0,
+            ms,
+            pcm: vec![0; 1200],
+        })
+        .await
+        .unwrap();
+    }
     updates_tx.send_modify(|s| s.noise_reduction = NoiseReduction::NearField);
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     // Turning it back Off sends explicit null.
     updates_tx.send_modify(|s| s.noise_reduction = NoiseReduction::Off);
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     drop(tx);
     client.await.unwrap();
     let seen = server.await.unwrap();
-    assert_eq!(seen, vec![json!({"type": "near_field"}), Value::Null]);
+    assert_eq!(seen.len(), 3);
+    assert!(matches!(seen[0], None | Some(Value::Null)));
+    assert_eq!(
+        &seen[1..],
+        &[Some(json!({"type": "near_field"})), Some(Value::Null)]
+    );
 
     // System audio (source = 1) must ignore noise_reduction and mic_boost changes.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let mut updates = 0usize;
+        let mut updates = Vec::new();
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(text) = msg {
                 let value: Value = serde_json::from_str(&text).unwrap();
                 if value["type"] == "session.update" {
-                    updates += 1;
+                    let input = &value["session"]["audio"]["input"];
+                    updates.push((
+                        input["transcription"]["languages"].clone(),
+                        input.get("noise_reduction").cloned(),
+                    ));
+                    ws.send(Message::text(json!({"type":"session.updated"}).to_string()))
+                        .await
+                        .unwrap();
+                    let _ = ack_tx.send(());
                 }
             }
         }
@@ -941,15 +977,30 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    updates_tx.send_modify(|s| s.languages.push("de".into()));
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     updates_tx.send_modify(|s| {
         s.mic_boost = true;
         s.noise_reduction = NoiseReduction::FarField;
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
+    updates_tx.send_modify(|s| s.languages.push("fr".into()));
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     drop(tx);
     client.await.unwrap();
-    assert_eq!(server.await.unwrap(), 0);
+    assert_eq!(
+        server.await.unwrap(),
+        vec![
+            (json!(["pl", "en", "de"]), None),
+            (json!(["pl", "en", "de", "fr"]), None),
+        ]
+    );
 }
 
 #[tokio::test]
