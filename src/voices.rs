@@ -66,6 +66,10 @@ impl Timeline {
         }
     }
 
+    pub fn reserve_labels(&mut self, retained: &str) {
+        self.offset = Self::resume(retained).offset;
+    }
+
     pub fn label(&self, start: u64, end: u64) -> Option<String> {
         if end > self.through || end <= start {
             return None;
@@ -109,7 +113,6 @@ impl Timeline {
 }
 
 pub async fn full_track(
-    retained: &str,
     files: &[(u64, PathBuf)],
     mut progress: impl FnMut(usize, usize),
 ) -> crate::store::Result<Timeline> {
@@ -183,7 +186,7 @@ pub async fn full_track(
     .await
     .map_err(|_| failed)?
     .map_err(|_| failed)?;
-    let mut mapped = Timeline::resume(retained);
+    let mut mapped = Timeline::default();
     for (base, len, offset) in spans_by_file {
         let end = offset.checked_add(len).ok_or(failed)?;
         let spans = timeline

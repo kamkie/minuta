@@ -640,7 +640,18 @@ impl Archive {
             files.insert(t.offset, dir.join(&t.file));
         }
         let files = files.into_iter().collect::<Vec<_>>();
-        let timeline = crate::voices::full_track(&self.sheet.render(), &files, progress).await?;
+        let mut timeline = crate::voices::full_track(&files, progress).await?;
+        // Reserve only labels that will survive the pass. Including replaced
+        // labels would renumber the same clusters again on every rerun.
+        let retained = self
+            .sheet
+            .turns
+            .iter()
+            .filter(|t| !t.can_attribute() || timeline.label(t.start, t.end).is_none())
+            .map(|t| t.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        timeline.reserve_labels(&retained);
         let mut changed = 0;
         for t in self.sheet.turns.iter_mut().filter(|t| t.can_attribute()) {
             if let Some(name) = timeline.label(t.start, t.end)
@@ -1049,6 +1060,16 @@ mod tests {
             .await
             .unwrap();
         let mut labels = std::collections::HashSet::new();
+        let coverage = |rows: &[Turn]| {
+            rows.iter()
+                .filter(|t| t.source == 1 && t.speaker().ends_with(" (?)"))
+                .count()
+        };
+        println!(
+            "numbered turns before {}, after {}",
+            coverage(&before),
+            coverage(&a.sheet.turns)
+        );
         for (old, new) in before.iter().zip(&a.sheet.turns) {
             if !old.can_attribute() {
                 assert_eq!(old.line, new.line);
@@ -1330,6 +1351,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn filtered_rows_stay_in_quality_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Captions::resume(String::new(), 0);
+        let mut c = feed.lock().unwrap();
+        c.filtered.insert((0, 0), "모두".into());
+        c.spans.insert((0, 0), (500, 300));
+        let settings:Settings=serde_json::from_value(serde_json::json!({"model":"whisper","account":"work","languages":["pl","en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+        capture(dir.path(), &c, "audio.wav", &settings).unwrap();
+        let a = Archive::load(dir.path(), "", 500, "pl").unwrap();
+        assert_eq!(a.sheet.render(), "");
+        assert_eq!(a.sheet.turns[0].filtered.as_deref(), Some("모두"));
+        assert_eq!(a.view()["rows"][0]["issue"], "alfabet");
+    }
     #[test]
     fn resumed_session_recovers_missing_turn_from_correct_side() {
         let dir = fixture();
