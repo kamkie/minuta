@@ -100,7 +100,7 @@ The microphone and computer meters span −60 to 0 dBFS with fast attack and gra
 
 Open the transcript in desktop Teams and keep the meeting window visible. **Test Teams** shows the last six visible entries and the age of the latest change. Type a few words to test matching without recording or using an API key. The test stops when closed. If the panel is missing, restore the meeting window, open **Show transcript**, and leave just one meeting transcript visible.
 
-Minuta reads the visible English or Polish Teams interface through Windows UI Automation. A name marked **(?)** is tentative. The last visible speaker can lag behind the audio. After 15 seconds without a change, panel data becomes stale.
+Minuta reads the visible English or Polish Teams interface through Windows UI Automation. If Teams flattens a name and a clock into one unmarked line in the middle of a turn, Minuta keeps an unfamiliar single word with the speech unless it has a login marker or a known speaker label. This can leave a new speaker unnamed. A name marked **(?)** is tentative. The last visible speaker can lag behind the audio. After 15 seconds without a change, panel data becomes stale.
 
 For a one-on-one call, enable **One-on-one** before recording. Enter the remote speaker’s name or let Teams identify them. Minuta can apply that name to earlier computer audio. A third speaker or multiple remote speakers return matching to individual turns. You can turn off Teams names in **Models and account**.
 
