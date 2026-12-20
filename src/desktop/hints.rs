@@ -130,9 +130,53 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
         })
 }
 
+pub(super) fn supported_answer(
+    hint: &str,
+    quote: &str,
+    rows: &[super::store::TranscriptTurn],
+    turn: u64,
+) -> bool {
+    if addresses(hint, quote) {
+        return true;
+    }
+    let q = hint_key(quote);
+    let h = hint_key(hint);
+    if !matches!(q.as_str(), "yes" | "no" | "tak" | "nie" | "tak zgoda")
+        || !matches!(
+            h.split_whitespace().next(),
+            Some("czy" | "should" | "can" | "will" | "is" | "are" | "do" | "does" | "did")
+        )
+    {
+        return false;
+    }
+    rows.windows(2).any(|pair| {
+        pair[1].turn_id == turn
+            && hint_key(pair[1].visible()) == q
+            && pair[0].visible().ends_with('?')
+            && addresses(hint, pair[0].visible())
+    })
+}
+
 pub(super) fn addresses(hint: &str, quote: &str) -> bool {
     let q = hint_key(quote);
     let h = hint_key(hint);
+    if matches!(h.split_whitespace().next(), Some("who" | "kto"))
+        && [
+            " will handle it",
+            " owns it",
+            " is responsible",
+            " się tym zajmie",
+            " zajmie się tym",
+            " to zrobi",
+        ]
+        .iter()
+        .any(|ending| {
+            q.strip_suffix(ending)
+                .is_some_and(|s| !s.is_empty() && s.split_whitespace().count() <= 3)
+        })
+    {
+        return true;
+    }
     let significant = |w: &str| {
         w.len() >= 4
             && !matches!(
@@ -145,6 +189,7 @@ pub(super) fn addresses(hint: &str, quote: &str) -> bool {
                     | "tak"
                     | "this"
                     | "that"
+                    | "should"
                     | "will"
                     | "then"
                     | "with"
@@ -168,7 +213,8 @@ pub(super) fn addresses(hint: &str, quote: &str) -> bool {
     {
         return false;
     }
-    if (h.contains("kiedy") || h.contains("when") || h.contains("date"))
+    if h.split_whitespace()
+        .any(|w| matches!(w, "kiedy" | "when" | "date"))
         && q.split_whitespace().any(|w| {
             w.chars().any(|c| c.is_ascii_digit())
                 || matches!(
@@ -261,7 +307,8 @@ impl HintRun {
                 row.turn_id == turn
                     && format!(" {} ", hint_key(row.visible())).contains(&format!(" {key} "))
             };
-            if addresses(&h.text, quote)
+            if supported_answer(&h.text, quote, sent, turn)
+                && supported_answer(&h.text, quote, current, turn)
                 && sent.iter().rev().take(3).any(evidence)
                 && current.iter().any(evidence)
             {
@@ -548,6 +595,13 @@ mod tests {
             "tak mikrofon jest wybrany reaguje na głos"
         ));
         assert!(addresses("Who signs off?", "Ada signs off"));
+        assert!(addresses("Who owns the migration?", "Ada will handle it"));
+        let rows = [
+            super::super::store::TranscriptTurn::new(1, "Should we launch?"),
+            super::super::store::TranscriptTurn::new(2, "Yes."),
+        ];
+        assert!(supported_answer("Should we launch?", "Yes", &rows, 2));
+        assert!(!supported_answer("Should we migrate?", "Yes", &rows, 2));
         assert!(redundant_mic_check(
             "Sprawdź, czy mikrofon jest wybrany i reaguje na głos"
         ));

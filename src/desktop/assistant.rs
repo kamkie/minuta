@@ -92,7 +92,9 @@ pub(super) fn addressed_hints(
             let i = usize::try_from(entry["turn"].as_u64()?).ok()?;
             let row = rows.get(i)?;
             let quote = entry["quote"].as_str()?.trim();
-            if !new.contains(&i) || !hints::addresses(text, quote) || !row.raw_text.contains(quote)
+            if !new.contains(&i)
+                || !hints::supported_answer(text, quote, rows, row.turn_id)
+                || !row.raw_text.contains(quote)
             {
                 return None;
             }
