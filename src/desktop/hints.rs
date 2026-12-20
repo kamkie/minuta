@@ -155,12 +155,12 @@ impl HintRun {
             else {
                 continue;
             };
+            let key = hint_key(quote);
             let evidence = |row: &super::store::TranscriptTurn| {
                 row.turn_id == turn
-                    && row.visible().contains(quote)
+                    && format!(" {} ", hint_key(row.visible())).contains(&format!(" {key} "))
                     && (!self.commentary || row.span.is_some_and(|s| s.source == 0))
             };
-            let key = hint_key(quote);
             if !key.is_empty()
                 && sent.iter().rev().take(3).any(evidence)
                 && current.iter().any(evidence)
@@ -468,7 +468,7 @@ mod tests {
         let items = records(r#"{"dismiss":0,"turn_id":4,"quote":"date is irrelevant"}"#);
         let rows = [super::super::store::TranscriptTurn::new(
             4,
-            "The date is irrelevant",
+            "The Date, is irrelevant.",
         )];
         run.dismiss(&items, &rows, &[], &mut state, &mut live);
         assert!(!live[0].hidden);
