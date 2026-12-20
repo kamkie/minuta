@@ -52,7 +52,7 @@ pub struct MuteHistory {
     read: Option<std::time::Instant>,
     intervals: Vec<(u64, u64)>,
     labels: BTreeMap<u64, String>,
-    pending:BTreeMap<u64,String>,
+    pending: BTreeMap<u64, String>,
 }
 impl MuteHistory {
     // Only extend the covered audio interval on a new UIA sample. Missing
@@ -68,7 +68,7 @@ impl MuteHistory {
         }
         // The audio clock can stall while UIA keeps polling. A later
         // observation must never shorten already confirmed coverage.
-        let ms=ms.max(self.intervals.last().map_or(0, |p|p.1));
+        let ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
         if muted {
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {
@@ -556,22 +556,41 @@ impl Captions {
     }
     fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
         self.mute.observe(ms, sample);
-        if self.mute.pending.is_empty(){return false}
-        let mut changed=false;
-        for (start,line) in std::mem::take(&mut self.mute.pending){
-            if self.awaiting_mute(start) {self.mute.pending.insert(start,line);}
-            else { self.commit_line((start,0),line);changed=true; }
+        if self.mute.pending.is_empty() {
+            return false;
         }
-        if changed {self.revision+=1;}
+        let mut changed = false;
+        for (start, line) in std::mem::take(&mut self.mute.pending) {
+            if self.awaiting_mute(start) {
+                self.mute.pending.insert(start, line);
+            } else {
+                self.commit_line((start, 0), line);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision += 1;
+        }
         changed
     }
-    pub fn split_mic_block(&self,previous:u64)->bool {
-        self.mute.state==Some(true) || self.mute.intervals.last().is_some_and(|&(_,end)|end>=previous) || self.mute.labels.contains_key(&previous)
+    pub fn split_mic_block(&self, previous: u64) -> bool {
+        self.mute.state == Some(true)
+            || self
+                .mute
+                .intervals
+                .last()
+                .is_some_and(|&(_, end)| end >= previous)
+            || self.mute.labels.contains_key(&previous)
     }
-    fn awaiting_mute(&self,start:u64)->bool {
-        self.mute.state==Some(true) && self.mute.intervals.last().is_some_and(|&(from,through)|{
-            start>=from.saturating_add(600) && self.spans.get(&(start,0)).is_some_and(|&(end,_)|end>through)
-        })
+    fn awaiting_mute(&self, start: u64) -> bool {
+        self.mute.state == Some(true)
+            && self.mute.intervals.last().is_some_and(|&(from, through)| {
+                start >= from.saturating_add(600)
+                    && self
+                        .spans
+                        .get(&(start, 0))
+                        .is_some_and(|&(end, _)| end > through)
+            })
     }
     fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
@@ -588,7 +607,9 @@ impl Captions {
         }
     }
     pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
-        if self.mute.intervals.is_empty(){return None;}
+        if self.mute.intervals.is_empty() {
+            return None;
+        }
         self.turns.iter().find_map(|(&(ms, source), row)| {
             (source == 0
                 && !self.mute.labels.contains_key(&ms)
@@ -597,8 +618,13 @@ impl Captions {
                 .then(|| (row.turn_id, row.raw_text.clone()))
         })
     }
-    pub fn command_eligible(&self,id:u64)->bool {
-        self.turns.iter().any(|(&(start,src),row)|src==0 && row.turn_id==id && !self.mute.labels.contains_key(&start) && self.mic_label(start)==MUTED)
+    pub fn command_eligible(&self, id: u64) -> bool {
+        self.turns.iter().any(|(&(start, src), row)| {
+            src == 0
+                && row.turn_id == id
+                && !self.mute.labels.contains_key(&start)
+                && self.mic_label(start) == MUTED
+        })
     }
     pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
         let Some((&(start, _), _)) = self
@@ -619,9 +645,9 @@ impl Captions {
     fn commit_line(&mut self, key: (u64, usize), text: String) {
         // A fast decode may beat the next UIA sample. Publish it once
         // the interval covers the end or the signal is lost.
-        if key.1==0 && self.awaiting_mute(key.0) {
-            self.mute.pending.insert(key.0,text);
-            return
+        if key.1 == 0 && self.awaiting_mute(key.0) {
+            self.mute.pending.insert(key.0, text);
+            return;
         }
         if self.lines.get(&key) == Some(&text) {
             return;
@@ -885,22 +911,22 @@ impl Captions {
                     "Wypowiedź uległa zmianie.",
                 ))?;
             if local(name) {
-                self.mute.labels.insert(ms,name.to_owned());
+                self.mute.labels.insert(ms, name.to_owned());
             } else {
-            self.corrections.insert(ms, name.to_owned());
-            self.tentative.remove(&ms);
-            // Invalidate dependent guesses even for an old turn or a closed panel.
-            if self.matches.contains_key(&(ms, 1)) {
-                for (&(time, src), _) in self
-                    .lines
-                    .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
-                {
-                    if src == 1 && time != ms {
-                        self.tentative.remove(&time);
+                self.corrections.insert(ms, name.to_owned());
+                self.tentative.remove(&ms);
+                // Invalidate dependent guesses even for an old turn or a closed panel.
+                if self.matches.contains_key(&(ms, 1)) {
+                    for (&(time, src), _) in self
+                        .lines
+                        .range((ms.saturating_sub(15_000), 1)..=(ms.saturating_add(15_000), 1))
+                    {
+                        if src == 1 && time != ms {
+                            self.tentative.remove(&time);
+                        }
                     }
                 }
             }
-        }
         }
         self.revision += 1;
         self.checkpoint(dir);
@@ -1678,8 +1704,10 @@ pub async fn run(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     {
-        let mut c=feed.lock().unwrap();
-        if c.observe_mute(stamp,None){c.checkpoint(&dir);}
+        let mut c = feed.lock().unwrap();
+        if c.observe_mute(stamp, None) {
+            c.checkpoint(&dir);
+        }
     }
     drop(shutdown);
     drop(senders);

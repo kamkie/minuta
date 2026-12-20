@@ -230,7 +230,7 @@ impl Intent {
 impl Desktop {
     fn route_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs.voice_commands
-            || self.session.voice_scanned==self.meter["revision"].as_u64()
+            || self.session.voice_scanned == self.meter["revision"].as_u64()
             || self.session.voice_pending
             || self.paused
             || !self.can_ask()
@@ -250,7 +250,7 @@ impl Desktop {
             return;
         };
         let Some((turn, text)) = feed.lock().unwrap().next_muted(&self.session.voice_seen) else {
-            self.session.voice_scanned=self.meter["revision"].as_u64();
+            self.session.voice_scanned = self.meter["revision"].as_u64();
             return;
         };
         self.session.voice_seen.insert(turn);
