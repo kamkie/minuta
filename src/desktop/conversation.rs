@@ -192,17 +192,12 @@ pub(super) fn merge(
             "" if !text.is_empty() => false,
             _ => continue,
         };
-        let Ok(kind) = (if change["kind"].is_null() {
-            Ok(Kind::Observation)
-        } else {
-            serde_json::from_value(change["kind"].clone())
-        }) else {
-            continue;
-        };
+        let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
+        let valid_fact_kind = change["kind"].is_null() || kind.is_some();
         let kind = if status == "deferred" {
             Kind::Deferred
         } else {
-            kind
+            kind.unwrap_or(Kind::Observation)
         };
         let gaps = change["gaps"]
             .as_array()
@@ -213,7 +208,8 @@ pub(super) fn merge(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         let known = field(change, "known", 600);
-        let fact = !hint_key(&text).is_empty()
+        let fact = valid_fact_kind
+            && !hint_key(&text).is_empty()
             && notes.is_some_and(|manual| !duplicates_note(&text, manual))
             && !removed(memory, &text);
         if resolved
@@ -727,6 +723,15 @@ mod tests {
         .unwrap();
         assert_eq!(state.topics.len(), 1);
         assert_eq!(state.topics[0].title, "Latency");
+    }
+    #[test]
+    fn unfamiliar_fact_kind_does_not_discard_a_valid_answer() {
+        let mut answer = change("Database");
+        answer["kind"] = json!("answer");
+        let state = analyze(vec![answer]);
+        assert!(!open(&state.topics[0]));
+        assert_eq!(state.topics[0].fields["kind"], "observation");
+        assert_eq!(state.topics[0].fields["known"], "Uses PostgreSQL");
     }
     #[test]
     fn independent_gaps_and_direct_closure() {
