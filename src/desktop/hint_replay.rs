@@ -14,6 +14,79 @@ async fn saved_socket_replay() {
     replay(true).await;
 }
 
+#[tokio::test]
+#[ignore = "uses the personal OpenAI profile for a synthetic participant exchange"]
+async fn participant_hint_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = Account {
+        root: dir.path(),
+        profile: "personal",
+    };
+    let session = crate::notes::Session::default();
+    let mut extra = Extra::default();
+    let mut state = store::MeetingTopics::default();
+    let mut text =
+        String::from("[00:01] Ja · I can ship the new build on Friday after QA signs off.");
+    for mode in ["memory", "hint"] {
+        if mode == "hint" {
+            text.push_str("\n[00:04] Ada · Can you confirm for the team when you can deliver the build and what you need first?");
+            extra.topics = state.topics.clone();
+            extra.guidance = json!({"while_listening":true,"current":[]});
+        }
+        let rows = TranscriptTurn::legacy(&text);
+        extra.turns = turns(&text, &rows, 0);
+        extra.live = Some((session.clone(), dir.path().to_owned(), extra.turns.clone()));
+        let wording = prompt(if mode == "hint" {
+            "hint_prompt"
+        } else {
+            "summary_prompt"
+        });
+        let reply = ask(
+            &account,
+            "gpt-6.1-terra",
+            mode,
+            wording,
+            "",
+            &text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()))
+        .text
+        .unwrap();
+        if mode == "memory" {
+            merge_memory(
+                &mut state,
+                &text,
+                &rows,
+                &reply,
+                0..rows.len(),
+                MemoryContext {
+                    before: &[],
+                    active: &[],
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+        } else {
+            let mut live = vec![];
+            let mut run = hints::HintRun {
+                invited: true,
+                echoes: hints::spoken(&text),
+                ..Default::default()
+            };
+            run.publish(&reply, &mut state, &mut live, 4000);
+            assert!(
+                live.iter().any(|h| !h.hidden && h.kind == "reply"),
+                "{reply}"
+            );
+            println!("{reply}");
+        }
+    }
+}
+
 async fn replay(socket: bool) {
     let scratch = tempfile::tempdir().unwrap();
     let session = crate::notes::Session::default();
