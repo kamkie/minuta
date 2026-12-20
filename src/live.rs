@@ -1263,7 +1263,7 @@ async fn stream(
                 if input.get("prompt").is_none(){input["prompt"]=json!("");}
                 if noise_changed
                     && next.noise_reduction==NoiseReduction::Off
-                    && applied.as_ref().is_some_and(|prev| prev.noise_reduction!=NoiseReduction::Off)
+                    && applied.as_ref().is_none_or(|prev| prev.noise_reduction!=NoiseReduction::Off)
                 {
                     audio_input["noise_reduction"]=Value::Null;
                 }

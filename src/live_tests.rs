@@ -951,3 +951,53 @@ async fn live_stream_updates_noise_reduction_on_mic_only_and_skips_boost_only_up
     client.await.unwrap();
     assert_eq!(server.await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn pre_start_noise_reduction_off_sends_explicit_null() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut updates = Vec::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "session.update" {
+                    let input = &value["session"]["audio"]["input"];
+                    updates.push((
+                        input.get("noise_reduction").is_some(),
+                        input["noise_reduction"].clone(),
+                    ));
+                    ws.send(Message::text(json!({"type":"session.updated"}).to_string()))
+                        .await
+                        .unwrap();
+                    let _ = ack_tx.send(());
+                }
+            }
+        }
+        updates
+    });
+    let (socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut start = config();
+    start.noise_reduction = NoiseReduction::NearField;
+    let (updates_tx, updates_rx) = tokio::sync::watch::channel(start);
+    // Switch to Off before stream() starts polling so applied begins as None.
+    updates_tx.send_modify(|s| s.noise_reduction = NoiseReduction::Off);
+    let feed = Feed::default();
+    let dir = tempfile::tempdir().unwrap();
+    let client = tokio::spawn(async move {
+        stream(socket, 0, &mut rx, &feed, dir.path(), updates_rx)
+            .await
+            .unwrap();
+    });
+    timeout(Duration::from_secs(2), ack_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(tx);
+    client.await.unwrap();
+    assert_eq!(server.await.unwrap(), vec![(true, Value::Null)]);
+}
