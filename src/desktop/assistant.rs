@@ -1142,7 +1142,10 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
-        let audible = live::meeting_speech(preview);
+        let audible = if self.prefs.voice_commands {
+            // In-progress microphone drafts have no confirmed end timestamp.
+            std::borrow::Cow::Owned(preview.lines().filter(|l| !l.split_once(" · ").is_some_and(|(name,_)| live::local(name))).collect::<Vec<_>>().join("\n"))
+        }else{live::meeting_speech(preview)};
         let preview = audible.trim();
         let commentary = hint_focus(&self.turns, preview, requested)
             .filter(|_| {

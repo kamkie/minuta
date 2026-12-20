@@ -1036,8 +1036,6 @@ impl Captions {
                     } else {
                         LABELS[*src]
                     }
-                } else if self.mute.state == Some(true) {
-                    MUTED
                 } else {
                     LABELS[*src]
                 };
