@@ -231,23 +231,6 @@ impl HintRun {
                     h.topic = id.into();
                 }
             }
-            let original = hint_key(&h.text);
-            let key = wording(&h.text);
-            if !self.requested
-                && [
-                    "możesz zanotować ",
-                    "czy chcesz zanotować ",
-                    "zanotuj ",
-                    "you can note down ",
-                    "would you like to note ",
-                    "do you want to note ",
-                    "take a note ",
-                ]
-                .iter()
-                .any(|prefix| original.starts_with(prefix) || key.starts_with(prefix))
-            {
-                continue;
-            }
             if self.checks_only
                 || (!self.requested
                     && h.kind != "reply"
@@ -302,6 +285,7 @@ impl HintRun {
             {
                 continue;
             }
+            let key = wording(&h.text);
             if key.is_empty()
                 || self.echoes.contains(&key)
                 || memory["dismissed"].as_array().is_some_and(|a| {
@@ -484,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn commentary_uses_unique_open_subject_and_skips_note_prompts() {
+    fn commentary_uses_unique_open_subject() {
         let mut state:MeetingTopics=serde_json::from_value(json!({"topics":[{"id":"audio","status":"open","title":"Speaker attribution","quote":"compare overlapping voices","question":{"speaker":"Ja"}}]})).unwrap();
         let mut live = vec![];
         let mut run = HintRun {
@@ -492,9 +476,7 @@ mod tests {
             commentary: true,
             ..Default::default()
         };
-        let raw = r#"{"kind":"clarify","text":"Czy chcesz zanotować, że to działa?"}
-{"kind":"clarify","text":"Would you like to note this?"}
-{"kind":"suggest","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
+        let raw = r#"{"kind":"suggest","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
         run.preview(raw, &state, &mut live);
         assert_eq!(live.len(), 1);
         run.publish(raw, &mut state, &mut live, 12);
@@ -526,6 +508,20 @@ mod tests {
             14,
         );
         assert!(next.is_empty());
+    }
+
+    #[test]
+    fn does_not_block_hints_by_wording_prefixes() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            invited: true,
+            ..Default::default()
+        };
+        let raw = r#"{"kind":"clarify","text":"Czy chcesz zanotować, że to działa?"}
+{"kind":"clarify","text":"Would you like to note this?"}"#;
+        run.publish(raw, &mut state, &mut live, 12);
+        assert_eq!(live.len(), 2);
     }
 
     #[test]
