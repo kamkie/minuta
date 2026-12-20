@@ -593,6 +593,9 @@ impl Captions {
                 .then(|| (row.turn_id, row.raw_text.clone()))
         })
     }
+    pub fn command_eligible(&self,id:u64)->bool {
+        self.turns.iter().any(|(&(start,src),row)|src==0 && row.turn_id==id && !self.mute.labels.contains_key(&start) && self.mic_label(start)==MUTED)
+    }
     pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
         let Some((&(start, _), _)) = self
             .turns

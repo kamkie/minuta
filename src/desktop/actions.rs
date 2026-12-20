@@ -295,19 +295,20 @@ impl Desktop {
                 }
                 v.session.voice_pending = false;
                 let Ok(intent) = result else { return };
+                if intent.action==VoiceAction::Ignore {return;}
                 if !v.recording
-                    || v.busy.is_some()
+                    || v.paused
+                    || !v.can_ask()
                     || !v.prefs.analysis
                     || v.prefs.account != account
-                    || intent.action == VoiceAction::Ignore
+                    || !feed.lock().unwrap().command_eligible(turn)
                 {
+                    v.message=tr("Voice command skipped. The meeting, account or turn changed, or the assistant is busy.","Pominięto polecenie głosowe. Zmieniono spotkanie, konto lub wypowiedź albo asystent jest zajęty.").into();
                     return;
                 }
-                if !feed.lock().unwrap().mark_command(turn, &dir) {
-                    return;
-                }
-                if let Err(e) = v.execute_voice(intent, w, cx) {
-                    v.message = e;
+                match v.execute_voice(intent, w, cx) {
+                    Ok(())=>{ feed.lock().unwrap().mark_command(turn,&dir); }
+                    Err(e)=>v.message=e,
                 }
             },
         );
