@@ -663,7 +663,7 @@ impl Desktop {
                 self.runtime
                     .spawn(async move { socket.warm(dir, profile).await });
             }
-            if preview.is_empty() || preview.lines().any(|l| l.starts_with("Ja · ")) {
+            if preview.is_empty() || !remote_preview(preview) {
                 self.session.preview_ms = ms;
                 self.session.last_preview.clear();
             }
@@ -702,7 +702,8 @@ impl Desktop {
                         },
                         |at| {
                             ms >= at
-                                && (preview.is_empty()
+                                && (board::overlap(&self.turns)
+                                    || preview.is_empty()
                                     || self.prefs.listen && remote_preview(preview))
                         },
                     )

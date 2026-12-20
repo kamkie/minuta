@@ -318,8 +318,14 @@ impl Desktop {
                 .any(|(l, r)| r.turn_id > previous_id && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
             if board::overlap(&rows) && rows.iter().any(|r| r.turn_id > previous_id) {
+                let (_, mic, words) = speech(lines.last().unwrap());
                 self.session.interrupted = false;
-                self.session.urgent = false;
+                self.session.urgent = !mic && !late_mic && direct(words);
+                if (late_mic || mic || self.session.urgent)
+                    && let Some(run) = &mut self.session.hint_run
+                {
+                    run.skip_reply = true;
+                }
                 self.session.hint_due = Some(ms + self.prefs.pace(900));
             } else if late_mic {
                 // Independent streams can finish in reverse order. A mic
