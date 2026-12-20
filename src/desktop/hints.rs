@@ -210,6 +210,7 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            let original = hint_key(&h.text);
             let key = wording(&h.text);
             if !self.requested
                 && [
@@ -222,7 +223,7 @@ impl HintRun {
                     "take a note ",
                 ]
                 .iter()
-                .any(|prefix| key.starts_with(prefix))
+                .any(|prefix| original.starts_with(prefix) || key.starts_with(prefix))
             {
                 continue;
             }
@@ -490,6 +491,7 @@ mod tests {
             ..Default::default()
         };
         let raw = r#"{"kind":"clarify","text":"Czy chcesz zanotować, że to działa?"}
+{"kind":"clarify","text":"Would you like to note this?"}
 {"kind":"suggest","text":"Compare overlapping voices with separate tracks.","importance":"low","ttl_s":120}"#;
         run.preview(raw, &state, &mut live);
         assert_eq!(live.len(), 1);
