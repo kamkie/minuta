@@ -561,6 +561,12 @@ impl Desktop {
                 .is_none_or(|at| Instant::now() >= at)
     }
 
+    pub(super) fn has_meeting_speech(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .any(|line| !line.trim().is_empty() && !live::muted_line(line))
+    }
     pub(super) fn automate(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
         if !self.session.addressed.is_empty() {
             self.retire_addressed();
@@ -613,7 +619,7 @@ impl Desktop {
             if self.prefs.analysis
                 && self.transcript != self.session.initial_text
                 && (self.prefs.automatic || self.prefs.auto_notes)
-                && !self.transcript.is_empty()
+                && self.has_meeting_speech()
                 && (self.last_analysis != self.transcript
                     || (!self.session.failed.contains(&"hint") && self.has_reviews()))
                 && !self.session.failed.contains(&"memory")
@@ -624,7 +630,7 @@ impl Desktop {
                     "hint"
                 });
             } else if std::mem::take(&mut self.end_after)
-                && !self.transcript.is_empty()
+                && self.has_meeting_speech()
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
                     || self.transcript != self.session.initial_text)
             {
@@ -726,7 +732,7 @@ impl Desktop {
             };
             let waiting_preview =
                 !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
-            let changed = !self.transcript.is_empty() && self.last_analysis != self.transcript;
+            let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
             let manual = self.get("manual", cx);
             if self.session.observed_note.as_ref() != Some(&manual) {
                 if self.session.observed_note.is_some() {
@@ -758,7 +764,7 @@ impl Desktop {
                             .pace(if self.session.urgent { 45000 } else { 30000 });
                 if waiting_preview {
                     self.hint_blocked("hint_deferred", "preview");
-                } else if due && (!self.transcript.is_empty() || interim) {
+                } else if due && (self.has_meeting_speech() || interim) {
                     if self.meter["interrupted"] == true
                         && !board::overlap(&self.turns)
                         && !self.session.hint_requested
@@ -819,7 +825,7 @@ impl Desktop {
             .into());
         }
         if matches!(mode, "hint" | "memory")
-            && self.transcript.trim().is_empty()
+            && !self.has_meeting_speech()
             && !(mode == "memory" && self.session.note_due.is_some())
             && !(mode == "hint"
                 && self.meter["preview"]
@@ -1048,7 +1054,7 @@ impl Desktop {
         if draft.text.trim().is_empty() {
             return Err(t("Enter a question.").into());
         }
-        if self.transcript.is_empty() && draft.image.is_none() {
+        if !self.has_meeting_speech() && draft.image.is_none() {
             if self.recording {
                 return Err(t("Wait for the first complete turn or add an image.").into());
             }

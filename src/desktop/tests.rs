@@ -34,6 +34,8 @@ fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
             v.prefs.voice_commands=true;
             v.recording=true;
             v.meter=serde_json::json!({"muted":true,"ms":69000});
+            v.captions("[01:03] Ja (muted) · Just a second.".into(),cx);
+            assert!(!v.has_meeting_speech());
             v.captions("[01:00] Ja · Let's start.\n[01:03] Ja (muted) · Just a second.\n[01:08] Ja → Minuta · Add a topic about budget.".into(),cx);
         });
         w.render_frame(cx);

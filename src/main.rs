@@ -852,7 +852,7 @@ async fn assist(
     }
     if request.mode == "final" {
         let doc = store::document(&dir)?;
-        if doc.transcript.trim().is_empty() {
+        if live::meeting_speech(&doc.transcript).trim().is_empty() {
             return Err(
                 crate::i18n::tr("No meeting transcript.", "Brak transkrypcji spotkania.").into(),
             );
@@ -919,7 +919,7 @@ async fn assist(
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
         request.extra.thread = store::question_context(&questions, request.reply_to)?;
-        if request.snapshot.trim().is_empty()
+        if text.trim().is_empty()
             && request.extra.image.is_none()
             && request.extra.thread.is_empty()
             && request.previous.trim().is_empty()
@@ -945,8 +945,8 @@ async fn assist(
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
         Some(index)
-    } else if request.snapshot.trim().is_empty()
-        && request.mode != "memory"
+    } else if text.trim().is_empty()
+        && !(request.mode == "memory" && !request.extra.manual.trim().is_empty())
         && !(request.mode == "hint" && request.extra.has_interim())
     {
         return Err(crate::i18n::tr(
