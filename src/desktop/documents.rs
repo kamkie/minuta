@@ -40,16 +40,13 @@ pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> V
         }
     }
     ranked.sort_by_cached_key(|(tokens, _)| {
-        std::cmp::Reverse(
+        let score = |query: &Words| {
             tokens
-                .iter()
-                .map(|t| {
-                    let weight =
-                        2 * usize::from(focus.contains(t)) + usize::from(recent.contains(t));
-                    weight * 1_000_000 / frequency[t]
-                })
-                .sum::<usize>(),
-        )
+                .intersection(query)
+                .map(|t| 1_000_000 / frequency[t])
+                .sum::<usize>()
+        };
+        std::cmp::Reverse((score(&focus), score(&recent)))
     });
     ranked.into_iter().take(4).map(|r| r.1).collect()
 }
@@ -436,6 +433,14 @@ mod tests {
         archive.finish().unwrap();
         assert_eq!(parse_docx(&path).unwrap(), expected);
     }
+    #[test]
+    fn reference_focus_precedes_incidental_transcript_matches() {
+        let text = format!("incidental\n{}", "budget\n".repeat(5));
+        let result = excerpts(&[("a".into(), text)], "budget", "incidental");
+        assert_eq!(result.len(), 4);
+        assert!(result.iter().all(|line| line.ends_with("budget")));
+    }
+
     #[test]
     fn rare_reference_matches_outrank_common_overlap() {
         let text = format!("{}unique", "alpha beta gamma\n".repeat(12));
