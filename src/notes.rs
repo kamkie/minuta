@@ -28,6 +28,36 @@ pub fn provider(model: &str) -> &'static str {
     }
 }
 
+const QUESTION_BLOCK: usize = 4096;
+
+pub(crate) fn question_window(model: &str, bytes: usize) -> usize {
+    // Shift the start in blocks within the documented 48,000-byte limit.
+    // OpenAI manages its own socket history.
+    if bytes <= 48_000 || provider(model) == "openai" {
+        48_000
+    } else {
+        let excess = bytes - 48_000;
+        bytes - excess.div_ceil(QUESTION_BLOCK) * QUESTION_BLOCK
+    }
+}
+
+fn question_blocks(transcript: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for line in transcript.split_inclusive('\n') {
+        end += line.len();
+        if end - start >= QUESTION_BLOCK && line.ends_with('\n') {
+            blocks.push(&transcript[start..end]);
+            start = end;
+        }
+    }
+    if start < transcript.len() {
+        blocks.push(&transcript[start..]);
+    }
+    blocks
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Extra {
@@ -378,7 +408,8 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         input["requirements"] = json!(extra.requirements);
         instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
     }
-    if mode == "ask" && !extra.topics.is_empty() {
+    let cached_question = mode == "ask" && provider(model) != "openai";
+    if mode == "ask" && (!extra.topics.is_empty() || cached_question) {
         instructions.push_str("\nMatch the subject of the latest question. A question about app controls can have a different topic from the previous exchange. For an existing topic append a separate final line <!--minuta-topic:ID--> with its exact id. For a request to merge two identifiable topics, offer a preview via Review merge and end with <!--minuta-topic:SOURCE|DESTINATION--> using their exact distinct ids. The user applies the merge and keeps the destination name, evidence, tasks and private threads. When the direction is unclear ask which topic to keep.");
     }
     if mode == "ask" {
@@ -388,7 +419,9 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions.push('\n');
         instructions.push_str(prompt.trim());
     }
-    if mode == "ask" && !extra.thread.is_empty() {
+    if cached_question {
+        instructions.push_str("\nRead consecutive transcript blocks in order. If qa_history is present, it contains earlier private questions and answers in chronological order. A follow-up refers to the last one. Distinguish assistant replies from participant speech.");
+    } else if mode == "ask" && !extra.thread.is_empty() {
         instructions.push_str("\nPole qa_history zawiera wcześniejsze pytania i odpowiedzi, od najstarszej do najnowszej. Dopytanie dotyczy ostatniej z nich. Odróżniaj odpowiedzi asystenta od wypowiedzi uczestników.");
     }
     let hint_parts = if provider(model) == "gemini" && mode == "hint" {
@@ -418,15 +451,14 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions.push_str("\nJa (muted) and Ja → Minuta are local muted microphone turns. Other participants did not hear them. Exclude these from meeting evidence, summaries, decisions, spoken_notes, inferred answers and topic changes. Commands are handled separately.");
     }
     // Keep changing board state, images and questions after reusable context.
-    let prefix = match (provider(model), mode) {
-        ("gemini", "memory") => {
-            Some(json!({"goal":input.as_object_mut().unwrap().remove("goal")}).to_string())
-        }
-        ("gemini" | "claude", "ask") if !transcript.is_empty() => Some(
-            json!({"transcript":input.as_object_mut().unwrap().remove("transcript")}).to_string(),
-        ),
-        _ => None,
+    let blocks = if cached_question {
+        input.as_object_mut().unwrap().remove("transcript");
+        question_blocks(transcript)
+    } else {
+        vec![]
     };
+    let goal = (provider(model) == "gemini" && mode == "memory")
+        .then(|| json!({"goal":input.as_object_mut().unwrap().remove("goal")}).to_string());
     let input = input.to_string();
     let model = model.trim();
     let mut body = match provider(model) {
@@ -441,10 +473,17 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
                 )
                 .into());
             }
-            let mut parts = hint_parts.unwrap_or_else(|| vec![json!({"text":input})]);
-            if let Some(prefix) = prefix {
-                parts.insert(0, json!({"text":prefix}));
-            }
+            let mut parts = hint_parts.unwrap_or_else(|| {
+                let mut parts = Vec::new();
+                if let Some(goal) = goal {
+                    parts.push(json!({"text":goal}));
+                }
+                for block in blocks {
+                    parts.push(json!({"text":json!({"transcript":block}).to_string()}));
+                }
+                parts.push(json!({"text":input}));
+                parts
+            });
             if let Some(data) = image {
                 parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
             }
@@ -454,16 +493,22 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
             })
         }
         "claude" => {
-            let system = if matches!(mode, "memory" | "hint") {
+            let system = if matches!(mode, "memory" | "hint" | "ask") {
                 json!([{"type":"text","text":instructions,"cache_control":{"type":"ephemeral"}}])
             } else {
                 Value::String(instructions)
             };
             let mut content = Vec::new();
-            if let Some(prefix) = prefix {
-                content.push(
-                    json!({"type":"text","text":prefix,"cache_control":{"type":"ephemeral"}}),
+            for block in &blocks {
+                content.push(json!({"type":"text","text":json!({"transcript":block}).to_string()}));
+            }
+            if let Some(last) = blocks.last() {
+                // Cache through the last complete block. Short meetings can
+                // still benefit when the transcript is unchanged.
+                let tail = usize::from(
+                    blocks.len() > 1 && (last.len() < QUESTION_BLOCK || !last.ends_with('\n')),
                 );
+                content[blocks.len() - 1 - tail]["cache_control"] = json!({"type":"ephemeral"});
             }
             if let Some(data) = image {
                 content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}));
@@ -1664,6 +1709,59 @@ mod tests {
     }
 
     #[test]
+    fn growing_questions_keep_completed_blocks_and_history_separate() {
+        let text = format!("{}Ja · Żółć", "Ada · first item\n".repeat(3000));
+        let longer = format!("{text}\nAda · next");
+        assert_eq!(question_window("gpt-test", longer.len()), 48_000);
+        for model in ["claude-haiku-5-5", "gemini-4-neon"] {
+            let request = |s: &str, extra: Extra| {
+                let keep = question_window(model, s.len());
+                assert!((43_905..=48_000).contains(&keep));
+                let recent = &s[s.ceil_char_boundary(s.len().saturating_sub(keep))..];
+                assert_eq!(question_blocks(recent).concat(), recent);
+                request_body(model, "ask", "", "", recent, "When?", &extra).unwrap()
+            };
+            let a = request(&text, Extra::default());
+            let b = request(
+                &longer,
+                Extra {
+                    thread: vec![json!({"question":"old","answer":"prior"})],
+                    ..Default::default()
+                },
+            );
+            let (start, end) = if provider(model) == "claude" {
+                assert_eq!(a["system"], b["system"]);
+                let blocks = a["messages"][0]["content"].as_array().unwrap();
+                assert_eq!(
+                    blocks[blocks.len() - 3]["cache_control"]["type"],
+                    "ephemeral"
+                );
+                (blocks, b["messages"][0]["content"].as_array().unwrap())
+            } else {
+                assert_eq!(a["systemInstruction"], b["systemInstruction"]);
+                (
+                    a["contents"][0]["parts"].as_array().unwrap(),
+                    b["contents"][0]["parts"].as_array().unwrap(),
+                )
+            };
+            assert!(start.len() > 4);
+            assert_eq!(start[..start.len() - 2], end[..end.len() - 2]);
+            assert!(
+                end[end.len() - 2]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("next")
+            );
+            assert!(
+                end.last().unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("prior")
+            );
+        }
+    }
+
+    #[test]
     fn cache_prefixes_exclude_questions_and_board_updates() {
         for model in ["claude-haiku-5-5", "gemini-4-helium"] {
             let body = |mode, q: &str| {
@@ -1874,7 +1972,7 @@ mod tests {
         let claude = body("claude-test").unwrap();
         assert_eq!(
             gemini["systemInstruction"]["parts"][0]["text"],
-            claude["system"]
+            claude["system"][0]["text"]
         );
         let input = &gemini["contents"][0]["parts"][0]["text"];
         assert!(input.as_str().unwrap().contains("Ana: Hola"));

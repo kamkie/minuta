@@ -2319,8 +2319,8 @@ mod tests {
             state.topics.len(),
             hints
         );
-        // Exercise reuse above the provider minimum on a longer saved transcript.
-        let history = (0..360)
+        // Exercise reuse as the live transcript grows past the question window.
+        let history = (0..800)
             .map(|id| {
                 format!(
                     "[{:02}:{:02}] Ada · Build {id} completed its routine compatibility checks.\n",
@@ -2329,7 +2329,9 @@ mod tests {
                 )
             })
             .collect::<String>();
-        let transcript = format!("{history}{text}");
+        let mut transcript = format!("{history}{text}");
+        let mut question_hits = 0;
+        let mut question_extra = Extra::default();
         for (question, fact) in [
             ("What is the rollback threshold?", "12"),
             (
@@ -2338,15 +2340,17 @@ mod tests {
             ),
         ] {
             let chunks = Mutex::new(Vec::new());
+            let window = crate::notes::question_window(&model, transcript.len());
+            let start = transcript.ceil_char_boundary(transcript.len().saturating_sub(window));
             let reply = ask(
                 &account,
                 &model,
                 "ask",
                 "",
                 "",
-                &transcript,
+                &transcript[start..],
                 question,
-                &Extra::default(),
+                &question_extra,
                 |s| chunks.lock().unwrap().push(s.to_owned()),
             )
             .await
@@ -2362,10 +2366,15 @@ mod tests {
             );
             assert_eq!(chunks.concat().trim(), answer);
             assert!(answer.contains(fact), "{answer}");
+            question_hits += reply.charge.cached;
+            question_extra
+                .thread
+                .push(json!({"question":question,"answer":answer}));
+            transcript.push_str("\n[00:36] Ja · I will monitor the deployment.");
         }
         assert!(streamed && !state.topics.is_empty() && hints > 0);
         if model.starts_with("claude-") {
-            assert!(cached > 0);
+            assert!(cached > 0 && question_hits > 0);
         }
     }
 

@@ -916,7 +916,7 @@ async fn assist(
             24000 + snapshot.len().saturating_sub(24000) % 12000
         }
         "hint" => 6000,
-        "ask" => 48000,
+        "ask" => notes::question_window(&request.model, snapshot.len()),
         _ => 24000,
     };
     let text = &snapshot[snapshot.ceil_char_boundary(snapshot.len().saturating_sub(max))..];
