@@ -2368,9 +2368,11 @@ mod tests {
                     })
                     .to_string()
                 };
+                v.ui.notes.goal_open = true;
                 v.complete_memory(sent(v), update("Listener", "Learn what changed"), None, cx);
                 v.adopt_goal(w, cx).unwrap();
                 assert_eq!(v.topics.goal, "Learn what changed");
+                v.ui.notes.goal_open = false;
                 assert_eq!(v.coaching(&sent(v))["purpose"], "Learn what changed");
                 assert_eq!(v.coaching(&sent(v))["goal_source"], "automatic");
                 for wording in ["Check what changed", "Understand what changed"] {

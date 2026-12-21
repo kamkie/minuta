@@ -109,8 +109,8 @@ impl Desktop {
         let old = self.get("goal", cx);
         if self.ui.goal
             || self.ui.preview_goal.is_some()
-            || self.ui.notes.goal_open
-            || (!old.trim().is_empty() && self.topics.memory["auto_goal"] != old)
+            || (!old.trim().is_empty()
+                && (self.ui.notes.goal_open || self.topics.memory["auto_goal"] != old))
             || self.topics.memory["goal_cleared"] == true
         {
             return Ok(());
