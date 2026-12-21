@@ -231,6 +231,9 @@ fn update_question(
     }
     // A later answer may repeat the question in the same turn. Keep its original sources.
     let readback = answers_earlier_question(item, change, proof);
+    if status==Open && q.answer.as_ref().is_some_and(|a|a["turn_id"]==proof["turn_id"]){
+        return false;
+    }
     if readback {
         q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
         sources.retain(|s| s["turn_id"] != proof["turn_id"]);
@@ -1365,15 +1368,20 @@ mod tests {
         merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
         let before = board.topics.clone();
         let id = &before[0].fields["id"];
-        merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[
+        let mut changes=json!([
             {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":"Can we mute it?","text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
             {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
-        ]}),Some("")).unwrap();
-        let q = &board.topics[0].questions[0];
-        assert_eq!(q.state, AnswerState::Negative);
-        assert_eq!(q.sources.len(), 1);
-        assert_eq!(q.sources[0]["turn_id"], 34);
-        assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
+        ]);
+        for _ in 0..2{
+            let mut current=board.clone();
+            merge(&mut current,&before,&turns,1..2,&json!({"phase":"discussion","changes":changes}),Some("")).unwrap();
+            let q=&current.topics[0].questions[0];
+            assert_eq!(q.state,AnswerState::Negative);
+            assert_eq!(q.sources.len(),1);
+            assert_eq!(q.sources[0]["turn_id"],34);
+            assert_eq!(q.answer.as_ref().unwrap()["turn_id"],126);
+            changes.as_array_mut().unwrap().reverse();
+        }
     }
     #[test]
     fn question_cannot_answer_itself() {
