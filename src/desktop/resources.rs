@@ -12,7 +12,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
             "Make each cue short enough to use immediately. Lead with the most useful next move. In conversation, give me words I can say. While testing alone, give me a concrete next check."
         }
         "final_prompt" => {
-            "Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions."
+            "Write in English. Lead with a concise overview, key decisions, assigned actions and test results. Group the supporting details by topic. Preserve technical terms, uncertainty, speakers and timestamps. Separate suggestions from commitments."
         }
         _ => "",
     })
@@ -440,8 +440,8 @@ pub(super) fn t(key: &str) -> &str {
         }
         "Full notes" => "Pełna notatka",
         "Summarize when the meeting ends" => "Podsumuj przy zakończeniu spotkania",
-        "Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions." => {
-            "Przygotuj pełną notatkę po polsku, zachowując oryginalne terminy techniczne. Zacznij od krótkiego podsumowania. Opisz najważniejsze tematy, decyzje i ich uzasadnienie. Oddziel propozycje od ustaleń. Wypisz zadania z osobami i terminami, jeśli je podano, oraz otwarte pytania. Uwzględnij późniejsze korekty. Przy kluczowych ustaleniach podaj mówcę i czas wypowiedzi."
+        "Write in English. Lead with a concise overview, key decisions, assigned actions and test results. Group the supporting details by topic. Preserve technical terms, uncertainty, speakers and timestamps. Separate suggestions from commitments." => {
+            "Pisz po polsku. Zacznij od krótkiego przeglądu, najważniejszych ustaleń, zadań i wyników testów. Szczegóły pogrupuj tematycznie. Zachowaj terminy techniczne, niepewność, mówców i czasy. Oddziel sugestie od zobowiązań."
         }
         "Back" => "Wróć",
         "Search or enter a model ID" => "Szukaj modelu lub wpisz ID",

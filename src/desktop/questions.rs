@@ -271,6 +271,10 @@ impl Desktop {
                 row()
                     .gap_1()
                     .flex_shrink_0()
+                    .flex_wrap()
+                    .when(self.recording && self.prefs.analysis && !self.paused, |r| {
+                        r.child(self.talk_button(true, cx))
+                    })
                     .child(
                         self.control(
                             if image { A::ClearImage } else { A::Image },

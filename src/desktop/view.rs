@@ -697,6 +697,9 @@ impl Desktop {
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
+            if self.prefs.analysis && !self.paused {
+                actions = actions.child(self.talk_button(false, cx));
+            }
             if self.id.is_some() {
                 actions = actions.child(
                     self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
@@ -1001,6 +1004,9 @@ impl Render for Desktop {
             body = body.child(self.status(cx).mx(px(pad)));
         }
         if self.recording {
+            if let Some(talk) = &self.session.talk {
+                body = body.child(self.talk_status(talk, cx));
+            }
             body = body.child(self.live_view(content, h, cx));
         } else if self.id.is_some() {
             body = body.child(self.result_view(inner, h, cx).mx(px(pad)));
@@ -1024,6 +1030,14 @@ impl Render for Desktop {
             .text_color(c.foreground)
             .text_sm()
             .font_family("Segoe UI")
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.end_talk(false, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.end_talk(true, cx)),
+            )
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.hotkey(e, w, cx)));
         if side > 0. {
             screen = screen.child(self.library(side, cx));

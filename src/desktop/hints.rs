@@ -116,6 +116,10 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
 enum Resolution {
     Answered,
     Completed,
+    #[serde(rename = "tested_passed")]
+    TestedPassed,
+    #[serde(rename = "tested_failed")]
+    TestedFailed,
     Rejected,
     Superseded,
 }

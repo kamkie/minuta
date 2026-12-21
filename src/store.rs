@@ -60,6 +60,8 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
 pub enum AnswerState {
     Open,
     Partial,
+    Tentative,
+    Unknown,
     Answered,
     Negative,
     Deferred,
@@ -81,7 +83,13 @@ pub struct SpokenQuestion {
 
 impl SpokenQuestion {
     pub fn pending(&self) -> bool {
-        matches!(self.state, AnswerState::Open | AnswerState::Partial)
+        matches!(
+            self.state,
+            AnswerState::Open
+                | AnswerState::Partial
+                | AnswerState::Tentative
+                | AnswerState::Unknown
+        )
     }
 }
 
@@ -124,6 +132,8 @@ pub enum Kind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Highlight {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub intent: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub entry_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -458,13 +468,15 @@ pub fn question_context(
     }
     let mut context = Vec::new();
     let mut remaining = 12000;
+    let mut parent = reply_to;
     for (index, entry) in entries.iter().enumerate().rev() {
+        if reply_to.is_some() && parent != Some(index) {
+            continue;
+        }
+        parent = entry.reply_to;
         let Some(answer) = &entry.answer else {
             continue;
         };
-        if reply_to.is_some_and(|target| index > target) {
-            continue;
-        }
         let question: String = entry.question.chars().take(remaining.min(1500)).collect();
         remaining -= question.chars().count();
         let answer: String = answer.chars().take(remaining.min(7000)).collect();
@@ -879,6 +891,44 @@ fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
     Ok(text)
 }
 
+pub const DETAIL_MARKER: &str = "<!-- minuta:details -->";
+
+pub fn note_parts(text: &str) -> (&str, &str) {
+    // A provider can put whole sections (e.g. tables) before the marker.
+    // Keep the introductory passage intact and move those sections with the details.
+    let intro = text
+        .split_once(DETAIL_MARKER)
+        .map_or(text, |(first, _)| first);
+    if intro.split_whitespace().count() > 100
+        && let Some((i, _)) = intro.match_indices("\n##").find(|(i, _)| *i > 200)
+    {
+        return (text[..i].trim(), text[i..].trim());
+    }
+    if let Some((head, tail)) = text.split_once(DETAIL_MARKER)
+        && !head.trim().is_empty()
+        && !tail.trim().is_empty()
+    {
+        return (head.trim(), tail.trim());
+    }
+    (text.trim(), "")
+}
+
+pub fn export_overview(dir: &Path, text: &str) -> Result<std::path::PathBuf> {
+    use std::io::Write;
+    let (overview, _) = note_parts(text);
+    if overview.is_empty() {
+        return Err(crate::i18n::tr("No summary.", "Brak podsumowania.").into());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(message)?;
+    writeln!(tmp, "{overview}").map_err(message)?;
+    let path = dir.join(format!(
+        "Overview-{}.md",
+        chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
+    ));
+    tmp.persist_noclobber(&path).map_err(|e| message(e.error))?;
+    Ok(path)
+}
+
 pub fn export(dir: &Path) -> Result<Document> {
     let doc = document(dir)?;
     let section = answer_section(&questions(dir)?, i18n::current());
@@ -889,6 +939,40 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overview_and_explicit_replies_keep_their_own_context() {
+        let note = "Decide Friday.\n<!-- minuta:details -->\nEvidence at 09:00.";
+        assert_eq!(note_parts(note), ("Decide Friday.", "Evidence at 09:00."));
+        let dir = tempfile::tempdir().unwrap();
+        let output = export_overview(dir.path(), note).unwrap();
+        let intro = "A result. ".repeat(32);
+        let long = format!(
+            "{intro}\n### Actions\n{}\n{DETAIL_MARKER}\n### Evidence",
+            "More ".repeat(90)
+        );
+        let (compact, details) = note_parts(&long);
+        assert_eq!(compact, intro.trim());
+        assert!(details.contains("### Actions") && details.contains("### Evidence"));
+        assert_eq!(fs::read_to_string(output).unwrap(), "Decide Friday.\n");
+        let q = |s: &str, parent: Option<usize>| {
+            serde_json::from_value::<Question>(serde_json::json!({
+            "at":"now","model":"test","question":s,"answer":"yes","after":false,"image":false,"reply_to":parent
+        })).unwrap()
+        };
+        let history = [q("start", None), q("elsewhere", None), q("follow", Some(0))];
+        let c = question_context(&history, Some(2)).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["question"], "start");
+        assert_eq!(c[1]["question"], "follow");
+        let mut interrupted = Vec::from(history);
+        interrupted[2].answer = None;
+        interrupted.push(q("resume", Some(2)));
+        let c = question_context(&interrupted, Some(3)).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["question"], "start");
+        assert_eq!(c[1]["question"], "resume");
+    }
+
     #[test]
     fn insert_answers_before_a_compact_transcript_in_either_language() {
         for heading in ["## Transcript", "## Transkrypcja"] {

@@ -77,6 +77,9 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         });
     if let Some(i) = target {
         h.entry_id.clone_from(&rows[i].entry_id);
+        if h.kind == super::store::Kind::Action && h.intent.is_empty() {
+            h.intent.clone_from(&rows[i].intent);
+        }
     }
     if h.entry_id.is_empty() {
         let next = topic.fields.entry("next_entry").or_insert(json!(0));

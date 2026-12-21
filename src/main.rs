@@ -654,6 +654,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
     Some(serde_json::json!({
         "costs":report, "muted":c.mute.state,
         "speaker":c.panel.last().map(|row|&row.name),
+        "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),
@@ -838,7 +839,7 @@ async fn assist(
         root: &app.root,
         profile: &request.account,
     };
-    if matches!(request.mode.as_str(), "summary" | "digest" | "final")
+    if request.mode == "summary"
         && let Some(report) = costs::Report::load(&dir)
     {
         let mut measured = serde_json::to_value(report).map_err(|e| e.to_string())?;

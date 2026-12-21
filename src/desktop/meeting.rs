@@ -521,6 +521,7 @@ impl Desktop {
         let turns = self.turns.clone();
         let overlaps = self.overlaps.clone();
         let lang = crate::i18n::current();
+        let local_name = tasks::local_owner(&self.topics).to_owned();
         let selection = self.selection.clone();
         let editable = self.busy.is_none();
         let weak = cx.entity().downgrade();
@@ -554,7 +555,11 @@ impl Desktop {
                         let (speaker, words) = line.split_once(" · ").unwrap_or(("", line));
                         div()
                             .id(("draft", index))
-                            .aria_label(lang.speaker(speaker).to_owned())
+                            .aria_label(if speaker == "Ja" {
+                                local_name.clone()
+                            } else {
+                                lang.speaker(speaker).to_owned()
+                            })
                             .test_support()
                             .flex()
                             .w_full()
@@ -584,7 +589,11 @@ impl Desktop {
                                     .text_color(c.primary)
                                     .max_w(relative(0.35))
                                     .truncate()
-                                    .child(lang.speaker(speaker).to_owned()),
+                                    .child(if speaker == "Ja" {
+                                        local_name.clone()
+                                    } else {
+                                        lang.speaker(speaker).to_owned()
+                                    }),
                             )
                             .child(
                                 div()
@@ -638,7 +647,11 @@ impl Desktop {
                 ));
             }
             if !speaker.is_empty() {
-                let name = lang.speaker(speaker).to_owned();
+                let name = if speaker == "Ja" {
+                    local_name.clone()
+                } else {
+                    lang.speaker(speaker).to_owned()
+                };
                 let person = div()
                     .text_color(if live::local(speaker) {
                         c.primary
@@ -1139,6 +1152,7 @@ impl Desktop {
 
     fn has_details(&self, cx: &App) -> bool {
         !self.topics.topics.is_empty()
+            || self.action_count() > 0
             || self.topics.memory["spoken_notes"]
                 .as_array()
                 .is_some_and(|n| !n.is_empty())
@@ -1302,13 +1316,60 @@ impl Desktop {
                     if !manual.trim().is_empty() {
                         body = body.child(heading(t("My notes"), c.primary)).child(manual);
                     }
-                    if !self.topics.topics.is_empty() {
+                    if !self.topics.topics.is_empty() || self.action_count() > 0 {
                         body = body.child(self.topic_list(cx));
                     }
                     return d.child(panel.child(body.child(self.chosen()).overflow_y_scrollbar()));
                 }
                 if !self.summary.is_empty() {
-                    body = body.child(TextView::markdown("saved-summary", self.summary.clone()));
+                    let (overview, more) = store::note_parts(&self.summary);
+                    body = body.child(TextView::markdown("saved-summary", overview.to_owned()));
+                    let mut controls = row().gap_2().flex_wrap();
+                    if !more.is_empty() {
+                        controls = controls.child(self.button(
+                            A::FinalDetails,
+                            if self.session.final_details {
+                                tr("▾ Hide details", "▾ Ukryj szczegóły")
+                            } else {
+                                tr("▸ Show details", "▸ Pokaż szczegóły")
+                            },
+                            cx,
+                        ));
+                    }
+                    if self.action_count() > 0 {
+                        controls = controls.child(self.button(
+                            A::ShowTasks,
+                            format!("{} · {}", tr("Actions", "Zadania"), self.action_count()),
+                            cx,
+                        ));
+                    }
+                    body = body.child(
+                        controls
+                            .child(self.button(
+                                A::ExportOverview,
+                                tr("Export overview", "Eksportuj przegląd"),
+                                cx,
+                            ))
+                            .child(self.button(
+                                A::Folder,
+                                tr("Full export · Minuta.md", "Pełny eksport · Minuta.md"),
+                                cx,
+                            )),
+                    );
+                    if self.session.final_details && !more.is_empty() {
+                        body = body.child(TextView::markdown(
+                            "saved-summary-details",
+                            more.replace(store::DETAIL_MARKER, ""),
+                        ));
+                        if let Ok(report) = serde_json::from_value::<crate::costs::Report>(
+                            self.meter["costs"].clone(),
+                        ) {
+                            body = body.child(TextView::markdown(
+                                "saved-costs",
+                                report.markdown(crate::i18n::current()),
+                            ));
+                        }
+                    }
                 }
                 if self.session.finishing || self.streams.contains_key("final") {
                     if !self.output("final").is_empty() {

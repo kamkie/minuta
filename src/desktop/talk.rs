@@ -1,0 +1,427 @@
+//! Explicit voice input and actions on an existing transcript turn.
+use super::actions::{Intent, VoiceAction};
+use super::view::{column, row};
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UseTurn {
+    Ask,
+    Thread,
+    Command,
+    Note,
+    Action,
+}
+
+pub(super) struct Talk {
+    pub holding: bool,
+    ask: bool,
+    feed: live::Feed,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Desktop {
+    pub(super) fn voice_target(&self, cx: &App) -> QuestionDraft {
+        QuestionDraft {
+            text: String::new(),
+            image: None,
+            topic_id: self
+                .session
+                .ask_topic
+                .clone()
+                .or_else(|| self.questions.get(self.reply?)?.topic_id.clone()),
+            ..self.question_state(cx)
+        }
+    }
+    pub(super) fn fresh_voice_question(&self, cx: &App) -> QuestionDraft {
+        QuestionDraft {
+            reply: None,
+            topic_id: None,
+            ..self.voice_target(cx)
+        }
+    }
+    fn thread_target(&self, cx: &App) -> QuestionDraft {
+        let mut target = self.voice_target(cx);
+        if target.reply.is_none() && target.topic_id.is_none() {
+            target.reply = self.questions.iter().rposition(|q| q.answer.is_some());
+            target.topic_id = target
+                .reply
+                .and_then(|i| self.questions[i].topic_id.clone());
+        }
+        target
+    }
+    pub(super) fn spoken_question(
+        &mut self,
+        text: String,
+        mut draft: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        draft.text = text;
+        if self.recording {
+            if !self.ui.visible(Page::Ask) {
+                self.select_panel(Page::Ask, w, cx);
+            }
+        } else {
+            self.session.tab = Tab::Questions;
+        }
+        if !self.can_ask() {
+            return Err(tr(
+                "Finish the current question first.",
+                "Najpierw dokończ bieżące pytanie.",
+            )
+            .into());
+        }
+        self.request_with("ask", Some(draft), false, w, cx)
+    }
+    pub(super) fn talk_button(&self, ask: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let active = self
+            .session
+            .talk
+            .as_ref()
+            .is_some_and(|t| t.holding && t.ask == ask);
+        let ready = self.session.talk.is_none() && !self.session.voice_pending && self.can_ask();
+        let label = if active {
+            tr("Listening…", "Słucham…")
+        } else if ask {
+            if self.thread_target(cx).reply.is_some() {
+                tr("Hold to reply", "Przytrzymaj, by odpowiedzieć")
+            } else {
+                tr("Hold to ask", "Przytrzymaj, by zapytać")
+            }
+        } else {
+            tr("Hold to talk", "Przytrzymaj i mów")
+        };
+        let c = cx.theme().colors;
+        row()
+            .id(if ask { "hold-ask" } else { "hold-talk" })
+            .test_support()
+            .role(Role::Button)
+            .aria_label(label)
+            .rounded_md()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(if active {
+                c.success.opacity(0.25)
+            } else {
+                c.primary.opacity(0.14)
+            })
+            .text_color(if active { c.success } else { c.primary })
+            .text_xs()
+            .child(view::icon(Glyph::Mic, 14., cx))
+            .child(label)
+            .when(!ready && !active, |d| d.opacity(0.55))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, cx| {
+                    if v.session
+                        .talk
+                        .as_ref()
+                        .is_some_and(|t| t.holding && t.ask == ask)
+                    {
+                        v.end_talk(false, cx);
+                    }
+                }),
+            )
+            .when(ready, |d| {
+                d.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, w, cx| {
+                        if let Err(e) = v.start_talk(ask, w, cx) {
+                            v.message = e;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+    }
+    pub(super) fn talk_status(&self, talk: &Talk, cx: &App) -> Div {
+        let f = talk.feed.lock().unwrap();
+        let words = f
+            .lines
+            .values()
+            .cloned()
+            .chain(
+                f.preview()
+                    .lines()
+                    .map(|l| actions::split_line(l).2.to_owned()),
+            )
+            .collect::<Vec<_>>()
+            .join(" ");
+        let state = if talk.holding {
+            tr(
+                "Release to send · Esc cancels",
+                "Puść, by wysłać · Esc anuluje",
+            )
+        } else {
+            tr(
+                "Processing voice… · Esc cancels",
+                "Przetwarzanie głosu… · Esc anuluje",
+            )
+        };
+        row()
+            .gap_2()
+            .p_2()
+            .bg(cx.theme().colors.primary.opacity(0.12))
+            .child(self.small(state))
+            .child(div().min_w_0().flex_1().truncate().child(words))
+            .child(self.small(tr("Teams mic unchanged", "Mikrofon Teams bez zmian")))
+    }
+    fn start_talk(&mut self, ask: bool, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.session.talk.is_some()
+            || !self.recording
+            || self.paused
+            || !self.prefs.analysis
+            || self.session.voice_pending
+            || !self.can_ask()
+        {
+            return Ok(());
+        }
+        let (audio, settings, meeting) = {
+            let slot = self.backend.recording.lock().unwrap();
+            let s = slot
+                .as_ref()
+                .filter(|s| Some(&s.meeting.id) == self.id.as_ref())
+                .ok_or_else(|| tr("No active meeting.", "Brak aktywnego spotkania.").to_owned())?;
+            let settings = s.settings.borrow().clone();
+            (s.recorder.hold()?, settings, s.feed.clone())
+        };
+        let target = if ask {
+            self.thread_target(cx)
+        } else {
+            self.voice_target(cx)
+        };
+        let feed = live::Feed::default();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.session.talk = Some(Talk {
+            ask,
+            holding: true,
+            feed: feed.clone(),
+            release: Some(tx),
+        });
+        let worker = feed.clone();
+        let generation = self.generation;
+        self.message.clear();
+        self.task(
+            w, cx,
+            move |_| async move {
+                let listen = live::dictate(audio, settings, &worker);
+                tokio::pin!(listen);
+                let result = tokio::select! {
+                    result = &mut listen => {
+                        // Even a failed connection must keep the microphone isolated until release.
+                        let _ = rx.await;
+                        result
+                    },
+                    released = &mut rx => match released {
+                        Err(_) => Ok(String::new()),
+                        Ok(()) => tokio::time::timeout(Duration::from_secs(60),listen)
+                            .await.unwrap_or_else(|_| Err(tr("Voice input timed out.", "Upłynął czas rozpoznawania mowy.").into()))
+                    }
+                };
+                let ms = worker.lock().unwrap().sent_ms[0];
+                meeting.lock().unwrap().sent_ms[0] += ms;
+                Ok(result)
+            },
+            move |v, result, w, cx| {
+                if generation != v.generation || !v.session.talk.as_ref().is_some_and(|t| Arc::ptr_eq(&t.feed,&feed)) {
+                    return;
+                }
+                let sent = v.session.talk.as_ref().is_some_and(|t| !t.holding);
+                v.end_talk(true,cx);
+                let result = result.flatten().and_then(|text| {
+                    if !sent || target.account != v.prefs.account || !v.prefs.analysis || !v.recording || v.paused {
+                        return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
+                    }
+                    if ask {
+                        v.spoken_question(text,target,w,cx)
+                    } else {
+                        v.interpret_turn(text,target,w,cx)
+                    }
+                });
+                if let Err(e) = result { v.message=e; }
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn end_talk(&mut self, cancel: bool, cx: &mut Context<Self>) {
+        let Some(talk) = self.session.talk.as_mut() else {
+            return;
+        };
+        if talk.holding {
+            if let Some(s) = self.backend.recording.lock().unwrap().as_ref() {
+                s.recorder.release();
+            }
+            talk.holding = false;
+            if !cancel && let Some(tx) = talk.release.take() {
+                let _ = tx.send(());
+            }
+        }
+        if cancel {
+            self.session.talk = None;
+        }
+        cx.notify();
+    }
+
+    fn interpret_turn(
+        &mut self,
+        text: String,
+        target: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.session.voice_pending || !self.prefs.analysis {
+            return Err(tr(
+                "Voice commands unavailable.",
+                "Polecenia głosowe są niedostępne.",
+            )
+            .into());
+        }
+        let Some(id) = self.id.clone() else {
+            return Ok(());
+        };
+        let model = self.get("memory_model", cx);
+        let generation = self.generation;
+        let account = target.account.clone();
+        let saved = id.clone();
+        let recording = self.recording;
+        self.session.voice_pending = true;
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+                let key = crate::notes::Account {
+                    root: &b.root,
+                    profile: &account,
+                };
+                let reply = crate::notes::ask(
+                    &key,
+                    &model,
+                    "voice",
+                    "explicit",
+                    "",
+                    &text,
+                    "",
+                    &Default::default(),
+                    |_| {},
+                )
+                .await
+                .map_err(crate::notes::Failure::message)?;
+                crate::update_bill(&b, &b.root.join(&saved), &saved, |report| {
+                    report.record("voice", &model, reply.charge, reply.plan);
+                    Ok(())
+                })?;
+                Intent::parse(&reply.text?)
+            },
+            move |v, result, w, cx| {
+                if v.generation != generation || v.id.as_ref() != Some(&id) {
+                    return;
+                }
+                v.session.voice_pending = false;
+                let intent = match result {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        v.message = error;
+                        return;
+                    }
+                };
+                if !v.prefs.analysis
+                    || v.prefs.account != target.account
+                    || v.session.stopping
+                    || v.recording != recording
+                    || (recording && v.paused)
+                    || v.busy.is_some()
+                {
+                    v.message = tr(
+                        "Meeting state changed. Voice command skipped.",
+                        "Stan spotkania się zmienił. Pominięto polecenie głosowe.",
+                    )
+                    .into();
+                    return;
+                }
+                let result = if intent.action == VoiceAction::Ask {
+                    v.spoken_question(intent.text, target, w, cx)
+                } else {
+                    v.execute_voice(intent, w, cx)
+                };
+                if let Err(e) = result {
+                    v.message = e;
+                }
+            },
+        );
+        Ok(())
+    }
+    pub(super) fn dismiss_cues(&mut self, cx: &App) -> Result<()> {
+        for i in 0..self.hints.len() {
+            if !self.hints[i].hidden && !self.hints[i].pinned {
+                self.change_hint(i, false, cx)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn turn_actions(&self, cx: &Context<Self>) -> Div {
+        let mut menu = column().gap_1();
+        if self.speaker_target.is_none() {
+            return menu;
+        }
+        for (op, label) in [
+            (UseTurn::Ask, tr("Ask Minuta", "Zapytaj Minutę")),
+            (
+                UseTurn::Thread,
+                tr("Ask in current thread", "Zapytaj w bieżącym wątku"),
+            ),
+            (UseTurn::Note, tr("Add as note", "Dodaj jako notatkę")),
+            (UseTurn::Action, tr("Create action item", "Utwórz zadanie")),
+            (UseTurn::Command, tr("Run as command", "Wykonaj polecenie")),
+        ] {
+            if op == UseTurn::Thread
+                && self.thread_target(cx).reply.is_none()
+                && self.session.ask_topic.is_none()
+            {
+                continue;
+            }
+            if matches!(op, UseTurn::Ask | UseTurn::Thread | UseTurn::Command)
+                && !self.prefs.analysis
+            {
+                continue;
+            }
+            menu = menu.child(self.button(A::UseTurn(op), label, cx));
+        }
+        menu
+    }
+    pub(super) fn use_turn(
+        &mut self,
+        op: UseTurn,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some((i, line)) = self.speaker_target.clone() else {
+            return Ok(());
+        };
+        let text = actions::split_line(&line).2.to_owned();
+        if self.lines.get(i) != Some(&line) {
+            return Err(tr(
+                "Select the updated turn.",
+                "Wybierz zaktualizowaną wypowiedź.",
+            )
+            .into());
+        }
+        self.close_modal(w, cx);
+        match op {
+            UseTurn::Ask => self.spoken_question(text, self.fresh_voice_question(cx), w, cx),
+            UseTurn::Thread => self.spoken_question(text, self.thread_target(cx), w, cx),
+            UseTurn::Note => self.execute_voice(
+                Intent {
+                    action: VoiceAction::Note,
+                    text,
+                },
+                w,
+                cx,
+            ),
+            UseTurn::Action => self.add_task(text, self.turns.get(i).map(|t| t.turn_id), cx),
+            UseTurn::Command => self.interpret_turn(text, self.voice_target(cx), w, cx),
+        }
+    }
+}

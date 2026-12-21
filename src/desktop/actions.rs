@@ -48,6 +48,11 @@ pub(super) enum UiAction {
     Edit(usize),
     Speaker,
     MicLabel(&'static str),
+    UseTurn(talk::UseTurn),
+    ToggleTask(String),
+    FinalDetails,
+    ShowTasks,
+    ExportOverview,
     Channel,
     Row(usize),
     Text,
@@ -229,6 +234,8 @@ pub(super) enum VoiceAction {
     Hint,
     Note,
     AddTopic,
+    AddAction,
+    DismissHints,
     Ignore,
 }
 #[derive(Deserialize)]
@@ -241,7 +248,9 @@ impl Intent {
     pub(super) fn parse(reply: &str) -> Result<Self> {
         let mut intent: Self = serde_json::from_str(reply).map_err(|e| e.to_string())?;
         intent.text = intent.text.trim().to_owned();
-        if intent.text.is_empty() && intent.action != VoiceAction::Hint {
+        if intent.text.is_empty()
+            && !matches!(intent.action, VoiceAction::Hint | VoiceAction::DismissHints)
+        {
             intent.action = VoiceAction::Ignore;
         }
         Ok(intent)
@@ -250,7 +259,8 @@ impl Intent {
 
 impl Desktop {
     fn route_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prefs.voice_commands
+        if self.session.talk.is_some()
+            || !self.prefs.voice_commands
             || self.session.voice_scanned == self.meter["revision"].as_u64()
             || self.session.voice_pending
             || self.paused
@@ -345,15 +355,10 @@ impl Desktop {
     ) -> Result<()> {
         match intent.action {
             VoiceAction::Ask => {
-                let draft = QuestionDraft {
-                    text: intent.text,
-                    image: None,
-                    reply: None,
-                    topic_id: None,
-                    ..self.question_state(cx)
-                };
-                self.request_with("ask", Some(draft), false, w, cx)
+                self.spoken_question(intent.text, self.fresh_voice_question(cx), w, cx)
             }
+            VoiceAction::AddAction => self.add_task(intent.text, None, cx),
+            VoiceAction::DismissHints => self.dismiss_cues(cx),
             VoiceAction::Hint => self.command(A::Hint, w, cx),
             VoiceAction::Note => {
                 let mut note = self.get("manual", cx);
@@ -361,11 +366,23 @@ impl Desktop {
                     note.push('\n');
                 }
                 note.push_str(&intent.text);
+                if !self.recording
+                    && let Some(id) = &self.id
+                {
+                    let dir = store::folder(&self.backend.root, id)?;
+                    let _guard = self.backend.billing.lock().unwrap();
+                    let mut meeting = store::read(&dir)?;
+                    meeting.manual = note.clone();
+                    store::save(&dir, &meeting)?;
+                }
                 self.set("manual", note, w, cx);
+                self.ui.notice = Some(tr("Note added", "Dodano notatkę"));
                 Ok(())
             }
             VoiceAction::AddTopic => self.track_topic(intent.text, w, cx),
-            VoiceAction::Ignore => Ok(()),
+            VoiceAction::Ignore => {
+                Err(tr("No command recognized.", "Nie rozpoznano polecenia.").into())
+            }
         }
     }
 
@@ -916,6 +933,16 @@ impl Desktop {
         let manual = self.get("manual", cx);
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        self.end_talk(true, cx);
+        for h in &mut self.hints {
+            if !h.hidden && !h.pinned {
+                h.hidden = true;
+                opportunities::change(&mut self.topics, h, Stage::Unaddressed);
+            }
+        }
+        if let Err(e) = self.save_topics(cx) {
+            self.message = e;
+        }
         self.ui.work_started = Some(Instant::now());
         self.ui.work_seconds = 0;
         self.ui.remove(Page::Ask);
@@ -1080,6 +1107,16 @@ impl Desktop {
                         if v.meter["preview"] != data["preview"] {
                             let last = v.lines.len();
                             v.list.remeasure_items(last..last + 1);
+                        }
+                        if let Some(name) = data["self_name"].as_str() {
+                            if !v.topics.memory.is_object() {
+                                v.topics.memory = json!({});
+                            }
+                            v.topics.memory["self_name"] = json!(name);
+                        } else if v.prefs.teams
+                            && let Some(memory) = v.topics.memory.as_object_mut()
+                        {
+                            memory.remove("self_name");
                         }
                         v.meter = data;
                         v.route_voice(w, cx);
@@ -1470,6 +1507,7 @@ impl Desktop {
                 self.start(w, cx)?;
             }
             A::Pause if self.recording && self.busy.is_none() => {
+                self.end_talk(true, cx);
                 self.paused = !self.paused;
                 crate::pause(&self.backend, self.paused);
                 self.log(if self.paused { "pause" } else { "continue" });
@@ -1536,6 +1574,22 @@ impl Desktop {
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
                 self.open_modal(Page::Speaker, w, cx);
+            }
+            A::UseTurn(op) => self.use_turn(op, w, cx)?,
+            A::ToggleTask(id) => self.toggle_task(&id, cx)?,
+            A::FinalDetails => self.session.final_details = !self.session.final_details,
+            A::ShowTasks => {
+                self.session.tab = Tab::Details;
+                self.session.topic_filter = 3;
+            }
+            A::ExportOverview if idle => {
+                let dir = store::folder(&self.backend.root, &id)?;
+                let path = store::export_overview(&dir, &self.summary)?;
+                self.message = format!(
+                    "{} · {}",
+                    tr("Overview saved", "Zapisano przegląd"),
+                    path.display()
+                );
             }
             A::MicLabel(label) if self.busy.is_none() => {
                 self.set("speaker", label, w, cx);
@@ -1860,7 +1914,7 @@ impl Desktop {
         self.editing = None;
         Ok(())
     }
-    fn change_hint(&mut self, index: usize, pin: bool, cx: &App) -> Result<()> {
+    pub(super) fn change_hint(&mut self, index: usize, pin: bool, cx: &App) -> Result<()> {
         if !pin {
             self.session.undone = Some(A::Hide(index));
         }

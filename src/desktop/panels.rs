@@ -157,7 +157,9 @@ impl Desktop {
                 for label in ["Ja", live::MUTED, live::COMMAND] {
                     panel = panel.child(self.button(A::MicLabel(label), lang.speaker(label), cx));
                 }
-                panel.child(self.button(A::Close, t("Cancel"), cx))
+                panel
+                    .child(self.turn_actions(cx))
+                    .child(self.button(A::Close, t("Cancel"), cx))
             }
             Page::Speaker => d
                 .child(
@@ -167,6 +169,7 @@ impl Desktop {
                         .unwrap_or_default(),
                 )
                 .child(self.field("speaker", t("Speaker")))
+                .child(self.turn_actions(cx))
                 .child(
                     row()
                         .justify_end()
