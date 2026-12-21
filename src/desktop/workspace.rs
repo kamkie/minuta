@@ -713,7 +713,8 @@ impl Desktop {
                         };
                         question.text.clone_from(&q.question);
                         question.reply = q.reply_to;
-                        question.topic_id.clone_from(&q.topic_id);
+                        // An unanswered follow-up inherits its parent's topic until the answer arrives.
+                        question.topic_id = q.topic_id.clone().filter(|_| q.reply_to.is_none());
                         question.request_id.clone_from(&q.request_id);
                         if !q.image {
                             question.image = None;
