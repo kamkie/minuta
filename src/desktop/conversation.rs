@@ -177,8 +177,13 @@ fn update_question(
             .iter()
             .enumerate()
             .filter(|(_, q)| q.pending());
-        let (index, _) = pending.next()?;
-        pending.next().is_none().then_some(index)
+        let (index, question) = pending.next()?;
+        let earlier = !question.sources.is_empty()
+            && question
+                .sources
+                .iter()
+                .all(|s| s["index"].as_u64().is_some_and(|i| i < end as u64));
+        (earlier && pending.next().is_none()).then_some(index)
     });
     if existing.is_none() && sources.is_empty() {
         // Older topic-only changes still have no question identity.
@@ -825,6 +830,27 @@ mod tests {
             assert!(!open(&board.topics[0]));
             assert_eq!(board.topics[0].fields["evidence"]["turn_id"], 6);
             assert_eq!(board.topics[0].related.len(), 1);
+        }
+    }
+
+    #[test]
+    fn earlier_or_same_turn_fact_survives_without_answering_a_new_question() {
+        let turns = [
+            json!({"turn_id":9,"index":0,"speaker":"Ada","text":"Budget approved."}),
+            json!({"turn_id":10,"index":1,"speaker":"Ja","text":"Budget approved. Who signs?"}),
+        ];
+        for id in [9, 10] {
+            let mut board = MeetingTopics::default();
+            let changes = json!({"phase":"discussion","changes":[
+                {"title":"Budget","turn_id":10,"kind":"question","quote":"Who signs?","text":"Who signs?"},
+                {"title":"Budget","turn_id":id,"state":"answered","known":"Approved","quote":"Budget approved."}
+            ]});
+            merge(&mut board, &[], &turns, 0..2, &changes, Some("")).unwrap();
+            let topic = &board.topics[0];
+            assert!(open(topic));
+            assert!(topic.questions[0].pending());
+            assert_eq!(topic.fields["known"], "Approved");
+            assert_eq!(topic.fields["evidence"]["turn_id"], id);
         }
     }
 
