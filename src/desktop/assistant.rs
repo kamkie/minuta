@@ -134,6 +134,10 @@ pub(super) struct BoardUpdate {
     hint_skip: Option<&'static str>,
 }
 
+fn analysis_body(raw: &str) -> Option<Value> {
+    serde_json::from_str(raw.get(raw.find('{')?..=raw.rfind('}')?)?).ok()
+}
+
 pub(super) fn merge_memory(
     topics: &mut store::MeetingTopics,
     transcript: &str,
@@ -146,11 +150,7 @@ pub(super) fn merge_memory(
         "Invalid conversation analysis.",
         "Nieprawidłowa analiza rozmowy.",
     );
-    let data: Value = serde_json::from_str(
-        raw.get(raw.find('{').ok_or(bad)?..=raw.rfind('}').ok_or(bad)?)
-            .ok_or(bad)?,
-    )
-    .map_err(|_| bad)?;
+    let data = analysis_body(raw).ok_or(bad)?;
     conversation::merge(
         topics,
         context.before,
@@ -1760,7 +1760,7 @@ impl Desktop {
             if let Some(mut run) = run {
                 run.discard(&mut self.hints);
                 if let Ok(reply) = &r
-                    && let Ok(body) = serde_json::from_str::<Value>(&reply.text)
+                    && let Some(body) = analysis_body(&reply.text)
                     && let Some(items) = body["hints"].as_array()
                 {
                     run.skipped(items, "stale");
@@ -2965,6 +2965,15 @@ mod tests {
                 assert_eq!(v.topics.topics[0].quote,"Balmatros Towers");
             });
         });
+    }
+
+    #[test]
+    fn fenced_analysis_retains_hint_candidates() {
+        let reply = "```json\n{\"hints\":[{\"text\":\"Ask when\"}]}\n```";
+        assert_eq!(
+            super::analysis_body(reply).unwrap()["hints"][0]["text"],
+            "Ask when"
+        );
     }
 
     #[gpui_kit::test]
