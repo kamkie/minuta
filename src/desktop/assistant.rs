@@ -2318,12 +2318,28 @@ mod tests {
                 assert_eq!(v.topics.goal, "Learn what changed");
                 assert_eq!(v.coaching(&sent(v))["purpose"], "Learn what changed");
                 assert_eq!(v.coaching(&sent(v))["goal_source"], "automatic");
+                for wording in ["Check what changed", "Understand what changed"] {
+                    let paraphrase = json!({
+                        "phase":"discussion", "changes":[], "hints":[],
+                        "role":"Listener", "purpose":"Learn what changed", "suggested_goal":wording
+                    });
+                    v.complete_memory(sent(v), paraphrase.to_string(), None, cx);
+                    assert!(v.goal_suggestion().is_none());
+                }
                 v.complete_memory(
                     sent(v),
                     update("Incident lead", "Coordinate recovery"),
                     None,
                     cx,
                 );
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.topics.goal, "Learn what changed");
+                assert_eq!(v.coaching(&sent(v))["role"], "Incident lead");
+                v.meter["ms"] = json!(v.ms() + 60_000);
+                v.ui.notes.goal_open = true;
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.topics.goal, "Learn what changed");
+                v.ui.notes.goal_open = false;
                 v.adopt_goal(w, cx).unwrap();
                 let extra = v.extra(&sent(v), vec![], None, json!({"live_hints":false}));
                 assert_eq!(extra.guidance["coaching"]["role"], "Incident lead");

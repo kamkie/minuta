@@ -342,19 +342,26 @@ pub(super) fn merge(
     merge_notes(&mut state.memory, available, data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
+    let mut perspective_changed = false;
+    for (key, limit) in [("focus", 600), ("role", 160), ("purpose", 400)] {
+        let text = field(data, key, limit);
+        if !text.is_empty() {
+            perspective_changed |= key != "focus" && memory[key] != text;
+            memory[key] = json!(text);
+        }
+    }
+    let automatic = !state.goal.is_empty() && memory["auto_goal"] == state.goal;
+    if automatic && perspective_changed {
+        // A queued revision belongs to the previous role and purpose.
+        memory["suggested_goal"] = Value::Null;
+    }
     let suggestion = field(data, "suggested_goal", 600);
-    if (state.goal.trim().is_empty() || memory["auto_goal"].as_str() == Some(&state.goal))
+    if (state.goal.trim().is_empty() || automatic && perspective_changed)
         && !suggestion.is_empty()
         && suggestion != state.goal
         && !goal_dismissed(memory, &suggestion)
     {
         memory["suggested_goal"] = json!(suggestion);
-    }
-    for (key, limit) in [("focus", 600), ("role", 160), ("purpose", 400)] {
-        let text = field(data, key, limit);
-        if !text.is_empty() {
-            memory[key] = json!(text);
-        }
     }
     if phase == "listening"
         && state.goal.trim().is_empty()

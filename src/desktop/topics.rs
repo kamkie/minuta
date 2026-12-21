@@ -109,6 +109,7 @@ impl Desktop {
         let old = self.get("goal", cx);
         if self.ui.goal
             || self.ui.preview_goal.is_some()
+            || self.ui.notes.goal_open
             || (!old.trim().is_empty() && self.topics.memory["auto_goal"] != old)
             || self.topics.memory["goal_cleared"] == true
         {
@@ -117,6 +118,15 @@ impl Desktop {
         let Some(value) = self.goal_suggestion().map(str::to_owned) else {
             return Ok(());
         };
+        // Keep the header stable while each new batch can still steer hints.
+        if !old.trim().is_empty()
+            && self
+                .session
+                .last_auto_goal_ms
+                .is_some_and(|at| self.ms().saturating_sub(at) < 60_000)
+        {
+            return Ok(());
+        }
         let mut next = self.topics.clone();
         next.memory["auto_goal"] = json!(value);
         self.set("goal", &value, w, cx);
@@ -124,6 +134,7 @@ impl Desktop {
             self.set("goal", old, w, cx);
             return Err(e);
         }
+        self.session.last_auto_goal_ms = Some(self.ms());
         for (_, run) in &mut self.session.held_hints {
             run.goal.clone_from(&value);
         }

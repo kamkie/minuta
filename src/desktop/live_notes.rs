@@ -15,7 +15,7 @@ pub(super) enum NotesSection {
 pub(super) struct NotesView {
     personal_closed: bool,
     topics_closed: bool,
-    goal_open: bool,
+    pub(super) goal_open: bool,
     scroll: ScrollHandle,
     editor: ScrollAnchor,
     pub selected: ScrollAnchor,
