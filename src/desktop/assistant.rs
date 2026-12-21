@@ -1090,7 +1090,7 @@ impl Desktop {
             topic
                 .related
                 .retain(|fact| fact.kind != store::Kind::Question || topic.questions.is_empty());
-            let limit = if mode == "memory" { 4 } else { 8 };
+            let limit = 8;
             if topic.related.len() > limit {
                 topic.related.drain(..topic.related.len() - limit);
             }
