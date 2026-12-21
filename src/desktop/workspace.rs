@@ -96,6 +96,7 @@ pub(super) struct MeetingSession {
     pub document_revision: u64,
     pub elapsed: BTreeMap<&'static str, u64>,
     pub socket: crate::notes::Session,
+    pub gemini_cache: crate::notes::GeminiCache,
     pub socket_account: String,
     pub observed_note: Option<String>,
     pub note_due: Option<u64>,
