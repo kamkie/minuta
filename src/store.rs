@@ -336,8 +336,8 @@ fn manual_section(value: &str, lang: Language) -> String {
 }
 
 // Patch just the user-owned block. Leave unrelated edits and the export language intact.
-fn patch_manual(mut md: String, old: &str, new: &str) -> Option<String> {
-    let lang = export_language(&md).unwrap_or_else(i18n::current);
+fn patch_manual(mut md:String,m:&Meeting,old:&str,new:&str)->Option<String>{
+    let lang=export_language(&md).unwrap_or_else(i18n::current);
     let eol = if md.contains("\r\n") { "\r\n" } else { "\n" };
     let block = |s: &str| {
         manual_section(s, lang)
@@ -350,12 +350,14 @@ fn patch_manual(mut md: String, old: &str, new: &str) -> Option<String> {
         return Some(md);
     }
     let sep = format!("{eol}{eol}");
-    let header = md.strip_prefix("# ")?;
-    let (_, rest) = header.split_once(&sep)?;
-    let (_, mut rest) = rest.split_once(&sep)?;
-    if rest.starts_with("## Estimated API cost") || rest.starts_with("## Szacowany koszt API") {
-        let (_, cost) = rest.split_once(&sep)?;
-        rest = cost.split_once(&sep)?.1;
+    let header=export_header(m,lang).ok()?.replace('\n',eol);
+    let mut rest=md.strip_prefix(&header)?;
+    let cost_title=lang.text("## Estimated API cost","## Szacowany koszt API");
+    if rest.starts_with(cost_title){
+        let cost=rest.strip_prefix(cost_title)?.strip_prefix(&sep)?;
+        let (items,body)=cost.split_once(&sep)?;
+        if items.is_empty() || !items.lines().all(|l|l.starts_with("- ")) {return None}
+        rest=body;
     }
     if before.is_empty() && (rest.starts_with("## My notes") || rest.starts_with("## Moje notatki"))
     {
@@ -385,7 +387,7 @@ pub fn save_manual(dir: &Path, expected: &str, value: &str) -> Result<bool> {
     let old = std::mem::replace(&mut meeting.manual, value.to_owned());
     save(dir, &meeting)?;
     let written = if let Some(md) = existing {
-        let Some(updated) = patch_manual(md, &old, value) else {
+        let Some(updated) = patch_manual(md, &meeting,&old, value) else {
             return Ok(false);
         };
         replace(&path, updated)
@@ -915,18 +917,21 @@ pub fn set_note_selection(dir: &Path, index: usize, part: NotePart, selected: bo
     Ok(())
 }
 
-fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
-    let lang = i18n::current();
-    let m = read(dir)?;
+fn export_header(m:&Meeting,lang:Language)->Result<String>{
     let date = chrono::NaiveDateTime::parse_from_str(&m.id, "%Y%m%d%H%M%S%3f")
         .map_err(|e| e.to_string())?;
-    let mut text = format!(
+    Ok(format!(
         "# {}\n\n{} · {} min {} s\n\n",
         m.title,
         date.format(lang.text("%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M")),
         m.duration / 60000,
         m.duration / 1000 % 60
-    );
+    ))
+}
+fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
+    let lang=i18n::current();
+    let m=read(dir)?;
+    let mut text=export_header(&m,lang)?;
     if let Some(report) = &doc.costs {
         text.push_str(&report.markdown(lang));
     }
@@ -1055,13 +1060,17 @@ mod tests {
     use super::*;
     #[test]
     fn manual_export_round_trip_preserves_external_edits_and_line_endings() {
-        let header = "# Session\r\n\r\n01.01.2026 · 1 min 0 s\r\n\r\n## Szacowany koszt API\r\n\r\n- 0.02 USD\r\n\r\n";
-        let original = format!("{header}## TL;DR\r\n\r\nEdited outside Minuta.\r\n");
-        let first = patch_manual(original.clone(), "", "Plan\nReview").unwrap();
+        let meeting=Meeting{id:"20260101000000000".into(),title:"Session".into(),duration:60000,language:"pl".into(),context:String::new(),manual:String::new()};
+        let header="# Session\r\n\r\n01.01.2026 00:00 · 1 min 0 s\r\n\r\n## Szacowany koszt API\r\n\r\n- 0.02 USD\r\n\r\n";
+        let original=format!("{header}## TL;DR\r\n\r\nEdited outside Minuta.\r\n");
+        let patch=|text,old:&str,new:&str|patch_manual(text,&meeting,old,new);
+        assert!(patch(original.replace("# Session","# Session\r\n\r\nExternal paragraph"),"","Note").is_none());
+        assert!(patch(original.replace("- 0.02 USD","External edit"),"","Note").is_none());
+        let first=patch(original.clone(),"","Plan\nReview").unwrap();
         assert!(first.contains("## Moje notatki\r\n\r\nPlan\r\nReview"));
-        assert!(patch_manual(first.clone(), "Other", "Replacement").is_none());
-        let next = patch_manual(first, "Plan\nReview", "Decision").unwrap();
-        assert_eq!(patch_manual(next, "Decision", "").unwrap(), original);
+        assert!(patch(first.clone(),"Other","Replacement").is_none());
+        let next=patch(first,"Plan\nReview","Decision").unwrap();
+        assert_eq!(patch(next,"Decision","").unwrap(),original);
     }
     #[test]
     fn short_takeaway_and_practical_note_stay_together_in_the_note_export() {
