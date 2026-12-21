@@ -2313,6 +2313,9 @@ mod tests {
             )
             .unwrap();
             hints += update.hints.len();
+            if i == 0 && model.starts_with("gemini-") {
+                assert!(!state.topics.is_empty(), "First topic was rejected: {raw}");
+            }
         }
         println!(
             "{model} topics={} hints={} cached={cached}",

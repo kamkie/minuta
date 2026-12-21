@@ -379,7 +379,13 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions.push_str(
             "\nBoard JSON Schema. An update index identifies an existing cue being reworded. ",
         );
-        instructions.push_str(&memory_schema().to_string());
+        let mut schema = memory_schema();
+        if provider(model) == "gemini" {
+            schema["properties"]["changes"]["items"]["properties"]["id"]["description"] = json!(
+                "Existing topic ID copied from input topics. For a new topic, supply title instead. Minuta assigns its ID."
+            );
+        }
+        instructions.push_str(&schema.to_string());
         if extra.skip_highlights {
             instructions.push_str(
                 "\nTrack questions and their answers only. Omit independent facts (text).",
@@ -388,6 +394,10 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         if !prompt.trim().is_empty() {
             instructions.push_str("\nTopic and live note preferences (keep JSON): ");
             instructions.push_str(prompt);
+        }
+        if provider(model) == "gemini" {
+            instructions.push_str(r#"
+When topics is empty, every topic is new. Group its changes by repeating the same title. Minuta assigns the ID after accepting the changes. For example, for “The train leaves at noon. Which platform?” on turn 7, return changes like [{"title":"Train departure","kind":"observation","turn_id":7,"quote":"The train leaves at noon.","text":"Departure at noon"},{"title":"Train departure","kind":"question","turn_id":7,"quote":"Which platform?","question_text":"Which platform?","question_turn_ids":[7],"intent":"departure-platform","state":"open"}]. Use that title as the hint subject. For updates, copy id from the matching input topic."#);
         }
     }
     if matches!(mode, "summary" | "digest" | "final") {
