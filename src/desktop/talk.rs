@@ -301,23 +301,34 @@ impl Desktop {
                     return;
                 }
                 v.session.voice_pending = false;
+                let intent = match result {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        v.message = error;
+                        return;
+                    }
+                };
                 if !v.prefs.analysis
                     || v.prefs.account != target.account
                     || v.session.stopping
                     || v.recording != recording
+                    || (recording && v.paused)
                     || v.busy.is_some()
                 {
+                    v.message = tr(
+                        "Meeting state changed. Voice command skipped.",
+                        "Stan spotkania się zmienił. Pominięto polecenie głosowe.",
+                    )
+                    .into();
                     return;
                 }
-                if let Ok(intent) = result {
-                    let r = if intent.action == VoiceAction::Ask {
-                        v.spoken_question(intent.text, target, w, cx)
-                    } else {
-                        v.execute_voice(intent, w, cx)
-                    };
-                    if let Err(e) = r {
-                        v.message = e
-                    }
+                let result = if intent.action == VoiceAction::Ask {
+                    v.spoken_question(intent.text, target, w, cx)
+                } else {
+                    v.execute_voice(intent, w, cx)
+                };
+                if let Err(e) = result {
+                    v.message = e;
                 }
             },
         );
