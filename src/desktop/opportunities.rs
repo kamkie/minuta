@@ -221,11 +221,13 @@ mod tests {
             (Stage::Addressed, "tested_unknown", true),
             (Stage::Pending, "", false),
         ] {
-            let mut board = store::MeetingTopics::default();
-            board.memory = json!({"history":[
-                {"state":"revised","experiment":"reload","intent":"earlier"},
-                {"state":stage,"experiment":"reload","intent":"retry","resolution":{"outcome":outcome}}
-            ]});
+            let mut board = store::MeetingTopics {
+                memory: json!({"history":[
+                    {"state":"revised","experiment":"reload","intent":"earlier"},
+                    {"state":stage,"experiment":"reload","intent":"retry","resolution":{"outcome":outcome}}
+                ]}),
+                ..Default::default()
+            };
             super::propose(
                 &mut board,
                 "a",
