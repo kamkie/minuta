@@ -8,6 +8,20 @@ pub(super) fn meter_width(peak: f32, previous: f32) -> f32 {
     level.max(previous - 0.1).clamp(0., 1.)
 }
 
+fn caption_ms(row: &store::TranscriptTurn, line: &str) -> Option<u64> {
+    if let Some(span) = row.span {
+        return Some(span.start);
+    }
+    // Legacy captions store elapsed minutes, including minutes past the hour.
+    let stamp = actions::split_line(line).0;
+    stamp
+        .split(':')
+        .try_fold(0u64, |acc, part| {
+            acc.checked_mul(60)?.checked_add(part.parse().ok()?)
+        })?
+        .checked_mul(1000)
+}
+
 // Turns arrive in start-time order, including late ASR completions. Give
 // interleaved turns a shared scale without changing the order or splitting text.
 pub(super) fn overlaps(rows: &[store::TranscriptTurn]) -> Vec<Option<(u64, u64)>> {
@@ -541,7 +555,8 @@ impl Desktop {
         for (index, entry) in self.session.voice_entries.iter().enumerate() {
             let slot = turns
                 .iter()
-                .position(|row| row.span.is_some_and(|s| s.start > entry.ms))
+                .zip(lines.iter())
+                .position(|(row, line)| caption_ms(row, line).is_some_and(|start| start > entry.ms))
                 .unwrap_or(lines.len());
             private
                 .entry(slot)
@@ -1510,5 +1525,16 @@ impl Desktop {
                 d.child(panel.child(body.overflow_y_scrollbar()))
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{caption_ms, store};
+    #[test]
+    fn legacy_voice_positions_use_meeting_elapsed_time() {
+        let row = store::TranscriptTurn::new(1, "Later");
+        assert_eq!(caption_ms(&row, "[63:10] Ada · Later"), Some(3790000));
+        assert_eq!(caption_ms(&row, "[01:03:10] Ada · Later"), Some(3790000));
+        assert_eq!(caption_ms(&row, "No timestamp"), None);
     }
 }
