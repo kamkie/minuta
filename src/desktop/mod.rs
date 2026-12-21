@@ -600,7 +600,21 @@ impl Desktop {
         ] {
             cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
         }
-        for name in ["manual", "goal_suggestion", "question"] {
+        cx.subscribe(
+            &v.areas["manual"],
+            |v, _, event: &gpui_kit::component::input::InputEvent, cx| {
+                if matches!(event, gpui_kit::component::input::InputEvent::Change)
+                    && !v.recording
+                    && v.session.tab == Tab::Personal
+                    && v.session.saved_manual.is_some()
+                {
+                    v.session.manual_due = Some(Instant::now() + Duration::from_millis(650));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        for name in ["manual", "goal_suggestion", "question", "edit"] {
             cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
         }
         v.refresh(window, cx);
@@ -719,13 +733,17 @@ impl Desktop {
             cx.notify();
             return false;
         }
-        if let Err(e) = self.persist(cx).and_then(|_| {
-            if self.id.is_some() && self.topic_error.is_none() {
-                self.save_topics(cx)
-            } else {
-                Ok(())
-            }
-        }) {
+        if let Err(e) = self
+            .save_personal(cx)
+            .and_then(|_| self.persist(cx))
+            .and_then(|_| {
+                if self.id.is_some() && self.topic_error.is_none() {
+                    self.save_topics(cx)
+                } else {
+                    Ok(())
+                }
+            })
+        {
             self.message = e;
             cx.notify();
             return false;

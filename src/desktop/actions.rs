@@ -60,6 +60,8 @@ pub(super) enum UiAction {
     ToggleTask(String),
     ShowTasks,
     ExportOverview,
+    SavePersonal,
+    RevertPersonal,
     Channel,
     Row(usize),
     Text,
@@ -388,16 +390,8 @@ impl Desktop {
                     note.push('\n');
                 }
                 note.push_str(&intent.text);
-                if !self.recording
-                    && let Some(id) = &self.id
-                {
-                    let dir = store::folder(&self.backend.root, id)?;
-                    let _guard = self.backend.billing.lock().unwrap();
-                    let mut meeting = store::read(&dir)?;
-                    meeting.manual = note.clone();
-                    store::save(&dir, &meeting)?;
-                }
                 self.set("manual", note, w, cx);
+                self.save_personal(cx)?;
                 self.ui.confirm(tr("Note added", "Dodano notatkę"));
                 self.session.recent_status = Some((self.ms(), tr("Note added", "Dodano notatkę")));
                 Ok(())
@@ -804,6 +798,7 @@ impl Desktop {
                     v.set("title", m.title, w, cx);
                     v.set("context", m.context, w, cx);
                     v.set("manual", m.manual.clone(), w, cx);
+                    v.session.saved_manual = Some(m.manual.clone());
                     v.set("goal", saved.topics.goal.clone(), w, cx);
                     v.topic_error = saved.topics_error;
                     v.session.questions_error = saved.questions_error.clone();
@@ -821,7 +816,7 @@ impl Desktop {
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     board::import_notes(&mut v.topics, &v.turns, &v.transcript, &m.manual);
                     v.select_saved_notes(cx);
-                    v.list.set_follow_mode(FollowMode::Normal);
+                    v.saved_transcript();
                     if !v.lines.is_empty() {
                         v.list.scroll_to_reveal_item(0);
                     }
@@ -966,6 +961,7 @@ impl Desktop {
             return;
         }
         let manual = self.get("manual", cx);
+        self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
         self.end_talk(true, cx);
@@ -998,6 +994,7 @@ impl Desktop {
                 v.busy = None;
                 v.sidebar = v.ui.saved_sidebar;
                 v.session.tab = Tab::Brief;
+                v.saved_transcript();
                 v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
@@ -1084,6 +1081,12 @@ impl Desktop {
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
         self.expire_notice(now, cx);
+        if self.session.manual_due.is_some_and(|at| now >= at) && self.busy.is_none() {
+            if let Err(e) = self.save_personal(cx) {
+                self.message = e;
+            }
+            cx.notify();
+        }
         self.update_activity(now, cx);
         for (&mode, stream) in &mut self.streams {
             if stream.drain(mode) {
@@ -1285,6 +1288,25 @@ impl Desktop {
             let config = self.config(cx);
             crate::live_settings(&self.backend, self.id.clone().unwrap(), config)?;
         }
+        Ok(())
+    }
+    pub(super) fn save_personal(&mut self, cx: &App) -> Result<()> {
+        self.session.manual_due = None;
+        if self.recording {
+            return Ok(());
+        }
+        let (Some(id), Some(saved)) = (&self.id, &self.session.saved_manual) else {
+            return Ok(());
+        };
+        let manual = self.get("manual", cx);
+        if &manual == saved {
+            return Ok(());
+        }
+        let dir = store::folder(&self.backend.root, id)?;
+        let _guard = self.backend.billing.lock().unwrap();
+        self.session.manual_export_changed = !store::save_manual(&dir, saved, &manual)?;
+        self.session.saved_manual = Some(manual);
+        self.session.document_revision += 1;
         Ok(())
     }
     pub(super) fn save_topics(&mut self, cx: &App) -> Result<()> {
@@ -1522,7 +1544,20 @@ impl Desktop {
     fn command(&mut self, action: A, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
+        if matches!(
+            action,
+            A::Start | A::Open(_) | A::New | A::Final | A::Tab(_) | A::Folder | A::ShowTasks
+        ) {
+            self.save_personal(cx)?;
+        }
         match action {
+            A::SavePersonal => self.save_personal(cx)?,
+            A::RevertPersonal => {
+                if let Some(value) = &self.session.saved_manual {
+                    self.set("manual", value.clone(), w, cx);
+                }
+                self.session.manual_due = None;
+            }
             A::Sidebar => {
                 if self.ui.sidebar(f32::from(w.viewport_size().width)) == 0. {
                     self.ui.hidden = true;

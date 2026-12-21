@@ -324,6 +324,82 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
     Ok(new)
 }
 
+fn manual_section(value: &str, lang: Language) -> String {
+    if value.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "## {}\n\n{}\n\n",
+        lang.text("My notes", "Moje notatki"),
+        value.trim()
+    )
+}
+
+// Patch just the user-owned block. Leave unrelated edits and the export language intact.
+fn patch_manual(mut md: String, old: &str, new: &str) -> Option<String> {
+    let lang = export_language(&md).unwrap_or_else(i18n::current);
+    let eol = if md.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = |s: &str| {
+        manual_section(s, lang)
+            .replace("\r\n", "\n")
+            .replace('\n', eol)
+    };
+    let before = block(old);
+    let after = block(new);
+    if before == after {
+        return Some(md);
+    }
+    let sep = format!("{eol}{eol}");
+    let header = md.strip_prefix("# ")?;
+    let (_, rest) = header.split_once(&sep)?;
+    let (_, mut rest) = rest.split_once(&sep)?;
+    if rest.starts_with("## Estimated API cost") || rest.starts_with("## Szacowany koszt API") {
+        let (_, cost) = rest.split_once(&sep)?;
+        rest = cost.split_once(&sep)?.1;
+    }
+    if before.is_empty() && (rest.starts_with("## My notes") || rest.starts_with("## Moje notatki"))
+    {
+        return None;
+    }
+    let at = md.len() - rest.len();
+    rest.strip_prefix(&before)?;
+    md.replace_range(at..at + before.len(), &after);
+    Some(md)
+}
+
+pub fn save_manual(dir: &Path, expected: &str, value: &str) -> Result<bool> {
+    let mut meeting = read(dir)?;
+    if meeting.manual != expected && meeting.manual != value {
+        return Err(i18n::tr(
+            "The notes changed in another window. Copy your draft before reopening.",
+            "Notatki zmieniono w innym oknie. Skopiuj swoją wersję przed ponownym otwarciem.",
+        )
+        .into());
+    }
+    let path = dir.join("Minuta.md");
+    let existing = match fs::read_to_string(&path) {
+        Ok(md) => Some(md),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(message(e)),
+    };
+    let old = std::mem::replace(&mut meeting.manual, value.to_owned());
+    save(dir, &meeting)?;
+    let written = if let Some(md) = existing {
+        let Some(updated) = patch_manual(md, &old, value) else {
+            return Ok(false);
+        };
+        replace(&path, updated)
+    } else {
+        export(dir).map(|_| ())
+    };
+    if let Err(e) = written {
+        meeting.manual = old;
+        save(dir, &meeting)?;
+        return Err(e);
+    }
+    Ok(true)
+}
+
 pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
@@ -854,13 +930,7 @@ fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
     if let Some(report) = &doc.costs {
         text.push_str(&report.markdown(lang));
     }
-    if !m.manual.trim().is_empty() {
-        text.push_str(&format!(
-            "## {}\n\n{}\n\n",
-            lang.text("My notes", "Moje notatki"),
-            m.manual.trim()
-        ));
-    }
+    text.push_str(&manual_section(&m.manual, lang));
     if !doc.summary.is_empty() {
         text.push_str(&format!("{}\n\n", doc.summary));
     }
@@ -983,6 +1053,16 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_export_round_trip_preserves_external_edits_and_line_endings() {
+        let header = "# Session\r\n\r\n01.01.2026 · 1 min 0 s\r\n\r\n## Szacowany koszt API\r\n\r\n- 0.02 USD\r\n\r\n";
+        let original = format!("{header}## TL;DR\r\n\r\nEdited outside Minuta.\r\n");
+        let first = patch_manual(original.clone(), "", "Plan\nReview").unwrap();
+        assert!(first.contains("## Moje notatki\r\n\r\nPlan\r\nReview"));
+        assert!(patch_manual(first.clone(), "Other", "Replacement").is_none());
+        let next = patch_manual(first, "Plan\nReview", "Decision").unwrap();
+        assert_eq!(patch_manual(next, "Decision", "").unwrap(), original);
+    }
     #[test]
     fn short_takeaway_and_practical_note_stay_together_in_the_note_export() {
         let short = "## TL;DR\n\nThe rollout is ready.";

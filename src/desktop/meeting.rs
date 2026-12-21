@@ -477,6 +477,11 @@ impl Desktop {
                 .child(arrow(true)),
         )
     }
+    pub(super) fn saved_transcript(&self) {
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list
+            .reset_with_uniform_height(self.lines.len() + 1, px(56.));
+    }
     fn turns(&self, live: bool, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().flex_1().bg(c.popover).px_3().py_2p5().gap_2();
@@ -792,9 +797,47 @@ impl Desktop {
         .min_h_0()
         .flex_1()
         .w_full();
-        d = d.child(transcript);
         if live {
-            d = d.child(self.vocabulary_strip(width - 28., cx));
+            d = d
+                .child(transcript)
+                .child(self.vocabulary_strip(width - 28., cx));
+        } else {
+            use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+            if !self.lines.is_empty() {
+                d=d.child(self.small(tr("Select a speaker to change attribution or reinterpret a turn from audio.",
+                    "Kliknij mówcę, aby zmienić przypisanie lub ponownie rozpoznać wypowiedź z nagrania.")));
+            }
+            let list_state = self.list.clone();
+            let measured_width = self.session.transcript_width.clone();
+            d = d.child(
+                column()
+                    .id("saved-transcript")
+                    .test_support()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(column().flex_1().min_h_0().pr_3().child(transcript))
+                    // ListState clears offscreen row estimates during the first layout and on width changes.
+                    .child(
+                        canvas(
+                            move |_, w, _| {
+                                let width = list_state.viewport_bounds().size.width;
+                                if width > px(0.) && measured_width.replace(width) != width {
+                                    let _ = list_state.with_uniform_item_height(px(56.));
+                                    w.refresh();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.list)
+                            .id("transcript-scrollbar")
+                            .mode(ScrollbarMode::Always),
+                    ),
+            );
         }
         d
     }
@@ -1368,6 +1411,7 @@ impl Desktop {
             (Tab::Brief, tr("Note", "Notatka")),
             (Tab::Details, tr("Details", "Szczegóły")),
             (Tab::Topics, t("Topics")),
+            (Tab::Personal, t("My notes")),
             (Tab::Questions, t("Questions")),
             (Tab::Full, t("Transcript")),
             (Tab::History, t("Hint history")),
@@ -1377,7 +1421,7 @@ impl Desktop {
         let mut tabs = TabBar::new("saved-tabs")
             .folder()
             .when(compact, |bar| bar.small())
-            .menu(width < 820.)
+            .menu(width < 980.)
             .selected_index(
                 pages
                     .iter()
@@ -1413,6 +1457,40 @@ impl Desktop {
         d = d.child(tabs);
 
         match self.session.tab {
+            Tab::Personal => {
+                let note = self.get("manual", cx);
+                let changed = self
+                    .session
+                    .saved_manual
+                    .as_ref()
+                    .is_some_and(|s| s != &note);
+                let status = if changed {
+                    tr("Unsaved changes", "Niezapisane zmiany")
+                } else if self.session.manual_export_changed {
+                    tr(
+                        "Saved locally · Minuta.md was edited separately",
+                        "Zapisano lokalnie · Plik Minuta.md edytowano osobno",
+                    )
+                } else if note.trim().is_empty() {
+                    tr("Saves automatically", "Zapis automatyczny")
+                } else {
+                    tr("Saved", "Zapisano")
+                };
+                let bar = row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(heading(t("My notes"), c.primary))
+                    .child(div().flex_1())
+                    .child(self.small(status))
+                    .when(changed, |r| {
+                        r.child(self.button(A::RevertPersonal, tr("Revert", "Przywróć"), cx))
+                            .child(self.button(A::SavePersonal, t("Save"), cx).primary())
+                    });
+                d.child(column().id("saved-manual").test_support().flex_1().min_h_0().p_4().gap_2p5().bg(c.popover).rounded_b_xl()
+                    .child(bar)
+                    .child(Textarea::new(&self.areas["manual"]).aria_label(t("My notes")).readonly(self.busy.is_some()).flex_1().min_h_0())
+                    .child(self.small(tr("Included in Minuta.md. Regenerate the meeting note to use these edits in the summary.","Te notatki trafiają do Minuta.md. Aby uwzględnić zmiany w podsumowaniu, wygeneruj notatkę ponownie."))))
+            }
             Tab::Full => d.child(self.turns(false, width, cx)),
             Tab::Questions => d.child(self.qa(cx)),
             Tab::Quality | Tab::History => {

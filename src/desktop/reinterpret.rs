@@ -18,22 +18,39 @@ impl Desktop {
                     "Listening to this turn again…",
                     "Ponownie rozpoznaję wypowiedź…",
                 ))),
-                Some(_) => d
-                    .child(self.field(
+                Some(proposed) => {
+                    let changed = self
+                        .get("edit", cx)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let apply = tr("Apply correction", "Zastosuj poprawkę");
+                    d.child(self.field(
                         "edit",
-                        tr(
-                            "From audio · Edit before applying",
-                            "Z nagrania · Możesz poprawić wynik",
-                        ),
+                        if proposed == retry.row.visible() {
+                            tr(
+                                "Same result · Edit to correct it",
+                                "Ten sam wynik · Wpisz poprawkę",
+                            )
+                        } else {
+                            tr(
+                                "From audio · Edit before applying",
+                                "Z nagrania · Możesz poprawić wynik",
+                            )
+                        },
                     ))
                     .child(
-                        self.button(
+                        self.control(
                             A::ApplyAudio,
-                            tr("Apply correction", "Zastosuj poprawkę"),
+                            apply,
+                            false,
+                            !changed.is_empty() && changed != retry.row.visible(),
                             cx,
                         )
-                        .primary(),
-                    ),
+                        .primary()
+                        .label(apply),
+                    )
+                }
             };
         }
         let Some(row) = self
@@ -130,7 +147,8 @@ impl Desktop {
             proposal: None,
             token: token.clone(),
         });
-        self.meeting_event(json!({"kind":"reinterpret_requested","turn_id":row.turn_id}));
+        let turn_id = row.turn_id;
+        self.meeting_event(json!({"kind":"reinterpret_requested","turn_id":turn_id}));
         self.task(
             w,
             cx,
@@ -164,6 +182,11 @@ impl Desktop {
                     Ok(value)
                 }
                 .await;
+                crate::diagnostics::meeting_event(&b.root,&id,json!({
+                    "kind":"reinterpret_result","turn_id":turn_id,
+                    "outcome":match &result { Ok(words) if words==row.visible()=>"unchanged", Ok(_)=>"proposed",Err(_)=>"failed" },
+                    "proposal":result.as_ref().ok()
+                }));
                 Ok(result)
             },
             move |v, result, w, cx| {
