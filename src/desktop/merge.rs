@@ -162,6 +162,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
         board.memory = json!({});
     }
     let mut linked = Vec::new();
+    let mut moved_pins=Vec::new();
     for (i, h) in board
         .memory
         .get_mut("history")
@@ -183,6 +184,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
         .flatten()
     {
         if p["id"] == from {
+            moved_pins.push(p["text"].clone());
             p["id"] = json!(to);
         }
     }
@@ -191,7 +193,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
-        "evidence":evidence,"linked":linked,"reopened":reopened,"status":old_status,"progress":old_progress
+        "evidence":evidence,"linked":linked,"pins":moved_pins,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
     Ok(())
@@ -269,7 +271,7 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
     conversation::sync_questions(dest);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
-    let mut pinned = Vec::new();
+    let mut pinned = entry["pins"].as_array().cloned().unwrap_or_default();
     for n in entry["linked"]
         .as_array()
         .into_iter()
@@ -450,6 +452,13 @@ impl Desktop {
             (a, b)
         };
         let old = self.hints.clone();
+        let moved=if undoing{
+            journal(&self.topics).last().and_then(|e|e["unrecorded"].as_array()).cloned().unwrap_or_default()
+        }else{
+            let ids=old.iter().filter(|h|h.record.is_none() && h.topic==a).map(|h|json!([h.hint_id,h.text])).collect::<Vec<_>>();
+            if let Some(last)=next.memory["merges"].as_array_mut().and_then(|l|l.last_mut()){last["unrecorded"]=json!(ids);}
+            ids
+        };
         for h in &mut self.hints {
             if let Some(id) = h
                 .record
@@ -457,6 +466,8 @@ impl Desktop {
                 .and_then(|v| v["id"].as_str())
             {
                 h.topic = id.into();
+            } else if undoing && h.topic==b && moved.contains(&json!([h.hint_id,h.text])) {
+                h.topic.clone_from(&a);
             } else if !undoing && h.topic == a {
                 h.topic.clone_from(&b);
             }
