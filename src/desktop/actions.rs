@@ -1951,7 +1951,10 @@ impl Desktop {
         self.persist_pins(cx)
     }
     pub(super) fn cancel_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.ui.topic_draft = self.get("topic", cx);
+        let draft = self.get("topic", cx);
+        if !draft.trim().is_empty() {
+            self.ui.topic_draft = draft;
+        }
         self.ui.add_topic = false;
         self.set("topic", "", w, cx);
         w.focus(&self.focus, cx);

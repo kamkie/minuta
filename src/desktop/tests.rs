@@ -1270,6 +1270,11 @@ fn topic_editor_cancels_restores_and_adds_once(cx: &mut TestAppContext) {
             assert!(v.topics.topics.is_empty());
             assert_eq!(v.ui.topic_draft, "Energy consumption");
         }
+        w.click("AddToggle", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).ui.topic_draft, "Energy consumption");
         w.click("RestoreTopic", cx);
         w.render_frame(cx);
         assert_eq!(entity.read(cx).get("topic", cx), "Energy consumption");
