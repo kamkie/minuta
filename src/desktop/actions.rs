@@ -592,7 +592,7 @@ impl Desktop {
             if !compatible || changed_mute {
                 self.session.revision += 1;
                 self.session.socket.invalidate();
-                self.session.held_hints.clear();
+                self.discard_held_hints();
                 self.session.undone = None;
                 if !self.reading_hints() {
                     for h in &mut self.hints {
@@ -1337,7 +1337,7 @@ impl Desktop {
                 }
             }
             self.session.hinted.clear();
-            self.session.held_hints.clear();
+            self.discard_held_hints();
             self.session.undone = None;
             self.session.priority.clear();
         }

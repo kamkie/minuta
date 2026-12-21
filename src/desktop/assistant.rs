@@ -530,6 +530,13 @@ impl Desktop {
             self.log_fields(json!({"kind":kind,"mode":"hint","reason":reason,"phase":self.topics.memory["phase"]}));
         }
     }
+    pub(super) fn discard_held_hints(&mut self) {
+        for (items, mut run) in std::mem::take(&mut self.session.held_hints) {
+            run.discard(&mut self.hints);
+            run.skipped(&items, "stale");
+            self.log_hint(&run, "stale");
+        }
+    }
     pub(super) fn switch_analysis_model(&mut self) {
         self.session.socket = Default::default();
         self.session.active.remove("memory");
@@ -538,7 +545,7 @@ impl Desktop {
         self.streams.remove("memory");
         self.session.failed.retain(|v| *v != "memory");
         self.session.hint_run = None;
-        self.session.held_hints.clear();
+        self.discard_held_hints();
         self.session.analysis_misses = 0;
         self.session.retry_analysis_at = None;
         self.session.memory_due = self.ms();
