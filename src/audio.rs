@@ -461,6 +461,20 @@ struct CaptureWindow {
     end: Option<usize>,
     tx: tokio::sync::mpsc::Sender<Packet>,
     incomplete: Arc<AtomicBool>,
+    partial: Vec<i16>,
+    sent: usize,
+}
+
+impl CaptureWindow {
+    fn send_packet(&mut self) {
+        let mut pcm = std::mem::take(&mut self.partial);
+        pcm.resize(PACKET_FRAMES, 0);
+        let ms = (self.sent * 1000 / RATE as usize) as u64;
+        self.sent += PACKET_FRAMES;
+        if self.tx.try_send(Packet { source: 0, ms, pcm }).is_err() {
+            self.incomplete.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -500,6 +514,8 @@ impl Mix {
             end: None,
             tx,
             incomplete: incomplete.clone(),
+            partial: Vec::new(),
+            sent: 0,
         });
         Ok(PrivateAudio {
             packets,
@@ -518,24 +534,22 @@ impl Mix {
     // see a frame. Late callbacks can cross either boundary within a packet.
     fn separate(&mut self, first: usize, samples: &mut [[f32; 2]]) {
         let through = first + samples.len();
-        for w in &self.private {
+        for w in &mut self.private {
             let start = w.start.max(first);
             let end = through.min(w.end.unwrap_or(through));
-            if start >= end {
-                continue;
+            if start < end {
+                for frame in &mut samples[start - first..end - first] {
+                    if w.partial.is_empty() {
+                        w.partial.reserve(PACKET_FRAMES);
+                    }
+                    w.partial.push(pcm16(std::mem::take(&mut frame[0])));
+                    if w.partial.len() == PACKET_FRAMES {
+                        w.send_packet();
+                    }
+                }
             }
-            for (i, chunk) in samples[start - first..end - first]
-                .chunks_mut(PACKET_FRAMES)
-                .enumerate()
-            {
-                let mut pcm = vec![0; PACKET_FRAMES];
-                for (out, frame) in pcm.iter_mut().zip(chunk) {
-                    *out = pcm16(std::mem::take(&mut frame[0]));
-                }
-                let ms = ((start - w.start + i * PACKET_FRAMES) * 1000 / RATE as usize) as u64;
-                if w.tx.try_send(Packet { source: 0, ms, pcm }).is_err() {
-                    w.incomplete.store(true, Ordering::Relaxed);
-                }
+            if w.end.is_some_and(|end| end <= through) && !w.partial.is_empty() {
+                w.send_packet();
             }
         }
         self.private
@@ -1072,6 +1086,26 @@ mod tests {
             secret.packets.try_recv().unwrap().pcm,
             vec![pcm16(0.4); 1200]
         );
+        assert!(secret.packets.is_closed());
+    }
+
+    #[test]
+    fn private_packets_span_writer_batches_without_silence_or_overlap() {
+        let mut mix = routed();
+        let start = Instant::now();
+        mix.pause(false, start);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut secret = mix.hold(at(25)).unwrap();
+        mix.pending = vec![[0.4, 0.2]; 3600].into();
+        mix.release(at(125));
+        assert_eq!(mix.take(at(150)).len(), 1200);
+        assert!(secret.packets.try_recv().is_err());
+        assert_eq!(mix.take(at(250)).len(), 2400);
+        for ms in [0, 50] {
+            let packet = secret.packets.try_recv().unwrap();
+            assert_eq!(packet.ms, ms);
+            assert_eq!(packet.pcm, vec![pcm16(0.4); 1200]);
+        }
         assert!(secret.packets.is_closed());
     }
 
