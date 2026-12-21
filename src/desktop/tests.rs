@@ -1323,7 +1323,7 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
         entity.update(cx,|v,cx|{
             v.recording=true;v.begin_session();v.prefs.analysis=true;v.ui.no_hints=true;
             v.captions("[03:21] Ja · How much more?\n[03:26] Ja · From 160 to 220?".into(),cx);
-            v.topics=serde_json::from_value(serde_json::json!({"topics":[{
+            v.topics=serde_json::from_value(serde_json::json!({"memory":{"history":[{"id":"train","intent":"energy","state":"unaddressed","kind":"revisit","text":"Can we return to energy?"}]},"topics":[{
                 "title":"Train","id":"train","status":"open","questions":[{"text":"Energy from 160 to 220?","intent":"energy","state":"open","sources":[{"turn_id":1,"quote":"How much more?"},{"turn_id":2,"quote":"From 160 to 220?"}]}],
                 "related":[{"kind":"question","turn_id":2,"text":"Energy from 160 to 220?","quote":"160 to 220"}],
                 "timeline":[{"turn_id":2,"quote":"From 160 to 220?"}]
@@ -1331,6 +1331,7 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
             cx.notify();
         });
         w.render_frame(cx);
+        assert_eq!(w.find_all("Promote(0)").len(),1);
         w.click("TopicHistory(0)",cx);
         w.render_frame(cx);
         assert!(w.find_all("quote-0-2").is_empty());

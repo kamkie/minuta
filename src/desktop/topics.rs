@@ -339,7 +339,10 @@ impl Desktop {
             let linked = !h.intent.is_empty()
                 && self.topics.topics.iter().any(|topic| {
                     board::topic_key(topic) == key
-                        && topic.questions.iter().any(|q| q.intent == h.intent)
+                        && topic
+                            .questions
+                            .iter()
+                            .any(|q| q.pending() && q.intent == h.intent)
                 });
             if !expanded && (linked || opportunities::stage(r) == Some(Stage::Addressed)) {
                 continue;
@@ -678,10 +681,11 @@ impl Desktop {
                 let mut meta = row().gap_1p5().flex_wrap().child(Self::tag(label, color));
                 if q.pending()
                     && !q.intent.is_empty()
-                    && let Some(r) = opportunities::history(&self.topics)
+                    && let Some((index, r)) = opportunities::history(&self.topics)
                         .iter()
+                        .enumerate()
                         .rev()
-                        .find(|r| r["id"] == key && r["intent"] == q.intent)
+                        .find(|(_, r)| r["id"] == key && r["intent"] == q.intent)
                     && let Some(label) = match opportunities::stage(r) {
                         Some(Stage::Unaddressed) => Some(t("Unaddressed")),
                         Some(Stage::Pending) => Some(t("Pending")),
@@ -690,6 +694,18 @@ impl Desktop {
                     }
                 {
                     meta = meta.child(Self::tag(label, Self::hint_accent(cx)));
+                    if !expanded
+                        && open
+                        && opportunities::waiting(r)
+                        && self.recording
+                        && self.prefs.analysis
+                    {
+                        meta = meta.child(
+                            self.button(A::Promote(index), t("Show as hint"), cx)
+                                .text_xs()
+                                .px_0p5(),
+                        );
+                    }
                 }
                 if let Some(first) = q.sources.first()
                     && let Some(id) = first["turn_id"].as_u64()
