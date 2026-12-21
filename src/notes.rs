@@ -279,7 +279,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
     if mode == "memory" {
         instructions = task;
         instructions
-            .push_str("\nJSON Schema for the optional arrays, each entry requires all fields: ");
+            .push_str("\nJSON Schema for the optional arrays. Each required list names the mandatory fields for that entry. New hints start with kind, text and intent. An update index identifies an existing cue being reworded. ");
         instructions.push_str(&memory_schema().to_string());
         if let Some(wording) = &extra.hint_preferences {
             instructions.push_str(r#"
@@ -1920,6 +1920,7 @@ mod tests {
             let raw = payload(&extra);
             for part in [
                 "short cues",
+                "An update index identifies an existing cue",
                 "track dates",
                 "private clue",
                 "recent cue",
