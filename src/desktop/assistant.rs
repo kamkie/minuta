@@ -1964,6 +1964,8 @@ impl Desktop {
             return false;
         }
         if retry
+            && self.busy.is_none()
+            && !self.session.failed.contains(&"memory")
             && !self.session.recheck_retried
             && self.session.recheck.is_some()
             && !self.session.finishing
@@ -3114,7 +3116,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
-        f.run(cx,|entity,_,cx|entity.update(cx,|v,cx|{
+        f.run(cx,|entity,w,cx|entity.update(cx,|v,cx|{
             let mut row=crate::store::TranscriptTurn::new(1,"Unclear");
             row.display_text="Clarified".into();
             row.correction=Some(crate::store::Correction{heard:"Unclear".into(),likely:"Clarified".into(),reason:"repair".into(),confidence:1.,vocabulary:false,source:"reinterpret".into()});
@@ -3143,6 +3145,17 @@ mod tests {
             assert_eq!(v.topics.memory["merge_offer"],json!(["a","b"]));
             assert_eq!(v.topics.memory["phase"],"waiting");
             assert_eq!(v.topics.memory["cursor"],json!([44,55]));
+            v.session.queued.clear();
+            v.session.failed.push("memory");
+            v.session.recheck=Some(1);
+            v.session.recheck_request=Some(10);
+            let request=make_sent(v,10);
+            v.session.active.insert("memory",request.tag);
+            v.streams.insert("memory",super::Reply::new(std::sync::mpsc::channel().1));
+            v.complete(request,Err(crate::notes::Failure::Transient("offline".into())),w,cx);
+            assert!(v.message.contains("offline"));
+            assert!(v.session.recheck.is_none() && !v.session.recheck_retried);
+            assert!(!v.session.queued.contains_key("memory"));
         }));
     }
     #[test]
