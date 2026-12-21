@@ -639,7 +639,7 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     };
     let Some(i) = index.filter(|&i| {
         rows.get(i)
-            .is_some_and(|r| r.evidence_text().contains(quote))
+            .is_some_and(|r| r.supports(quote))
             && lines.get(i).is_some_and(|l| {
                 let (time, speaker, _) = actions::split_line(l);
                 !crate::live::muted_line(l)
@@ -682,10 +682,7 @@ pub(super) fn reconcile_turns(
                     r["turn_id"] == turn.turn_id
                         && !muted.contains(&turn.turn_id)
                         && r["quote"].as_str().is_some_and(|q| {
-                            turn.manual_edit
-                                .as_deref()
-                                .unwrap_or(turn.evidence_text())
-                                .contains(q)
+                            turn.manual_edit.as_deref().map_or_else(||turn.supports(q),|s|s.contains(q) || turn.correction.as_ref().is_some_and(|c|c.source=="reinterpret") && turn.supports(q))
                         })
                 })
         });
@@ -700,10 +697,7 @@ pub(super) fn reconcile_turns(
                 !muted.contains(&r.turn_id)
                     && note["turn_id"] == r.turn_id
                     && note["quote"].as_str().is_none_or(|q| {
-                        r.manual_edit
-                            .as_deref()
-                            .unwrap_or(r.evidence_text())
-                            .contains(q)
+                            r.manual_edit.as_deref().map_or_else(||r.supports(q),|s|s.contains(q) || r.correction.as_ref().is_some_and(|c|c.source=="reinterpret") && r.supports(q))
                     })
             })
         });
@@ -717,8 +711,8 @@ pub(super) fn reconcile_turns(
             rows.iter().rev().any(|r| {
                 !muted.contains(&r.turn_id) && item["turn_id"] == r.turn_id
                     && item["quote"].as_str().is_some_and(|quote| {
-                        let source = r.manual_edit.as_deref().unwrap_or(r.evidence_text());
-                        !quote.trim().is_empty() && (source.contains(quote) || r.visible().contains(quote)
+                        let source = r.manual_edit.as_deref().unwrap_or(&r.raw_text);
+                        !quote.trim().is_empty() && (source.contains(quote) || r.visible().contains(quote) || r.supports(quote)
                             // Old archives stored a punctuation-free, normalized quote.
                             || (item["exact"]!=true && format!(" {} ",hint_key(source)).contains(&format!(" {quote} "))))
                     })
@@ -736,11 +730,7 @@ pub(super) fn reconcile_turns(
                     !muted.contains(&r.turn_id)
                         && proof["turn_id"] == r.turn_id
                         && proof["quote"].as_str().is_some_and(|q| {
-                            r.manual_edit
-                                .as_deref()
-                                .unwrap_or(r.evidence_text())
-                                .contains(q)
-                                || r.visible().contains(q)
+                            r.supports(q) || r.visible().contains(q)
                         })
                 })
             };
@@ -761,7 +751,7 @@ pub(super) fn reconcile_turns(
         rows.iter().any(|r| {
             !muted.contains(&r.turn_id)
                 && r.turn_id == h.turn_id
-                && r.evidence_text().contains(&h.quote)
+                && r.supports(&h.quote)
         })
     });
     let lines = text.lines().collect::<Vec<_>>();
@@ -788,7 +778,7 @@ pub(super) fn reconcile_turns(
             rows.iter().any(|r| {
                 !muted.contains(&r.turn_id)
                     && r.turn_id == h.turn_id
-                    && r.evidence_text().contains(&h.quote)
+                    && r.supports(&h.quote)
             })
         });
         if let Some(rows_history) = topic
