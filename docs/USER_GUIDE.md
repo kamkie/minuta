@@ -100,6 +100,8 @@ The microphone and computer meters span −60 to 0 dBFS with fast attack and gra
 
 ### Hold to talk
 
+“Clear all hints” dismisses unpinned hints. Pinned hints stay visible.
+
 During recording, hold **Hold to talk** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
 
 Minuta separates the held microphone interval from the meeting audio and transcript. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.

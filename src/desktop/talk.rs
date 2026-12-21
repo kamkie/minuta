@@ -355,7 +355,7 @@ impl Desktop {
     }
     pub(super) fn dismiss_cues(&mut self, cx: &App) -> Result<()> {
         for i in 0..self.hints.len() {
-            if !self.hints[i].hidden {
+            if !self.hints[i].hidden && !self.hints[i].pinned {
                 self.change_hint(i, false, cx)?;
             }
         }

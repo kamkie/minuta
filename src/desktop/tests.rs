@@ -97,6 +97,11 @@ fn intentional_speech_keeps_reply_and_retroactive_actions_separate(cx: &mut Test
             v.click(A::ToggleTask(id.clone()),w,cx);
             assert_eq!(v.topics.memory["task_results"][&id]["outcome"],"completed");
             assert!(v.transcript.contains("Ja · Check"));
+            v.hints=vec![sample_hint("Keep"),sample_hint("Clear")];
+            v.click(A::Pin(0),w,cx);
+            v.dismiss_cues(cx).unwrap();
+            assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            assert!(v.hints[1].hidden);
         });
         w.render_frame(cx);
         assert_eq!(w.find_all("hold-talk").len(),1);
