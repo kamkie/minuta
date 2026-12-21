@@ -1959,7 +1959,13 @@ impl Desktop {
     fn add_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let title = self.get("topic", cx).trim().to_owned();
         let key = hint_key(&title);
-        if key.is_empty() || self.topics.topics.iter().any(|t| hint_key(&t.title) == key) {
+        if key.is_empty()
+            || self
+                .topics
+                .topics
+                .iter()
+                .any(|t| conversation::open(t) && hint_key(&t.title) == key)
+        {
             return Ok(());
         }
         self.track_topic(title, w, cx)?;

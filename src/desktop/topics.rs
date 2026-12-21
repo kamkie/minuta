@@ -22,8 +22,17 @@ impl Desktop {
         let mut d = column().gap_1().flex_shrink_0();
         if self.ui.add_topic {
             let key = hint_key(&self.get("topic", cx));
-            let duplicate =
-                !key.is_empty() && self.topics.topics.iter().any(|t| hint_key(&t.title) == key);
+            let matching = self
+                .topics
+                .topics
+                .iter()
+                .find(|t| hint_key(&t.title) == key);
+            let duplicate = matching.is_some_and(conversation::open);
+            let submit = if matching.is_some() && !duplicate {
+                t("Reopen")
+            } else {
+                t("Add")
+            };
             let c = cx.theme().colors;
             d = d
                 .p_2()
@@ -71,13 +80,13 @@ impl Desktop {
                         .child(
                             self.control(
                                 A::Topic,
-                                t("Add"),
+                                submit,
                                 false,
                                 !key.is_empty() && !duplicate,
                                 cx,
                             )
                             .primary()
-                            .label(t("Add")),
+                            .label(submit),
                         ),
                 );
         } else if !self.ui.topic_draft.trim().is_empty() {

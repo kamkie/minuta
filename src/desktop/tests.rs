@@ -1277,6 +1277,16 @@ fn topic_editor_cancels_restores_and_adds_once(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_eq!(entity.read(cx).topics.topics.len(), 1);
         assert!(w.find_all("RestoreTopic").is_empty());
+        entity.update(cx, |v, cx| {
+            for close in [A::Cover(0), A::Later(0)] {
+                v.click(close, w, cx);
+                v.click(A::AddToggle, w, cx);
+                v.set("topic", "Energy consumption", w, cx);
+                v.click(A::Topic, w, cx);
+                assert_eq!(v.topics.topics.len(), 1);
+                assert!(super::conversation::open(&v.topics.topics[0]));
+            }
+        });
     });
 }
 
