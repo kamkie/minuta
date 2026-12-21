@@ -903,11 +903,6 @@ impl Desktop {
         } else {
             (vec![], 0, vec![], false)
         };
-        let focus = if mode == "ask" {
-            question.clone()
-        } else {
-            self.focus_terms(cx)
-        };
         let priority = self.session.priority.clone();
         let requested = suggest && self.session.hint_requested && priority.is_empty();
         let wait_ms = self
@@ -976,7 +971,7 @@ impl Desktop {
             cursor,
             more,
         };
-        let mut extra = self.extra(&sent, batch, image, &focus, guidance);
+        let mut extra = self.extra(&sent, batch, image, guidance);
         extra.manual = self.get("manual", cx);
         extra.diagnostics = json!({"selected":{"speech":self.get("speech",cx),"memory":self.get("memory_model",cx),"final":self.get("final_model",cx)}});
         // Keep the full evidence locally. Continuations need the current subject,
@@ -1344,21 +1339,8 @@ impl Desktop {
         sent: &Sent,
         batch: Vec<Value>,
         image: Option<String>,
-        focus: &str,
         guidance: Value,
     ) -> crate::notes::Extra {
-        let mode = sent.mode;
-        let context = if mode == "memory" {
-            std::borrow::Cow::Owned(
-                batch
-                    .iter()
-                    .filter_map(|t| t["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        } else {
-            live::meeting_speech(&self.transcript)
-        };
         let memory = &self.topics.memory;
         let history = memory["history"]
             .as_array()
@@ -1369,11 +1351,6 @@ impl Desktop {
             spoken_notes: memory["spoken_notes"].clone(),
             goal: sent.goal.clone(),
             context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"]}),
-            requirements: if matches!(mode, "ask" | "memory") {
-                documents::excerpts(&self.session.files, focus, &context)
-            } else {
-                vec![]
-            },
             topics: sent.before.clone(),
             turns: batch,
             first_new: sent.first,
@@ -1412,7 +1389,7 @@ impl Desktop {
                 .hint_run
                 .as_ref()
                 .and_then(|run| run.qa.as_ref())
-                .filter(|_| mode == "memory" && self.prefs.use_qa)
+                .filter(|_| sent.mode == "memory" && self.prefs.use_qa)
                 .and_then(|(i, topic)| self.questions.get(*i).map(|q| (i, topic, q)))
                 .map(|(i, topic, q)| {
                     format!(
@@ -1433,7 +1410,7 @@ impl Desktop {
     fn launch_request(
         &mut self,
         id: String,
-        request: crate::Request,
+        mut request: crate::Request,
         sent: Sent,
         wait_ms: Option<u64>,
         w: &mut Window,
@@ -1474,10 +1451,37 @@ impl Desktop {
             event["trigger"] = json!(trigger);
         }
         self.log_fields(event);
+        let references =
+            (!self.session.files.is_empty() && matches!(mode, "memory" | "ask")).then(|| {
+                let focus = if mode == "ask" {
+                    request.question.clone()
+                } else {
+                    self.focus_terms(cx)
+                };
+                (self.session.files.clone(), focus)
+            });
         self.task(
             w,
             cx,
             |b| async move {
+                if let Some((files, focus)) = references {
+                    let context = if mode == "memory" {
+                        request
+                            .extra
+                            .turns
+                            .iter()
+                            .filter_map(|t| t["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        live::meeting_speech(&request.snapshot).into_owned()
+                    };
+                    request.extra.requirements = tokio::task::spawn_blocking(move || {
+                        documents::excerpts(&files, &focus, &context)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
                 let reply = crate::assist(&b, id.clone(), request, tx).await;
                 let questions = (mode == "ask" && !after)
                     .then(|| store::folder(&b.root, &id).and_then(|dir| store::questions(&dir)));

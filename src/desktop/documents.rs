@@ -14,7 +14,9 @@ fn words(s: &str) -> Words {
         .map(str::to_owned)
         .collect()
 }
-pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> Vec<String> {
+pub(super) type Reference = (String, Arc<str>);
+
+pub(super) fn excerpts(files: &[Reference], focus: &str, text: &str) -> Vec<String> {
     if files.is_empty() {
         return vec![];
     }
@@ -26,9 +28,15 @@ pub(super) fn excerpts(files: &[(String, String)], focus: &str, text: &str) -> V
     let mut frequency = HashMap::<String, usize>::new();
     for (file, data) in files {
         for (i, line) in data.lines().enumerate() {
-            for chunk in line.trim().chars().collect::<Vec<_>>().chunks(600) {
-                let part = chunk.iter().collect::<String>();
-                let mut tokens = words(&part);
+            let mut remaining = line.trim();
+            while !remaining.is_empty() {
+                let end = remaining
+                    .char_indices()
+                    .nth(600)
+                    .map_or(remaining.len(), |(i, _)| i);
+                let (part, rest) = remaining.split_at(end);
+                remaining = rest;
+                let mut tokens = words(part);
                 tokens.retain(|t| focus.contains(t) || recent.contains(t));
                 if !tokens.is_empty() {
                     for t in &tokens {
@@ -303,7 +311,61 @@ impl Comparison {
         self.gaps.sort_by_key(|t| t.0);
     }
 }
+fn supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "txt" | "csv" | "md"))
+}
+
+pub(super) fn read_references(paths: Vec<PathBuf>, folder: bool) -> Result<Vec<Result<Reference>>> {
+    let mut files = vec![];
+    if folder {
+        for path in paths {
+            for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if entry.file_type().is_ok_and(|t| t.is_file()) && supported(&entry.path()) {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
+    } else {
+        files = paths;
+    }
+    if files.is_empty() {
+        return Err(t("Choose TXT, MD or CSV.").into());
+    }
+    Ok(files
+        .into_iter()
+        .map(|path| {
+            if !supported(&path) {
+                return Err(t("Choose TXT, MD or CSV.").into());
+            }
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let text = fs::read_to_string(&path).map_err(|e| format!("{name} · {e}"))?;
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err(format!("{name} · {}", t("No readable text.")));
+            }
+            Ok((name, Arc::from(text)))
+        })
+        .collect())
+}
+
 impl Desktop {
+    pub(super) fn attach_references(&mut self, files: Vec<Result<Reference>>) {
+        for file in files {
+            match file {
+                Ok(item) if !self.session.files.contains(&item) => self.session.files.push(item),
+                Ok(_) => (),
+                Err(e) => self.message = e,
+            }
+        }
+    }
+
     pub(super) fn attach_image(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         match jpeg(bytes) {
             Ok(j) => self.session.image = Some(j),
@@ -319,10 +381,30 @@ impl Desktop {
             prompt: None,
         });
         let id = self.id.clone();
+        let runtime = self.runtime.clone();
+        let generation = self.generation;
         cx.spawn_in(w, async move |view, cx| {
             let Ok(Ok(Some(files))) = picker.await else {
                 return;
             };
+            if matches!(kind, A::FolderRef | A::FilesRef) {
+                let folder = kind == A::FolderRef;
+                let result = runtime
+                    .spawn_blocking(move || read_references(files, folder))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v);
+                let _ = view.update_in(cx, |v, _, cx| {
+                    if v.id == id && v.generation == generation {
+                        match result {
+                            Ok(refs) => v.attach_references(refs),
+                            Err(e) => v.message = e,
+                        }
+                        cx.notify();
+                    }
+                });
+                return;
+            }
             let _ = view.update_in(cx, |v, _, cx| {
                 if v.id != id {
                     return;
@@ -346,46 +428,6 @@ impl Desktop {
         match kind {
             A::Image => {
                 self.session.image = Some(jpeg(&fs::read(path).map_err(|e| e.to_string())?)?)
-            }
-            A::FolderRef => {
-                let mut files = fs::read_dir(path)
-                    .map_err(|e| e.to_string())?
-                    .filter_map(|entry| entry.ok())
-                    .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            matches!(e.to_ascii_lowercase().as_str(), "txt" | "csv" | "md")
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                files.sort();
-                if files.is_empty() {
-                    return Err(t("Choose TXT, MD or CSV.").into());
-                }
-                let mut error = None;
-                for file in files {
-                    if let Err(e) = self.consume_file(&file, &A::FilesRef) {
-                        error = Some(e);
-                    }
-                }
-                return error.map_or(Ok(()), Err);
-            }
-            A::FilesRef => {
-                if !matches!(ext.as_str(), "md" | "txt" | "csv") {
-                    return Err(t("Choose TXT, MD or CSV.").into());
-                }
-                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-                if text.trim().is_empty() || text.contains('\0') {
-                    return Err(t("No readable text.").into());
-                }
-                self.session.files.push((
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    text,
-                ));
             }
             _ => {
                 let mut rows = if ext == "docx" {
@@ -460,7 +502,7 @@ mod tests {
     #[test]
     fn reference_focus_precedes_incidental_transcript_matches() {
         let text = format!("incidental\n{}", "budget\n".repeat(5));
-        let result = excerpts(&[("a".into(), text)], "budget", "incidental");
+        let result = excerpts(&[("a".into(), text.into())], "budget", "incidental");
         assert_eq!(result.len(), 4);
         assert!(result.iter().all(|line| line.ends_with("budget")));
     }
@@ -468,7 +510,7 @@ mod tests {
     #[test]
     fn rare_reference_matches_outrank_common_overlap() {
         let text = format!("{}unique", "alpha beta gamma\n".repeat(12));
-        let result = excerpts(&[("a".into(), text)], "", "alpha beta gamma unique");
+        let result = excerpts(&[("a".into(), text.into())], "", "alpha beta gamma unique");
         assert_eq!(result[0], "a:13 · unique");
     }
     #[test]

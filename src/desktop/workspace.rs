@@ -15,7 +15,7 @@ pub(super) fn hint_key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-type Prepared = (store::MeetingTopics, Vec<(String, String)>, String);
+type Prepared = (store::MeetingTopics, Vec<documents::Reference>, String);
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
@@ -42,7 +42,7 @@ pub(super) struct MeetingSession {
     pub rename: bool,
     pub suggested: String,
     pub image: Option<Vec<u8>>,
-    pub files: Vec<(String, String)>,
+    pub files: Vec<documents::Reference>,
     pub selected: Option<usize>,
     pub priority: String,
     pub held_hints: Vec<(Vec<Value>, hints::HintRun)>,

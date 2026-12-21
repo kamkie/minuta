@@ -1232,8 +1232,19 @@ fn goal_focus_reference_folder_and_shared_progress(cx: &mut TestAppContext) {
                 std::fs::write(dir.path().join(name), "test").unwrap();
             }
             std::fs::create_dir(dir.path().join("child")).unwrap();
-            v.consume_file(dir.path(), &A::FolderRef).unwrap();
-            assert_eq!(v.session.files.len(), 3);
+            for _ in 0..2 {
+                v.attach_references(
+                    super::documents::read_references(vec![dir.path().to_owned()], true).unwrap(),
+                );
+            }
+            assert_eq!(
+                v.session
+                    .files
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["a.txt", "B.MD", "numbers.csv"]
+            );
             v.streams
                 .insert("memory", super::Reply::new(std::sync::mpsc::channel().1));
             cx.notify();
