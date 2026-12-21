@@ -1188,7 +1188,7 @@ impl Desktop {
             .rev()
             .find(|(_, q)| self.prefs.use_qa && q.answer.is_some())
             .map(|(i, q)| (i, q.topic_id.clone().unwrap_or_default()));
-        let explore = self.session.qa_due.take().is_some() && self.prefs.use_qa;
+        let explore = self.session.qa_due.is_some() && self.prefs.use_qa;
         let prior = self
             .hints
             .iter()
@@ -1294,6 +1294,7 @@ impl Desktop {
             );
             return None;
         }
+        self.session.qa_due = None;
         let mut echoes = hints::spoken(&self.transcript);
         echoes.extend(hints::spoken(&interim));
         if self.prefs.use_qa
