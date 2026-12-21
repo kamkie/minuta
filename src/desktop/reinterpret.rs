@@ -1,5 +1,6 @@
 //! Explicit audio second pass. Keep the original ASR layer for inspection.
 use super::{view::column, *};
+fn wording(value:&str)->String{value.split_whitespace().collect::<Vec<_>>().join(" ")}
 pub(super) struct RetryTurn {
     pub row: store::TranscriptTurn,
     pub proposal: Option<String>,
@@ -19,15 +20,12 @@ impl Desktop {
                     "Ponownie rozpoznaję wypowiedź…",
                 ))),
                 Some(proposed) => {
-                    let changed = self
-                        .get("edit", cx)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let changed=wording(&self.get("edit",cx));
+                    let original=wording(retry.row.visible());
                     let apply = tr("Apply correction", "Zastosuj poprawkę");
                     d.child(self.field(
                         "edit",
-                        if proposed == retry.row.visible() {
+                        if *proposed == original {
                             tr(
                                 "Same result · Edit to correct it",
                                 "Ten sam wynik · Wpisz poprawkę",
@@ -44,7 +42,7 @@ impl Desktop {
                             A::ApplyAudio,
                             apply,
                             false,
-                            !changed.is_empty() && changed != retry.row.visible(),
+                            !changed.is_empty() && changed != original,
                             cx,
                         )
                         .primary()
@@ -171,7 +169,7 @@ impl Desktop {
                             Ok(())
                         })?;
                     }
-                    let value = response?.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let value=wording(&response?);
                     if value.is_empty() {
                         return Err(tr(
                             "No alternative transcription found.",
@@ -184,7 +182,7 @@ impl Desktop {
                 .await;
                 crate::diagnostics::meeting_event(&b.root,&id,json!({
                     "kind":"reinterpret_result","turn_id":turn_id,
-                    "outcome":match &result { Ok(words) if words==row.visible()=>"unchanged", Ok(_)=>"proposed",Err(_)=>"failed" },
+                    "outcome":match &result { Ok(words) if *words==wording(row.visible())=>"unchanged", Ok(_)=>"proposed",Err(_)=>"failed" },
                     "proposal":result.as_ref().ok()
                 }));
                 Ok(result)
@@ -235,12 +233,8 @@ impl Desktop {
         }
         let mut row = retry.row.clone();
         let id = row.turn_id;
-        let edited = self
-            .get("edit", cx)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if edited.is_empty() || edited == row.visible() {
+        let edited=wording(&self.get("edit",cx));
+        if edited.is_empty() || edited==wording(row.visible()){
             return Err(tr(
                 "Edit the suggestion or cancel to keep the current wording.",
                 "Popraw propozycję lub anuluj, aby zachować obecną treść.",
@@ -288,6 +282,10 @@ fn changed() -> String {
 #[cfg(test)]
 mod tests {
     use super::{A, Arc, RetryTurn, store};
+    #[test]
+    fn spacing_is_not_an_audio_change(){
+        assert_eq!(super::wording("Two  words. \n"),"Two words.");
+    }
     #[gpui_kit::test]
     fn explicit_audio_review_preserves_the_original_and_rejects_stale_results(
         cx: &mut gpui_kit::TestAppContext,
