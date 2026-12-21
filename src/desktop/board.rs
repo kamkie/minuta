@@ -17,7 +17,15 @@ pub(super) fn overlap(rows: &[TranscriptTurn]) -> bool {
 }
 
 pub(super) fn mic_only(rows: &[TranscriptTurn]) -> bool {
-    !rows.is_empty() && rows.iter().all(|r| r.span.is_some_and(|s| s.source == 0))
+    let Some(last) = rows.last().and_then(|r| r.span) else {
+        return false;
+    };
+    let since = last.start.saturating_sub(15_000);
+    last.source == 0
+        && rows
+            .iter()
+            .rev()
+            .all(|r| r.span.is_some_and(|s| s.source == 0 || s.end < since))
 }
 
 pub(super) fn topic_key(topic: &Topic) -> String {
@@ -258,6 +266,15 @@ pub(super) mod tests {
         let (_, rows) = sample();
         assert!(mic_only(&rows[1..3]));
         assert!(!mic_only(&rows));
+        let mut returning = rows.clone();
+        let mut local = rows[1].clone();
+        local.span = Some(TurnSpan {
+            source: 0,
+            start: 48_000,
+            end: 49_000,
+        });
+        returning.push(local);
+        assert!(mic_only(&returning));
     }
 
     #[test]

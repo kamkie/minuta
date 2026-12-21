@@ -445,6 +445,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
                 text: "Test".into(),
                 topic: String::new(),
                 intent: String::new(),
+                experiment: String::new(),
                 kind: "ask".into(),
                 why: String::new(),
                 hidden: true,
@@ -763,13 +764,17 @@ fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext
         w.click("Tab(Details)", cx);
         w.render_frame(cx);
         assert_eq!(w.find_all("saved-details").len(), 1);
+        assert!(w.find_all(("topic-title", 0usize)).is_empty());
+        w.click("Tab(Topics)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("saved-topics").len(), 1);
         assert_eq!(w.find_all(("topic-title", 0usize)).len(), 1);
         assert!(w.find_all("brief").is_empty());
         w.click("Tab(Brief)", cx);
         entity.update(cx, |v, cx| {
             v.summary.clear();
             v.select_saved_notes(cx);
-            assert_eq!(v.session.tab, Tab::Details);
+            assert_eq!(v.session.tab, Tab::Topics);
         });
     });
 }
@@ -777,6 +782,8 @@ fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn saved_tabs_defer_inspection_and_reset_review(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
+    // Exercise every tab directly, including those in the overflow menu on small windows.
+    cx.simulate_window_resize(f.handle, size(px(1200.), px(800.)));
     f.run(cx, |entity, w, cx| {
         w.click("Tab(Full)", cx);
         assert!(entity.read(cx).session.tab == super::Tab::Full);
@@ -1536,6 +1543,100 @@ fn goal_focus_reference_folder_and_shared_progress(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_eq!(w.find_all("analysis-spinner").len(), 1);
         assert_eq!(w.find_all("hints-timer").len(), 1);
+    });
+}
+#[gpui_kit::test]
+fn broken_voice_history_preserves_original_and_still_delivers_note(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let path = v.backend.root.join(ID).join("voice-input.json");
+            std::fs::write(&path, "[").unwrap();
+            v.recording = true;
+            v.dispatch_voice(
+                42,
+                super::talk::Destination::Note,
+                "Keep me".into(),
+                v.fresh_voice_question(cx),
+                w,
+                cx,
+            )
+            .unwrap();
+            assert!(v.get("manual", cx).ends_with("Keep me"));
+            assert!(!v.message.is_empty());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn private_voice_and_notifications_keep_controls_in_place(cx: &mut TestAppContext) {
+    use super::talk::{Destination, read};
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(1080.)));
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.prefs.analysis = true;
+            v.begin_session();
+            v.ui.no_notes = false;
+            v.sidebar = false;
+            v.captions("[00:00] Ja · Public".into(), cx);
+            v.remember_voice(
+                1200,
+                Destination::Question,
+                "Private",
+                &v.fresh_voice_question(cx),
+            )
+            .unwrap();
+            let saved = read(&v.backend.root.join(ID)).unwrap();
+            assert_eq!(saved[0].text, "Private");
+            assert_eq!(saved[0].ms, 1200);
+            assert!(!v.transcript.contains("Private"));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("private-voice", 0usize)).len(), 1);
+        let bounds = |w: &gpui_kit::Window| {
+            ["hold-talk", "hold-note", "manual-editor"].map(|id| w.find(id).bounds())
+        };
+        let initial = bounds(w);
+        let now = std::time::Instant::now();
+        entity.update(cx, |v, cx| {
+            v.devices.active[0] = Some("Mic".into());
+            v.meter = serde_json::json!({"mic_signal":false});
+            v.execute_voice(
+                Intent {
+                    action: VoiceAction::Note,
+                    text: "Memo".into(),
+                },
+                w,
+                cx,
+            )
+            .unwrap();
+            v.expire_notice(now, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("meeting-notice").len(), 1);
+        assert_eq!(initial, bounds(w));
+        entity.update(cx, |v, cx| {
+            v.ui.confirm(v.ui.notice.unwrap());
+            v.expire_notice(now + std::time::Duration::from_secs(4), cx);
+            v.expire_notice(now + std::time::Duration::from_secs(6), cx);
+            assert!(v.ui.notice.is_some());
+            v.expire_notice(now + std::time::Duration::from_secs(10), cx)
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("meeting-notice").is_empty());
+        assert_eq!(initial, bounds(w));
+        entity.update(cx, |v, cx| {
+            v.set("question", "Draft", w, cx);
+            v.click(A::EditVoice(0), w, cx);
+            assert_eq!(v.get("question", cx), "Draft");
+            v.set("question", "", w, cx);
+            v.click(A::EditVoice(0), w, cx);
+            assert_eq!(v.get("question", cx), "Private");
+        });
     });
 }
 #[gpui_kit::test]

@@ -397,6 +397,10 @@ impl Desktop {
                 c.secondary_active = rgb(0xdceafb).into();
             }
             c.primary = rgb(if dark { 0x88c8ec } else { 0x1556db }).into();
+            c.tab_bar = c.background;
+            c.tab_active = c.popover;
+            c.tab_foreground = c.muted_foreground;
+            c.tab_active_foreground = c.primary;
             c.primary_foreground = c.background;
             c.primary_hover = c.primary.opacity(0.86);
             c.button_primary = if dark {

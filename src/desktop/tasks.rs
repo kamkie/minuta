@@ -7,6 +7,7 @@ use super::*;
 pub(super) enum Outcome {
     Completed,
     TestedPassed,
+    TestedUnknown,
     TestedFailed,
     Deferred,
 }
@@ -16,6 +17,7 @@ impl Outcome {
         match self {
             Self::Completed => tr("Completed", "Wykonano"),
             Self::TestedPassed => tr("Tested · Passed", "Test · Sukces"),
+            Self::TestedUnknown => tr("Tested · Result unknown", "Test · Wynik nieznany"),
             Self::TestedFailed => tr("Tested · Failed", "Test · Niepowodzenie"),
             Self::Deferred => tr("Deferred", "Odłożono"),
         }
@@ -250,9 +252,9 @@ impl Desktop {
         self.session.topic_filter = 3;
         self.ui.show_actions();
         if !self.recording {
-            self.session.tab = Tab::Details;
+            self.session.tab = Tab::Topics;
         }
-        self.ui.notice = Some(tr("Action added", "Dodano zadanie"));
+        self.ui.confirm(tr("Action added", "Dodano zadanie"));
         Ok(())
     }
     pub(super) fn toggle_task(&mut self, id: &str, cx: &App) -> Result<()> {
@@ -275,13 +277,18 @@ impl Desktop {
         if items.is_empty() {
             return list.child(self.small(tr("No action items yet.", "Brak zadań.")));
         }
-        for (done, title) in [
-            (false, tr("To do", "Do zrobienia")),
-            (true, tr("Results", "Wyniki")),
+        for (stage, title) in [
+            (0, tr("To do", "Do zrobienia")),
+            (1, tr("Awaiting result", "Oczekuje na wynik")),
+            (2, tr("Results", "Wyniki")),
         ] {
             let group = items
                 .iter()
-                .filter(|t| t.outcome.is_some() == done)
+                .filter(|t| match t.outcome {
+                    None => stage == 0,
+                    Some(Outcome::TestedUnknown) => stage == 1,
+                    Some(_) => stage == 2,
+                })
                 .collect::<Vec<_>>();
             if group.is_empty() {
                 continue;
@@ -307,7 +314,7 @@ impl Desktop {
                 }
                 let color = match item.outcome {
                     Some(Outcome::TestedFailed) => c.danger,
-                    Some(Outcome::Deferred) => c.warning,
+                    Some(Outcome::Deferred | Outcome::TestedUnknown) => c.warning,
                     Some(_) => c.success,
                     None => c.primary,
                 };
@@ -330,7 +337,7 @@ impl Desktop {
                             row().child(
                                 self.button(
                                     A::ToggleTask(item.id.clone()),
-                                    if done {
+                                    if item.outcome.is_some() {
                                         format!("{label} · {}", tr("Reopen", "Otwórz ponownie"))
                                     } else {
                                         format!("☐ {label}")

@@ -17,6 +17,7 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
     pub skip_reply: bool,
@@ -39,7 +40,8 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .collect()
 }
 fn same(x: &Hint, y: &Hint) -> bool {
-    wording(&x.text) == wording(&y.text)
+    (!x.experiment.is_empty() && x.experiment == y.experiment)
+        || wording(&x.text) == wording(&y.text)
         || x.topic == y.topic
             && (!x.topic.is_empty() || hint_key(&x.subject) == hint_key(&y.subject))
             && !x.intent.is_empty()
@@ -76,8 +78,17 @@ pub(super) fn remember(state: &mut MeetingTopics, h: &mut Hint, ms: u64) {
     super::opportunities::record(state, h, ms, None, super::Stage::Live);
 }
 
-pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: u64, quote: &str) {
+pub(super) fn remember_resolution(
+    state: &mut MeetingTopics,
+    h: &Hint,
+    turn_id: u64,
+    quote: &str,
+    attempted: bool,
+) {
     super::opportunities::resolve(state, h, turn_id, quote);
+    if attempted && let Some(i) = h.record {
+        state.memory["history"][i]["resolution"]["outcome"] = json!("tested_unknown");
+    }
     if !state.memory.is_object() {
         state.memory = json!({});
     }
@@ -88,8 +99,8 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
     items.push(
-        json!({"text":h.text, "intent":h.intent, "topic":h.topic,"subject":h.subject,
-        "turn_id":turn_id,"quote":quote,"exact":true}),
+        json!({"text":h.text, "intent":h.intent, "experiment":h.experiment, "topic":h.topic,"subject":h.subject,
+        "turn_id":turn_id,"quote":quote,"exact":true,"attempted":attempted}),
     );
     items.drain(..items.len().saturating_sub(12));
 }
@@ -103,6 +114,9 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
+                || !h.experiment.is_empty()
+                    && item["experiment"] == h.experiment
+                    && item["attempted"] != true
                 || !h.intent.is_empty()
                     && item["topic"] == h.topic
                     && item["intent"] == h.intent
@@ -116,6 +130,7 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
 enum Resolution {
     Answered,
     Completed,
+    Attempted,
     #[serde(rename = "tested_passed")]
     TestedPassed,
     #[serde(rename = "tested_failed")]
@@ -169,7 +184,7 @@ impl HintRun {
                 && current.iter().any(evidence)
             {
                 h.hidden = true;
-                remember_resolution(state, h, turn, quote);
+                remember_resolution(state, h, turn, quote, item["resolution"] == "attempted");
             }
         }
     }
@@ -230,11 +245,25 @@ impl HintRun {
             {
                 continue;
             }
-            let target = self.target(item, &h);
+            // The same reply can close an attempt and ask for its result.
+            let target = self.target(item, &h).filter(|(_, old)| {
+                old.intent == h.intent
+                    || old.experiment.is_empty()
+                    || old.experiment != h.experiment
+                    || !resolved(state, old)
+            });
             if item["update"].is_number() && target.is_none() {
                 continue;
             }
             if let Some((index, old)) = target {
+                if !old.experiment.is_empty()
+                    && (old.experiment == h.experiment || h.intent == old.intent)
+                {
+                    h.experiment.clone_from(&old.experiment);
+                    h.topic.clone_from(&old.topic);
+                    h.intent.clone_from(&old.intent);
+                    h.qa = h.qa.or(old.qa);
+                }
                 if h.subject.is_empty() {
                     h.subject.clone_from(&old.subject);
                 }
@@ -467,6 +496,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_experiment_updates_across_topics_and_sources() {
+        let old=hint_from(&json!({"kind":"suggest","topic":"t1","intent":"observe","experiment":"reload","text":"Check the log."})).unwrap();
+        let other=hint_from(&json!({"kind":"suggest","topic":"t2","intent":"repeat","experiment":"reload","text":"Retry and inspect the log."})).unwrap();
+        assert!(same(&old, &other));
+        let mut state = MeetingTopics::default();
+        remember_resolution(&mut state, &old, 9, "Retried.", true);
+        assert!(resolved(&state, &old));
+        assert!(!resolved(&state, &other));
+        remember_resolution(&mut state, &old, 10, "Passed.", false);
+        assert!(resolved(&state, &other));
+        assert_eq!(
+            super::super::assistant::snapshot(&other)["experiment"],
+            "reload"
+        );
+        assert!(resolves(
+            &json!({"intent":"observe","resolution":"attempted","reason":"Retried."}),
+            "observe"
+        ));
+        assert!(!resolves(
+            &json!({"intent":"repeat","resolution":"attempted","reason":"Retried."}),
+            "observe"
+        ));
+    }
+
+    #[test]
     fn distinct_intents_and_meta_feedback_do_not_retire_a_hint() {
         for (intent, id, other) in [
             ("dictionary-counter-labels", 133, "feedback"),
@@ -551,7 +605,7 @@ mod tests {
                 .count(),
             2
         );
-        remember_resolution(&mut state, &live[0], 4, "already done");
+        remember_resolution(&mut state, &live[0], 4, "already done", false);
         let mut next = vec![];
         HintRun::default().publish(
             r#"{"kind":"suggest","topic":"audio","intent":"compare","text":"Test overlapping voices again."}"#,
@@ -581,7 +635,7 @@ mod tests {
         let mut state = MeetingTopics::default();
         let old =
             hint_from(&json!({"kind":"ask","text":"Who signs off?","intent":"approver"})).unwrap();
-        remember_resolution(&mut state, &old, 1, "ada signs off");
+        remember_resolution(&mut state, &old, 1, "ada signs off", false);
         let mut loaded: MeetingTopics =
             serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
         let mut run = HintRun {

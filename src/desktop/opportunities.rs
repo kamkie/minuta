@@ -46,9 +46,13 @@ pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
 }
 
 fn matches_row(v: &Value, h: &Hint) -> bool {
-    v["id"] == h.topic
-        && same_subject(h, &v["subject"])
-        && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
+    !h.experiment.is_empty()
+        && v["experiment"] == h.experiment
+        && stage(v) != Some(Stage::Revised)
+        && v["resolution"]["outcome"] != "tested_unknown"
+        || v["id"] == h.topic
+            && same_subject(h, &v["subject"])
+            && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
 }
 
 pub(super) fn link_subject(state: &store::MeetingTopics, h: &mut Hint) {
@@ -209,6 +213,32 @@ impl Desktop {
 mod tests {
     use super::{Stage, conversation, hints, history, json, pending, store};
     #[test]
+    fn only_a_missing_result_allows_a_different_check_on_the_same_experiment() {
+        for (stage, outcome, allowed) in [
+            (Stage::Dismissed, "", false),
+            (Stage::Addressed, "tested_passed", false),
+            (Stage::Addressed, "tested_failed", false),
+            (Stage::Addressed, "tested_unknown", true),
+            (Stage::Pending, "", false),
+        ] {
+            let mut board = store::MeetingTopics {
+                memory: json!({"history":[
+                    {"state":"revised","experiment":"reload","intent":"earlier"},
+                    {"state":stage,"experiment":"reload","intent":"retry","resolution":{"outcome":outcome}}
+                ]}),
+                ..Default::default()
+            };
+            super::propose(
+                &mut board,
+                "a",
+                &json!({"kind":"ask","text":"What happened?","intent":"result","experiment":"reload"}),
+                &json!({"turn_id":2}),
+            );
+            assert_eq!(history(&board).len(), if allowed { 3 } else { 2 });
+        }
+    }
+
+    #[test]
     fn standalone_subjects_keep_separate_owners() {
         let mut state = store::MeetingTopics::default();
         let mut live = vec![];
@@ -279,7 +309,7 @@ mod tests {
         let before = state.topics.clone();
         let answer = json!({"phase":"discussion","changes":[{"id":"item-1","state":"answered","known":"Extra nodes","summary":"Extra nodes increased spending","turn_id":2,"quote":"More nodes","gaps":[]}]});
         conversation::merge(&mut state, &before, &turns, 1..2, &answer, Some("")).unwrap();
-        hints::remember_resolution(&mut state, &live[0], 2, "More nodes");
+        hints::remember_resolution(&mut state, &live[0], 2, "More nodes", false);
         assert_eq!(
             state.topics[0].fields["timeline"].as_array().unwrap().len(),
             2

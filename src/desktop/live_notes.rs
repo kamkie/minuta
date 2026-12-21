@@ -405,6 +405,10 @@ impl Desktop {
                 cx,
             )
             .when(
+                self.prefs.analysis && !self.paused && !state.personal_closed,
+                |h| h.child(self.talk_button(talk::Destination::Note, cx)),
+            )
+            .when(
                 !state.personal_closed
                     && !self.ui.add_topic
                     && !self.areas["manual"].read(cx).selected_range().is_empty(),

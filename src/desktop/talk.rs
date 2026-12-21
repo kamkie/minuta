@@ -12,9 +12,44 @@ pub(super) enum UseTurn {
     Action,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Destination {
+    Command,
+    Question,
+    Note,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub ms: u64,
+    pub text: String,
+    pub destination: Destination,
+    pub reply: Option<usize>,
+    pub topic_id: Option<String>,
+}
+
+impl Entry {
+    pub fn label(&self) -> &'static str {
+        match self.destination {
+            Destination::Question => tr("Private question", "Pytanie prywatne"),
+            Destination::Note => tr("Dictation", "Dyktowanie"),
+            Destination::Command => tr("Private command", "Polecenie prywatne"),
+        }
+    }
+}
+
+pub(super) fn read(dir: &Path) -> Result<Vec<Entry>> {
+    match fs::read(dir.join("voice-input.json")) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(super) struct Talk {
     pub holding: bool,
-    ask: bool,
+    destination: Destination,
     feed: live::Feed,
     release: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -73,16 +108,79 @@ impl Desktop {
         }
         self.request_with("ask", Some(draft), false, w, cx)
     }
-    pub(super) fn talk_button(&self, ask: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn dispatch_voice(
+        &mut self,
+        ms: u64,
+        destination: Destination,
+        text: String,
+        target: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let saved = self.remember_voice(ms, destination, &text, &target);
+        match destination {
+            Destination::Question => self.spoken_question(text, target, w, cx),
+            Destination::Note => self.execute_voice(
+                Intent {
+                    action: VoiceAction::Note,
+                    text,
+                },
+                w,
+                cx,
+            ),
+            Destination::Command => self.interpret_turn(text, target, w, cx),
+        }?;
+        if let Err(error) = saved {
+            self.message = format!(
+                "{} {error}",
+                tr(
+                    "Voice history could not be saved.",
+                    "Nie udało się zapisać historii głosowej."
+                )
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn remember_voice(
+        &mut self,
+        ms: u64,
+        destination: Destination,
+        text: &str,
+        target: &QuestionDraft,
+    ) -> Result<()> {
+        let Some(id) = &self.id else { return Ok(()) };
+        let dir = store::folder(&self.backend.root, id)?;
+        let mut entries = read(&dir)?;
+        entries.push(Entry {
+            ms,
+            text: text.to_owned(),
+            reply: target.reply,
+            topic_id: target.topic_id.clone(),
+            destination,
+        });
+        store::replace(
+            &dir.join("voice-input.json"),
+            serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?,
+        )?;
+        self.session.voice_entries = entries;
+        self.list.remeasure_items(0..self.lines.len() + 1);
+        Ok(())
+    }
+    pub(super) fn talk_button(
+        &self,
+        destination: Destination,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let active = self
             .session
             .talk
             .as_ref()
-            .is_some_and(|t| t.holding && t.ask == ask);
+            .is_some_and(|t| t.holding && t.destination == destination);
         let ready = self.session.talk.is_none() && !self.session.voice_pending && self.can_ask();
-        let label = if active {
-            tr("Listening…", "Słucham…")
-        } else if ask {
+        let label = if destination == Destination::Note {
+            tr("Hold to dictate", "Przytrzymaj, by dyktować")
+        } else if destination == Destination::Question {
             if self.thread_target(cx).reply.is_some() {
                 tr("Hold to reply", "Przytrzymaj, by odpowiedzieć")
             } else {
@@ -93,7 +191,11 @@ impl Desktop {
         };
         let c = cx.theme().colors;
         row()
-            .id(if ask { "hold-ask" } else { "hold-talk" })
+            .id(match destination {
+                Destination::Question => "hold-ask",
+                Destination::Command => "hold-talk",
+                Destination::Note => "hold-note",
+            })
             .test_support()
             .role(Role::Button)
             .aria_label(label)
@@ -101,7 +203,7 @@ impl Desktop {
             .flex_shrink_0()
             .gap_1()
             .px_2()
-            .py_1()
+            .h(px(23.))
             .bg(if active {
                 c.success.opacity(0.25)
             } else {
@@ -118,7 +220,7 @@ impl Desktop {
                     if v.session
                         .talk
                         .as_ref()
-                        .is_some_and(|t| t.holding && t.ask == ask)
+                        .is_some_and(|t| t.holding && t.destination == destination)
                     {
                         v.end_talk(false, cx);
                     }
@@ -128,7 +230,7 @@ impl Desktop {
                 d.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _, w, cx| {
-                        if let Err(e) = v.start_talk(ask, w, cx) {
+                        if let Err(e) = v.start_talk(destination, w, cx) {
                             v.message = e;
                         }
                         cx.notify();
@@ -164,11 +266,19 @@ impl Desktop {
             .gap_2()
             .p_2()
             .bg(cx.theme().colors.primary.opacity(0.12))
-            .child(self.small(state))
+            .child(self.small(state).truncate())
             .child(div().min_w_0().flex_1().truncate().child(words))
-            .child(self.small(tr("Teams mic unchanged", "Mikrofon Teams bez zmian")))
+            .child(
+                self.small(tr("Teams mic unchanged", "Mikrofon Teams bez zmian"))
+                    .truncate(),
+            )
     }
-    fn start_talk(&mut self, ask: bool, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn start_talk(
+        &mut self,
+        destination: Destination,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if self.session.talk.is_some()
             || !self.recording
             || self.paused
@@ -187,7 +297,8 @@ impl Desktop {
             let settings = s.settings.borrow().clone();
             (s.recorder.hold()?, settings, s.feed.clone())
         };
-        let target = if ask {
+        let ms = self.ms();
+        let target = if destination == Destination::Question {
             self.thread_target(cx)
         } else {
             self.voice_target(cx)
@@ -195,7 +306,7 @@ impl Desktop {
         let feed = live::Feed::default();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         self.session.talk = Some(Talk {
-            ask,
+            destination,
             holding: true,
             feed: feed.clone(),
             release: Some(tx),
@@ -234,11 +345,8 @@ impl Desktop {
                     if !sent || target.account != v.prefs.account || !v.prefs.analysis || !v.recording || v.paused {
                         return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
                     }
-                    if ask {
-                        v.spoken_question(text,target,w,cx)
-                    } else {
-                        v.interpret_turn(text,target,w,cx)
-                    }
+                    if text.trim().is_empty(){return Err(tr("Nothing heard. Hold and try again.","Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.").into())}
+                    v.dispatch_voice(ms,destination,text,target,w,cx)
                 });
                 if let Err(e) = result { v.message=e; }
             },
@@ -265,7 +373,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn interpret_turn(
+    pub(super) fn interpret_turn(
         &mut self,
         text: String,
         target: QuestionDraft,

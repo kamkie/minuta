@@ -104,7 +104,9 @@ The microphone and computer meters span −60 to 0 dBFS with fast attack and gra
 
 During recording, hold **Hold to talk** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
 
-Minuta separates the held microphone interval from the meeting audio and transcript. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
+Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
+
+In **My notes**, use **Hold to dictate** to append speech directly. Release to keep it or press **Esc** to cancel. As with typed notes, saved dictation is included in the full export. While you hold, the recording bar shows the live text. Confirmations float above the panels and dismiss after five seconds.
 
 In **Questions**, choose **Ask a follow-up** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
 
@@ -185,7 +187,7 @@ Before a call, open **Meeting goal and topics**. During recording, expand **Meet
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 
-Topics keep their insertion order across status changes and private follow-ups. Use the filters to narrow the list. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
+Topics keep their insertion order across status changes and private follow-ups. Use the filters to narrow the list. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer. The **Info** filter shows informational topics. Topics follow both sides of the conversation, including presentations. The goal helps rank hints. When the computer channel falls silent, suggestions can resume during solo work. Checks on the same test can share one hint. **Tested · Result unknown** records an attempt when the speaker has yet to confirm the result.
 
 - Select **＋ Add topic** once. Enter a title and press **Enter** or **Add**. Use **Cancel**, **×** or **Esc** to exit. **Restore draft** recovers the cancelled text within the meeting.
 - **Get hint** suggests how to return to the subject.
@@ -210,7 +212,7 @@ While notes are being prepared, the heading shows the title from the meeting lis
 
 Click a remote speaker in the transcript to correct the name or select **Others**. A channel-wide correction also covers earlier segments of a saved meeting and preserves manual edits. Speaker changes update the transcript and its Markdown copy. Regenerate notes separately to incorporate corrections.
 
-Open **Final note** for the generated summary or **Detailed notes** for the topic cards, personal notes and selected questions and answers. If a meeting has details but no final summary, Minuta opens **Detailed notes** first. The same row also contains **Transcript**, **Questions**, **Quality** and **Hint history**.
+The saved meeting opens on **Note** for a quick overview. **Details** contains supporting evidence, personal notes, selected questions and answers, and usage costs. **Topics** opens the board with filters for status, actions and spoken questions. With no final summary the app opens the board if available, then falls back to personal notes. Use **Questions** for private exchanges, **Transcript** for the timeline, **Hint history** for earlier suggestions and **Quality** for diagnostics.
 
 Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
@@ -224,7 +226,7 @@ With the local speaker runtime installed, select **Improve speaker attribution**
 
 The **Actions** filter collects personal tasks and actions across topics. Mark an item done or reopen it. A failed test finishes the attempt and keeps the reported issue available for follow-up. **Questions** gathers spoken questions, including tentative answers and questions where a speaker explicitly said the answer was unknown. Observation-only topics can appear as **Informational**.
 
-**Final note** opens with an overview. **Show details** reveals supporting evidence and recorded costs, including final generation. **Export overview** saves a separate Markdown file in the meeting folder. **Full export** opens the folder containing Minuta.md.
+**Export overview** saves a separate Markdown file in the meeting folder. **Full export** opens the folder containing Minuta.md.
 
 ## History and follow-ups
 
