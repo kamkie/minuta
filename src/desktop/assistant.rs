@@ -2075,6 +2075,54 @@ impl Desktop {
         true
     }
 
+    // A draft is only useful at the end of the answer it belongs to. Validate
+    // against the merged board and the current caption before normal ranking.
+    fn paused_follow_up(
+        &self,
+        topics: &store::MeetingTopics,
+        run: &hints::HintRun,
+        sent: &Sent,
+    ) -> Option<Value> {
+        if run.requested
+            || run.direct
+            || run.explore
+            || run.commentary
+            || !self.prefs.analysis
+            || !self.prefs.automatic
+            || !self.prefs.listen
+            || self.paused
+            || self.meter["interrupted"] == true
+            || self.meter["preview"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.transcript != sent.snapshot
+            || self.hints.iter().any(|h| !h.hidden)
+            || !self.session.held_hints.is_empty()
+            || topics.memory["phase"] != "discussion"
+        {
+            return None;
+        }
+        let last = self.turns.last()?.turn_id;
+        let line = self.lines.last()?;
+        if live::muted_line(line) || live::local(actions::split_line(line).1) {
+            return None;
+        }
+        opportunities::pending(topics).find_map(|(_, row)| {
+            let question = opportunities::linked_question(topics, row)?;
+            (opportunities::stage(row) == Some(Stage::Pending)
+                && row["source"]["turn_id"] == last
+                && matches!(row["kind"].as_str(), Some("ask" | "clarify" | "challenge"))
+                && question.state == store::AnswerState::Partial
+                && !question.gaps.is_empty()
+                && question.answer.as_ref()?["turn_id"] == last
+                && question
+                    .sources
+                    .iter()
+                    .any(|source| source["speaker"] == "Ja"))
+            .then(|| row.clone())
+        })
+    }
+
     fn complete_memory(
         &mut self,
         sent: Sent,
@@ -2087,8 +2135,8 @@ impl Desktop {
         let BoardUpdate {
             addressed,
             corrections,
-            hints,
-            hint_skip,
+            mut hints,
+            mut hint_skip,
         } = match merge_memory(
             &mut topics,
             &sent.snapshot,
@@ -2163,6 +2211,13 @@ impl Desktop {
         let mut held = None;
         let mut outcome = None;
         if let Some(mut run) = run {
+            if hints.is_empty()
+                && hint_skip == Some("mid_answer")
+                && let Some(draft) = self.paused_follow_up(&topics, &run, &sent)
+            {
+                hints.push(draft);
+                hint_skip = None;
+            }
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
@@ -2378,7 +2433,7 @@ mod tests {
                 v.session.hint_run = Some(Default::default());
                 let topic = json!({
                     "id":"release","title":"Rollout","status":"open","questions":[
-                        {"intent":"when","text":"Who and when?","sources":[{"turn_id":1}],
+                        {"intent":"when","text":"Who and when?","sources":[{"turn_id":1,"speaker":"Ja"}],
                          "answer":{"turn_id":2},"state":"partial","gaps":["Date"]},
                         {"intent":"old","text":"Where?","sources":[{"turn_id":77}],
                          "state":"partial","gaps":["Room"]}
@@ -2398,12 +2453,37 @@ mod tests {
                 };
                 let data = v.coaching(&sent);
                 assert_eq!(data["remote_caption"], true);
+                let mut board = store::MeetingTopics {
+                    topics:sent.before.clone(),
+                    memory:json!({"phase":"discussion","history":[{
+                        "state":"pending","kind":"clarify","intent":"when","id":"release",
+                        "text":"What is the ship date?", "source":{"turn_id":2}
+                    }]}),
+                    ..Default::default()
+                };
+                let mut run = super::hints::HintRun::default();
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
                 assert_eq!(
                     data["recent_gaps"],
                     json!([{"topic":"release","intent":"when","gaps":["Date"]}])
                 );
                 v.meter["preview"] = json!("");
                 assert_eq!(v.coaching(&sent)["remote_caption"], false);
+                let draft=v.paused_follow_up(&board,&run,&sent).unwrap();
+                v.meter["interrupted"]=json!(true);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                v.meter["interrupted"]=json!(false);
+                board.memory["history"][0]["source"]["turn_id"]=json!(1);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                board.memory["history"][0]["source"]["turn_id"]=json!(2);
+                let mut live=vec![];
+                assert_eq!(run.publish_items(&[draft],&mut board,&mut live,8000),"shown");
+                assert_eq!(live[0].text,"What is the ship date?");
+                assert_eq!(board.memory["history"][0]["at"],8000);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                board.memory["history"][0]["state"]=json!("pending");
+                board.topics[0].questions[0].state=store::AnswerState::Answered;
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
                 sent.before[0].questions[0].state = store::AnswerState::Answered;
                 assert_eq!(v.coaching(&sent)["recent_gaps"], json!([]));
             })
