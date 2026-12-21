@@ -1182,12 +1182,29 @@ impl Desktop {
     }
     fn guidance(&mut self, priority: String, requested: bool, cx: &App) -> Option<Value> {
         let qa = self
-            .questions
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, q)| self.prefs.use_qa && q.answer.is_some())
-            .map(|(i, q)| (i, q.topic_id.clone().unwrap_or_default()));
+            .session
+            .qa_due
+            .or_else(|| self.questions.iter().rposition(|q| q.answer.is_some()))
+            .filter(|_| self.prefs.use_qa)
+            .and_then(|i| {
+                self.questions
+                    .get(i)
+                    .filter(|q| q.answer.is_some())
+                    .map(|q| (i, q))
+            })
+            .map(|(i, q)| {
+                let id = q
+                    .topic_id
+                    .as_deref()
+                    .filter(|id| {
+                        self.topics
+                            .topics
+                            .iter()
+                            .any(|t| t.fields.get("id").is_some_and(|v| v == id))
+                    })
+                    .unwrap_or_default();
+                (i, id.to_owned())
+            });
         let explore = self.session.qa_due.is_some() && self.prefs.use_qa;
         let prior = self
             .hints
@@ -1418,20 +1435,26 @@ impl Desktop {
                 .active
                 .iter()
                 .enumerate()
-                .map(
-                    |(index, (_, text, intent))| json!({"index":index,"text":text,"intent":intent}),
-                )
+                .map(|(index, (id, text, intent))| {
+                    let mut data = json!({"index":index,"text":text,"intent":intent});
+                    if let Some(h) = self.hints.iter().find(|h| h.hint_id == *id) {
+                        data["topic"] = json!(h.topic);
+                        data["kind"] = json!(h.kind);
+                    }
+                    data
+                })
                 .collect(),
             last_qa: self
-                .questions
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, q)| self.prefs.use_qa && q.answer.is_some())
-                .map(|(i, q)| {
+                .session
+                .hint_run
+                .as_ref()
+                .and_then(|run| run.qa.as_ref())
+                .filter(|_| mode == "hint" && self.prefs.use_qa)
+                .and_then(|(i, topic)| self.questions.get(*i).map(|q| (i, topic, q)))
+                .map(|(i, topic, q)| {
                     format!(
                         "qa={i} topic={}\nPrivate question: {}\nAI hypothesis: {}",
-                        q.topic_id.as_deref().unwrap_or_default(),
+                        topic,
                         q.question.chars().take(350).collect::<String>(),
                         q.answer
                             .as_deref()

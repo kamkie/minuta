@@ -256,7 +256,8 @@ pub(super) fn merge(
                 } else {
                     q["index"].is_u64() && q["index"] == turn["index"]
                 };
-                same && q["quote"].as_str().is_some_and(|s| s.contains('?'))
+                same && (kind == Kind::Question
+                    || q["quote"].as_str().is_some_and(|s| s.contains('?')))
             })
         {
             continue;
