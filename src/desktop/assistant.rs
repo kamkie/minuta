@@ -973,9 +973,6 @@ impl Desktop {
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
-            if enabled && requested {
-                guidance["voice_request"] = json!(self.session.voice_hint.take());
-            }
             if !more
                 && (self.session.goal_requested
                     || refreshing && self.get("goal", cx).trim().is_empty())
@@ -1262,8 +1259,9 @@ impl Desktop {
             live::meeting_speech(preview)
         };
         let preview = audible.trim();
+        let voice_request = self.session.voice_hint.take().filter(|_| requested);
         if self.prefs.voice_commands
-            && self.session.voice_hint.is_none()
+            && voice_request.is_none()
             && preview.is_empty()
             && !self.has_meeting_speech()
         {
@@ -1293,10 +1291,8 @@ impl Desktop {
             && priority.is_empty()
             && self.prefs.listen
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
-        let reword = requested
-            && self.session.voice_hint.is_none()
-            && priority.is_empty()
-            && !prior.is_empty();
+        let reword =
+            requested && voice_request.is_none() && priority.is_empty() && !prior.is_empty();
         let explicitly_requested = requested;
         let requested = requested || explore;
 
@@ -1374,6 +1370,7 @@ impl Desktop {
                         })
                 }),
             requested: explicitly_requested,
+            voice_request: voice_request.clone(),
             reword,
             echoes,
             goal: self.get("goal", cx),
@@ -1404,6 +1401,7 @@ impl Desktop {
             "hint_mode":if explicitly_requested {"manual"} else if direct && !requested {"direct"} else {"auto"},
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"interim":interim,
+            "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
             "opportunities": opportunities::pending(&self.topics).take(12).map(|(_,r)|json!({"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
@@ -1655,6 +1653,7 @@ impl Desktop {
             if self.session.failed.contains(&mode) {
                 // A terminal error ends the batch. A later refresh starts with fresh intent.
                 self.session.hint_requested = false;
+                self.session.voice_hint = None;
                 self.session.priority.clear();
                 self.session.refresh_board = false;
                 self.session.goal_requested = false;
@@ -1843,6 +1842,7 @@ impl Desktop {
         if let Some(run) = run {
             if run.requested && !self.session.hint_requested {
                 self.session.hint_requested = true;
+                self.session.voice_hint.clone_from(&run.voice_request);
                 self.session.priority.clone_from(&run.priority);
             }
             if run.explore && self.session.qa_due.is_none() && self.prefs.use_qa {
@@ -2453,7 +2453,10 @@ mod tests {
                 let draft = "Ja · The next issue is pricing";
                 v.meter = json!({"preview":draft});
                 v.session.hint_requested = true;
+                v.session.voice_hint = Some("Pricing".into());
                 let live = v.guidance(String::new(), true, cx).unwrap();
+                assert_eq!(live["voice_request"], "Pricing");
+                assert!(v.session.voice_hint.is_none());
                 assert_eq!(live["hint_mode"], "manual");
                 assert_eq!(live["interim"], draft);
                 assert!(live["commentary"].is_null());
@@ -2462,6 +2465,7 @@ mod tests {
                 v.meter["preview"] = json!("");
                 v.session.hint_requested = true;
                 let completed = v.guidance(String::new(), true, cx).unwrap();
+                assert!(completed["voice_request"].is_null());
                 assert_eq!(completed["interim"], "");
                 assert_eq!(completed["commentary"]["turn_id"], rows[1].turn_id);
             });

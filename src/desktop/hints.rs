@@ -17,6 +17,7 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
     pub skip_reply: bool,

@@ -361,9 +361,16 @@ impl Desktop {
             VoiceAction::AddAction => self.add_task(intent.text, None, cx),
             VoiceAction::DismissHints => self.dismiss_cues(cx),
             VoiceAction::Hint => {
-                self.session.voice_hint = Some(intent.text);
+                self.session.priority.clear();
+                self.session.voice_hint = (!intent.text.trim().is_empty()).then_some(intent.text);
                 let result = self.command(A::Hint, w, cx);
-                if result.is_err() {
+                if result.is_err()
+                    || !self.recording
+                    || self.session.finishing
+                    || self.busy.is_some()
+                    || self.streams.contains_key("final")
+                {
+                    self.session.hint_requested = false;
                     self.session.voice_hint = None;
                 }
                 result
@@ -1458,6 +1465,9 @@ impl Desktop {
 
 impl Desktop {
     pub(super) fn click(&mut self, action: UiAction, w: &mut Window, cx: &mut Context<Self>) {
+        if action == A::Hint {
+            self.session.voice_hint = None;
+        }
         if action == A::Dismiss && self.ui.blocked_close {
             self.ui.blocked_close = false;
             cx.notify();
