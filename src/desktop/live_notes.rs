@@ -9,6 +9,7 @@ pub(super) enum NotesSection {
     Personal,
     Topics,
     Goal,
+    References,
 }
 
 pub(super) struct NotesView {
@@ -40,8 +41,8 @@ impl Workspace {
         }
         self.notes = NotesView::default();
         self.folded = false;
-        self.notes.goal_open = goal_visible || self.goal || self.references;
-        if self.notes.goal_open || self.add_topic {
+        self.notes.goal_open = goal_visible || self.goal;
+        if self.notes.goal_open || self.references || self.add_topic {
             self.no_notes = false;
             self.folded = false;
         }
@@ -132,6 +133,7 @@ impl Desktop {
                 &mut state.topics_closed
             }
             NotesSection::Goal => &mut state.goal_open,
+            NotesSection::References => &mut self.ui.references,
         };
         *toggle = !*toggle;
         if section == NotesSection::Goal {
@@ -314,20 +316,10 @@ impl Desktop {
             .flex_shrink_0()
             .flex_wrap()
             .child(heading(t("Live notes"), c.primary))
-            .when(ai, |h| h.child(self.stats("memory", cx)))
-            .when(!ai, |h| h.child(div().flex_1()))
-            .child(
-                self.control(
-                    A::ToggleNotes(NotesSection::Goal),
-                    tr("Goal and reference files", "Cel i pliki źródłowe"),
-                    state.goal_open,
-                    true,
-                    cx,
-                )
-                .p_0()
-                .size(px(26.))
-                .child(icon(Glyph::ClipboardCheck, 16., cx)),
-            )
+            .child(div().flex_1())
+            .when(ai && self.ui.no_hints, |h| {
+                h.child(self.analysis_status(cx))
+            })
             .child(
                 self.control(
                     A::Fold,
@@ -370,10 +362,23 @@ impl Desktop {
             .overflow_y_scroll()
             .vertical_scrollbar(&state.scroll)
             .track_scroll(&state.scroll);
+        body = body.child(self.note_section(
+            NotesSection::Goal,
+            t("Meeting goal").into(),
+            !state.goal_open,
+            cx,
+        ));
         if state.goal_open {
-            body = body
-                .child(self.goal_view(cx))
-                .child(self.references_view(cx));
+            body = body.child(self.goal_view(cx));
+        }
+        body = body.child(self.note_section(
+            NotesSection::References,
+            format!("{} · {}", t("Reference files"), self.session.files.len()),
+            !self.ui.references,
+            cx,
+        ));
+        if self.ui.references {
+            body = body.child(self.references_view(cx));
         }
         let personal = self
             .note_section(
@@ -394,9 +399,9 @@ impl Desktop {
                         true,
                         cx,
                     )
-                    .p_0()
-                    .size(px(24.))
-                    .child(icon(Glyph::ListChecks, 16., cx)),
+                    .px_1()
+                    .text_xs()
+                    .child(tr("Create topic", "Utwórz temat")),
                 )
             });
         body = body.child(personal);

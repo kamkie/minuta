@@ -17,6 +17,8 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub direct: bool,
+    pub explore: bool,
     pub skip_reply: bool,
     pub reword: bool,
     pub echoes: HashSet<String>,
@@ -50,6 +52,7 @@ pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
             .iter()
             .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
 }
+#[cfg(test)]
 pub(super) fn records(raw: &str) -> Vec<Value> {
     if raw.trim() == "NOOP" {
         return vec![json!({"checks":[]})];
@@ -126,6 +129,7 @@ pub(super) fn resolves(item: &Value, intent: &str) -> bool {
 }
 
 impl HintRun {
+    #[cfg(test)]
     pub fn dismiss(
         &self,
         items: &[Value],
@@ -206,6 +210,7 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = &self.qa
                 && item["qa"].as_u64() == Some(*index as u64)
             {
@@ -351,6 +356,7 @@ impl HintRun {
         }
         selected
     }
+    #[cfg(test)]
     pub fn preview(&mut self, raw: &str, state: &MeetingTopics, live: &mut Vec<Hint>) {
         for (_, h) in self.ranked(&records(raw), state, live, true) {
             if live
@@ -373,6 +379,7 @@ impl HintRun {
             }
         }
     }
+    #[cfg(test)]
     pub fn publish(
         &mut self,
         raw: &str,
@@ -380,8 +387,16 @@ impl HintRun {
         live: &mut Vec<Hint>,
         ms: u64,
     ) -> &'static str {
-        let items = records(raw);
-        let selected = self.ranked(&items, state, live, false);
+        self.publish_items(&records(raw), state, live, ms)
+    }
+    pub fn publish_items(
+        &mut self,
+        items: &[Value],
+        state: &mut MeetingTopics,
+        live: &mut Vec<Hint>,
+        ms: u64,
+    ) -> &'static str {
+        let selected = self.ranked(items, state, live, false);
         let outcome = if !selected.is_empty() || self.timing.first_visible_ms.is_some() {
             "shown"
         } else if items.iter().any(|v| v["kind"].is_string()) {

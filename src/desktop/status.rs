@@ -33,10 +33,6 @@ impl Desktop {
         }
         Some(match self.streams.keys().next().copied() {
             Some("memory") => tr("Analyzing the conversation…", "Analizuję rozmowę…"),
-            Some("hint") if self.session.finishing => {
-                tr("Checking open topics…", "Sprawdzam otwarte tematy…")
-            }
-            Some("hint") => tr("Preparing hints…", "Przygotowuję podpowiedzi…"),
             Some("ask") => t("Preparing an answer…"),
             Some("final") => tr(
                 "Preparing full meeting notes…",

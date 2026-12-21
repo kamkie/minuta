@@ -62,8 +62,6 @@ pub(super) enum UiAction {
     Hint,
     Summary,
     Final,
-    PauseHints,
-    Expire(usize),
     Address(usize),
     Promote(usize),
     Compare(usize),
@@ -154,6 +152,7 @@ pub(super) enum UiAction {
     LangRemove(usize),
     TermRemove(usize),
     FilesRef,
+    FolderRef,
     Image,
     ImportTeams,
     ApplyTeams,
@@ -273,7 +272,7 @@ impl Desktop {
         }
         self.session.voice_pending = true;
         let generation = self.generation;
-        let model = self.get("hint_model", cx);
+        let model = self.get("memory_model", cx);
         let profile = self.prefs.account.clone();
         let account = profile.clone();
         let dir = self.backend.root.join(&id);
@@ -344,7 +343,7 @@ impl Desktop {
                     reply: None,
                     ..self.question_state(cx)
                 };
-                self.request_with("ask", Some(draft), w, cx)
+                self.request_with("ask", Some(draft), false, w, cx)
             }
             VoiceAction::Hint => self.command(A::Hint, w, cx),
             VoiceAction::Note => {
@@ -445,9 +444,7 @@ impl Desktop {
         if self.recording && !relabeled && !display_only && !muted_only && !changed_mute {
             self.session.latest_change_ms = ms;
             self.session.hint_block = None;
-            for key in ["hint", "memory"] {
-                self.session.waiting.entry(key).or_insert(ms);
-            }
+            self.session.waiting.entry("memory").or_insert(ms);
             let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
             let late_mic = lines
                 .iter()
@@ -1005,18 +1002,13 @@ impl Desktop {
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
         self.update_activity(now, cx);
-        let mut preview = false;
         for (&mode, stream) in &mut self.streams {
             if stream.drain(mode) {
                 if mode == "ask" {
                     self.ui.answer_scroll.scroll_to_bottom();
                 }
-                preview |= mode == "hint";
                 cx.notify();
             }
-        }
-        if preview {
-            self.stream_hints(cx);
         }
         if let Some(rx) = &self.progress
             && let Some((i, n)) = rx.try_iter().last()
@@ -1595,51 +1587,36 @@ impl Desktop {
             A::Ask | A::Hint | A::Summary | A::Final => {
                 let key = match action {
                     A::Ask => "ask",
-                    A::Hint => "hint",
+                    A::Hint => "memory",
                     A::Summary => {
                         self.session.refresh_board = true;
                         "memory"
                     }
                     _ => "final",
                 };
-                if key == "hint" {
+                if action == A::Hint {
                     self.log("hint_requested");
                     self.session.hint_requested = true;
+                }
+                if key == "memory" {
                     self.session.analysis_misses = 0;
-                    self.session.hint_misses = 0;
-                    self.session.retry_hint_at = None;
                     self.session.retry_analysis_at = None;
                 }
-                self.session
-                    .failed
-                    .retain(|v| *v != key && !(key == "hint" && *v == "memory"));
+                self.session.failed.retain(|v| *v != key);
                 self.request(key, w, cx)?;
-                if key == "hint"
-                    && self.last_analysis != self.transcript
-                    && !self.streams.contains_key("memory")
-                {
-                    self.request("memory", w, cx)?;
-                }
             }
-            A::PauseHints => self.session.timers_paused = !self.session.timers_paused,
             A::Promote(i) => self.promote(i, cx)?,
-            A::Expire(i) | A::Address(i) => {
+            A::Address(i) => {
                 let ms = self.ms();
                 if let Some(h) = self.hints.get_mut(i) {
                     if h.record.is_none() {
                         hints::remember(&mut self.topics, h, ms);
+                    } else {
+                        opportunities::link_subject(&self.topics, h);
                     }
                     h.hidden = true;
                     h.pinned = false;
-                    opportunities::change(
-                        &mut self.topics,
-                        h,
-                        if matches!(action, A::Address(_)) {
-                            Stage::Addressed
-                        } else {
-                            Stage::Unaddressed
-                        },
-                    );
+                    opportunities::change(&mut self.topics, h, Stage::Addressed);
                     self.persist_pins(cx)?;
                 }
             }
@@ -1858,11 +1835,8 @@ impl Desktop {
         if let Some(h) = self.hints.get_mut(index) {
             if pin {
                 h.pinned = !h.pinned;
-                if !h.pinned {
-                    if !hints::subject_open(&self.topics, h) {
-                        self.session.undone = Some(A::Pin(index));
-                    }
-                    h.remaining = h.lifetime;
+                if !h.pinned && !hints::subject_open(&self.topics, h) {
+                    self.session.undone = Some(A::Pin(index));
                 }
                 h.hidden = false;
             } else {
@@ -2019,6 +1993,11 @@ impl Desktop {
             _ => return Ok(()),
         };
         *flag = !*flag;
+        if arg == Flag::UseQa && !self.prefs.use_qa {
+            self.session.qa_due = None;
+            self.session.socket = Default::default();
+            self.session.socket_account.clear();
+        }
         if arg == Flag::Analysis {
             self.sync_models(w, cx);
         }

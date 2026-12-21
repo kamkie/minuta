@@ -261,7 +261,10 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         ),
     ]);
     if let Some(tasks) = cost["tasks"].as_array() {
-        for (mode, label) in [("hint", t("Hint cache")), ("memory", t("Topic cache"))] {
+        for (mode, label) in [
+            ("hint", t("Hint cache")),
+            ("memory", t("Live analysis cache")),
+        ] {
             if let Some(rate) = super::billing::cache_rate(tasks, mode) {
                 rows.push((label, rate));
             }
@@ -701,74 +704,42 @@ impl Desktop {
         })
         .into()
     }
-    pub(super) fn stats(&self, mode: &str, cx: &Context<Self>) -> Div {
-        let operation = self.streams.get(mode);
+    pub(super) fn analysis_status(&self, cx: &Context<Self>) -> Div {
+        let operation = self.streams.get("memory");
         let running = operation.is_some();
         // Wrap header actions around the whole group. Keep its slots even between updates.
-        let mut d = row()
+        let d = row()
             .flex_grow_1()
             .flex_shrink_0()
             .justify_end()
             .gap_1p5()
             .child(div().size(px(13.)).when(running, |slot| {
                 slot.child(
-                    gpui_kit::component::spinner::Spinner::new()
-                        .with_size(px(13.))
-                        .color(cx.theme().primary),
+                    div().id("analysis-spinner").test_support().child(
+                        gpui_kit::component::spinner::Spinner::new()
+                            .with_size(px(13.))
+                            .color(cx.theme().primary),
+                    ),
                 )
             }));
-        if self.prefs.metrics {
-            let timing = self
-                .session
-                .elapsed
-                .get(mode)
-                .map(|ms| format!("{:.1} s", *ms as f32 / 1000.))
-                .unwrap_or_else(|| "—".into());
-            d = d.child(
-                self.control_in(
-                    if mode == "hint" {
-                        "stats-hint/"
-                    } else {
-                        "stats-notes/"
-                    },
-                    A::Bill,
-                    t("Costs and response times"),
-                    false,
-                    true,
-                    cx,
-                )
-                .label(timing)
-                .h(px(22.))
-                .min_w(px(44.))
-                .px_1()
-                .text_size(px(11.))
-                .bg(cx.theme().secondary),
-            );
-        }
-        if mode != "hint" && !self.prefs.metrics {
-            return d;
-        }
-        let paused = self.paused || (mode == "hint" && self.reading_hints());
-        let label = if paused {
-            t("Paused").to_owned()
-        } else if let Some(reply) = operation {
+        let paused = self.paused && operation.is_none();
+        let label = if let Some(reply) = operation {
+            let queued = self.session.hint_requested;
             let secs = reply.started.elapsed().as_secs();
-            if self.prefs.metrics && secs > 0 {
+            if queued {
+                let status = tr("Hint queued", "W kolejce");
+                format!("{status} · {secs} s")
+            } else if secs > 0 {
                 format!("{secs} s")
             } else {
                 tr("Working…", "Pracuję…").into()
             }
-        } else if mode == "hint" {
-            self.hint_status(cx)
+        } else if paused {
+            t("Paused").to_owned()
         } else {
-            String::new()
+            self.hint_status(cx)
         };
-        let id = match (mode, paused) {
-            ("hint", true) => "hints-paused",
-            ("hint", false) => "hints-timer",
-            (_, true) => "notes-paused",
-            (_, false) => "notes-timer",
-        };
+        let id = "hints-timer";
         d.child(
             self.small(label.clone())
                 .id(id)
@@ -776,9 +747,7 @@ impl Desktop {
                 .test_support()
                 .min_w(px(if self.prefs.polish { 78. } else { 56. }))
                 .whitespace_nowrap()
-                .when(paused, |d| {
-                    d.text_color(Self::timer_color(mode == "hint", cx))
-                }),
+                .when(paused, |d| d.text_color(Self::timer_color(true, cx))),
         )
     }
     fn advice(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -795,26 +764,9 @@ impl Desktop {
                 } else {
                     t("Hints").into()
                 },
-                c.primary,
+                accent,
             ))
-            .child(self.stats("hint", cx))
-            .child(
-                self.button(
-                    A::PauseHints,
-                    if self.session.timers_paused {
-                        "▶"
-                    } else {
-                        "Ⅱ"
-                    },
-                    cx,
-                )
-                .tooltip(t(if self.session.timers_paused {
-                    "Resume timers"
-                } else {
-                    "Pause timers"
-                }))
-                .px_1(),
-            );
+            .child(self.analysis_status(cx));
         if self.session.undone.is_some() {
             header = header.child(self.button(A::UndoHint, t("Undo"), cx));
         }
@@ -867,8 +819,6 @@ impl Desktop {
         if count == 0 {
             items = items.child(self.small(self.hint_placeholder()));
         }
-        let timers_paused = self.paused || self.reading_hints();
-        let timer_color = Self::timer_color(timers_paused, cx);
         let mut visible = self
             .hints
             .iter()
@@ -890,47 +840,29 @@ impl Desktop {
             } else {
                 accent
             };
+            let title = topic
+                .map(|n| self.topics.topics[n].title.as_str())
+                .unwrap_or(&h.subject);
             let toolbar = row()
-                .gap_1p5()
+                .gap_1()
+                .flex_wrap()
                 .child(
                     heading(h.label(), color)
                         .rounded_md()
                         .bg(color.opacity(0.13))
-                        .px_2()
-                        .py_1(),
+                        .px_1()
+                        .py_0p5(),
                 )
+                .child(self.small(title.to_owned()).min_w_0().flex_1().truncate())
                 .when(previous.is_some(), |d| {
                     d.child(self.small(t("Updated")).text_color(accent))
                 })
-                .child(div().flex_1())
                 .child(
-                    self.control(
-                        A::Pin(i),
-                        if h.pinned {
-                            tr("Unpin", "Odepnij")
-                        } else {
-                            tr("Pin", "Przypnij")
-                        },
-                        h.pinned,
-                        true,
-                        cx,
-                    )
-                    .size(px(28.))
-                    .p_0()
-                    .child(icon(Glyph::Pin, 16., cx).when(h.pinned, |i| i.text_color(c.primary))),
+                    self.button(A::Address(i), t("Addressed"), cx)
+                        .text_xs()
+                        .px_1(),
                 )
-                .child(
-                    self.control(
-                        A::Hide(i),
-                        tr("Dismiss hint", "Ukryj podpowiedź"),
-                        false,
-                        true,
-                        cx,
-                    )
-                    .size(px(28.))
-                    .p_0()
-                    .child(icon(Glyph::X, 16., cx)),
-                );
+                .child(self.button(A::Hide(i), t("Dismiss"), cx).text_xs().px_1());
             let mut words = column().gap_1p5().flex_shrink_0().child(toolbar).child(
                 column()
                     .gap_1()
@@ -945,9 +877,6 @@ impl Desktop {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(h.text.clone()),
                     )
-                    .when_some(topic, |d, n| {
-                        d.child(self.small(format!("{}  ›", self.topics.topics[n].title)))
-                    })
                     .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(n) = topic {
                             v.reveal_topic(n, w);
@@ -999,69 +928,63 @@ impl Desktop {
             if self.session.why {
                 words = words.child(self.small(h.why.clone()));
             }
-            if !h.pinned {
-                words = words.child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id(("hint-track", i))
-                                .test_support()
-                                .flex_1()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(c.secondary)
-                                .child(
-                                    div().h_full().rounded_full().bg(timer_color).w(relative(
-                                        (h.remaining.as_secs_f32()
-                                            / h.lifetime.as_secs_f32().max(1.))
+            let timers_paused = h.pinned || self.paused || self.reading_hints();
+            let timer_color = Self::timer_color(timers_paused, cx);
+            let label = t(if h.pinned {
+                "Resume this hint"
+            } else {
+                "Pause this hint"
+            });
+            words = words.child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("hint-track", i))
+                            .test_support()
+                            .flex_1()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(c.secondary)
+                            .child(
+                                div().h_full().rounded_full().bg(timer_color).w(relative(
+                                    (h.remaining.as_secs_f32() / h.lifetime.as_secs_f32().max(1.))
                                         .min(1.),
-                                    )),
-                                ),
-                        )
-                        .child(div().flex_shrink_0().w(px(7.)).h(px(9.)).when(
-                            timers_paused,
-                            |slot| {
-                                slot.child(
-                                    div()
-                                        .id(("hint-pause", i))
-                                        .test_support()
-                                        .aria_label(t("Paused"))
-                                        .size_full()
-                                        .border_x_2()
-                                        .border_color(timer_color),
-                                )
-                            },
-                        ))
-                        .child(
-                            self.small(format!("{} s", h.remaining.as_secs_f32().ceil() as u64))
-                                .min_w(px(29.))
-                                .when(timers_paused, |d| d.text_color(timer_color))
-                                .text_right(),
-                        ),
-                );
-            }
-            let controls = row()
-                .gap_2()
-                .child(
-                    self.button(A::Address(i), t("Addressed"), cx)
-                        .text_xs()
-                        .px_1(),
-                )
-                .when(!h.pinned, |d| {
-                    d.child(
-                        self.button(A::Expire(i), t("Time out"), cx)
-                            .text_xs()
-                            .px_1(),
+                                )),
+                            ),
                     )
-                });
-            items = items.child(
-                words
-                    .child(controls)
-                    .py_2p5()
-                    .border_b_1()
-                    .border_color(c.border),
+                    .child(
+                        self.control(A::Pin(i), label, h.pinned, true, cx)
+                            .tooltip(label)
+                            .h(px(23.))
+                            .px_1()
+                            .text_xs()
+                            .child(div().flex_shrink_0().w(px(7.)).h(px(9.)).when(
+                                timers_paused,
+                                |slot| {
+                                    slot.child(
+                                        div()
+                                            .id(("hint-pause", i))
+                                            .test_support()
+                                            .aria_label(t("Paused"))
+                                            .size_full()
+                                            .border_x_2()
+                                            .border_color(timer_color),
+                                    )
+                                },
+                            ))
+                            .child(
+                                self.small(format!(
+                                    "{} s",
+                                    h.remaining.as_secs_f32().ceil() as u64
+                                ))
+                                .text_color(timer_color)
+                                .min_w(px(35.))
+                                .text_right(),
+                            ),
+                    ),
             );
+            items = items.child(words.py_2p5().border_b_1().border_color(c.border));
         }
         column()
             // Wide and stacked layouts have different parents behind the hints.

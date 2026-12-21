@@ -51,19 +51,7 @@ fn matches_row(v: &Value, h: &Hint) -> bool {
         && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
 }
 
-pub(super) fn record(
-    state: &mut store::MeetingTopics,
-    h: &mut Hint,
-    ms: u64,
-    previous: Option<usize>,
-    status: Stage,
-) {
-    if !state.memory.is_object() {
-        state.memory = json!({});
-    }
-    if !state.memory["history"].is_array() {
-        state.memory["history"] = json!([]);
-    }
+pub(super) fn link_subject(state: &store::MeetingTopics, h: &mut Hint) {
     if h.topic.is_empty()
         && !h.subject.is_empty()
         && !conversation::removed(&state.memory, &h.subject)
@@ -77,11 +65,37 @@ pub(super) fn record(
             h.topic = board::topic_key(t);
         }
     }
+}
+
+pub(super) fn record(
+    state: &mut store::MeetingTopics,
+    h: &mut Hint,
+    ms: u64,
+    previous: Option<usize>,
+    status: Stage,
+) {
+    link_subject(state, h);
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    if !state.memory["history"].is_array() {
+        state.memory["history"] = json!([]);
+    }
     let rows = state.memory["history"].as_array_mut().unwrap();
     let prior = previous.or_else(|| rows.iter().rposition(|v| waiting(v) && matches_row(v, h)));
     if let Some(i) = prior
         && let Some(old) = rows.get_mut(i)
     {
+        if stage(old) == Some(Stage::Pending) && old["text"] == h.text {
+            let source = old["source"].take();
+            *old = snapshot(h);
+            old["at"] = json!(ms);
+            old["state"] = json!(status);
+            old["qa"] = json!(h.qa);
+            old["source"] = source;
+            h.record = Some(i);
+            return;
+        }
         old["state"] = json!(Stage::Revised);
     }
     let mut row = snapshot(h);
@@ -212,6 +226,20 @@ mod tests {
         run.publish(release, &mut state, &mut live, 2);
         assert_eq!(pending(&state).count(), 1);
         assert!(history(&state)[1]["previous"].is_null());
+    }
+    #[test]
+    fn restored_hint_matches_a_topic_added_after_ranking() {
+        let mut state = store::MeetingTopics::default();
+        let mut h =
+            super::hint_from(&json!({"subject":"Cloud","kind":"ask","text":"What changed?"}))
+                .unwrap();
+        let turns =
+            [json!({"index":0,"speaker":"Ada","text":"Costs rose","turn_id":1,"time":"00:01"})];
+        let change = json!({"phase":"discussion","changes":[{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"Higher spend"}]});
+        conversation::merge(&mut state, &[], &turns, 0..1, &change, Some("")).unwrap();
+        super::record(&mut state, &mut h, 1000, None, Stage::Addressed);
+        assert_eq!(h.topic, "item-1");
+        assert_eq!(history(&state)[0]["id"], "item-1");
     }
     #[test]
     fn pending_to_live_to_late_answer_with_retracted_evidence() {
