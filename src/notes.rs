@@ -284,7 +284,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         if let Some(wording) = &extra.hint_preferences {
             instructions.push_str(r#"
 Return hints in the same board object as changes and addressed. Example {"phase":"discussion","changes":[],"hints":[{"kind":"ask","topic":"item-1","intent":"release-approver","text":"Who signs off?","why":"Owner missing","ttl_s":45}]}.
-When guidance.live_hints is true, prioritize timely things Ja can say, starting with direct replies, then useful questions or clarifications. Use the speaker's language. Combine new speech, guidance.interim, the current board and its updates. Use [] for silence or when live_hints is false. Use [] during solo narration over incidental media. A manual request can ask for a useful example or a question about the current subject. Treat recent_hints, current, pinned, dismissed, resolved and private last_qa as context. Keep private hypotheses distinct from meeting evidence. Set qa to the private question index when that exchange informs a cue. Reuse an existing open topic id in topic or supply the matching new title in subject. Reuse the same intent for a pending opportunity promoted to hints. Use update with the matching guidance.current index for wording changes. Give distinct openings distinct intents. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
+When guidance.live_hints is true, prioritize timely things Ja can say, starting with direct replies, then useful questions or clarifications. For guidance.direct, draft a short response to the participant's latest request. Ground yes/no answers and commitments in Ja's explicit statements. Suggest verification when information is missing. Treat Ja's own questions as open items for the other speakers. Use the speaker's language. Combine new speech, guidance.interim, the current board and its updates. Use [] for silence or when live_hints is false. Use [] during solo narration over incidental media. A manual request can ask for a useful example or a question about the current subject. Treat recent_hints, current, pinned, dismissed, resolved and private last_qa as context. Keep private hypotheses distinct from meeting evidence. Set qa to the private question index when that exchange informs a cue. Reuse an existing open topic id in topic or supply the matching new title in subject. Reuse the same intent for a pending opportunity promoted to hints. Use update with the matching guidance.current index for wording changes. Give distinct openings distinct intents. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
 Hint wording preferences: "#);
             instructions.push_str(wording);
         }
@@ -1921,6 +1921,8 @@ mod tests {
             for part in [
                 "short cues",
                 "An update index identifies an existing cue",
+                "For guidance.direct",
+                "Suggest verification",
                 "track dates",
                 "private clue",
                 "recent cue",
