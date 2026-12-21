@@ -944,7 +944,7 @@ pub fn export_overview(dir: &Path, text: &str) -> Result<std::path::PathBuf> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(message)?;
     writeln!(tmp, "{}", overview.replace(NOTE_MARKER, "")).map_err(message)?;
     let path = dir.join(format!(
-        "Overview-{}.md",
+        "Note-{}.md",
         chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
     ));
     tmp.persist_noclobber(&path).map_err(|e| message(e.error))?;
@@ -973,7 +973,14 @@ mod tests {
         assert_eq!(note_layers(note), (short, body.as_str()));
         assert_eq!(details, "### Logs");
         let dir = tempfile::tempdir().unwrap();
-        let exported = fs::read_to_string(export_overview(dir.path(), &input).unwrap()).unwrap();
+        let path = export_overview(dir.path(), &input).unwrap();
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Note-")
+        );
+        let exported = fs::read_to_string(path).unwrap();
         assert!(exported.contains(short) && exported.contains("Verify Friday."));
         assert!(!exported.contains("Logs") && !exported.contains(NOTE_MARKER));
         let missing = input.replace(NOTE_MARKER, "");
