@@ -32,6 +32,13 @@ impl Desktop {
             ..self.question_state(cx)
         }
     }
+    pub(super) fn fresh_voice_question(&self, cx: &App) -> QuestionDraft {
+        QuestionDraft {
+            reply: None,
+            topic_id: None,
+            ..self.voice_target(cx)
+        }
+    }
     fn thread_target(&self, cx: &App) -> QuestionDraft {
         let mut target = self.voice_target(cx);
         if target.reply.is_none() && target.topic_id.is_none() {
@@ -391,16 +398,7 @@ impl Desktop {
         }
         self.close_modal(w, cx);
         match op {
-            UseTurn::Ask => self.spoken_question(
-                text,
-                QuestionDraft {
-                    reply: None,
-                    topic_id: None,
-                    ..self.voice_target(cx)
-                },
-                w,
-                cx,
-            ),
+            UseTurn::Ask => self.spoken_question(text, self.fresh_voice_question(cx), w, cx),
             UseTurn::Thread => self.spoken_question(text, self.thread_target(cx), w, cx),
             UseTurn::Note => self.execute_voice(
                 Intent {

@@ -354,7 +354,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         match intent.action {
-            VoiceAction::Ask => self.spoken_question(intent.text, self.voice_target(cx), w, cx),
+            VoiceAction::Ask => {
+                self.spoken_question(intent.text, self.fresh_voice_question(cx), w, cx)
+            }
             VoiceAction::AddAction => self.add_task(intent.text, None, cx),
             VoiceAction::DismissHints => self.dismiss_cues(cx),
             VoiceAction::Hint => self.command(A::Hint, w, cx),

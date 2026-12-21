@@ -86,6 +86,8 @@ fn intentional_speech_keeps_reply_and_retroactive_actions_separate(cx: &mut Test
             assert_eq!(target.topic_id.as_deref(),Some("fire"));
             assert_eq!(target.reply,Some(0));
             assert!(target.text.is_empty());
+            let fresh=v.fresh_voice_question(cx);
+            assert!(fresh.reply.is_none() && fresh.topic_id.is_none());
             v.captions("[00:00] Ja · Check the export".into(),cx);
             v.click(A::Edit(0),w,cx);
             v.click(A::UseTurn(super::talk::UseTurn::Action),w,cx);
