@@ -173,20 +173,55 @@ pub(super) fn apply(
         }
         board.memory["task_results"][id] =
             json!({"outcome":status,"turn_id":turn["turn_id"],"quote":quote});
-        if !h.intent.is_empty() {
-            let key = board::topic_key(topic);
-            for r in board.memory["history"].as_array_mut().into_iter().flatten() {
-                if r["id"] == key
-                    && r["intent"] == h.intent
-                    && (opportunities::waiting(r) || opportunities::stage(r) == Some(Stage::Live))
-                {
-                    r["state"] = json!(Stage::Addressed);
-                    r["resolution"] =
-                        json!({"turn_id":turn["turn_id"],"quote":quote,"outcome":status});
-                }
+        close_cues(board, id, &board::topic_key(topic), &h.intent);
+    }
+}
+
+fn close_cues(board: &mut store::MeetingTopics, id: &str, topic: &str, intent: &str) {
+    if intent.is_empty() {
+        return;
+    }
+    let proof = board.memory["task_results"][id].clone();
+    for row in board.memory["history"].as_array_mut().into_iter().flatten() {
+        if row["id"] == topic
+            && row["intent"] == intent
+            && (opportunities::waiting(row) || opportunities::stage(row) == Some(Stage::Live))
+        {
+            row["state"] = json!(Stage::Addressed);
+            row["closed_by_task"] = json!(id);
+            if proof["manual"] != true {
+                row["resolution"] = proof.clone();
             }
         }
     }
+}
+
+pub(super) fn toggle(board: &mut store::MeetingTopics, id: &str) -> bool {
+    let Some(task) = entries(board).into_iter().find(|e| e.id == id) else {
+        return false;
+    };
+    let done = task.outcome.is_none();
+    board.memory["task_results"][id] =
+        json!({"manual":true,"outcome":done.then_some(Outcome::Completed)});
+    if !done {
+        for row in board.memory["history"].as_array_mut().into_iter().flatten() {
+            if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
+                row["state"] = json!(Stage::Unaddressed);
+                row["resolution"] = Value::Null;
+                row["closed_by_task"] = Value::Null;
+            }
+        }
+    } else if let Some((key, intent)) = board.topics.iter().find_map(|topic| {
+        topic
+            .related
+            .iter()
+            .enumerate()
+            .find(|(i, h)| h.kind == store::Kind::Action && task_id(topic, h, *i) == id)
+            .map(|(_, h)| (board::topic_key(topic), h.intent.clone()))
+    }) {
+        close_cues(board, id, &key, &intent);
+    }
+    true
 }
 pub(super) fn action_label(
     board: &store::MeetingTopics,
@@ -225,11 +260,9 @@ impl Desktop {
         if !next.memory.is_object() {
             next.memory = json!({});
         }
-        let Some(task) = entries(&next).into_iter().find(|e| e.id == id) else {
+        if !toggle(&mut next, id) {
             return Ok(());
-        };
-        next.memory["task_results"][id] =
-            json!({"manual":true,"outcome":task.outcome.is_none().then_some(Outcome::Completed)});
+        }
         self.commit_topics(next, cx)
     }
     pub(super) fn action_count(&self) -> usize {
@@ -298,7 +331,7 @@ impl Desktop {
                                 self.button(
                                     A::ToggleTask(item.id.clone()),
                                     if done {
-                                        format!("✓ {label} · {}", tr("Reopen", "Otwórz ponownie"))
+                                        format!("{label} · {}", tr("Reopen", "Otwórz ponownie"))
                                     } else {
                                         format!("☐ {label}")
                                     },

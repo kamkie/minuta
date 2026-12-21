@@ -716,6 +716,7 @@ pub(super) fn reconcile_turns(
             if item["resolution"].is_object() && !valid(&item["resolution"]) {
                 item["resolution"] = Value::Null;
                 item["state"] = json!(super::Stage::Unaddressed);
+                item["closed_by_task"] = Value::Null;
             }
             if item["source"].is_object()
                 && !valid(&item["source"])
@@ -994,6 +995,13 @@ mod tests {
         );
         assert_eq!(board.topics[0].related[1].kind, Kind::Issue);
         assert!(open(&board.topics[0]));
+        let mut reopened = board.clone();
+        let key = id.as_str().unwrap();
+        for state in ["unaddressed", "addressed", "unaddressed"] {
+            assert!(super::super::tasks::toggle(&mut reopened, key));
+            assert_eq!(reopened.memory["history"][0]["state"], state);
+            assert!(reopened.memory["history"][0]["resolution"].is_null());
+        }
 
         let text = "[00:00] Ja · Test closing.\n[00:02] Ja · It failed.";
         let mut rows = crate::store::TranscriptTurn::legacy(text);
