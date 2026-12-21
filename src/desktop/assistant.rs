@@ -1129,6 +1129,9 @@ impl Desktop {
         let field = format!("{mode}_model");
         let model = self.get(&field, cx);
         extra.effort = self.prefs.effort(&field, &model).to_owned();
+        if mode == "memory" && crate::notes::provider(&model) == "gemini" {
+            extra.gemini_cache = Some(self.session.gemini_cache.clone());
+        }
         if (self.recording || self.session.finishing)
             && matches!(mode, "memory" | "ask")
             && crate::notes::provider(&model) == "openai"
@@ -2220,6 +2223,151 @@ mod hint_replay;
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+
+    #[tokio::test]
+    #[ignore = "Streams a synthetic meeting and questions using a personal Claude or Gemini profile"]
+    async fn provider_stream_replay() {
+        use crate::notes::{Account, Extra, GeminiCache, ask};
+        use std::{sync::Mutex, time::Instant};
+        let model = std::env::var("MINUTA_STREAM_MODEL").unwrap();
+        assert!(matches!(
+            crate::notes::provider(&model),
+            "claude" | "gemini"
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let account = Account {
+            root: scratch.path(),
+            profile: "personal",
+        };
+        let cache = GeminiCache::default();
+        let mut state = store::MeetingTopics::default();
+        let mut text = String::new();
+        let mut cached = 0;
+        let mut hints = 0;
+        let mut streamed = false;
+        let lines = [
+            "[00:02] Ada · The release is on Friday. Can you propose a rollback threshold?",
+            "[00:19] Ja · I will roll back at 12 percent errors.",
+            "[00:30] Ada · The deployment window starts at 14:30. Can you tell me who will monitor it?",
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(line);
+            let rows = TranscriptTurn::legacy(&text);
+            let extra = Extra {
+                first_new: i,
+                topics: state.topics.clone(),
+                turns: super::turns(&text, &rows, 0),
+                gemini_cache: Some(cache.clone()),
+                hint_preferences: Some(super::prompt("hint_prompt").into()),
+                guidance: json!({"live_hints":true,"direct":i!=1,"current":[]}),
+                ..Default::default()
+            };
+            let deltas = Mutex::new(Vec::new());
+            let start = Instant::now();
+            let reply = ask(
+                &account,
+                &model,
+                "memory",
+                super::prompt("summary_prompt"),
+                "",
+                &text,
+                "",
+                &extra,
+                |s| deltas.lock().unwrap().push((start.elapsed(), s.to_owned())),
+            )
+            .await
+            .unwrap();
+            let parts = deltas.into_inner().unwrap();
+            streamed |= parts.len() > 1;
+            let raw = reply.text.unwrap();
+            let charge = reply.charge;
+            println!(
+                "{model} board {i}: chunks={} first={:?} total={:?} input={} cached={} output={}",
+                parts.len(),
+                parts[0].0,
+                start.elapsed(),
+                charge.input,
+                charge.cached,
+                charge.output
+            );
+            assert_eq!(
+                parts.into_iter().map(|(_, s)| s).collect::<String>().trim(),
+                raw
+            );
+            assert!(charge.output > 0 && charge.input > 0 && charge.cached <= charge.input);
+            cached += charge.cached;
+            let update = merge_memory(
+                &mut state,
+                &text,
+                &rows,
+                &raw,
+                i..i + 1,
+                super::MemoryContext {
+                    active: &[],
+                    before: &extra.topics,
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+            hints += update.hints.len();
+        }
+        println!(
+            "{model} topics={} hints={} cached={cached}",
+            state.topics.len(),
+            hints
+        );
+        // Exercise reuse above the provider minimum on a longer saved transcript.
+        let history = (0..360)
+            .map(|id| {
+                format!(
+                    "[{:02}:{:02}] Ada · Build {id} completed its routine compatibility checks.\n",
+                    id / 60,
+                    id % 60
+                )
+            })
+            .collect::<String>();
+        let transcript = format!("{history}{text}");
+        for (question, fact) in [
+            ("What is the rollback threshold?", "12"),
+            (
+                "When does the deployment window start? Use 24-hour time.",
+                "14:30",
+            ),
+        ] {
+            let chunks = Mutex::new(Vec::new());
+            let reply = ask(
+                &account,
+                &model,
+                "ask",
+                "",
+                "",
+                &transcript,
+                question,
+                &Extra::default(),
+                |s| chunks.lock().unwrap().push(s.to_owned()),
+            )
+            .await
+            .unwrap();
+            let answer = reply.text.unwrap();
+            let chunks = chunks.into_inner().unwrap();
+            println!(
+                "{model} ask chunks={} input={} cached={} output={}",
+                chunks.len(),
+                reply.charge.input,
+                reply.charge.cached,
+                reply.charge.output
+            );
+            assert_eq!(chunks.concat().trim(), answer);
+            assert!(answer.contains(fact), "{answer}");
+        }
+        assert!(streamed && !state.topics.is_empty() && hints > 0);
+        if model.starts_with("claude-") {
+            assert!(cached > 0);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "Runs a synthetic three-step energy discussion with the personal OpenAI profile"]
