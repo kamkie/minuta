@@ -112,6 +112,18 @@ impl Desktop {
             .child(view::icon(Glyph::Mic, 14., cx))
             .child(label)
             .when(!ready && !active, |d| d.opacity(0.55))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, cx| {
+                    if v.session
+                        .talk
+                        .as_ref()
+                        .is_some_and(|t| t.holding && t.ask == ask)
+                    {
+                        v.end_talk(false, cx);
+                    }
+                }),
+            )
             .when(ready, |d| {
                 d.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
