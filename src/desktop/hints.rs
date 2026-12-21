@@ -39,7 +39,8 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .collect()
 }
 fn same(x: &Hint, y: &Hint) -> bool {
-    wording(&x.text) == wording(&y.text)
+    (!x.experiment.is_empty() && x.experiment == y.experiment)
+        || wording(&x.text) == wording(&y.text)
         || x.topic == y.topic
             && (!x.topic.is_empty() || hint_key(&x.subject) == hint_key(&y.subject))
             && !x.intent.is_empty()
@@ -88,7 +89,7 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
     items.push(
-        json!({"text":h.text, "intent":h.intent, "topic":h.topic,"subject":h.subject,
+        json!({"text":h.text, "intent":h.intent, "experiment":h.experiment, "topic":h.topic,"subject":h.subject,
         "turn_id":turn_id,"quote":quote,"exact":true}),
     );
     items.drain(..items.len().saturating_sub(12));
@@ -103,6 +104,7 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
+                || !h.experiment.is_empty() && item["experiment"] == h.experiment
                 || !h.intent.is_empty()
                     && item["topic"] == h.topic
                     && item["intent"] == h.intent
@@ -116,6 +118,7 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
 enum Resolution {
     Answered,
     Completed,
+    Attempted,
     #[serde(rename = "tested_passed")]
     TestedPassed,
     #[serde(rename = "tested_failed")]
@@ -235,6 +238,14 @@ impl HintRun {
                 continue;
             }
             if let Some((index, old)) = target {
+                if !old.experiment.is_empty()
+                    && (old.experiment == h.experiment || h.intent == old.intent)
+                {
+                    h.experiment.clone_from(&old.experiment);
+                    h.topic.clone_from(&old.topic);
+                    h.intent.clone_from(&old.intent);
+                    h.qa = h.qa.or(old.qa);
+                }
                 if h.subject.is_empty() {
                     h.subject.clone_from(&old.subject);
                 }
@@ -465,6 +476,25 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_experiment_updates_across_topics_and_sources() {
+        let old=hint_from(&json!({"kind":"suggest","topic":"t1","intent":"observe","experiment":"reload","text":"Check the log."})).unwrap();
+        let other=hint_from(&json!({"kind":"suggest","topic":"t2","intent":"repeat","experiment":"reload","text":"Retry and inspect the log."})).unwrap();
+        assert!(same(&old, &other));
+        assert_eq!(
+            super::super::assistant::snapshot(&other)["experiment"],
+            "reload"
+        );
+        assert!(resolves(
+            &json!({"intent":"observe","resolution":"attempted","reason":"Retried."}),
+            "observe"
+        ));
+        assert!(!resolves(
+            &json!({"intent":"repeat","resolution":"attempted","reason":"Retried."}),
+            "observe"
+        ));
+    }
 
     #[test]
     fn distinct_intents_and_meta_feedback_do_not_retire_a_hint() {

@@ -494,6 +494,24 @@ pub(super) fn merge(
             }) {
                 rows.push(proof.clone());
             }
+            for source in change["support"].as_array().into_iter().flatten().take(6) {
+                let Some(quote) = source["quote"]
+                    .as_str()
+                    .filter(|q| !q.trim().is_empty() && q.len() <= 1200)
+                else {
+                    continue;
+                };
+                if let Some(prior) = turns.iter().take(new.start).rev().take(12).find(|r| {
+                    r["turn_id"].is_u64()
+                        && r["turn_id"] == source["turn_id"]
+                        && r["muted"] != true
+                        && r["text"].as_str().is_some_and(|s| s.contains(quote))
+                }) && !rows.iter().any(|r| r["turn_id"] == prior["turn_id"])
+                {
+                    rows.push(evidence(prior, quote));
+                }
+            }
+            rows.sort_by_key(|r| r["index"].as_u64());
         }
         let summary = field(change, "summary", 600);
         if change["summary"].is_string() {
@@ -858,6 +876,24 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn followup_connects_to_prior_quoted_evidence_in_time_order() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Speaker 1 (?)","text":"Wait 30 minutes."}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"","muted":true}),
+            json!({"turn_id":3,"index":2,"speaker":"Ja","text":"How long?"}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,2..3,&json!({"phase":"discussion","changes":[
+            {"kind":"observation","title":"Timing","text":"Duration","turn_id":3,"quote":"How long?",
+             "support":[{"turn_id":1,"quote":"30 minutes"},{"turn_id":2,"quote":"private"},{"turn_id":1,"quote":"Wrong"}]}
+        ]}),Some("")).unwrap();
+        let history = board.topics[0].fields["timeline"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["turn_id"], 1);
+        assert_eq!(history[1]["turn_id"], 3);
+    }
+
     #[test]
     fn invalid_question_links_preserve_independently_quoted_legacy_updates() {
         let turns=(0..6).map(|i|json!({"index":i,"turn_id":i+1,"text":"The release is ready.","speaker":"Ada","muted":i==3})).collect::<Vec<_>>();

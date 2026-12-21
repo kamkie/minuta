@@ -49,8 +49,9 @@ pub(super) enum UiAction {
     Speaker,
     MicLabel(&'static str),
     UseTurn(talk::UseTurn),
+    EditVoice(usize),
+    VoiceCommand(usize),
     ToggleTask(String),
-    FinalDetails,
     ShowTasks,
     ExportOverview,
     Channel,
@@ -359,7 +360,14 @@ impl Desktop {
             }
             VoiceAction::AddAction => self.add_task(intent.text, None, cx),
             VoiceAction::DismissHints => self.dismiss_cues(cx),
-            VoiceAction::Hint => self.command(A::Hint, w, cx),
+            VoiceAction::Hint => {
+                self.session.voice_hint = Some(intent.text);
+                let result = self.command(A::Hint, w, cx);
+                if result.is_err() {
+                    self.session.voice_hint = None;
+                }
+                result
+            }
             VoiceAction::Note => {
                 let mut note = self.get("manual", cx);
                 if !note.is_empty() && !note.ends_with('\n') {
@@ -377,11 +385,14 @@ impl Desktop {
                 }
                 self.set("manual", note, w, cx);
                 self.ui.notice = Some(tr("Note added", "Dodano notatkę"));
+                self.session.recent_status = Some((self.ms(), tr("Note added", "Dodano notatkę")));
                 Ok(())
             }
             VoiceAction::AddTopic => self.track_topic(intent.text, w, cx),
             VoiceAction::Ignore => {
-                Err(tr("No command recognized.", "Nie rozpoznano polecenia.").into())
+                let label = tr("No command recognized.", "Nie rozpoznano polecenia.");
+                self.session.recent_status = Some((self.ms(), label));
+                Err(label.into())
             }
         }
     }
@@ -755,11 +766,12 @@ impl Desktop {
             |b| async move {
                 let m = store::read(&store::folder(&b.root, &id)?)?;
                 let saved = crate::open_meeting(&b, id.clone())?;
-                Ok((id, m, saved))
+                let voice = super::talk::read(&b.root.join(&id));
+                Ok((id, m, saved, voice))
             },
             |v, r, w, cx| {
                 v.busy = None;
-                if let Ok((id, m, saved)) = r {
+                if let Ok((id, m, saved, voice)) = r {
                     if v.id.is_none() {
                         v.topics.goal = v.get("goal", cx);
                         v.ui.prepared = Some((
@@ -781,6 +793,10 @@ impl Desktop {
                         .questions_error
                         .or_else(|| v.topic_error.clone())
                         .unwrap_or_default();
+                    match voice {
+                        Ok(entries) => v.session.voice_entries = entries,
+                        Err(e) => v.message = e,
+                    }
                     v.topics = saved.topics;
                     v.questions = saved.questions;
                     v.summary = saved.document.summary;
@@ -810,6 +826,7 @@ impl Desktop {
         self.hints.retain(|h| h.pinned && !h.hidden);
         let old = std::mem::take(&mut self.session);
         self.session = MeetingSession {
+            voice_entries: old.voice_entries,
             files: old.files,
             failed_questions: old.failed_questions,
             questions_error: old.questions_error,
@@ -1041,6 +1058,7 @@ impl Desktop {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
+        self.expire_notice(now, cx);
         self.update_activity(now, cx);
         for (&mode, stream) in &mut self.streams {
             if stream.drain(mode) {
@@ -1450,6 +1468,7 @@ impl Desktop {
         }
         self.message.clear();
         self.ui.notice = None;
+        self.ui.notice_start = None;
         self.ui.blocked_close = false;
         if let Err(e) = self.command(action, w, cx) {
             self.message = e
@@ -1577,9 +1596,8 @@ impl Desktop {
             }
             A::UseTurn(op) => self.use_turn(op, w, cx)?,
             A::ToggleTask(id) => self.toggle_task(&id, cx)?,
-            A::FinalDetails => self.session.final_details = !self.session.final_details,
             A::ShowTasks => {
-                self.session.tab = Tab::Details;
+                self.session.tab = Tab::Topics;
                 self.session.topic_filter = 3;
             }
             A::ExportOverview if idle => {
@@ -1691,7 +1709,12 @@ impl Desktop {
                     self.persist_pins(cx)?;
                 }
             }
-            A::FollowUp(_) | A::AskPrivately(_, _) => {
+            A::VoiceCommand(i) => {
+                if let Some(entry) = self.session.voice_entries.get(i) {
+                    self.interpret_turn(entry.text.clone(), self.fresh_voice_question(cx), w, cx)?;
+                }
+            }
+            A::FollowUp(_) | A::AskPrivately(_, _) | A::EditVoice(_) => {
                 if self.recording {
                     if !self.ui.visible(Page::Ask) {
                         self.select_panel(Page::Ask, w, cx);
@@ -1702,6 +1725,21 @@ impl Desktop {
                 if let A::FollowUp(i) = action {
                     self.reply = Some(i);
                     self.session.ask_topic = None;
+                } else if let A::EditVoice(i) = action {
+                    if !self.get("question", cx).trim().is_empty() || self.session.image.is_some() {
+                        return Err(tr(
+                            "Finish your current draft first.",
+                            "Najpierw dokończ bieżące pytanie.",
+                        )
+                        .into());
+                    }
+                    if let Some(entry) = self.session.voice_entries.get(i) {
+                        self.reply = entry
+                            .reply
+                            .filter(|i| self.questions.get(*i).is_some_and(|q| q.answer.is_some()));
+                        self.session.ask_topic = entry.topic_id.clone();
+                        self.set("question", entry.text.clone(), w, cx);
+                    }
                 } else if let A::AskPrivately(n, i) = action
                     && let Some(q) = self
                         .topics

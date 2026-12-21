@@ -698,7 +698,7 @@ impl Desktop {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
             if self.prefs.analysis && !self.paused {
-                actions = actions.child(self.talk_button(false, cx));
+                actions = actions.child(self.talk_button(talk::Destination::Command, cx));
             }
             if self.id.is_some() {
                 actions = actions.child(
@@ -726,7 +726,29 @@ impl Desktop {
                 .px(px(if narrow { 8. } else { 17. }))
                 .child(status)
                 .child(clock);
-            if width > 430. {
+            if let Some(talk) = &self.session.talk {
+                deck = deck.child(
+                    self.talk_status(talk, cx)
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden(),
+                );
+            } else if self.waiting_for_mic() {
+                deck = deck.child(
+                    row()
+                        .id("waiting-for-mic")
+                        .test_support()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(c.danger)
+                        .child(icon(Glyph::Mic, 14., cx))
+                        .child(div().truncate().child(t(
+                            "No microphone signal yet. Check that your microphone is on.",
+                        ))),
+                );
+            } else if width > 430. {
                 deck = deck.child(wave.flex_1());
             } else {
                 deck = deck.child(div().flex_1());
@@ -1000,14 +1022,20 @@ impl Render for Desktop {
                     .px(px(pad))
                     .child(self.toolbar(inner, cx)),
             );
-        if self.ui.modal.is_none() {
+        if !self.recording && self.ui.modal.is_none() {
             body = body.child(self.status(cx).mx(px(pad)));
         }
         if self.recording {
-            if let Some(talk) = &self.session.talk {
-                body = body.child(self.talk_status(talk, cx));
+            body = body.relative().child(self.live_view(content, h, cx));
+            if self.ui.modal.is_none() {
+                body = body.child(
+                    self.status(cx)
+                        .absolute()
+                        .bottom(px(64.))
+                        .left(px(pad))
+                        .w(px((content * 0.4).clamp(240., 420.).min(inner.max(1.)))),
+                );
             }
-            body = body.child(self.live_view(content, h, cx));
         } else if self.id.is_some() {
             body = body.child(self.result_view(inner, h, cx).mx(px(pad)));
         } else {

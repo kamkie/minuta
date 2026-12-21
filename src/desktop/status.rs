@@ -6,7 +6,24 @@ use super::{
 };
 use gpui_kit::component::spinner::Spinner;
 
+const NOTICE_SECS: f32 = 5.;
 impl Desktop {
+    pub(super) fn expire_notice(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if let Some(text) = self.ui.notice {
+            let at = match self.ui.notice_start {
+                Some((old, at)) if old == text => at,
+                _ => now,
+            };
+            self.ui.notice_start = Some((text, at));
+            if now.saturating_duration_since(at).as_secs_f32() >= NOTICE_SECS {
+                self.ui.notice = None;
+                self.ui.notice_start = None;
+            }
+            cx.notify();
+        } else {
+            self.ui.notice_start = None;
+        }
+    }
     pub(super) fn waiting_for_mic(&self) -> bool {
         self.recording
             && !self.paused
@@ -112,23 +129,7 @@ impl Desktop {
                     ),
             );
         }
-        if self.waiting_for_mic() {
-            lines = lines.child(
-                row()
-                    .id("waiting-for-mic")
-                    .test_support()
-                    .mt_2()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(c.danger.opacity(0.15))
-                    .child(Spinner::new().with_size(px(16.)).color(c.danger))
-                    .child(div().flex_1().child(t(
-                        "No microphone signal yet. Check that your microphone is on.",
-                    ))),
-            );
-        }
+
         let warning = self
             .close_warning()
             .or_else(|| (!self.message.is_empty()).then_some(self.message.as_str()))
@@ -143,7 +144,11 @@ impl Desktop {
             let (bg, fg, border) = if warning.is_none() {
                 (c.secondary, c.foreground, c.primary)
             } else {
-                (c.danger.opacity(0.15), c.foreground, c.danger)
+                (
+                    c.popover.blend(c.danger.opacity(0.15)),
+                    c.foreground,
+                    c.danger,
+                )
             };
             lines = lines.child(
                 row()
@@ -167,7 +172,24 @@ impl Desktop {
                             .py_2()
                             .child(text.to_owned()),
                     )
-                    .child(self.button(A::Dismiss, "×", cx).text_color(fg)),
+                    .child(if warning.is_none() {
+                        let elapsed = self
+                            .ui
+                            .notice_start
+                            .map_or(0., |(_, at)| at.elapsed().as_secs_f32());
+                        self.control(A::Dismiss, tr("Dismiss", "Zamknij"), false, true, cx)
+                            .size(px(30.))
+                            .p_0()
+                            .child(
+                                gpui_kit::component::progress::ProgressCircle::new("notice-time")
+                                    .with_size(px(30.))
+                                    .color(c.primary)
+                                    .value(100. * (1. - elapsed / NOTICE_SECS).max(0.))
+                                    .child("×"),
+                            )
+                    } else {
+                        self.button(A::Dismiss, "×", cx).text_color(fg)
+                    }),
             );
         }
         lines

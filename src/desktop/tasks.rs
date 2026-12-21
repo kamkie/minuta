@@ -7,6 +7,7 @@ use super::*;
 pub(super) enum Outcome {
     Completed,
     TestedPassed,
+    TestedUnknown,
     TestedFailed,
     Deferred,
 }
@@ -16,6 +17,7 @@ impl Outcome {
         match self {
             Self::Completed => tr("Completed", "Wykonano"),
             Self::TestedPassed => tr("Tested · Passed", "Test · Sukces"),
+            Self::TestedUnknown => tr("Tested · Result unknown", "Test · Wynik nieznany"),
             Self::TestedFailed => tr("Tested · Failed", "Test · Niepowodzenie"),
             Self::Deferred => tr("Deferred", "Odłożono"),
         }
@@ -250,7 +252,7 @@ impl Desktop {
         self.session.topic_filter = 3;
         self.ui.show_actions();
         if !self.recording {
-            self.session.tab = Tab::Details;
+            self.session.tab = Tab::Topics;
         }
         self.ui.notice = Some(tr("Action added", "Dodano zadanie"));
         Ok(())
@@ -307,7 +309,7 @@ impl Desktop {
                 }
                 let color = match item.outcome {
                     Some(Outcome::TestedFailed) => c.danger,
-                    Some(Outcome::Deferred) => c.warning,
+                    Some(Outcome::Deferred | Outcome::TestedUnknown) => c.warning,
                     Some(_) => c.success,
                     None => c.primary,
                 };

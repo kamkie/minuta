@@ -273,7 +273,7 @@ impl Desktop {
                     .flex_shrink_0()
                     .flex_wrap()
                     .when(self.recording && self.prefs.analysis && !self.paused, |r| {
-                        r.child(self.talk_button(true, cx))
+                        r.child(self.talk_button(talk::Destination::Question, cx))
                     })
                     .child(
                         self.control(

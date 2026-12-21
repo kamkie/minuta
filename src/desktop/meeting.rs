@@ -534,7 +534,21 @@ impl Desktop {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if lines.is_empty() && preview.is_empty() {
+        // Keep voice activity outside the caption array. Indices continue to address
+        // real utterances for speaker edits, playback, selection and board citations.
+        let mut private = BTreeMap::<usize, Vec<(usize, talk::Entry)>>::new();
+        let show_actions = self.prefs.analysis && self.can_ask() && !self.session.voice_pending;
+        for (index, entry) in self.session.voice_entries.iter().enumerate() {
+            let slot = turns
+                .iter()
+                .position(|row| row.span.is_some_and(|s| s.start > entry.ms))
+                .unwrap_or(lines.len());
+            private
+                .entry(slot)
+                .or_default()
+                .push((index, entry.clone()));
+        }
+        if private.is_empty() && lines.is_empty() && preview.is_empty() {
             d = d.child(self.small(if live {
                 t("Waiting for the first turn…")
             } else {
@@ -544,11 +558,77 @@ impl Desktop {
         let generation = self.generation;
         let selected = self.session.correction;
         let transcript = list(self.list.clone(), move |i, _, cx| {
+            let mut slot = column().w_full().flex_shrink_0();
+            if let Some(entries) = private.get(&i) {
+                for (index, entry) in entries {
+                    let n = *index;
+                    slot = slot.child(
+                        column()
+                            .id(("private-voice", n))
+                            .test_support()
+                            .flex_shrink_0()
+                            .bg(c.primary.opacity(0.08))
+                            .rounded_md()
+                            .border_l_2()
+                            .border_color(c.primary)
+                            .mb_2()
+                            .py_1()
+                            .px_2()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(c.primary)
+                                    .child(clock(entry.ms))
+                                    .child(entry.label())
+                                    .child(if entry.destination == talk::Destination::Note {
+                                        tr("· My notes", "· Moje notatki")
+                                    } else {
+                                        tr("· Only you", "· Tylko Ty")
+                                    }),
+                            )
+                            .child(div().whitespace_normal().child(entry.text.clone()))
+                            .when(
+                                show_actions && entry.destination != talk::Destination::Note,
+                                |slot| {
+                                    let mut buttons = row().gap_1().flex_wrap();
+                                    for (action, label) in [
+                                        (
+                                            A::EditVoice(n),
+                                            tr("Edit in Questions", "Edytuj w Pytaniach"),
+                                        ),
+                                        (
+                                            A::VoiceCommand(n),
+                                            tr("Run as command", "Wykonaj polecenie"),
+                                        ),
+                                    ] {
+                                        let weak = weak.clone();
+                                        buttons = buttons.child(
+                                            Button::new(format!("{action:?}"))
+                                                .ghost()
+                                                .small()
+                                                .text_xs()
+                                                .px_1()
+                                                .label(label)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = weak.update(cx, |v, cx| {
+                                                        v.click(action.clone(), w, cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    slot.child(buttons)
+                                },
+                            ),
+                    );
+                }
+            }
             let Some(line) = lines.get(i) else {
                 if !live || preview.is_empty() {
-                    return div().into_any_element();
+                    return slot.into_any_element();
                 }
-                return column()
+                return slot
                     .w_full()
                     .gap_1()
                     .children(preview.lines().enumerate().map(|(index, line)| {
@@ -680,14 +760,16 @@ impl Desktop {
                     );
                 }
             }
-            r.child(
-                div().min_w_0().flex_1().child(
-                    SelectableText::with_handle(
-                        ("caption", i),
-                        selection.clone(),
-                        lang.caption(text).into_owned(),
-                    )
-                    .document_order(i as u64),
+            slot.child(
+                r.child(
+                    div().min_w_0().flex_1().child(
+                        SelectableText::with_handle(
+                            ("caption", i),
+                            selection.clone(),
+                            lang.caption(text).into_owned(),
+                        )
+                        .document_order(i as u64),
+                    ),
                 ),
             )
             .into_any_element()
@@ -1023,9 +1105,12 @@ impl Desktop {
             .px_2p5()
             .mt_2p5()
             .child(self.deck(width, h, cx));
-        if let Some(message) = self.audio_status() {
-            head = head.child(self.small(message).mt_1().text_color(c.primary));
-        }
+        head = head.child(
+            self.small(self.audio_status().unwrap_or_default())
+                .h(px(18.))
+                .truncate()
+                .text_color(c.primary),
+        );
         if self.prefs.metrics {
             let mut meters = row().gap_3p5().py_1p5();
             for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
@@ -1054,7 +1139,7 @@ impl Desktop {
             }
             head = head.child(meters).child(self.bill(cx));
         } else {
-            head = head.mb_4();
+            head = head.mb_1();
         }
         let mut panes = div()
             .flex()
@@ -1166,7 +1251,11 @@ impl Desktop {
     pub(super) fn select_saved_notes(&mut self, cx: &App) {
         if self.session.tab == Tab::Brief && self.summary.trim().is_empty() && self.has_details(cx)
         {
-            self.session.tab = Tab::Details;
+            self.session.tab = if self.topics.topics.is_empty() && self.action_count() == 0 {
+                Tab::Details
+            } else {
+                Tab::Topics
+            };
         }
     }
 
@@ -1251,23 +1340,51 @@ impl Desktop {
                     ),
             )
             .child(self.bill(cx));
-        let mut tabs = row().flex_wrap().gap_1p5().mb_2().flex_shrink_0();
-        for (id, key, tab) in [
-            (A::Tab(Tab::Brief), "Final note", Tab::Brief),
-            (A::Tab(Tab::Details), "Detailed notes", Tab::Details),
-            (A::Tab(Tab::Full), "Transcript", Tab::Full),
-            (A::Tab(Tab::Questions), "Questions", Tab::Questions),
-            (A::Tab(Tab::Quality), "Quality", Tab::Quality),
-            (A::Tab(Tab::History), "Hint history", Tab::History),
-        ] {
-            let mut name = t(key).to_owned();
-            if tab == Tab::Questions && !self.questions.is_empty() {
-                name.push_str(&format!(" · {}", self.questions.len()));
-            }
+        use gpui_kit::component::tab::{Tab as PageTab, TabBar};
+        let pages = [
+            (Tab::Brief, tr("Note", "Notatka")),
+            (Tab::Details, tr("Details", "Szczegóły")),
+            (Tab::Topics, t("Topics")),
+            (Tab::Questions, t("Questions")),
+            (Tab::Full, t("Transcript")),
+            (Tab::History, t("Hint history")),
+            (Tab::Quality, t("Quality")),
+        ];
+        let enabled = self.session.tab != Tab::Quality || self.progress.is_none();
+        let mut tabs = TabBar::new("saved-tabs")
+            .folder()
+            .when(compact, |bar| bar.small())
+            .menu(width < 820.)
+            .selected_index(
+                pages
+                    .iter()
+                    .position(|(tab, _)| *tab == self.session.tab)
+                    .unwrap_or_default(),
+            )
+            .on_click(cx.listener(move |v, i: &usize, w, cx| v.click(A::Tab(pages[*i].0), w, cx)));
+        for (tab, label) in pages {
+            let count = match tab {
+                Tab::Questions => self.questions.len(),
+                Tab::Topics => self.topics.topics.len(),
+                _ => 0,
+            };
+            let name = if count > 0 {
+                format!("{label} · {count}")
+            } else {
+                label.to_owned()
+            };
             tabs = tabs.child(
-                self.button(id, name, cx)
-                    .when(tab == self.session.tab, |b| b.primary())
-                    .px(px(if compact { 5. } else { 11. })),
+                PageTab::new()
+                    .disabled(!enabled)
+                    .aria_label(name.clone())
+                    .label(name)
+                    .child(
+                        div()
+                            .id(format!("Tab({tab:?})"))
+                            .test_support()
+                            .absolute()
+                            .inset_0(),
+                    ),
             );
         }
         d = d.child(tabs);
@@ -1298,44 +1415,59 @@ impl Desktop {
                         ),
                 )
             }
-            Tab::Brief | Tab::Details => {
-                let details = self.session.tab == Tab::Details;
+            Tab::Brief | Tab::Details | Tab::Topics => {
                 let panel = column()
-                    .id(if details { "saved-details" } else { "brief" })
+                    .id(match self.session.tab {
+                        Tab::Topics => "saved-topics",
+                        Tab::Details => "saved-details",
+                        _ => "brief",
+                    })
                     .test_support()
                     .flex_1()
                     .p_4()
                     .bg(c.popover)
-                    .rounded_xl();
+                    .rounded_b_xl();
                 let mut body = column().id("note-body").flex_1().gap_3p5();
-                if details {
-                    if !self.has_details(cx) {
-                        body = body.child(self.small(t("No detailed notes for this meeting.")));
-                    }
+                if self.session.tab == Tab::Topics {
+                    return d.child(
+                        panel.child(body.child(self.topic_list(cx)).overflow_y_scrollbar()),
+                    );
+                }
+                if self.session.tab == Tab::Details {
                     let manual = self.get("manual", cx);
-                    if !manual.trim().is_empty() {
+                    let has_manual = !manual.trim().is_empty();
+                    if has_manual {
                         body = body.child(heading(t("My notes"), c.primary)).child(manual);
                     }
-                    if !self.topics.topics.is_empty() || self.action_count() > 0 {
-                        body = body.child(self.topic_list(cx));
-                    }
-                    return d.child(panel.child(body.child(self.chosen()).overflow_y_scrollbar()));
-                }
-                if !self.summary.is_empty() {
-                    let (overview, more) = store::note_parts(&self.summary);
-                    body = body.child(TextView::markdown("saved-summary", overview.to_owned()));
-                    let mut controls = row().gap_2().flex_wrap();
+                    let (_, more) = store::note_parts(&self.summary);
                     if !more.is_empty() {
-                        controls = controls.child(self.button(
-                            A::FinalDetails,
-                            if self.session.final_details {
-                                tr("▾ Hide details", "▾ Ukryj szczegóły")
-                            } else {
-                                tr("▸ Show details", "▸ Pokaż szczegóły")
-                            },
-                            cx,
+                        body = body.child(TextView::markdown(
+                            "saved-summary-details",
+                            more.replace(store::DETAIL_MARKER, ""),
+                        ));
+                    } else if !has_manual
+                        && !self
+                            .questions
+                            .iter()
+                            .any(|q| q.question_in_note || q.in_note)
+                    {
+                        body = body.child(self.small(t("No detailed notes for this meeting.")));
+                    }
+                    body = body.child(self.chosen());
+                    if let Ok(report) =
+                        serde_json::from_value::<crate::costs::Report>(self.meter["costs"].clone())
+                    {
+                        body = body.child(TextView::markdown(
+                            "saved-costs",
+                            report.markdown(crate::i18n::current()),
                         ));
                     }
+                    return d.child(panel.child(body.overflow_y_scrollbar()));
+                }
+                if !self.summary.is_empty() {
+                    let (overview, _) = store::note_parts(&self.summary);
+                    body = body.child(TextView::markdown("saved-summary", overview.to_owned()));
+                    let mut controls = row().gap_2().flex_wrap();
                     if self.action_count() > 0 {
                         controls = controls.child(self.button(
                             A::ShowTasks,
@@ -1356,20 +1488,6 @@ impl Desktop {
                                 cx,
                             )),
                     );
-                    if self.session.final_details && !more.is_empty() {
-                        body = body.child(TextView::markdown(
-                            "saved-summary-details",
-                            more.replace(store::DETAIL_MARKER, ""),
-                        ));
-                        if let Ok(report) = serde_json::from_value::<crate::costs::Report>(
-                            self.meter["costs"].clone(),
-                        ) {
-                            body = body.child(TextView::markdown(
-                                "saved-costs",
-                                report.markdown(crate::i18n::current()),
-                            ));
-                        }
-                    }
                 }
                 if self.session.finishing || self.streams.contains_key("final") {
                     if !self.output("final").is_empty() {
@@ -1380,7 +1498,10 @@ impl Desktop {
                 body = body.child(self.small(if self.transcript.is_empty() {
                     t("No transcript. Find the recording in the meeting files.")
                 } else if self.summary.is_empty() && self.has_details(cx) {
-                    t("No final note. Open Detailed notes.")
+                    tr(
+                        "No final note. See Details or Topics.",
+                        "Brak notatki końcowej. Zobacz Szczegóły lub Tematy.",
+                    )
                 } else if self.summary.is_empty() {
                     t("No summary. Open the transcript.")
                 } else {

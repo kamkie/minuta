@@ -12,7 +12,7 @@ impl Desktop {
             .child(self.topic_editor(cx))
             .child(self.goal_view(cx))
             .when(
-                self.recording || self.id.is_none() || self.session.tab != Tab::Details,
+                self.recording || self.id.is_none() || self.session.tab != Tab::Topics,
                 |panel| panel.child(self.topic_list(cx)),
             )
             .child(self.references_view(cx))
@@ -359,6 +359,10 @@ impl Desktop {
                     format!("{} · {}", t("Unaddressed"), h.label()),
                     cx.theme().colors.warning,
                 ),
+                Some(Stage::Addressed) if r["resolution"]["outcome"] == "tested_unknown" => (
+                    tasks::Outcome::TestedUnknown.label().to_string(),
+                    cx.theme().colors.warning,
+                ),
                 Some(Stage::Addressed) => (
                     tr("Observation", "Obserwacja").to_string(),
                     cx.theme().colors.primary,
@@ -463,12 +467,33 @@ impl Desktop {
                 .unwrap_or_default();
             threads.entry(topic.into()).or_default().push(i);
         }
+        let matches_filter = |i: usize, item: &store::Topic| match i {
+            1 => !matches!(item.status, Covered) && !tasks::informational(item),
+            2 => matches!(item.status, Covered),
+            4 => !item.questions.is_empty(),
+            5 => tasks::informational(item),
+            _ => true,
+        };
         let mut filters = row().gap_1().flex_wrap();
-        for (i, label) in [t("All"), t("Open"), t("Covered")].into_iter().enumerate() {
+        for (i, label) in [
+            (0, t("All")),
+            (1, t("Open")),
+            (2, t("Covered")),
+            (5, tr("Info", "Info")),
+        ] {
+            let count = self
+                .topics
+                .topics
+                .iter()
+                .filter(|item| matches_filter(i, item))
+                .count();
+            if i == 5 && count == 0 && self.session.topic_filter != i {
+                continue;
+            }
             filters = filters.child(
-                self.button(A::FilterTopics(i), label, cx)
+                self.button(A::FilterTopics(i), format!("{label} {count}"), cx)
                     .text_xs()
-                    .px_2()
+                    .px_1()
                     .selected(i == self.session.topic_filter),
             );
         }
@@ -530,15 +555,7 @@ impl Desktop {
             let group = &item.status;
             let questions_only = self.session.topic_filter == 4;
             let informational = tasks::informational(item);
-            if (questions_only && item.questions.is_empty())
-                || (self.session.topic_filter == 1 && informational)
-            {
-                continue;
-            }
-            if matches!(
-                (self.session.topic_filter, group),
-                (1, Covered) | (2, Open | Deferred)
-            ) {
+            if !matches_filter(self.session.topic_filter, item) {
                 continue;
             }
             let selected = self.session.selected == Some(n);

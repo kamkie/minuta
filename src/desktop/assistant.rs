@@ -13,6 +13,7 @@ pub(super) struct Hint {
     pub kind: String,
     pub topic: String,
     pub intent: String,
+    pub experiment: String,
     pub pinned: bool,
     pub hidden: bool,
     pub remaining: Duration,
@@ -71,6 +72,7 @@ pub(super) struct Addressed {
     text: String,
     turn_id: u64,
     quote: String,
+    attempted: bool,
 }
 impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
@@ -111,6 +113,7 @@ pub(super) fn addressed_hints(
                 return None;
             }
             Some(Addressed {
+                attempted: entry["resolution"] == "attempted",
                 hint_id: *hint_id,
                 text: text.clone(),
                 turn_id: row.turn_id,
@@ -226,6 +229,13 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .or_else(|| item["id"].as_str())
             .unwrap_or_default()
             .into(),
+        experiment: item["experiment"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(120)
+            .collect(),
         intent: item["intent"].as_str().unwrap_or_default().into(),
         hidden: false,
         pinned: false,
@@ -235,6 +245,9 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
     let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if !h.experiment.is_empty() {
+        row["experiment"] = json!(h.experiment);
+    }
     if !h.subject.is_empty() {
         row["subject"] = json!(h.subject);
     }
@@ -286,7 +299,7 @@ fn batch(
         end += 1;
     }
     (
-        turns[first.saturating_sub(3)..end].to_vec(),
+        turns[first.saturating_sub(12)..end].to_vec(),
         first,
         hashes[..end].to_vec(),
         end < turns.len(),
@@ -732,7 +745,6 @@ impl Desktop {
                 self.prefs.listen
                     && self.session.commentary_sent != Some(row.turn_id)
                     && row.visible().split_whitespace().count() >= 4
-                    && !actions::question_mark(row.visible())
                     && row.span.is_some_and(|s| {
                         ms.saturating_sub(s.end) >= self.prefs.pace(900)
                             && ms.saturating_sub(s.end) < 20000
@@ -961,6 +973,9 @@ impl Desktop {
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
+            if enabled && requested {
+                guidance["voice_request"] = json!(self.session.voice_hint.take());
+            }
             if !more
                 && (self.session.goal_requested
                     || refreshing && self.get("goal", cx).trim().is_empty())
@@ -1182,7 +1197,12 @@ impl Desktop {
             .take(12)
             .filter(|line| actions::split_line(line).1 == "Ja")
             .count();
-        json!({"microphone_active":count>0,"local_turn_count":count})
+        json!({"microphone_active":count>0,"local_turn_count":count,
+            "ui_labels":[t("Open"), t("Covered"), t("All"), tr("Hold to talk","Przytrzymaj i mów"),
+                tr("Hold to reply","Przytrzymaj, by odpowiedzieć"),tr("Hold to ask","Przytrzymaj, by zapytać"),
+                tr("Note added","Dodano notatkę"),tr("No command recognized.","Nie rozpoznano polecenia."),t("Questions"),t("My notes")],
+            "recent_status":self.session.recent_status.filter(|(at,_)| self.ms().saturating_sub(*at)<30_000).map(|(_,text)|text)
+        })
     }
     fn guidance(&mut self, priority: String, requested: bool, cx: &App) -> Option<Value> {
         let qa = self
@@ -1242,7 +1262,11 @@ impl Desktop {
             live::meeting_speech(preview)
         };
         let preview = audible.trim();
-        if self.prefs.voice_commands && preview.is_empty() && !self.has_meeting_speech() {
+        if self.prefs.voice_commands
+            && self.session.voice_hint.is_none()
+            && preview.is_empty()
+            && !self.has_meeting_speech()
+        {
             self.session.hint_requested = false;
             self.hint_blocked("hint_skipped", "no_turn");
             return None;
@@ -1269,7 +1293,10 @@ impl Desktop {
             && priority.is_empty()
             && self.prefs.listen
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
-        let reword = requested && priority.is_empty() && !prior.is_empty();
+        let reword = requested
+            && self.session.voice_hint.is_none()
+            && priority.is_empty()
+            && !prior.is_empty();
         let explicitly_requested = requested;
         let requested = requested || explore;
 
@@ -1292,10 +1319,7 @@ impl Desktop {
                 || self.session.interrupted
                 || last.is_some_and(|l| actions::split_line(l).1 == "Ja"));
         let coach = commentary.is_some_and(|r| {
-            requested
-                || self.prefs.listen
-                    && self.meter["interrupted"] != true
-                    && !actions::question_mark(r.visible())
+            requested || self.prefs.listen && self.meter["interrupted"] != true && r.span.is_some()
         });
         let solo_check = user_last
             && !self.session.interrupted
@@ -1435,6 +1459,9 @@ impl Desktop {
                     if let Some(h) = self.hints.iter().find(|h| h.hint_id == *id) {
                         data["topic"] = json!(h.topic);
                         data["kind"] = json!(h.kind);
+                        if !h.experiment.is_empty() {
+                            data["experiment"] = json!(h.experiment);
+                        }
                     }
                     data
                 })
@@ -1792,7 +1819,6 @@ impl Desktop {
             }
             _ => {
                 self.summary = reply.text;
-                self.session.final_details = false;
                 if mode == "final" {
                     if !self.session.finishing {
                         self.session.tab = Tab::Brief;
@@ -1898,6 +1924,11 @@ impl Desktop {
                 })
             {
                 hints::remember_resolution(&mut topics, h, answer.turn_id, &answer.quote);
+                if answer.attempted
+                    && let Some(i) = h.record
+                {
+                    topics.memory["history"][i]["resolution"]["outcome"] = json!("tested_unknown");
+                }
             }
         }
         topics.memory["cursor"] = json!(sent.cursor);

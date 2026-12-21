@@ -22,6 +22,7 @@ pub(super) enum Tab {
     #[default]
     Brief,
     Details,
+    Topics,
     Full,
     Questions,
     Quality,
@@ -36,7 +37,7 @@ pub(super) enum Split {
 #[derive(Default)]
 pub(super) struct MeetingSession {
     pub talk: Option<talk::Talk>,
-    pub final_details: bool,
+    pub voice_entries: Vec<talk::Entry>,
     pub voice_pending: bool,
     pub voice_scanned: Option<u64>,
     pub voice_seen: std::collections::BTreeSet<u64>,
@@ -48,6 +49,8 @@ pub(super) struct MeetingSession {
     pub files: Vec<documents::Reference>,
     pub selected: Option<usize>,
     pub priority: String,
+    pub voice_hint: Option<String>,
+    pub recent_status: Option<(u64, &'static str)>,
     pub held_hints: Vec<(Vec<Value>, hints::HintRun)>,
     pub qa_due: Option<usize>,
     pub topic_history: std::collections::BTreeSet<String>,
@@ -150,6 +153,7 @@ pub(super) struct Workspace {
     pub checking: bool,
     pub blocked_close: bool,
     pub notice: Option<&'static str>,
+    pub notice_start: Option<(&'static str, Instant)>,
     pub work_started: Option<Instant>,
     pub work_seconds: u64,
     pub progress_count: Option<(usize, usize)>,

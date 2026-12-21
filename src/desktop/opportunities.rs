@@ -46,9 +46,10 @@ pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
 }
 
 fn matches_row(v: &Value, h: &Hint) -> bool {
-    v["id"] == h.topic
-        && same_subject(h, &v["subject"])
-        && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
+    !h.experiment.is_empty() && v["experiment"] == h.experiment
+        || v["id"] == h.topic
+            && same_subject(h, &v["subject"])
+            && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
 }
 
 pub(super) fn link_subject(state: &store::MeetingTopics, h: &mut Hint) {
