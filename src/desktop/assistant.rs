@@ -2866,7 +2866,7 @@ mod tests {
                     ),
                     cx,
                 );
-                v.busy = Some("Busy".into());
+                v.busy = Some("Busy");
                 v.click(super::A::SuggestGoal, w, cx);
                 assert!(!v.session.goal_requested);
                 v.busy = None;
