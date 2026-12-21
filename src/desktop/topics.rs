@@ -800,7 +800,7 @@ impl Desktop {
                 }
             }
             let mut proofs = BTreeMap::new();
-            let mut issues = Vec::new();
+            let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 proofs
                     .entry(fact.turn_id)
@@ -830,27 +830,38 @@ impl Desktop {
                             .whitespace_normal()
                             .child(fact.text.clone()),
                     );
-                if fact.kind == store::Kind::Issue {
-                    issues.push(fact_row);
-                } else {
-                    details = details.child(fact_row);
-                }
                 let meta = [fact.owner.as_str(), fact.deadline.as_str()]
                     .into_iter()
                     .filter(|v| !v.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let mut block = column().gap_1().child(fact_row);
                 if !meta.is_empty() {
-                    details = details.child(self.small(meta));
+                    block = block.child(
+                        div()
+                            .id(format!("topic-meta-{n}-{i}"))
+                            .test_support()
+                            .child(self.small(meta)),
+                    );
                 }
+                facts.push((fact.kind == store::Kind::Issue, block));
             }
-            if issues.len() > 1
+            let issue_count = facts.iter().filter(|(issue, _)| *issue).count();
+            if issue_count > 1
                 && item
                     .fields
                     .get("summary")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
             {
+                let mut issues = Vec::new();
+                for (issue, block) in facts {
+                    if issue {
+                        issues.push(block);
+                    } else {
+                        details = details.child(block);
+                    }
+                }
                 let show = self.session.topic_issues.contains(&key);
                 let label = format!(
                     "{} {} · {}",
@@ -868,7 +879,7 @@ impl Desktop {
                     details = details.child(column().gap_2().pl_2().children(issues));
                 }
             } else {
-                details = details.children(issues);
+                details = details.children(facts.into_iter().map(|(_, block)| block));
             }
             if let Some(indices) = threads.get(&key) {
                 details = details.child(self.private_thread(&key, indices, cx));
