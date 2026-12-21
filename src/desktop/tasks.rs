@@ -277,13 +277,18 @@ impl Desktop {
         if items.is_empty() {
             return list.child(self.small(tr("No action items yet.", "Brak zadań.")));
         }
-        for (done, title) in [
-            (false, tr("To do", "Do zrobienia")),
-            (true, tr("Results", "Wyniki")),
+        for (stage, title) in [
+            (0, tr("To do", "Do zrobienia")),
+            (1, tr("Awaiting result", "Oczekuje na wynik")),
+            (2, tr("Results", "Wyniki")),
         ] {
             let group = items
                 .iter()
-                .filter(|t| t.outcome.is_some() == done)
+                .filter(|t| match t.outcome {
+                    None => stage == 0,
+                    Some(Outcome::TestedUnknown) => stage == 1,
+                    Some(_) => stage == 2,
+                })
                 .collect::<Vec<_>>();
             if group.is_empty() {
                 continue;
@@ -332,7 +337,7 @@ impl Desktop {
                             row().child(
                                 self.button(
                                     A::ToggleTask(item.id.clone()),
-                                    if done {
+                                    if item.outcome.is_some() {
                                         format!("{label} · {}", tr("Reopen", "Otwórz ponownie"))
                                     } else {
                                         format!("☐ {label}")
