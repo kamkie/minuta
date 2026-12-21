@@ -534,6 +534,7 @@ impl HintRun {
                         live[i].record,
                         super::Stage::Live,
                     );
+                    decision.history = h.record;
                     let mut old = std::mem::replace(&mut live[i], h);
                     old.hidden = true;
                     live.push(old);
@@ -751,7 +752,9 @@ invalid
 
     #[test]
     fn refresh_addresses_the_original_slot_and_skips_a_new_pin() {
-        let old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
+        let mut old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
+        let mut state = MeetingTopics::default();
+        remember(&mut state, &mut old, 40);
         let mut live = vec![
             hint_from(&json!({"kind":"ask","text":"Old"})).unwrap(),
             old.clone(),
@@ -762,7 +765,6 @@ invalid
             invited: true,
             ..Default::default()
         };
-        let mut state = MeetingTopics::default();
         let raw = r#"{"kind":"ask","text":"New","update":0}"#;
         live[1].pinned = true;
         run.publish(raw, &mut state, &mut live, 42);
@@ -771,7 +773,9 @@ invalid
         run.publish(raw, &mut state, &mut live, 43);
         assert_eq!(live[1].text, "New");
         assert_eq!(live[1].remaining.as_secs(), 60);
-        assert_eq!(state.memory["history"][0]["at"], 43);
+        assert_eq!(state.memory["history"][1]["at"], 43);
+        assert_eq!(run.timing.decisions[0].history, Some(1));
+        assert_eq!(state.memory["history"][1]["previous"], 0);
     }
 
     #[test]
