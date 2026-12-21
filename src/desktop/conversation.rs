@@ -994,6 +994,20 @@ mod tests {
         );
         assert_eq!(board.topics[0].related[1].kind, Kind::Issue);
         assert!(open(&board.topics[0]));
+
+        let text = "[00:00] Ja · Test closing.\n[00:02] Ja · It failed.";
+        let mut rows = crate::store::TranscriptTurn::legacy(text);
+        rows[1].display_text = "It failed!".into();
+        super::reconcile_turns(&mut board, text, &rows);
+        assert_eq!(board.memory["history"][0]["state"], "addressed");
+        assert_eq!(
+            board.memory["task_results"][id.as_str().unwrap()]["outcome"],
+            "tested_failed"
+        );
+        rows[1].manual_edit = Some("It succeeded.".into());
+        super::reconcile_turns(&mut board, text, &rows);
+        assert_eq!(board.memory["history"][0]["state"], "unaddressed");
+        assert!(board.memory["task_results"][id.as_str().unwrap()].is_null());
     }
 
     #[test]
