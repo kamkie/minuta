@@ -6,7 +6,9 @@ impl Desktop {
         column()
             .gap_2()
             .flex_shrink_0()
-            .child(self.button(A::AddToggle, t("＋ Add topic"), cx))
+            .when(!self.ui.add_topic, |d| {
+                d.child(self.button(A::AddToggle, t("＋ Add topic"), cx))
+            })
             .child(self.topic_editor(cx))
             .child(self.goal_view(cx))
             .when(
@@ -19,11 +21,74 @@ impl Desktop {
     pub(super) fn topic_editor(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap_1().flex_shrink_0();
         if self.ui.add_topic {
+            let key = hint_key(&self.get("topic", cx));
+            let duplicate =
+                !key.is_empty() && self.topics.topics.iter().any(|t| hint_key(&t.title) == key);
+            let c = cx.theme().colors;
+            d = d
+                .p_2()
+                .bg(c.secondary)
+                .rounded_lg()
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr("New topic", "Nowy temat")),
+                        )
+                        .child(
+                            self.control_in(
+                                "x/",
+                                A::CancelTopic,
+                                tr("Close topic editor", "Zamknij edytor tematu"),
+                                false,
+                                true,
+                                cx,
+                            )
+                            .p_0()
+                            .size(px(26.))
+                            .child(view::icon(Glyph::X, 15., cx)),
+                        ),
+                )
+                .child(self.field("topic", ""))
+                .when(duplicate, |d| {
+                    d.child(
+                        self.small(tr(
+                            "This topic is already on the board.",
+                            "Ten temat już jest na tablicy.",
+                        ))
+                        .text_color(c.warning),
+                    )
+                })
+                .child(
+                    row()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(self.button(A::CancelTopic, tr("Cancel · Esc", "Anuluj · Esc"), cx))
+                        .child(
+                            self.control(
+                                A::Topic,
+                                t("Add"),
+                                false,
+                                !key.is_empty() && !duplicate,
+                                cx,
+                            )
+                            .primary()
+                            .label(t("Add")),
+                        ),
+                );
+        } else if !self.ui.topic_draft.trim().is_empty() {
             d = d.child(
                 row()
-                    .gap_1()
-                    .child(self.field("topic", "").flex_1().min_w_0())
-                    .child(self.button(A::Topic, t("Add"), cx).primary()),
+                    .flex_wrap()
+                    .child(self.small(tr("No topic added.", "Nie dodano tematu.")))
+                    .child(
+                        self.button(A::RestoreTopic, tr("Restore draft", "Przywróć szkic"), cx)
+                            .text_xs(),
+                    ),
             );
         }
         if let Some(e) = &self.topic_error {
@@ -31,28 +96,79 @@ impl Desktop {
         }
         d
     }
+    pub(super) fn goal_suggestion(&self) -> Option<&str> {
+        let memory = &self.topics.memory;
+        ["suggested_goal", "purpose"]
+            .into_iter()
+            .filter_map(|k| memory[k].as_str())
+            .find(|s| !s.trim().is_empty() && memory["dismissed_goal"] != *s)
+    }
     pub(super) fn goal_view(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().gap_1p5().flex_shrink_0();
-        let edit = self
-            .button(A::Goal, t(if self.ui.goal { "Done" } else { "Change" }), cx)
-            .text_xs();
-        d = d.child(if self.recording {
-            row().justify_end().child(edit)
-        } else {
-            row()
-                .justify_between()
-                .child(heading(t("Meeting goal"), c.muted_foreground))
-                .child(edit)
-        });
         let goal = self.get("goal", cx);
+        if !self.recording {
+            d = d.child(heading(t("Meeting goal"), c.muted_foreground));
+        }
+        if self.ui.preview_goal {
+            return d
+                .child(
+                    self.small(tr("Suggested goal", "Proponowany cel"))
+                        .text_color(c.primary),
+                )
+                .child(self.field("goal_suggestion", ""))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            self.control(
+                                A::UseGoal,
+                                tr("Use goal", "Użyj celu"),
+                                false,
+                                !self.get("goal_suggestion", cx).trim().is_empty(),
+                                cx,
+                            )
+                            .primary()
+                            .label(tr("Use goal", "Użyj celu")),
+                        )
+                        .child(self.button(A::DismissGoal, tr("Dismiss", "Odrzuć"), cx)),
+                );
+        }
+        let label = if self.ui.goal {
+            t("Done")
+        } else if goal.trim().is_empty() {
+            tr("Set manually", "Ustaw ręcznie")
+        } else {
+            t("Change")
+        };
+        let mut tools = row().flex_wrap().gap_1();
         if self.ui.goal {
             d = d.child(self.field("goal", ""));
-        } else if goal.is_empty() {
-            return d;
-        } else {
+        } else if !goal.trim().is_empty() {
             d = d.child(goal);
+        } else if self.goal_suggestion().is_some()
+            || self.prefs.analysis && self.has_meeting_speech()
+        {
+            let label = if self.goal_suggestion().is_some() {
+                tr("Review suggestion", "Sprawdź propozycję")
+            } else {
+                tr("Suggest from discussion", "Zaproponuj na podstawie rozmowy")
+            };
+            tools = tools.child(
+                self.control(
+                    A::SuggestGoal,
+                    label,
+                    false,
+                    self.goal_suggestion().is_some() || !self.streams.contains_key("memory"),
+                    cx,
+                )
+                .secondary()
+                .label(label)
+                .text_xs(),
+            );
         }
+        d = d.child(tools.child(self.button(A::Goal, label, cx).text_xs()));
         d
     }
     pub(super) fn hint_accent(cx: &App) -> Hsla {
@@ -66,7 +182,7 @@ impl Desktop {
 
     fn private_thread(&self, key: &str, indices: &[usize], cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
-        let open = !self.session.qa_closed.contains(key);
+        let open = self.session.expanded_qa.contains(key);
         let older = self.session.earlier_qa.contains(key);
         let title = format!(
             "{}  {} · {}",
@@ -101,7 +217,29 @@ impl Desktop {
                     .child(self.small(t("Only you"))),
             );
         if !open {
-            return d;
+            if self.ui.visible(Page::Ask) {
+                return d;
+            }
+            let i = *indices.last().unwrap();
+            let q = &self.questions[i];
+            let mut preview = row().flex_wrap().gap_1().child(
+                div()
+                    .id(("topic-question", i))
+                    .test_support()
+                    .text_sm()
+                    .line_clamp(2)
+                    .child(q.question.trim().to_owned()),
+            );
+            if q.answer.is_some() {
+                preview = preview
+                    .child(Self::tag(tr("AI answered", "Odpowiedź AI"), c.success))
+                    .child(
+                        self.button(A::FollowUp(i), t("Ask a follow-up"), cx)
+                            .px_0p5()
+                            .text_xs(),
+                    );
+            }
+            return d.child(preview);
         }
         if indices.len() > 1 {
             d = d.child(
@@ -136,7 +274,7 @@ impl Desktop {
                         .id(("topic-question", i))
                         .test_support()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(q.question.clone()),
+                        .child(q.question.trim().to_owned()),
                 );
             if let Some(answer) = &q.answer {
                 d = d
@@ -362,7 +500,7 @@ impl Desktop {
                                 .truncate()
                                 .child(item.title.clone()),
                         )
-                        .child(self.small(t("Covered"))),
+                        .child(Self::tag(t("Covered"), c.success)),
                 );
                 if !expanded {
                     continue;
@@ -372,10 +510,17 @@ impl Desktop {
             let expanded = self.session.topic_history.contains(&key);
             let closed = self.session.collapsed.contains(&key);
             let partial = item.fields.get("progress").is_some_and(|s| s == "partial");
-            let (status, color) = if matches!(group, Deferred) {
+            let (status, color) = if closed
+                && item
+                    .questions
+                    .iter()
+                    .any(|q| q.state == store::AnswerState::Open)
+            {
+                (tr("Unanswered", "Bez odpowiedzi"), c.warning)
+            } else if matches!(group, Deferred) {
                 (t("Later"), c.warning)
             } else if partial {
-                (t("Partial"), c.warning)
+                (t("Partial"), Self::hint_accent(cx))
             } else {
                 (t("Open"), c.primary)
             };
@@ -402,11 +547,7 @@ impl Desktop {
                         .line_height(px(22.))
                         .child(item.title.clone()),
                 )
-                .child(
-                    self.small(status)
-                        .text_color(color)
-                        .font_weight(FontWeight::MEDIUM),
-                );
+                .child(Self::tag(status, color));
             let mut card = column()
                 .id(("topic-card", n))
                 .test_support()
@@ -425,33 +566,6 @@ impl Desktop {
                 d = d.child(card);
                 continue;
             }
-            let source_line = |id: u64, time: &str, who: &str, quote: &str, scope: String| {
-                let speaker = crate::i18n::current().speaker(who);
-                let body = [speaker, quote]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                row()
-                    .items_start()
-                    .gap_1()
-                    .child(
-                        self.control_in(
-                            &scope,
-                            A::TurnEvidence(id),
-                            format!("{} {time}", t("Show in transcript")),
-                            false,
-                            true,
-                            cx,
-                        )
-                        .label(time.to_owned())
-                        .text_xs()
-                        .text_color(c.primary)
-                        .h(px(19.))
-                        .px_0p5(),
-                    )
-                    .child(self.small(body).flex_1().min_w_0().whitespace_normal())
-            };
             let gaps: Vec<_> = item
                 .fields
                 .get("gaps")
@@ -506,6 +620,84 @@ impl Desktop {
                         ),
                 );
             }
+            for (i, q) in item.questions.iter().enumerate() {
+                use store::AnswerState::*;
+                let (label, color) = match q.state {
+                    Open => (tr("Unanswered", "Bez odpowiedzi"), c.warning),
+                    Partial => (
+                        tr("Partial answer", "Częściowa odpowiedź"),
+                        Self::hint_accent(cx),
+                    ),
+                    Deferred => (t("Later"), c.warning),
+                    Answered | Negative => (tr("Answered", "Odpowiedziano"), c.success),
+                };
+                let mut meta = row().gap_1p5().flex_wrap().child(Self::tag(label, color));
+                if let Some(first) = q.sources.first()
+                    && let Some(id) = first["turn_id"].as_u64()
+                    && let Some(&(time, speaker)) = sources.get(&id)
+                {
+                    let end = q
+                        .sources
+                        .last()
+                        .and_then(|v| v["turn_id"].as_u64())
+                        .and_then(|i| sources.get(&i))
+                        .map(|(at, _)| *at);
+                    let span = match end {
+                        Some(end) if end != time => format!("{time}–{end}"),
+                        _ => time.to_string(),
+                    };
+                    meta = meta.child(
+                        self.control_in(
+                            &format!("spoken-{n}-{i}/"),
+                            A::TurnEvidence(id),
+                            t("Show in transcript"),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .label(format!(
+                            "{} · {span}",
+                            crate::i18n::current().speaker(speaker)
+                        ))
+                        .text_xs()
+                        .px_0p5(),
+                    );
+                }
+                let mut block = column()
+                    .gap_1()
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(color)
+                    .child(meta)
+                    .child(
+                        div()
+                            .id(format!("spoken-question-{n}-{i}"))
+                            .test_support()
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_normal()
+                            .child(q.text.clone()),
+                    );
+                shown.push(hint_key(&q.text));
+                if !q.known.is_empty() {
+                    block = block.child(div().whitespace_normal().child(q.known.clone()));
+                    shown.push(hint_key(&q.known));
+                }
+                if q.pending() && self.prefs.analysis {
+                    block = block.child(
+                        row().child(
+                            self.button(
+                                A::AskPrivately(n, i),
+                                tr("Ask privately", "Zapytaj prywatnie"),
+                                cx,
+                            )
+                            .px_0p5()
+                            .text_xs()
+                            .text_color(c.primary),
+                        ),
+                    );
+                }
+                details = details.child(block);
+            }
             if !summary.is_empty()
                 && !shown.contains(&hint_key(summary))
                 && summary != gaps.join(" · ")
@@ -524,15 +716,18 @@ impl Desktop {
             }
             let mut proofs = BTreeMap::new();
             for (i, fact) in item.related.iter().enumerate() {
-                proofs.insert(
-                    (fact.turn_id, fact.quote.clone()),
-                    format!("topic-{n}/fact-{i}/"),
-                );
+                proofs
+                    .entry(fact.turn_id)
+                    .or_insert_with(|| (fact.quote.clone(), format!("topic-{n}/fact-{i}/")));
                 if conversation::duplicates_note(&fact.text, &manual)
                     || shown.contains(&hint_key(&fact.text))
-                    || !expanded
-                        && !summary.is_empty()
-                        && matches!(fact.kind, store::Kind::Observation | store::Kind::Question)
+                    || (fact.kind == store::Kind::Question
+                        && item
+                            .questions
+                            .iter()
+                            .any(|q| q.sources.iter().any(|v| v["turn_id"] == fact.turn_id)))
+                    || fact.kind == store::Kind::Observation
+                        && (!summary.is_empty() || item.related.len() > 1)
                 {
                     continue;
                 }
@@ -572,6 +767,11 @@ impl Desktop {
                         .map(Vec::as_slice)
                         .unwrap_or_else(|| std::slice::from_ref(v))
                 })
+                .chain(
+                    item.questions
+                        .iter()
+                        .flat_map(|q| q.sources.iter().chain(q.answer.iter())),
+                )
                 .enumerate()
             {
                 let Some(quote) = r["quote"].as_str().or_else(|| r["text"].as_str()) else {
@@ -580,15 +780,15 @@ impl Desktop {
                 if let Some(id) = r["turn_id"].as_u64()
                     && sources.contains_key(&id)
                 {
-                    proofs
-                        .entry((id, quote.to_owned()))
-                        .or_insert_with(|| format!("topic-{n}/proof-{}/", i + 1));
-                } else {
+                    proofs.entry(id).or_insert_with(|| {
+                        (quote.to_owned(), format!("topic-{n}/proof-{}/", i + 1))
+                    });
+                } else if !legacy.contains(&quote) {
                     legacy.push(quote);
                 }
             }
             if !item.quote.is_empty()
-                && !proofs.keys().any(|(_, q)| q == &item.quote)
+                && !proofs.values().any(|(q, _)| q == &item.quote)
                 && !legacy.contains(&item.quote.as_str())
             {
                 legacy.push(&item.quote);
@@ -604,15 +804,15 @@ impl Desktop {
                         ))
             });
             if total > 0 || has_history {
-                let title = if expanded {
-                    t("Hide history")
-                } else {
+                let title = format!(
+                    "{} {}",
+                    if expanded { "▾" } else { "▸" },
                     t("Discussion history")
-                };
+                );
                 let label = if total > 0 {
                     format!("{title} · {total}")
                 } else {
-                    title.into()
+                    title
                 };
                 card = card.child(
                     row().pl_3().child(
@@ -623,11 +823,81 @@ impl Desktop {
                 );
                 if expanded {
                     let mut log = column().gap_1().pl_3().border_l_1().border_color(c.border);
-                    for ((id, quote), scope) in proofs {
-                        if let Some(&(time, who)) = sources.get(&id) {
-                            log = log.child(source_line(id, time, who, &quote, scope));
-                        } else {
+                    let mut ordered = proofs.into_iter().collect::<Vec<_>>();
+                    ordered.sort_by_key(|(id, _)| {
+                        self.turns
+                            .iter()
+                            .position(|t| t.turn_id == *id)
+                            .unwrap_or(usize::MAX)
+                    });
+                    for (id, (quote, scope)) in ordered {
+                        let Some(&(time, who)) = sources.get(&id) else {
                             log = log.child(self.small(quote));
+                            continue;
+                        };
+                        let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
+                        let speaker = crate::i18n::current().speaker(who);
+                        let mut facts = Vec::new();
+                        for fact in item.related.iter().filter(|h| h.turn_id == id) {
+                            if !facts.contains(&fact.text.as_str()) {
+                                facts.push(fact.text.as_str());
+                            }
+                        }
+                        let line = if facts.is_empty() {
+                            speaker.to_owned()
+                        } else {
+                            facts.join(" · ")
+                        };
+                        let toggle = self
+                            .control(
+                                A::TopicQuote(key.clone(), id),
+                                tr("Show or hide quotation", "Pokaż lub ukryj cytat"),
+                                reveal,
+                                true,
+                                cx,
+                            )
+                            .label(format!("{} {time}", if reveal { "▾" } else { "▸" }))
+                            .text_xs()
+                            .px_0p5()
+                            .text_color(c.primary);
+                        log = log.child(
+                            row()
+                                .items_start()
+                                .gap_1()
+                                .child(toggle)
+                                .child(self.small(line).flex_1().min_w_0().whitespace_normal())
+                                .child(
+                                    self.control_in(
+                                        &scope,
+                                        A::TurnEvidence(id),
+                                        format!("{} {time}", t("Show in transcript")),
+                                        false,
+                                        true,
+                                        cx,
+                                    )
+                                    .label("↗")
+                                    .text_xs()
+                                    .px_1(),
+                                ),
+                        );
+                        if reveal {
+                            let raw = self
+                                .turns
+                                .iter()
+                                .find(|t| t.turn_id == id)
+                                .map(|t| t.visible())
+                                .unwrap_or(&quote);
+                            log = log.child(
+                                div()
+                                    .id(format!("quote-{n}-{id}"))
+                                    .test_support()
+                                    .ml_3()
+                                    .p_2()
+                                    .bg(c.secondary)
+                                    .rounded_md()
+                                    .whitespace_normal()
+                                    .child(format!("{speaker} · {raw}")),
+                            );
                         }
                     }
                     for quote in legacy {

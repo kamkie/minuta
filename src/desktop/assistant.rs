@@ -468,6 +468,7 @@ impl Desktop {
             text: self.get("question", cx),
             image: self.session.image.clone(),
             reply: self.reply,
+            topic_id: self.session.ask_topic.clone(),
             account: self.prefs.account.clone(),
             model: self.get("ask_model", cx),
         }
@@ -931,6 +932,9 @@ impl Desktop {
             let enabled = hints.is_some();
             guidance = hints.unwrap_or_else(|| json!({"minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
+            if self.session.goal_requested {
+                guidance["suggest_goal"] = json!(true);
+            }
             self.session.memory_due = self.ms() + self.prefs.pace(5000);
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
@@ -978,6 +982,12 @@ impl Desktop {
         // recent facts and stable ids, not a growing archive of quotes.
         for topic in &mut extra.topics {
             topic.fields.remove("timeline");
+            // The request needs question identities and state. Full source excerpts stay local.
+            for q in &mut topic.questions {
+                for proof in q.sources.iter_mut().chain(q.answer.iter_mut()) {
+                    *proof = json!({"turn_id":proof["turn_id"]});
+                }
+            }
             if topic.related.len() > 3 {
                 topic.related.drain(..topic.related.len() - 3);
             }
@@ -1035,6 +1045,7 @@ impl Desktop {
             question,
             extra,
             reply_to: submitted.as_ref().and_then(|q| q.reply),
+            topic_id: submitted.as_ref().and_then(|q| q.topic_id.clone()),
             after: !self.recording,
         };
         if mode == "ask" {
@@ -1089,6 +1100,7 @@ impl Desktop {
             self.set("question", "", w, cx);
             self.session.image = None;
             self.reply = None;
+            self.session.ask_topic = None;
         }
 
         Ok(draft)
@@ -1567,6 +1579,7 @@ impl Desktop {
                 self.session.hint_requested = false;
                 self.session.priority.clear();
                 self.session.refresh_board = false;
+                self.session.goal_requested = false;
                 return None;
             }
             if self.session.retry_analysis_at.is_some() {
@@ -1690,6 +1703,21 @@ impl Desktop {
             }
             "memory" => {
                 self.complete_memory(sent, reply.text, run, cx);
+                if self.session.goal_requested && self.session.retry_analysis_at.is_none() {
+                    self.session.goal_requested = false;
+                    if self.goal_suggestion().is_some()
+                        && self.get("goal", cx).trim().is_empty()
+                        && !self.ui.goal
+                    {
+                        self.click(A::SuggestGoal, w, cx);
+                    } else if !self.session.failed.contains(&"memory") {
+                        self.message = tr(
+                            "No clear goal yet. You can set it manually.",
+                            "Cel nie jest jeszcze jasny. Możesz go ustawić ręcznie.",
+                        )
+                        .into();
+                    }
+                }
                 self.offer_corrections();
                 if self.recording {
                     self.learn(w, cx);
@@ -1882,6 +1910,80 @@ mod hint_replay;
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+
+    #[tokio::test]
+    #[ignore = "Runs a synthetic three-step energy discussion with the personal OpenAI profile"]
+    async fn spoken_question_replay() {
+        use crate::notes::{Account, Extra, ask};
+        let scratch = tempfile::tempdir().unwrap();
+        let account = Account {
+            root: scratch.path(),
+            profile: "personal",
+        };
+        let session = crate::notes::Session::default();
+        let text = "[03:15] Ada · Dłuższy pociąg generuje większy opór.\n[03:21] Ja · Ile więcej energii zużywa pociąg\n[03:26] Ja · przyspieszając ze 160 do 220 kilometrów na godzinę?\n[03:43] Ada · Składy mają zwykle około 200 metrów długości.\n[04:10] Ada · Wracając do pytania o energię, przyspieszenie ze 160 do 220 km/h wymagało w naszym pomiarze dodatkowych 51 kWh.";
+        let mut state = store::MeetingTopics::default();
+        for range in [0..3, 3..4, 4..5] {
+            let part = text.lines().take(range.end).collect::<Vec<_>>().join("\n");
+            let rows = TranscriptTurn::legacy(&part);
+            let turns = super::turns(&part, &rows, 0);
+            let extra = Extra {
+                first_new: range.start,
+                topics: state.topics.clone(),
+                turns: turns.clone(),
+                live: Some((session.clone(), scratch.path().into(), turns)),
+                hint_preferences: Some(super::prompt("hint_prompt").into()),
+                guidance: json!({"live_hints":true,"current":[]}),
+                ..Default::default()
+            };
+            let reply = ask(
+                &account,
+                "gpt-6.1-terra",
+                "memory",
+                super::prompt("summary_prompt"),
+                "",
+                &part,
+                "",
+                &extra,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let raw = reply.text.unwrap();
+            println!("energy update {} {raw}", range.end);
+            merge_memory(
+                &mut state,
+                &part,
+                &rows,
+                &raw,
+                range.clone(),
+                super::MemoryContext {
+                    active: &[],
+                    before: &extra.topics,
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+            let questions = state
+                .topics
+                .iter()
+                .flat_map(|t| t.questions.iter())
+                .collect::<Vec<_>>();
+            assert_eq!(questions.len(), 1);
+            let q = questions[0];
+            assert_eq!(
+                q.sources
+                    .iter()
+                    .map(|s| s["turn_id"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(q.pending(), range.end < 5);
+            if range.end == 5 {
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 5);
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "Runs two synthetic live updates with the personal OpenAI profile"]

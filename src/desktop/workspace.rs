@@ -5,6 +5,7 @@ pub(super) struct QuestionDraft {
     pub text: String,
     pub image: Option<Vec<u8>>,
     pub reply: Option<usize>,
+    pub topic_id: Option<String>,
     pub account: String,
     pub model: String,
 }
@@ -48,8 +49,10 @@ pub(super) struct MeetingSession {
     pub held_hints: Vec<(Vec<Value>, hints::HintRun)>,
     pub qa_due: Option<usize>,
     pub topic_history: std::collections::BTreeSet<String>,
+    pub ask_topic: Option<String>,
+    pub expanded_quotes: std::collections::BTreeSet<(String, u64)>,
     pub collapsed: std::collections::BTreeSet<String>,
-    pub qa_closed: std::collections::BTreeSet<String>,
+    pub expanded_qa: std::collections::BTreeSet<String>,
     pub earlier_qa: std::collections::BTreeSet<String>,
     pub compared: std::collections::BTreeSet<usize>,
     pub topic_filter: usize,
@@ -80,6 +83,7 @@ pub(super) struct MeetingSession {
     pub observed_note: Option<String>,
     pub note_due: Option<u64>,
     pub refresh_board: bool,
+    pub goal_requested: bool,
     pub update_highlights: bool,
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
@@ -133,6 +137,8 @@ pub(super) struct Workspace {
     pub show_prompt: bool,
 
     pub add_topic: bool,
+    pub topic_draft: String,
+    pub preview_goal: bool,
     pub goal: bool,
     pub references: bool,
     pub bill: bool,
@@ -221,6 +227,25 @@ impl Desktop {
                 self.close_modal(w, cx);
             } else if self.ui.visible(Page::Language) && !self.get("term_filter", cx).is_empty() {
                 self.set("term_filter", "", w, cx);
+            } else if (self.reply.is_some() || self.session.ask_topic.is_some())
+                && self.areas["question"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            {
+                self.click(A::Reply(None), w, cx);
+            } else if self.ui.add_topic
+                && self.fields["topic"].read(cx).focus_handle(cx).is_focused(w)
+            {
+                self.cancel_topic(w, cx);
+            } else if self.ui.preview_goal
+                && self.areas["goal_suggestion"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            {
+                self.ui.preview_goal = false;
+                w.focus(&self.focus, cx);
             } else if self.session.rename {
                 self.session.rename = false;
             } else if self.ui.docked()
@@ -504,13 +529,48 @@ impl Desktop {
             }
             A::Reset(arg) => self.set(&arg, prompt(&arg), w, cx),
             A::Pair if idle => self.ui.pair = !self.ui.pair,
-            A::AddToggle => {
-                self.ui.add_topic = !self.ui.add_topic;
-                if self.ui.add_topic {
-                    self.edit_topic(w, cx);
+            A::AddToggle | A::RestoreTopic => {
+                if action == A::RestoreTopic {
+                    let draft = std::mem::take(&mut self.ui.topic_draft);
+                    self.set("topic", draft, w, cx);
+                }
+                self.ui.add_topic = true;
+                self.edit_topic(w, cx);
+            }
+            A::CancelTopic => self.cancel_topic(w, cx),
+            A::SuggestGoal => {
+                if let Some(value) = self.goal_suggestion() {
+                    self.set("goal_suggestion", value.to_owned(), w, cx);
+                    self.ui.preview_goal = true;
+                    self.areas["goal_suggestion"].update(cx, |e, cx| e.focus(w, cx));
+                } else if self.prefs.analysis && self.has_meeting_speech() {
+                    self.session.goal_requested = true;
+                    self.click(A::Summary, w, cx);
                 }
             }
+            A::UseGoal => {
+                let value = self.get("goal_suggestion", cx);
+                if !value.trim().is_empty() {
+                    let old = self.get("goal", cx);
+                    self.set("goal", value.trim(), w, cx);
+                    if let Err(e) = self.save_topics(cx) {
+                        self.set("goal", old, w, cx);
+                        return Err(e);
+                    }
+                    self.ui.preview_goal = false;
+                    w.focus(&self.focus, cx);
+                }
+            }
+            A::DismissGoal => {
+                let mut next = self.topics.clone();
+                next.memory["dismissed_goal"] = json!(self.goal_suggestion());
+                next.memory["suggested_goal"] = Value::Null;
+                self.commit_topics(next, cx)?;
+                self.ui.preview_goal = false;
+                w.focus(&self.focus, cx);
+            }
             A::Goal => {
+                self.ui.preview_goal = false;
                 if self.ui.goal {
                     self.save_topics(cx)?;
                 }
@@ -632,6 +692,7 @@ impl Desktop {
                         question.text.clone_from(&failed.text);
                         question.image.clone_from(&failed.image);
                         question.reply = failed.reply;
+                        question.topic_id.clone_from(&failed.topic_id);
                         question.request_id.clone_from(&failed.request_id);
                     } else {
                         let Some(q) = self.questions.get(i).filter(|q| q.answer.is_none()) else {
@@ -639,6 +700,7 @@ impl Desktop {
                         };
                         question.text.clone_from(&q.question);
                         question.reply = q.reply_to;
+                        question.topic_id.clone_from(&q.topic_id);
                         question.request_id.clone_from(&q.request_id);
                         if !q.image {
                             question.image = None;

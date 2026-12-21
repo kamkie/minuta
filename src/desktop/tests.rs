@@ -894,9 +894,8 @@ fn live_notes_keep_manual_text_and_track_reviewed_topics(cx: &mut TestAppContext
                 editor.set_selections(vec![(cursor..cursor, false)], cx);
             });
             v.click(A::TrackNote, w, cx);
-            assert_eq!(v.get("topic", cx), line);
-            v.set("topic", "", w, cx);
-            v.ui.add_topic = false;
+            assert!(v.get("topic", cx).is_empty());
+            assert!(!v.ui.add_topic);
             v.prefs.analysis = true;
             v.ui.no_hints = true;
             v.summary = "## Plan\n- Uzgodnić trasę\n- Kolejne kroki".into();
@@ -1230,6 +1229,133 @@ fn disabling_private_context_clears_the_pending_analysis(cx: &mut TestAppContext
             assert!(v.session.qa_due.is_none());
             assert!(v.session.socket_account.is_empty());
         });
+    });
+}
+
+#[gpui_kit::test]
+fn topic_editor_cancels_restores_and_adds_once(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.ui.no_hints = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("TrackNote").is_empty());
+        for exit in ["CancelTopic", "x/CancelTopic", "escape"] {
+            w.click("AddToggle", cx);
+            for _ in 0..2 {
+                w.simulate_next_frame(cx);
+                w.render_frame(cx);
+            }
+            assert!(w.find_all("AddToggle").is_empty());
+            entity.update(cx, |v, cx| v.set("topic", "Energy consumption", w, cx));
+            w.render_frame(cx);
+            let panel = w.find("notes-body").bounds();
+            let button = w.find("CancelTopic").bounds();
+            assert!(
+                button.top() >= panel.top() && button.bottom() <= panel.bottom(),
+                "{button:?} in {panel:?}"
+            );
+            if exit == "escape" {
+                w.press("escape", cx)
+            } else {
+                w.click(exit, cx)
+            }
+            w.render_frame(cx);
+            let v = entity.read(cx);
+            assert!(!v.ui.add_topic);
+            assert!(v.topics.topics.is_empty());
+            assert_eq!(v.ui.topic_draft, "Energy consumption");
+        }
+        w.click("RestoreTopic", cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).get("topic", cx), "Energy consumption");
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).topics.topics.len(), 1);
+        assert!(w.find_all("RestoreTopic").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));
+    f.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx|{
+            v.recording=true;v.begin_session();v.prefs.analysis=true;v.ui.no_hints=true;
+            v.captions("[03:21] Ja · How much more?\n[03:26] Ja · From 160 to 220?".into(),cx);
+            v.topics=serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Train","id":"train","status":"open","questions":[{"text":"Energy from 160 to 220?","intent":"energy","state":"open","sources":[{"turn_id":1,"quote":"How much more?"},{"turn_id":2,"quote":"From 160 to 220?"}]}],
+                "related":[{"kind":"question","turn_id":2,"text":"Energy from 160 to 220?","quote":"160 to 220"}],
+                "timeline":[{"turn_id":2,"quote":"From 160 to 220?"}]
+            }]})).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("TopicHistory(0)",cx);
+        w.render_frame(cx);
+        assert!(w.find_all("quote-0-2").is_empty());
+        let target=r#"TopicQuote("train", 2)"#;
+        assert_eq!(w.find_all(target).len(),1);
+        w.click(target,cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("quote-0-2").len(),1);
+        w.click("AskPrivately(0, 0)",cx);
+        let v=entity.read(cx);
+        assert_eq!(v.get("question",cx),"Energy from 160 to 220?");
+        assert_eq!(v.question_state(cx).topic_id.as_deref(),Some("train"));
+        assert!(v.topics.topics[0].questions[0].pending());
+    });
+}
+
+#[gpui_kit::test]
+fn goal_proposal_is_editable_before_acceptance(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.topics.memory = serde_json::json!({"suggested_goal":"Compare costs"});
+            v.click(A::SuggestGoal, w, cx);
+            assert_eq!(v.get("goal_suggestion", cx), "Compare costs");
+            assert!(v.get("goal", cx).is_empty());
+            v.click(A::DismissGoal, w, cx);
+            assert!(v.goal_suggestion().is_none());
+            v.topics.memory["suggested_goal"] = serde_json::json!("Compare trains");
+            v.click(A::SuggestGoal, w, cx);
+            v.set("goal_suggestion", "Compare energy costs", w, cx);
+            v.save_topics(cx).unwrap();
+            assert!(v.topics.goal.is_empty());
+            v.click(A::UseGoal, w, cx);
+            assert_eq!(v.topics.goal, "Compare energy costs");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn private_reply_detaches_without_losing_text(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            v.questions[0].question = "g \n".into();
+            v.click(A::FollowUp(0), w, cx);
+            v.set("question", "Keep this", w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("Reply(None)").len(), 1);
+        w.press("escape", cx);
+        assert_eq!(entity.read(cx).reply, None);
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        entity.update(cx, |v, cx| v.click(A::FollowUp(0), w, cx));
+        w.render_frame(cx);
+        w.click("Reply(None)", cx);
+        assert_eq!(entity.read(cx).reply, None);
+        assert_eq!(entity.read(cx).get("question", cx), "Keep this");
     });
 }
 
@@ -2586,7 +2712,7 @@ fn conversation_content_is_model_classified() {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     #[rustfmt::skip]
     const FIELDS:&[&str]=&["question","asked","evidence","known","progress","gaps","kind","focus","role",
-        "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","context","pair","manual",
+        "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","goal_suggestion","context","pair","manual",
         "topic","speaker","edit","hint_filter"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",

@@ -55,12 +55,42 @@ pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnswerState {
+    Open,
+    Partial,
+    Answered,
+    Negative,
+    Deferred,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SpokenQuestion {
+    pub intent: String,
+    pub text: String,
+    pub sources: Vec<serde_json::Value>,
+    pub state: AnswerState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub known: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<serde_json::Value>,
+}
+
+impl SpokenQuestion {
+    pub fn pending(&self) -> bool {
+        matches!(self.state, AnswerState::Open | AnswerState::Partial)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Topic {
     pub title: String,
     pub status: TopicStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<Highlight>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<SpokenQuestion>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -86,6 +116,8 @@ pub enum Kind {
     Question,
     Deferred,
     Observation,
+    Issue,
+    Proposal,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

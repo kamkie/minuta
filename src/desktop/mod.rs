@@ -434,6 +434,7 @@ impl Desktop {
             "context",
             "manual",
             "goal",
+            "goal_suggestion",
             "pair",
             "question",
             "words",
@@ -469,7 +470,13 @@ impl Desktop {
             if name.ends_with("_prompt")
                 || matches!(
                     name,
-                    "goal" | "manual" | "context" | "words" | "edit" | "question"
+                    "goal"
+                        | "goal_suggestion"
+                        | "manual"
+                        | "context"
+                        | "words"
+                        | "edit"
+                        | "question"
                 )
             {
                 areas.insert(
@@ -566,6 +573,7 @@ impl Desktop {
         window.focus(&v.focus, cx);
         for name in [
             "title",
+            "topic",
             "term_input",
             "term_filter",
             "language_search",
@@ -576,6 +584,9 @@ impl Desktop {
             "languages",
         ] {
             cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
+        }
+        for name in ["manual", "goal_suggestion", "question"] {
+            cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
         }
         v.refresh(window, cx);
         if !cfg!(test) {

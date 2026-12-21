@@ -149,9 +149,9 @@ Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 se
 
 The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
-- **My notes** holds your own text and the questions and answers you chose to include. To turn part of your text into a topic, select the words or place the cursor on a line and click the checklist beside **My notes**. Edit the draft and select **Add**. Your original text stays in place.
-- **Topics** shows the current understanding of each subject, decisions, commitments and remaining questions. Use **All**, **Open** or **Covered** to filter the list. Expand **Discussion history** to see how the conversation developed. Select a timestamp to jump to the original turn. **Refresh** reviews recent turns.
-- **Private Q&A** groups your question and Minuta’s answer under the related topic. Unmatched exchanges have their own section. Choose **Ask a follow-up** to continue that thread. The answer stays separate from the transcript and from confirmed findings. Use the Q&A panel to add selected content to your notes.
+- **My notes** holds your own text and the questions and answers you chose to include. Select text and choose **Use selection as topic** to start a draft. Your original text stays in place.
+- **Topics** shows the current understanding of each subject and labels decisions, actions, proposals and issues. **Unanswered**, **Partial answer** and **Answered** apply to individual spoken questions. A topic can stay open after one of its questions has been answered. Expand **Discussion history** to see a timeline. Click the time to read the quotation, or ↗ to jump to the transcript. **Refresh** reviews recent turns.
+- **Private Q&A** groups your question and Minuta’s answer under the related topic. Unmatched exchanges have their own section. Choose **Ask privately** on a spoken question to draft a private question. Choose **Ask a follow-up** to continue a private thread. The composer shows the target. Use **×** or **Esc** to detach it and keep your draft. **Enter** sends and **Shift+Enter** inserts a new line. An AI response leaves the meeting question open until the participants address it. You can add selected content to your notes.
 - With **Use the latest question and answer in hints** and automatic hints enabled, completing a question triggers a hint refresh. A refined suggestion links back to the exchange. Choose **Compare previous hint** to see what changed.
 - **Hints** highlights timely suggestions from Topics. Each has its own countdown. Expiry leaves a suggestion as **Unaddressed** in its topic. **Show as hint** brings it back. **Addressed** records your confirmation. When Minuta detects a participant’s answer, the observation links to the quoted turn, even if the hint has already timed out.
 
@@ -167,14 +167,14 @@ For a single final summary, set live notes to **On demand** and enable **Summari
 
 ### Meeting goal and topics
 
-Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Select **Change** to focus the goal field. Select **Done** to save. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
+Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Choose **Set manually** or **Change** to edit the goal, then **Done** to save. With analysis enabled, Minuta can suggest a goal from the discussion. Select **Review suggestion**, edit the wording and choose **Use goal** or **Dismiss**. **Suggest from discussion** requests a shared analysis update when a suggestion is missing. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 
 Topics keep their insertion order across status changes and private follow-ups. Use the filters to narrow the list. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer.
 
-- Select **＋ Add topic** to keep track of a question yourself.
-- **Get hint** suggests how to return to the subject. Select the timestamp beside an observation or quote to jump to the supporting turn.
+- Select **＋ Add topic** once. Enter a title and press **Enter** or **Add**. Use **Cancel**, **×** or **Esc** to exit. **Restore draft** recovers the cancelled text within the meeting.
+- **Get hint** suggests how to return to the subject.
 - **Mark covered** moves the topic to **Covered**. **Defer** moves it to **Later**. **Reopen** returns it to **Open**.
 - **Remove topic** removes the subject and its related notes. You can undo the latest manual status change or removal.
 
