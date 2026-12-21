@@ -1296,6 +1296,30 @@ fn topic_editor_cancels_restores_and_adds_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn summarized_issues_expand_without_opening_history(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx| {
+            v.recording=true;v.begin_session();v.ui.no_hints=true;
+            v.topics=serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Editor","summary":"Two controls failed testing.","id":"editor","status":"open","related":[
+                    {"turn_id":1,"kind":"issue","text":"Close failed","quote":"Close"},
+                    {"turn_id":2,"kind":"issue","text":"Save failed","quote":"Save"}
+                ]
+            }]})).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("topic-fact-0-0").is_empty());
+        w.click("TopicIssues(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("topic-fact-0-0").len(),1);
+        assert_eq!(w.find_all("topic-fact-0-1").len(),1);
+        assert!(entity.read(cx).session.topic_history.is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn topic_without_summary_keeps_observations_visible(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx,|entity,w,cx|{

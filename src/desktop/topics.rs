@@ -800,6 +800,7 @@ impl Desktop {
                 }
             }
             let mut proofs = BTreeMap::new();
+            let mut issues = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 proofs
                     .entry(fact.turn_id)
@@ -816,21 +817,24 @@ impl Desktop {
                     continue;
                 }
                 shown.push(hint_key(&fact.text));
-                details = details.child(
-                    row()
-                        .id(format!("topic-fact-{n}-{i}"))
-                        .test_support()
-                        .gap_1()
-                        .items_start()
-                        .child(Self::badge(fact.kind, cx))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .whitespace_normal()
-                                .child(fact.text.clone()),
-                        ),
-                );
+                let fact_row = row()
+                    .id(format!("topic-fact-{n}-{i}"))
+                    .test_support()
+                    .gap_1()
+                    .items_start()
+                    .child(Self::badge(fact.kind, cx))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .child(fact.text.clone()),
+                    );
+                if fact.kind == store::Kind::Issue {
+                    issues.push(fact_row);
+                } else {
+                    details = details.child(fact_row);
+                }
                 let meta = [fact.owner.as_str(), fact.deadline.as_str()]
                     .into_iter()
                     .filter(|v| !v.is_empty())
@@ -839,6 +843,32 @@ impl Desktop {
                 if !meta.is_empty() {
                     details = details.child(self.small(meta));
                 }
+            }
+            if issues.len() > 1
+                && item
+                    .fields
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                let show = self.session.topic_issues.contains(&key);
+                let label = format!(
+                    "{} {} · {}",
+                    if show { "▾" } else { "▸" },
+                    tr("Reported issues", "Zgłoszone problemy"),
+                    issues.len()
+                );
+                details = details.child(
+                    row().child(
+                        self.button(A::TopicIssues(n), label, cx)
+                            .text_color(c.warning),
+                    ),
+                );
+                if show {
+                    details = details.child(column().gap_2().pl_2().children(issues));
+                }
+            } else {
+                details = details.children(issues);
             }
             if let Some(indices) = threads.get(&key) {
                 details = details.child(self.private_thread(&key, indices, cx));

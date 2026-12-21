@@ -66,6 +66,7 @@ pub(super) enum UiAction {
     Promote(usize),
     Compare(usize),
     TopicHistory(usize),
+    TopicIssues(usize),
     TopicQuote(String, u64),
     AskPrivately(usize, usize),
     ToggleSubject(usize),
@@ -1708,11 +1709,13 @@ impl Desktop {
                 }
             }
             A::FilterTopics(i) => self.session.topic_filter = i,
-            A::ToggleSubject(i) | A::TopicHistory(i) => {
+            A::ToggleSubject(i) | A::TopicHistory(i) | A::TopicIssues(i) => {
                 if let Some(topic) = self.topics.topics.get(i) {
                     let key = board::topic_key(topic);
                     let set = if matches!(action, A::TopicHistory(_)) {
                         &mut self.session.topic_history
+                    } else if matches!(action, A::TopicIssues(_)) {
+                        &mut self.session.topic_issues
                     } else {
                         &mut self.session.collapsed
                     };

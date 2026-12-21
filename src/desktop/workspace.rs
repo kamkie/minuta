@@ -49,6 +49,7 @@ pub(super) struct MeetingSession {
     pub held_hints: Vec<(Vec<Value>, hints::HintRun)>,
     pub qa_due: Option<usize>,
     pub topic_history: std::collections::BTreeSet<String>,
+    pub topic_issues: std::collections::BTreeSet<String>,
     pub ask_topic: Option<String>,
     pub expanded_quotes: std::collections::BTreeSet<(String, u64)>,
     pub collapsed: std::collections::BTreeSet<String>,
