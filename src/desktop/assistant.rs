@@ -77,11 +77,7 @@ pub(super) struct Addressed {
 impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter().any(|r| {
-            r.turn_id == self.turn_id
-                && (r.evidence_text().contains(&self.quote)
-                    || r.manual_edit
-                        .as_ref()
-                        .is_some_and(|s| s.contains(&self.quote)))
+            r.turn_id == self.turn_id && r.manual_edit.as_deref().unwrap_or(r.evidence_text()).contains(&self.quote)
         })
     }
 }

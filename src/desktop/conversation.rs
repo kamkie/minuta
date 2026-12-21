@@ -693,19 +693,7 @@ pub(super) fn reconcile_turns(
                 || rows.iter().any(|turn| {
                     r["turn_id"] == turn.turn_id
                         && !muted.contains(&turn.turn_id)
-                        && r["quote"].as_str().is_some_and(|q| {
-                            turn.manual_edit.as_deref().map_or_else(
-                                || turn.supports(q),
-                                |s| {
-                                    s.contains(q)
-                                        || turn
-                                            .correction
-                                            .as_ref()
-                                            .is_some_and(|c| c.source == "reinterpret")
-                                            && turn.supports(q)
-                                },
-                            )
-                        })
+                        && r["quote"].as_str().is_some_and(|q| turn.supports_result(q))
                 })
         });
     }
@@ -718,18 +706,7 @@ pub(super) fn reconcile_turns(
             rows.iter().any(|r| {
                 !muted.contains(&r.turn_id)
                     && note["turn_id"] == r.turn_id
-                    && note["quote"].as_str().is_none_or(|q| {
-                        r.manual_edit.as_deref().map_or_else(
-                            || r.supports(q),
-                            |s| {
-                                s.contains(q)
-                                    || r.correction
-                                        .as_ref()
-                                        .is_some_and(|c| c.source == "reinterpret")
-                                        && r.supports(q)
-                            },
-                        )
-                    })
+                    && note["quote"].as_str().is_none_or(|q|r.supports_result(q))
             })
         });
     }
@@ -743,7 +720,7 @@ pub(super) fn reconcile_turns(
                 !muted.contains(&r.turn_id) && item["turn_id"] == r.turn_id
                     && item["quote"].as_str().is_some_and(|quote| {
                         let source = r.manual_edit.as_deref().unwrap_or(&r.raw_text);
-                        !quote.trim().is_empty() && (source.contains(quote) || r.visible().contains(quote) || r.supports(quote)
+                        !quote.trim().is_empty() && (r.supports_result(quote) || r.visible().contains(quote)
                             // Old archives stored a punctuation-free, normalized quote.
                             || (item["exact"]!=true && format!(" {} ",hint_key(source)).contains(&format!(" {quote} "))))
                     })
@@ -762,7 +739,7 @@ pub(super) fn reconcile_turns(
                         && proof["turn_id"] == r.turn_id
                         && proof["quote"]
                             .as_str()
-                            .is_some_and(|q| r.supports(q) || r.visible().contains(q))
+                            .is_some_and(|q| r.supports_result(q) || r.visible().contains(q))
                 })
             };
             if item["resolution"].is_object() && !valid(&item["resolution"]) {
