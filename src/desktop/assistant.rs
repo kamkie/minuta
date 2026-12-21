@@ -1400,7 +1400,10 @@ impl Desktop {
             recent_hints: history
                 .iter()
                 .rev()
+                .filter(|h| h["at"].is_u64())
                 .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
                 .rev()
                 .filter_map(|h| {
                     let text = h["text"].as_str()?.chars().take(480).collect::<String>();

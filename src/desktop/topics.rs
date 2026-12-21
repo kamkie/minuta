@@ -754,6 +754,7 @@ impl Desktop {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|h| h["at"].is_u64())
             .rev()
         {
             let Some(h) = assistant::hint_from(item) else {

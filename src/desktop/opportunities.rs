@@ -89,7 +89,9 @@ pub(super) fn record(
         old["state"] = json!(Stage::Revised);
     }
     let mut row = snapshot(h);
-    row["at"] = json!(ms);
+    if status == Stage::Live {
+        row["at"] = json!(ms);
+    }
     row["state"] = json!(status);
     row["previous"] = json!(prior);
     row["qa"] = json!(h.qa);
@@ -164,6 +166,7 @@ impl Desktop {
         h.qa = row["qa"].as_u64().map(|n| n as usize);
         let mut next = self.topics.clone();
         change(&mut next, &h, Stage::Live);
+        next.memory["history"][i]["at"] = json!(self.ms());
         self.commit_topics(next, cx)?;
         self.ui.no_hints = false;
         if let Some(current) = self.hints.iter_mut().find(|v| v.record == Some(i)) {
@@ -195,6 +198,7 @@ mod tests {
         hints::HintRun::default().publish(r#"{"kind":"clarify","topic":"item-1","intent":"why","text":"Can you explain the increase?"}"#,&mut state,&mut live,2000);
         assert_eq!(pending(&state).count(), 0);
         assert_eq!(history(&state)[1]["previous"], 0);
+        assert!(history(&state)[0]["at"].is_null());
         super::change(&mut state, &live[0], Stage::Unaddressed);
         let mut state: store::MeetingTopics =
             serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
