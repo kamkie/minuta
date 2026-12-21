@@ -771,6 +771,7 @@ struct Request {
     question: String,
     extra: notes::Extra,
     reply_to: Option<usize>,
+    topic_id: Option<String>,
     after: bool,
 }
 
@@ -944,9 +945,11 @@ async fn assist(
             reply_to: request.reply_to,
             in_note: false,
             question_in_note: false,
-            topic_id: request
-                .reply_to
-                .and_then(|i| questions.get(i)?.topic_id.clone()),
+            topic_id: request.topic_id.clone().or_else(|| {
+                request
+                    .reply_to
+                    .and_then(|i| questions.get(i)?.topic_id.clone())
+            }),
         };
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
@@ -986,7 +989,10 @@ async fn assist(
             "Question not found.",
             "Nie znaleziono pytania.",
         ))?;
-        if let Some(topic) = notes::take_topic(answer, &request.extra.topics) {
+        // Always strip the model marker. Only an explicit Ask privately choice outranks it.
+        if let Some(topic) = notes::take_topic(answer, &request.extra.topics)
+            && request.topic_id.is_none()
+        {
             entry.topic_id = Some(topic);
         }
         entry.answer = Some(answer.clone());

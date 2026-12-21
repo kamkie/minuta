@@ -123,15 +123,13 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if section == NotesSection::Topics && !self.ui.notes.topics_closed && self.ui.add_topic {
+            self.cancel_topic(w, cx);
+        }
         let state = &mut self.ui.notes;
         let toggle = match section {
             NotesSection::Personal => &mut state.personal_closed,
-            NotesSection::Topics => {
-                if !state.topics_closed {
-                    self.ui.add_topic = false;
-                }
-                &mut state.topics_closed
-            }
+            NotesSection::Topics => &mut state.topics_closed,
             NotesSection::Goal => &mut state.goal_open,
             NotesSection::References => &mut self.ui.references,
         };
@@ -179,11 +177,9 @@ impl Desktop {
                 A::TrackNote => {
                     let editor = self.areas["manual"].read(cx);
                     let text = editor.value().to_string();
-                    let mut range = editor.selected_range();
+                    let range = editor.selected_range();
                     if range.is_empty() {
-                        let at = editor.cursor();
-                        range.start = text[..at].rfind('\n').map_or(0, |p| p + 1);
-                        range.end = text[at..].find('\n').map_or(text.len(), |p| at + p);
+                        return;
                     }
                     text[range].split_whitespace().collect::<Vec<_>>().join(" ")
                 }
@@ -243,12 +239,24 @@ impl Desktop {
             Question => tr("Question", "Pytanie"),
             Deferred => tr("Deferred", "Odłożone"),
             Observation => tr("Observation", "Obserwacja"),
+            Issue => tr("Issue", "Problem"),
+            Proposal => tr("Proposal", "Propozycja"),
         };
         let c = cx.theme().colors;
+        let color = match kind {
+            Decision => c.success,
+            Issue => c.danger,
+            Question | Deferred => c.warning,
+            Proposal => Self::hint_accent(cx),
+            _ => c.primary,
+        };
+        Self::tag(label, color)
+    }
+    pub(super) fn tag(label: &'static str, color: Hsla) -> Div {
         div()
             .flex_shrink_0()
-            .bg(c.secondary)
-            .text_color(c.primary)
+            .bg(color.opacity(0.13))
+            .text_color(color)
             .rounded_md()
             .px_1p5()
             .py_0p5()
@@ -364,7 +372,11 @@ impl Desktop {
             .track_scroll(&state.scroll);
         body = body.child(self.note_section(
             NotesSection::Goal,
-            t("Meeting goal").into(),
+            if self.get("goal", cx).is_empty() && self.goal_suggestion().is_some() {
+                tr("Meeting goal · Suggested", "Cel spotkania · Propozycja").into()
+            } else {
+                t("Meeting goal").into()
+            },
             !state.goal_open,
             cx,
         ));
@@ -387,23 +399,25 @@ impl Desktop {
                 state.personal_closed,
                 cx,
             )
-            .when(!state.personal_closed, |h| {
-                h.child(
-                    self.control(
-                        A::TrackNote,
-                        tr(
-                            "Make a topic from the selection or current line",
-                            "Utwórz temat z zaznaczenia lub bieżącego wiersza",
-                        ),
-                        false,
-                        true,
-                        cx,
+            .when(
+                !state.personal_closed
+                    && !self.ui.add_topic
+                    && !self.areas["manual"].read(cx).selected_range().is_empty(),
+                |h| {
+                    h.child(
+                        self.control(
+                            A::TrackNote,
+                            tr("Use selection as topic", "Użyj zaznaczenia jako tematu"),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .px_1()
+                        .text_xs()
+                        .child(tr("Use selection as topic", "Użyj zaznaczenia jako tematu")),
                     )
-                    .px_1()
-                    .text_xs()
-                    .child(tr("Create topic", "Utwórz temat")),
-                )
-            });
+                },
+            );
         body = body.child(personal);
         if !state.personal_closed {
             body = body.child(
@@ -419,12 +433,7 @@ impl Desktop {
                     .child(self.chosen()),
             );
         }
-        let count = self
-            .topics
-            .topics
-            .iter()
-            .filter(|v| !matches!(v.status, store::TopicStatus::Covered))
-            .count();
+        let count = self.topics.topics.len();
         let mut topics = self
             .note_section(
                 NotesSection::Topics,
@@ -432,18 +441,9 @@ impl Desktop {
                 state.topics_closed,
                 cx,
             )
-            .child(
-                self.button(
-                    A::AddToggle,
-                    if self.ui.add_topic {
-                        t("Collapse")
-                    } else {
-                        t("＋ Add topic")
-                    },
-                    cx,
-                )
-                .secondary(),
-            );
+            .when(!self.ui.add_topic, |d| {
+                d.child(self.button(A::AddToggle, t("＋ Add topic"), cx).secondary())
+            });
         if ai {
             topics = topics.child(self.button(A::Summary, t("Refresh"), cx).secondary());
         }

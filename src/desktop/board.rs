@@ -171,6 +171,7 @@ pub(super) fn import_notes(
             status: TopicStatus::Open,
             fields,
             related: vec![],
+            questions: vec![],
         };
         attach(&mut topic, h, evidence);
         state.topics.push(topic);

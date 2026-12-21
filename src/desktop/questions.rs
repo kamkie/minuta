@@ -33,13 +33,16 @@ impl Desktop {
                 .rounded_lg()
                 .bg(c.sidebar);
             if let Some(reply) = q.reply_to.and_then(|n| self.questions.get(n)) {
-                card = card.child(self.small(format!("↪ {}", reply.question)).truncate());
+                card = card.child(
+                    self.small(format!("↪ {}", reply.question.trim()))
+                        .truncate(),
+                );
             }
             card = card
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(q.question.clone()),
+                        .child(q.question.trim().to_owned()),
                 )
                 .child(self.small(format!(
                         "{} · {} · {} {}",
@@ -71,12 +74,17 @@ impl Desktop {
             )));
             if let Some(answer) = &q.answer {
                 card = card
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(Self::tag(tr("AI answered", "Odpowiedź AI"), c.success)),
+                    )
                     .child(TextView::markdown(("answer", i), answer.clone()))
                     .child(
                         row()
                             .flex_wrap()
                             .gap_1()
-                            .child(self.button(A::Reply(Some(i)), t("Reply"), cx))
+                            .child(self.button(A::Reply(Some(i)), t("Ask a follow-up"), cx))
                             .child(include(A::IncludeA(i), q.in_note, "Add to notes")),
                     );
             }
@@ -159,8 +167,64 @@ impl Desktop {
                     )),
             );
         }
-        if let Some(q) = self.reply.and_then(|i| self.questions.get(i)) {
-            d = d.child(self.button(A::Reply(None), format!("×  {}", q.question), cx));
+        let context = self
+            .reply
+            .and_then(|i| self.questions.get(i))
+            .map(|q| {
+                let time = chrono::DateTime::parse_from_rfc3339(&q.at)
+                    .map(|d| d.format("%H:%M").to_string())
+                    .unwrap_or_default();
+                (
+                    format!("{} · {time}", tr("Following up", "Dopytujesz")),
+                    q.question.split_whitespace().collect::<Vec<_>>().join(" "),
+                )
+            })
+            .or_else(|| {
+                self.session
+                    .ask_topic
+                    .as_ref()
+                    .and_then(|key| {
+                        self.topics
+                            .topics
+                            .iter()
+                            .find(|t| board::topic_key(t) == *key)
+                    })
+                    .map(|t| {
+                        (
+                            tr("Private question", "Pytanie prywatne").to_owned(),
+                            t.title.clone(),
+                        )
+                    })
+            });
+        if let Some((title, text)) = context {
+            d = d.child(
+                row()
+                    .items_start()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(c.secondary)
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.small(title).text_color(Self::hint_accent(cx)))
+                            .child(div().text_sm().line_clamp(2).child(text)),
+                    )
+                    .child(
+                        self.control(
+                            A::Reply(None),
+                            tr("Remove follow-up context · Esc", "Odłącz kontekst · Esc"),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .p_0()
+                        .size(px(26.))
+                        .child(view::icon(Glyph::X, 15., cx)),
+                    ),
+            );
         }
         if self.ui.show_prompt {
             d = d.child(self.field("ask_prompt", t("Answer instructions")));
@@ -186,40 +250,69 @@ impl Desktop {
                 true
             });
         let image = self.session.image.is_some();
-        d.child(editor).child(
-            row()
-                .gap_1()
-                .flex_shrink_0()
-                .child(
-                    self.control(
-                        if image { A::ClearImage } else { A::Image },
-                        t(if image { "Remove image" } else { "Add image" }),
-                        false,
-                        true,
-                        cx,
-                    )
-                    .when(!image, |d| d.child("＋"))
-                    .when_some(self.session.image.as_ref(), |d, data| {
-                        d.child(
-                            img(Arc::new(Image::from_bytes(ImageFormat::Jpeg, data.clone())))
-                                .w(px(40.))
-                                .h(px(28.)),
+        d.child(editor)
+            .child(
+                self.small(
+                    if self.reply.is_some() || self.session.ask_topic.is_some() {
+                        tr(
+                            "Enter sends · Shift+Enter new line · Esc detaches",
+                            "Enter wysyła · Shift+Enter nowy wiersz · Esc odłącza",
                         )
-                        .child("×")
-                    }),
+                    } else {
+                        tr(
+                            "Enter sends · Shift+Enter new line",
+                            "Enter wysyła · Shift+Enter nowy wiersz",
+                        )
+                    },
                 )
-                .child(
-                    self.button(A::QaPrompt, tr("Prompt", "Instrukcja"), cx)
-                        .when(self.ui.show_prompt, |b| b.primary()),
-                )
-                .child(div().flex_1())
-                .child(
-                    self.control(A::Ask, t("Ask"), false, self.can_ask(), cx)
+                .whitespace_normal(),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        self.control(
+                            if image { A::ClearImage } else { A::Image },
+                            t(if image { "Remove image" } else { "Add image" }),
+                            false,
+                            true,
+                            cx,
+                        )
+                        .when(!image, |d| d.child("＋"))
+                        .when_some(
+                            self.session.image.as_ref(),
+                            |d, data| {
+                                d.child(
+                                    img(Arc::new(Image::from_bytes(
+                                        ImageFormat::Jpeg,
+                                        data.clone(),
+                                    )))
+                                    .w(px(40.))
+                                    .h(px(28.)),
+                                )
+                                .child("×")
+                            },
+                        ),
+                    )
+                    .child(
+                        self.button(A::QaPrompt, tr("Prompt", "Instrukcja"), cx)
+                            .when(self.ui.show_prompt, |b| b.primary()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        self.control(
+                            A::Ask,
+                            t("Ask"),
+                            false,
+                            self.can_ask() && !self.get("question", cx).trim().is_empty(),
+                            cx,
+                        )
                         .primary()
                         .with_size(gpui_kit::component::Size::Medium)
                         .px_3()
                         .label(t("Ask")),
-                ),
-        )
+                    ),
+            )
     }
 }

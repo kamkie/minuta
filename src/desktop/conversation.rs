@@ -1,7 +1,7 @@
 //! Apply proposed changes only against the completed turns sent for analysis.
 use super::{
     actions, hint_key,
-    store::{Highlight, Kind, MeetingTopics, Topic, TopicStatus},
+    store::{AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -85,6 +85,191 @@ fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
     }
 }
 
+pub(super) fn goal_dismissed(memory: &Value, goal: &str) -> bool {
+    memory["dismissed_goals"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|g| g == goal))
+}
+
+// The model identifies the question and its component turns. Resolve its references
+// against the same snapshot used for the containing board update.
+fn update_question(
+    item: &mut Topic,
+    change: &Value,
+    proof: &Value,
+    turns: &[Value],
+    first: usize,
+) -> bool {
+    use AnswerState::*;
+    let intent = field(change, "intent", 600);
+    let status = match change["state"].as_str().unwrap_or("open") {
+        "answered" => Answered,
+        "negative" => Negative,
+        "partial" => Partial,
+        "deferred" => Deferred,
+        _ => Open,
+    };
+    let end = proof["index"].as_u64().unwrap_or_default() as usize;
+    let asked = change["asked"].as_u64().and_then(|i| turns.get(i as usize));
+    let mut ids = Vec::new();
+    // A bad optional source leaves the question unchanged. The containing change
+    // already has independently checked evidence from a new turn.
+    if let Some(list) = change["question_turn_ids"].as_array() {
+        for v in list {
+            let Some(id) = v.as_u64() else { return true };
+            ids.push(id);
+        }
+    }
+    let existing = item
+        .questions
+        .iter()
+        .position(|q| !intent.is_empty() && q.intent == intent);
+    if ids.is_empty() && existing.is_none() {
+        if let Some(id) = asked.and_then(|t| t["turn_id"].as_u64()) {
+            ids.push(id);
+        }
+        if change["kind"] == "question"
+            && status == Open
+            && let Some(id) = proof["turn_id"].as_u64()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    let mut sources = vec![];
+    for id in ids {
+        let Some((index, t)) = turns.iter().enumerate().find(|(_, t)| t["turn_id"] == id) else {
+            return true;
+        };
+        let text = t["text"].as_str().unwrap_or_default();
+        if index > end
+            || text.trim().is_empty()
+            || t["muted"] == true
+            || (index < first.saturating_sub(3)
+                && !item
+                    .questions
+                    .iter()
+                    .any(|q| q.sources.iter().any(|s| s["turn_id"] == id)))
+        {
+            return true;
+        }
+        sources.push(evidence(t, text));
+    }
+    let existing = existing.or_else(|| {
+        item.questions.iter().position(|q| {
+            (intent.is_empty()
+                || q.sources
+                    .first()
+                    .is_some_and(|s| q.intent == format!("turn-{}", s["turn_id"])))
+                && sources
+                    .iter()
+                    .any(|s| q.sources.iter().any(|t| s["turn_id"] == t["turn_id"]))
+        })
+    });
+    // A topic-level answer has an unambiguous target only with one pending question.
+    let existing = existing.or_else(|| {
+        if status == Open || !sources.is_empty() || !intent.is_empty() || !change["asked"].is_null()
+        {
+            return None;
+        }
+        let mut pending = item
+            .questions
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.pending());
+        let (index, question) = pending.next()?;
+        let earlier = !question.sources.is_empty()
+            && question
+                .sources
+                .iter()
+                .all(|s| s["index"].as_u64().is_some_and(|i| i < end as u64));
+        (earlier && pending.next().is_none()).then_some(index)
+    });
+    if existing.is_none() && sources.is_empty() {
+        // Older topic-only changes still have no question identity.
+        return true;
+    }
+    let mut text = field(change, "question_text", 600);
+    if text.is_empty() && change["kind"] == "question" {
+        text = field(change, "text", 600);
+    }
+    let mut q = if let Some(i) = existing {
+        item.questions[i].clone()
+    } else {
+        SpokenQuestion {
+            intent: format!("turn-{}", sources[0]["turn_id"]),
+            text: String::new(),
+            sources: vec![],
+            state: Open,
+            known: String::new(),
+            answer: None,
+        }
+    };
+    if !intent.is_empty() {
+        q.intent = intent;
+    }
+    for s in sources {
+        if !q.sources.iter().any(|t| t["turn_id"] == s["turn_id"]) {
+            q.sources.push(s);
+        }
+    }
+    q.sources.sort_by_key(|s| s["index"].as_u64());
+    if !text.is_empty() {
+        q.text = text;
+    }
+    if q.text.is_empty() {
+        q.text = q
+            .sources
+            .iter()
+            .filter_map(|s| s["quote"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if status != Open {
+        if q.sources
+            .iter()
+            .any(|s| s["index"].as_u64().is_some_and(|i| i as usize >= end))
+        {
+            return false;
+        }
+        q.answer = Some(proof.clone());
+        q.known = field(change, "known", 600);
+        q.state = status;
+    } else if existing.is_some() {
+        if change["kind"] != "question" {
+            return true;
+        }
+        if q.answer
+            .as_ref()
+            .is_some_and(|p| p["index"].as_u64().is_some_and(|i| end > i as usize))
+        {
+            q.answer = None;
+            q.known.clear();
+            q.state = Open;
+        }
+    }
+    if let Some(i) = existing {
+        item.questions[i] = q;
+    } else {
+        item.questions.push(q);
+    }
+    true
+}
+
+fn sync_questions(item: &mut Topic) {
+    if item.fields.get("manual") == Some(&Value::Bool(true)) {
+        return;
+    }
+    if item.questions.iter().any(SpokenQuestion::pending) {
+        item.status = TopicStatus::Open;
+        let partial = item.questions.iter().any(|q| q.state != AnswerState::Open);
+        item.fields.insert(
+            "progress".into(),
+            json!(if partial { "partial" } else { "open" }),
+        );
+    }
+}
+
 pub(super) fn merge(
     state: &mut MeetingTopics,
     before: &[Topic],
@@ -121,6 +306,13 @@ pub(super) fn merge(
     merge_notes(&mut state.memory, available, data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
+    let suggestion = field(data, "suggested_goal", 600);
+    if state.goal.trim().is_empty()
+        && !suggestion.is_empty()
+        && !goal_dismissed(memory, &suggestion)
+    {
+        memory["suggested_goal"] = json!(suggestion);
+    }
     for key in ["focus", "role", "purpose"] {
         let text = field(data, key, 600);
         if !text.is_empty() {
@@ -153,7 +345,10 @@ pub(super) fn merge(
         {
             continue;
         }
-        let text = field(change, "text", 480);
+        let mut text = field(change, "text", 480);
+        if text.is_empty() && change["kind"] == "question" {
+            text = field(change, "question_text", 600);
+        }
         let title = field(change, "title", 180);
         let title = if title.is_empty() {
             text.clone()
@@ -172,10 +367,13 @@ pub(super) fn merge(
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
             let item = &state.topics[i];
-            if !open(item)
+            let returning = change["kind"] == "question"
+                && item.fields.get("manual") != Some(&json!(true))
+                && matches!(item.status, TopicStatus::Covered);
+            if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
                 || old.is_some_and(|prior| {
-                    !open(prior)
+                    (!open(prior) && !returning)
                         || prior.title != item.title
                         || prior.fields.get("id") != item.fields.get("id")
                         || prior.fields.get("manual") != item.fields.get("manual")
@@ -217,7 +415,10 @@ pub(super) fn merge(
             && (known.is_empty()
                 || !gaps.is_empty()
                 || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)")))
-            || known.is_empty() && gaps.is_empty() && !fact
+            || known.is_empty()
+                && gaps.is_empty()
+                && !fact
+                && !(kind == Kind::Question && !text.is_empty())
             || status == "partial" && gaps.is_empty()
         {
             continue;
@@ -229,6 +430,7 @@ pub(super) fn merge(
                 title,
                 status: TopicStatus::Open,
                 related: vec![],
+                questions: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields,
@@ -267,6 +469,9 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
+        if !update_question(&mut item, change, &proof, turns, new.start) {
+            continue;
+        }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
         if let Some(rows) = timeline.as_array_mut() {
             if rows.is_empty()
@@ -348,6 +553,7 @@ pub(super) fn merge(
                 TopicStatus::Covered
             };
         }
+        sync_questions(&mut item);
         if let Some(i) = current {
             state.topics[i] = item;
         } else {
@@ -469,6 +675,23 @@ pub(super) fn reconcile_turns(
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
+        let mut changed = false;
+        topic.questions.retain_mut(|q| {
+            if !q.sources.iter_mut().all(|v| refresh(v, &lines, rows)) {
+                changed = true;
+                return false;
+            }
+            if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
+                q.answer = None;
+                q.known.clear();
+                q.state = AnswerState::Open;
+                changed = true;
+            }
+            true
+        });
+        if changed {
+            topic.fields.remove("summary");
+        }
         topic.related.retain(|h| {
             rows.iter().any(|r| {
                 !muted.contains(&r.turn_id)
@@ -507,6 +730,7 @@ pub(super) fn reconcile_turns(
                 topic.fields.remove(key);
             }
         }
+        sync_questions(topic);
     }
 }
 
@@ -575,6 +799,154 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_question_links_preserve_independently_quoted_legacy_updates() {
+        let turns=(0..6).map(|i|json!({"index":i,"turn_id":i+1,"text":"The release is ready.","speaker":"Ada","muted":i==3})).collect::<Vec<_>>();
+        for refs in [
+            json!({"asked":0}),
+            json!({"asked":3}),
+            json!({"question_turn_ids":[999]}),
+        ] {
+            let mut board: MeetingTopics = serde_json::from_value(
+                json!({"topics":[{"title":"Release","id":"release","status":"open"}]}),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            let mut change = json!({"id":"release","turn_id":6,"quote":"release is ready","text":"Ready","state":"answered","known":"Ready"});
+            change
+                .as_object_mut()
+                .unwrap()
+                .extend(refs.as_object().unwrap().clone());
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                5..6,
+                &json!({"phase":"discussion","changes":[change]}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(board.topics[0].questions.is_empty());
+            assert!(!open(&board.topics[0]));
+            assert_eq!(board.topics[0].fields["evidence"]["turn_id"], 6);
+            assert_eq!(board.topics[0].related.len(), 1);
+        }
+    }
+
+    #[test]
+    fn earlier_or_same_turn_fact_survives_without_answering_a_new_question() {
+        let turns = [
+            json!({"turn_id":9,"index":0,"speaker":"Ada","text":"Budget approved."}),
+            json!({"turn_id":10,"index":1,"speaker":"Ja","text":"Budget approved. Who signs?"}),
+        ];
+        for id in [9, 10] {
+            let mut board = MeetingTopics::default();
+            let changes = json!({"phase":"discussion","changes":[
+                {"title":"Budget","turn_id":10,"kind":"question","quote":"Who signs?","text":"Who signs?"},
+                {"title":"Budget","turn_id":id,"state":"answered","known":"Approved","quote":"Budget approved."}
+            ]});
+            merge(&mut board, &[], &turns, 0..2, &changes, Some("")).unwrap();
+            let topic = &board.topics[0];
+            assert!(open(topic));
+            assert!(topic.questions[0].pending());
+            assert_eq!(topic.fields["known"], "Approved");
+            assert_eq!(topic.fields["evidence"]["turn_id"], id);
+        }
+    }
+
+    #[test]
+    fn topic_level_answer_resolves_one_pending_question_but_never_guesses_between_two() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Who signs?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"When?"}),
+            json!({"turn_id":3,"index":2,"speaker":"Ada","text":"Leo signs."}),
+        ];
+        for count in [1, 2] {
+            let mut board = MeetingTopics::default();
+            let questions=turns[..count].iter().map(|t|json!({"title":"Review","turn_id":t["turn_id"],"quote":t["text"],"text":t["text"],"kind":"question"})).collect::<Vec<_>>();
+            merge(
+                &mut board,
+                &[],
+                &turns,
+                0..2,
+                &json!({"phase":"discussion","changes":questions}),
+                Some(""),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                2..3,
+                &json!({"phase":"discussion","changes":[{
+                    "id":"item-1","turn_id":3,"quote":"Leo signs.","state":"answered","known":"Leo"
+                }]}),
+                Some(""),
+            )
+            .unwrap();
+            let item = &board.topics[0];
+            assert_eq!(open(item), count == 2);
+            assert!(item.questions.iter().all(|q| q.pending() == (count == 2)));
+        }
+    }
+
+    #[test]
+    fn spoken_questions_span_turns_and_close_independently() {
+        let turns = [
+            json!({"turn_id":39,"index":0,"time":"03:21","speaker":"Ja","text":"Ile więcej energii zużywa pociąg"}),
+            json!({"turn_id":40,"index":1,"time":"03:26","speaker":"Ja","text":"Przyspieszając ze 160 do 220 na godzinę."}),
+            json!({"turn_id":42,"index":2,"time":"03:32","speaker":"Ja","text":"How long is it?"}),
+            json!({"turn_id":45,"index":3,"time":"03:43","speaker":"Ada","text":"It is 200 m long."}),
+            json!({"turn_id":50,"index":4,"time":"04:10","speaker":"Ada","text":"Our meter logged 51 kWh more."}),
+        ];
+        let mut state = MeetingTopics::default();
+        merge(&mut state,&[],&turns,0..2,&json!({"phase":"discussion","suggested_goal":"Compare trains","changes":[
+            {"title":"Train","turn_id":40,"quote":"160 do 220","kind":"question","question_text":"Energy from 160 to 220?","intent":"energy","question_turn_ids":[39,40]}
+        ]}),Some("")).unwrap();
+        assert_eq!(state.goal, "");
+        assert_eq!(state.memory["suggested_goal"], "Compare trains");
+        assert_eq!(state.topics[0].questions[0].sources.len(), 2);
+        let before = state.topics.clone();
+        merge(&mut state,&before,&turns,2..4,&json!({"phase":"discussion","changes":[
+            {"id":"item-1","turn_id":42,"quote":"How long","kind":"question","text":"How long?","intent":"length"},
+            {"id":"item-1","turn_id":45,"quote":"200 m","kind":"observation","state":"answered","known":"200 m","intent":"length"}
+        ]}),Some("")).unwrap();
+        let topic = &state.topics[0];
+        assert_eq!(topic.questions.len(), 2);
+        assert!(topic.questions[0].pending());
+        assert_eq!(topic.questions[1].state, AnswerState::Answered);
+        assert!(open(topic));
+        assert_eq!(topic.fields["progress"], "partial");
+        let before = state.topics.clone();
+        let response = |id| json!({"phase":"discussion","changes":[{"id":"item-1","turn_id":id,"quote":"51 kWh more","intent":"energy","state":"answered","known":"51 kWh more"}]});
+        merge(&mut state, &before, &turns, 4..5, &response(1234), Some("")).unwrap();
+        assert!(state.topics[0].questions[0].pending());
+        merge(&mut state, &before, &turns, 4..5, &response(50), Some("")).unwrap();
+        assert!(!open(&state.topics[0]));
+        let mut state: MeetingTopics = serde_json::from_value(json!(state)).unwrap();
+        let text = turns
+            .iter()
+            .map(|t| {
+                format!(
+                    "[{}] {} · {}",
+                    t["time"].as_str().unwrap(),
+                    t["speaker"].as_str().unwrap(),
+                    t["text"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rows = crate::store::TranscriptTurn::legacy(&text);
+        for (r, t) in rows.iter_mut().zip(&turns) {
+            r.turn_id = t["turn_id"].as_u64().unwrap();
+        }
+        rows.pop();
+        reconcile_turns(&mut state, &text, &rows);
+        assert!(open(&state.topics[0]));
+        assert!(state.topics[0].questions[0].pending());
+        assert!(!state.topics[0].questions[1].pending());
+    }
     #[test]
     fn legacy_resolutions_survive_reopen_but_new_evidence_is_exact() {
         let mut state = MeetingTopics {

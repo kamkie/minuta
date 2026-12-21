@@ -66,6 +66,8 @@ pub(super) enum UiAction {
     Promote(usize),
     Compare(usize),
     TopicHistory(usize),
+    TopicQuote(String, u64),
+    AskPrivately(usize, usize),
     ToggleSubject(usize),
     FilterTopics(usize),
     ToggleQa(String),
@@ -104,6 +106,11 @@ pub(super) enum UiAction {
     Reset(String),
     Pair,
     AddToggle,
+    CancelTopic,
+    RestoreTopic,
+    SuggestGoal,
+    UseGoal,
+    DismissGoal,
     Goal,
     Refs,
     DeleteRef(usize),
@@ -341,6 +348,7 @@ impl Desktop {
                     text: intent.text,
                     image: None,
                     reply: None,
+                    topic_id: None,
                     ..self.question_state(cx)
                 };
                 self.request_with("ask", Some(draft), false, w, cx)
@@ -686,6 +694,8 @@ impl Desktop {
         self.summary.clear();
         self.questions.clear();
         self.ui.add_topic = false;
+        self.ui.topic_draft.clear();
+        self.ui.preview_goal = None;
         self.ui.goal = false;
         self.ui.references = false;
         self.topics = Default::default();
@@ -705,6 +715,7 @@ impl Desktop {
         for k in [
             "title",
             "goal",
+            "goal_suggestion",
             "context",
             "pair",
             "manual",
@@ -785,6 +796,7 @@ impl Desktop {
             failed_questions: old.failed_questions,
             questions_error: old.questions_error,
             image: old.image,
+            ask_topic: old.ask_topic,
             ignored: old.ignored,
             learned: old.learned,
             initial_words: old.initial_words,
@@ -1212,6 +1224,8 @@ impl Desktop {
                 topics.memory = json!({});
             }
             topics.memory["purpose"] = json!("");
+            topics.memory["suggested_goal"] = Value::Null;
+            self.ui.preview_goal = None;
             topics.memory["phase"] = json!("discussion");
         }
         for (i, t) in topics.topics.iter_mut().enumerate() {
@@ -1571,6 +1585,8 @@ impl Desktop {
             }
             A::Reply(arg) => {
                 self.reply = arg;
+                self.session.ask_topic = None;
+                self.areas["question"].update(cx, |e, cx| e.focus(w, cx));
             }
             A::IncludeQ(index) | A::IncludeA(index) => {
                 let Some(q) = self.questions.get_mut(index) else {
@@ -1620,7 +1636,7 @@ impl Desktop {
                     self.persist_pins(cx)?;
                 }
             }
-            A::FollowUp(i) => {
+            A::FollowUp(_) | A::AskPrivately(_, _) => {
                 if self.recording {
                     if !self.ui.visible(Page::Ask) {
                         self.select_panel(Page::Ask, w, cx);
@@ -1628,12 +1644,41 @@ impl Desktop {
                 } else {
                     self.session.tab = Tab::Questions;
                 }
-                self.reply = Some(i);
+                if let A::FollowUp(i) = action {
+                    self.reply = Some(i);
+                    self.session.ask_topic = None;
+                } else if let A::AskPrivately(n, i) = action
+                    && let Some(q) = self
+                        .topics
+                        .topics
+                        .get(n)
+                        .and_then(|item| item.questions.get(i))
+                {
+                    if !self.get("question", cx).trim().is_empty() {
+                        self.message = tr(
+                            "Finish your current draft first.",
+                            "Najpierw dokończ bieżące pytanie.",
+                        )
+                        .into();
+                    } else {
+                        let text = q.text.clone();
+                        self.reply = None;
+                        self.session.ask_topic = Some(board::topic_key(&self.topics.topics[n]));
+                        self.set("question", text, w, cx);
+                    }
+                }
+                self.areas["question"].update(cx, |e, cx| e.focus(w, cx));
+            }
+            A::TopicQuote(ref key, id) => {
+                let entry = (key.clone(), id);
+                if !self.session.expanded_quotes.remove(&entry) {
+                    self.session.expanded_quotes.insert(entry);
+                }
             }
             A::TraceQa(i) => {
                 if let Some(n) = self.hint_topic(i) {
                     let key = board::topic_key(&self.topics.topics[n]);
-                    self.session.qa_closed.remove(&key);
+                    self.session.expanded_qa.insert(key.clone());
                     self.session.earlier_qa.insert(key);
                     self.reveal_topic(n, w);
                 } else if !self.ui.visible(Page::Ask) {
@@ -1678,7 +1723,7 @@ impl Desktop {
             }
             A::ToggleQa(ref key) | A::EarlierQa(ref key) => {
                 let set = if matches!(action, A::ToggleQa(_)) {
-                    &mut self.session.qa_closed
+                    &mut self.session.expanded_qa
                 } else {
                     &mut self.session.earlier_qa
                 };
@@ -1857,6 +1902,7 @@ impl Desktop {
                         title,
                         status: store::TopicStatus::Open,
                         related: vec![],
+                        questions: vec![],
                         detail: h.why.clone(),
                         quote: String::new(),
                         fields: Default::default(),
@@ -1904,9 +1950,31 @@ impl Desktop {
         }
         self.persist_pins(cx)
     }
+    pub(super) fn cancel_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.get("topic", cx);
+        if !draft.trim().is_empty() {
+            self.ui.topic_draft = draft;
+        }
+        self.ui.add_topic = false;
+        self.set("topic", "", w, cx);
+        w.focus(&self.focus, cx);
+    }
     fn add_topic(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let title = self.get("topic", cx).trim().to_owned();
+        let key = hint_key(&title);
+        if key.is_empty()
+            || self
+                .topics
+                .topics
+                .iter()
+                .any(|t| conversation::open(t) && hint_key(&t.title) == key)
+        {
+            return Ok(());
+        }
         self.track_topic(title, w, cx)?;
+        self.ui.topic_draft.clear();
+        self.session.topic_filter = 0;
+        w.focus(&self.focus, cx);
         self.ui.add_topic = false;
         self.set("topic", "", w, cx);
         Ok(())
@@ -1934,6 +2002,7 @@ impl Desktop {
                 title,
                 status: store::TopicStatus::Open,
                 related: vec![],
+                questions: vec![],
                 detail: String::new(),
                 quote: String::new(),
                 fields: Default::default(),

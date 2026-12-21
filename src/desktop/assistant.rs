@@ -468,6 +468,7 @@ impl Desktop {
             text: self.get("question", cx),
             image: self.session.image.clone(),
             reply: self.reply,
+            topic_id: self.session.ask_topic.clone(),
             account: self.prefs.account.clone(),
             model: self.get("ask_model", cx),
         }
@@ -501,6 +502,7 @@ impl Desktop {
     pub(super) fn switch_analysis_model(&mut self) {
         self.session.socket = Default::default();
         self.session.active.remove("memory");
+        self.session.goal_requested = false;
         self.session.queued.remove("memory");
         self.streams.remove("memory");
         self.session.failed.retain(|v| *v != "memory");
@@ -810,6 +812,14 @@ impl Desktop {
             cx.notify();
         }
     }
+    pub(super) fn can_suggest_goal(&self) -> bool {
+        self.prefs.analysis
+            && self.has_meeting_speech()
+            && self.busy.is_none()
+            && !self.session.finishing
+            && !self.streams.contains_key("final")
+            && !self.streams.contains_key("memory")
+    }
     pub(super) fn request(
         &mut self,
         mode: &'static str,
@@ -887,6 +897,7 @@ impl Desktop {
             self.save_topics(cx)?;
         }
         let snapshot = self.transcript.clone();
+        let refreshing = self.session.refresh_board;
         let (batch, first, cursor, more) = if mode == "memory" {
             self.session.retry_analysis_at = None;
             let (batch, mut first, cursor, more) =
@@ -931,6 +942,12 @@ impl Desktop {
             let enabled = hints.is_some();
             guidance = hints.unwrap_or_else(|| json!({"minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
+            if !more
+                && (self.session.goal_requested
+                    || refreshing && self.get("goal", cx).trim().is_empty())
+            {
+                guidance["suggest_goal"] = json!(true);
+            }
             self.session.memory_due = self.ms() + self.prefs.pace(5000);
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
@@ -978,6 +995,12 @@ impl Desktop {
         // recent facts and stable ids, not a growing archive of quotes.
         for topic in &mut extra.topics {
             topic.fields.remove("timeline");
+            // The request needs question identities and state. Full source excerpts stay local.
+            for q in &mut topic.questions {
+                for proof in q.sources.iter_mut().chain(q.answer.iter_mut()) {
+                    *proof = json!({"turn_id":proof["turn_id"]});
+                }
+            }
             if topic.related.len() > 3 {
                 topic.related.drain(..topic.related.len() - 3);
             }
@@ -1035,6 +1058,7 @@ impl Desktop {
             question,
             extra,
             reply_to: submitted.as_ref().and_then(|q| q.reply),
+            topic_id: submitted.as_ref().and_then(|q| q.topic_id.clone()),
             after: !self.recording,
         };
         if mode == "ask" {
@@ -1089,6 +1113,7 @@ impl Desktop {
             self.set("question", "", w, cx);
             self.session.image = None;
             self.reply = None;
+            self.session.ask_topic = None;
         }
 
         Ok(draft)
@@ -1548,9 +1573,17 @@ impl Desktop {
                 if let Some(queued) = v.take_queued(mode) {
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {
-                            Ok(()) => return,
+                            Ok(()) => {
+                                if mode == "memory" && !v.streams.contains_key(mode) {
+                                    v.session.goal_requested = false;
+                                }
+                                return;
+                            }
                             Err(e) => v.message = e,
                         }
+                    }
+                    if mode == "memory" {
+                        v.session.goal_requested = false;
                     }
                     if let Some(q) = queued {
                         v.session.failed_questions.push(q);
@@ -1567,6 +1600,7 @@ impl Desktop {
                 self.session.hint_requested = false;
                 self.session.priority.clear();
                 self.session.refresh_board = false;
+                self.session.goal_requested = false;
                 return None;
             }
             if self.session.retry_analysis_at.is_some() {
@@ -1637,6 +1671,7 @@ impl Desktop {
         if stale {
             if mode == "memory" {
                 self.session.socket.invalidate();
+                self.session.goal_requested = false;
             }
             if let Some(run) = run {
                 run.discard(&mut self.hints);
@@ -1689,7 +1724,32 @@ impl Desktop {
                 }
             }
             "memory" => {
+                let more = sent.more;
                 self.complete_memory(sent, reply.text, run, cx);
+                if self.session.goal_requested && self.session.retry_analysis_at.is_none() {
+                    if more && !self.session.failed.contains(&mode) && !self.session.finishing {
+                        self.session.queued.insert(mode, None);
+                    } else {
+                        self.session.goal_requested = false;
+                        if !self.session.failed.contains(&mode)
+                            && !self.session.finishing
+                            && !self.ui.goal
+                            && self.get("goal", cx).trim().is_empty()
+                        {
+                            if let Some(value) = self.goal_suggestion().map(str::to_owned) {
+                                // Show the proposal without moving focus out of the user's active editor.
+                                self.set("goal_suggestion", value.clone(), w, cx);
+                                self.ui.preview_goal = Some(value);
+                            } else {
+                                self.message = tr(
+                                    "No clear goal yet. You can set it manually.",
+                                    "Cel nie jest jeszcze jasny. Możesz go ustawić ręcznie.",
+                                )
+                                .into();
+                            }
+                        }
+                    }
+                }
                 self.offer_corrections();
                 if self.recording {
                     self.learn(w, cx);
@@ -1882,6 +1942,80 @@ mod hint_replay;
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+
+    #[tokio::test]
+    #[ignore = "Runs a synthetic three-step energy discussion with the personal OpenAI profile"]
+    async fn spoken_question_replay() {
+        use crate::notes::{Account, Extra, ask};
+        let scratch = tempfile::tempdir().unwrap();
+        let account = Account {
+            root: scratch.path(),
+            profile: "personal",
+        };
+        let session = crate::notes::Session::default();
+        let text = "[03:15] Ada · Dłuższy pociąg generuje większy opór.\n[03:21] Ja · Ile więcej energii zużywa pociąg\n[03:26] Ja · przyspieszając ze 160 do 220 kilometrów na godzinę?\n[03:43] Ada · Składy mają zwykle około 200 metrów długości.\n[04:10] Ada · Wracając do pytania o energię, przyspieszenie ze 160 do 220 km/h wymagało w naszym pomiarze dodatkowych 51 kWh.";
+        let mut state = store::MeetingTopics::default();
+        for range in [0..3, 3..4, 4..5] {
+            let part = text.lines().take(range.end).collect::<Vec<_>>().join("\n");
+            let rows = TranscriptTurn::legacy(&part);
+            let turns = super::turns(&part, &rows, 0);
+            let extra = Extra {
+                first_new: range.start,
+                topics: state.topics.clone(),
+                turns: turns.clone(),
+                live: Some((session.clone(), scratch.path().into(), turns)),
+                hint_preferences: Some(super::prompt("hint_prompt").into()),
+                guidance: json!({"live_hints":true,"current":[]}),
+                ..Default::default()
+            };
+            let reply = ask(
+                &account,
+                "gpt-6.1-terra",
+                "memory",
+                super::prompt("summary_prompt"),
+                "",
+                &part,
+                "",
+                &extra,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let raw = reply.text.unwrap();
+            println!("energy update {} {raw}", range.end);
+            merge_memory(
+                &mut state,
+                &part,
+                &rows,
+                &raw,
+                range.clone(),
+                super::MemoryContext {
+                    active: &[],
+                    before: &extra.topics,
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+            let questions = state
+                .topics
+                .iter()
+                .flat_map(|t| t.questions.iter())
+                .collect::<Vec<_>>();
+            assert_eq!(questions.len(), 1);
+            let q = questions[0];
+            assert_eq!(
+                q.sources
+                    .iter()
+                    .map(|s| s["turn_id"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(q.pending(), range.end < 5);
+            if range.end == 5 {
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 5);
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "Runs two synthetic live updates with the personal OpenAI profile"]
@@ -2712,6 +2846,69 @@ mod tests {
                 assert_eq!(v.ui.hint_scroll.offset(), before);
                 assert!(v.hints[0].hidden);
                 assert_eq!(v.hints[1].text, "Schedule a review");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn goal_request_uses_final_batch_and_preserves_focus(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Focusable;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.captions(
+                    format!(
+                        "[00:02] Ada · {}\n[00:10] Ada · Who signs off?",
+                        "Budget ".repeat(1200)
+                    ),
+                    cx,
+                );
+                v.busy = Some("Busy");
+                v.click(super::A::SuggestGoal, w, cx);
+                assert!(!v.session.goal_requested);
+                v.busy = None;
+                v.click(super::A::SuggestGoal, w, cx);
+                assert!(v.session.goal_requested);
+                v.areas["manual"].update(cx, |a, cx| a.focus(w, cx));
+                for expected_more in [true, false] {
+                    let (_, first, cursor, more) =
+                        super::batch(&v.transcript, &v.turns, &v.topics.memory);
+                    assert_eq!(more, expected_more);
+                    let sent = super::Sent {
+                        mode: "memory",
+                        tag: v.session.active["memory"],
+                        rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(),
+                        goal: String::new(),
+                        before: vec![],
+                        active: vec![],
+                        first,
+                        cursor,
+                        more,
+                    };
+                    let goal = if more { "Early" } else { "Final" };
+                    v.complete(
+                        sent,
+                        Ok(crate::AssistReply {
+                            text: json!({"phase":"discussion","changes":[],"suggested_goal":goal})
+                                .to_string(),
+                            suggested_title: None,
+                        }),
+                        w,
+                        cx,
+                    );
+                    assert!(v.areas["manual"].read(cx).focus_handle(cx).is_focused(w));
+                    if more {
+                        assert!(v.ui.preview_goal.is_none());
+                        assert!(v.take_queued("memory").is_some());
+                        v.request("memory", w, cx).unwrap();
+                    }
+                }
+                assert_eq!(v.ui.preview_goal.as_deref(), Some("Final"));
+                assert!(!v.session.goal_requested);
             })
         });
     }
