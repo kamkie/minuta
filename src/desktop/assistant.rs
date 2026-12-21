@@ -127,6 +127,7 @@ pub(super) struct BoardUpdate {
     addressed: Vec<Addressed>,
     corrections: Vec<TranscriptTurn>,
     hints: Vec<Value>,
+    hint_skip: Option<&'static str>,
 }
 
 pub(super) fn merge_memory(
@@ -157,11 +158,21 @@ pub(super) fn merge_memory(
     .ok_or(bad)?;
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
     let addressed = addressed_hints(&data, context.active, rows, new.clone());
-    let hints = data["hints"].as_array().cloned().unwrap_or_default();
+    let (hints, hint_skip) = match data["hints"].as_array() {
+        Some(items) if !items.is_empty() => (items.clone(), None),
+        Some(_) => (
+            vec![],
+            crate::notes::HINT_SKIPS
+                .into_iter()
+                .find(|code| data["hint_skip"] == *code),
+        ),
+        None => (vec![], Some("missing")),
+    };
     Ok(BoardUpdate {
         addressed,
         corrections,
         hints,
+        hint_skip,
     })
 }
 
@@ -915,7 +926,7 @@ impl Desktop {
             (vec![], 0, vec![], false)
         };
         let priority = self.session.priority.clone();
-        let requested = suggest && self.session.hint_requested && priority.is_empty();
+        let requested = suggest && (self.session.hint_requested || !priority.is_empty());
         let wait_ms = self
             .session
             .waiting
@@ -940,7 +951,8 @@ impl Desktop {
                 return Ok(());
             }
             let enabled = hints.is_some();
-            guidance = hints.unwrap_or_else(|| json!({"minuta":self.mic_state()}));
+            guidance =
+                hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
             if !more
                 && (self.session.goal_requested
@@ -1001,8 +1013,11 @@ impl Desktop {
                     *proof = json!({"turn_id":proof["turn_id"]});
                 }
             }
-            if topic.related.len() > 3 {
-                topic.related.drain(..topic.related.len() - 3);
+            topic
+                .related
+                .retain(|fact| fact.kind != store::Kind::Question || topic.questions.is_empty());
+            if topic.related.len() > 8 {
+                topic.related.drain(..topic.related.len() - 8);
             }
         }
         if mode == "memory" {
@@ -1247,7 +1262,7 @@ impl Desktop {
             && priority.is_empty()
             && self.prefs.listen
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
-        let reword = requested && !prior.is_empty();
+        let reword = requested && priority.is_empty() && !prior.is_empty();
         let explicitly_requested = requested;
         let requested = requested || explore;
 
@@ -1275,10 +1290,16 @@ impl Desktop {
                     && self.meter["interrupted"] != true
                     && !actions::question_mark(r.visible())
         });
+        let solo_check = user_last
+            && !self.session.interrupted
+            && self.meter["interrupted"] != true
+            && self.prefs.listen
+            && self.turns.last().is_some_and(|r| r.span.is_some())
+            && last.is_some_and(|l| actions::split_line(l).1 == "Ja");
         if !coach
             && (self.session.finishing
-                || user_last && !requested && interim.is_empty()
-                || self.quiet() && !requested && !direct && priority.is_empty() && !listening)
+                || user_last && !requested && !solo_check && interim.is_empty()
+                || self.quiet() && !requested && !direct && !listening && !solo_check)
         {
             self.hint_blocked(
                 "hint_skipped",
@@ -1312,7 +1333,7 @@ impl Desktop {
             qa,
             prior,
             priority: priority.clone(),
-            invited: overlapping || coach || requested || listening || direct,
+            invited: overlapping || coach || requested || listening || direct || solo_check,
             skip_reply: !direct
                 && last.is_some_and(|l| {
                     actions::split_line(l).1 == "Ja"
@@ -1321,7 +1342,7 @@ impl Desktop {
                             speaker == "Ja" && actions::question_mark(words)
                         })
                 }),
-            requested: explicitly_requested || !priority.is_empty(),
+            requested: explicitly_requested,
             reword,
             echoes,
             goal: self.get("goal", cx),
@@ -1349,6 +1370,7 @@ impl Desktop {
         Some(json!({
             "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(_,l)|!live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
+            "hint_mode":if explicitly_requested {"manual"} else if direct && !requested {"direct"} else {"auto"},
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"interim":interim,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
@@ -1618,7 +1640,12 @@ impl Desktop {
     fn log_hint(&mut self, run: &hints::HintRun, outcome: &'static str) {
         if run.requested {
             self.session.hint_notice = match outcome {
-                "silent" => Some("No suggestion from the model this time."),
+                "silent" => Some(match run.timing.hint_skip {
+                    Some("missing") => "The model omitted the hint list.",
+                    Some("insufficient_context") => "Too little context for a hint.",
+                    Some("already_showing") => "The relevant hint is already visible.",
+                    _ => "No suggestion from the model this time.",
+                }),
                 "filtered" => Some("No new hint matched the conversation."),
                 _ => None,
             };
@@ -1816,6 +1843,7 @@ impl Desktop {
             addressed,
             corrections,
             hints,
+            hint_skip,
         } = match merge_memory(
             &mut topics,
             &sent.snapshot,
@@ -1871,6 +1899,7 @@ impl Desktop {
         let mut held = None;
         let mut outcome = None;
         if let Some(mut run) = run {
+            run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
                 outcome = Some((run, "stopped"));
@@ -2327,6 +2356,39 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn selected_topic_is_manual_after_a_microphone_turn(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        let (text, rows) = super::board::tests::sample();
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.listen = true;
+                v.update_captions(
+                    text.lines().nth(1).unwrap().into(),
+                    vec![rows[1].clone()],
+                    cx,
+                );
+                v.topics = serde_json::from_value(
+                    json!({"topics":[{"id":"search","title":"Search","status":"open"}]}),
+                )
+                .unwrap();
+                let auto = v.guidance(String::new(), false, cx).unwrap();
+                assert_eq!(auto["hint_mode"], "auto");
+                v.session.hint_run = None;
+                v.click(super::A::Bring(0), w, cx);
+                let run = v.session.hint_run.as_ref().unwrap();
+                assert!(run.requested && run.invited);
+                assert_eq!(run.priority, "search");
+                let selected = v.guidance("search".into(), true, cx).unwrap();
+                assert_eq!(selected["hint_mode"], "manual");
+                assert_eq!(selected["requested"], true);
+                assert_eq!(selected["priority"], "search");
+            })
+        })
+    }
+
+    #[gpui_kit::test]
     fn requested_mic_hint_prefers_live_caption(cx: &mut gpui_kit::TestAppContext) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
         let (text, rows) = super::board::tests::sample();
@@ -2343,6 +2405,7 @@ mod tests {
                 v.meter = json!({"preview":draft});
                 v.session.hint_requested = true;
                 let live = v.guidance(String::new(), true, cx).unwrap();
+                assert_eq!(live["hint_mode"], "manual");
                 assert_eq!(live["interim"], draft);
                 assert!(live["commentary"].is_null());
                 assert_eq!(v.session.commentary_sent, None);

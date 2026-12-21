@@ -336,6 +336,14 @@ impl Desktop {
                 continue;
             };
             let live = self.hints.iter().any(|v| !v.hidden && v.record == Some(i));
+            let linked = !h.intent.is_empty()
+                && self.topics.topics.iter().any(|topic| {
+                    board::topic_key(topic) == key
+                        && topic.questions.iter().any(|q| q.intent == h.intent)
+                });
+            if !expanded && (linked || opportunities::stage(r) == Some(Stage::Addressed)) {
+                continue;
+            }
             if !open && !expanded && !live && opportunities::waiting(r) {
                 continue;
             }
@@ -574,14 +582,20 @@ impl Desktop {
                 d = d.child(card);
                 continue;
             }
-            let gaps: Vec<_> = item
-                .fields
-                .get("gaps")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+            let gaps: Vec<_> =
+                item.fields
+                    .get("gaps")
+                    .filter(|_| {
+                        item.questions.is_empty()
+                            || item.questions.iter().any(|q| {
+                                q.state == store::AnswerState::Partial && q.gaps.is_empty()
+                            })
+                    })
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
             let mut details = column()
                 .id(("topic-detail", n))
                 .test_support()
@@ -591,12 +605,34 @@ impl Desktop {
             let summary = ["summary", "known"]
                 .iter()
                 .find_map(|k| {
+                    if *k == "known" && !item.questions.is_empty() {
+                        return None;
+                    }
                     item.fields
                         .get(*k)
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or(&item.detail);
+                .or_else(|| {
+                    if item.questions.is_empty() && !item.detail.is_empty() {
+                        Some(item.detail.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Legacy boards without a timeline need their original rows.
+                    item.fields.get("timeline")?.as_array()?.first()?;
+                    item.related
+                        .iter()
+                        .rev()
+                        .find(|h| {
+                            h.kind == store::Kind::Observation
+                                && !conversation::duplicates_note(&h.text, &manual)
+                        })
+                        .map(|h| h.text.as_str())
+                })
+                .unwrap_or_default();
             let mut shown = vec![hint_key(&item.title)];
             let open = conversation::open(item);
             if matches!(group, Covered)
@@ -640,6 +676,21 @@ impl Desktop {
                     Answered | Negative => (tr("Answered", "Odpowiedziano"), c.success),
                 };
                 let mut meta = row().gap_1p5().flex_wrap().child(Self::tag(label, color));
+                if q.pending()
+                    && !q.intent.is_empty()
+                    && let Some(r) = opportunities::history(&self.topics)
+                        .iter()
+                        .rev()
+                        .find(|r| r["id"] == key && r["intent"] == q.intent)
+                    && let Some(label) = match opportunities::stage(r) {
+                        Some(Stage::Unaddressed) => Some(t("Unaddressed")),
+                        Some(Stage::Pending) => Some(t("Pending")),
+                        Some(Stage::Live) => Some(t("Hint")),
+                        _ => None,
+                    }
+                {
+                    meta = meta.child(Self::tag(label, Self::hint_accent(cx)));
+                }
                 if let Some(first) = q.sources.first()
                     && let Some(id) = first["turn_id"].as_u64()
                     && let Some(&(time, speaker)) = sources.get(&id)
@@ -689,6 +740,17 @@ impl Desktop {
                 if !q.known.is_empty() {
                     block = block.child(div().whitespace_normal().child(q.known.clone()));
                     shown.push(hint_key(&q.known));
+                }
+                if q.state == Partial {
+                    for gap in &q.gaps {
+                        if !shown.contains(&hint_key(gap)) {
+                            block = block.child(
+                                self.small(format!("{} · {gap}", t("Still open")))
+                                    .text_color(c.warning),
+                            );
+                            shown.push(hint_key(gap));
+                        }
+                    }
                 }
                 if q.pending() && self.prefs.analysis {
                     block = block.child(
@@ -847,6 +909,17 @@ impl Desktop {
                         let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
                         let mut facts = Vec::new();
+                        for previous in item
+                            .fields
+                            .get("timeline")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| v["turn_id"] == id)
+                            .filter_map(|v| v["previous_text"].as_str())
+                        {
+                            facts.push(previous);
+                        }
                         for fact in item.related.iter().filter(|h| h.turn_id == id) {
                             if !facts.contains(&fact.text.as_str()) {
                                 facts.push(fact.text.as_str());

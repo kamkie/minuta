@@ -9,7 +9,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
             "Write in English. Group related observations under clear topic titles. Capture decisions, actions, owners, deadlines and open questions. Update earlier facts when someone confirms or corrects them."
         }
         "hint_prompt" => {
-            "Give one concise cue I can say to another participant now. Prioritize a direct reply, then a useful question or clarification. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening."
+            "Make each cue short enough to use immediately. Lead with the most useful next move. In conversation, give me words I can say. While testing alone, give me a concrete next check."
         }
         "final_prompt" => {
             "Write full meeting notes in English, preserving the original technical terms. Start with a brief summary. Cover key topics, decisions and their rationale. Distinguish proposals from agreements. List tasks with owners and deadlines when given, plus open questions. Incorporate later corrections. Include speakers and timestamps for key decisions."
@@ -101,6 +101,9 @@ pub(super) fn t(key: &str) -> &str {
         "The speaker is still talking. Select “Get hint” to use the live caption." => {
             "Wypowiedź nadal trwa. Wybierz „Podpowiedz”, aby użyć bieżących napisów."
         }
+        "Too little context for a hint." => "Za mało kontekstu na podpowiedź.",
+        "The model omitted the hint list." => "Model pominął listę podpowiedzi.",
+        "The relevant hint is already visible." => "Odpowiednia podpowiedź jest już widoczna.",
         "No suggestion from the model this time." => {
             "Tym razem model nie zaproponował podpowiedzi."
         }
@@ -134,8 +137,8 @@ pub(super) fn t(key: &str) -> &str {
         "Questions" => "Pytania",
         "Hint" => "Podpowiedź",
         "Live notes" => "Notatka na żywo",
-        "Give one concise cue I can say to another participant now. Prioritize a direct reply, then a useful question or clarification. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening." => {
-            "Podpowiedz jedno krótkie zdanie, które mogę teraz powiedzieć rozmówcy. Najpierw zaproponuj odpowiedź, potem przydatne pytanie lub doprecyzowanie. Uwzględnij, co zmieniło się od ostatniej podpowiedzi. Jeśli sprawa jest już załatwiona, poczekaj na nową okazję."
+        "Make each cue short enough to use immediately. Lead with the most useful next move. In conversation, give me words I can say. While testing alone, give me a concrete next check." => {
+            "Każda podpowiedź ma być krótka i przydatna od razu. Zacznij od najważniejszej. Podczas rozmowy podaj zdanie, które mogę powiedzieć. Gdy testuję samodzielnie, zaproponuj konkretną rzecz do sprawdzenia."
         }
         "Live analysis · Topics and Hints" => "Analiza na żywo · Tematy i podpowiedzi",
         "One request updates Topics, Hints and live notes. Edit their prompts in Prompts." => {

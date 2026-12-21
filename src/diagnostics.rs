@@ -21,6 +21,7 @@ pub struct HintTiming {
     pub proposed: usize,
     pub shown: usize,
     pub held: bool,
+    pub hint_skip: Option<&'static str>,
 }
 impl HintTiming {
     pub fn start(request_id: u64, ms: u64, wait: Option<u64>, latest: u64) -> Self {
@@ -50,6 +51,7 @@ impl HintTiming {
             let _ = queue(
                 &dir,
                 json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"held":self.held,
+                "hint_skip":self.hint_skip,
                 "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
                 "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms}),
             );

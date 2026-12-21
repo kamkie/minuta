@@ -97,6 +97,7 @@ fn update_question(
     item: &mut Topic,
     change: &Value,
     proof: &Value,
+    gaps: &[String],
     turns: &[Value],
     first: usize,
 ) -> bool {
@@ -202,6 +203,7 @@ fn update_question(
             sources: vec![],
             state: Open,
             known: String::new(),
+            gaps: vec![],
             answer: None,
         }
     };
@@ -234,6 +236,7 @@ fn update_question(
         }
         q.answer = Some(proof.clone());
         q.known = field(change, "known", 600);
+        q.gaps = gaps.to_vec();
         q.state = status;
     } else if existing.is_some() {
         if change["kind"] != "question" {
@@ -245,6 +248,7 @@ fn update_question(
         {
             q.answer = None;
             q.known.clear();
+            q.gaps.clear();
             q.state = Open;
         }
     }
@@ -469,7 +473,7 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
-        if !update_question(&mut item, change, &proof, turns, new.start) {
+        if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
             continue;
         }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
@@ -485,8 +489,12 @@ pub(super) fn merge(
             }
         }
         let summary = field(change, "summary", 600);
-        if !summary.is_empty() {
-            item.fields.insert("summary".into(), json!(summary));
+        if change["summary"].is_string() {
+            if summary.is_empty() {
+                item.fields.remove("summary");
+            } else {
+                item.fields.insert("summary".into(), json!(summary));
+            }
         }
         if !resolved && let Some(data) = change.get("opportunity") {
             proposals.push((super::board::topic_key(&item), data, proof.clone()));
@@ -499,11 +507,22 @@ pub(super) fn merge(
                     String::new()
                 }
             };
+            let revision = field(change, "replaces_id", 64);
+            // Resolve the reference against the topic snapshot sent to the model.
+            let entry_id = old
+                .and_then(|t| {
+                    t.related
+                        .iter()
+                        .find(|h| !revision.is_empty() && h.entry_id == revision)
+                })
+                .map(|h| h.entry_id.clone())
+                .unwrap_or_default();
             super::board::attach(
                 &mut item,
                 Highlight {
                     subject: String::new(),
                     topic: String::new(),
+                    entry_id,
                     replaces: field(change, "replaces", 480),
                     kind,
                     text,
@@ -684,6 +703,7 @@ pub(super) fn reconcile_turns(
             if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
                 q.answer = None;
                 q.known.clear();
+                q.gaps.clear();
                 q.state = AnswerState::Open;
                 changed = true;
             }
@@ -889,6 +909,33 @@ mod tests {
             assert_eq!(open(item), count == 2);
             assert!(item.questions.iter().all(|q| q.pending() == (count == 2)));
         }
+    }
+
+    #[test]
+    fn proposal_revisions_preserve_identity_and_earlier_evidence() {
+        let turns = [
+            json!({"turn_id":33,"index":0,"text":"Shift or Ctrl","speaker":"Ja"}),
+            json!({"turn_id":35,"index":1,"text":"Prefer Shift","speaker":"Ja"}),
+        ];
+        let mut state = MeetingTopics::default();
+        merge(&mut state, &[], &turns, 0..1, &json!({"phase":"discussion","changes":[
+            {"title":"Input","kind":"proposal","text":"Shift or Ctrl","summary":"Alternatives","turn_id":33,"quote":"Shift or Ctrl"},
+            {"title":"Input","kind":"proposal","text":"Other proposal","turn_id":33,"quote":"Ctrl"}
+        ]}), Some("")).unwrap();
+        let before = state.topics.clone();
+        let id = &before[0].related[0].entry_id;
+        assert!(!id.is_empty());
+        assert_ne!(*id, before[0].related[1].entry_id);
+        merge(&mut state, &before, &turns, 1..2, &json!({"phase":"discussion","changes":[
+            {"id":"item-1","kind":"proposal","replaces_id":id,"text":"Prefer Shift","turn_id":35,"quote":"Prefer Shift","summary":""}
+        ]}), Some("")).unwrap();
+        let item = &state.topics[0];
+        assert_eq!(item.related.len(), 2);
+        assert_eq!(item.related[0].entry_id, *id);
+        assert_eq!(item.related[0].text, "Prefer Shift");
+        assert_eq!(item.related[1].text, "Other proposal");
+        assert!(!item.fields.contains_key("summary"));
+        assert_eq!(item.fields["timeline"][0]["previous_text"], "Shift or Ctrl");
     }
 
     #[test]

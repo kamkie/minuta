@@ -134,6 +134,14 @@ const MEETING_INSTRUCTIONS: &str = "Pomagasz uczestnikowi spotkania. Rozmówcy m
 
 // Shared by the HTTP and socket paths. Keep optional board deltas compatible
 // with providers that support only text and with incremental JSON responses.
+pub(crate) const HINT_SKIPS: [&str; 5] = [
+    "off",
+    "quiet",
+    "already_showing",
+    "insufficient_context",
+    "mid_answer",
+];
+
 fn memory_schema() -> Value {
     let array = |fields: Value| {
         let keys = fields.as_object().unwrap().keys().collect::<Vec<_>>();
@@ -141,16 +149,23 @@ fn memory_schema() -> Value {
     };
     let id = json!({"type":"integer","minimum":1});
     let text = json!({"type":"string","minLength":1});
-    json!({"type":"object","properties":{
+    let cue = json!({"enum":["ask","reply","clarify","revisit","suggest","challenge","remind"]});
+    json!({"type":"object","required":["phase","changes","hints"],"properties":{
+        "phase":{"enum":["discussion","tangent","return","waiting","listening"]},
+        "focus":text,"role":text,"purpose":text,
+        "hint_skip":{"enum":HINT_SKIPS},
         "suggested_goal":text,
         "changes":{"type":"array","items":{"type":"object","properties":{
             "kind":{"enum":["question","observation","action","decision","deferred","issue","proposal"]},
             "question_turn_ids":{"type":"array","items":id},"question_text":text,"intent":text,
             "state":{"enum":["open","partial","answered","negative","deferred"]},
-            "turn_id":id,"quote":text,"text":text,"summary":text,"id":text,"title":text
+            "turn_id":id,"quote":text,"text":text,"summary":{"type":"string"},"id":text,"title":text,
+            "known":text,"gaps":{"type":"array","items":text},"asked":{"type":"integer","minimum":0},
+            "owner":text,"deadline":text,"replaces":text,"replaces_id":text,
+            "opportunity":{"type":"object","properties":{"kind":cue,"text":text,"intent":text,"why":text},"required":["kind","text","intent"]}
         },"required":["turn_id","quote"]}},
         "hints":{"type":"array","items":{"type":"object","properties":{
-            "kind":{"enum":["ask","reply","clarify","revisit","suggest","challenge","remind"]},
+            "kind":cue,
             "text":text,"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
         },"required":["kind","text","intent"]}},
         "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
@@ -208,14 +223,28 @@ fn request_body(
                 input["recent_hints"]=json!(extra.recent_hints);
                 input["last_qa"]=json!(extra.last_qa.as_deref().map(|qa|qa.chars().take(MAX_QA_CHARS).collect::<String>()));
             }
-            r#"Maintain one meeting board. Ja is the user. Return a compact JSON object {"phase":"discussion","changes":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes. Include focus, role, purpose only when changed. Keep purpose across tangents. Use listening for a presentation. Write in the conversation language unless preferences specify otherwise.
+            r#"Maintain one meeting board for Ja. Topics show the current understanding and open items. Hints show which of those items would help Ja right now. Evaluate both on every update.
+Return {"phase":"discussion","changes":[],"hints":[]} with the current phase, changes supported by new evidence, and timely cues. Include focus, role, purpose only when changed. Keep purpose across tangents. Use listening for a presentation. Write topic content in the conversation language unless preferences specify otherwise.
+
+Hint timing
+Use the updated board, new speech, guidance.interim and pending guidance.opportunities. An existing item can produce a hint even with changes: [].
+Read guidance.hint_mode. off (live_hints false) maintains the board with hints: []. manual (requested or a priority topic id) means Ja clicked for help. Give a concrete next move now, even between turns, while listening or working alone. Focus on the topic id in guidance.priority when present, otherwise the most useful current opening. An example or a question about the current subject can help.
+direct: For guidance.direct, lead with a short reply to the participant's request. Ground yes/no answers and commitments in Ja's explicit statements. Suggest verification when information is missing.
+auto: Surface a cue when a participant moves past Ja's unanswered question, a decision depends on a missing fact, or fresh evidence makes a pending action timely. During solo testing, suggest a concrete next check when Ja reports an unresolved problem or returns to an open issue. Keep ordinary narration and incidental background playback quiet.
+Rank distinct timely openings by usefulness. Phrase each cue in the language Ja is speaking for solo work, or the participant's language for dialogue. Keep each cue short and actionable. With an empty hints array give hint_skip describing the timing decision.
+Use the same intent across a question or pending opportunity and its hint. Match by meaning to the actual subject first. Copy its existing open id into topic or its new title into subject. Keep incidental media separate from the work Ja is testing. Treat recent_hints, guidance.current, pinned, dismissed, resolved and private last_qa as context. Set qa to the private question index when that exchange informs a cue. Use update with the matching guidance.current index for wording changes. Give distinct openings distinct intents. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
+Example {"phase":"discussion","changes":[],"hints":[{"kind":"revisit","topic":"item-1","intent":"release-approver","text":"Can we confirm who signs off?","why":"Release is next and approval is still open","ttl_s":45}]}.
+
+Topics and evidence
 Capture Ja's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Preserve important remote contributions, including overlapping speakers and presentations. Distinguish participants from incidental background playback by context. Prioritize Ja's test when media is playing in the background. Omit filler, incidental play-by-play and unrelated tangents.
-Use one changes entry per fact or update. Example {"title":"Search","kind":"observation","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. Preserve earlier facts. Use replaces with exact previous text for a corrected fact. Skip duplicates of [My note]. kind: observation for facts, issue for a reported problem, proposal for a proposed change, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
-When goal is empty and the user's objective is apparent, offer suggested_goal in one short sentence about Ja's purpose. When guidance.suggest_goal is true, propose the best goal supported by the current topics. Give the user's stated work priority over background material. Group observations, issues and proposals for one workflow under its existing topic. Use the summary for the current result and the labeled entries for distinct next steps. Keep uncertain fragments with their surrounding subject.
-Capture every substantive spoken question as kind question, including a question split over turns. Supply its concise complete wording in question_text, a stable intent specific to that question, question_turn_ids listing the source turn_id values in order, and a quote from the newest contributing turn. On continuation, extend the same intent. For example {"title":"Travel","kind":"question","question_text":"When does the return train depart?","text":"When does the return train depart?","intent":"return-departure","question_turn_ids":[14,16],"turn_id":16,"quote":"the return train","state":"open"}. Keep each question independently in topics[].questions. Match later spoken answers to the original intent and quote the answering turn. An AI answer in private Q&A is context for hints. Meeting evidence determines the answer state.
-For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (remaining questions). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including Ja confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
-For each changed topic give a short cumulative summary of the current understanding in summary. Merge repeats and incorporate later corrections. For a useful pending conversational opening add opportunity on the change, for example {"kind":"clarify","intent":"release-approver","text":"Who signs off?","why":"Owner missing"}. Use ask, reply, clarify, challenge, suggest, revisit or remind. Reuse an existing intent for the same opening. Pair an addressed hint with a topic update when the evidence changes its status.
-Group connected UI observations under the same workflow. Start a distinct subject for a substantive change in the participants' discussion, including across languages. Use earlier turns to interpret short replies and separate a user's test from incidental media.
+Match each development to the existing workflow and the specific item it changes. Return one entry per change in meaning. A repeat belongs in the evidence timeline. Example {"title":"Search","kind":"observation","summary":"Filters survive a reload.","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. For an updated proposal, preference, correction or decision copy the earlier related entry's entry_id into replaces_id and write the new current state. Example: alternatives narrowed to a tentative preference revise one proposal. Use replaces with exact previous text for legacy entries. Skip duplicates of [My note]. kind: observation for facts, issue for a reported problem, proposal for a proposed change, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
+When goal is empty and the user's objective is apparent, offer suggested_goal in one short sentence about Ja's purpose. When guidance.suggest_goal is true, propose the best goal supported by the current topics. Give the user's stated work priority over background material. Group observations, issues and proposals for one workflow under its existing topic. Keep controls, steps and results of one workflow together. A subject with its own separate outcome can have its own topic. Keep uncertain fragments with their surrounding subject.
+Capture every substantive spoken question as kind question, including a question split over turns. Supply its concise complete wording in question_text, a stable intent specific to that question, question_turn_ids listing the source turn_id values in order, and a quote from the newest contributing turn. On continuation, extend the same intent. For example {"title":"Travel","kind":"question","question_text":"When does the return train depart?","intent":"return-departure","question_turn_ids":[14,16],"turn_id":16,"quote":"the return train","state":"open"}. Keep each question independently in topics[].questions. Match later spoken answers to the original intent and quote the answering turn. An AI answer in private Q&A is context for hints. Meeting evidence determines the answer state.
+For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (missing parts of a partial answer, [] for open). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including Ja confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
+Write the compact card first. For each topic with observations, refresh summary with the current result in one or two short sentences, integrating earlier findings. State the outcome directly. Treat observation text as evidence for the history. Use the same workflow id for its tests, controls and results.
+Each fact has one home. Put question wording in question_text, status in state, answer in known. Keep proposals, actions and issues in their labeled rows. A question and its badge can tell the whole story. Use summary: "" to clear stale context. Keep earlier alternatives and chronology in history.
+A tracked question already supplies an open item. For a useful next move beyond those questions attach opportunity to the corresponding change, even when timing favors waiting. Example {"kind":"clarify","intent":"release-approver","text":"Who signs off?","why":"Owner missing"}. Pair an addressed hint with a topic update when the evidence changes its status.
+Use earlier turns to interpret short replies and separate a user's test from incidental media.
 When a question and its answer arrive together, put the original question index in asked and the answering turn's turn_id and exact quote on the answered change. Example {"id":"cost","kind":"observation","asked":4,"turn_id":6,"quote":"Extra nodes cost $2,000","state":"answered","known":"Extra nodes cost $2,000","gaps":[]}.
 For each active_hints entry, check the latest evidence independently of the topic status. Include matching addressed entries alongside changes, including when a participant supplies the requested detail without prompting. Example {"index":0,"intent":"node-cost","turn_id":6,"quote":"Extra nodes cost $2,000","resolution":"answered","reason":"Ada confirmed the node cost"}. Copy index and intent exactly (empty intent if absent).
 For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes and changes. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
@@ -287,16 +316,14 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
     };
     if mode == "memory" {
         instructions = task;
-        instructions
-            .push_str("\nJSON Schema for the optional arrays. Each required list names the mandatory fields for that entry. New hints start with kind, text and intent. An update index identifies an existing cue being reworded. ");
-        instructions.push_str(&memory_schema().to_string());
         if let Some(wording) = &extra.hint_preferences {
-            instructions.push_str(r#"
-Return hints in the same board object as changes and addressed. Example {"phase":"discussion","changes":[],"hints":[{"kind":"ask","topic":"item-1","intent":"release-approver","text":"Who signs off?","why":"Owner missing","ttl_s":45}]}.
-When guidance.live_hints is true, prioritize timely things Ja can say, starting with direct replies, then useful questions or clarifications. For guidance.direct, draft a short response to the participant's latest request. Ground yes/no answers and commitments in Ja's explicit statements. Suggest verification when information is missing. Treat Ja's own questions as open items for the other speakers. Use the speaker's language. Combine new speech, guidance.interim, the current board and its updates. Use [] for silence or when live_hints is false. Use [] during solo narration over incidental media. When a speaker moves past a substantive unanswered question from Ja, a useful cue can bring that question back to the speaker. A manual request can ask for a useful example or a question about the current subject. Treat recent_hints, current, pinned, dismissed, resolved and private last_qa as context. Keep private hypotheses distinct from meeting evidence. Set qa to the private question index when that exchange informs a cue. Reuse an existing open topic id in topic or supply the matching new title in subject. Reuse the same intent for a pending opportunity promoted to hints. Use update with the matching guidance.current index for wording changes. Give distinct openings distinct intents. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
-Hint wording preferences: "#);
+            instructions.push_str("\nHint wording preferences: ");
             instructions.push_str(wording);
         }
+        instructions.push_str(
+            "\nBoard JSON Schema. An update index identifies an existing cue being reworded. ",
+        );
+        instructions.push_str(&memory_schema().to_string());
         if extra.skip_highlights {
             instructions.push_str(
                 "\nTrack questions and their answers only. Omit independent facts (text).",
