@@ -1481,7 +1481,33 @@ impl Desktop {
                 }
                 if !self.summary.is_empty() {
                     let (overview, _) = store::note_parts(&self.summary);
-                    body = body.child(TextView::markdown("saved-summary", overview.to_owned()));
+                    let (quick, note) = store::note_layers(overview);
+                    let quick = quick
+                        .strip_prefix("## 30-second overview")
+                        .map_or_else(|| quick.to_owned(), |old| format!("## TL;DR{old}"));
+                    if !quick.is_empty() {
+                        let summary = TextView::markdown("saved-summary", quick);
+                        body = if note.is_empty() {
+                            body.child(summary)
+                        } else {
+                            body.child(
+                                column()
+                                    .id("takeaway")
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .bg(c.primary.opacity(0.07))
+                                    .border_l_2()
+                                    .border_color(c.primary)
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_2()
+                                    .child(summary),
+                            )
+                        };
+                    }
+                    if !note.is_empty() {
+                        body = body.child(TextView::markdown("saved-note-body", note.to_owned()));
+                    }
                     let mut controls = row().gap_2().flex_wrap();
                     if self.action_count() > 0 {
                         controls = controls.child(self.button(
@@ -1494,7 +1520,7 @@ impl Desktop {
                         controls
                             .child(self.button(
                                 A::ExportOverview,
-                                tr("Export overview", "Eksportuj przegląd"),
+                                tr("Export note", "Eksportuj notatkę"),
                                 cx,
                             ))
                             .child(self.button(

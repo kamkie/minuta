@@ -118,6 +118,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let saved = self.remember_voice(ms, destination, &text, &target);
+        self.meeting_event(
+            json!({"kind":"voice_input","input_ms":ms,"destination":destination,
+            "history_saved":saved.is_ok(),"reply":target.reply,"topic":target.topic_id}),
+        );
         match destination {
             Destination::Question => self.spoken_question(text, target, w, cx),
             Destination::Note => self.execute_voice(
@@ -390,6 +394,7 @@ impl Desktop {
         let Some(id) = self.id.clone() else {
             return Ok(());
         };
+        let command_ms = self.ms();
         let model = self.get("memory_model", cx);
         let generation = self.generation;
         let account = target.account.clone();
@@ -431,6 +436,7 @@ impl Desktop {
                 let intent = match result {
                     Ok(intent) => intent,
                     Err(error) => {
+                        v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"result":"interpretation_failed"}));
                         v.message = error;
                         return;
                     }
@@ -442,6 +448,7 @@ impl Desktop {
                     || (recording && v.paused)
                     || v.busy.is_some()
                 {
+                    v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"result":"skipped","action":intent.action}));
                     v.message = tr(
                         "Meeting state changed. Voice command skipped.",
                         "Stan spotkania się zmienił. Pominięto polecenie głosowe.",
@@ -449,11 +456,14 @@ impl Desktop {
                     .into();
                     return;
                 }
+                let action=intent.action;
                 let result = if intent.action == VoiceAction::Ask {
                     v.spoken_question(intent.text, target, w, cx)
                 } else {
                     v.execute_voice(intent, w, cx)
                 };
+                v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"action":action,
+                    "result":if action==VoiceAction::Ignore{"unrecognized"}else if result.is_err(){"failed"}else{"dispatched"}}));
                 if let Err(e) = result {
                     v.message = e;
                 }

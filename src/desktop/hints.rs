@@ -202,13 +202,21 @@ impl HintRun {
             })
         })
     }
+    pub(super) fn skipped(&mut self, items: &[Value], reason: &'static str) {
+        self.timing.proposed = items.len();
+        self.timing.decisions = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| crate::diagnostics::HintDecision::new(i, item, reason))
+            .collect();
+    }
     fn ranked(
-        &self,
+        &mut self,
         items: &[Value],
         state: &MeetingTopics,
         live: &[Hint],
         partial: bool,
-    ) -> Vec<(Option<usize>, Hint)> {
+    ) -> Vec<(usize, Option<usize>, Hint)> {
         let memory = &state.memory;
         let history = memory["history"]
             .as_array()
@@ -225,7 +233,14 @@ impl HintRun {
                 Some("listening" | "waiting" | "tangent")
             );
         let mut proposals = vec![];
-        for item in items {
+        let mut decisions = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            decisions.push(crate::diagnostics::HintDecision::new(
+                i,
+                item,
+                "invalid_candidate",
+            ));
+            let decision = &mut decisions[i];
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
@@ -240,9 +255,17 @@ impl HintRun {
                     h.qa = Some(*index);
                 }
             }
-            if (!self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h))
-                || ((self.skip_reply || self.commentary) && h.kind == "reply")
-            {
+            decision.topic(&h.topic);
+            if !self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h) {
+                decision.reason = "already_resolved";
+                continue;
+            }
+            if (self.skip_reply || self.commentary) && h.kind == "reply" {
+                decision.reason = if self.skip_reply {
+                    "reply_suppressed"
+                } else {
+                    "commentary_reply"
+                };
                 continue;
             }
             // The same reply can close an attempt and ask for its result.
@@ -253,9 +276,11 @@ impl HintRun {
                     || !resolved(state, old)
             });
             if item["update"].is_number() && target.is_none() {
+                decision.reason = "unknown_update";
                 continue;
             }
             if let Some((index, old)) = target {
+                decision.history = old.record;
                 if !old.experiment.is_empty()
                     && (old.experiment == h.experiment || h.intent == old.intent)
                 {
@@ -268,17 +293,28 @@ impl HintRun {
                     h.subject.clone_from(&old.subject);
                 }
                 if !old.topic.is_empty() && !h.topic.is_empty() && old.topic != h.topic {
+                    decision.reason = "update_topic_mismatch";
                     continue;
                 }
                 if h.qa.is_some() && !old.intent.is_empty() {
                     h.intent = old.intent.clone();
                 }
-                if partial
-                    || live
-                        .iter()
-                        .find(|v| v.hint_id == *index)
-                        .is_none_or(|now| now.pinned || now.hidden || now.text != old.text)
-                {
+                if partial {
+                    decision.reason = "preview_update";
+                    continue;
+                }
+                let Some(now) = live.iter().find(|v| v.hint_id == *index) else {
+                    decision.reason = "update_missing";
+                    continue;
+                };
+                if now.pinned || now.hidden || now.text != old.text {
+                    decision.reason = if now.pinned {
+                        "update_pinned"
+                    } else if now.hidden {
+                        "update_hidden"
+                    } else {
+                        "update_changed"
+                    };
                     continue;
                 }
                 if h.topic.is_empty() {
@@ -292,11 +328,18 @@ impl HintRun {
                     h.remaining = h.lifetime;
                 }
             }
+            decision.topic(&h.topic);
             let priority = !self.priority.is_empty() && self.priority == h.topic;
-            if (!self.priority.is_empty() && !priority)
-                || (silent && !priority)
-                || !subject_open(state, &h)
-            {
+            if !self.priority.is_empty() && !priority {
+                decision.reason = "other_priority";
+                continue;
+            }
+            if silent && !priority {
+                decision.reason = "quiet_phase";
+                continue;
+            }
+            if !subject_open(state, &h) {
+                decision.reason = "topic_unavailable";
                 continue;
             }
             if h.topic.is_empty()
@@ -307,31 +350,39 @@ impl HintRun {
                 )
                 && !(self.invited && matches!(h.kind.as_str(), "ask" | "clarify"))
             {
+                decision.reason = "missing_topic";
                 continue;
             }
             let key = wording(&h.text);
-            if key.is_empty()
-                || self.echoes.contains(&key)
-                    && !(self.requested
-                        && !h.intent.is_empty()
-                        && state.topics.iter().any(|t| {
-                            t.fields.get("id").is_some_and(|id| *id == h.topic)
-                                && t.questions
-                                    .iter()
-                                    .any(|q| q.pending() && q.intent == h.intent)
-                        }))
-                || memory["dismissed"].as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
-                })
+            if key.is_empty() {
+                decision.reason = "empty_wording";
+                continue;
+            }
+            if self.echoes.contains(&key)
+                && !(self.requested
+                    && !h.intent.is_empty()
+                    && state.topics.iter().any(|t| {
+                        t.fields.get("id").is_some_and(|id| *id == h.topic)
+                            && t.questions
+                                .iter()
+                                .any(|q| q.pending() && q.intent == h.intent)
+                    }))
             {
+                decision.reason = "echo";
+                continue;
+            }
+            if memory["dismissed"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
+            }) {
+                decision.reason = "dismissed";
                 continue;
             }
             if !h.intent.is_empty()
                 && target.is_none()
                 && h.kind != "revisit"
                 && memory["phase"] != "return"
-                && recent.iter().rev().take(12).any(|p| {
+                && let Some(offset) = recent.iter().rev().take(12).position(|p| {
                     !super::opportunities::waiting(p)
                         && p["id"] == h.topic
                         && super::opportunities::same_subject(&h, &p["subject"])
@@ -340,29 +391,37 @@ impl HintRun {
                             .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
                 })
             {
+                decision.reason = "recent_intent";
+                decision.history = Some(history.len() - 1 - offset);
                 continue;
             }
-            if recent.iter().any(|p| {
+            if let Some(offset) = recent.iter().rev().position(|p| {
                 !super::opportunities::waiting(p)
                     && p["text"].as_str().is_some_and(|s| {
                         wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
                     })
             }) {
+                decision.reason = "recent_wording";
+                decision.history = Some(history.len() - 1 - offset);
                 continue;
             }
             let index = target.map(|p| p.0);
-            if live.iter().any(|other| {
+            if let Some(other) = live.iter().find(|other| {
                 let i = other.hint_id;
                 Some(i) != index && !other.hidden && !self.preview.contains(&i) && same(other, &h)
             }) {
+                decision.reason = "visible_duplicate";
+                decision.history = other.record;
                 continue;
             }
-            if self
+            if let Some(previous) = self
                 .preview
                 .iter()
                 .filter_map(|i| live.iter().find(|v| v.hint_id == *i))
-                .any(|p| (p.hidden || p.pinned) && same(p, &h))
+                .find(|p| (p.hidden || p.pinned) && same(p, &h))
             {
+                decision.reason = "preview_hidden_or_pinned";
+                decision.history = previous.record;
                 continue;
             }
             let rank = if priority {
@@ -382,27 +441,35 @@ impl HintRun {
                     .unwrap_or(self.prior.len())
                     + 2
             };
-            proposals.push((rank, index, h));
+            proposals.push((rank, i, index, h));
         }
         proposals.sort_by_key(|r| r.0);
         let mut selected = vec![];
         let mut replaced = HashSet::new();
-        for (_, index, h) in proposals {
-            if selected.iter().any(|(_, other)| same(&h, other)) {
+        for (_, i, index, h) in proposals {
+            let decision = &mut decisions[i];
+            if let Some((prior, _, _)) = selected.iter().find(|(_, _, other)| same(&h, other)) {
+                decision.reason = "batch_duplicate";
+                decision.related_candidate = Some(*prior);
                 continue;
             }
             if let Some(index) = index
                 && !replaced.insert(index)
             {
+                decision.reason = "duplicate_update";
                 continue;
             }
-            selected.push((index, h));
+            decision.reason = if index.is_some() { "update" } else { "new" };
+            selected.push((i, index, h));
+        }
+        if !partial {
+            self.timing.decisions = decisions;
         }
         selected
     }
     #[cfg(test)]
     pub fn preview(&mut self, raw: &str, state: &MeetingTopics, live: &mut Vec<Hint>) {
-        for (_, h) in self.ranked(&records(raw), state, live, true) {
+        for (_, _, h) in self.ranked(&records(raw), state, live, true) {
             if live
                 .iter()
                 .any(|p| self.preview.contains(&p.hint_id) && same(p, &h))
@@ -453,7 +520,8 @@ impl HintRun {
         if !selected.is_empty() {
             self.timing.visible();
         }
-        for (target, mut h) in selected {
+        for (candidate, target, mut h) in selected {
+            let decision = &mut self.timing.decisions[candidate];
             if let Some(id) = target {
                 let Some(i) = live.iter().position(|v| v.hint_id == id) else {
                     continue;
@@ -466,10 +534,12 @@ impl HintRun {
                         live[i].record,
                         super::Stage::Live,
                     );
+                    decision.history = h.record;
                     let mut old = std::mem::replace(&mut live[i], h);
                     old.hidden = true;
                     live.push(old);
                 } else {
+                    decision.reason = "unchanged";
                     h.remaining = h.remaining.min(live[i].remaining);
                     h.hint_id = id;
                     h.record = live[i].record;
@@ -483,8 +553,10 @@ impl HintRun {
             {
                 p.hidden = false;
                 remember(state, p, ms);
+                decision.history = p.record;
             } else {
                 remember(state, &mut h, ms);
+                decision.history = h.record;
                 live.push(h);
             }
         }
@@ -680,7 +752,9 @@ invalid
 
     #[test]
     fn refresh_addresses_the_original_slot_and_skips_a_new_pin() {
-        let old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
+        let mut old = hint_from(&json!({"kind":"ask","text":"Old","importance":"high"})).unwrap();
+        let mut state = MeetingTopics::default();
+        remember(&mut state, &mut old, 40);
         let mut live = vec![
             hint_from(&json!({"kind":"ask","text":"Old"})).unwrap(),
             old.clone(),
@@ -691,7 +765,6 @@ invalid
             invited: true,
             ..Default::default()
         };
-        let mut state = MeetingTopics::default();
         let raw = r#"{"kind":"ask","text":"New","update":0}"#;
         live[1].pinned = true;
         run.publish(raw, &mut state, &mut live, 42);
@@ -700,13 +773,15 @@ invalid
         run.publish(raw, &mut state, &mut live, 43);
         assert_eq!(live[1].text, "New");
         assert_eq!(live[1].remaining.as_secs(), 60);
-        assert_eq!(state.memory["history"][0]["at"], 43);
+        assert_eq!(state.memory["history"][1]["at"], 43);
+        assert_eq!(run.timing.decisions[0].history, Some(1));
+        assert_eq!(state.memory["history"][1]["previous"], 0);
     }
 
     #[test]
     fn silence_and_spoken_conditions_are_successful_empty_results() {
         assert_eq!(records(" NOOP\n"), records(r#"{"checks":[]}"#));
-        let run = HintRun {
+        let mut run = HintRun {
             echoes: spoken("[00:01] Ja · Dopiero po testach.\n[00:02] Ada · Sprawdzę rano."),
             ..Default::default()
         };
@@ -746,7 +821,23 @@ invalid
             run.invited = true;
             let ranked = run.ranked(&items, &state, &[], false);
             assert_eq!(ranked.len(), 1);
-            assert_eq!(ranked[0].1.text, "Say yes");
+            assert_eq!(ranked[0].2.text, "Say yes");
+            assert_eq!(
+                run.timing
+                    .decisions
+                    .iter()
+                    .map(|d| d.reason)
+                    .collect::<Vec<_>>(),
+                [
+                    "echo",
+                    "new",
+                    "batch_duplicate",
+                    "recent_wording",
+                    "dismissed"
+                ]
+            );
+            assert_eq!(run.timing.decisions[2].related_candidate, Some(1));
+            assert_eq!(run.timing.decisions[3].history, Some(0));
         }
     }
 }

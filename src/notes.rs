@@ -276,7 +276,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         }
         "final" | "digest" => {
             let stage = if mode == "final" {
-                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Zacznij od przeglądu na 30 sekund (około 70 słów). Podaj główny wynik i krótką listę zadań, właścicieli i istotnych wyników testów. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy z istotnym uzasadnieniem, rozbieżnościami i czasami. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
+                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Ułóż notatkę w trzech warstwach. Zacznij dokładnie od nagłówka ## TL;DR. W jednym akapicie na 30 sekund (około 55–75 słów) podaj najważniejszy wynik i jego znaczenie. W osobnym wierszu wstaw dokładnie <!-- minuta:note -->. Pod nim napisz zwięzłą, samodzielnie użyteczną notatkę dla osoby wracającej do sprawy jutro. Wybierz 3–5 najważniejszych konkretów pod krótkimi nagłówkami tematycznymi. Połącz ustalenie z powodem lub skutkiem, pokaż co się zmieniło, co zadziałało, co pozostaje otwarte i jaki jest następny krok. Dodaj liczby, przykłady, uzgodnionych właścicieli i terminy tam, gdzie padły. Odróżnij propozycje od ustaleń. Dla typowego spotkania celuj w 120–200 słów, dla krótkiego odpowiednio mniej. Każdy punkt ma wnosić coś ponad TL;DR. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy z istotnym uzasadnieniem, rozbieżnościami i czasami. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
             } else {
                 "Opracowujesz fragment długiego spotkania. Zaktualizuj roboczy skrót previous, zachowując kluczowe szczegóły wszystkich części, mówców, czasy, liczby i korekty potrzebne do wykonania instrukcji końcowej. Zwróć sam skrót do dalszej syntezy."
             };
@@ -1654,6 +1654,7 @@ mod tests {
             assert_eq!(body.contains("minuta_diagnostics"), mode == "summary");
             if mode == "final" {
                 assert!(body.contains(crate::store::DETAIL_MARKER));
+                assert!(body.contains(crate::store::NOTE_MARKER) && body.contains("TL;DR"));
             }
         }
     }
