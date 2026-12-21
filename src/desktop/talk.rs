@@ -464,7 +464,10 @@ impl Desktop {
                 };
                 v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"action":action,
                     "result":if action==VoiceAction::Ignore{"unrecognized"}else if result.is_err(){"failed"}else{"dispatched"}}));
-                if let Err(e) = result {
+                if action == VoiceAction::Ignore {
+                    v.ui.confirm(tr("No command recognized. Try again or type a question.", "Nie rozpoznano polecenia. Spróbuj ponownie lub wpisz pytanie."));
+                    v.ui.command_notice = true;
+                } else if let Err(e) = result {
                     v.message = e;
                 }
             },
@@ -484,6 +487,7 @@ impl Desktop {
         if self.speaker_target.is_none() {
             return menu;
         }
+        menu = menu.child(self.audio_retry_control(cx));
         for (op, label) in [
             (UseTurn::Ask, tr("Ask Minuta", "Zapytaj Minutę")),
             (

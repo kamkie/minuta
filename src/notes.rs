@@ -100,16 +100,29 @@ pub fn visible_answer(stream: &str) -> &str {
     stream
 }
 
-pub fn take_topic(answer: &mut String, topics: &[crate::store::Topic]) -> Option<String> {
+pub fn take_topic(
+    answer: &mut String,
+    topics: &[crate::store::Topic],
+    pair: &mut Option<[String; 2]>,
+) -> Option<String> {
     let (body, tag) = answer.split_once(TOPIC_MARKER)?;
     let id = tag.split_once("-->").map(|(id, _)| id.trim().to_owned());
     let length = body.trim_end().len();
     answer.truncate(length);
     let id = id.filter(|id| length > 0 && !id.is_empty() && !id.contains('\n'))?;
-    topics
-        .iter()
-        .any(|t| t.fields.get("id").is_some_and(|v| *v == id))
-        .then_some(id)
+    let exists = |key: &str| {
+        topics
+            .iter()
+            .any(|t| t.fields.get("id").is_some_and(|v| *v == key))
+    };
+    if let Some((a, b)) = id.split_once('|') {
+        if a == b || !exists(a) || !exists(b) {
+            return None;
+        }
+        *pair = Some([a.into(), b.into()]);
+        return Some(b.into());
+    }
+    exists(&id).then_some(id)
 }
 
 pub fn take_title(summary: &mut String) -> Option<String> {
@@ -164,11 +177,12 @@ fn memory_schema() -> Value {
         "focus":text,"role":text,"purpose":text,
         "hint_skip":{"enum":HINT_SKIPS},
         "suggested_goal":text,
+        "merge_topics":array(json!({"from":text,"to":text})),
         "action_results":array(json!({"id":text,"turn_id":id,"quote":text,"outcome":{"enum":["completed","tested_passed","tested_failed","tested_unknown","deferred"]}})),
         "changes":{"type":"array","items":{"type":"object","properties":change,"required":["turn_id","quote"]}},
         "hints":{"type":"array","items":{"type":"object","properties":{
             "kind":cue,
-            "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
+            "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"development":{"type":"string"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
         },"required":["kind","text","intent","experiment"]}},
         "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
         "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","attempted","tested_passed","tested_failed","rejected","superseded"]}})),
@@ -214,7 +228,7 @@ fn request_body(
     }
     let mut image = None;
     let task = match mode {
-        "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Preserve the task, timing and important details in text.".to_owned(),
+        "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Route a request to merge or consolidate topics through ask, preserving both titles and direction. Preserve the task, timing and important details in text.".to_owned(),
         "voice" => "Classify this one muted microphone turn in any language. Return only JSON with exactly action (ask, hint, note, add_topic, add_action or ignore) and text (string). Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty.".to_owned(),
         "memory" => {
             // Numbered, complete turns from the same snapshot used to validate quotes.
@@ -230,6 +244,8 @@ fn request_body(
 Return {"phase":"discussion","changes":[],"hints":[]} with the current phase, changes supported by new evidence, and timely cues. Include focus, role, purpose only when changed. Keep purpose across tangents. Use listening for a presentation. Write topic content in the conversation language unless preferences specify otherwise.
 
 Hint timing
+Use the latest unresolved need. A user reading a label, paraphrasing a cue, or saying they have checked it gives feedback. Mark the completed attempt via addressed. For a local question about the underlying subject, use kind suggest and give a specific observation or trade-off from the evidence in the language of that question. A fresh request about the subject takes precedence over earlier UI commentary.
+Available Minuta controls include Topics → Merge into, Questions → Review merge when a pair is proposed, and the transcript speaker menu → Reinterpret this turn from audio. Treat a proposed feature as a proposal. Offer a concrete action the user can take now. Prefer silence when the only cue would repeat the user's plan, narrate the interface or rephrase an unchanged experiment. Preserve a visible cue while it is being read. For an automatic revision of an existing experiment include development with the new fact that changes the next step. A read-back or paraphrase belongs in history.
 Use the updated board, new speech, guidance.interim and pending guidance.opportunities. An existing item can produce a hint even with changes: [].
 Read guidance.hint_mode. off (live_hints false) maintains the board with hints: []. manual (requested or a priority topic id) means the local participant clicked for help. Give a concrete next move now, even between turns, while listening or working alone. Use guidance.voice_request for an explicit voice request, then the topic id in guidance.priority when present, otherwise the most useful current opening. An example or a question about the current subject can help.
 direct: For guidance.direct, first identify who is being asked. When a participant invites the local participant to respond, lead with a short reply in that participant's language. A presenter posing a rhetorical question is continuing the presentation. Keep listening while they develop their answer. Ground yes/no answers and commitments in the local participant's explicit statements. Suggest verification when information is missing.
@@ -240,6 +256,7 @@ Use the same intent across a question or pending opportunity and its hint. Match
 Example {"phase":"discussion","changes":[],"hints":[{"kind":"revisit","topic":"item-1","intent":"release-approver","text":"Can we confirm who signs off?","why":"Release is next and approval is still open","ttl_s":45}]}.
 
 Topics and evidence
+When later evidence shows an early substep belongs inside a broader existing topic, propose merge_topics with from and to set to exact IDs. A shared source turn can indicate overlap. Keep distinct outcomes separate. The UI displays the pair for review. A user reading a title back is discussing that label. A correction supersedes the earlier misunderstanding. For guidance.corrected_turn, revisit just that turn and the claims based on it, preserving newer conclusions.
 Capture the local participant's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Track each channel independently. For every new remote turn, capture substantive developments even during overlap, local testing, media playback, presentations or a language switch. A sustained explanation on computer audio is a subject in its own right. Name it for the overall subject instead of its first substep. Keep important parameters in the summary as later steps arrive. Separate preparation and later reuse when they serve different needs. Preserve its method, constraints, quantities, trade-offs and results as they develop. Group steps into a concise, cumulative informational topic. Give a new outcome such as troubleshooting or later use its own card when useful. Reuse an existing entry_id via replaces_id to refine an observation. A local reference to this material brings that subject into focus. Distinguish the content of a presentation from feedback about the app. A label ending in (?) indicates speaker uncertainty, not content uncertainty.
 Match each development to the existing workflow and the specific item it changes. Return one entry per change in meaning. A repeat belongs in the evidence timeline. Example {"title":"Search","kind":"observation","summary":"Filters survive a reload.","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. For an updated proposal, preference, correction or decision copy the earlier related entry's entry_id into replaces_id and write the new current state. Example: alternatives narrowed to a tentative preference revise one proposal. Use replaces with exact previous text for legacy entries. Skip duplicates of [My note]. kind: observation for facts, issue for a reported problem, proposal for a proposed change, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
 When goal is empty and the user's objective is apparent, offer suggested_goal in one short sentence about the local participant's purpose. When guidance.suggest_goal is true, propose the best goal supported by the current topics. Use the goal to rank hints. Organize Topics by the outcome a reader would look up. Split independent workflows inside a project or test session, for example input routing, notification layout and content quality. Group observations, issues and proposals about the same outcome under its existing id. A subject with its own separate outcome can have its own topic. Keep uncertain fragments with their surrounding subject.
@@ -361,7 +378,10 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
     }
     if mode == "ask" && !extra.topics.is_empty() {
-        instructions.push_str("\nWhen the question belongs to an existing topic, append a separate final line <!--minuta-topic:ID--> replacing ID with its exact id.");
+        instructions.push_str("\nMatch the subject of the latest question. A question about app controls can have a different topic from the previous exchange. For an existing topic append a separate final line <!--minuta-topic:ID--> with its exact id. For a request to merge two identifiable topics, offer a preview via Review merge and end with <!--minuta-topic:SOURCE|DESTINATION--> using their exact distinct ids. The user applies the merge and keeps the destination name, evidence, tasks and private threads. When the direction is unclear ask which topic to keep.");
+    }
+    if mode == "ask" {
+        instructions.push_str("\nMinuta controls: Reply to this answer sets the parent for a private follow-up. Include in meeting note toggles selection for the meeting note, separately from editable My notes. Topics offers Merge into and Undo merge. Reinterpret this turn from audio opens a preview in the speaker menu.");
     }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');

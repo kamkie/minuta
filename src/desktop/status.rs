@@ -6,9 +6,10 @@ use super::{
 };
 use gpui_kit::component::spinner::Spinner;
 
-const NOTICE_SECS: f32 = 5.;
+const NOTICE_SECS: f32 = 15.;
 impl Workspace {
     pub(super) fn confirm(&mut self, text: &'static str) {
+        self.command_notice = false;
         self.notice = Some(text);
         self.notice_start = None;
     }
@@ -142,7 +143,21 @@ impl Desktop {
                         && Some(*e) != self.session.dismissed_meter_error.as_deref()
                 })
             });
-        if let Some(text) = warning.or(self.ui.notice) {
+        let inline = self.ui.command_notice
+            && (self.ui.visible(Page::Ask)
+                || (!self.recording && self.session.tab == Tab::Questions));
+        lines.child(self.notice_view(warning, !inline, cx))
+    }
+
+    pub(super) fn notice_view(
+        &self,
+        warning: Option<&str>,
+        include: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let c = cx.theme().colors;
+        let mut lines = column().flex_shrink_0();
+        if let Some(text) = warning.or(self.ui.notice.filter(|_| include)) {
             let (bg, fg, border) = if warning.is_none() {
                 (c.secondary, c.foreground, c.primary)
             } else {

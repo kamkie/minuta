@@ -317,6 +317,25 @@ impl HintRun {
                     };
                     continue;
                 }
+                if !self.requested
+                    && !self.reword
+                    && h.text != now.text
+                    && !now.experiment.is_empty()
+                    && now.experiment == h.experiment
+                    && h.qa == now.qa
+                {
+                    if now.lifetime.saturating_sub(now.remaining).as_secs() < 8 {
+                        decision.reason = "reading";
+                        continue;
+                    }
+                    if item["development"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        decision.reason = "same_experiment";
+                        continue;
+                    }
+                }
                 if h.topic.is_empty() {
                     h.topic = old.topic.clone();
                 }

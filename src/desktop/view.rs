@@ -395,7 +395,16 @@ impl Desktop {
                     ),
             );
         let title = if self.recording {
-            self.meeting_heading(cx)
+            let title = self.meeting_heading(cx);
+            let goal = self.get("goal", cx);
+            if goal.trim().is_empty() {
+                title
+            } else {
+                format!(
+                    "{title}  ·  {}",
+                    goal.split_whitespace().collect::<Vec<_>>().join(" ")
+                )
+            }
         } else if small {
             String::new()
         } else {
@@ -1026,16 +1035,7 @@ impl Render for Desktop {
             body = body.child(self.status(cx).mx(px(pad)));
         }
         if self.recording {
-            body = body.relative().child(self.live_view(content, h, cx));
-            if self.ui.modal.is_none() {
-                body = body.child(
-                    self.status(cx)
-                        .absolute()
-                        .bottom(px(64.))
-                        .left(px(pad))
-                        .w(px((content * 0.4).clamp(240., 420.).min(inner.max(1.)))),
-                );
-            }
+            body = body.child(self.live_view(content, h, cx));
         } else if self.id.is_some() {
             body = body.child(self.result_view(inner, h, cx).mx(px(pad)));
         } else {

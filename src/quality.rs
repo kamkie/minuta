@@ -392,6 +392,64 @@ impl Archive {
         }
         Ok(data)
     }
+    pub fn selected_audio(
+        dir: &Path,
+        index: usize,
+        row: &store::TranscriptTurn,
+        active: Option<(String, u64)>,
+    ) -> Result<Vec<i16>> {
+        let missing = crate::i18n::tr(
+            "No aligned audio for this turn.",
+            "Brak dopasowanego nagrania tej wypowiedzi.",
+        );
+        let turn = if let Some((file, offset)) = active
+            && let Some(s) = row.span
+            && s.start >= offset
+        {
+            Turn {
+                file,
+                offset,
+                start: s.start,
+                end: s.end,
+                source: s.source,
+                ..Default::default()
+            }
+        } else {
+            let archive: Self =
+                serde_json::from_slice(&fs::read(dir.join("quality.json")).map_err(|_| missing)?)
+                    .map_err(|_| missing)?;
+            archive
+                .sheet
+                .turns
+                .into_iter()
+                .filter(|t| !t.line.is_empty())
+                .nth(index)
+                .filter(|t| {
+                    t.text() == row.visible()
+                        && row
+                            .span
+                            .is_none_or(|s| s.start == t.start && s.source == t.source)
+                })
+                .ok_or(missing)?
+        };
+        let duration = turn.end.saturating_sub(turn.start);
+        if duration > 30_000 {
+            return Err(crate::i18n::tr(
+                "This turn exceeds the 30-second repair limit.",
+                "Wypowiedź przekracza limit 30 sekund korekty.",
+            )
+            .into());
+        }
+        let pcm = turn.read_clip(dir, true)?.pcm;
+        if pcm.len() < 3600 || (pcm.len() as u64) < duration * 24 {
+            return Err(crate::i18n::tr(
+                "Audio is incomplete. Try again shortly.",
+                "Nagranie jest niepełne. Spróbuj za chwilę.",
+            )
+            .into());
+        }
+        Ok(pcm)
+    }
     pub fn correct_words(&mut self, changes: &[store::TranscriptTurn]) {
         for t in &mut self.sheet.turns {
             if let Some(row) = &t.layer
@@ -762,8 +820,13 @@ impl Archive {
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                t.layer.as_ref().is_none_or(|r| r.manual_edit.is_none())
-                    && (!latest || t.file == self.latest)
+                t.layer.as_ref().is_none_or(|r| {
+                    r.manual_edit.is_none()
+                        && (!latest
+                            || r.correction
+                                .as_ref()
+                                .is_none_or(|c| c.source != "reinterpret"))
+                }) && (!latest || t.file == self.latest)
                     && id.map_or_else(|| t.issue(&self.languages).is_some(), |n| n == *i)
             })
             .map(|(i, _)| i)

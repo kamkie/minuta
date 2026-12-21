@@ -39,6 +39,9 @@ pub(super) struct MeetingSession {
     pub talk: Option<talk::Talk>,
     pub voice_entries: Vec<talk::Entry>,
     pub voice_pending: bool,
+    pub reinterpret: Option<reinterpret::RetryTurn>,
+    pub recheck: Option<u64>,
+    pub merge_pair: (String, String),
     pub voice_scanned: Option<u64>,
     pub voice_seen: std::collections::BTreeSet<u64>,
     pub tab: Tab,
@@ -154,6 +157,7 @@ pub(super) struct Workspace {
     pub blocked_close: bool,
     pub notice: Option<&'static str>,
     pub notice_start: Option<Instant>,
+    pub command_notice: bool,
     pub work_started: Option<Instant>,
     pub work_seconds: u64,
     pub progress_count: Option<(usize, usize)>,
@@ -384,6 +388,7 @@ impl Desktop {
         }
         w.focus(&self.focus, cx);
         if self.ui.modal.take() == Some(Page::Speaker) {
+            self.session.reinterpret = None;
             self.editing = None;
             self.speaker_target = None;
         }
@@ -562,11 +567,20 @@ impl Desktop {
                 }
             }
             A::UseGoal => {
-                let value = self.get("goal_suggestion", cx);
+                let value = if self.ui.preview_goal.is_some() {
+                    self.get("goal_suggestion", cx)
+                } else {
+                    self.goal_suggestion()
+                        .unwrap_or(&self.topics.goal)
+                        .to_owned()
+                };
                 if !value.trim().is_empty() {
                     let old = self.get("goal", cx);
+                    let mut next = self.topics.clone();
+                    next.memory["auto_goal"] = Value::Null;
+                    next.memory["goal_cleared"] = json!(false);
                     self.set("goal", value.trim(), w, cx);
-                    if let Err(e) = self.save_topics(cx) {
+                    if let Err(e) = self.commit_topics(next, cx) {
                         self.set("goal", old, w, cx);
                         return Err(e);
                     }
@@ -574,11 +588,30 @@ impl Desktop {
                     w.focus(&self.focus, cx);
                 }
             }
+            A::EditGoal => {
+                if let Some(value) = self
+                    .goal_suggestion()
+                    .or_else(|| self.topics.memory["auto_goal"].as_str())
+                    .map(str::to_owned)
+                {
+                    self.set("goal_suggestion", value.clone(), w, cx);
+                    self.ui.preview_goal = Some(value);
+                    self.areas["goal_suggestion"].update(cx, |e, cx| e.focus(w, cx));
+                }
+            }
             A::DismissGoal => {
                 let mut next = self.topics.clone();
-                let Some(original) = self.ui.preview_goal.as_ref() else {
+                let Some(original) = self
+                    .ui
+                    .preview_goal
+                    .as_deref()
+                    .or_else(|| self.goal_suggestion())
+                    .or_else(|| self.topics.memory["auto_goal"].as_str())
+                    .map(str::to_owned)
+                else {
                     return Ok(());
                 };
+                let original = &original;
                 if !next.memory["dismissed_goals"].is_array() {
                     next.memory["dismissed_goals"] = json!([]);
                 }
@@ -591,7 +624,14 @@ impl Desktop {
                 if next.memory["suggested_goal"] == *original {
                     next.memory["suggested_goal"] = Value::Null;
                 }
-                self.commit_topics(next, cx)?;
+                let old = self.get("goal", cx);
+                if next.memory["auto_goal"] == *original && old == *original {
+                    self.set("goal", "", w, cx);
+                }
+                if let Err(e) = self.commit_topics(next, cx) {
+                    self.set("goal", old, w, cx);
+                    return Err(e);
+                }
                 self.ui.preview_goal = None;
                 w.focus(&self.focus, cx);
             }
@@ -610,6 +650,28 @@ impl Desktop {
                 if i < self.session.files.len() {
                     self.session.files.remove(i);
                 }
+            }
+            A::Merge(from, to) => {
+                self.session.merge_pair = (from, to);
+                if self.ui.modal != Some(Page::Merge) {
+                    self.open_modal(Page::Merge, w, cx);
+                }
+            }
+            A::ApplyMerge if self.ui.modal == Some(Page::Merge) => {
+                self.change_merge(false, w, cx)?
+            }
+            A::UndoMerge => self.change_merge(true, w, cx)?,
+            A::DeclineMerge => {
+                let mut next = self.topics.clone();
+                let pair = next.memory["merge_offer"].take();
+                if !next.memory["declined_merges"].is_array() {
+                    next.memory["declined_merges"] = json!([]);
+                }
+                next.memory["declined_merges"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(pair);
+                self.commit_topics(next, cx)?;
             }
             A::UndoTopic => {
                 if let Some((index, old, removed)) = self.session.undo_topic.clone() {

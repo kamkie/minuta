@@ -49,6 +49,12 @@ pub(super) enum UiAction {
     Speaker,
     MicLabel(&'static str),
     UseTurn(talk::UseTurn),
+    Merge(String, String),
+    ApplyMerge,
+    UndoMerge,
+    DeclineMerge,
+    RetryAudio,
+    ApplyAudio,
     EditVoice(usize),
     VoiceCommand(usize),
     ToggleTask(String),
@@ -117,6 +123,7 @@ pub(super) enum UiAction {
     RestoreTopic,
     SuggestGoal,
     UseGoal,
+    EditGoal,
     DismissGoal,
     Goal,
     Refs,
@@ -643,7 +650,11 @@ impl Desktop {
                 r.turn_id == update.turn_id
                     && r.raw_text == update.raw_text
                     && r.manual_edit.is_none()
-                    && r.correction.is_none()
+                    && (r.correction.is_none()
+                        || update
+                            .correction
+                            .as_ref()
+                            .is_some_and(|c| c.source == "reinterpret"))
             }) else {
                 continue;
             };
@@ -1289,9 +1300,14 @@ impl Desktop {
         }
         topics.goal = self.get("goal", cx);
         let goal_changed = topics.goal != self.topics.goal;
+        let automatic = goal_changed && topics.memory["auto_goal"].as_str() == Some(&topics.goal);
         if goal_changed {
             if !topics.memory.is_object() {
                 topics.memory = json!({});
+            }
+            if !automatic {
+                topics.memory["auto_goal"] = Value::Null;
+                topics.memory["goal_cleared"] = json!(topics.goal.trim().is_empty());
             }
             topics.memory["purpose"] = json!("");
             topics.memory["suggested_goal"] = Value::Null;
@@ -1315,7 +1331,7 @@ impl Desktop {
         }
         for h in &self.hints {
             if !h.pinned
-                && (goal_changed || !hints::subject_open(&topics, h))
+                && ((goal_changed && !automatic) || !hints::subject_open(&topics, h))
                 && h.record
                     .and_then(|i| opportunities::history(&topics).get(i))
                     .and_then(opportunities::stage)
@@ -1330,6 +1346,8 @@ impl Desktop {
         self.topics = topics;
         if goal_changed {
             self.meeting_event(json!({"kind":"goal_changed","goal":self.topics.goal}));
+        }
+        if goal_changed && !automatic {
             self.session.revision += 1;
             for h in &mut self.hints {
                 if !h.pinned {
@@ -1613,6 +1631,8 @@ impl Desktop {
                 self.open_modal(Page::Speaker, w, cx);
             }
             A::UseTurn(op) => self.use_turn(op, w, cx)?,
+            A::RetryAudio => self.retry_audio(w, cx)?,
+            A::ApplyAudio => self.apply_audio(w, cx)?,
             A::ToggleTask(id) => self.toggle_task(&id, cx)?,
             A::ShowTasks => {
                 self.session.tab = Tab::Topics;

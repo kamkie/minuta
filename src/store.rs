@@ -381,6 +381,8 @@ pub struct Question {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_topics: Option<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     pub at: String,
     pub model: String,
@@ -528,6 +530,17 @@ impl TranscriptTurn {
             display_text: text.into(),
             correction: None,
             manual_edit: None,
+        }
+    }
+    pub fn evidence_text(&self) -> &str {
+        if self
+            .correction
+            .as_ref()
+            .is_some_and(|c| c.source == "reinterpret")
+        {
+            self.visible()
+        } else {
+            &self.raw_text
         }
     }
     pub fn visible(&self) -> &str {
@@ -1308,6 +1321,7 @@ mod tests {
             in_note: false,
             question_in_note: false,
             topic_id: None,
+            merge_topics: None,
         };
         let mut entries = vec![];
         assert_eq!(reserve_question(&mut entries, question()).unwrap(), 0);
@@ -1347,6 +1361,7 @@ mod tests {
                 in_note: false,
                 question_in_note: false,
                 topic_id: None,
+                merge_topics: None,
             });
             save_questions(&a, &entries).unwrap();
         }

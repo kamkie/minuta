@@ -2,6 +2,9 @@ use super::view::{column, heading, row};
 use super::*;
 
 pub(super) fn name(p: Page) -> &'static str {
+    if p == Page::Merge {
+        return tr("Merge topics", "Połącz tematy");
+    }
     t(match p {
         Page::Ask => "Questions",
         Page::Topics => "Topics",
@@ -136,6 +139,7 @@ impl Desktop {
     fn body(&self, p: Page, cx: &Context<Self>) -> Div {
         let mut d = column().gap_2p5().flex_shrink_0();
         match p {
+            Page::Merge => self.merge_dialog(cx),
             Page::Audio => self.audio(cx),
             Page::Language => self.terms(cx),
             Page::Models => self.models_panel(cx),

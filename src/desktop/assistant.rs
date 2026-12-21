@@ -46,10 +46,10 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 return json!({"turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":"","muted":true});
             }
             let mut turn = json!({
-                "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.raw_text
+                "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
-            if row.visible() != row.raw_text {
+            if row.visible() != row.evidence_text() {
                 turn["display_text"] = json!(row.visible());
             }
             turn
@@ -108,7 +108,7 @@ pub(super) fn addressed_hints(
             if !new.contains(&i)
                 || quote.trim().is_empty()
                 || quote.chars().count() > 600
-                || !row.raw_text.contains(quote)
+                || !row.evidence_text().contains(quote)
             {
                 return None;
             }
@@ -947,7 +947,27 @@ impl Desktop {
         }
         let snapshot = self.transcript.clone();
         let refreshing = self.session.refresh_board;
-        let (batch, first, cursor, more) = if mode == "memory" {
+        let replay = self
+            .session
+            .recheck
+            .filter(|_| mode == "memory")
+            .and_then(|id| self.turns.iter().position(|row| row.turn_id == id));
+        let (batch, first, cursor, more) = if let Some(i) = replay {
+            let end = i + 1;
+            let cursor = snapshot
+                .lines()
+                .zip(self.turns.iter())
+                .take(end)
+                .map(|(line, row)| turn_hash(line, &row.raw_text))
+                .collect();
+            self.session.update_highlights = true;
+            (
+                turns(&snapshot, &self.turns[..end], i.saturating_sub(12)),
+                i,
+                cursor,
+                false,
+            )
+        } else if mode == "memory" {
             self.session.retry_analysis_at = None;
             let (batch, mut first, cursor, more) =
                 batch(&snapshot, &self.turns, &self.topics.memory);
@@ -979,7 +999,12 @@ impl Desktop {
         };
         let mut guidance = Value::Null;
         if mode == "memory" {
-            let hints = if suggest && !more && self.recording && !self.session.finishing {
+            let hints = if replay.is_none()
+                && suggest
+                && !more
+                && self.recording
+                && !self.session.finishing
+            {
                 self.guidance(priority, requested, cx)
             } else {
                 None
@@ -992,6 +1017,9 @@ impl Desktop {
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
+            if let Some(i) = replay {
+                guidance["corrected_turn"] = json!(self.turns[i].turn_id);
+            }
             if !more
                 && (self.session.goal_requested
                     || refreshing && self.get("goal", cx).trim().is_empty())
@@ -1045,6 +1073,7 @@ impl Desktop {
         // recent facts and stable ids, not a growing archive of quotes.
         for topic in &mut extra.topics {
             topic.fields.remove("timeline");
+            topic.fields.remove("task_origins");
             // The request needs question identities and state. Full source excerpts stay local.
             for q in &mut topic.questions {
                 for proof in q.sources.iter_mut().chain(q.answer.iter_mut()) {
@@ -1054,8 +1083,19 @@ impl Desktop {
             topic
                 .related
                 .retain(|fact| fact.kind != store::Kind::Question || topic.questions.is_empty());
-            if topic.related.len() > 8 {
-                topic.related.drain(..topic.related.len() - 8);
+            let limit = if mode == "memory" { 4 } else { 8 };
+            if topic.related.len() > limit {
+                topic.related.drain(..topic.related.len() - limit);
+            }
+            if mode == "memory" {
+                topic.quote.clear();
+                topic.fields.remove("next_entry");
+                for fact in &mut topic.related {
+                    fact.quote.clear();
+                }
+                if let Some(proof) = topic.fields.get_mut("evidence") {
+                    *proof = json!({"turn_id":proof["turn_id"]});
+                }
             }
         }
         if mode == "memory" {
@@ -1236,6 +1276,7 @@ impl Desktop {
                 let id = q
                     .topic_id
                     .as_deref()
+                    .map(|id| merge::canonical(&self.topics, id))
                     .filter(|id| {
                         self.topics
                             .topics
@@ -1823,6 +1864,16 @@ impl Desktop {
             "memory" => {
                 let more = sent.more;
                 self.complete_memory(sent, reply.text, run, cx);
+                if self.recording
+                    && !more
+                    && !self.session.goal_requested
+                    && !self.session.finishing
+                    && !self.session.failed.contains(&mode)
+                    && self.session.retry_analysis_at.is_none()
+                    && let Err(error) = self.adopt_goal(w, cx)
+                {
+                    self.message = error;
+                }
                 if self.session.goal_requested && self.session.retry_analysis_at.is_none() {
                     if more && !self.session.failed.contains(&mode) && !self.session.finishing {
                         self.session.queued.insert(mode, None);
@@ -1968,7 +2019,15 @@ impl Desktop {
                 );
             }
         }
-        topics.memory["cursor"] = json!(sent.cursor);
+        let rechecking = self.session.recheck.is_some_and(|id| {
+            sent.rows.get(sent.first).is_some_and(|r| r.turn_id == id)
+                && sent.cursor.len() == sent.first + 1
+        });
+        if !rechecking {
+            topics.memory["cursor"] = json!(sent.cursor);
+        } else {
+            topics.memory = self.topics.memory.clone();
+        }
         if self.transcript != sent.snapshot {
             conversation::reconcile_turns(&mut topics, &self.transcript, &self.turns);
         }
@@ -2049,6 +2108,12 @@ impl Desktop {
         );
         if let Err(e) = self.apply_corrections(corrections, cx) {
             self.message = e;
+        }
+        if rechecking {
+            self.session.recheck = None;
+            self.session.socket.invalidate();
+            self.session.memory_due = self.ms();
+            return;
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();

@@ -105,6 +105,30 @@ impl Desktop {
         }
         d
     }
+    pub(super) fn adopt_goal(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.ui.goal
+            || self.ui.preview_goal.is_some()
+            || !self.get("goal", cx).trim().is_empty()
+            || self.topics.memory["goal_cleared"] == true
+        {
+            return Ok(());
+        }
+        let Some(value) = self.goal_suggestion().map(str::to_owned) else {
+            return Ok(());
+        };
+        let mut next = self.topics.clone();
+        next.memory["auto_goal"] = json!(value);
+        let old = self.get("goal", cx);
+        self.set("goal", &value, w, cx);
+        if let Err(e) = self.commit_topics(next, cx) {
+            self.set("goal", old, w, cx);
+            return Err(e);
+        }
+        for (_, run) in &mut self.session.held_hints {
+            run.goal.clone_from(&value);
+        }
+        Ok(())
+    }
     pub(super) fn goal_suggestion(&self) -> Option<&str> {
         let memory = &self.topics.memory;
         memory["suggested_goal"]
@@ -117,6 +141,39 @@ impl Desktop {
         let goal = self.get("goal", cx);
         if !self.recording {
             d = d.child(heading(t("Meeting goal"), c.muted_foreground));
+        }
+        if !self.ui.goal && self.ui.preview_goal.is_none() {
+            let automatic = self.topics.memory["auto_goal"]
+                .as_str()
+                .filter(|v| *v == goal);
+            if let Some(value) = automatic.or_else(|| {
+                goal.trim()
+                    .is_empty()
+                    .then(|| self.goal_suggestion())
+                    .flatten()
+            }) {
+                return d
+                    .child(
+                        self.small(if automatic.is_some() {
+                            tr("Applied automatically", "Zastosowano automatycznie")
+                        } else {
+                            tr("Suggested goal", "Proponowany cel")
+                        })
+                        .text_color(c.primary),
+                    )
+                    .child(value.to_owned())
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                self.button(A::UseGoal, tr("Accept", "Akceptuj"), cx)
+                                    .primary(),
+                            )
+                            .child(self.button(A::EditGoal, tr("Edit", "Edytuj"), cx))
+                            .child(self.button(A::DismissGoal, tr("Dismiss", "Odrzuć"), cx)),
+                    );
+            }
         }
         if self.ui.preview_goal.is_some() {
             return d
@@ -155,25 +212,13 @@ impl Desktop {
             d = d.child(self.field("goal", ""));
         } else if !goal.trim().is_empty() {
             d = d.child(goal);
-        } else if self.goal_suggestion().is_some()
-            || self.prefs.analysis && self.has_meeting_speech()
-        {
-            let label = if self.goal_suggestion().is_some() {
-                tr("Review suggestion", "Sprawdź propozycję")
-            } else {
-                tr("Suggest from discussion", "Zaproponuj na podstawie rozmowy")
-            };
+        } else if self.prefs.analysis && self.has_meeting_speech() {
+            let label = tr("Suggest from discussion", "Zaproponuj na podstawie rozmowy");
             tools = tools.child(
-                self.control(
-                    A::SuggestGoal,
-                    label,
-                    false,
-                    self.goal_suggestion().is_some() || self.can_suggest_goal(),
-                    cx,
-                )
-                .secondary()
-                .label(label)
-                .text_xs(),
+                self.control(A::SuggestGoal, label, false, self.can_suggest_goal(), cx)
+                    .secondary()
+                    .label(label)
+                    .text_xs(),
             );
         }
         d = d.child(tools.child(self.button(A::Goal, label, cx).text_xs()));
@@ -455,6 +500,7 @@ impl Desktop {
             let topic = q
                 .topic_id
                 .as_deref()
+                .map(|id| merge::canonical(&self.topics, id))
                 .filter(exists)
                 .or_else(|| {
                     opportunities::history(&self.topics)
@@ -518,7 +564,7 @@ impl Desktop {
                     .selected(i == self.session.topic_filter),
             );
         }
-        d = d.child(filters);
+        d = d.child(filters).child(self.merge_tools(false, cx));
         if self.session.topic_filter == 3 {
             return d.child(self.action_list(cx));
         }
@@ -1166,6 +1212,13 @@ impl Desktop {
                         "Move this topic back to Open",
                         "Przenieś temat z powrotem do otwartych",
                     ),
+                ));
+            }
+            if self.topics.topics.len() > 1 {
+                controls = controls.child(action(
+                    A::Merge(key.clone(), String::new()),
+                    tr("Merge into…", "Połącz z…"),
+                    tr("Choose the topic to keep", "Wybierz temat do zachowania"),
                 ));
             }
             controls = controls.child(action(

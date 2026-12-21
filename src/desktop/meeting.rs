@@ -1107,7 +1107,8 @@ impl Desktop {
             .py_2p5()
             .gap_1p5()
             .child(header)
-            .child(items)
+            .child(items.min_h_0())
+            .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
@@ -1210,7 +1211,14 @@ impl Desktop {
             }
             panes = panes.child(side);
         }
-        column().flex_1().child(head).child(panes)
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(head)
+            .child(panes)
+            .when(!a && self.ui.modal.is_none(), |d| {
+                d.child(self.status(cx).mx_2())
+            })
     }
     pub(super) fn chosen(&self) -> Div {
         let mut d = column().gap_2p5();
