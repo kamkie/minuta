@@ -975,8 +975,7 @@ impl Desktop {
                             ))
                             .child(
                                 self.small(format!(
-                                    "{}{} s",
-                                    if h.pinned { "▶ " } else { "" },
+                                    "{} s",
                                     h.remaining.as_secs_f32().ceil() as u64
                                 ))
                                 .text_color(timer_color)

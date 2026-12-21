@@ -532,11 +532,11 @@ impl Desktop {
         if self.session.failed.contains(&"memory") {
             return tr("Failed", "Błąd").into();
         }
-        if !self.prefs.automatic && !self.prefs.auto_notes {
-            return tr("Manual", "Ręcznie").into();
-        }
         if self.session.retry_analysis_at.is_some() {
             return tr("Retrying", "Ponawiam").into();
+        }
+        if !self.prefs.automatic {
+            return tr("Manual", "Ręcznie").into();
         }
         if self.meter["interrupted"] == true {
             return tr("Overlap", "Nakładanie").into();
@@ -2321,6 +2321,9 @@ mod tests {
             entity.update(cx, |v, cx| {
                 v.recording = true;
                 v.begin_session();
+                v.prefs.automatic = false;
+                v.prefs.auto_notes = true;
+                assert_eq!(v.hint_status(cx), super::tr("Manual", "Ręcznie"));
                 v.prefs.automatic = true;
                 v.prefs.metrics = true;
                 v.session.hint_due = Some(15000);
