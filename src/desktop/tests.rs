@@ -1620,7 +1620,11 @@ fn private_voice_and_notifications_keep_controls_in_place(cx: &mut TestAppContex
         assert_eq!(w.find_all("meeting-notice").len(), 1);
         assert_eq!(initial, bounds(w));
         entity.update(cx, |v, cx| {
-            v.expire_notice(now + std::time::Duration::from_secs(6), cx)
+            v.ui.confirm(v.ui.notice.unwrap());
+            v.expire_notice(now + std::time::Duration::from_secs(4), cx);
+            v.expire_notice(now + std::time::Duration::from_secs(6), cx);
+            assert!(v.ui.notice.is_some());
+            v.expire_notice(now + std::time::Duration::from_secs(10), cx)
         });
         w.render_frame(cx);
         assert!(w.find_all("meeting-notice").is_empty());

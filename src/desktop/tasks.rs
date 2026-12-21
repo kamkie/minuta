@@ -254,7 +254,7 @@ impl Desktop {
         if !self.recording {
             self.session.tab = Tab::Topics;
         }
-        self.ui.notice = Some(tr("Action added", "Dodano zadanie"));
+        self.ui.confirm(tr("Action added", "Dodano zadanie"));
         Ok(())
     }
     pub(super) fn toggle_task(&mut self, id: &str, cx: &App) -> Result<()> {

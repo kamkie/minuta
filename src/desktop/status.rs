@@ -7,14 +7,16 @@ use super::{
 use gpui_kit::component::spinner::Spinner;
 
 const NOTICE_SECS: f32 = 5.;
+impl Workspace {
+    pub(super) fn confirm(&mut self, text: &'static str) {
+        self.notice = Some(text);
+        self.notice_start = None;
+    }
+}
 impl Desktop {
     pub(super) fn expire_notice(&mut self, now: Instant, cx: &mut Context<Self>) {
-        if let Some(text) = self.ui.notice {
-            let at = match self.ui.notice_start {
-                Some((old, at)) if old == text => at,
-                _ => now,
-            };
-            self.ui.notice_start = Some((text, at));
+        if self.ui.notice.is_some() {
+            let at = *self.ui.notice_start.get_or_insert(now);
             if now.saturating_duration_since(at).as_secs_f32() >= NOTICE_SECS {
                 self.ui.notice = None;
                 self.ui.notice_start = None;
@@ -176,7 +178,7 @@ impl Desktop {
                         let elapsed = self
                             .ui
                             .notice_start
-                            .map_or(0., |(_, at)| at.elapsed().as_secs_f32());
+                            .map_or(0., |at| at.elapsed().as_secs_f32());
                         self.control(A::Dismiss, tr("Dismiss", "Zamknij"), false, true, cx)
                             .size(px(30.))
                             .p_0()

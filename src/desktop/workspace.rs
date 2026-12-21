@@ -153,7 +153,7 @@ pub(super) struct Workspace {
     pub checking: bool,
     pub blocked_close: bool,
     pub notice: Option<&'static str>,
-    pub notice_start: Option<(&'static str, Instant)>,
+    pub notice_start: Option<Instant>,
     pub work_started: Option<Instant>,
     pub work_seconds: u64,
     pub progress_count: Option<(usize, usize)>,

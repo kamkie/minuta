@@ -391,7 +391,7 @@ impl Desktop {
                     store::save(&dir, &meeting)?;
                 }
                 self.set("manual", note, w, cx);
-                self.ui.notice = Some(tr("Note added", "Dodano notatkę"));
+                self.ui.confirm(tr("Note added", "Dodano notatkę"));
                 self.session.recent_status = Some((self.ms(), tr("Note added", "Dodano notatkę")));
                 Ok(())
             }
@@ -1507,7 +1507,7 @@ impl Desktop {
             A::CopyMeetingPath => {
                 let path = store::folder(&self.backend.root, &id)?;
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-                self.ui.notice = Some(t("Meeting path copied"));
+                self.ui.confirm(t("Meeting path copied"));
             }
             A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
@@ -1896,7 +1896,7 @@ impl Desktop {
                     |b| async move { crate::catalog::refresh_prices(&b, true).await },
                     |v, r, _, cx| {
                         if matches!(r, Ok(Some(true))) {
-                            v.ui.notice = Some(tr("Prices updated", "Cennik odświeżony"));
+                            v.ui.confirm(tr("Prices updated", "Cennik odświeżony"));
                             v.update_rates(cx);
                         } else {
                             v.message =

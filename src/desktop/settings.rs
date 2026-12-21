@@ -584,7 +584,7 @@ impl Desktop {
                 self.ui.catalog_checked = None;
                 self.cached_models(cx);
                 self.refresh(w, cx);
-                self.ui.notice = Some(t(if matches!(action, A::SaveKey(_)) {
+                self.ui.confirm(t(if matches!(action, A::SaveKey(_)) {
                     "Saved in Windows."
                 } else {
                     "Saved key removed."
