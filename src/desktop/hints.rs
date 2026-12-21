@@ -105,7 +105,6 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
-                || !h.experiment.is_empty() && item["experiment"] == h.experiment
                 || !h.intent.is_empty()
                     && item["topic"] == h.topic
                     && item["intent"] == h.intent
@@ -234,7 +233,13 @@ impl HintRun {
             {
                 continue;
             }
-            let target = self.target(item, &h);
+            // The same reply can close an attempt and ask for its result.
+            let target = self.target(item, &h).filter(|(_, old)| {
+                old.intent == h.intent
+                    || old.experiment.is_empty()
+                    || old.experiment != h.experiment
+                    || !resolved(state, old)
+            });
             if item["update"].is_number() && target.is_none() {
                 continue;
             }
@@ -483,6 +488,10 @@ mod tests {
         let old=hint_from(&json!({"kind":"suggest","topic":"t1","intent":"observe","experiment":"reload","text":"Check the log."})).unwrap();
         let other=hint_from(&json!({"kind":"suggest","topic":"t2","intent":"repeat","experiment":"reload","text":"Retry and inspect the log."})).unwrap();
         assert!(same(&old, &other));
+        let mut state = MeetingTopics::default();
+        remember_resolution(&mut state, &old, 9, "Retried.");
+        assert!(resolved(&state, &old));
+        assert!(!resolved(&state, &other));
         assert_eq!(
             super::super::assistant::snapshot(&other)["experiment"],
             "reload"

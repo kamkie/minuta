@@ -46,7 +46,9 @@ pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
 }
 
 fn matches_row(v: &Value, h: &Hint) -> bool {
-    !h.experiment.is_empty() && v["experiment"] == h.experiment
+    !h.experiment.is_empty()
+        && v["experiment"] == h.experiment
+        && (waiting(v) || stage(v) == Some(Stage::Live))
         || v["id"] == h.topic
             && same_subject(h, &v["subject"])
             && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
