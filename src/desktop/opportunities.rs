@@ -48,7 +48,8 @@ pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
 fn matches_row(v: &Value, h: &Hint) -> bool {
     !h.experiment.is_empty()
         && v["experiment"] == h.experiment
-        && (waiting(v) || stage(v) == Some(Stage::Live))
+        && stage(v) != Some(Stage::Revised)
+        && v["resolution"]["outcome"] != "tested_unknown"
         || v["id"] == h.topic
             && same_subject(h, &v["subject"])
             && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
@@ -211,6 +212,30 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{Stage, conversation, hints, history, json, pending, store};
+    #[test]
+    fn only_a_missing_result_allows_a_different_check_on_the_same_experiment() {
+        for (stage, outcome, allowed) in [
+            (Stage::Dismissed, "", false),
+            (Stage::Addressed, "tested_passed", false),
+            (Stage::Addressed, "tested_failed", false),
+            (Stage::Addressed, "tested_unknown", true),
+            (Stage::Pending, "", false),
+        ] {
+            let mut board = store::MeetingTopics::default();
+            board.memory = json!({"history":[
+                {"state":"revised","experiment":"reload","intent":"earlier"},
+                {"state":stage,"experiment":"reload","intent":"retry","resolution":{"outcome":outcome}}
+            ]});
+            super::propose(
+                &mut board,
+                "a",
+                &json!({"kind":"ask","text":"What happened?","intent":"result","experiment":"reload"}),
+                &json!({"turn_id":2}),
+            );
+            assert_eq!(history(&board).len(), if allowed { 3 } else { 2 });
+        }
+    }
+
     #[test]
     fn standalone_subjects_keep_separate_owners() {
         let mut state = store::MeetingTopics::default();

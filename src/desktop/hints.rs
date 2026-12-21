@@ -100,7 +100,7 @@ pub(super) fn remember_resolution(
     items.retain(|v| v["text"] != h.text);
     items.push(
         json!({"text":h.text, "intent":h.intent, "experiment":h.experiment, "topic":h.topic,"subject":h.subject,
-        "turn_id":turn_id,"quote":quote,"exact":true}),
+        "turn_id":turn_id,"quote":quote,"exact":true,"attempted":attempted}),
     );
     items.drain(..items.len().saturating_sub(12));
 }
@@ -114,6 +114,9 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
+                || !h.experiment.is_empty()
+                    && item["experiment"] == h.experiment
+                    && item["attempted"] != true
                 || !h.intent.is_empty()
                     && item["topic"] == h.topic
                     && item["intent"] == h.intent
@@ -501,6 +504,8 @@ mod tests {
         remember_resolution(&mut state, &old, 9, "Retried.", true);
         assert!(resolved(&state, &old));
         assert!(!resolved(&state, &other));
+        remember_resolution(&mut state, &old, 10, "Passed.", false);
+        assert!(resolved(&state, &other));
         assert_eq!(
             super::super::assistant::snapshot(&other)["experiment"],
             "reload"
