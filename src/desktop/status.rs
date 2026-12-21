@@ -6,9 +6,10 @@ use super::{
 };
 use gpui_kit::component::spinner::Spinner;
 
-const NOTICE_SECS: f32 = 5.;
+const NOTICE_SECS: f32 = 15.;
 impl Workspace {
     pub(super) fn confirm(&mut self, text: &'static str) {
+        self.command_notice = false;
         self.notice = Some(text);
         self.notice_start = None;
     }
@@ -142,7 +143,21 @@ impl Desktop {
                         && Some(*e) != self.session.dismissed_meter_error.as_deref()
                 })
             });
-        if let Some(text) = warning.or(self.ui.notice) {
+        let inline = self.ui.command_notice
+            && (self.ui.visible(Page::Ask)
+                || (!self.recording && self.session.tab == Tab::Questions));
+        lines.child(self.notice_view(warning, !inline, cx))
+    }
+
+    pub(super) fn notice_view(
+        &self,
+        warning: Option<&str>,
+        include: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let c = cx.theme().colors;
+        let mut lines = column().w_full().min_w_0().flex_shrink_0();
+        if let Some(text) = warning.or(self.ui.notice.filter(|_| include)) {
             let (bg, fg, border) = if warning.is_none() {
                 (c.secondary, c.foreground, c.primary)
             } else {
@@ -155,6 +170,8 @@ impl Desktop {
             lines = lines.child(
                 row()
                     .id("meeting-notice")
+                    .min_w_0()
+                    .w_full()
                     .test_support()
                     .mt_1p5()
                     .pl_3()
@@ -168,6 +185,8 @@ impl Desktop {
                     .child(
                         div()
                             .id("notice-text")
+                            .min_w_0()
+                            .whitespace_normal()
                             .max_h(px(92.))
                             .overflow_y_scroll()
                             .flex_1()
@@ -181,6 +200,7 @@ impl Desktop {
                             .map_or(0., |at| at.elapsed().as_secs_f32());
                         self.control(A::Dismiss, tr("Dismiss", "Zamknij"), false, true, cx)
                             .size(px(30.))
+                            .flex_shrink_0()
                             .p_0()
                             .child(
                                 gpui_kit::component::progress::ProgressCircle::new("notice-time")

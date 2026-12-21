@@ -936,6 +936,7 @@ async fn assist(
             .into());
         }
         let entry = store::Question {
+            merge_topics: None,
             request_id: request.request_id,
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
@@ -991,7 +992,8 @@ async fn assist(
             "Nie znaleziono pytania.",
         ))?;
         // Always strip the model marker. Only an explicit Ask privately choice outranks it.
-        if let Some(topic) = notes::take_topic(answer, &request.extra.topics)
+        if let Some(topic) =
+            notes::take_topic(answer, &request.extra.topics, &mut entry.merge_topics)
             && request.topic_id.is_none()
         {
             entry.topic_id = Some(topic);

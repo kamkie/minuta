@@ -81,7 +81,14 @@ fn entries(board: &store::MeetingTopics) -> Vec<Entry> {
     }
     tasks
 }
-fn task_id(t: &store::Topic, h: &store::Highlight, i: usize) -> String {
+pub(super) fn task_id(t: &store::Topic, h: &store::Highlight, i: usize) -> String {
+    if let Some(id) = t
+        .fields
+        .get("task_origins")
+        .and_then(|map| map[&h.entry_id].as_str())
+    {
+        return id.into();
+    }
     let key = board::topic_key(t);
     if h.entry_id.is_empty() {
         format!("{key}/{}-{i}", h.turn_id)

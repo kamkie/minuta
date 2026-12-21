@@ -31,6 +31,7 @@ impl HintDecision {
             ("text", 600),
             ("why", 600),
             ("intent", 180),
+            ("development", 480),
             ("experiment", 120),
             ("topic", 180),
             ("subject", 180),
@@ -170,6 +171,17 @@ fn enqueue(
     Ok(rx)
 }
 
+pub fn checkpoint(dir: &Path, lane: &str, invalidated: bool) {
+    let reason = if invalidated {
+        "invalidated"
+    } else {
+        "input_tokens"
+    };
+    let _ = queue(
+        dir,
+        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane}),
+    );
+}
 pub fn responses(dir: &Path, event: &'static str, lane: Option<&'static str>) {
     let _ = queue(
         dir,

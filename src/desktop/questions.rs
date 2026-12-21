@@ -59,9 +59,12 @@ impl Desktop {
                 self.button(
                     action,
                     if added {
-                        t("Remove from notes")
+                        tr(
+                            "Included in meeting note · Undo",
+                            "W notatce ze spotkania · Cofnij",
+                        )
                     } else {
-                        t(label)
+                        label
                     },
                     cx,
                 )
@@ -70,7 +73,10 @@ impl Desktop {
             card = card.child(row().child(include(
                 A::IncludeQ(i),
                 q.question_in_note,
-                "Add question to notes",
+                tr(
+                    "Include question in meeting note",
+                    "Uwzględnij pytanie w notatce",
+                ),
             )));
             if let Some(answer) = &q.answer {
                 card = card
@@ -84,9 +90,23 @@ impl Desktop {
                         row()
                             .flex_wrap()
                             .gap_1()
-                            .child(self.button(A::Reply(Some(i)), t("Ask a follow-up"), cx))
-                            .child(include(A::IncludeA(i), q.in_note, "Add to notes")),
+                            .child(self.button(
+                                A::Reply(Some(i)),
+                                tr("Reply to this answer", "Dopytaj o tę odpowiedź"),
+                                cx,
+                            ))
+                            .child(include(
+                                A::IncludeA(i),
+                                q.in_note,
+                                tr(
+                                    "Include answer in meeting note",
+                                    "Uwzględnij odpowiedź w notatce",
+                                ),
+                            )),
                     );
+                if let Some([a, b]) = &q.merge_topics {
+                    card = card.child(self.merge_offer(a, b, false, cx));
+                }
             }
             if q.answer.is_none() && self.prefs.analysis {
                 let failed = self
@@ -139,6 +159,7 @@ impl Desktop {
             .flex_1()
             .gap_1p5()
             .child(answers.vertical_scrollbar(&self.ui.answer_scroll))
+            .child(self.merge_tools(true, cx))
             .on_drop(cx.listener(|v, drop: &ExternalPaths, _, cx| {
                 if let Some(file) = drop.paths().first()
                     && let Err(e) = v.consume_file(file, &A::Image)
@@ -147,6 +168,9 @@ impl Desktop {
                 }
                 cx.notify();
             }));
+        if self.ui.command_notice && self.ui.notice.is_some() {
+            d = d.child(self.notice_view(None, true, cx));
+        }
         if !self.prefs.analysis {
             return d.child(self.small(t("Analysis is off. Enable it in Models and account to ask questions via the API."))).child(self.button(A::Panel(Page::Models),t("Models and account"),cx));
         }

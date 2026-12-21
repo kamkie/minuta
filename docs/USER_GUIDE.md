@@ -106,11 +106,15 @@ During recording, hold **Hold to talk** in the recording bar, speak and release 
 
 Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
 
-In **My notes**, use **Hold to dictate** to append speech directly. Release to keep it or press **Esc** to cancel. As with typed notes, saved dictation is included in the full export. While you hold, the recording bar shows the live text. Confirmations float above the panels and dismiss after five seconds.
+In **My notes**, use **Hold to dictate** to append speech directly. Release to keep it or press **Esc** to cancel. As with typed notes, saved dictation is included in the full export. While you hold, the recording bar shows the live text. Confirmations appear in the panel footer and disappear after 15 seconds.
 
-In **Questions**, choose **Ask a follow-up** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
+In **Questions**, choose **Reply to this answer** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
 
 Click the speaker of a recorded turn to ask about it, use it in the current thread, save a note, create an action or run it as a command. Changing the speaker label by itself edits attribution.
+
+Choose **Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. Compare the result and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
+
+A command Minuta cannot recognize appears in Questions when open. Otherwise it appears below Hints. Temporary notices count down for 15 seconds. With Hints closed, they use a separate footer below the live panels.
 
 ### Voice commands while muted
 
@@ -183,7 +187,9 @@ For a single final summary, set live notes to **On demand** and enable **Summari
 
 ### Meeting goal and topics
 
-Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Choose **Set manually** or **Change** to edit the goal, then **Done** to save. With analysis enabled, Minuta can suggest a goal from the discussion. Select **Review suggestion**, edit the wording and choose **Use goal** or **Dismiss**. **Suggest from discussion** requests a shared analysis update when a suggestion is missing. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
+Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Choose **Set manually** or **Change** to edit the goal, then **Done** to save. When analysis identifies the purpose of the meeting, Minuta fills an empty goal and displays it beside the title. Expand **Meeting goal** for **Accept**, **Edit** and **Dismiss**. Clearing or dismissing it leaves the field empty. **Suggest from discussion** requests another suggestion for review. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
+
+Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions or by voice. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 
@@ -202,7 +208,7 @@ Select **Ask a question**. Press **Enter** to send or **Shift+Enter** for a new 
 
 Paste, drop, or select a JPEG, PNG, or WebP image. Minuta converts it to JPEG locally with a maximum long edge of 2,048 pixels. Only the current question includes the image. Choose a model that supports images. **Retry** uses the current model and instructions. After reopening a meeting, reattach the image before choosing **Retry with image**.
 
-Choose **Add question to notes** and **Add to notes** independently to include the question, answer, or both in `Minuta.md`. Removing a selection keeps the original in history. Images are excluded from notes.
+Choose **Include question in meeting note** and **Include answer in meeting note** independently to include the question, answer, or both in `Minuta.md`. Removing a selection keeps the original in history. Images are excluded from notes. The selection appears in the full export. Your editable text in **My notes** stays unchanged.
 
 ## Review a transcript
 

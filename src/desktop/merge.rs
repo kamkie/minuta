@@ -1,0 +1,554 @@
+//! Topic consolidation keeps the destination ID. The journal lives in topics.json
+//! so private questions can follow their original IDs across merge and undo.
+use super::{
+    board::topic_key,
+    store::{MeetingTopics, Topic},
+    view::{column, row},
+    *,
+};
+
+pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
+    destination(&board.memory, id)
+}
+pub(super) fn destination<'a>(memory: &'a Value, mut id: &'a str) -> &'a str {
+    for entry in memory["merges"].as_array().into_iter().flatten() {
+        if entry["from"] == id
+            && let Some(to) = entry["to"].as_str()
+        {
+            id = to;
+        }
+    }
+    id
+}
+fn journal(board: &MeetingTopics) -> &[Value] {
+    board.memory["merges"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+pub(super) fn reserved(memory: &Value, id: &str) -> bool {
+    memory["merges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| e["from"] == id || e["to"] == id)
+}
+pub(super) fn alias(memory: &Value, title: &str) -> Option<String> {
+    let mut id = None;
+    for entry in memory["merges"].as_array().into_iter().flatten() {
+        if hint_key(entry["source"]["title"].as_str()?) == title
+            || id.is_some_and(|s: &str| entry["from"] == s)
+        {
+            id = entry["to"].as_str();
+        }
+    }
+    id.map(str::to_owned)
+}
+
+fn index(board: &MeetingTopics, id: &str) -> Option<usize> {
+    board.topics.iter().position(|t| topic_key(t) == id)
+}
+fn unavailable() -> String {
+    tr(
+        "These topics changed. Choose again.",
+        "Tematy zmieniły się. Wybierz ponownie.",
+    )
+    .into()
+}
+
+pub(super) fn suggest(state: &mut MeetingTopics, before: &[Topic], data: &Value) {
+    for pair in data["merge_topics"].as_array().into_iter().flatten() {
+        let (Some(a), Some(b)) = (pair["from"].as_str(), pair["to"].as_str()) else {
+            continue;
+        };
+        if a != b
+            && [a, b]
+                .iter()
+                .all(|id| index(state, id).is_some() && before.iter().any(|t| topic_key(t) == **id))
+            && !state.memory["declined_merges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v == &json!([a, b]))
+        {
+            state.memory["merge_offer"] = json!([a, b]);
+            break;
+        }
+    }
+}
+
+fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
+    let pos = index(board, from)
+        .filter(|_| from != to && index(board, to).is_some())
+        .ok_or_else(unavailable)?;
+    let source = board.topics.remove(pos);
+    let at = index(board, to).ok_or_else(unavailable)?;
+    let dest = &mut board.topics[at];
+    let mut facts = Vec::new();
+    let mut questions = Vec::new();
+    let mut evidence = Vec::new();
+    let mut counter = dest
+        .fields
+        .get("next_entry")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    for (i, h) in source.related.iter().enumerate() {
+        if dest
+            .related
+            .iter()
+            .any(|other| other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text)
+        {
+            continue;
+        }
+        let mut copy = h.clone();
+        loop {
+            let key = format!("e{}-{counter}", h.turn_id);
+            counter += 1;
+            if !dest.related.iter().any(|v| v.entry_id == key) {
+                copy.entry_id = key;
+                break;
+            }
+        }
+        if copy.kind == store::Kind::Action {
+            dest.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] =
+                json!(tasks::task_id(&source, h, i));
+        }
+        facts.push(json!([i, copy.entry_id]));
+        dest.related.push(copy);
+    }
+    dest.fields.insert("next_entry".into(), json!(counter));
+    for q in &source.questions {
+        if dest
+            .questions
+            .iter()
+            .any(|v| (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text)
+        {
+            continue;
+        }
+        questions.push(json!(q));
+        dest.questions.push(q.clone());
+    }
+    let timeline = dest
+        .fields
+        .entry("timeline")
+        .or_insert(json!([]))
+        .as_array_mut()
+        .ok_or_else(unavailable)?;
+    for item in source
+        .fields
+        .get("timeline")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(source.fields.get("evidence"))
+        .chain(source.fields.get("asked"))
+        .chain(source.fields.get("question"))
+    {
+        if item.is_object()
+            && !timeline
+                .iter()
+                .any(|v| v["turn_id"] == item["turn_id"] && v["quote"] == item["quote"])
+        {
+            timeline.push(item.clone());
+            evidence.push(item.clone());
+        }
+    }
+    timeline.sort_by_key(|v| v["index"].as_u64());
+    let old_status = json!(dest.status);
+    let old_progress = dest.fields.get("progress").cloned();
+    conversation::sync_questions(dest);
+    let reopened = json!(dest.status) != old_status;
+    if !board.memory.is_object() {
+        board.memory = json!({});
+    }
+    let mut linked = Vec::new();
+    let mut moved_pins = Vec::new();
+    for (i, h) in board
+        .memory
+        .get_mut("history")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if h["id"] == from {
+            h["id"] = json!(to);
+            linked.push(i);
+        }
+    }
+    for p in board
+        .memory
+        .get_mut("pins")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if p["id"] == from {
+            moved_pins.push(p["text"].clone());
+            p["id"] = json!(to);
+        }
+    }
+    if !board.memory["merges"].is_array() {
+        board.memory["merges"] = json!([]);
+    }
+    board.memory["merges"].as_array_mut().unwrap().push(json!({
+        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
+        "evidence":evidence,"linked":linked,"pins":moved_pins,"reopened":reopened,"status":old_status,"progress":old_progress
+    }));
+    board.memory["merge_offer"] = Value::Null;
+    Ok(())
+}
+
+fn undo(board: &mut MeetingTopics) -> Result<()> {
+    let entry = board
+        .memory
+        .get_mut("merges")
+        .and_then(Value::as_array_mut)
+        .and_then(Vec::pop)
+        .ok_or_else(unavailable)?;
+    let mut source: Topic =
+        serde_json::from_value(entry["source"].clone()).map_err(|e| e.to_string())?;
+    let from = topic_key(&source);
+    let at = index(board, entry["to"].as_str().ok_or_else(unavailable)?).ok_or_else(unavailable)?;
+    if index(board, &from).is_some() {
+        return Err(unavailable());
+    }
+    let dest = &mut board.topics[at];
+    for key in entry["facts"].as_array().into_iter().flatten() {
+        if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
+            let mut fact = dest.related.remove(i);
+            if let Some(map) = dest
+                .fields
+                .get_mut("task_origins")
+                .and_then(Value::as_object_mut)
+            {
+                map.remove(&fact.entry_id);
+            }
+            if let Some(original) = key[0]
+                .as_u64()
+                .and_then(|n| source.related.get_mut(n as usize))
+            {
+                fact.entry_id.clone_from(&original.entry_id);
+                *original = fact;
+            }
+        }
+    }
+    for q in entry["questions"].as_array().into_iter().flatten() {
+        if let Some(pos) = dest.questions.iter().position(|v| {
+            if v.intent.is_empty() {
+                q["text"] == v.text
+            } else {
+                q["intent"] == v.intent
+            }
+        }) {
+            let current = dest.questions.remove(pos);
+            if let Some(old) = source.questions.iter_mut().find(|v| json!(v) == *q) {
+                *old = current;
+            }
+        }
+    }
+    if let Some(rows) = dest
+        .fields
+        .get_mut("timeline")
+        .and_then(Value::as_array_mut)
+    {
+        rows.retain(|v| {
+            !entry["evidence"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|e| e["turn_id"] == v["turn_id"] && e["quote"] == v["quote"])
+            })
+        });
+    }
+    if entry["reopened"] == true
+        && dest.fields.get("manual") != Some(&Value::Bool(true))
+        && conversation::open(dest)
+    {
+        dest.status = serde_json::from_value(entry["status"].clone()).map_err(|e| e.to_string())?;
+        if entry["progress"].is_null() {
+            dest.fields.remove("progress");
+        } else {
+            dest.fields
+                .insert("progress".into(), entry["progress"].clone());
+        }
+    }
+    conversation::sync_questions(dest);
+    let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
+    board.topics.insert(pos.min(board.topics.len()), source);
+    let mut pinned = entry["pins"].as_array().cloned().unwrap_or_default();
+    for n in entry["linked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+    {
+        if let Some(h) = board.memory["history"].get_mut(n as usize)
+            && h["id"] == entry["to"]
+        {
+            h["id"] = json!(from);
+            pinned.push(h["text"].clone());
+        }
+    }
+    for p in board
+        .memory
+        .get_mut("pins")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if p["id"] == entry["to"] && pinned.contains(&p["text"]) {
+            p["id"] = json!(from);
+        }
+    }
+    Ok(())
+}
+impl Desktop {
+    pub(super) fn merge_dialog(&self, cx: &Context<Self>) -> Div {
+        let (from, to) = &self.session.merge_pair;
+        let mut d = column().gap_2();
+        let topic = |id: &str| index(&self.topics, id).map(|i| &self.topics.topics[i]);
+        let source = topic(from);
+        if let Some(t) = source {
+            d = d
+                .child(self.small(tr("Move this topic", "Przenieś temat")))
+                .child(t.title.clone());
+        }
+        if let (Some(a), Some(b)) = (source, topic(to))
+            && from != to
+        {
+            let count = |t: &Topic| {
+                t.fields
+                    .get("timeline")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            };
+            d=d.child(self.small(tr("Keep this topic and its name","Zachowaj ten temat i jego nazwę")))
+              .child(div().font_weight(FontWeight::BOLD).child(b.title.clone()))
+              .child(self.small(format!("{} · {} + {}",tr("History","Historia"),count(b),count(a))))
+              .child(tr("Notes, questions, tasks and hint history will follow the destination. You can undo this merge.","Notatki, pytania, zadania i historia podpowiedzi trafią do tematu docelowego. Możesz cofnąć połączenie."))
+              .child(row().flex_wrap().gap_1()
+                .child(self.button(A::Merge(from.clone(),String::new()),tr("Change destination","Zmień cel"),cx))
+                .child(self.button(A::ApplyMerge,tr("Merge","Połącz"),cx).primary()));
+        } else {
+            d = d.child(self.small(if source.is_some() {
+                tr("Choose the topic to keep", "Wybierz temat do zachowania")
+            } else {
+                tr("Choose the topic to move", "Wybierz temat do przeniesienia")
+            }));
+            for t in &self.topics.topics {
+                let key = topic_key(t);
+                if key == *from {
+                    continue;
+                }
+                let action = if source.is_some() {
+                    A::Merge(from.clone(), key)
+                } else {
+                    A::Merge(key, String::new())
+                };
+                d = d.child(
+                    self.control(action, t.title.clone(), false, true, cx)
+                        .w_full()
+                        .justify_start()
+                        .child(div().flex_1().truncate().child(t.title.clone())),
+                );
+            }
+        }
+        d.child(self.button(A::Close, t("Cancel"), cx))
+    }
+    pub(super) fn merge_tools(&self, chat: bool, cx: &Context<Self>) -> Div {
+        let mut d = column().flex_shrink_0().gap_1();
+        if let Some(last) = journal(&self.topics).last()
+            && last["to"]
+                .as_str()
+                .is_some_and(|id| index(&self.topics, id).is_some())
+        {
+            d = d.child(
+                row()
+                    .gap_1()
+                    .child(
+                        self.button(A::UndoMerge, tr("Undo merge", "Cofnij połączenie"), cx)
+                            .text_xs(),
+                    )
+                    .child(
+                        self.small(
+                            last["source"]["title"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        )
+                        .flex_1()
+                        .truncate(),
+                    ),
+            );
+        }
+        let offer = &self.topics.memory["merge_offer"];
+        if chat && self.topics.topics.len() > 1 {
+            d = d.child(
+                row().child(
+                    self.button(
+                        A::Merge(String::new(), String::new()),
+                        tr("Merge topics…", "Połącz tematy…"),
+                        cx,
+                    )
+                    .text_xs(),
+                ),
+            );
+        } else if !chat
+            && let Some(a) = offer[0].as_str()
+            && let Some(b) = offer[1].as_str()
+        {
+            d = d.child(self.merge_offer(a, b, true, cx));
+        }
+        d
+    }
+    pub(super) fn merge_offer(&self, a: &str, b: &str, decline: bool, cx: &Context<Self>) -> Div {
+        let mut d = column().gap_1().flex_shrink_0();
+        if let (Some(i), Some(j)) = (index(&self.topics, a), index(&self.topics, b))
+            && i != j
+        {
+            let label = format!(
+                "{} → {}",
+                self.topics.topics[i].title, self.topics.topics[j].title
+            );
+            d = d
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(div().text_sm().child(label))
+                .child(
+                    row()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(
+                            self.button(
+                                A::Merge(a.into(), b.into()),
+                                tr("Review merge", "Sprawdź połączenie"),
+                                cx,
+                            )
+                            .secondary(),
+                        )
+                        .when(decline, |r| {
+                            r.child(self.button(A::DeclineMerge, tr("Dismiss", "Odrzuć"), cx))
+                        }),
+                );
+        }
+        d
+    }
+    pub(super) fn change_merge(
+        &mut self,
+        undoing: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut next = self.topics.clone();
+        let (a, b) = if undoing {
+            let last = journal(&next).last().ok_or_else(unavailable)?;
+            let pair = (
+                last["from"].as_str().unwrap_or_default().to_owned(),
+                last["to"].as_str().unwrap_or_default().to_owned(),
+            );
+            undo(&mut next)?;
+            conversation::reconcile_turns(&mut next, &self.transcript, &self.turns);
+            pair
+        } else {
+            let (a, b) = self.session.merge_pair.clone();
+            combine(&mut next, &a, &b)?;
+            (a, b)
+        };
+        let old = self.hints.clone();
+        let moved = if undoing {
+            journal(&self.topics)
+                .last()
+                .and_then(|e| e["unrecorded"].as_array())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let ids = old
+                .iter()
+                .filter(|h| h.record.is_none() && h.topic == a)
+                .map(|h| json!([h.hint_id, h.text]))
+                .collect::<Vec<_>>();
+            if let Some(last) = next.memory["merges"]
+                .as_array_mut()
+                .and_then(|l| l.last_mut())
+            {
+                last["unrecorded"] = json!(ids);
+            }
+            ids
+        };
+        for h in &mut self.hints {
+            if let Some(id) = h
+                .record
+                .and_then(|i| opportunities::history(&next).get(i))
+                .and_then(|v| v["id"].as_str())
+            {
+                h.topic = id.into();
+            } else if undoing && h.topic == b && moved.contains(&json!([h.hint_id, h.text])) {
+                h.topic.clone_from(&a);
+            } else if !undoing && h.topic == a {
+                h.topic.clone_from(&b);
+            }
+        }
+        if let Err(e) = self.commit_topics(next, cx) {
+            self.hints = old;
+            return Err(e);
+        }
+        self.session.undo_topic = None;
+        self.session.undone = None;
+        self.session.revision += 1;
+        self.discard_held_hints();
+        self.session.socket.invalidate();
+        self.meeting_event(
+            json!({"kind":if undoing{"merge_undone"}else{"topics_merged"},"from":a,"to":b}),
+        );
+        if self.ui.modal == Some(Page::Merge) {
+            self.close_modal(w, cx);
+        }
+        if let Some(i) = index(&self.topics, if undoing { &a } else { &b }) {
+            self.reveal_topic(i, w);
+        }
+        self.ui.confirm(if undoing {
+            tr("Merge undone", "Cofnięto połączenie")
+        } else {
+            tr("Topics merged", "Połączono tematy")
+        });
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{canonical, combine, conversation, store, undo};
+    use serde_json::json;
+    #[test]
+    fn shifted_evidence_and_updated_answers_move_back_on_undo() {
+        let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
+            {"id":"src","title":"Water","status":"open","timeline":[{"turn_id":5,"index":4,"quote":"How much?"}],
+             "questions":[{"text":"How much?","intent":"","state":"open","sources":[]}],
+             "related":[{"kind":"action","entry_id":"e5-0","text":"Measure water","turn_id":5,"quote":"Measure"}]},
+            {"id":"dst","title":"Recipe","status":"open"}],
+            "memory":{"pins":[{"id":"src","text":"Check amount"}],"task_results":{"src/e5-0":{"outcome":"completed"}}}
+        })).unwrap();
+        combine(&mut board, "src", "dst").unwrap();
+        assert_eq!(canonical(&board, "src"), "dst");
+        assert_eq!(board.memory["pins"][0]["id"], "dst");
+        assert_eq!(
+            super::tasks::task_id(&board.topics[0], &board.topics[0].related[0], 0),
+            "src/e5-0"
+        );
+        board.topics[0].fields.get_mut("timeline").unwrap()[0]["index"] = json!(7);
+        board.topics[0].questions[0].known = "Two cups".into();
+        let before = board.topics.clone();
+        let turns =
+            [json!({"index":0,"turn_id":8,"text":"Add salt","speaker":"Ada","time":"00:12"})];
+        conversation::merge(&mut board,&before,&turns,0..1,&json!({"phase":"discussion","changes":[{"id":"src","turn_id":8,"quote":"Add salt","text":"Season","kind":"observation"}]}),Some("")).unwrap();
+        assert!(board.topics[0].related.iter().any(|h| h.text == "Season"));
+        undo(&mut board).unwrap();
+        assert_eq!(board.topics[0].questions[0].known, "Two cups");
+        assert!(board.topics[1].questions.is_empty());
+        assert_eq!(
+            board.topics[1].fields["timeline"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(board.topics[1].fields["timeline"][0]["turn_id"], 8);
+        assert_eq!(board.memory["pins"][0]["id"], "src");
+    }
+}

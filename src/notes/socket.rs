@@ -572,7 +572,7 @@ async fn run(
                         || lane == "board" && lanes.parent.as_ref().is_some_and(|p| p.checkpoint)
                     {
                         lanes.parent = None;
-                        responses(&dir, "checkpoint", Some(lane));
+                        crate::diagnostics::checkpoint(&dir, lane, r.invalidate);
                     }
                     let parent = lanes.parent.as_ref().filter(|_| !r.retried);
                     let frame = r.frame(parent);

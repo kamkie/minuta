@@ -330,7 +330,7 @@ mod tests {
         );
         let mut answer =
             "Maybe.\n<!--minuta-topic:missing-->.\n<!--minuta-topic:second-->".to_owned();
-        assert!(crate::notes::take_topic(&mut answer, &[]).is_none());
+        assert!(crate::notes::take_topic(&mut answer, &[], &mut None).is_none());
         assert_eq!(answer, "Maybe.");
     }
 }

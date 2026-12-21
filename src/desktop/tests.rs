@@ -1624,7 +1624,9 @@ fn private_voice_and_notifications_keep_controls_in_place(cx: &mut TestAppContex
             v.expire_notice(now + std::time::Duration::from_secs(4), cx);
             v.expire_notice(now + std::time::Duration::from_secs(6), cx);
             assert!(v.ui.notice.is_some());
-            v.expire_notice(now + std::time::Duration::from_secs(10), cx)
+            v.expire_notice(now + std::time::Duration::from_secs(18), cx);
+            assert!(v.ui.notice.is_some());
+            v.expire_notice(now + std::time::Duration::from_secs(19), cx)
         });
         w.render_frame(cx);
         assert!(w.find_all("meeting-notice").is_empty());
@@ -1732,7 +1734,7 @@ fn cost_review(v: &mut Desktop, w: &mut gpui_kit::Window, cx: &mut gpui_kit::Con
     let mut run = super::hints::HintRun::default();
     run.publish(r#"{"kind":"ask","text":"What drove the 30% increase in our cloud bill?","topic":"cost","intent":"drivers"}"#,&mut v.topics,&mut v.hints,766000);
     let mut answer="Possibly. Extra worker nodes can raise compute costs even with flat traffic. Longer storage retention could also contribute.\n<!--minuta-topic:cost-->".to_owned();
-    let topic = crate::notes::take_topic(&mut answer, &v.topics.topics);
+    let topic = crate::notes::take_topic(&mut answer, &v.topics.topics, &mut None);
     assert_eq!(topic.as_deref(), Some("cost"));
     v.questions=serde_json::from_value(json!([{"at":"2026-12-20T12:50:00Z","model":"test","question":"Could the Kubernetes migration explain the 30% increase?","answer":answer,"topic_id":topic,"image":false,"after":false}])).unwrap();
     run.prior = vec![(v.hints[0].hint_id, v.hints[0].clone())];
@@ -3106,4 +3108,112 @@ fn conversation_content_is_model_classified() {
     ] {
         assert!(inspect(bad.parse().unwrap()).is_err(), "{bad}");
     }
+}
+
+#[gpui_kit::test]
+fn live_goal_adopts_once_and_respects_dismissal_and_manual_text(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.topics.memory = serde_json::json!({"suggested_goal":"Choose a train"});
+            v.adopt_goal(w, cx).unwrap();
+            assert_eq!(v.get("goal", cx), "Choose a train");
+            assert_eq!(
+                crate::store::topics(&v.backend.root.join(ID)).unwrap().goal,
+                "Choose a train"
+            );
+            v.click(A::DismissGoal, w, cx);
+            assert!(v.get("goal", cx).is_empty());
+            v.topics.memory["suggested_goal"] = serde_json::json!("Compare fares");
+            v.adopt_goal(w, cx).unwrap();
+            assert!(v.get("goal", cx).is_empty());
+            v.click(A::EditGoal, w, cx);
+            v.set("goal_suggestion", "Compare sleeper fares", w, cx);
+            v.click(A::UseGoal, w, cx);
+            assert_eq!(v.topics.goal, "Compare sleeper fares");
+            v.topics.memory["suggested_goal"] = serde_json::json!("Compare prices");
+            v.adopt_goal(w, cx).unwrap();
+            assert_eq!(v.get("goal", cx), "Compare sleeper fares");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn review_merge_preserves_links_through_save_and_undo(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            let mut answer = "I can group them.\n<!--minuta-topic:cost|budget-->".to_owned();
+            let mut pair = None;
+            assert_eq!(
+                crate::notes::take_topic(&mut answer, &v.topics.topics, &mut pair).as_deref(),
+                Some("budget")
+            );
+            assert_eq!(answer, "I can group them.");
+            let [from, to] = pair.unwrap();
+            v.click(A::Merge(from.clone(), to.clone()), w, cx);
+            assert_eq!(v.ui.modal, Some(Page::Merge));
+            v.click(A::Close, w, cx);
+            assert_eq!(v.topics.topics.len(), 3);
+            v.click(A::Merge(from, to), w, cx);
+        });
+        w.render_frame(cx);
+        w.click("ApplyMerge", cx);
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.topics.topics.len(), 2, "{}", v.message);
+            assert_eq!(v.hints[0].topic, "budget");
+            let mut saved = crate::store::topics(&v.backend.root.join(ID)).unwrap();
+            assert_eq!(super::merge::canonical(&saved, "cost"), "budget");
+            assert_eq!(
+                super::merge::alias(&saved.memory, "cloud costs").as_deref(),
+                Some("budget")
+            );
+            assert_eq!(
+                saved.topics[1].fields["timeline"].as_array().unwrap().len(),
+                3
+            );
+            saved.topics[1]
+                .fields
+                .insert("summary".into(), json!("Updated later."));
+            v.topics = saved;
+            v.click(A::UndoMerge, w, cx);
+            assert_eq!(v.topics.topics.len(), 3);
+            assert_eq!(v.topics.topics[2].fields["summary"], "Updated later.");
+            assert_eq!(v.hints[0].topic, "cost");
+            assert_eq!(super::merge::canonical(&v.topics, "cost"), "cost");
+            assert_eq!(v.questions[0].topic_id.as_deref(), Some("cost"));
+        })
+    });
+}
+
+#[test]
+fn experiment_needs_new_evidence_after_reading_time() {
+    use serde_json::json;
+    let mut state = crate::store::MeetingTopics::default();
+    let mut live = vec![];
+    let mut run = super::hints::HintRun::default();
+    let mut cue = json!({"kind":"suggest","experiment":"reload","intent":"reload","text":"Check after reload"});
+    assert_eq!(
+        run.publish_items(&[cue.clone()], &mut state, &mut live, 2),
+        "shown"
+    );
+    cue["text"] = json!("Try a reload");
+    cue["update"] = json!(0);
+    for expected in ["reading", "same_experiment", "update"] {
+        let mut run = super::hints::HintRun {
+            prior: vec![(live[0].hint_id, live[0].clone())],
+            ..Default::default()
+        };
+        run.publish_items(&[cue.clone()], &mut state, &mut live, 14_000);
+        assert_eq!(run.timing.decisions[0].reason, expected);
+        live[0].remaining = std::time::Duration::from_secs(2);
+        if expected == "same_experiment" {
+            cue["development"] = json!("The fix is deployed");
+        }
+    }
+    assert_eq!(live[0].text, "Try a reload");
 }

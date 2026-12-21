@@ -10,10 +10,12 @@ mod documents;
 mod hints;
 mod live_notes;
 mod meeting;
+mod merge;
 mod opportunities;
 mod panels;
 mod preferences;
 mod questions;
+mod reinterpret;
 mod resources;
 mod review;
 mod settings;
@@ -224,6 +226,7 @@ enum Page {
     Update,
     History,
     Locale,
+    Merge,
     Speaker,
 }
 
