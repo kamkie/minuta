@@ -187,9 +187,10 @@ mod tests {
             json!({"index":0,"speaker":"Ada","text":"Costs rose","turn_id":1,"time":"00:01"}),
             json!({"index":1,"speaker":"Ada","text":"More nodes","turn_id":2,"time":"00:02"}),
         ];
-        let change = json!({"phase":"discussion","changes":[{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"Higher spend","summary":"Costs rose","opportunity":{"intent":"why","kind":"ask","text":"What changed?"}}]});
+        let change = json!({"phase":"discussion","changes":[{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"Higher spend","summary":"Costs rose","opportunity":{"intent":"why","kind":"ask","text":"What changed?"}},{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"New fact"}]});
         conversation::merge(&mut state, &[], &turns, 0..1, &change, Some("")).unwrap();
         assert_eq!(pending(&state).count(), 1);
+        assert_eq!(state.topics[0].fields["summary"], "Costs rose");
         let mut live = vec![];
         hints::HintRun::default().publish(r#"{"kind":"clarify","topic":"item-1","intent":"why","text":"Can you explain the increase?"}"#,&mut state,&mut live,2000);
         assert_eq!(pending(&state).count(), 0);

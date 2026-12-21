@@ -281,8 +281,6 @@ pub(super) fn merge(
         let summary = field(change, "summary", 600);
         if !summary.is_empty() {
             item.fields.insert("summary".into(), json!(summary));
-        } else {
-            item.fields.remove("summary");
         }
         if !resolved && let Some(data) = change.get("opportunity") {
             proposals.push((super::board::topic_key(&item), data, proof.clone()));
