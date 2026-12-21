@@ -90,7 +90,8 @@ pub(super) fn record(
     if let Some(i) = prior
         && let Some(old) = rows.get_mut(i)
     {
-        if stage(old) == Some(Stage::Pending) && old["text"] == h.text {
+        if stage(old) == Some(Stage::Pending) && (status == Stage::Pending || old["text"] == h.text)
+        {
             let source = old["source"].take();
             *old = snapshot(h);
             if status == Stage::Live {
