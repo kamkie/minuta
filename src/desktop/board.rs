@@ -75,21 +75,17 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
             rows.iter()
                 .position(|old| hint_key(&old.text) == hint_key(&h.text))
         });
+    if let Some(i) = target {
+        h.entry_id.clone_from(&rows[i].entry_id);
+    }
     if h.entry_id.is_empty() {
-        let mut slot = rows.len();
-        loop {
-            h.entry_id = format!("e{}-{slot}", h.turn_id);
-            if !rows.iter().any(|old| old.entry_id == h.entry_id) {
-                break;
-            }
-            slot += 1;
-        }
+        let next = topic.fields.entry("next_entry").or_insert(json!(0));
+        let slot = next.as_u64().unwrap_or_default();
+        h.entry_id = format!("e{}-{slot}", h.turn_id);
+        *next = json!(slot.saturating_add(1));
     }
     if let Some(index) = target {
         let old = &mut rows[index];
-        if !old.entry_id.is_empty() {
-            h.entry_id.clone_from(&old.entry_id);
-        }
         if old.text != h.text
             && let Some(previous) = topic
                 .fields
