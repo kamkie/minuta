@@ -78,7 +78,10 @@ impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter().any(|r| {
             r.turn_id == self.turn_id
-                && (r.evidence_text().contains(&self.quote) || r.manual_edit.as_ref().is_some_and(|s|s.contains(&self.quote)))
+                && (r.evidence_text().contains(&self.quote)
+                    || r.manual_edit
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&self.quote)))
         })
     }
 }
@@ -1014,15 +1017,26 @@ impl Desktop {
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
-            self.session.recheck_request=replay.map(|_|tag.request_id);
-            self.session.recheck=None;
-            if let Some(i)=replay {
-                let row=&self.turns[i];
-                guidance["corrected_turn"]=json!(row.turn_id);
-                guidance["original_asr"]=json!(row.raw_text);
-                guidance["affected_topics"]=json!(self.topics.topics.iter().filter(|t|t.related.iter().any(|h|h.turn_id==row.turn_id)
-                    || t.fields.get("timeline").and_then(Value::as_array).is_some_and(|events|events.iter().any(|e|e["turn_id"]==row.turn_id)))
-                    .map(board::topic_key).collect::<Vec<_>>());
+            self.session.recheck_request = replay.map(|_| tag.request_id);
+            self.session.recheck = None;
+            if let Some(i) = replay {
+                let row = &self.turns[i];
+                guidance["corrected_turn"] = json!(row.turn_id);
+                guidance["original_asr"] = json!(row.raw_text);
+                guidance["affected_topics"] = json!(
+                    self.topics
+                        .topics
+                        .iter()
+                        .filter(|t| t.related.iter().any(|h| h.turn_id == row.turn_id)
+                            || t.fields
+                                .get("timeline")
+                                .and_then(Value::as_array)
+                                .is_some_and(|events| events
+                                    .iter()
+                                    .any(|e| e["turn_id"] == row.turn_id)))
+                        .map(board::topic_key)
+                        .collect::<Vec<_>>()
+                );
             }
             if !more
                 && (self.session.goal_requested
@@ -1867,9 +1881,10 @@ impl Desktop {
             }
             "memory" => {
                 let more = sent.more;
-                let rechecking=self.session.recheck_request==Some(sent.tag.request_id);
+                let rechecking = self.session.recheck_request == Some(sent.tag.request_id);
                 self.complete_memory(sent, reply.text, run, cx);
-                if self.recording && !rechecking
+                if self.recording
+                    && !rechecking
                     && !more
                     && !self.session.goal_requested
                     && !self.session.finishing
@@ -2024,15 +2039,15 @@ impl Desktop {
                 );
             }
         }
-        let rechecking = self.session.recheck_request==Some(sent.tag.request_id);
+        let rechecking = self.session.recheck_request == Some(sent.tag.request_id);
         if !rechecking {
             topics.memory["cursor"] = json!(sent.cursor);
         } else {
-            for key in ["focus","role","purpose"] {
-                topics.memory[key]=self.topics.memory[key].clone();
+            for key in ["focus", "role", "purpose"] {
+                topics.memory[key] = self.topics.memory[key].clone();
             }
-            topics.memory["phase"]=self.topics.memory["phase"].clone();
-            topics.memory["suggested_goal"]=self.topics.memory["suggested_goal"].clone();
+            topics.memory["phase"] = self.topics.memory["phase"].clone();
+            topics.memory["suggested_goal"] = self.topics.memory["suggested_goal"].clone();
         }
         if self.transcript != sent.snapshot {
             conversation::reconcile_turns(&mut topics, &self.transcript, &self.turns);
@@ -2121,7 +2136,9 @@ impl Desktop {
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();
-        if rechecking {return;}
+        if rechecking {
+            return;
+        }
         if sent.more {
             self.session.memory_due = self.ms();
             return;
@@ -3044,6 +3061,30 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn targeted_recheck_keeps_earlier_proof_and_new_merge_without_moving_cursor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx,|entity,_,cx|entity.update(cx,|v,cx|{
+            let mut row=crate::store::TranscriptTurn::new(1,"Unclear");
+            row.display_text="Clarified".into();
+            row.correction=Some(crate::store::Correction{heard:"Unclear".into(),likely:"Clarified".into(),reason:"repair".into(),confidence:1.,vocabulary:false,source:"reinterpret".into()});
+            v.topics=serde_json::from_value(json!({"topics":[
+                {"id":"a","title":"Old","status":"open","related":[{"kind":"action","text":"Check","turn_id":1,"quote":"Unclear"}]},
+                {"id":"b","title":"New","status":"open"}],"memory":{"phase":"waiting","cursor":[44,55],"spoken_notes":[{"turn_id":1,"quote":"Unclear","text":"Check"}]}})).unwrap();
+            v.update_captions("[00:02] Ja · Clarified".into(), vec![row],cx);
+            assert_eq!(v.topics.topics[0].related.len(),1);
+            assert_eq!(v.topics.memory["spoken_notes"].as_array().unwrap().len(),1);
+            v.session.recheck_request=Some(7);
+            let sent=super::Sent{mode:"memory",tag:super::RequestTag{meeting_generation:v.generation,request_id:7,snapshot_revision:v.session.revision},
+                snapshot:v.transcript.clone(),rows:v.turns.clone(),before:v.topics.topics.clone(),goal:String::new(),active:vec![],first:0,cursor:vec![12],more:false};
+            v.complete_memory(sent,json!({"phase":"discussion","changes":[],"merge_topics":[{"from":"a","to":"b"}]}).to_string(),None,cx);
+            assert_eq!(v.topics.memory["merge_offer"],json!(["a","b"]));
+            assert_eq!(v.topics.memory["phase"],"waiting");
+            assert_eq!(v.topics.memory["cursor"],json!([44,55]));
+        }));
+    }
     #[test]
     fn fenced_analysis_retains_hint_candidates() {
         let reply = "```json\n{\"hints\":[{\"text\":\"Ask when\"}]}\n```";

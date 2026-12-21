@@ -7,10 +7,10 @@ use super::{
     *,
 };
 
-pub(super) fn canonical<'a>(board:&'a MeetingTopics,id:&'a str)->&'a str {
-    destination(&board.memory,id)
+pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
+    destination(&board.memory, id)
 }
-pub(super) fn destination<'a>(memory:&'a Value,mut id:&'a str)->&'a str {
+pub(super) fn destination<'a>(memory: &'a Value, mut id: &'a str) -> &'a str {
     for entry in memory["merges"].as_array().into_iter().flatten() {
         if entry["from"] == id
             && let Some(to) = entry["to"].as_str()
@@ -162,7 +162,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
         board.memory = json!({});
     }
     let mut linked = Vec::new();
-    let mut moved_pins=Vec::new();
+    let mut moved_pins = Vec::new();
     for (i, h) in board
         .memory
         .get_mut("history")
@@ -234,11 +234,13 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
     }
     for q in entry["questions"].as_array().into_iter().flatten() {
-        if let Some(pos) = dest
-            .questions
-            .iter()
-            .position(|v| if v.intent.is_empty() {q["text"]==v.text} else {q["intent"]==v.intent})
-        {
+        if let Some(pos) = dest.questions.iter().position(|v| {
+            if v.intent.is_empty() {
+                q["text"] == v.text
+            } else {
+                q["intent"] == v.intent
+            }
+        }) {
             let current = dest.questions.remove(pos);
             if let Some(old) = source.questions.iter_mut().find(|v| json!(v) == *q) {
                 *old = current;
@@ -251,9 +253,10 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         .and_then(Value::as_array_mut)
     {
         rows.retain(|v| {
-            !entry["evidence"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|e|e["turn_id"]==v["turn_id"] && e["quote"]==v["quote"]))
+            !entry["evidence"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|e| e["turn_id"] == v["turn_id"] && e["quote"] == v["quote"])
+            })
         });
     }
     if entry["reopened"] == true
@@ -452,11 +455,24 @@ impl Desktop {
             (a, b)
         };
         let old = self.hints.clone();
-        let moved=if undoing{
-            journal(&self.topics).last().and_then(|e|e["unrecorded"].as_array()).cloned().unwrap_or_default()
-        }else{
-            let ids=old.iter().filter(|h|h.record.is_none() && h.topic==a).map(|h|json!([h.hint_id,h.text])).collect::<Vec<_>>();
-            if let Some(last)=next.memory["merges"].as_array_mut().and_then(|l|l.last_mut()){last["unrecorded"]=json!(ids);}
+        let moved = if undoing {
+            journal(&self.topics)
+                .last()
+                .and_then(|e| e["unrecorded"].as_array())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let ids = old
+                .iter()
+                .filter(|h| h.record.is_none() && h.topic == a)
+                .map(|h| json!([h.hint_id, h.text]))
+                .collect::<Vec<_>>();
+            if let Some(last) = next.memory["merges"]
+                .as_array_mut()
+                .and_then(|l| l.last_mut())
+            {
+                last["unrecorded"] = json!(ids);
+            }
             ids
         };
         for h in &mut self.hints {
@@ -466,7 +482,7 @@ impl Desktop {
                 .and_then(|v| v["id"].as_str())
             {
                 h.topic = id.into();
-            } else if undoing && h.topic==b && moved.contains(&json!([h.hint_id,h.text])) {
+            } else if undoing && h.topic == b && moved.contains(&json!([h.hint_id, h.text])) {
                 h.topic.clone_from(&a);
             } else if !undoing && h.topic == a {
                 h.topic.clone_from(&b);
@@ -496,5 +512,43 @@ impl Desktop {
             tr("Topics merged", "Połączono tematy")
         });
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{canonical, combine, conversation, store, undo};
+    use serde_json::json;
+    #[test]
+    fn shifted_evidence_and_updated_answers_move_back_on_undo() {
+        let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
+            {"id":"src","title":"Water","status":"open","timeline":[{"turn_id":5,"index":4,"quote":"How much?"}],
+             "questions":[{"text":"How much?","intent":"","state":"open","sources":[]}],
+             "related":[{"kind":"action","entry_id":"e5-0","text":"Measure water","turn_id":5,"quote":"Measure"}]},
+            {"id":"dst","title":"Recipe","status":"open"}],
+            "memory":{"pins":[{"id":"src","text":"Check amount"}],"task_results":{"src/e5-0":{"outcome":"completed"}}}
+        })).unwrap();
+        combine(&mut board, "src", "dst").unwrap();
+        assert_eq!(canonical(&board, "src"), "dst");
+        assert_eq!(board.memory["pins"][0]["id"], "dst");
+        assert_eq!(
+            super::tasks::task_id(&board.topics[0], &board.topics[0].related[0], 0),
+            "src/e5-0"
+        );
+        board.topics[0].fields.get_mut("timeline").unwrap()[0]["index"] = json!(7);
+        board.topics[0].questions[0].known = "Two cups".into();
+        let before = board.topics.clone();
+        let turns =
+            [json!({"index":0,"turn_id":8,"text":"Add salt","speaker":"Ada","time":"00:12"})];
+        conversation::merge(&mut board,&before,&turns,0..1,&json!({"phase":"discussion","changes":[{"id":"src","turn_id":8,"quote":"Add salt","text":"Season","kind":"observation"}]}),Some("")).unwrap();
+        assert!(board.topics[0].related.iter().any(|h| h.text == "Season"));
+        undo(&mut board).unwrap();
+        assert_eq!(board.topics[0].questions[0].known, "Two cups");
+        assert!(board.topics[1].questions.is_empty());
+        assert_eq!(
+            board.topics[1].fields["timeline"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(board.topics[1].fields["timeline"][0]["turn_id"], 8);
+        assert_eq!(board.memory["pins"][0]["id"], "src");
     }
 }

@@ -18,9 +18,14 @@ impl Desktop {
                     "Listening to this turn again…",
                     "Ponownie rozpoznaję wypowiedź…",
                 ))),
-                Some(text) => d
-                    .child(self.small(tr("From audio", "Z nagrania")))
-                    .child(text.clone())
+                Some(_) => d
+                    .child(self.field(
+                        "edit",
+                        tr(
+                            "From audio · Edit before applying",
+                            "Z nagrania · Możesz poprawić wynik",
+                        ),
+                    ))
                     .child(
                         self.button(
                             A::ApplyAudio,
@@ -81,17 +86,43 @@ impl Desktop {
         let mut settings = self.config(cx);
         settings.model = "gpt-transcribe".into();
         settings.polish_context = true;
-        settings
-            .context
-            .push_str("\nTranscribe the selected utterance. Nearby terminology: ");
-        for r in self
-            .turns
-            .iter()
-            .skip(index.saturating_sub(3))
-            .take(index.min(3))
-        {
+        settings.context.push_str("\nTranscribe this single utterance in the languages spoken. The adjacent conversation provides terminology for spelling.\n");
+        let nearby =
+            self.lines
+                .iter()
+                .zip(self.turns.iter())
+                .enumerate()
+                .filter(|(i, (line, _))| {
+                    *i != index && i.abs_diff(index) <= 5 && !live::muted_line(line)
+                });
+        for (i, (_, r)) in nearby {
+            settings
+                .context
+                .push_str(if i < index { "Before: " } else { "After: " });
             settings.context.extend(r.visible().chars().take(180));
-            settings.context.push(' ');
+            settings.context.push('\n');
+        }
+        let mut subjects = self
+            .topics
+            .topics
+            .iter()
+            .filter_map(|t| {
+                let distance = t
+                    .related
+                    .iter()
+                    .filter(|h| h.turn_id != row.turn_id)
+                    .filter_map(|h| self.turns.iter().position(|r| r.turn_id == h.turn_id))
+                    .map(|i| i.abs_diff(index))
+                    .min()?;
+                (distance <= 8 && !t.related.iter().any(|h| h.turn_id == row.turn_id))
+                    .then_some((distance, &t.title))
+            })
+            .collect::<Vec<_>>();
+        subjects.sort_by_key(|(distance, _)| *distance);
+        for (_, title) in subjects.into_iter().take(3) {
+            settings.context.push_str("Topic: ");
+            settings.context.extend(title.chars().take(100));
+            settings.context.push('\n');
         }
         let token = Arc::new(());
         self.session.reinterpret = Some(RetryTurn {
@@ -104,34 +135,38 @@ impl Desktop {
             w,
             cx,
             move |b| async move {
-                let dir = store::folder(&b.root, &id)?;
-                let active = b
-                    .recording
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|s| s.meeting.id == id)
-                    .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms));
-                let pcm = crate::quality::Archive::selected_audio(&dir, index, &row, active)?;
-                let mut sent = 0;
-                let response = live::replay(&settings, &pcm, &mut sent).await;
-                if sent > 0 {
-                    crate::update_bill(&b, &dir, &id, |report| {
-                        report.repair(sent);
-                        Ok(())
-                    })?;
+                let result: Result<String> = async {
+                    let dir = store::folder(&b.root, &id)?;
+                    let active = b
+                        .recording
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|s| s.meeting.id == id)
+                        .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms));
+                    let pcm = crate::quality::Archive::selected_audio(&dir, index, &row, active)?;
+                    let mut sent = 0;
+                    let response = live::replay(&settings, &pcm, &mut sent).await;
+                    if sent > 0 {
+                        crate::update_bill(&b, &dir, &id, |report| {
+                            report.repair(sent);
+                            Ok(())
+                        })?;
+                    }
+                    let value = response?.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if value.is_empty() {
+                        return Err(tr(
+                            "No alternative transcription found.",
+                            "Nie znaleziono innej transkrypcji.",
+                        )
+                        .into());
+                    }
+                    Ok(value)
                 }
-                let value = response?.split_whitespace().collect::<Vec<_>>().join(" ");
-                if value.is_empty() || value == row.visible() {
-                    return Err(tr(
-                        "No alternative transcription found.",
-                        "Nie znaleziono innej transkrypcji.",
-                    )
-                    .into());
-                }
-                Ok(value)
+                .await;
+                Ok(result)
             },
-            move |v, result, _, _| {
+            move |v, result, w, cx| {
                 let Some(retry) = v
                     .session
                     .reinterpret
@@ -140,8 +175,11 @@ impl Desktop {
                 else {
                     return;
                 };
-                match result {
-                    Ok(words) => retry.proposal = Some(words),
+                match result.flatten() {
+                    Ok(words) => {
+                        retry.proposal = Some(words.clone());
+                        v.set("edit", words, w, cx);
+                    }
                     Err(error) => {
                         v.session.reinterpret = None;
                         v.message = error;
@@ -174,10 +212,25 @@ impl Desktop {
         }
         let mut row = retry.row.clone();
         let id = row.turn_id;
-        row.display_text = text.clone();
+        let edited = self
+            .get("edit", cx)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if edited.is_empty() || edited == row.visible() {
+            return Err(tr(
+                "Edit the suggestion or cancel to keep the current wording.",
+                "Popraw propozycję lub anuluj, aby zachować obecną treść.",
+            )
+            .into());
+        }
+        if edited != *text {
+            row.manual_edit = Some(edited.clone());
+        }
+        row.display_text = edited;
         row.correction = Some(store::Correction {
             heard: row.raw_text.clone(),
-            likely: text.clone(),
+            likely: row.display_text.clone(),
             source: "reinterpret".into(),
             reason: "repair".into(),
             confidence: 1.,
@@ -231,6 +284,7 @@ mod tests {
                 assert!(v.apply_audio(w, cx).is_err());
                 assert_eq!(v.turns[0], row);
                 v.session.reinterpret.as_mut().unwrap().row = row.clone();
+                v.set("edit", "Corrected", w, cx);
                 v.apply_audio(w, cx).unwrap();
                 let saved = store::document(&v.backend.root.join(v.id.as_ref().unwrap())).unwrap();
                 assert_eq!(saved.turns[0].raw_text, row.raw_text);

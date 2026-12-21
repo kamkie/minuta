@@ -532,7 +532,7 @@ impl TranscriptTurn {
             manual_edit: None,
         }
     }
-    pub fn supports(&self,quote:&str)->bool{
+    pub fn supports(&self, quote: &str) -> bool {
         self.raw_text.contains(quote) || self.evidence_text().contains(quote)
     }
     pub fn evidence_text(&self) -> &str {

@@ -665,7 +665,12 @@ impl Desktop {
             A::DeclineMerge => {
                 let mut next = self.topics.clone();
                 let pair = next.memory["merge_offer"].take();
-                if !pair.as_array().is_some_and(|p|p.len()==2 && p.iter().all(Value::is_string)){return Ok(())}
+                if !pair
+                    .as_array()
+                    .is_some_and(|p| p.len() == 2 && p.iter().all(Value::is_string))
+                {
+                    return Ok(());
+                }
                 if !next.memory["declined_merges"].is_array() {
                     next.memory["declined_merges"] = json!([]);
                 }

@@ -365,10 +365,22 @@ pub(super) fn merge(
         let key = hint_key(&title);
         let alias = super::merge::alias(memory, &key);
         let explicit = change["id"].as_str().filter(|s| !s.is_empty());
-        let proposed=explicit.or(alias.as_deref());
-        let id = proposed.map(|id|super::merge::destination(memory,id))
-            .filter(|id| !super::merge::reserved(memory,id) || state.topics.iter().any(|t|super::board::topic_key(t)==*id));
-        if id.is_none() && proposed.is_some() && !state.topics.iter().any(|t|hint_key(&t.title)==key){continue;}
+        let proposed = explicit.or(alias.as_deref());
+        let id = proposed
+            .map(|id| super::merge::destination(memory, id))
+            .filter(|id| {
+                !super::merge::reserved(memory, id)
+                    || state
+                        .topics
+                        .iter()
+                        .any(|t| super::board::topic_key(t) == *id)
+            });
+        if id.is_none()
+            && proposed.is_some()
+            && !state.topics.iter().any(|t| hint_key(&t.title) == key)
+        {
+            continue;
+        }
         let matches = |t: &Topic| match id {
             Some(id) => t.fields.get("id").is_some_and(|v| *v == id),
             None => !key.is_empty() && hint_key(&t.title) == key,
@@ -639,8 +651,7 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
         v["index"].as_u64().map(|n| n as usize)
     };
     let Some(i) = index.filter(|&i| {
-        rows.get(i)
-            .is_some_and(|r| r.supports(quote))
+        rows.get(i).is_some_and(|r| r.supports(quote))
             && lines.get(i).is_some_and(|l| {
                 let (time, speaker, _) = actions::split_line(l);
                 !crate::live::muted_line(l)
@@ -683,7 +694,17 @@ pub(super) fn reconcile_turns(
                     r["turn_id"] == turn.turn_id
                         && !muted.contains(&turn.turn_id)
                         && r["quote"].as_str().is_some_and(|q| {
-                            turn.manual_edit.as_deref().map_or_else(||turn.supports(q),|s|s.contains(q) || turn.correction.as_ref().is_some_and(|c|c.source=="reinterpret") && turn.supports(q))
+                            turn.manual_edit.as_deref().map_or_else(
+                                || turn.supports(q),
+                                |s| {
+                                    s.contains(q)
+                                        || turn
+                                            .correction
+                                            .as_ref()
+                                            .is_some_and(|c| c.source == "reinterpret")
+                                            && turn.supports(q)
+                                },
+                            )
                         })
                 })
         });
@@ -698,7 +719,16 @@ pub(super) fn reconcile_turns(
                 !muted.contains(&r.turn_id)
                     && note["turn_id"] == r.turn_id
                     && note["quote"].as_str().is_none_or(|q| {
-                            r.manual_edit.as_deref().map_or_else(||r.supports(q),|s|s.contains(q) || r.correction.as_ref().is_some_and(|c|c.source=="reinterpret") && r.supports(q))
+                        r.manual_edit.as_deref().map_or_else(
+                            || r.supports(q),
+                            |s| {
+                                s.contains(q)
+                                    || r.correction
+                                        .as_ref()
+                                        .is_some_and(|c| c.source == "reinterpret")
+                                        && r.supports(q)
+                            },
+                        )
                     })
             })
         });
@@ -730,9 +760,9 @@ pub(super) fn reconcile_turns(
                 rows.iter().any(|r| {
                     !muted.contains(&r.turn_id)
                         && proof["turn_id"] == r.turn_id
-                        && proof["quote"].as_str().is_some_and(|q| {
-                            r.supports(q) || r.visible().contains(q)
-                        })
+                        && proof["quote"]
+                            .as_str()
+                            .is_some_and(|q| r.supports(q) || r.visible().contains(q))
                 })
             };
             if item["resolution"].is_object() && !valid(&item["resolution"]) {
@@ -749,11 +779,8 @@ pub(super) fn reconcile_turns(
         }
     }
     state.highlights.retain(|h| {
-        rows.iter().any(|r| {
-            !muted.contains(&r.turn_id)
-                && r.turn_id == h.turn_id
-                && r.supports(&h.quote)
-        })
+        rows.iter()
+            .any(|r| !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.supports(&h.quote))
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
@@ -777,9 +804,7 @@ pub(super) fn reconcile_turns(
         }
         topic.related.retain(|h| {
             rows.iter().any(|r| {
-                !muted.contains(&r.turn_id)
-                    && r.turn_id == h.turn_id
-                    && r.supports(&h.quote)
+                !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.supports(&h.quote)
             })
         });
         if let Some(rows_history) = topic

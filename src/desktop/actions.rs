@@ -1503,8 +1503,16 @@ impl Desktop {
             self.session.dismissed_meter_error = self.meter["error"].as_str().map(str::to_owned);
         }
         self.message.clear();
-        self.ui.notice = None;
-        self.ui.notice_start = None;
+        if !(self.ui.command_notice
+            && matches!(
+                action,
+                A::Panel(Page::Ask) | A::Tab(Tab::Questions) | A::ClosePanel(Page::Ask) | A::Zoom
+            ))
+        {
+            self.ui.notice = None;
+            self.ui.notice_start = None;
+            self.ui.command_notice = false;
+        }
         self.ui.blocked_close = false;
         if let Err(e) = self.command(action, w, cx) {
             self.message = e
