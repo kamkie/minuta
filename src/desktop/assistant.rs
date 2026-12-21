@@ -760,17 +760,6 @@ impl Desktop {
                             },
                         )
                 };
-            let due = due
-                && (self.session.qa_due.is_some()
-                    || self.session.hint_requested
-                    || self.session.urgent
-                    || fresh_comment
-                    || interim
-                    || self.session.hinted != self.transcript
-                    || self.session.retry_analysis_at.is_some());
-            if !due && self.session.hinted == self.transcript && preview.is_empty() {
-                self.session.hint_due = None;
-            }
             let waiting_preview =
                 !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
             let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
