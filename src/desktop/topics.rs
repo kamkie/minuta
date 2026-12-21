@@ -734,14 +734,15 @@ impl Desktop {
                             .questions
                             .iter()
                             .any(|q| q.sources.iter().any(|v| v["turn_id"] == fact.turn_id)))
-                    || fact.kind == store::Kind::Observation
-                        && (!summary.is_empty() || item.related.len() > 1)
+                    || fact.kind == store::Kind::Observation && !summary.is_empty()
                 {
                     continue;
                 }
                 shown.push(hint_key(&fact.text));
                 details = details.child(
                     row()
+                        .id(format!("topic-fact-{n}-{i}"))
+                        .test_support()
                         .gap_1()
                         .items_start()
                         .child(Self::badge(fact.kind, cx))
