@@ -724,8 +724,12 @@ impl Desktop {
             }));
         let paused = self.paused && operation.is_none();
         let label = if let Some(reply) = operation {
+            let queued = self.session.hint_requested;
             let secs = reply.started.elapsed().as_secs();
-            if secs > 0 {
+            if queued {
+                let status = tr("Hint queued", "W kolejce");
+                format!("{status} · {secs} s")
+            } else if secs > 0 {
                 format!("{secs} s")
             } else {
                 tr("Working…", "Pracuję…").into()

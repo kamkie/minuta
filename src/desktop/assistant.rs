@@ -2692,6 +2692,62 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn manual_hint_waits_for_latest_batch_and_runs_once(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.automatic = false;
+                v.prefs.auto_notes = false;
+                v.meter["ms"] = json!(15000);
+                v.captions(
+                    format!(
+                        "[00:02] Ada · {}\n[00:10] Ada · Who signs off?",
+                        "Budget ".repeat(1200)
+                    ),
+                    cx,
+                );
+                v.click(super::A::Hint, w, cx);
+                assert!(v.session.hint_requested);
+                assert!(v.session.hint_run.is_none());
+                assert_eq!(v.streams.len(), 1);
+                let (_, first, cursor, more) =
+                    super::batch(&v.transcript, &v.turns, &v.topics.memory);
+                assert!(more);
+                let sent = super::Sent {
+                    mode: "memory",
+                    tag: v.session.active["memory"],
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: String::new(),
+                    before: vec![],
+                    active: vec![],
+                    first,
+                    cursor,
+                    more,
+                };
+                v.complete(
+                    sent,
+                    Ok(crate::AssistReply {
+                        text: json!({"phase":"discussion","changes":[],"hints":[]}).to_string(),
+                        suggested_title: None,
+                    }),
+                    w,
+                    cx,
+                );
+                for _ in 0..3 {
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                }
+                assert_eq!(v.streams.len(), 1);
+                assert!(v.session.hint_run.as_ref().unwrap().requested);
+                assert!(!v.session.hint_requested);
+                assert!(!v.session.queued.contains_key("memory"));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
     fn shared_analysis_retries_transient_failures_on_its_single_clock(
         cx: &mut gpui_kit::TestAppContext,
     ) {
