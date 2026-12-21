@@ -2469,19 +2469,31 @@ mod tests {
                 );
                 v.meter["preview"] = json!("");
                 assert_eq!(v.coaching(&sent)["remote_caption"], false);
-                let draft=v.paused_follow_up(&board,&run,&sent).unwrap();
+                assert!(v.paused_follow_up(&board,&run,&sent).is_some());
                 v.meter["interrupted"]=json!(true);
                 assert!(v.paused_follow_up(&board,&run,&sent).is_none());
                 v.meter["interrupted"]=json!(false);
-                board.memory["history"][0]["source"]["turn_id"]=json!(1);
+                v.captions(
+                    format!("{}\n[00:07] Ada · I can ship next week.",v.transcript),
+                    cx,
+                );
+                sent.snapshot.clone_from(&v.transcript);
+                sent.rows.clone_from(&v.turns);
+                board.topics[0].questions[0].answer=Some(json!({"turn_id":3}));
                 assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                board.memory["history"][0]["source"]["turn_id"]=json!(2);
+                let revision = json!({"kind":"clarify","intent":"when","text":"Which day next week?"});
+                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":3}));
+                assert_eq!(board.memory["history"][0]["state"],"revised");
+                assert!(board.memory["history"][1]["at"].is_null());
+                let draft=v.paused_follow_up(&board,&run,&sent).unwrap();
                 let mut live=vec![];
                 assert_eq!(run.publish_items(&[draft],&mut board,&mut live,8000),"shown");
-                assert_eq!(live[0].text,"What is the ship date?");
-                assert_eq!(board.memory["history"][0]["at"],8000);
+                assert_eq!(live[0].text,"Which day next week?");
+                assert_eq!(board.memory["history"][1]["at"],8000);
+                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":4}));
+                assert_eq!(board.memory["history"][1]["source"]["turn_id"],3);
                 assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                board.memory["history"][0]["state"]=json!("pending");
+                board.memory["history"][1]["state"]=json!("pending");
                 board.topics[0].questions[0].state=store::AnswerState::Answered;
                 assert!(v.paused_follow_up(&board,&run,&sent).is_none());
                 sent.before[0].questions[0].state = store::AnswerState::Answered;

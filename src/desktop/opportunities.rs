@@ -93,7 +93,9 @@ pub(super) fn record(
         if stage(old) == Some(Stage::Pending) && old["text"] == h.text {
             let source = old["source"].take();
             *old = snapshot(h);
-            old["at"] = json!(ms);
+            if status == Stage::Live {
+                old["at"] = json!(ms);
+            }
             old["state"] = json!(status);
             old["qa"] = json!(h.qa);
             old["source"] = source;
@@ -116,15 +118,25 @@ pub(super) fn record(
 pub(super) fn propose(state: &mut store::MeetingTopics, topic: &str, data: &Value, turn: &Value) {
     let Some(mut h) = hint_from(data) else { return };
     h.topic = topic.into();
-    if h.intent.is_empty()
-        || history(state)
-            .iter()
-            .rev()
-            .any(|r| matches_row(r, &h) && stage(r).is_some())
-    {
+    if h.intent.is_empty() {
         return;
     }
-    record(state, &mut h, 0, None, Stage::Pending);
+    let rows = history(state);
+    let prior = rows
+        .iter()
+        .rposition(|r| matches_row(r, &h) && stage(r).is_some());
+    if let Some(i) = prior {
+        let row = &rows[i];
+        // A speaker may add evidence over several turns before the first pause.
+        if stage(row) != Some(Stage::Pending)
+            || row["id"] != topic
+            || row["intent"] != h.intent
+            || turn["turn_id"].as_u64() <= row["source"]["turn_id"].as_u64()
+        {
+            return;
+        }
+    }
+    record(state, &mut h, 0, prior, Stage::Pending);
     let row = &mut state.memory["history"][h.record.unwrap()];
     row["source"] = turn.clone();
 }
