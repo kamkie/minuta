@@ -616,13 +616,8 @@ impl Desktop {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 })
-                .or_else(|| {
-                    if item.questions.is_empty() && !item.detail.is_empty() {
-                        Some(item.detail.as_str())
-                    } else {
-                        None
-                    }
-                })
+                .or((item.questions.is_empty() && !item.detail.is_empty())
+                    .then_some(item.detail.as_str()))
                 .or_else(|| {
                     // Legacy boards without a timeline need their original rows.
                     item.fields.get("timeline")?.as_array()?.first()?;
