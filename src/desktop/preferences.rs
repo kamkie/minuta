@@ -450,8 +450,7 @@ impl Desktop {
             ));
         if p.analysis {
             for (id, title) in [
-                ("memory_model", "Topics and live notes"),
-                ("hint_model", "Hints"),
+                ("memory_model", "Live analysis · Topics and Hints"),
                 ("ask_model", "Questions during and after meetings"),
                 ("final_model", "Final note"),
             ] {
@@ -522,8 +521,8 @@ impl Desktop {
                     )));
                 }
                 d = d.child(header).child(controls);
-                if id == "hint_model" {
-                    d = d.child(self.small(t("Topics and hints run separately. Edit each prompt in Prompts. Higher effort may increase latency and cost.")));
+                if id == "memory_model" {
+                    d=d.child(self.small(t("One request updates Topics, Hints and live notes. Edit their prompts in Prompts.")));
                 }
             }
         }
@@ -679,7 +678,11 @@ impl Desktop {
             ("final", "Final note"),
         ] {
             let open = self.ui.prompt.split_whitespace().any(|p| p == id);
-            let task = if id == "summary" { "memory" } else { id };
+            let task = if matches!(id, "summary" | "hint") {
+                "memory"
+            } else {
+                id
+            };
             let model = self.get(&format!("{task}_model"), cx);
             d = d.child(
                 self.control(A::Prompt(id), t(label), open, true, cx)

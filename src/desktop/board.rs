@@ -30,12 +30,6 @@ pub(super) fn topic_key(topic: &Topic) -> String {
         .to_owned()
 }
 
-pub(super) fn local(topic: &Topic) -> bool {
-    ["question", "asked", "evidence"]
-        .iter()
-        .any(|key| topic.fields.get(*key).is_some_and(|e| e["speaker"] == "Ja"))
-}
-
 fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     if !h.topic.is_empty() && topic.fields.get("id") == Some(&json!(h.topic)) {
         return 100;

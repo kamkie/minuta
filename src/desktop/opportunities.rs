@@ -51,19 +51,7 @@ fn matches_row(v: &Value, h: &Hint) -> bool {
         && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
 }
 
-pub(super) fn record(
-    state: &mut store::MeetingTopics,
-    h: &mut Hint,
-    ms: u64,
-    previous: Option<usize>,
-    status: Stage,
-) {
-    if !state.memory.is_object() {
-        state.memory = json!({});
-    }
-    if !state.memory["history"].is_array() {
-        state.memory["history"] = json!([]);
-    }
+pub(super) fn link_subject(state: &store::MeetingTopics, h: &mut Hint) {
     if h.topic.is_empty()
         && !h.subject.is_empty()
         && !conversation::removed(&state.memory, &h.subject)
@@ -77,11 +65,36 @@ pub(super) fn record(
             h.topic = board::topic_key(t);
         }
     }
+}
+
+pub(super) fn record(
+    state: &mut store::MeetingTopics,
+    h: &mut Hint,
+    ms: u64,
+    previous: Option<usize>,
+    status: Stage,
+) {
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    if !state.memory["history"].is_array() {
+        state.memory["history"] = json!([]);
+    }
     let rows = state.memory["history"].as_array_mut().unwrap();
     let prior = previous.or_else(|| rows.iter().rposition(|v| waiting(v) && matches_row(v, h)));
     if let Some(i) = prior
         && let Some(old) = rows.get_mut(i)
     {
+        if stage(old) == Some(Stage::Pending) && old["text"] == h.text {
+            let source = old["source"].take();
+            *old = snapshot(h);
+            old["at"] = json!(ms);
+            old["state"] = json!(status);
+            old["qa"] = json!(h.qa);
+            old["source"] = source;
+            h.record = Some(i);
+            return;
+        }
         old["state"] = json!(Stage::Revised);
     }
     let mut row = snapshot(h);

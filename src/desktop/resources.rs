@@ -137,8 +137,17 @@ pub(super) fn t(key: &str) -> &str {
         "Give one concise cue I can say to another participant now. Prioritize a direct reply, then a useful question or clarification. Build on what has changed since the last hint. When the current point is already handled, wait for a new opening." => {
             "Podpowiedz jedno krótkie zdanie, które mogę teraz powiedzieć rozmówcy. Najpierw zaproponuj odpowiedź, potem przydatne pytanie lub doprecyzowanie. Uwzględnij, co zmieniło się od ostatniej podpowiedzi. Jeśli sprawa jest już załatwiona, poczekaj na nową okazję."
         }
-        "Topics and hints run separately. Edit each prompt in Prompts. Higher effort may increase latency and cost." => {
-            "Tematy i podpowiedzi są generowane osobno. Instrukcje dla obu zadań znajdziesz w sekcji Prompty. Większy wysiłek może wydłużyć czas odpowiedzi i zwiększyć koszt."
+        "Live analysis · Topics and Hints" => "Analiza na żywo · Tematy i podpowiedzi",
+        "One request updates Topics, Hints and live notes. Edit their prompts in Prompts." => {
+            "Jedno żądanie aktualizuje tematy, podpowiedzi i notatki na żywo. Instrukcje edytujesz w sekcji Prompty."
+        }
+        "Live analysis cache" => "Cache analizy na żywo",
+        "Dismiss" => "Odrzuć",
+        "Pause this hint" => "Wstrzymaj tę podpowiedź",
+        "Resume this hint" => "Wznów tę podpowiedź",
+        "＋ Add folder" => "＋ Dodaj folder",
+        "Add TXT, MD or CSV files, or a folder of them. Minuta reads files directly in the folder and sends relevant excerpts with live analysis and questions." => {
+            "Dodaj pliki TXT, MD lub CSV albo folder z nimi. Minuta czyta pliki bezpośrednio w folderze i wysyła pasujące fragmenty podczas analizy na żywo i zadawania pytań."
         }
         "Topics and live notes" => "Tematy i notatki na żywo",
         "Effort" => "Wysiłek",

@@ -45,20 +45,16 @@ pub(super) struct MeetingSession {
     pub files: Vec<(String, String)>,
     pub selected: Option<usize>,
     pub priority: String,
-    pub held_hints: Vec<(String, hints::HintRun)>,
+    pub held_hints: Vec<(Vec<Value>, hints::HintRun)>,
     pub qa_due: Option<usize>,
-    pub timers_paused: bool,
     pub topic_history: std::collections::BTreeSet<String>,
     pub collapsed: std::collections::BTreeSet<String>,
     pub qa_closed: std::collections::BTreeSet<String>,
     pub earlier_qa: std::collections::BTreeSet<String>,
     pub compared: std::collections::BTreeSet<usize>,
     pub topic_filter: usize,
-    pub hint_cache: crate::notes::HintCache,
     pub hint_run: Option<hints::HintRun>,
     pub analysis_misses: u8,
-    pub hint_misses: u8,
-    pub retry_hint_at: Option<Instant>,
     pub retry_analysis_at: Option<Instant>,
     pub addressed: Vec<assistant::Addressed>,
     pub waiting: BTreeMap<&'static str, u64>,
@@ -93,7 +89,6 @@ pub(super) struct MeetingSession {
     pub interrupted: bool,
     pub hint_due: Option<u64>,
     pub commentary_sent: Option<u64>,
-    pub hint_budget_ms: u64,
     pub latest_change_ms: u64,
     pub revision: u64,
     pub next_request: u64,
@@ -520,6 +515,9 @@ impl Desktop {
                     self.save_topics(cx)?;
                 }
                 self.ui.goal = !self.ui.goal;
+                if self.ui.goal {
+                    self.areas["goal"].update(cx, |field, cx| field.focus(w, cx));
+                }
             }
             A::Refs => self.ui.references = !self.ui.references,
             A::DeleteRef(i) => {
@@ -653,7 +651,7 @@ impl Desktop {
                             consume = true;
                         }
                     }
-                    self.request_with("ask", Some(question), w, cx)?;
+                    self.request_with("ask", Some(question), false, w, cx)?;
                     if consume {
                         self.session.image = None;
                     }

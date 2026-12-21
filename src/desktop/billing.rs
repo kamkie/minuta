@@ -41,7 +41,7 @@ fn task_price(task: &Value) -> String {
 
 fn task_label(mode: &str) -> &str {
     t(match mode {
-        "memory" => "Topics & transcript corrections",
+        "memory" => "Live analysis · Topics and Hints",
         "hint" => "Hints",
         "summary" => "Live notes",
         "final" | "digest" => "Final note",
@@ -349,7 +349,7 @@ mod tests {
         let (cost, ms, _) = super::aggregate(&[&a, &b]);
         let rows = values(&cost, ms);
         assert!(rows.contains(&("Hint cache", "9.0%".into())));
-        assert!(rows.contains(&("Topic cache", "70.0%".into())));
+        assert!(rows.contains(&("Live analysis cache", "70.0%".into())));
         assert_eq!(rows.iter().filter(|(_, s)| s.ends_with('%')).count(), 2);
     }
 
@@ -401,13 +401,13 @@ mod tests {
         for (locale, memory, transcript, repair) in [
             (
                 "en",
-                "Topics & transcript corrections",
+                "Live analysis · Topics and Hints",
                 "Transcript",
                 "Transcript repair",
             ),
             (
                 "pl",
-                "Tematy i korekty transkrypcji",
+                "Analiza na żywo · Tematy i podpowiedzi",
                 "Transkrypcja",
                 "Naprawa transkrypcji",
             ),

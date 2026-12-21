@@ -637,10 +637,10 @@ impl Desktop {
 
                 if let Some(id) = id {
                     if self.recording
-                        && matches!(self.ui.picker.as_str(), "hint_model" | "memory_model")
+                        && self.ui.picker == "memory_model"
                         && self.get(&self.ui.picker, cx) != id
                     {
-                        self.switch_analysis_model(self.ui.picker == "hint_model");
+                        self.switch_analysis_model();
                     }
                     self.set(if browse { "speech" } else { &self.ui.picker }, &id, w, cx);
                     self.ui.picker.clear();
@@ -658,13 +658,13 @@ impl Desktop {
                 let old = self.prefs.pace(2);
                 self.prefs.cadence = arg;
                 let now = self.ms();
-                let rescale = |at: u64| {
-                    now.saturating_add(
-                        at.saturating_sub(now).saturating_mul(self.prefs.pace(2)) / old,
-                    )
-                };
-                self.session.memory_due = rescale(self.session.memory_due);
-                self.session.hint_budget_ms = rescale(self.session.hint_budget_ms);
+                self.session.memory_due = now.saturating_add(
+                    self.session
+                        .memory_due
+                        .saturating_sub(now)
+                        .saturating_mul(self.prefs.pace(2))
+                        / old,
+                );
                 if self.session.hint_due.is_some() {
                     self.session.hint_due = Some(now + self.prefs.pace(900));
                 }
@@ -753,7 +753,9 @@ impl Desktop {
                 self.set(field, list.join(", "), w, cx);
                 self.apply(cx)?;
             }
-            A::FilesRef | A::Image | A::ImportTeams => self.choose_files(action, w, cx),
+            A::FilesRef | A::FolderRef | A::Image | A::ImportTeams => {
+                self.choose_files(action, w, cx)
+            }
             A::ApplyTeams if idle => {
                 self.review(
                     crate::quality::Action::Speakers {
@@ -803,13 +805,7 @@ pub(super) fn term_page(width: f32, total: usize, page: usize) -> (usize, std::o
     (page, start..(start + capacity).min(total))
 }
 
-pub(super) const MODELS: [&str; 5] = [
-    "speech",
-    "memory_model",
-    "hint_model",
-    "ask_model",
-    "final_model",
-];
+pub(super) const MODELS: [&str; 4] = ["speech", "memory_model", "ask_model", "final_model"];
 impl Preferences {
     pub(super) fn effort(&self, field: &str, model: &str) -> &str {
         self.profiles

@@ -953,7 +953,7 @@ async fn assist(
         Some(index)
     } else if text.trim().is_empty()
         && !(request.mode == "memory" && !request.extra.manual.trim().is_empty())
-        && !(request.mode == "hint" && request.extra.has_interim())
+        && !(matches!(request.mode.as_str(), "hint" | "memory") && request.extra.has_interim())
     {
         return Err(crate::i18n::tr(
             "No speech to analyze yet.",

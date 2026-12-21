@@ -313,8 +313,8 @@ impl Desktop {
     }
     pub(super) fn choose_files(&mut self, kind: A, w: &mut Window, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: kind != A::FolderRef,
+            directories: kind == A::FolderRef,
             multiple: kind == A::FilesRef,
             prompt: None,
         });
@@ -346,6 +346,30 @@ impl Desktop {
         match kind {
             A::Image => {
                 self.session.image = Some(jpeg(&fs::read(path).map_err(|e| e.to_string())?)?)
+            }
+            A::FolderRef => {
+                let mut files = fs::read_dir(path)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            matches!(e.to_ascii_lowercase().as_str(), "txt" | "csv" | "md")
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                files.sort();
+                if files.is_empty() {
+                    return Err(t("Choose TXT, MD or CSV.").into());
+                }
+                let mut error = None;
+                for file in files {
+                    if let Err(e) = self.consume_file(&file, &A::FilesRef) {
+                        error = Some(e);
+                    }
+                }
+                return error.map_or(Ok(()), Err);
             }
             A::FilesRef => {
                 if !matches!(ext.as_str(), "md" | "txt" | "csv") {

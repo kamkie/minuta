@@ -302,11 +302,13 @@ impl Request {
                     .to_owned()
             }
             // The developer protocol persists across all continuations of a board seed.
-            None if self.lane == "board" => format!(
-                "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{}",
-                super::HINT_PROTOCOL,
-                self.task
-            ),
+            None if self.lane == "board" && self.snapshot["guidance"]["live_hints"].is_null() => {
+                format!(
+                    "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{}",
+                    super::HINT_PROTOCOL,
+                    self.task
+                )
+            }
             Some(p) if self.lane == "hints" => {
                 let task = self.task.replacen(super::HINT_PROTOCOL,
                     "HINT request. Apply the HINT protocol. Use active_hints as current if unchanged. Latest guidance replaces prior flags.",1);

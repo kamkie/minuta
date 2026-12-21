@@ -25,11 +25,11 @@ fn muted_mic_preview_skips_empty_hint_without_disabling_hints(cx: &mut TestAppCo
             v.captions(String::new(), cx);
             v.meter = serde_json::json!({"preview":"Ja · Draft", "ms":3000});
             v.session.hint_requested = true;
-            v.request("hint", w, cx).unwrap();
+            v.request("memory", w, cx).unwrap();
             assert_eq!(v.session.hint_block, Some("no_turn"));
             assert!(!v.session.hint_requested);
-            assert!(!v.session.failed.contains(&"hint"));
-            assert!(!v.streams.contains_key("hint"));
+            assert!(!v.session.failed.contains(&"memory"));
+            assert!(!v.streams.contains_key("memory"));
         })
     });
 }
@@ -485,7 +485,7 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             v.hover = true;
             for text in ["Question A", "Question B"] {
                 v.session.held_hints.push((
-                    serde_json::json!({"text":text,"kind":"ask"}).to_string(),
+                    vec![serde_json::json!({"text":text,"kind":"ask"})],
                     super::hints::HintRun{invited:true,goal:v.get("goal",cx),..Default::default()},
                 ));
             }
@@ -501,20 +501,6 @@ fn hover_revisions_retries_and_pins(cx: &mut TestAppContext) {
             assert!(v.hints[1].hidden);
             v.hints[1].hidden=false;
             v.hints[2].hidden=false;
-            let automatic=v.prefs.automatic;
-            v.prefs.automatic=true;
-            let now=std::time::Instant::now();
-            for attempt in 1..=2{
-                v.missed_hint(now);
-                assert_eq!(v.session.retry_hint_at,Some(now+std::time::Duration::from_secs(attempt*5)));
-                assert!(!v.session.failed.contains(&"hint"));
-            }
-            v.missed_hint(now);
-            assert!(v.session.failed.contains(&"hint"));
-            assert!(!v.session.failed.contains(&"memory"));
-            v.prefs.automatic=automatic;
-            v.session.failed.clear();
-            v.session.hint_misses=0;
             v.recording = false;
             v.paused = false;
             v.captions("[00:02] Ja · Question answered".into(),cx);
@@ -1169,8 +1155,8 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find_all("hints-paused").len(), 1);
-        assert!(w.find_all(("hint-pause", 0usize)).is_empty());
+        assert_eq!(w.find_all("hints-timer").len(), 1);
+        assert_eq!(w.find_all(("hint-pause", 0usize)).len(), 1);
         assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
         entity.update(cx, |v, cx| {
             v.automate(second, w, cx);
@@ -1187,9 +1173,8 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find_all("hints-paused").len(), 1);
-        assert!(w.find_all("notes-paused").is_empty());
-        let paused_hint = w.find("hints-paused").bounds();
+        assert!(w.find_all("notes-timer").is_empty());
+        let paused_hint = w.find("hints-timer").bounds();
         let track = w.find(("hint-track", 1usize)).bounds();
         w.hover("Pause", cx);
         w.render_frame(cx);
@@ -1197,16 +1182,11 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
         assert_eq!(w.find("hints-timer").bounds(), paused_hint);
         assert_eq!(w.find(("hint-track", 1usize)).bounds(), track);
         let layout = |w: &gpui_kit::Window| {
-            ["hints-timer", "notes-timer", "Hint", "Fold", "hint-list"]
-                .map(|id| w.find(id).bounds())
+            ["hints-timer", "Hint", "Fold", "hint-list"].map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
-        let idle_hint = w.find("hints-timer").label().unwrap().to_owned();
-        for (mode, timer, seconds) in [
-            ("hint", "hints-timer", 1),
-            ("memory", "hints-timer", 12),
-            ("memory", "notes-timer", 123),
-        ] {
+        for seconds in [1, 12, 123] {
+            let mode = "memory";
             entity.update(cx, |v, cx| {
                 v.streams.clear();
                 let mut reply = super::Reply::new(std::sync::mpsc::channel().1);
@@ -1216,12 +1196,12 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
                 cx.notify();
             });
             w.render_frame(cx);
-            let label = if timer == "hints-timer" && mode == "memory" {
-                idle_hint.clone()
-            } else {
-                format!("{seconds} s")
-            };
-            assert_eq!(w.find(timer).label(), Some(label.as_str()));
+            assert_eq!(w.find_all("analysis-spinner").len(), 1);
+            assert!(w.find_all("notes-timer").is_empty());
+            assert_eq!(
+                w.find("hints-timer").label(),
+                Some(format!("{seconds} s").as_str())
+            );
             assert_eq!(layout(w), idle);
         }
         entity.update(cx, |v, cx| {
@@ -1233,6 +1213,44 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert_eq!(w.find_all(("hint-pause", 1usize)).len(), 1);
+    });
+}
+#[gpui_kit::test]
+fn goal_focus_reference_folder_and_shared_progress(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.prefs.analysis = true;
+            v.begin_session();
+            v.click(A::ToggleNotes(super::NotesSection::Goal), w, cx);
+            v.click(A::Goal, w, cx);
+            v.click(A::ToggleNotes(super::NotesSection::References), w, cx);
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["B.MD", "a.txt", "numbers.csv", "audio.flac"] {
+                std::fs::write(dir.path().join(name), "test").unwrap();
+            }
+            std::fs::create_dir(dir.path().join("child")).unwrap();
+            v.consume_file(dir.path(), &A::FolderRef).unwrap();
+            assert_eq!(v.session.files.len(), 3);
+            v.streams
+                .insert("memory", super::Reply::new(std::sync::mpsc::channel().1));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            entity.read(cx).areas["goal"]
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        assert_eq!(w.find_all("analysis-spinner").len(), 1);
+        assert_eq!(w.find_all("FolderRef").len(), 1);
+        entity.update(cx, |v, cx| v.click(A::HideHints, w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find_all("analysis-spinner").len(), 1);
+        assert_eq!(w.find_all("hints-timer").len(), 1);
     });
 }
 #[gpui_kit::test]
@@ -1358,10 +1376,13 @@ fn private_question_refines_one_live_opportunity(cx: &mut TestAppContext) {
         assert_eq!(v.topics.memory["history"][0]["state"], "revised");
         assert!(super::conversation::open(&v.topics.topics[0]));
         entity.update(cx, |v, cx| {
-            v.click(A::PauseHints, w, cx);
-            v.automate(std::time::Duration::from_secs(48), w, cx);
-            assert!(!v.hints[0].hidden);
-            v.click(A::PauseHints, w, cx);
+            v.hover = false;
+            v.click(A::Pin(0), w, cx);
+            v.automate(std::time::Duration::from_secs(30), w, cx);
+            assert!(!v.hints[0].hidden && v.hints[2].hidden);
+            assert_eq!(v.hints[0].remaining.as_secs(), 47);
+            v.click(A::Pin(0), w, cx);
+            assert_eq!(v.hints[0].remaining.as_secs(), 47);
             v.hover = false;
             v.automate(std::time::Duration::from_secs(48), w, cx);
             assert_eq!(v.topics.memory["history"][1]["state"], "unaddressed");
@@ -1505,6 +1526,7 @@ fn resume_and_parallel_requests(cx: &mut TestAppContext) {
             v.set("ask_model", "model", w, cx);
             v.set("question", "First", w, cx);
             v.session.image = Some(vec![5, 7]);
+            v.meter["ms"] = serde_json::json!(400901);
             v.automate(std::time::Duration::ZERO, w, cx);
             v.click(A::Ask, w, cx);
             assert_eq!(
@@ -1980,7 +2002,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
     let folder = std::path::PathBuf::from(std::env::var_os("MINUTA_SYNTHETIC_DIR").unwrap());
     let hint_model =
-        std::env::var("MINUTA_REPLAY_HINT_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
+        std::env::var("MINUTA_REPLAY_HINT_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".into());
     let mut latencies = vec![];
     let mut missing = vec![];
     for name in ["scenario_normal", "scenario_swapped"] {
@@ -1998,8 +2020,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
                 v.prefs.account = "personal".into();
                 v.prefs.automatic = true;
                 v.prefs.auto_notes = true;
-                v.set("hint_model", &hint_model, w, cx);
-                v.set("memory_model", "gpt-6.1-terra", w, cx);
+                v.set("memory_model", &hint_model, w, cx);
                 v.begin_session();
                 v.sampling = true;
             })
@@ -2478,15 +2499,16 @@ fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
             v.prefs.account = "personal".into();
             v.recording = true;
             v.begin_session();
-            v.session.hint_budget_ms = v.ms() + 60000;
+            v.session.memory_due = v.ms() + 60000;
             v.click(A::Cadence("fast".into()), w, cx);
-            assert_eq!(v.session.hint_budget_ms - v.ms(), 30000);
+            assert_eq!(v.session.memory_due - v.ms(), 30000);
             assert_eq!(v.prefs.pace(5000), 2500);
             assert_eq!(Preferences::load(&v.backend.root).unwrap().cadence, "fast");
             v.click(A::Cadence("economy".into()), w, cx);
-            assert_eq!(v.session.hint_budget_ms - v.ms(), 120000);
+            assert_eq!(v.session.memory_due - v.ms(), 120000);
             assert_eq!(v.prefs.pace(900), 1800);
-            for field in ["hint_model", "memory_model"] {
+            {
+                let field = "memory_model";
                 v.ui.picker = field.into();
                 v.ui.filter = "analysis".into();
                 v.set(field, "gpt-6.1-terra", w, cx);

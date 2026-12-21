@@ -38,6 +38,7 @@ pub struct Extra {
     pub effort: String,
     pub image: Option<String>,
     pub last_qa: Option<String>,
+    pub hint_preferences: Option<String>,
     pub recent_hints: Vec<String>,
     pub active_hints: Vec<Value>,
     pub goal: String,
@@ -141,6 +142,10 @@ fn memory_schema() -> Value {
     let id = json!({"type":"integer","minimum":1});
     let text = json!({"type":"string","minLength":1});
     json!({"type":"object","properties":{
+        "hints":{"type":"array","items":{"type":"object","properties":{
+            "kind":{"enum":["ask","reply","clarify","revisit","suggest","challenge","remind"]},
+            "text":text,"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
+        },"required":["kind","text","intent"]}},
         "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
         "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","rejected","superseded"]}})),
         "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
@@ -192,11 +197,16 @@ fn request_body(
             input["first_new"] = json!(extra.first_new);
             input["active_hints"] = json!(extra.active_hints);
             input["guidance"] = json!(extra.guidance);
+            if extra.guidance["live_hints"]==true {
+                input["recent_hints"]=json!(extra.recent_hints);
+                input["last_qa"]=json!(extra.last_qa.as_deref().map(|qa|qa.chars().take(MAX_QA_CHARS).collect::<String>()));
+            }
             r#"Maintain one meeting board. Ja is the user. Return a compact JSON object {"phase":"discussion","changes":[]}. Always include phase (discussion, tangent, return, waiting, listening) and changes. Include focus, role, purpose only when changed. Keep purpose across tangents. Use listening for a presentation. Write in the conversation language unless preferences specify otherwise.
 Capture Ja's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Preserve important remote contributions, including overlapping speakers and presentations. Distinguish participants from incidental background playback by context. Prioritize Ja's test when media is playing in the background. Omit filler, incidental play-by-play and unrelated tangents.
 Use one changes entry per fact or update. Example {"title":"Search","kind":"observation","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. Preserve earlier facts. Use replaces with exact previous text for a corrected fact. Skip duplicates of [My note]. kind: observation for findings or proposals, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
 For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (remaining questions). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including Ja confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
 For each changed topic give a short cumulative summary of the current understanding in summary. Merge repeats and incorporate later corrections. For a useful pending conversational opening add opportunity on the change, for example {"kind":"clarify","intent":"release-approver","text":"Who signs off?","why":"Owner missing"}. Use ask, reply, clarify, challenge, suggest, revisit or remind. Reuse an existing intent for the same opening. Pair an addressed hint with a topic update when the evidence changes its status.
+Group connected UI observations under the same workflow. Start a distinct subject for a substantive change in the participants' discussion, including across languages. Use earlier turns to interpret short replies and separate a user's test from incidental media.
 When a question and its answer arrive together, put the original question index in asked and the answering turn's turn_id and exact quote on the answered change. Example {"id":"cost","kind":"observation","asked":4,"turn_id":6,"quote":"Extra nodes cost $2,000","state":"answered","known":"Extra nodes cost $2,000","gaps":[]}.
 For each active_hints entry, check the latest evidence independently of the topic status. Include matching addressed entries alongside changes, including when a participant supplies the requested detail without prompting. Example {"index":0,"intent":"node-cost","turn_id":6,"quote":"Extra nodes cost $2,000","resolution":"answered","reason":"Ada confirmed the node cost"}. Copy index and intent exactly (empty intent if absent).
 For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes and changes. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
@@ -271,6 +281,13 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions
             .push_str("\nJSON Schema for the optional arrays, each entry requires all fields: ");
         instructions.push_str(&memory_schema().to_string());
+        if let Some(wording) = &extra.hint_preferences {
+            instructions.push_str(r#"
+Return hints in the same board object as changes and addressed. Example {"phase":"discussion","changes":[],"hints":[{"kind":"ask","topic":"item-1","intent":"release-approver","text":"Who signs off?","why":"Owner missing","ttl_s":45}]}.
+When guidance.live_hints is true, prioritize timely things Ja can say, starting with direct replies, then useful questions or clarifications. Use the speaker's language. Combine new speech, guidance.interim, the current board and its updates. Use [] for silence or when live_hints is false. Use [] during solo narration over incidental media. A manual request can ask for a useful example or a question about the current subject. Treat recent_hints, current, pinned, dismissed, resolved and private last_qa as context. Keep private hypotheses distinct from meeting evidence. Set qa to the private question index when that exchange informs a cue. Reuse an existing open topic id in topic or supply the matching new title in subject. Reuse the same intent for a pending opportunity promoted to hints. Use update with the matching guidance.current index for wording changes. Give distinct openings distinct intents. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
+Hint wording preferences: "#);
+            instructions.push_str(wording);
+        }
         if extra.skip_highlights {
             instructions.push_str(
                 "\nTrack questions and their answers only. Omit independent facts (text).",
@@ -1834,6 +1851,38 @@ mod tests {
                     request_body(model, mode, "", "", "Transcript", "Who?", &extra).unwrap();
                 assert_eq!(payload.to_string().contains("Next Friday"), mode == "ask");
             }
+        }
+    }
+    #[test]
+    fn one_board_request_contains_the_hint_guidance_and_both_preferences() {
+        for model in ["gpt-6.1-terra", "gemini-4-helium", "claude-sonnet-4-6"] {
+            let mut extra = Extra {
+                hint_preferences: Some("short cues".into()),
+                guidance: json!({"live_hints":true,"interim":"interim speech"}),
+                last_qa: Some("private clue".into()),
+                recent_hints: vec!["recent cue".into()],
+                ..Default::default()
+            };
+            let payload = |e: &Extra| {
+                request_body(model, "memory", "track dates", "", "", "", e)
+                    .unwrap()
+                    .to_string()
+            };
+            let raw = payload(&extra);
+            for part in [
+                "short cues",
+                "track dates",
+                "private clue",
+                "recent cue",
+                "interim speech",
+                "changes",
+                "hints",
+                "addressed",
+            ] {
+                assert!(raw.contains(part), "{model}: {part}");
+            }
+            extra.guidance["live_hints"] = json!(false);
+            assert!(!payload(&extra).contains("private clue"));
         }
     }
     #[test]
