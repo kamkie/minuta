@@ -1294,7 +1294,7 @@ impl Desktop {
             && !self.session.interrupted
             && self.meter["interrupted"] != true
             && self.prefs.listen
-            && self.turns.last().is_some_and(|r| r.span.is_some())
+            && board::mic_only(&self.turns)
             && last.is_some_and(|l| actions::split_line(l).1 == "Ja");
         if !coach
             && (self.session.finishing
@@ -2376,6 +2376,15 @@ mod tests {
                 let auto = v.guidance(String::new(), false, cx).unwrap();
                 assert_eq!(auto["hint_mode"], "auto");
                 v.session.hint_run = None;
+                let mut dialogue = rows[..2].to_vec();
+                dialogue[0].span.as_mut().unwrap().end = 3000;
+                v.update_captions(
+                    text.lines().take(2).collect::<Vec<_>>().join("\n"),
+                    dialogue,
+                    cx,
+                );
+                v.session.urgent = false;
+                assert!(v.guidance(String::new(), false, cx).is_none());
                 v.click(super::A::Bring(0), w, cx);
                 let run = v.session.hint_run.as_ref().unwrap();
                 assert!(run.requested && run.invited);
