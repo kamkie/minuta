@@ -18,6 +18,8 @@ mod resources;
 mod review;
 mod settings;
 mod status;
+mod talk;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod topics;
@@ -568,6 +570,12 @@ impl Desktop {
             progress: None,
         };
         v.apply_theme(window, cx);
+        cx.observe_window_activation(window, |v, w, cx| {
+            if !w.is_window_active() && v.session.talk.as_ref().is_some_and(|t| t.holding) {
+                v.end_talk(true, cx);
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |v, w, cx| v.apply_theme(w, cx))
             .detach();
         window.focus(&v.focus, cx);

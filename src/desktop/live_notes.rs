@@ -34,6 +34,11 @@ impl Default for NotesView {
     }
 }
 impl Workspace {
+    pub(super) fn show_actions(&mut self) {
+        self.no_notes = false;
+        self.folded = false;
+        self.notes.topics_closed = false;
+    }
     pub fn start_notes(&mut self) {
         let goal_visible = self.visible(Page::Topics);
         if self.panels.contains(&Page::Topics) {

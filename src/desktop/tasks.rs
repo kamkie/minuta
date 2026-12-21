@@ -1,0 +1,316 @@
+//! The Actions view projects the board, keeping personal tasks and manual marks local.
+use super::view::{column, heading, row};
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Completed,
+    TestedPassed,
+    TestedFailed,
+    Deferred,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Completed => tr("Completed", "Wykonano"),
+            Self::TestedPassed => tr("Tested · Passed", "Test · Sukces"),
+            Self::TestedFailed => tr("Tested · Failed", "Test · Niepowodzenie"),
+            Self::Deferred => tr("Deferred", "Odłożono"),
+        }
+    }
+}
+
+struct Entry {
+    id: String,
+    text: String,
+    topic: String,
+    owner: String,
+    deadline: String,
+    turn: Option<u64>,
+    outcome: Option<Outcome>,
+}
+
+fn outcome(board: &store::MeetingTopics, id: &str) -> Option<Outcome> {
+    serde_json::from_value(board.memory["task_results"][id]["outcome"].clone()).ok()
+}
+fn entries(board: &store::MeetingTopics) -> Vec<Entry> {
+    let mut tasks = Vec::new();
+    for topic in &board.topics {
+        for (i, h) in topic
+            .related
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.kind == store::Kind::Action)
+        {
+            let id = task_id(topic, h, i);
+            tasks.push(Entry {
+                outcome: outcome(board, &id),
+                id,
+                text: h.text.clone(),
+                topic: topic.title.clone(),
+                owner: if h.owner == "Ja" || h.owner == "self" {
+                    local_owner(board).into()
+                } else {
+                    h.owner.clone()
+                },
+                deadline: h.deadline.clone(),
+                turn: Some(h.turn_id),
+            });
+        }
+    }
+    for task in board.memory["personal_tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(id), Some(text)) = (task["id"].as_str(), task["text"].as_str()) {
+            tasks.push(Entry {
+                id: id.to_owned(),
+                text: text.to_owned(),
+                topic: String::new(),
+                owner: local_owner(board).into(),
+                deadline: String::new(),
+                turn: task["turn_id"].as_u64(),
+                outcome: outcome(board, id),
+            });
+        }
+    }
+    tasks
+}
+fn task_id(t: &store::Topic, h: &store::Highlight, i: usize) -> String {
+    let key = board::topic_key(t);
+    if h.entry_id.is_empty() {
+        format!("{key}/{}-{i}", h.turn_id)
+    } else {
+        format!("{key}/{}", h.entry_id)
+    }
+}
+pub(super) fn local_owner(board: &store::MeetingTopics) -> &str {
+    board.memory["self_name"]
+        .as_str()
+        .unwrap_or_else(|| crate::i18n::current().speaker("Ja"))
+}
+pub(super) fn informational(topic: &store::Topic) -> bool {
+    conversation::open(topic)
+        && topic.questions.is_empty()
+        && topic.fields.get("manual") != Some(&Value::Bool(true))
+        && !topic.related.is_empty()
+        && topic
+            .related
+            .iter()
+            .all(|h| h.kind == store::Kind::Observation)
+        && topic
+            .fields
+            .get("gaps")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+}
+
+pub(super) fn context(board: &store::MeetingTopics) -> Vec<Value> {
+    board
+        .topics
+        .iter()
+        .flat_map(|t| {
+            t.related
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.kind == store::Kind::Action)
+                .map(move |(i, h)| {
+                    let id = task_id(t, h, i);
+                    json!({"id":id,"text":h.text,"intent":h.intent,"outcome":outcome(board,&id)})
+                })
+        })
+        .collect()
+}
+
+// Resolve only IDs present in the submitted board and attach the actual new evidence.
+pub(super) fn apply(
+    board: &mut store::MeetingTopics,
+    before: &[store::Topic],
+    turns: &[Value],
+    data: &Value,
+) {
+    for change in data["action_results"].as_array().into_iter().flatten() {
+        let (Some(id), Some(quote), Ok(status)) = (
+            change["id"].as_str(),
+            change["quote"].as_str().filter(|s| !s.trim().is_empty()),
+            serde_json::from_value::<Outcome>(change["outcome"].clone()),
+        ) else {
+            continue;
+        };
+        if board.memory["task_results"][id]["manual"] == true {
+            continue;
+        }
+        let Some(turn) = turns.iter().find(|t| {
+            t["turn_id"].is_u64()
+                && t["turn_id"] == change["turn_id"]
+                && t["muted"] != true
+                && t["text"].as_str().is_some_and(|s| s.contains(quote))
+        }) else {
+            continue;
+        };
+        let Some((topic, h)) = before.iter().find_map(|topic| {
+            topic
+                .related
+                .iter()
+                .enumerate()
+                .find(|(i, h)| h.kind == store::Kind::Action && task_id(topic, h, *i) == id)
+                .map(|(_, h)| (topic, h))
+        }) else {
+            continue;
+        };
+        if !board.topics.iter().any(|t| {
+            board::topic_key(t) == board::topic_key(topic)
+                && t.related.iter().any(|now| {
+                    now.kind == store::Kind::Action
+                        && now.entry_id == h.entry_id
+                        && now.text == h.text
+                })
+        }) {
+            continue;
+        }
+        board.memory["task_results"][id] =
+            json!({"outcome":status,"turn_id":turn["turn_id"],"quote":quote});
+        if !h.intent.is_empty() {
+            let key = board::topic_key(topic);
+            for r in board.memory["history"].as_array_mut().into_iter().flatten() {
+                if r["id"] == key
+                    && r["intent"] == h.intent
+                    && (opportunities::waiting(r) || opportunities::stage(r) == Some(Stage::Live))
+                {
+                    r["state"] = json!(Stage::Addressed);
+                    r["resolution"] =
+                        json!({"turn_id":turn["turn_id"],"quote":quote,"outcome":status});
+                }
+            }
+        }
+    }
+}
+pub(super) fn action_label(
+    board: &store::MeetingTopics,
+    topic: &store::Topic,
+    h: &store::Highlight,
+    i: usize,
+) -> Option<&'static str> {
+    outcome(board, &task_id(topic, h, i)).map(Outcome::label)
+}
+
+impl Desktop {
+    pub(super) fn add_task(&mut self, text: String, turn: Option<u64>, cx: &App) -> Result<()> {
+        let mut next = self.topics.clone();
+        if !next.memory.is_object() {
+            next.memory = json!({});
+        }
+        let list = &mut next.memory["personal_tasks"];
+        if !list.is_array() {
+            *list = json!([]);
+        }
+        let id = format!("personal-{}", chrono::Utc::now().timestamp_micros());
+        list.as_array_mut()
+            .unwrap()
+            .push(json!({"id":id,"text":text,"turn_id":turn}));
+        self.commit_topics(next, cx)?;
+        self.session.topic_filter = 3;
+        self.ui.show_actions();
+        if !self.recording {
+            self.session.tab = Tab::Details;
+        }
+        self.ui.notice = Some(tr("Action added", "Dodano zadanie"));
+        Ok(())
+    }
+    pub(super) fn toggle_task(&mut self, id: &str, cx: &App) -> Result<()> {
+        let mut next = self.topics.clone();
+        if !next.memory.is_object() {
+            next.memory = json!({});
+        }
+        let Some(task) = entries(&next).into_iter().find(|e| e.id == id) else {
+            return Ok(());
+        };
+        next.memory["task_results"][id] =
+            json!({"manual":true,"outcome":task.outcome.is_none().then_some(Outcome::Completed)});
+        self.commit_topics(next, cx)
+    }
+    pub(super) fn action_count(&self) -> usize {
+        entries(&self.topics).len()
+    }
+    pub(super) fn action_list(&self, cx: &Context<Self>) -> Div {
+        let mut list = column().gap_2();
+        let items = entries(&self.topics);
+        let c = cx.theme().colors;
+        if items.is_empty() {
+            return list.child(self.small(tr("No action items yet.", "Brak zadań.")));
+        }
+        for (done, title) in [
+            (false, tr("To do", "Do zrobienia")),
+            (true, tr("Results", "Wyniki")),
+        ] {
+            let group = items
+                .iter()
+                .filter(|t| t.outcome.is_some() == done)
+                .collect::<Vec<_>>();
+            if group.is_empty() {
+                continue;
+            }
+            list = list.child(heading(title, c.primary));
+            for item in group {
+                let label = item
+                    .outcome
+                    .map_or(tr("Mark done", "Wykonano"), Outcome::label);
+                let mut meta = vec![
+                    item.owner.clone(),
+                    item.deadline.clone(),
+                    item.topic.clone(),
+                ];
+                if let Some(id) = item.turn
+                    && let Some(line) = self
+                        .turns
+                        .iter()
+                        .position(|t| t.turn_id == id)
+                        .and_then(|i| self.lines.get(i))
+                {
+                    meta.push(actions::split_line(line).0.to_owned());
+                }
+                let color = match item.outcome {
+                    Some(Outcome::TestedFailed) => c.danger,
+                    Some(Outcome::Deferred) => c.warning,
+                    Some(_) => c.success,
+                    None => c.primary,
+                };
+                list = list.child(
+                    column()
+                        .gap_1()
+                        .pl_2()
+                        .border_l_2()
+                        .border_color(color)
+                        .child(div().whitespace_normal().child(item.text.clone()))
+                        .child(
+                            self.small(
+                                meta.into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" · "),
+                            ),
+                        )
+                        .child(
+                            row().child(
+                                self.button(
+                                    A::ToggleTask(item.id.clone()),
+                                    if done {
+                                        format!("✓ {label} · {}", tr("Reopen", "Otwórz ponownie"))
+                                    } else {
+                                        format!("☐ {label}")
+                                    },
+                                    cx,
+                                )
+                                .text_xs()
+                                .text_color(color),
+                            ),
+                        ),
+                );
+            }
+        }
+        list
+    }
+}

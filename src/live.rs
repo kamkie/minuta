@@ -455,6 +455,7 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 
 #[derive(Default)]
 pub struct Captions {
+    private: bool,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
@@ -935,6 +936,9 @@ impl Captions {
     // Keep recognizing while e.g. an editor temporarily locks the export.
     // Every snapshot contains all committed turns, including earlier failed writes.
     pub(crate) fn checkpoint(&mut self, dir: &std::path::Path) {
+        if self.private {
+            return;
+        }
         self.write_error = crate::store::transcript_path(dir)
             .and_then(|path| crate::store::replace(&path, self.transcript()))
             .and_then(|_| crate::store::save_turns(dir, &self.turns()))
@@ -959,6 +963,24 @@ impl Captions {
             self.write_error = None;
         }
         Ok(())
+    }
+
+    // A Teams match on a single short utterance can be an echo. Require
+    // consistent local attribution and keep the raw channel label stable.
+    pub(crate) fn local_name(&self) -> Option<&str> {
+        let mut names = self
+            .matches
+            .iter()
+            .filter(|((_, src), _)| *src == 0)
+            .map(|(_, n)| n.as_str());
+        let first = names.next()?;
+        (names.next() == Some(first)
+            && names.all(|n| n == first)
+            && !self
+                .matches
+                .iter()
+                .any(|((_, src), n)| *src == 1 && n == first))
+        .then_some(first)
     }
 
     pub(crate) fn remote_name(&self, ms: u64) -> Option<&String> {
@@ -1745,6 +1767,45 @@ pub async fn run(
             .into(),
         );
     }
+}
+
+pub async fn dictate(
+    mut audio: crate::audio::PrivateAudio,
+    settings: Settings,
+    feed: &Feed,
+) -> Result<String> {
+    {
+        let mut f = feed.lock().unwrap();
+        f.private = true;
+        f.languages.clone_from(&settings.languages);
+    }
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (_, updates) = tokio::sync::watch::channel(settings.clone());
+    let rx = &mut audio.packets;
+    if settings.model == "whisper" {
+        crate::whisper::stream(0, rx, feed, temp.path(), updates, Default::default()).await?;
+    } else {
+        let ws = connect(&settings, 0).await.map_err(|e| e.message)?;
+        if settings.model.starts_with("gemini-") {
+            crate::gemini::stream(ws, 0, rx, feed, temp.path(), updates).await
+        } else {
+            stream(ws, 0, rx, feed, temp.path(), updates).await
+        }
+        .map_err(|e| e.message)?;
+    }
+    let f = feed.lock().unwrap();
+    if audio.incomplete.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(crate::i18n::tr(
+            "Voice input was interrupted.",
+            "Przerwano wprowadzanie głosowe.",
+        )
+        .into());
+    }
+    let text = f.lines.values().cloned().collect::<Vec<_>>().join(" ");
+    if text.trim().is_empty() {
+        return Err(crate::i18n::tr("No speech detected.", "Nie wykryto mowy.").into());
+    }
+    Ok(text)
 }
 
 pub async fn replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> Result<String> {

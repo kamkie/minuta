@@ -70,6 +70,39 @@ fn muted_intents_are_typed() {
 }
 
 #[gpui_kit::test]
+fn intentional_speech_keeps_reply_and_retroactive_actions_separate(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(1080.)));
+    f.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx|{
+            v.recording=true;v.begin_session();v.prefs.analysis=true;v.sidebar=false;
+            v.questions=serde_json::from_value(serde_json::json!([
+                {"at":"now","model":"test","topic_id":"fire","question":"Who?","answer":"A","image":false,"after":false},
+                {"at":"now","model":"test","topic_id":"tools","question":"When?","answer":"B","image":false,"after":false}
+            ])).unwrap();
+            v.click(A::FollowUp(0),w,cx);
+            v.set("question","unfinished",w,cx);
+            let target=v.voice_target(cx);
+            assert_eq!(target.topic_id.as_deref(),Some("fire"));
+            assert_eq!(target.reply,Some(0));
+            assert!(target.text.is_empty());
+            v.captions("[00:00] Ja · Check the export".into(),cx);
+            v.click(A::Edit(0),w,cx);
+            v.click(A::UseTurn(super::talk::UseTurn::Action),w,cx);
+            assert_eq!(v.action_count(),1);
+            assert_eq!(v.get("question",cx),"unfinished");
+            let id=v.topics.memory["personal_tasks"][0]["id"].as_str().unwrap().to_owned();
+            v.click(A::ToggleTask(id.clone()),w,cx);
+            assert_eq!(v.topics.memory["task_results"][&id]["outcome"],"completed");
+            assert!(v.transcript.contains("Ja · Check"));
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("hold-talk").len(),1);
+        assert_eq!(w.find_all("hold-ask").len(),1);
+    });
+}
+
+#[gpui_kit::test]
 fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
     let fixture = super::tests::Fixture::new(cx, true);
     fixture.run(cx,|entity,w,cx|{
@@ -2806,7 +2839,7 @@ fn conversation_content_is_model_classified() {
         "topic","speaker","edit","hint_filter"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
-        "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred",
+        "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred","tentative","unknown",
         "left","up","right","down","md","txt","csv","br","cr","Ja","Rozmówcy","ru","uk","be","sr","bg","mk","kk","mn","ky","tg"];
     fn string(token: &TokenTree) -> Option<String> {
         let TokenTree::Literal(l) = token else {

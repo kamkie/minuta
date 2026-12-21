@@ -158,6 +158,14 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    pub fn hold(&self) -> Result<PrivateAudio, String> {
+        self.mix.lock().unwrap().hold(Instant::now())
+    }
+
+    pub fn release(&self) {
+        self.mix.lock().unwrap().release(Instant::now());
+    }
+
     pub fn start(
         path: &Path,
         ids: Choices,
@@ -443,8 +451,21 @@ pub struct CaptureStats {
     discarded_frames: u64,
 }
 
+pub struct PrivateAudio {
+    pub packets: tokio::sync::mpsc::Receiver<Packet>,
+    pub incomplete: Arc<AtomicBool>,
+}
+
+struct CaptureWindow {
+    start: usize,
+    end: Option<usize>,
+    tx: tokio::sync::mpsc::Sender<Packet>,
+    incomplete: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct Mix {
+    private: VecDeque<CaptureWindow>,
     stats: [CaptureStats; 2],
     route_generation: usize,
     mic_signal: bool,
@@ -461,6 +482,66 @@ struct Mix {
 }
 
 impl Mix {
+    fn hold(&mut self, now: Instant) -> Result<PrivateAudio, String> {
+        if self.started.is_none()
+            || !self.enabled[0]
+            || self.private.back().is_some_and(|p| p.end.is_none())
+        {
+            return Err(crate::i18n::tr(
+                "Select an active microphone first.",
+                "Najpierw wybierz aktywny mikrofon.",
+            )
+            .into());
+        }
+        let (tx, packets) = tokio::sync::mpsc::channel(240);
+        let incomplete = Arc::new(AtomicBool::new(false));
+        self.private.push_back(CaptureWindow {
+            start: frames(self.elapsed(now)),
+            end: None,
+            tx,
+            incomplete: incomplete.clone(),
+        });
+        Ok(PrivateAudio {
+            packets,
+            incomplete,
+        })
+    }
+
+    fn release(&mut self, now: Instant) {
+        let end = frames(self.elapsed(now));
+        if let Some(window) = self.private.back_mut() {
+            window.end.get_or_insert(end);
+        }
+    }
+
+    // Apply the capture-clock interval before the writer and meeting recognizer
+    // see a frame. Late callbacks can cross either boundary within a packet.
+    fn separate(&mut self, first: usize, samples: &mut [[f32; 2]]) {
+        let through = first + samples.len();
+        for w in &self.private {
+            let start = w.start.max(first);
+            let end = through.min(w.end.unwrap_or(through));
+            if start >= end {
+                continue;
+            }
+            for (i, chunk) in samples[start - first..end - first]
+                .chunks_mut(PACKET_FRAMES)
+                .enumerate()
+            {
+                let mut pcm = vec![0; PACKET_FRAMES];
+                for (out, frame) in pcm.iter_mut().zip(chunk) {
+                    *out = pcm16(std::mem::take(&mut frame[0]));
+                }
+                let ms = ((start - w.start + i * PACKET_FRAMES) * 1000 / RATE as usize) as u64;
+                if w.tx.try_send(Packet { source: 0, ms, pcm }).is_err() {
+                    w.incomplete.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.private
+            .retain(|w| w.end.is_none_or(|end| end > through));
+    }
+
     fn route(&mut self, routes: HashMap<usize, usize>, now: Instant) {
         self.mic_signal &= routes
             .iter()
@@ -494,6 +575,7 @@ impl Mix {
 
     fn pause(&mut self, paused: bool, now: Instant) {
         if paused {
+            self.release(now);
             self.previous = self.elapsed(now);
             self.started = None;
             self.mic_signal = false;
@@ -572,10 +654,12 @@ impl Mix {
         if !self.done {
             count -= count % PACKET_FRAMES;
         }
-        self.written += count;
-        (0..count)
+        let mut samples: Vec<_> = (0..count)
             .map(|_| self.pending.pop_front().unwrap_or_default())
-            .collect()
+            .collect();
+        self.separate(self.written, &mut samples);
+        self.written += count;
+        samples
     }
 }
 
@@ -966,6 +1050,44 @@ mod tests {
         mix
     }
 
+    #[test]
+    fn held_microphone_uses_capture_time_and_keeps_remote_audio() {
+        let mut mix = routed();
+        let start = Instant::now();
+        mix.pause(false, start);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut secret = mix.hold(at(25)).unwrap();
+        assert!(mix.hold(at(30)).is_err());
+        mix.release(at(75));
+        // Both streams arrive after release, and the interval straddles two packets.
+        mix.add(0, &vec![0.4; 2400], at(100), Duration::from_millis(100));
+        mix.add(1, &vec![0.5; 2400], at(100), Duration::from_millis(100));
+        let public = mix.take(at(200));
+        assert_eq!(public.len(), 2400);
+        for (i, p) in public.iter().enumerate() {
+            assert_eq!(p[1], 0.5);
+            assert_eq!(p[0], if (600..1800).contains(&i) { 0.0 } else { 0.4 });
+        }
+        assert_eq!(
+            secret.packets.try_recv().unwrap().pcm,
+            vec![pcm16(0.4); 1200]
+        );
+        assert!(secret.packets.is_closed());
+    }
+
+    #[test]
+    fn dropped_voice_receiver_does_not_expose_a_cancelled_turn() {
+        let mut mix = routed();
+        let start = Instant::now();
+        mix.pause(false, start);
+        drop(mix.hold(start).unwrap());
+        mix.pending = vec![[1., 0.2]; 2400].into();
+        mix.pause(true, start + Duration::from_millis(100));
+        mix.done = true;
+        let public = mix.take(start + Duration::from_millis(100));
+        assert_eq!(public, vec![[0., 0.2]; 2400]);
+        assert!(mix.private.is_empty());
+    }
     #[test]
     fn mic_signal_waits_for_nonzero_input() {
         let mut mix = routed();

@@ -35,6 +35,8 @@ pub(super) enum Split {
 }
 #[derive(Default)]
 pub(super) struct MeetingSession {
+    pub talk: Option<talk::Talk>,
+    pub final_details: bool,
     pub voice_pending: bool,
     pub voice_scanned: Option<u64>,
     pub voice_seen: std::collections::BTreeSet<u64>,
@@ -214,6 +216,12 @@ impl Desktop {
     pub(super) fn hotkey(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if key == "escape" {
+            if self.session.talk.is_some() {
+                self.end_talk(true, cx);
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
             if self.session.tab == Tab::Quality
                 && self.progress.is_some()
                 && self.ui.modal.is_none()

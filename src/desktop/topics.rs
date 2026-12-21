@@ -472,7 +472,34 @@ impl Desktop {
                     .selected(i == self.session.topic_filter),
             );
         }
+        let count = self.action_count();
+        let questions = self
+            .topics
+            .topics
+            .iter()
+            .map(|t| t.questions.len())
+            .sum::<usize>();
+        for (i, label, n) in [
+            (3, tr("Actions", "Zadania"), count),
+            (4, t("Questions"), questions),
+        ] {
+            if n == 0 && self.session.topic_filter != i {
+                continue;
+            }
+            filters = filters.child(
+                self.button(A::FilterTopics(i), format!("{label} · {n}"), cx)
+                    .text_xs()
+                    .px_2()
+                    .selected(i == self.session.topic_filter),
+            );
+        }
         d = d.child(filters);
+        if self.session.topic_filter == 3 {
+            return d.child(self.action_list(cx));
+        }
+        if self.session.topic_filter == 4 && questions == 0 {
+            return d.child(self.small(tr("No spoken questions yet.", "Brak pytań z rozmowy.")));
+        }
         if self.session.topic_filter == 0 {
             if let Some(q) = threads.get("") {
                 d = d.child(self.private_thread("", q, cx));
@@ -501,6 +528,13 @@ impl Desktop {
             .collect::<BTreeMap<_, _>>();
         for (n, item) in self.topics.topics.iter().enumerate() {
             let group = &item.status;
+            let questions_only = self.session.topic_filter == 4;
+            let informational = tasks::informational(item);
+            if (questions_only && item.questions.is_empty())
+                || (self.session.topic_filter == 1 && informational)
+            {
+                continue;
+            }
             if matches!(
                 (self.session.topic_filter, group),
                 (1, Covered) | (2, Open | Deferred)
@@ -508,7 +542,7 @@ impl Desktop {
                 continue;
             }
             let selected = self.session.selected == Some(n);
-            if matches!(group, Covered) {
+            if matches!(group, Covered) && !questions_only {
                 let expanded =
                     self.session.expanded_covered.as_ref() == Some(&super::board::topic_key(item));
                 d = d.child(
@@ -531,7 +565,7 @@ impl Desktop {
             }
             let key = board::topic_key(item);
             let expanded = self.session.topic_history.contains(&key);
-            let closed = self.session.collapsed.contains(&key);
+            let closed = !questions_only && self.session.collapsed.contains(&key);
             let partial = item.fields.get("progress").is_some_and(|s| s == "partial");
             let (status, color) = if closed
                 && item
@@ -540,6 +574,10 @@ impl Desktop {
                     .any(|q| q.state == store::AnswerState::Open)
             {
                 (tr("Unanswered", "Bez odpowiedzi"), c.warning)
+            } else if informational {
+                (tr("Informational", "Informacja"), c.muted_foreground)
+            } else if matches!(group, Covered) {
+                (t("Covered"), c.success)
             } else if matches!(group, Deferred) {
                 (t("Later"), c.warning)
             } else if partial {
@@ -670,6 +708,8 @@ impl Desktop {
                 use store::AnswerState::*;
                 let (label, color) = match q.state {
                     Open => (tr("Unanswered", "Bez odpowiedzi"), c.warning),
+                    Tentative => (tr("Tentative answer", "Wstępna odpowiedź"), c.warning),
+                    Unknown => (tr("Unresolved", "Nierozstrzygnięte"), c.warning),
                     Partial => (
                         tr("Partial answer", "Częściowa odpowiedź"),
                         Self::hint_accent(cx),
@@ -783,6 +823,10 @@ impl Desktop {
                 }
                 details = details.child(block);
             }
+            if questions_only {
+                d = d.child(card.child(details));
+                continue;
+            }
             if !summary.is_empty()
                 && !shown.contains(&hint_key(summary))
                 && summary != gaps.join(" · ")
@@ -823,6 +867,10 @@ impl Desktop {
                     .gap_1()
                     .items_start()
                     .child(Self::badge(fact.kind, cx))
+                    .when_some(
+                        tasks::action_label(&self.topics, item, fact, i),
+                        |r, label| r.child(Self::tag(label, c.primary)),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -830,7 +878,12 @@ impl Desktop {
                             .whitespace_normal()
                             .child(fact.text.clone()),
                     );
-                let meta = [fact.owner.as_str(), fact.deadline.as_str()]
+                let owner = if matches!(fact.owner.as_str(), "self" | "Ja") {
+                    tasks::local_owner(&self.topics)
+                } else {
+                    fact.owner.as_str()
+                };
+                let meta = [owner, fact.deadline.as_str()]
                     .into_iter()
                     .filter(|v| !v.is_empty())
                     .collect::<Vec<_>>()

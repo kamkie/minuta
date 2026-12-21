@@ -107,6 +107,8 @@ fn update_question(
         "answered" => Answered,
         "negative" => Negative,
         "partial" => Partial,
+        "tentative" => Tentative,
+        "unknown" => Unknown,
         "deferred" => Deferred,
         _ => Open,
     };
@@ -391,7 +393,7 @@ pub(super) fn merge(
         let status = field(change, "state", 16);
         let resolved = match status.as_str() {
             "answered" | "negative" | "deferred" => true,
-            "open" | "partial" => false,
+            "open" | "partial" | "tentative" | "unknown" => false,
             "" if !text.is_empty() => false,
             _ => continue,
         };
@@ -424,6 +426,7 @@ pub(super) fn merge(
                 && !fact
                 && !(kind == Kind::Question && !text.is_empty())
             || status == "partial" && gaps.is_empty()
+            || matches!(status.as_str(), "tentative" | "unknown") && known.is_empty()
         {
             continue;
         }
@@ -524,6 +527,17 @@ pub(super) fn merge(
             super::board::attach(
                 &mut item,
                 Highlight {
+                    intent: if kind == Kind::Action {
+                        change["intent"]
+                            .as_str()
+                            .or_else(|| change["opportunity"]["intent"].as_str())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(180)
+                            .collect()
+                    } else {
+                        String::new()
+                    },
                     subject: String::new(),
                     topic: String::new(),
                     entry_id,
@@ -586,6 +600,7 @@ pub(super) fn merge(
     for (topic, data, proof) in proposals {
         super::opportunities::propose(state, &topic, data, &proof);
     }
+    super::tasks::apply(state, before, available, data);
     Some(())
 }
 
@@ -631,6 +646,25 @@ pub(super) fn reconcile_turns(
         .filter(|(_, line)| crate::live::muted_line(line))
         .map(|(r, _)| r.turn_id)
         .collect();
+    if let Some(results) = state
+        .memory
+        .get_mut("task_results")
+        .and_then(Value::as_object_mut)
+    {
+        results.retain(|_, r| {
+            r["manual"] == true
+                || rows.iter().any(|turn| {
+                    r["turn_id"] == turn.turn_id
+                        && !muted.contains(&turn.turn_id)
+                        && r["quote"].as_str().is_some_and(|q| {
+                            turn.manual_edit
+                                .as_deref()
+                                .unwrap_or(&turn.raw_text)
+                                .contains(q)
+                        })
+                })
+        });
+    }
     if let Some(notes) = state
         .memory
         .get_mut("spoken_notes")
@@ -913,6 +947,53 @@ mod tests {
             assert_eq!(open(item), count == 2);
             assert!(item.questions.iter().all(|q| q.pending() == (count == 2)));
         }
+    }
+
+    #[test]
+    fn tentative_and_unknown_responses_remain_revisitable() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ada","text":"Who and when?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Bo (?)","text":"Probably A."}),
+            json!({"turn_id":3,"index":2,"speaker":"Bo (?)","text":"Time disputed."}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[
+            {"title":"Event","turn_id":1,"quote":"Who","intent":"who","kind":"question","question_text":"Who?"},
+            {"title":"Event","turn_id":1,"quote":"when","intent":"when","kind":"question","question_text":"When?"}
+        ]}),Some("")).unwrap();
+        let before = board.topics.clone();
+        merge(&mut board,&before,&turns,1..3,&json!({"phase":"discussion","changes":[
+            {"id":"item-1","turn_id":2,"quote":"Probably A","intent":"who","state":"tentative","known":"Probably A"},
+            {"id":"item-1","turn_id":3,"quote":"Time disputed","intent":"when","state":"unknown","known":"Date disputed"}
+        ]}),Some("")).unwrap();
+        let q = &board.topics[0].questions;
+        assert_eq!(q[0].state, AnswerState::Tentative);
+        assert_eq!(q[1].state, AnswerState::Unknown);
+        assert!(q.iter().all(SpokenQuestion::pending));
+    }
+
+    #[test]
+    fn test_failure_completes_the_task_and_leaves_the_issue() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Test closing."}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"It failed."}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[
+            {"kind":"action","title":"UI","intent":"test","turn_id":1,"text":"Test closing","quote":"Test closing","opportunity":{"intent":"test","kind":"suggest","text":"Test closing now."}}
+        ]}),Some("")).unwrap();
+        let before = board.topics.clone();
+        let id = super::super::tasks::context(&board)[0]["id"].clone();
+        let data = json!({"phase":"discussion","changes":[{"id":"item-1","kind":"issue","turn_id":2,"text":"Close failed","quote":"failed"}],
+            "action_results":[{"id":id,"outcome":"tested_failed","turn_id":2,"quote":"It failed."}]});
+        merge(&mut board, &before, &turns, 1..2, &data, Some("")).unwrap();
+        assert_eq!(board.memory["history"][0]["state"], "addressed");
+        assert_eq!(
+            super::super::tasks::context(&board)[0]["outcome"],
+            "tested_failed"
+        );
+        assert_eq!(board.topics[0].related[1].kind, Kind::Issue);
+        assert!(open(&board.topics[0]));
     }
 
     #[test]

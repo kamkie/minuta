@@ -98,6 +98,16 @@ The microphone and computer meters span −60 to 0 dBFS with fast attack and gra
 
 ## Teams speakers
 
+### Hold to talk
+
+During recording, hold **Hold to talk** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
+
+Minuta separates the held microphone interval from the meeting audio and transcript. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
+
+In **Questions**, choose **Ask a follow-up** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
+
+Click the speaker of a recorded turn to ask about it, use it in the current thread, save a note, create an action or run it as a command. Changing the speaker label by itself edits attribution.
+
 ### Voice commands while muted
 
 Before recording, switch on **Voice commands when muted in Teams** in **Models and account**. Use **Test Teams** to check the microphone indicator. Keep one desktop call visible, mute in Teams and wait for **Teams muted** before speaking. Hardware mute can cut off Minuta's microphone too. Teams speaker names and the transcript pane are optional.
@@ -109,6 +119,8 @@ Ask Minuta a question, request a hint, dictate a personal note or ask it to add 
 If Teams is minimized, the control is unreadable or the turn crosses a mute transition, Minuta can label speech as ordinary and skip the command. With analysis off, confirmed muted turns keep their muted label.
 
 ### Speaker names
+
+Consistent Teams transcript matches for your microphone can supply your display name. Minuta keeps the local channel identity stable in the saved transcript.
 
 Open the transcript in desktop Teams and keep the meeting window visible. **Test Teams** shows the last six visible entries and the age of the latest change. Type a few words to test matching without recording or using an API key. The test stops when closed. If the panel is missing, restore the meeting window, open **Show transcript**, and leave just one meeting transcript visible.
 
@@ -205,6 +217,12 @@ Select **Quality** to review short, missing, unconfirmed, or unexpected-script t
 - **Compare with Teams** reads DOCX, VTT, or timestamped TXT locally. For TXT use lines like `[00:03:12] Alex · We approved the pilot.` Minuta estimates the time offset, suggests speaker matches and flags possible gaps. Review a proposed turn before adding it. Older mono recordings have approximate timing.
 
 With the local speaker runtime installed, select **Improve speaker attribution** in **Quality** to reanalyze the entire computer channel and cluster voices across the recording. Only unnamed and numbered automatic labels are eligible. Manual names and Teams matches stay intact. Use **Undo change** to revert or **Regenerate notes** to refresh the summary.
+
+### Actions and results
+
+The **Actions** filter collects personal tasks and actions across topics. Mark an item done or reopen it. A failed test finishes the attempt and keeps the reported issue available for follow-up. **Questions** gathers spoken questions, including tentative answers and questions where a speaker explicitly said the answer was unknown. Observation-only topics can appear as **Informational**.
+
+**Final note** opens with an overview. **Show details** reveals supporting evidence and recorded costs, including final generation. **Export overview** saves a separate Markdown file in the meeting folder. **Full export** opens the folder containing Minuta.md.
 
 ## History and follow-ups
 

@@ -47,6 +47,7 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
             let mut turn = json!({
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.raw_text
             });
+            if speaker=="Ja" {turn["role"]=json!("self");}
             if row.visible() != row.raw_text {
                 turn["display_text"] = json!(row.visible());
             }
@@ -444,7 +445,13 @@ impl Desktop {
     }
     pub(super) fn sync_hints(&mut self) {
         for h in &mut self.hints {
-            if !h.pinned && !hints::subject_open(&self.topics, h) {
+            if !h.pinned
+                && (!hints::subject_open(&self.topics, h)
+                    || h.record
+                        .and_then(|i| opportunities::history(&self.topics).get(i))
+                        .and_then(opportunities::stage)
+                        == Some(Stage::Addressed))
+            {
                 h.hidden = true;
             }
         }
@@ -753,6 +760,17 @@ impl Desktop {
                             },
                         )
                 };
+            let due = due
+                && (self.session.qa_due.is_some()
+                    || self.session.hint_requested
+                    || self.session.urgent
+                    || fresh_comment
+                    || interim
+                    || self.session.hinted != self.transcript
+                    || self.session.retry_analysis_at.is_some());
+            if !due && self.session.hinted == self.transcript && preview.is_empty() {
+                self.session.hint_due = None;
+            }
             let waiting_preview =
                 !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
             let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
@@ -1397,7 +1415,8 @@ impl Desktop {
             image,
             spoken_notes: memory["spoken_notes"].clone(),
             goal: sent.goal.clone(),
-            context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"]}),
+            context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"],
+                "self_name":memory["self_name"],"actions":tasks::context(&self.topics)}),
             topics: sent.before.clone(),
             turns: batch,
             first_new: sent.first,
@@ -1784,6 +1803,7 @@ impl Desktop {
             }
             _ => {
                 self.summary = reply.text;
+                self.session.final_details = false;
                 if mode == "final" {
                     if !self.session.finishing {
                         self.session.tab = Tab::Brief;
