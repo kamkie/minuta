@@ -2,6 +2,9 @@ use super::view::{column, heading, row};
 use super::*;
 
 pub(super) fn name(p: Page) -> &'static str {
+    if p == Page::Speaker {
+        return tr("Transcript actions", "Akcje wypowiedzi");
+    }
     if p == Page::Merge {
         return tr("Merge topics", "Połącz tematy");
     }
@@ -15,7 +18,7 @@ pub(super) fn name(p: Page) -> &'static str {
         Page::Keys => "Accounts",
         Page::Language => "Languages and vocabulary",
         Page::History => "Hint history",
-        Page::Speaker => "Who said this?",
+
         Page::Locale => "Interface language",
         Page::Update => "Updates",
         Page::Tools => "Test Teams",

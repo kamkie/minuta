@@ -220,6 +220,10 @@ Click a remote speaker in the transcript to correct the name or select **Others*
 
 The saved meeting opens on **Note** for a quick overview. **Details** contains supporting evidence, personal notes, selected questions and answers, and usage costs. **Topics** opens the board with filters for status, actions and spoken questions. With no final summary the app opens the board if available, then falls back to personal notes. Use **Questions** for private exchanges, **Transcript** for the timeline, **Hint history** for earlier suggestions and **Quality** for diagnostics.
 
+Open **My notes** to edit your own text after a meeting. Minuta saves your changes locally as you type. **Save** writes pending edits immediately and **Revert** restores the last saved text. The full Markdown export includes your notes. If you also edited that section outside Minuta, check the export separately. **Regenerate notes** in Quality updates the AI summary when you choose.
+
+In **Transcript**, drag the scrollbar to move through a saved meeting or jump to a timestamp from Topics. Select the underlined speaker, then **Reinterpret this turn from audio** to preview a correction for that turn.
+
 Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
 - For OpenAI recordings, **Repair transcript before generating notes** is on by default. It reprocesses flagged clips from the latest segment, with up to two seconds of surrounding audio, the previous turn, and vocabulary. This incurs additional transcription charges. Automatic repair skips Whisper and Gemini recordings.

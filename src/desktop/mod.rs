@@ -600,7 +600,21 @@ impl Desktop {
         ] {
             cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
         }
-        for name in ["manual", "goal_suggestion", "question"] {
+        cx.subscribe(
+            &v.areas["manual"],
+            |v, _, event: &gpui_kit::component::input::InputEvent, cx| {
+                if matches!(event, gpui_kit::component::input::InputEvent::Change)
+                    && !v.recording
+                    && v.session.tab == Tab::Personal
+                    && v.session.saved_manual.is_some()
+                {
+                    v.session.manual_due = Some(Instant::now() + Duration::from_millis(650));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        for name in ["manual", "goal_suggestion", "question", "edit"] {
             cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
         }
         v.refresh(window, cx);
@@ -716,6 +730,13 @@ impl Desktop {
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.recording || self.working() {
             self.ui.blocked_close = true;
+            cx.notify();
+            return false;
+        }
+        if let Err(e) = self.save_personal(cx) {
+            self.session.tab = Tab::Personal;
+            self.ui.zoom = false;
+            self.message = e;
             cx.notify();
             return false;
         }

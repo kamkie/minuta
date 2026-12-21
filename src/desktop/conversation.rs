@@ -94,6 +94,22 @@ pub(super) fn goal_dismissed(memory: &Value, goal: &str) -> bool {
 
 // The model identifies the question and its component turns. Resolve its references
 // against the same snapshot used for the containing board update.
+fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool {
+    let Some(end) = turn["index"].as_u64() else {
+        return false;
+    };
+    let Some(intent) = change["intent"].as_str().filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    matches!(change["state"].as_str(), Some("negative" | "answered"))
+        && item.questions.iter().any(|q| {
+            q.intent == intent
+                && q.sources
+                    .iter()
+                    .any(|s| s["index"].as_u64().is_some_and(|i| i < end))
+        })
+}
+
 fn update_question(
     item: &mut Topic,
     change: &Value,
@@ -212,6 +228,19 @@ fn update_question(
     };
     if !intent.is_empty() {
         q.intent = intent;
+    }
+    // A later answer may repeat the question in the same turn. Keep its original sources.
+    let readback = answers_earlier_question(item, change, proof);
+    if status == Open
+        && q.answer
+            .as_ref()
+            .is_some_and(|a| a["turn_id"] == proof["turn_id"])
+    {
+        return false;
+    }
+    if readback {
+        q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
+        sources.retain(|s| s["turn_id"] != proof["turn_id"]);
     }
     for s in sources {
         if !q.sources.iter().any(|t| t["turn_id"] == s["turn_id"]) {
@@ -461,6 +490,21 @@ pub(super) fn merge(
                 fields,
             }
         });
+        let readback = answers_earlier_question(&item, change, turn);
+        if readback
+            && item.questions.iter().any(|q| {
+                change["intent"] == q.intent
+                    && (hint_key(&q.text) == hint_key(&quote)
+                        || q.sources.iter().any(|s| {
+                            s["turn_id"] != turn["turn_id"]
+                                && s["quote"]
+                                    .as_str()
+                                    .is_some_and(|earlier| hint_key(earlier) == hint_key(&quote))
+                        }))
+            })
+        {
+            continue;
+        }
         if let Some(t) = change["asked"]
             .as_u64()
             .map(|n| n as usize)
@@ -469,7 +513,7 @@ pub(super) fn merge(
                     && n <= turn["index"].as_u64().unwrap_or_default() as usize
             })
             .and_then(|n| turns.get(n))
-            .filter(|t| t["muted"] != true)
+            .filter(|t| t["muted"] != true && !(readback && t["turn_id"] == turn["turn_id"]))
         {
             let q = evidence(t, t["text"].as_str().unwrap_or_default());
             item.fields.entry("question").or_insert(q.clone());
@@ -477,6 +521,7 @@ pub(super) fn merge(
         }
         if resolved
             && status != "deferred"
+            && !readback
             && item.fields.get("asked").is_some_and(|q| {
                 let same = if q["turn_id"].is_u64() {
                     q["turn_id"] == turn["turn_id"]
@@ -1331,6 +1376,53 @@ mod tests {
         assert_eq!(state.topics.len(), 1);
         assert!(open(&state.topics[0]));
     }
+    #[test]
+    fn readback_with_a_negative_answer_closes_an_earlier_question() {
+        let turns = [
+            json!({"turn_id":34,"index":0,"speaker":"Ja","text":"Can we mute it?"}),
+            json!({"turn_id":126,"index":1,"speaker":"Ja","text":"Can we mute it? We decided against it."}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
+        let before = board.topics.clone();
+        let id = &before[0].fields["id"];
+        let mut changes = json!([
+            {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":"Can we mute it?","text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
+            {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
+        ]);
+        for _ in 0..2 {
+            let mut current = board.clone();
+            merge(
+                &mut current,
+                &before,
+                &turns,
+                1..2,
+                &json!({"phase":"discussion","changes":changes}),
+                Some(""),
+            )
+            .unwrap();
+            let q = &current.topics[0].questions[0];
+            assert_eq!(q.state, AnswerState::Negative);
+            assert_eq!(q.sources.len(), 1);
+            assert_eq!(q.sources[0]["turn_id"], 34);
+            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
+            changes.as_array_mut().unwrap().reverse();
+        }
+    }
+    #[test]
+    fn repeated_question_is_not_an_answer_quote() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Can we mute it?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"Can we mute it?"}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":1,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
+        let before = board.topics.clone();
+        merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[{"id":before[0].fields["id"],"kind":"question","intent":"mute","turn_id":2,"quote":"Can we mute it?","asked":1,"state":"answered","known":"Yes","gaps":[]}]}),Some("")).unwrap();
+        assert!(board.topics[0].questions[0].pending());
+        assert!(open(&board.topics[0]));
+    }
+
     #[test]
     fn question_cannot_answer_itself() {
         let mut question = change("Database");

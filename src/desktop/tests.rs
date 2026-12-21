@@ -780,6 +780,106 @@ fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn notes_conflict_preserves_draft_and_allows_navigation_and_discard(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let dir = v.backend.root.join(ID);
+            v.click(A::Tab(super::Tab::Personal), w, cx);
+            v.set("manual", "Local changes", w, cx);
+            let mut disk = crate::store::read(&dir).unwrap();
+            disk.manual = "Other window".into();
+            crate::store::save(&dir, &disk).unwrap();
+            v.click(A::Tab(super::Tab::Full), w, cx);
+            assert_eq!(v.session.tab, super::Tab::Full);
+            assert!(!v.can_close(cx));
+            assert_eq!(v.session.tab, super::Tab::Personal);
+            assert!(v.session.manual_save_failed);
+            assert_eq!(v.get("manual", cx), "Local changes");
+            v.click(A::RevertPersonal, w, cx);
+            assert_eq!(v.get("manual", cx), "Other window");
+            assert!(v.can_close(cx));
+            assert_eq!(crate::store::read(&dir).unwrap().manual, "Other window");
+        })
+    });
+}
+#[gpui_kit::test]
+fn post_meeting_personal_notes_autosave_and_flush_on_navigation(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(840.)));
+    f.run(cx, |entity, w, cx| {
+        w.click("Tab(Personal)", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).session.tab == super::Tab::Personal);
+        assert_eq!(w.find_all("saved-manual").len(), 1);
+    });
+    cx.simulate_input(f.handle, "Follow up. ");
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let dir = v.backend.root.join(ID);
+            let note = v.get("manual", cx);
+            assert!(note.contains("Follow up."), "{note}");
+            assert!(v.session.manual_due.is_some());
+            v.session.manual_due = Some(std::time::Instant::now());
+            v.tick(w, cx);
+            assert_eq!(crate::store::read(&dir).unwrap().manual, note);
+            assert!(
+                std::fs::read_to_string(dir.join("Minuta.md"))
+                    .unwrap()
+                    .contains("Follow up.")
+            );
+            v.set("manual", "Review tomorrow\nŁódź", w, cx);
+            v.click(A::Tab(super::Tab::Full), w, cx);
+            assert_eq!(
+                crate::store::read(&dir).unwrap().manual,
+                "Review tomorrow\nŁódź"
+            );
+            v.click(A::Open(ID.into()), w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, _, cx| {
+        let v = entity.read(cx);
+        assert_eq!(v.get("manual", cx), "Review tomorrow\nŁódź");
+        assert_eq!(
+            v.session.saved_manual.as_deref(),
+            Some("Review tomorrow\nŁódź")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn archived_transcript_scrollbar_moves_and_exposes_audio_retry(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let lines = (0..150)
+                .map(|i| format!("[{:02}:{:02}] Ada · Example {i}", i / 60, i % 60))
+                .collect::<Vec<_>>()
+                .join("\n");
+            v.captions(lines, cx);
+            v.saved_transcript();
+            v.click(A::Tab(super::Tab::Full), w, cx);
+        });
+        w.render_frame(cx);
+        let list = entity.read(cx).list.clone();
+        let max = list.max_offset_for_scrollbar();
+        assert!(max.y > px(1000.));
+        list.scrollbar_drag_started();
+        list.set_offset_from_scrollbar(gpui_kit::point(px(0.), -max.y));
+        list.scrollbar_drag_ended();
+        w.render_frame(cx);
+        assert!(list.scroll_px_offset_for_scrollbar().y.abs() > px(500.));
+        list.scroll_to_reveal_item(12);
+        w.render_frame(cx);
+        w.click(("speaker", 12usize), cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).editing, Some(12));
+        assert_eq!(w.find_all("RetryAudio").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn saved_tabs_defer_inspection_and_reset_review(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     // Exercise every tab directly, including those in the overflow menu on small windows.

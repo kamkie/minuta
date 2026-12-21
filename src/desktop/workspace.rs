@@ -22,6 +22,7 @@ pub(super) enum Tab {
     #[default]
     Brief,
     Details,
+    Personal,
     Topics,
     Full,
     Questions,
@@ -47,6 +48,11 @@ pub(super) struct MeetingSession {
     pub voice_scanned: Option<u64>,
     pub voice_seen: std::collections::BTreeSet<u64>,
     pub tab: Tab,
+    pub saved_manual: Option<String>,
+    pub transcript_width: std::rc::Rc<std::cell::Cell<Pixels>>,
+    pub manual_due: Option<Instant>,
+    pub manual_export_changed: bool,
+    pub manual_save_failed: bool,
     pub inspect_pending: bool,
     pub rename: bool,
     pub suggested: String,
@@ -491,6 +497,9 @@ impl Desktop {
                 w.focus(&self.focus, cx);
                 self.session.tab = arg;
                 match arg {
+                    Tab::Personal => {
+                        self.areas["manual"].update(cx, |field, cx| field.focus(w, cx))
+                    }
                     Tab::Questions => self.ui.answer_scroll.scroll_to_bottom(),
                     Tab::History => {
                         self.fields["hint_filter"].update(cx, |field, cx| field.focus(w, cx))
