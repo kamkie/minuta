@@ -2252,13 +2252,13 @@ impl Desktop {
             self.message = e;
             return;
         }
-        self.session.review_follow_ups = queued;
-        if reviewed || !changed_drafts.is_empty() {
+        if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
             self.meeting_event(
                 json!({"kind":"follow_up_queue","request_id":sent.tag.request_id,
                 "changed_history":changed_drafts,"reviewed":reviewed,"queued":queued}),
             );
         }
+        self.session.review_follow_ups = queued;
         let changes = self
             .topics
             .topics
@@ -2497,7 +2497,15 @@ mod tests {
                 assert_eq!(history[0]["at"],12000);
                 assert!(history[0]["previous"].is_null());
                 assert_eq!(history[0]["source"]["turn_id"],3);
-                v.topics.memory["history"][0]["state"]=json!("pending");
+                v.topics.memory["history"][0]["state"]=json!("unaddressed");
+                v.hints[0].hidden=true;
+                let revision=send(v);
+                v.complete_memory(revision,json!({"phase":"discussion","changes":[],
+                    "hints":[{"topic":"item-1","intent":"ship-date","kind":"revisit","text":"Can we confirm the day before we finish?"}]
+                }).to_string(),Some(Default::default()),cx);
+                assert_eq!(v.topics.memory["history"][1]["question_intent"],"rollout");
+                v.topics.memory["history"][1]["state"]=json!("unaddressed");
+                assert_eq!(super::opportunities::pending(&v.topics).count(),1);
                 v.topics.topics[0].questions[0].state=store::AnswerState::Answered;
                 assert_eq!(super::opportunities::pending(&v.topics).count(),0);
             })

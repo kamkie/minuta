@@ -87,34 +87,29 @@ pub(super) fn record(
     }
     let rows = state.memory["history"].as_array_mut().unwrap();
     let prior = previous.or_else(|| rows.iter().rposition(|v| waiting(v) && matches_row(v, h)));
-    if let Some(i) = prior
-        && let Some(old) = rows.get_mut(i)
-    {
-        if stage(old) == Some(Stage::Pending) && old["intent"] == h.intent {
-            let source = old["source"].take();
-            let question = old["question_intent"].take();
-            *old = snapshot(h);
-            if question.is_string() {
-                old["question_intent"] = question;
-            }
-            if status == Stage::Live {
-                old["at"] = json!(ms);
-            }
-            old["state"] = json!(status);
-            old["qa"] = json!(h.qa);
-            old["source"] = source;
-            h.record = Some(i);
-            return;
-        }
-        old["state"] = json!(Stage::Revised);
-    }
     let mut row = snapshot(h);
     if status == Stage::Live {
         row["at"] = json!(ms);
     }
     row["state"] = json!(status);
-    row["previous"] = json!(prior);
     row["qa"] = json!(h.qa);
+    if let Some(i) = prior
+        && let Some(old) = rows.get_mut(i)
+    {
+        if old["id"] == h.topic && old["intent"] == h.intent {
+            if old["question_intent"].is_string() {
+                row["question_intent"] = old["question_intent"].clone();
+            }
+            if stage(old) == Some(Stage::Pending) {
+                row["source"] = old["source"].take();
+                *old = row;
+                h.record = Some(i);
+                return;
+            }
+        }
+        old["state"] = json!(Stage::Revised);
+    }
+    row["previous"] = json!(prior);
     h.record = Some(rows.len());
     rows.push(row);
 }
