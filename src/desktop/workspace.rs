@@ -42,6 +42,7 @@ pub(super) struct MeetingSession {
     pub reinterpret: Option<reinterpret::RetryTurn>,
     pub recheck: Option<u64>,
     pub recheck_request: Option<u64>,
+    pub recheck_retried: bool,
     pub merge_pair: (String, String),
     pub voice_scanned: Option<u64>,
     pub voice_seen: std::collections::BTreeSet<u64>,

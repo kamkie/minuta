@@ -1018,7 +1018,7 @@ impl Desktop {
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
             self.session.recheck_request = replay.map(|_| tag.request_id);
-            self.session.recheck = None;
+            if replay.is_none() {self.session.recheck=None;} else {self.session.retry_analysis_at=None;}
             if let Some(i) = replay {
                 let row = &self.turns[i];
                 guidance["corrected_turn"] = json!(row.turn_id);
@@ -1822,6 +1822,7 @@ impl Desktop {
             if mode == "memory" {
                 self.session.socket.invalidate();
                 self.session.goal_requested = false;
+                self.finish_recheck(&sent,true);
             }
             if let Some(mut run) = run {
                 run.discard(&mut self.hints);
@@ -1845,6 +1846,11 @@ impl Desktop {
                 if let Some(run) = &run {
                     run.discard(&mut self.hints);
                     self.log_hint(run, "failed");
+                }
+                if self.session.recheck_request==Some(sent.tag.request_id) && mode=="memory" {
+                    let transient=matches!(error,crate::notes::Failure::Transient(_));
+                    if !self.finish_recheck(&sent,transient){self.message=error.message();}
+                    return;
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
@@ -1937,6 +1943,23 @@ impl Desktop {
             }
         }
     }
+    // Retry a corrected turn once, including in an archived meeting without a live timer.
+    fn finish_recheck(&mut self,sent:&Sent,retry:bool)->bool{
+        if self.session.recheck_request!=Some(sent.tag.request_id){return false}
+        self.session.recheck_request=None;
+        self.session.socket.invalidate();
+        if self.session.recheck.is_some_and(|id|sent.rows.get(sent.first).is_none_or(|r|r.turn_id!=id)){
+            return false;
+        }
+        if retry && !self.session.recheck_retried && self.session.recheck.is_some() && !self.session.finishing && !self.session.stopping {
+            self.session.recheck_retried=true;
+            self.session.queued.insert("memory",None);
+            return true;
+        }
+        self.session.recheck=None;
+        self.session.recheck_retried=false;
+        false
+    }
     fn retry_analysis(&mut self, run: Option<&hints::HintRun>, cx: &App) -> bool {
         self.session.socket.invalidate();
         self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
@@ -2006,7 +2029,9 @@ impl Desktop {
                 if let Some(run) = &run {
                     self.log_hint(run, "invalid");
                 }
-                if !self.retry_analysis(run.as_ref(), cx) {
+                if self.session.recheck_request==Some(sent.tag.request_id) {
+                    if !self.finish_recheck(&sent,true){ self.message=e; }
+                } else if !self.retry_analysis(run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
                 }
@@ -2041,7 +2066,7 @@ impl Desktop {
         }
         let rechecking = self.session.recheck_request == Some(sent.tag.request_id);
         if !rechecking {
-            topics.memory["cursor"] = json!(sent.cursor);
+            topics.memory["cursor"] = json!(&sent.cursor);
         } else {
             for key in ["focus", "role", "purpose"] {
                 topics.memory[key] = self.topics.memory[key].clone();
@@ -2087,7 +2112,7 @@ impl Desktop {
                 run.skipped(&items, "save_failed");
                 self.log_hint(&run, "failed");
             }
-            self.session.failed.push(mode);
+            if rechecking {self.finish_recheck(&sent,false);}else{self.session.failed.push(mode);}
             self.message = e;
             return;
         }
@@ -2131,8 +2156,8 @@ impl Desktop {
             self.message = e;
         }
         if rechecking {
-            self.session.socket.invalidate();
-            self.session.memory_due = self.ms();
+            self.finish_recheck(&sent,false);
+            self.session.memory_due=self.ms();
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();
@@ -3076,10 +3101,22 @@ mod tests {
             v.update_captions("[00:02] Ja · Clarified".into(), vec![row],cx);
             assert_eq!(v.topics.topics[0].related.len(),1);
             assert_eq!(v.topics.memory["spoken_notes"].as_array().unwrap().len(),1);
-            v.session.recheck_request=Some(7);
-            let sent=super::Sent{mode:"memory",tag:super::RequestTag{meeting_generation:v.generation,request_id:7,snapshot_revision:v.session.revision},
+            v.session.recheck=Some(1);
+            let make_sent=|v:&super::Desktop,id|super::Sent{mode:"memory",tag:super::RequestTag{meeting_generation:v.generation,request_id:id,snapshot_revision:v.session.revision},
                 snapshot:v.transcript.clone(),rows:v.turns.clone(),before:v.topics.topics.clone(),goal:String::new(),active:vec![],first:0,cursor:vec![12],more:false};
-            v.complete_memory(sent,json!({"phase":"discussion","changes":[],"merge_topics":[{"from":"a","to":"b"}]}).to_string(),None,cx);
+            v.session.recheck_request=Some(6);
+            v.complete_memory(make_sent(v,6),"broken".into(),None,cx);
+            assert!(v.take_queued("memory").is_some());
+            assert_eq!(v.session.recheck,Some(1));
+            v.session.recheck_request=Some(7);
+            v.complete_memory(make_sent(v,7),json!({"phase":"discussion","changes":[],"merge_topics":[{"from":"a","to":"b"}]}).to_string(),None,cx);
+            assert_eq!(v.session.recheck,None);
+            v.session.recheck=Some(1);
+            v.session.recheck_request=Some(8);
+            assert!(v.finish_recheck(&make_sent(v,8),true));
+            v.session.recheck_request=Some(9);
+            assert!(!v.finish_recheck(&make_sent(v,9),true));
+            assert_eq!(v.session.recheck,None);
             assert_eq!(v.topics.memory["merge_offer"],json!(["a","b"]));
             assert_eq!(v.topics.memory["phase"],"waiting");
             assert_eq!(v.topics.memory["cursor"],json!([44,55]));
