@@ -166,6 +166,20 @@ fn update_question(
                     .any(|s| q.sources.iter().any(|t| s["turn_id"] == t["turn_id"]))
         })
     });
+    // A topic-level answer has an unambiguous target only with one pending question.
+    let existing = existing.or_else(|| {
+        if status == Open || !sources.is_empty() || !intent.is_empty() || !change["asked"].is_null()
+        {
+            return None;
+        }
+        let mut pending = item
+            .questions
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.pending());
+        let (index, _) = pending.next()?;
+        pending.next().is_none().then_some(index)
+    });
     if existing.is_none() && sources.is_empty() {
         // Older topic-only changes still have no question identity.
         return true;
@@ -811,6 +825,43 @@ mod tests {
             assert!(!open(&board.topics[0]));
             assert_eq!(board.topics[0].fields["evidence"]["turn_id"], 6);
             assert_eq!(board.topics[0].related.len(), 1);
+        }
+    }
+
+    #[test]
+    fn topic_level_answer_resolves_one_pending_question_but_never_guesses_between_two() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Who signs?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"When?"}),
+            json!({"turn_id":3,"index":2,"speaker":"Ada","text":"Leo signs."}),
+        ];
+        for count in [1, 2] {
+            let mut board = MeetingTopics::default();
+            let questions=turns[..count].iter().map(|t|json!({"title":"Review","turn_id":t["turn_id"],"quote":t["text"],"text":t["text"],"kind":"question"})).collect::<Vec<_>>();
+            merge(
+                &mut board,
+                &[],
+                &turns,
+                0..2,
+                &json!({"phase":"discussion","changes":questions}),
+                Some(""),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                2..3,
+                &json!({"phase":"discussion","changes":[{
+                    "id":"item-1","turn_id":3,"quote":"Leo signs.","state":"answered","known":"Leo"
+                }]}),
+                Some(""),
+            )
+            .unwrap();
+            let item = &board.topics[0];
+            assert_eq!(open(item), count == 2);
+            assert!(item.questions.iter().all(|q| q.pending() == (count == 2)));
         }
     }
 
