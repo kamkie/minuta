@@ -96,7 +96,13 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
                         .find(|v| v["turn_id"] == old.turn_id && v["quote"] == old.quote)
                 })
         {
-            previous["previous_text"] = json!(old.text);
+            if !previous["revisions"].is_array() {
+                previous["revisions"] = json!([]);
+            }
+            previous["revisions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(old.text));
         }
         let tracked = topic.fields.contains_key("question")
             || topic.fields.contains_key("asked")

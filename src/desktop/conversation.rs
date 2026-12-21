@@ -484,7 +484,11 @@ pub(super) fn merge(
             {
                 rows.push(prior.clone());
             }
-            if !rows.contains(&proof) {
+            if !rows.iter().any(|r| {
+                r["turn_id"] == proof["turn_id"]
+                    && r["quote"] == proof["quote"]
+                    && r["index"] == proof["index"]
+            }) {
                 rows.push(proof.clone());
             }
         }
@@ -935,7 +939,10 @@ mod tests {
         assert_eq!(item.related[0].text, "Prefer Shift");
         assert_eq!(item.related[1].text, "Other proposal");
         assert!(!item.fields.contains_key("summary"));
-        assert_eq!(item.fields["timeline"][0]["previous_text"], "Shift or Ctrl");
+        assert_eq!(
+            item.fields["timeline"][0]["revisions"],
+            json!(["Shift or Ctrl"])
+        );
     }
 
     #[test]

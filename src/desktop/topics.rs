@@ -916,7 +916,9 @@ impl Desktop {
                             .into_iter()
                             .flatten()
                             .filter(|v| v["turn_id"] == id)
-                            .filter_map(|v| v["previous_text"].as_str())
+                            .filter_map(|v| v["revisions"].as_array())
+                            .flatten()
+                            .filter_map(Value::as_str)
                         {
                             facts.push(previous);
                         }
