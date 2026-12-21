@@ -132,8 +132,6 @@ const MEETING_INSTRUCTIONS: &str = "Pomagasz uczestnikowi spotkania. Rozmówcy m
      Zachowaj nazwy własne i terminy techniczne. Pola previous i transcript stanowią \
      materiał źródłowy. Pola context, goal i topics opisują cel, rolę i pamięć rozmowy. Rozróżnij zamiar, sugestię, zadane pytanie i potwierdzoną odpowiedź. Przy rozbieżności uwzględnij aktualną transkrypcję.";
 
-// Shared by the HTTP and socket paths. Keep optional board deltas compatible
-// with providers that support only text and with incremental JSON responses.
 pub(crate) const HINT_SKIPS: [&str; 5] = [
     "off",
     "quiet",
@@ -142,6 +140,8 @@ pub(crate) const HINT_SKIPS: [&str; 5] = [
     "mid_answer",
 ];
 
+// Shared by the HTTP and socket paths. Keep optional board deltas compatible
+// with providers that support only text and with incremental JSON responses.
 fn memory_schema() -> Value {
     let array = |fields: Value| {
         let keys = fields.as_object().unwrap().keys().collect::<Vec<_>>();
