@@ -37,6 +37,9 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .collect()
 }
 fn same(x: &Hint, y: &Hint) -> bool {
+    if x.topic.is_empty() && y.topic.is_empty() && hint_key(&x.subject) != hint_key(&y.subject) {
+        return false;
+    }
     wording(&x.text) == wording(&y.text)
         || x.topic == y.topic && !x.intent.is_empty() && hint_key(&x.intent) == hint_key(&y.intent)
 }
@@ -81,8 +84,10 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     }
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
-    items.push(json!({"text":h.text, "intent":h.intent, "topic":h.topic,
-        "turn_id":turn_id,"quote":quote,"exact":true}));
+    items.push(
+        json!({"text":h.text, "intent":h.intent, "topic":h.topic,"subject":h.subject,
+        "turn_id":turn_id,"quote":quote,"exact":true}),
+    );
     items.drain(..items.len().saturating_sub(12));
 }
 
@@ -92,6 +97,9 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
         .into_iter()
         .flatten()
         .any(|item| {
+            if !super::opportunities::same_subject(h, &item["subject"]) {
+                return false;
+            }
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
@@ -218,6 +226,9 @@ impl HintRun {
                 continue;
             }
             if let Some((index, old)) = target {
+                if h.subject.is_empty() {
+                    h.subject.clone_from(&old.subject);
+                }
                 if !old.topic.is_empty() && !h.topic.is_empty() && old.topic != h.topic {
                     continue;
                 }
@@ -274,6 +285,7 @@ impl HintRun {
                 && recent.iter().rev().take(12).any(|p| {
                     !super::opportunities::waiting(p)
                         && p["id"] == h.topic
+                        && super::opportunities::same_subject(&h, &p["subject"])
                         && p["intent"]
                             .as_str()
                             .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
@@ -283,6 +295,7 @@ impl HintRun {
             }
             if recent.iter().any(|p| {
                 !super::opportunities::waiting(p)
+                    && super::opportunities::same_subject(&h, &p["subject"])
                     && p["text"].as_str().is_some_and(|s| {
                         wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
                     })

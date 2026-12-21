@@ -211,7 +211,11 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
     })
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
-    json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()})
+    let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if !h.subject.is_empty() {
+        row["subject"] = json!(h.subject);
+    }
+    row
 }
 
 fn turn_hash(line: &str, words: &str) -> i32 {

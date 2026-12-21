@@ -41,8 +41,14 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
     }
 }
 
+pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
+    !h.topic.is_empty() || hint_key(subject.as_str().unwrap_or_default()) == hint_key(&h.subject)
+}
+
 fn matches_row(v: &Value, h: &Hint) -> bool {
-    v["id"] == h.topic && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
+    v["id"] == h.topic
+        && same_subject(h, &v["subject"])
+        && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
 }
 
 pub(super) fn record(
@@ -83,9 +89,6 @@ pub(super) fn record(
         row["at"] = json!(ms);
     }
     row["state"] = json!(status);
-    if !h.subject.is_empty() {
-        row["subject"] = json!(h.subject);
-    }
     row["previous"] = json!(prior);
     row["qa"] = json!(h.qa);
     h.record = Some(rows.len());
@@ -176,6 +179,33 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{Stage, conversation, hints, history, json, pending, store};
+    #[test]
+    fn standalone_subjects_keep_separate_owners() {
+        let mut state = store::MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = hints::HintRun {
+            invited: true,
+            ..Default::default()
+        };
+        let budget =
+            r#"{"kind":"ask","subject":"Budget","intent":"owner","text":"Who owns the budget?"}"#;
+        let release =
+            r#"{"kind":"ask","subject":"Release","intent":"owner","text":"Who owns the release?"}"#;
+        run.publish(budget, &mut state, &mut live, 1);
+        run.prior = vec![(live[0].hint_id, live[0].clone())];
+        run.publish(release, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 2);
+        assert!(state.topics.is_empty());
+        let mut state = store::MeetingTopics::default();
+        live.clear();
+        run.prior.clear();
+        run.publish(budget, &mut state, &mut live, 1);
+        live[0].hidden = true;
+        super::change(&mut state, &live[0], Stage::Unaddressed);
+        run.publish(release, &mut state, &mut live, 2);
+        assert_eq!(pending(&state).count(), 1);
+        assert!(history(&state)[1]["previous"].is_null());
+    }
     #[test]
     fn pending_to_live_to_late_answer_with_retracted_evidence() {
         let mut state = store::MeetingTopics::default();
