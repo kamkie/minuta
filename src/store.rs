@@ -337,8 +337,15 @@ fn manual_section(value: &str, lang: Language) -> String {
 
 // Patch just the user-owned block. Leave unrelated edits and the export language intact.
 fn patch_manual(mut md: String, m: &Meeting, old: &str, new: &str) -> Option<String> {
-    let lang = export_language(&md).unwrap_or_else(i18n::current);
     let eol = if md.contains("\r\n") { "\r\n" } else { "\n" };
+    let marked = export_language(&md);
+    let (lang, header) = [Language::English, Language::Polish]
+        .into_iter()
+        .filter(|lang| marked.is_none_or(|known| known == *lang))
+        .find_map(|lang| {
+            let header = export_header(m, lang).ok()?.replace('\n', eol);
+            md.starts_with(&header).then_some((lang, header))
+        })?;
     let block = |s: &str| {
         manual_section(s, lang)
             .replace("\r\n", "\n")
@@ -350,7 +357,6 @@ fn patch_manual(mut md: String, m: &Meeting, old: &str, new: &str) -> Option<Str
         return Some(md);
     }
     let sep = format!("{eol}{eol}");
-    let header = export_header(m, lang).ok()?.replace('\n', eol);
     let mut rest = md.strip_prefix(&header)?;
     let cost_title = lang.text("## Estimated API cost", "## Szacowany koszt API");
     if rest.starts_with(cost_title) {
@@ -1073,6 +1079,14 @@ mod tests {
         let header = "# Session\r\n\r\n01.01.2026 00:00 · 1 min 0 s\r\n\r\n## Szacowany koszt API\r\n\r\n- 0.02 USD\r\n\r\n";
         let original = format!("{header}## TL;DR\r\n\r\nEdited outside Minuta.\r\n");
         let patch = |text, old: &str, new: &str| patch_manual(text, &meeting, old, new);
+        for lang in [Language::Polish, Language::English] {
+            let bare = export_header(&meeting, lang).unwrap();
+            assert!(export_language(&bare).is_none());
+            assert_eq!(
+                patch(bare.clone(), "", "Draft").unwrap(),
+                bare + &manual_section("Draft", lang)
+            );
+        }
         assert!(
             patch(
                 original.replace("# Session", "# Session\r\n\r\nExternal paragraph"),
