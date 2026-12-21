@@ -1546,6 +1546,30 @@ fn goal_focus_reference_folder_and_shared_progress(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn broken_voice_history_preserves_original_and_still_delivers_note(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let path = v.backend.root.join(ID).join("voice-input.json");
+            std::fs::write(&path, "[").unwrap();
+            v.recording = true;
+            v.dispatch_voice(
+                42,
+                super::talk::Destination::Note,
+                "Keep me".into(),
+                v.fresh_voice_question(cx),
+                w,
+                cx,
+            )
+            .unwrap();
+            assert!(v.get("manual", cx).ends_with("Keep me"));
+            assert!(!v.message.is_empty());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[");
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn private_voice_and_notifications_keep_controls_in_place(cx: &mut TestAppContext) {
     use super::talk::{Destination, read};
     let f = Fixture::new(cx, true);

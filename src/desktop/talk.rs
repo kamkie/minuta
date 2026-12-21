@@ -108,6 +108,40 @@ impl Desktop {
         }
         self.request_with("ask", Some(draft), false, w, cx)
     }
+    pub(super) fn dispatch_voice(
+        &mut self,
+        ms: u64,
+        destination: Destination,
+        text: String,
+        target: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let saved = self.remember_voice(ms, destination, &text, &target);
+        match destination {
+            Destination::Question => self.spoken_question(text, target, w, cx),
+            Destination::Note => self.execute_voice(
+                Intent {
+                    action: VoiceAction::Note,
+                    text,
+                },
+                w,
+                cx,
+            ),
+            Destination::Command => self.interpret_turn(text, target, w, cx),
+        }?;
+        if let Err(error) = saved {
+            self.message = format!(
+                "{} {error}",
+                tr(
+                    "Voice history could not be saved.",
+                    "Nie udało się zapisać historii głosowej."
+                )
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn remember_voice(
         &mut self,
         ms: u64,
@@ -312,12 +346,7 @@ impl Desktop {
                         return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
                     }
                     if text.trim().is_empty(){return Err(tr("Nothing heard. Hold and try again.","Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.").into())}
-                    v.remember_voice(ms,destination,&text,&target)?;
-                    match destination {
-                        Destination::Question=>v.spoken_question(text,target,w,cx),
-                        Destination::Note=>v.execute_voice(Intent{action:VoiceAction::Note,text},w,cx),
-                        Destination::Command=>v.interpret_turn(text,target,w,cx),
-                    }
+                    v.dispatch_voice(ms,destination,text,target,w,cx)
                 });
                 if let Err(e) = result { v.message=e; }
             },
