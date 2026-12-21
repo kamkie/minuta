@@ -2475,7 +2475,10 @@ mod tests {
                 assert_eq!(history[0]["state"],"addressed");
                 assert_eq!(history[1]["state"],"pending");
                 assert_eq!(history[1]["text"],"Why did it time out?");
-                v.meter=json!({"ms":9000,"preview":""});
+                let ready_at = v.session.latest_change_ms + v.prefs.pace(900);
+                v.meter = json!({"ms":ready_at - 1,"preview":""});
+                assert!(!v.follow_up_ready());
+                v.meter["ms"] = json!(ready_at);
                 assert!(v.follow_up_ready());
             })
         });
