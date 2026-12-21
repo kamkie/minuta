@@ -88,7 +88,7 @@ fn validate_jpeg(data: &str) -> Result<(), String> {
 
 const TOPIC_MARKER: &str = "\n<!--minuta-topic:";
 pub fn visible_answer(stream: &str) -> &str {
-    if let Some((text, _)) = stream.rsplit_once(TOPIC_MARKER) {
+    if let Some((text, _)) = stream.split_once(TOPIC_MARKER) {
         return text.trim_end();
     }
     if let Some((body, last)) = stream.rsplit_once('\n')
@@ -100,12 +100,11 @@ pub fn visible_answer(stream: &str) -> &str {
 }
 
 pub fn take_topic(answer: &mut String, topics: &[crate::store::Topic]) -> Option<String> {
-    let (body, tag) = answer.trim_end().rsplit_once(TOPIC_MARKER)?;
-    let id = tag.strip_suffix("-->")?.trim().to_owned();
-    if body.trim().is_empty() || id.contains('\n') {
-        return None;
-    }
-    answer.truncate(body.trim_end().len());
+    let (body, tag) = answer.split_once(TOPIC_MARKER)?;
+    let id = tag.split_once("-->").map(|(id, _)| id.trim().to_owned());
+    let length = body.trim_end().len();
+    answer.truncate(length);
+    let id = id.filter(|id| length > 0 && !id.is_empty() && !id.contains('\n'))?;
     topics
         .iter()
         .any(|t| t.fields.get("id").is_some_and(|v| *v == id))

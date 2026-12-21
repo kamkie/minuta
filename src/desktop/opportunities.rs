@@ -218,7 +218,8 @@ mod tests {
             crate::notes::visible_answer("Maybe.\n<!--minuta-top"),
             "Maybe."
         );
-        let mut answer = "Maybe.\n<!--minuta-topic:missing-->".to_owned();
+        let mut answer =
+            "Maybe.\n<!--minuta-topic:missing-->.\n<!--minuta-topic:second-->".to_owned();
         assert!(crate::notes::take_topic(&mut answer, &[]).is_none());
         assert_eq!(answer, "Maybe.");
     }
