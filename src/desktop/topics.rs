@@ -226,6 +226,11 @@ impl Desktop {
                 ),
                 _ => continue,
             };
+            let label = if key.is_empty() && !h.subject.is_empty() {
+                format!("{} · {label}", h.subject)
+            } else {
+                label
+            };
             let mut line = column()
                 .gap_0p5()
                 .pl_2()

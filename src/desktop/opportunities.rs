@@ -69,16 +69,6 @@ pub(super) fn record(
             .find(|t| conversation::open(t) && hint_key(&t.title) == title)
         {
             h.topic = board::topic_key(t);
-        } else {
-            h.topic = format!("cue-{}", chrono::Utc::now().timestamp_micros());
-            state.topics.push(store::Topic {
-                title: h.subject.clone(),
-                status: store::TopicStatus::Open,
-                related: vec![],
-                detail: String::new(),
-                quote: String::new(),
-                fields: serde_json::Map::from_iter([("id".to_owned(), json!(h.topic))]),
-            });
         }
     }
     let rows = state.memory["history"].as_array_mut().unwrap();
@@ -93,6 +83,9 @@ pub(super) fn record(
         row["at"] = json!(ms);
     }
     row["state"] = json!(status);
+    if !h.subject.is_empty() {
+        row["subject"] = json!(h.subject);
+    }
     row["previous"] = json!(prior);
     row["qa"] = json!(h.qa);
     h.record = Some(rows.len());
