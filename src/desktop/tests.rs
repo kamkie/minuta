@@ -1392,7 +1392,8 @@ fn covered_subject_links_to_the_answer_without_promoting_old_hints(cx: &mut Test
         assert_eq!(w.find_all("outcome-0/TurnEvidence(2)").len(), 1);
         assert!(w.find_all("Promote(1)").is_empty());
         assert!(entity.read(cx).hints[0].hidden);
-        w.click("TopicHistory(0)", cx);
+        assert_eq!(w.find_all("TopicHistory(0)").len(), 1);
+        entity.update(cx, |v, cx| v.click(A::TopicHistory(0), w, cx));
         w.render_frame(cx);
         assert!(w.find_all("Promote(1)").is_empty());
         assert_eq!(w.find_all("topic-0/proof-1/TurnEvidence(2)").len(), 1);
