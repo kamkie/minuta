@@ -614,6 +614,8 @@ impl Desktop {
         if !self.hold_presentation() && !self.session.held_hints.is_empty() {
             let mut topics = self.topics.clone();
             let ms = self.ms();
+            let previous = self.hints.clone();
+            let mut results = Vec::new();
             for (raw, mut run) in std::mem::take(&mut self.session.held_hints) {
                 let outcome =
                     if run.goal == self.get("goal", cx) && self.recording && self.busy.is_none() {
@@ -624,10 +626,19 @@ impl Desktop {
                         run.skipped(&raw, "stale");
                         "stale"
                     };
-                self.log_hint(&run, outcome);
+                results.push((run, outcome));
             }
-            if let Err(e) = self.commit_topics(topics, cx) {
-                self.message = e;
+            let saved = self.commit_topics(topics, cx);
+            if let Err(e) = &saved {
+                self.hints = previous;
+                self.message = e.clone();
+            }
+            for (run, outcome) in results {
+                if saved.is_err() && outcome != "stale" {
+                    self.log_hint_save_failure(run);
+                } else {
+                    self.log_hint(&run, outcome);
+                }
             }
             cx.notify();
         }
@@ -1672,6 +1683,17 @@ impl Desktop {
         self.generation == sent.tag.meeting_generation
             && self.session.active.get(sent.mode) == Some(&sent.tag)
     }
+    fn log_hint_save_failure(&mut self, mut run: hints::HintRun) {
+        run.timing.shown = 0;
+        run.timing.first_visible_ms = None;
+        for d in &mut run.timing.decisions {
+            if d.selected() {
+                d.reason = "save_failed";
+            }
+            d.history = None;
+        }
+        self.log_hint(&run, "failed");
+    }
     fn log_hint(&mut self, run: &hints::HintRun, outcome: &'static str) {
         if run.requested {
             self.session.hint_notice = match outcome {
@@ -1972,16 +1994,8 @@ impl Desktop {
         let previous = std::mem::replace(&mut self.hints, live);
         if let Err(e) = self.commit_topics(topics, cx) {
             self.hints = previous;
-            if let Some((mut run, _)) = outcome {
-                run.timing.shown = 0;
-                run.timing.first_visible_ms = None;
-                for d in &mut run.timing.decisions {
-                    if d.selected() {
-                        d.reason = "save_failed";
-                        d.history = None;
-                    }
-                }
-                self.log_hint(&run, "failed");
+            if let Some((run, _)) = outcome {
+                self.log_hint_save_failure(run);
             } else if let Some((items, mut run)) = held {
                 run.skipped(&items, "save_failed");
                 self.log_hint(&run, "failed");
@@ -2950,6 +2964,45 @@ mod tests {
                 assert_eq!(super::batch(&v.transcript,&v.turns,&v.topics.memory).1,1);
                 assert_eq!(v.topics.topics[0].quote,"Balmatros Towers");
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_held_hint_save_rolls_back_the_card_and_history_link(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.paused = true;
+                v.topic_error = Some("Save failed".into());
+                v.session.held_hints.push((
+                    vec![json!({"kind":"ask","text":"Which team?"})],
+                    super::hints::HintRun {
+                        invited: true,
+                        goal: v.get("goal", cx),
+                        ..Default::default()
+                    },
+                ));
+                v.automate(std::time::Duration::ZERO, w, cx);
+                assert!(v.hints.is_empty());
+                crate::diagnostics::flush();
+                let dir = v.backend.root.join(v.id.as_ref().unwrap());
+                for file in ["app.log", "meeting-events.jsonl"] {
+                    let event = std::fs::read_to_string(dir.join(file))
+                        .unwrap()
+                        .lines()
+                        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+                        .find(|row| row["event"]["kind"] == "hint_lifecycle")
+                        .unwrap()["event"]
+                        .clone();
+                    assert_eq!(event["outcome"], "failed");
+                    assert_eq!(event["shown"], 0);
+                    assert_eq!(event["candidates"][0]["reason"], "save_failed");
+                    assert!(event["candidates"][0]["history"].is_null());
+                }
+            })
         });
     }
 
