@@ -86,6 +86,32 @@ fn validate_jpeg(data: &str) -> Result<(), String> {
     Ok(())
 }
 
+const TOPIC_MARKER: &str = "\n<!--minuta-topic:";
+pub fn visible_answer(stream: &str) -> &str {
+    if let Some((text, _)) = stream.rsplit_once(TOPIC_MARKER) {
+        return text.trim_end();
+    }
+    if let Some((body, last)) = stream.rsplit_once('\n')
+        && TOPIC_MARKER[1..].starts_with(last)
+    {
+        return body;
+    }
+    stream
+}
+
+pub fn take_topic(answer: &mut String, topics: &[crate::store::Topic]) -> Option<String> {
+    let (body, tag) = answer.trim_end().rsplit_once(TOPIC_MARKER)?;
+    let id = tag.strip_suffix("-->")?.trim().to_owned();
+    if body.trim().is_empty() || id.contains('\n') {
+        return None;
+    }
+    answer.truncate(body.trim_end().len());
+    topics
+        .iter()
+        .any(|t| t.fields.get("id").is_some_and(|v| *v == id))
+        .then_some(id)
+}
+
 pub fn take_title(summary: &mut String) -> Option<String> {
     let (first, rest) = summary.trim_start().split_once('\n')?;
     let title = first.trim().strip_prefix("TITLE:")?.trim();
@@ -123,8 +149,8 @@ fn memory_schema() -> Value {
     }})
 }
 
-const HINT_PROTOCOL: &str = r#"Act as Ja's live meeting coach. Answer the latest unresolved question addressed to Ja by another participant, or suggest something Ja can say, ask or clarify now in the current language. Use the goal, open gaps, interim caption and latest speech. Identify the participant Ja could address and how the cue would advance that exchange. Use NOOP when Ja is thinking aloud or narrating a solo test over background media. A promise to check something alone is still a task, even in the first person. While listening to an actual presentation, suggest a useful question for the speaker. Never answer Ja's own question. Ignore incidental playback. Leave observations, experiments and backlog work on the board. Skip note-taking prompts, echoes and guesses. Prefer one useful cue or silence.
-Treat recent_hints, last_qa, pinned, dismissed and resolved hints as context, not speech. Avoid repeats. Honor priority and requested rewording. Return newline-delimited JSON, one record per cue, e.g. {"kind":"ask","topic":"existing open id","text":"Who signs off?","intent":"release-approver","why":"Owner missing","importance":"normal","ttl_s":45}. kind: reply, ask, clarify, revisit, challenge, suggest or remind. Omit topic for new subjects. Use stable distinct intent keys. Lifetime: low 15–30, normal 30–60, high 60–120 seconds. Set update to the guidance.current index only for the same intent.
+const HINT_PROTOCOL: &str = r#"Act as Ja's live meeting coach. Answer the latest unresolved question addressed to Ja by another participant, or suggest something Ja can say, ask or clarify now in the current language. Use the goal, open gaps, interim caption and latest speech. Identify the participant Ja could address and how the cue would advance that exchange. Use NOOP when Ja is thinking aloud or narrating a solo test over background media. A promise to check something alone is still a task, even in the first person. While listening to an actual presentation, suggest a useful question for the speaker. Never answer Ja's own question. Ignore incidental playback. Leave observations, experiments and backlog work on the board. Skip note-taking prompts, echoes and guesses. Prioritize useful cues by urgency. Multiple distinct openings can be live together.
+Treat recent_hints, last_qa, pinned, dismissed and resolved hints as context, not speech. Avoid repeats. Honor priority and requested rewording. Return newline-delimited JSON, one record per cue, e.g. {"kind":"ask","topic":"existing open id","text":"Who signs off?","intent":"release-approver","why":"Owner missing","importance":"normal","ttl_s":45}. kind: reply, ask, clarify, revisit, challenge, suggest or remind. For new subjects give a short subject title in subject. For guidance.opportunities use the existing topic and intent to promote a pending or relevant unaddressed cue. When last_qa helps, refine the matching cue in place using update, preserve its intent and set qa to the supplied question index. Treat private AI answers as hypotheses to verify with participants. Use stable distinct intent keys. Lifetime: low 15–30, normal 30–60, high 60–120 seconds. Set update to the guidance.current index only for the same intent.
 First test whether recent_evidence directly settles every part of an exact current hint. Only then emit {"dismiss":0,"intent":"release-approver","turn_id":123,"quote":"Ada signs off","resolution":"answered","reason":"Ada is the approver"} using its index, exact intent (empty if absent) and exact recent_evidence. Otherwise leave it visible. Return NOOP if silent."#;
 
 const RESOLUTION_RULES: &str = "Use resolution answered, completed, rejected or superseded. Only resolve when new speech directly answers, completes, explicitly rejects or supersedes that exact suggestion. Compare the exact requested action, conditions and outcome with the quoted evidence. Require all parts. A working prerequisite does not prove a test ran. Rejection needs explicit words declining that particular action. When uncertain omit the resolution. Feedback about hints, reading them aloud, generic acknowledgments, unrelated turns, plans and discussion of a neighboring control do not qualify. Keeping the main cost bar says nothing about a separate correction cost. Quote exact evidence, including case and punctuation. Avoid checks contradicted by guidance.minuta, including microphone checks when microphone_active. Do not execute app commands.";
@@ -171,6 +197,7 @@ fn request_body(
 Capture Ja's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Preserve important remote contributions, including overlapping speakers and presentations. Distinguish participants from incidental background playback by context. Prioritize Ja's test when media is playing in the background. Omit filler, incidental play-by-play and unrelated tangents.
 Use one changes entry per fact or update. Example {"title":"Search","kind":"observation","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. Preserve earlier facts. Use replaces with exact previous text for a corrected fact. Skip duplicates of [My note]. kind: observation for findings or proposals, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
 For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (remaining questions). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including Ja confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
+For each changed topic give a short cumulative summary of the current understanding in summary. Merge repeats and incorporate later corrections. For a useful pending conversational opening add opportunity on the change, for example {"kind":"clarify","intent":"release-approver","text":"Who signs off?","why":"Owner missing"}. Use ask, reply, clarify, challenge, suggest, revisit or remind. Reuse an existing intent for the same opening. Pair an addressed hint with a topic update when the evidence changes its status.
 For addressed, index identifies active_hints. Copy intent exactly (empty if absent). Give a short reason explaining how the quoted new turn resolves that specific hint.
 For spoken_notes, capture explicit microphone requests by Ja to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes and changes. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
 For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
@@ -268,6 +295,9 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
     if matches!(mode, "memory" | "hint" | "ask") && !extra.requirements.is_empty() {
         input["requirements"] = json!(extra.requirements);
         instructions.push_str("\nPole requirements zawiera materiały pomocnicze z nazwą pliku i numerem wiersza. Uwzględnij fragmenty istotne dla rozmowy. Odróżniaj oczekiwania z dokumentów od faktów potwierdzonych w rozmowie.");
+    }
+    if mode == "ask" && !extra.topics.is_empty() {
+        instructions.push_str("\nWhen the question belongs to an existing topic, append a separate final line <!--minuta-topic:ID--> replacing ID with its exact id.");
     }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');

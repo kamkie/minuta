@@ -1,0 +1,227 @@
+//! An opportunity is a versioned row in the meeting's append-only hint history.
+//! The live list is a projection. Each suggestion keeps its own timer, pin and draft.
+use super::{
+    assistant::{hint_from, snapshot},
+    *,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stage {
+    Pending,
+    Live,
+    Unaddressed,
+    Addressed,
+    Dismissed,
+    Revised,
+}
+
+pub(super) fn history(state: &store::MeetingTopics) -> &[Value] {
+    state.memory["history"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(super) fn stage(row: &Value) -> Option<Stage> {
+    serde_json::from_value(row["state"].clone()).ok()
+}
+
+pub(super) fn waiting(row: &Value) -> bool {
+    matches!(stage(row), Some(Stage::Pending | Stage::Unaddressed))
+}
+
+pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
+    if let Some(i) = h.record
+        && let Some(row) = state.memory["history"].get_mut(i)
+    {
+        row["state"] = json!(next);
+        row["id"] = json!(h.topic);
+        row["qa"] = json!(h.qa);
+    }
+}
+
+fn matches_row(v: &Value, h: &Hint) -> bool {
+    v["id"] == h.topic && (v["text"] == h.text || !h.intent.is_empty() && v["intent"] == h.intent)
+}
+
+pub(super) fn record(
+    state: &mut store::MeetingTopics,
+    h: &mut Hint,
+    ms: u64,
+    previous: Option<usize>,
+    status: Stage,
+) {
+    if !state.memory.is_object() {
+        state.memory = json!({});
+    }
+    if !state.memory["history"].is_array() {
+        state.memory["history"] = json!([]);
+    }
+    if h.topic.is_empty()
+        && !h.subject.is_empty()
+        && !conversation::removed(&state.memory, &h.subject)
+    {
+        let title = hint_key(&h.subject);
+        if let Some(t) = state
+            .topics
+            .iter()
+            .find(|t| conversation::open(t) && hint_key(&t.title) == title)
+        {
+            h.topic = board::topic_key(t);
+        } else {
+            h.topic = format!("cue-{}", chrono::Utc::now().timestamp_micros());
+            state.topics.push(store::Topic {
+                title: h.subject.clone(),
+                status: store::TopicStatus::Open,
+                related: vec![],
+                detail: String::new(),
+                quote: String::new(),
+                fields: serde_json::Map::from_iter([("id".to_owned(), json!(h.topic))]),
+            });
+        }
+    }
+    let rows = state.memory["history"].as_array_mut().unwrap();
+    let prior = previous.or_else(|| rows.iter().rposition(|v| waiting(v) && matches_row(v, h)));
+    if let Some(i) = prior
+        && let Some(old) = rows.get_mut(i)
+    {
+        old["state"] = json!(Stage::Revised);
+    }
+    let mut row = snapshot(h);
+    row["at"] = json!(ms);
+    row["state"] = json!(status);
+    row["previous"] = json!(prior);
+    row["qa"] = json!(h.qa);
+    h.record = Some(rows.len());
+    rows.push(row);
+}
+
+pub(super) fn propose(state: &mut store::MeetingTopics, topic: &str, data: &Value, turn: &Value) {
+    let Some(mut h) = hint_from(data) else { return };
+    h.topic = topic.into();
+    if h.intent.is_empty()
+        || history(state)
+            .iter()
+            .rev()
+            .any(|r| matches_row(r, &h) && stage(r).is_some())
+    {
+        return;
+    }
+    record(state, &mut h, 0, None, Stage::Pending);
+    let row = &mut state.memory["history"][h.record.unwrap()];
+    row["source"] = turn.clone();
+}
+
+pub(super) fn resolve(state: &mut store::MeetingTopics, h: &Hint, turn_id: u64, quote: &str) {
+    change(state, h, Stage::Addressed);
+    if let Some(i) = h.record {
+        state.memory["history"][i]["resolution"] = json!({"turn_id":turn_id,"quote":quote});
+    }
+}
+
+// Hidden opportunities still need to be considered when a participant returns to a subject.
+pub(super) fn pending(state: &store::MeetingTopics) -> impl Iterator<Item = (usize, &Value)> {
+    history(state).iter().enumerate().rev().filter(|(_, r)| {
+        waiting(r)
+            && (r["id"] == ""
+                || state
+                    .topics
+                    .iter()
+                    .any(|t| conversation::open(t) && t.fields.get("id") == Some(&r["id"])))
+    })
+}
+
+impl Desktop {
+    pub(super) fn include_waiting(&mut self) -> Vec<(usize, String, String)> {
+        let mut active = Vec::new();
+        for (i, row) in pending(&self.topics).take(12) {
+            if let Some(h) = self.hints.iter().find(|h| h.record == Some(i)) {
+                if h.hidden {
+                    active.push((h.hint_id, h.text.clone(), h.intent.clone()));
+                }
+            } else if let Some(mut h) = hint_from(row) {
+                h.record = Some(i);
+                h.hidden = true;
+                active.push((h.hint_id, h.text.clone(), h.intent.clone()));
+                self.hints.push(h);
+            }
+        }
+        active
+    }
+
+    pub(super) fn promote(&mut self, i: usize, cx: &App) -> Result<()> {
+        let Some(row) = history(&self.topics).get(i).filter(|r| waiting(r)) else {
+            return Ok(());
+        };
+        let Some(mut h) = hint_from(row) else {
+            return Ok(());
+        };
+        if !self.recording || !hints::subject_open(&self.topics, &h) {
+            return Ok(());
+        }
+        h.record = Some(i);
+        h.qa = row["qa"].as_u64().map(|n| n as usize);
+        let mut next = self.topics.clone();
+        change(&mut next, &h, Stage::Live);
+        self.commit_topics(next, cx)?;
+        self.ui.no_hints = false;
+        if let Some(current) = self.hints.iter_mut().find(|v| v.record == Some(i)) {
+            h.hint_id = current.hint_id;
+            *current = h;
+        } else {
+            self.hints.push(h);
+        }
+        self.ui.hint_scroll.scroll_to_bottom();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stage, conversation, hints, history, json, pending, store};
+    #[test]
+    fn pending_to_live_to_late_answer_with_retracted_evidence() {
+        let mut state = store::MeetingTopics::default();
+        let turns = [
+            json!({"index":0,"speaker":"Ada","text":"Costs rose","turn_id":1,"time":"00:01"}),
+            json!({"index":1,"speaker":"Ada","text":"More nodes","turn_id":2,"time":"00:02"}),
+        ];
+        let change = json!({"phase":"discussion","changes":[{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"Higher spend","summary":"Costs rose","opportunity":{"intent":"why","kind":"ask","text":"What changed?"}}]});
+        conversation::merge(&mut state, &[], &turns, 0..1, &change, Some("")).unwrap();
+        assert_eq!(pending(&state).count(), 1);
+        let mut live = vec![];
+        hints::HintRun::default().publish(r#"{"kind":"clarify","topic":"item-1","intent":"why","text":"Can you explain the increase?"}"#,&mut state,&mut live,2000);
+        assert_eq!(pending(&state).count(), 0);
+        assert_eq!(history(&state)[1]["previous"], 0);
+        super::change(&mut state, &live[0], Stage::Unaddressed);
+        let mut state: store::MeetingTopics =
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        assert_eq!(pending(&state).count(), 1);
+        let before = state.topics.clone();
+        let answer = json!({"phase":"discussion","changes":[{"id":"item-1","state":"answered","known":"Extra nodes","summary":"Extra nodes increased spending","turn_id":2,"quote":"More nodes","gaps":[]}]});
+        conversation::merge(&mut state, &before, &turns, 1..2, &answer, Some("")).unwrap();
+        hints::remember_resolution(&mut state, &live[0], 2, "More nodes");
+        assert_eq!(
+            state.topics[0].fields["timeline"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(history(&state)[1]["resolution"]["quote"], "More nodes");
+        let text = "[00:01] Ada · Costs rose\n[00:02] Ada · Still checking";
+        conversation::reconcile_turns(&mut state, text, &store::TranscriptTurn::legacy(text));
+        assert_eq!(pending(&state).count(), 1);
+        assert!(!state.topics[0].fields.contains_key("summary"));
+        assert!(history(&state)[1]["resolution"].is_null());
+    }
+
+    #[test]
+    fn private_metadata_is_separate_from_the_answer() {
+        assert_eq!(
+            crate::notes::visible_answer("Maybe.\n<!--minuta-top"),
+            "Maybe."
+        );
+        let mut answer = "Maybe.\n<!--minuta-topic:missing-->".to_owned();
+        assert!(crate::notes::take_topic(&mut answer, &[]).is_none());
+        assert_eq!(answer, "Maybe.");
+    }
+}

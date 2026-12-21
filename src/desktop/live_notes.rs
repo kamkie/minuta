@@ -147,6 +147,10 @@ impl Desktop {
         self.ui.folded = false;
         self.ui.notes.topics_closed = false;
         self.session.selected = Some(i);
+        self.session.topic_filter = 0;
+        if let Some(item) = self.topics.topics.get(i) {
+            self.session.collapsed.remove(&board::topic_key(item));
+        }
         if self
             .topics
             .topics
@@ -348,7 +352,11 @@ impl Desktop {
             .px_3()
             .py_2p5()
             .gap_1()
-            .bg(c.popover)
+            .bg(if cx.theme().is_dark() {
+                rgb(0x10151e).into()
+            } else {
+                c.popover
+            })
             .child(header.id("live-notes").test_support());
         if self.ui.folded || self.session.stopping {
             return panel;

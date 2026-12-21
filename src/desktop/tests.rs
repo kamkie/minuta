@@ -399,6 +399,9 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
             let ttl = std::time::Duration::from_secs(120);
             v.hints.push(super::assistant::Hint {
                 hint_id: usize::MAX,
+                record: None,
+                qa: None,
+                subject: String::new(),
                 text: "Test".into(),
                 topic: String::new(),
                 intent: String::new(),
@@ -1079,6 +1082,10 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
                 "{id} {bounds:?} in {bar:?}"
             );
         }
+        assert!(w.find_all("topic-0/proof-1/TurnEvidence(1)").is_empty());
+        w.click("TopicHistory(0)",cx);
+        w.render_frame(cx);
+        let bar=w.find(("topic-actions",0usize)).bounds();
         for (id,label) in [
             ("topic-0/proof-1/TurnEvidence(1)","Show in transcript 00:01"),
             ("topic-0/fact-0/TurnEvidence(2)","Show in transcript 00:02"),
@@ -1304,6 +1311,71 @@ fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
         });
     });
 }
+fn cost_review(v: &mut Desktop, w: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Desktop>) {
+    use serde_json::json;
+    v.recording = true;
+    v.sidebar = false;
+    v.prefs.analysis = true;
+    v.prefs.automatic = false;
+    v.prefs.auto_notes = false;
+    v.begin_session();
+    v.set("title", "Cloud review", w, cx);
+    v.captions("[10:04] Ja · Let's review the cloud bill before we sign off on the rollout.\n[10:19] Ada · Last month was $10,000. This month we’re at $13,000.\n[10:32] Ja · Did traffic change much?\n[10:41] Ada · No, request volume stayed about the same.\n[11:08] Sam · We migrated the API to Kubernetes three weeks ago.\n[11:25] Ada · We also increased storage retention from 30 to 90 days.\n[11:48] Sam · The next rollout is scheduled for Friday.\n[12:03] Ja · Who’s covering the release?\n[12:14] Sam · I’ll be on call. We still need a rollback threshold.\n[12:24] Ada · The budget review is on Monday. We should bring a breakdown.\n[12:36] Ja · Let’s go back to that 30% increase.\n[12:46] Ada · I have the itemized bill open now.".into(),cx);
+    v.topics=serde_json::from_value(json!({"topics":[
+        {"id":"cost","title":"Cloud costs","status":"open","progress":"partial","summary":"Cloud spending rose 30%, from $10,000 to $13,000. The cause is still open.","evidence":{"turn_id":2,"quote":"This month we’re at $13,000."},"timeline":[{"turn_id":5,"quote":"We migrated the API to Kubernetes three weeks ago."},{"turn_id":6,"quote":"We also increased storage retention from 30 to 90 days."}]},
+        {"id":"roll","title":"Friday rollout","status":"open","summary":"Sam is on call for Friday. The rollback threshold is undecided."},
+        {"id":"budget","title":"Budget review","status":"open","summary":"Monday’s review needs a cost breakdown."}]})).unwrap();
+    let mut run = super::hints::HintRun::default();
+    run.publish(r#"{"kind":"ask","text":"What drove the 30% increase in our cloud bill?","topic":"cost","intent":"drivers"}"#,&mut v.topics,&mut v.hints,766000);
+    let mut answer="Possibly. Extra worker nodes can raise compute costs even with flat traffic. Longer storage retention could also contribute.\n<!--minuta-topic:cost-->".to_owned();
+    let topic = crate::notes::take_topic(&mut answer, &v.topics.topics);
+    assert_eq!(topic.as_deref(), Some("cost"));
+    v.questions=serde_json::from_value(json!([{"at":"2026-12-20T12:50:00Z","model":"test","question":"Could the Kubernetes migration explain the 30% increase?","answer":answer,"topic_id":topic,"image":false,"after":false}])).unwrap();
+    run.prior = vec![(v.hints[0].hint_id, v.hints[0].clone())];
+    run.qa = Some((0, "cost".into()));
+    run.publish(r#"{"kind":"ask","text":"How much of the increase came from extra worker nodes after the migration?","topic":"cost","update":0,"qa":0,"ttl_s":60}
+{"kind":"clarify","text":"What error rate should trigger a rollback on Friday?","topic":"roll","ttl_s":60}
+{"kind":"revisit","text":"Who will bring the cost breakdown to Monday’s review?","topic":"budget","ttl_s":90}"#,&mut v.topics,&mut v.hints,770000);
+    for (h, remaining) in v.hints.iter_mut().filter(|h| !h.hidden).zip([47, 27, 56]) {
+        h.remaining = std::time::Duration::from_secs(remaining);
+    }
+    cx.notify();
+}
+
+#[gpui_kit::test]
+fn private_question_refines_one_live_opportunity(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| cost_review(v, w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("topic-question", 0usize)).len(), 1);
+        assert_eq!(w.find_all("TraceQa(0)").len(), 1);
+        let v = entity.read(cx);
+        assert_eq!(v.hints.iter().filter(|h| !h.hidden).count(), 3);
+        assert!(!v.transcript.contains("Could the Kubernetes"));
+        assert!(v.hints[0].text.contains("worker nodes"));
+        assert_eq!(v.topics.memory["history"][1]["previous"], 0);
+        assert_eq!(v.topics.memory["history"][0]["state"], "revised");
+        assert!(super::conversation::open(&v.topics.topics[0]));
+        entity.update(cx, |v, cx| {
+            v.click(A::PauseHints, w, cx);
+            v.automate(std::time::Duration::from_secs(48), w, cx);
+            assert!(!v.hints[0].hidden);
+            v.click(A::PauseHints, w, cx);
+            v.hover = false;
+            v.automate(std::time::Duration::from_secs(48), w, cx);
+            assert_eq!(v.topics.memory["history"][1]["state"], "unaddressed");
+            v.click(A::Promote(1), w, cx);
+            assert!(!v.hints[0].hidden);
+            v.click(A::Address(0), w, cx);
+            assert_eq!(v.topics.memory["history"][1]["state"], "addressed");
+            v.click(A::FollowUp(0), w, cx);
+            assert_eq!(v.reply, Some(0));
+            assert!(v.ui.visible(Page::Ask));
+        });
+    });
+}
+
 fn sample_hint(text: &str) -> super::Hint {
     super::assistant::hint_from(&serde_json::json!({"kind":"ask","text":text,"why":"Because"}))
         .unwrap()

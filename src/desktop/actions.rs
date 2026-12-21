@@ -62,6 +62,19 @@ pub(super) enum UiAction {
     Hint,
     Summary,
     Final,
+    PauseHints,
+    Expire(usize),
+    Address(usize),
+    Promote(usize),
+    Compare(usize),
+    TopicHistory(usize),
+    ToggleSubject(usize),
+    FilterTopics(usize),
+    ToggleQa(String),
+    EarlierQa(String),
+    FollowUp(usize),
+    TraceQa(usize),
+    ShowHint(usize),
     Pin(usize),
     Hide(usize),
     Check,
@@ -1218,6 +1231,17 @@ impl Desktop {
                 );
             }
         }
+        for h in &self.hints {
+            if !h.pinned
+                && (goal_changed || !hints::subject_open(&topics, h))
+                && h.record
+                    .and_then(|i| opportunities::history(&topics).get(i))
+                    .and_then(opportunities::stage)
+                    == Some(Stage::Live)
+            {
+                opportunities::change(&mut topics, h, Stage::Unaddressed);
+            }
+        }
         if let Some(id) = self.id.clone() {
             crate::save_topics(&self.backend, id, topics.clone())?;
         }
@@ -1591,6 +1615,91 @@ impl Desktop {
                     self.request("memory", w, cx)?;
                 }
             }
+            A::PauseHints => self.session.timers_paused = !self.session.timers_paused,
+            A::Promote(i) => self.promote(i, cx)?,
+            A::Expire(i) | A::Address(i) => {
+                let ms = self.ms();
+                if let Some(h) = self.hints.get_mut(i) {
+                    if h.record.is_none() {
+                        hints::remember(&mut self.topics, h, ms);
+                    }
+                    h.hidden = true;
+                    h.pinned = false;
+                    opportunities::change(
+                        &mut self.topics,
+                        h,
+                        if matches!(action, A::Address(_)) {
+                            Stage::Addressed
+                        } else {
+                            Stage::Unaddressed
+                        },
+                    );
+                    self.persist_pins(cx)?;
+                }
+            }
+            A::FollowUp(i) => {
+                if self.recording {
+                    if !self.ui.visible(Page::Ask) {
+                        self.select_panel(Page::Ask, w, cx);
+                    }
+                } else {
+                    self.session.tab = Tab::Questions;
+                }
+                self.reply = Some(i);
+            }
+            A::TraceQa(i) => {
+                if let Some(n) = self.hint_topic(i) {
+                    let key = board::topic_key(&self.topics.topics[n]);
+                    self.session.qa_closed.remove(&key);
+                    self.session.earlier_qa.insert(key);
+                    self.reveal_topic(n, w);
+                } else if !self.ui.visible(Page::Ask) {
+                    self.select_panel(Page::Ask, w, cx);
+                }
+            }
+            A::ShowHint(i) => {
+                self.ui.no_hints = false;
+                self.ui.hint_scroll.scroll_to_item(
+                    self.hints
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, h)| {
+                            !h.hidden
+                                && (h.pinned && !self.hints[i].pinned
+                                    || h.pinned == self.hints[i].pinned && *j < i)
+                        })
+                        .count(),
+                );
+            }
+            A::Compare(i) => {
+                if !self.session.compared.remove(&i) {
+                    self.session.compared.insert(i);
+                }
+            }
+            A::FilterTopics(i) => self.session.topic_filter = i,
+            A::ToggleSubject(i) | A::TopicHistory(i) => {
+                if let Some(topic) = self.topics.topics.get(i) {
+                    let key = board::topic_key(topic);
+                    let set = if matches!(action, A::TopicHistory(_)) {
+                        &mut self.session.topic_history
+                    } else {
+                        &mut self.session.collapsed
+                    };
+                    if !set.remove(&key) {
+                        set.insert(key);
+                    }
+                }
+            }
+            A::ToggleQa(ref key) | A::EarlierQa(ref key) => {
+                let set = if matches!(action, A::ToggleQa(_)) {
+                    &mut self.session.qa_closed
+                } else {
+                    &mut self.session.earlier_qa
+                };
+                if !set.remove(key) {
+                    set.insert(key.clone());
+                }
+            }
             A::Pin(index) | A::Hide(index) => {
                 self.change_hint(index, matches!(action, A::Pin(_)), cx)?
             }
@@ -1797,6 +1906,15 @@ impl Desktop {
             if preview {
                 hints::remember(&mut self.topics, h, ms);
             }
+            opportunities::change(
+                &mut self.topics,
+                h,
+                if h.hidden {
+                    Stage::Dismissed
+                } else {
+                    Stage::Live
+                },
+            );
             if !h.hidden && h.remaining.is_zero() {
                 h.remaining = h.lifetime;
             }

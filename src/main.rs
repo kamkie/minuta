@@ -944,6 +944,9 @@ async fn assist(
             reply_to: request.reply_to,
             in_note: false,
             question_in_note: false,
+            topic_id: request
+                .reply_to
+                .and_then(|i| questions.get(i)?.topic_id.clone()),
         };
         let index = store::reserve_question(&mut questions, entry)?;
         store::save_questions(&dir, &questions)?;
@@ -961,7 +964,7 @@ async fn assist(
         None
     };
     let task = request.mode.as_str();
-    let reply = notes::ask(
+    let mut reply = notes::ask(
         &key,
         &request.model,
         task,
@@ -976,7 +979,7 @@ async fn assist(
     )
     .await
     .map_err(notes::Failure::message)?;
-    let save_answer = if let (Some(index), Ok(answer)) = (question_index, &reply.text) {
+    let save_answer = if let (Some(index), Ok(answer)) = (question_index, &mut reply.text) {
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();
         let mut questions = store::questions(&dir)?;
@@ -984,6 +987,9 @@ async fn assist(
             "Question not found.",
             "Nie znaleziono pytania.",
         ))?;
+        if let Some(topic) = notes::take_topic(answer, &request.extra.topics) {
+            entry.topic_id = Some(topic);
+        }
         entry.answer = Some(answer.clone());
         store::save_questions(&dir, &questions)
     } else {

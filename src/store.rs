@@ -333,6 +333,8 @@ pub fn list(root: &Path) -> Result<Vec<Meeting>> {
 #[derive(Serialize, Deserialize)]
 pub struct Question {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     pub at: String,
     pub model: String,
@@ -1136,6 +1138,7 @@ mod tests {
             reply_to: None,
             in_note: false,
             question_in_note: false,
+            topic_id: None,
         };
         let mut entries = vec![];
         assert_eq!(reserve_question(&mut entries, question()).unwrap(), 0);
@@ -1174,6 +1177,7 @@ mod tests {
                 reply_to: if i == 0 { None } else { Some(i - 1) },
                 in_note: false,
                 question_in_note: false,
+                topic_id: None,
             });
             save_questions(&a, &entries).unwrap();
         }
