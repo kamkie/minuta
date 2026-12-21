@@ -555,7 +555,8 @@ impl Desktop {
                 self.session.undone = None;
                 if !self.reading_hints() {
                     for h in &mut self.hints {
-                        if !h.pinned {
+                        if !h.pinned && !h.hidden {
+                            opportunities::change(&mut self.topics, h, Stage::Unaddressed);
                             h.hidden = true;
                         }
                     }
@@ -775,6 +776,11 @@ impl Desktop {
         self.generation += 1;
         self.streams.clear();
         let ms = self.ms();
+        for h in &self.hints {
+            if !h.pinned && !h.hidden {
+                opportunities::change(&mut self.topics, h, Stage::Unaddressed);
+            }
+        }
         self.hints.retain(|h| h.pinned && !h.hidden);
         let old = std::mem::take(&mut self.session);
         self.session = MeetingSession {
