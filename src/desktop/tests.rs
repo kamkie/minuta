@@ -1216,6 +1216,24 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn disabling_private_context_clears_the_pending_analysis(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.prefs.use_qa = true;
+            v.session.socket_account = "previous".into();
+            v.session.qa_due = Some(0);
+            v.click(A::Toggle(super::actions::Flag::UseQa), w, cx);
+            assert!(!v.prefs.use_qa);
+            assert!(v.session.qa_due.is_none());
+            assert!(v.session.socket_account.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn goal_focus_reference_folder_and_shared_progress(cx: &mut TestAppContext) {
     use gpui_kit::Focusable;
     let f = Fixture::new(cx, true);

@@ -1546,6 +1546,13 @@ impl Desktop {
                 }
                 v.complete(sent, reply, w, cx);
                 if let Some(queued) = v.session.queued.remove(mode) {
+                    if mode == "memory"
+                        && (v.session.retry_analysis_at.is_some()
+                            || v.session.failed.contains(&mode))
+                    {
+                        // The shared timer owns recovery, including any queued manual intent.
+                        return;
+                    }
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {
                             Ok(()) => return,

@@ -1993,6 +1993,11 @@ impl Desktop {
             _ => return Ok(()),
         };
         *flag = !*flag;
+        if arg == Flag::UseQa && !self.prefs.use_qa {
+            self.session.qa_due = None;
+            self.session.socket = Default::default();
+            self.session.socket_account.clear();
+        }
         if arg == Flag::Analysis {
             self.sync_models(w, cx);
         }
