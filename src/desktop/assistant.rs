@@ -1529,6 +1529,7 @@ impl Desktop {
                                     && v.prefs.automatic
                                     && reply.is_ok()
                                     && let Some(draft) = &v.session.active_question
+                                    && draft.request_id.is_some()
                                     && let Some(i) = rows.iter().position(|q| {
                                         q.request_id == draft.request_id && q.answer.is_some()
                                     })
