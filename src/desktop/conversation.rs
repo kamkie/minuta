@@ -594,7 +594,15 @@ pub(super) fn merge(
             }
         }
         if !resolved && let Some(data) = change.get("opportunity") {
-            proposals.push((super::board::topic_key(&item), data, proof.clone()));
+            let question = change["intent"]
+                .as_str()
+                .filter(|intent| item.questions.iter().any(|q| q.intent == *intent));
+            proposals.push((
+                super::board::topic_key(&item),
+                data,
+                proof.clone(),
+                question,
+            ));
         }
         if fact && let Some(turn_id) = turn["turn_id"].as_u64() {
             let detail = |key| {
@@ -687,8 +695,8 @@ pub(super) fn merge(
             state.topics.push(item);
         }
     }
-    for (topic, data, proof) in proposals {
-        super::opportunities::propose(state, &topic, data, &proof);
+    for (topic, data, proof, question) in proposals {
+        super::opportunities::propose(state, &topic, data, &proof, question);
     }
     super::tasks::apply(state, before, available, data);
     super::merge::suggest(state, before, data);

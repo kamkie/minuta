@@ -148,7 +148,7 @@ Select **Get hint** to ask for a suggestion even while listening or waiting for 
 
 Choose **Live analysis · Topics and Hints** in **Models and account**. One model reads the current batch and returns topic updates, live notes and timely suggestions in one response. It can update the board without offering a hint. Minuta uses your existing Topics model and its effort setting for this shared request. Questions and final notes keep their separate models.
 
-Minuta estimates your role and what you want to achieve as people speak. It can prepare a follow-up during an answer and reconsider it at the next pause. For example, when you’re leading a design review it might ask for the trade-off behind a choice. When you’re presenting the design it might help you explain that trade-off.
+Minuta estimates your role and what you want to achieve as people speak. It keeps draft follow-ups as the speaker adds details. With automatic hints and **Suggest follow-ups while listening** enabled, the next analysis can review the drafts together at a pause. This can add a live analysis request when speech stops. The model can drop an answered question and ask about a remaining gap. For example, when you’re leading a design review it might ask for the trade-off behind a choice. When you’re presenting the design it might help you explain that trade-off.
 
 An automatic goal can change as the conversation becomes clearer. **Accept** or edit it to keep your wording. To steer hints mid-meeting, write a direction in **My notes**, such as “Focus on who owns the next step.” If you include the latest private Q&A in hints, you can also give that direction in **Questions**.
 

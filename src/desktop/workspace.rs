@@ -74,6 +74,8 @@ pub(super) struct MeetingSession {
     pub compared: std::collections::BTreeSet<usize>,
     pub topic_filter: usize,
     pub hint_run: Option<hints::HintRun>,
+    // The drafts live in the board's history. Coalesce their wake-ups across batches.
+    pub review_follow_ups: bool,
     pub analysis_misses: u8,
     pub retry_analysis_at: Option<Instant>,
     pub addressed: Vec<assistant::Addressed>,
