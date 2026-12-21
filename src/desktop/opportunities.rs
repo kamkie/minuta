@@ -132,10 +132,25 @@ pub(super) fn resolve(state: &mut store::MeetingTopics, h: &Hint, turn_id: u64, 
     }
 }
 
+pub(super) fn linked_question<'a>(
+    state: &'a store::MeetingTopics,
+    row: &Value,
+) -> Option<&'a store::SpokenQuestion> {
+    let intent = row["intent"].as_str().filter(|s| !s.is_empty())?;
+    state
+        .topics
+        .iter()
+        .find(|t| t.fields.get("id") == Some(&row["id"]))?
+        .questions
+        .iter()
+        .find(|q| q.intent == intent)
+}
+
 // Hidden opportunities still need to be considered when a participant returns to a subject.
 pub(super) fn pending(state: &store::MeetingTopics) -> impl Iterator<Item = (usize, &Value)> {
     history(state).iter().enumerate().rev().filter(|(_, r)| {
         waiting(r)
+            && linked_question(state, r).is_none_or(store::SpokenQuestion::pending)
             && (r["id"] == ""
                 || state
                     .topics
@@ -163,7 +178,7 @@ impl Desktop {
     }
 
     pub(super) fn promote(&mut self, i: usize, cx: &App) -> Result<()> {
-        let Some(row) = history(&self.topics).get(i).filter(|r| waiting(r)) else {
+        let Some((_, row)) = pending(&self.topics).find(|(index, _)| *index == i) else {
             return Ok(());
         };
         let Some(mut h) = hint_from(row) else {

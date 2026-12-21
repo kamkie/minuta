@@ -1332,6 +1332,27 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
         });
         w.render_frame(cx);
         assert_eq!(w.find_all("Promote(0)").len(),1);
+        entity.update(cx,|v,cx| {
+            let mut other = v.topics.topics[0].questions[0].clone();
+            other.intent = "another".into();
+            other.text = "Who owns the test?".into();
+            v.topics.topics[0].questions.push(other);
+            v.topics.topics[0].questions[0].state=crate::store::AnswerState::Answered;
+            assert_eq!(super::opportunities::pending(&v.topics).count(),0);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("Promote(0)").is_empty());
+        w.click("TopicHistory(0)",cx);
+        w.render_frame(cx);
+        assert!(w.find_all("Promote(0)").is_empty());
+        entity.update(cx,|v,cx| {
+            v.topics.topics[0].questions[0].state=crate::store::AnswerState::Open;
+            v.topics.topics[0].questions.pop();
+            cx.notify();
+        });
+        w.click("TopicHistory(0)",cx);
+        w.render_frame(cx);
         w.click("TopicHistory(0)",cx);
         w.render_frame(cx);
         assert!(w.find_all("quote-0-2").is_empty());

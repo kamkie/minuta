@@ -336,21 +336,20 @@ impl Desktop {
                 continue;
             };
             let live = self.hints.iter().any(|v| !v.hidden && v.record == Some(i));
-            let linked = !h.intent.is_empty()
-                && self.topics.topics.iter().any(|topic| {
-                    board::topic_key(topic) == key
-                        && topic
-                            .questions
-                            .iter()
-                            .any(|q| q.pending() && q.intent == h.intent)
-                });
-            if !expanded && (linked || opportunities::stage(r) == Some(Stage::Addressed)) {
+            let linked = opportunities::linked_question(&self.topics, r);
+            if !expanded && (linked.is_some() || opportunities::stage(r) == Some(Stage::Addressed))
+            {
                 continue;
             }
             if !open && !expanded && !live && opportunities::waiting(r) {
                 continue;
             }
+            let historical = linked.is_some_and(|q| !q.pending()) && opportunities::waiting(r);
             let (label, color) = match opportunities::stage(r) {
+                _ if historical => (
+                    t("Previous hint").to_owned(),
+                    cx.theme().colors.muted_foreground,
+                ),
                 Some(Stage::Live) if live => (h.label().to_owned(), Self::hint_accent(cx)),
                 Some(Stage::Pending) => (
                     format!("{} · {}", t("Pending"), h.label()),
@@ -416,7 +415,12 @@ impl Desktop {
                 line = line.child(div().child(format!("{} · {}", t("Marked addressed"), h.text)));
             } else {
                 line = line.child(div().font_weight(FontWeight::MEDIUM).child(h.text));
-                if open && opportunities::waiting(r) && self.recording && self.prefs.analysis {
+                if open
+                    && !historical
+                    && opportunities::waiting(r)
+                    && self.recording
+                    && self.prefs.analysis
+                {
                     line = line.child(
                         row().child(
                             self.button(A::Promote(i), t("Show as hint"), cx)
