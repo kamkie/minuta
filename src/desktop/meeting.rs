@@ -687,7 +687,12 @@ impl Desktop {
     }
     fn timer_color(paused: bool, cx: &App) -> Hsla {
         if !paused {
-            return cx.theme().primary;
+            return rgb(if cx.theme().is_dark() {
+                0x62deca
+            } else {
+                0x087864
+            })
+            .into();
         }
         rgb(if cx.theme().is_dark() {
             0xffc36a
@@ -779,6 +784,7 @@ impl Desktop {
     fn advice(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let count = self.hints.iter().filter(|h| !h.hidden).count();
+        let accent = Self::hint_accent(cx);
         let mut header = row()
             .gap_1()
             .flex_shrink_0()
@@ -791,7 +797,24 @@ impl Desktop {
                 },
                 c.primary,
             ))
-            .child(self.stats("hint", cx));
+            .child(self.stats("hint", cx))
+            .child(
+                self.button(
+                    A::PauseHints,
+                    if self.session.timers_paused {
+                        "▶"
+                    } else {
+                        "Ⅱ"
+                    },
+                    cx,
+                )
+                .tooltip(t(if self.session.timers_paused {
+                    "Resume timers"
+                } else {
+                    "Pause timers"
+                }))
+                .px_1(),
+            );
         if self.session.undone.is_some() {
             header = header.child(self.button(A::UndoHint, t("Undo"), cx));
         }
@@ -854,33 +877,122 @@ impl Desktop {
             .collect::<Vec<_>>();
         visible.sort_by_key(|(_, h)| !h.pinned);
         for (i, h) in visible {
-            let kind = h.label();
-            let color = if h.kind == "revisit" || h.kind == "challenge" {
+            let topic = self.hint_topic(i);
+            let record = h
+                .record
+                .and_then(|id| opportunities::history(&self.topics).get(id));
+            let previous = record
+                .and_then(|r| r["previous"].as_u64())
+                .and_then(|id| opportunities::history(&self.topics).get(id as usize))
+                .and_then(|r| r["text"].as_str());
+            let color = if matches!(h.kind.as_str(), "revisit" | "challenge") {
                 c.warning
             } else {
-                c.primary
+                accent
             };
-            let mut text = div()
-                .flex()
-                .flex_1()
-                .min_w_0()
+            let toolbar = row()
                 .gap_1p5()
-                .when(width < 398., |d| d.flex_col())
                 .child(
-                    div()
-                        .w(px(if self.prefs.polish { 99. } else { 75. }))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(format!("↪  {kind}")),
+                    heading(h.label(), color)
+                        .rounded_md()
+                        .bg(color.opacity(0.13))
+                        .px_2()
+                        .py_1(),
+                )
+                .when(previous.is_some(), |d| {
+                    d.child(self.small(t("Updated")).text_color(accent))
+                })
+                .child(div().flex_1())
+                .child(
+                    self.control(
+                        A::Pin(i),
+                        if h.pinned {
+                            tr("Unpin", "Odepnij")
+                        } else {
+                            tr("Pin", "Przypnij")
+                        },
+                        h.pinned,
+                        true,
+                        cx,
+                    )
+                    .size(px(28.))
+                    .p_0()
+                    .child(icon(Glyph::Pin, 16., cx).when(h.pinned, |i| i.text_color(c.primary))),
+                )
+                .child(
+                    self.control(
+                        A::Hide(i),
+                        tr("Dismiss hint", "Ukryj podpowiedź"),
+                        false,
+                        true,
+                        cx,
+                    )
+                    .size(px(28.))
+                    .p_0()
+                    .child(icon(Glyph::X, 16., cx)),
                 );
-            let mut words = column().flex_1().gap_1p5().child(
-                div()
-                    .line_height(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(h.text.clone()),
+            let mut words = column().gap_1p5().flex_shrink_0().child(toolbar).child(
+                column()
+                    .gap_1()
+                    .id(("idea", i))
+                    .test_support()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(if width < 330. { 16. } else { 18. }))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(h.text.clone()),
+                    )
+                    .when_some(topic, |d, n| {
+                        d.child(self.small(format!("{}  ›", self.topics.topics[n].title)))
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(n) = topic {
+                            v.reveal_topic(n, w);
+                            v.click(A::Evidence(n), w, cx);
+                        } else {
+                            v.click(A::ShowWhy, w, cx);
+                        }
+                    })),
             );
+            if h.qa.is_some() {
+                words = words.child(
+                    row().child(
+                        self.button(A::TraceQa(i), t("Based on your private Q&A"), cx)
+                            .text_xs()
+                            .text_color(accent)
+                            .px_0p5(),
+                    ),
+                );
+            }
+            if let Some(previous) = previous {
+                let expanded = self.session.compared.contains(&h.hint_id);
+                words = words.child(
+                    row().child(
+                        self.button(
+                            A::Compare(h.hint_id),
+                            t(if expanded {
+                                "Hide previous hint"
+                            } else {
+                                "Compare previous hint"
+                            }),
+                            cx,
+                        )
+                        .text_xs()
+                        .px_0p5(),
+                    ),
+                );
+                if expanded {
+                    words = words.child(
+                        self.small(previous.to_owned())
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(accent.opacity(0.5)),
+                    );
+                }
+            }
             if h.lifetime.as_secs() >= 180 {
                 words = words.child(self.small(t("High priority")));
             }
@@ -929,65 +1041,35 @@ impl Desktop {
                         ),
                 );
             }
-            text = text.child(words);
-            let topic = self.hint_topic(i);
+            let controls = row()
+                .gap_2()
+                .child(
+                    self.button(A::Address(i), t("Addressed"), cx)
+                        .text_xs()
+                        .px_1(),
+                )
+                .when(!h.pinned, |d| {
+                    d.child(
+                        self.button(A::Expire(i), t("Time out"), cx)
+                            .text_xs()
+                            .px_1(),
+                    )
+                });
             items = items.child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap_1()
+                words
+                    .child(controls)
                     .py_2p5()
                     .border_b_1()
-                    .border_color(c.border)
-                    .child(
-                        text.id(("idea", i))
-                            .test_support()
-                            .when(topic.is_none(), |d| {
-                                d.cursor_pointer()
-                                    .on_click(cx.listener(|v, _, w, cx| v.click(A::ShowWhy, w, cx)))
-                            })
-                            .when_some(topic, |d, n| {
-                                d.cursor_pointer().on_click(cx.listener(move |v, _, w, cx| {
-                                    v.reveal_topic(n, w);
-                                    v.click(A::Evidence(n), w, cx);
-                                }))
-                            }),
-                    )
-                    .child(
-                        self.control(
-                            A::Pin(i),
-                            if h.pinned {
-                                tr("Unpin", "Odepnij")
-                            } else {
-                                tr("Pin", "Przypnij")
-                            },
-                            h.pinned,
-                            true,
-                            cx,
-                        )
-                        .size(px(28.))
-                        .p_0()
-                        .child(
-                            icon(Glyph::Pin, 16., cx).when(h.pinned, |i| i.text_color(c.primary)),
-                        ),
-                    )
-                    .child(
-                        self.control(
-                            A::Hide(i),
-                            tr("Dismiss hint", "Ukryj podpowiedź"),
-                            false,
-                            true,
-                            cx,
-                        )
-                        .size(px(28.))
-                        .p_0()
-                        .child(icon(Glyph::X, 16., cx)),
-                    ),
+                    .border_color(c.border),
             );
         }
         column()
             // Wide and stacked layouts have different parents behind the hints.
-            .bg(c.background.blend(c.primary.opacity(0.06)))
+            .bg(if cx.theme().is_dark() {
+                rgb(0x1e2331).into()
+            } else {
+                c.background.blend(accent.opacity(0.06))
+            })
             .px_3()
             .py_2p5()
             .gap_1p5()

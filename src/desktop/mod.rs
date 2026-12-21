@@ -10,6 +10,7 @@ mod documents;
 mod hints;
 mod live_notes;
 mod meeting;
+mod opportunities;
 mod panels;
 mod preferences;
 mod questions;
@@ -20,6 +21,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 mod topics;
+use opportunities::Stage;
 mod view;
 mod workspace;
 use actions::{Flag, UiAction as A};

@@ -1,6 +1,6 @@
 //! Rank complete model records against stable identities from the request snapshot.
 use super::{
-    assistant::{Hint, hint_from, snapshot},
+    assistant::{Hint, hint_from},
     conversation, hint_key,
     store::MeetingTopics,
 };
@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct HintRun {
+    pub qa: Option<(usize, String)>,
     pub timing: crate::diagnostics::HintTiming,
     pub prior: Vec<(usize, Hint)>,
     pub preview: Vec<usize>,
@@ -37,7 +38,10 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
 }
 fn same(x: &Hint, y: &Hint) -> bool {
     wording(&x.text) == wording(&y.text)
-        || !x.intent.is_empty() && hint_key(&x.intent) == hint_key(&y.intent)
+        || x.topic == y.topic
+            && (!x.topic.is_empty() || hint_key(&x.subject) == hint_key(&y.subject))
+            && !x.intent.is_empty()
+            && hint_key(&x.intent) == hint_key(&y.intent)
 }
 pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
     h.topic.is_empty()
@@ -65,19 +69,12 @@ pub(super) fn records(raw: &str) -> Vec<Value> {
     }
     records
 }
-pub(super) fn remember(state: &mut MeetingTopics, h: &Hint, ms: u64) {
-    if !state.memory.is_object() {
-        state.memory = json!({});
-    }
-    if !state.memory["history"].is_array() {
-        state.memory["history"] = json!([]);
-    }
-    let mut stored = snapshot(h);
-    stored["at"] = json!(ms);
-    state.memory["history"].as_array_mut().unwrap().push(stored);
+pub(super) fn remember(state: &mut MeetingTopics, h: &mut Hint, ms: u64) {
+    super::opportunities::record(state, h, ms, None, super::Stage::Live);
 }
 
 pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: u64, quote: &str) {
+    super::opportunities::resolve(state, h, turn_id, quote);
     if !state.memory.is_object() {
         state.memory = json!({});
     }
@@ -87,8 +84,10 @@ pub(super) fn remember_resolution(state: &mut MeetingTopics, h: &Hint, turn_id: 
     }
     let items = records.as_array_mut().unwrap();
     items.retain(|v| v["text"] != h.text);
-    items.push(json!({"text":h.text, "intent":h.intent, "topic":h.topic,
-        "turn_id":turn_id,"quote":quote,"exact":true}));
+    items.push(
+        json!({"text":h.text, "intent":h.intent, "topic":h.topic,"subject":h.subject,
+        "turn_id":turn_id,"quote":quote,"exact":true}),
+    );
     items.drain(..items.len().saturating_sub(12));
 }
 
@@ -101,7 +100,10 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
-                || !h.intent.is_empty() && item["topic"] == h.topic && item["intent"] == h.intent
+                || !h.intent.is_empty()
+                    && item["topic"] == h.topic
+                    && item["intent"] == h.intent
+                    && super::opportunities::same_subject(h, &item["subject"])
         })
 }
 
@@ -204,6 +206,16 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if let Some((index, topic)) = &self.qa
+                && item["qa"].as_u64() == Some(*index as u64)
+            {
+                if h.topic.is_empty() {
+                    h.topic = topic.clone();
+                }
+                if topic.is_empty() || h.topic == *topic {
+                    h.qa = Some(*index);
+                }
+            }
             if (!self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h))
                 || ((self.skip_reply || self.commentary) && h.kind == "reply")
             {
@@ -214,6 +226,15 @@ impl HintRun {
                 continue;
             }
             if let Some((index, old)) = target {
+                if h.subject.is_empty() {
+                    h.subject.clone_from(&old.subject);
+                }
+                if !old.topic.is_empty() && !h.topic.is_empty() && old.topic != h.topic {
+                    continue;
+                }
+                if h.qa.is_some() && !old.intent.is_empty() {
+                    h.intent = old.intent.clone();
+                }
                 if partial
                     || live
                         .iter()
@@ -262,17 +283,21 @@ impl HintRun {
                 && h.kind != "revisit"
                 && memory["phase"] != "return"
                 && recent.iter().rev().take(12).any(|p| {
-                    p["intent"]
-                        .as_str()
-                        .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
+                    !super::opportunities::waiting(p)
+                        && p["id"] == h.topic
+                        && super::opportunities::same_subject(&h, &p["subject"])
+                        && p["intent"]
+                            .as_str()
+                            .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
                 })
             {
                 continue;
             }
             if recent.iter().any(|p| {
-                p["text"].as_str().is_some_and(|s| {
-                    wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
-                })
+                !super::opportunities::waiting(p)
+                    && p["text"].as_str().is_some_and(|s| {
+                        wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
+                    })
             }) {
                 continue;
             }
@@ -375,13 +400,22 @@ impl HintRun {
                     continue;
                 };
                 if live[i].text != h.text {
-                    remember(state, &h, ms);
+                    super::opportunities::record(
+                        state,
+                        &mut h,
+                        ms,
+                        live[i].record,
+                        super::Stage::Live,
+                    );
                     let mut old = std::mem::replace(&mut live[i], h);
                     old.hidden = true;
                     live.push(old);
                 } else {
                     h.remaining = h.remaining.min(live[i].remaining);
                     h.hint_id = id;
+                    h.record = live[i].record;
+                    h.qa = h.qa.or(live[i].qa);
+                    super::opportunities::change(state, &h, super::Stage::Live);
                     live[i] = h;
                 }
             } else if let Some(p) = live
@@ -391,7 +425,7 @@ impl HintRun {
                 p.hidden = false;
                 remember(state, p, ms);
             } else {
-                remember(state, &h, ms);
+                remember(state, &mut h, ms);
                 live.push(h);
             }
         }

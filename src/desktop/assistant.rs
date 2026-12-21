@@ -5,6 +5,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[derive(Clone, Debug)]
 pub(super) struct Hint {
     pub hint_id: usize,
+    pub record: Option<usize>,
+    pub qa: Option<usize>,
+    pub subject: String,
     pub text: String,
     pub why: String,
     pub kind: String,
@@ -183,6 +186,15 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     Some(Hint {
         hint_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        record: None,
+        qa: None,
+        subject: item["subject"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(180)
+            .collect(),
         text: text.chars().take(600).collect(),
         why: item["why"].as_str().unwrap_or_default().into(),
         kind: item["kind"].as_str().unwrap_or("suggest").into(),
@@ -199,7 +211,11 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
     })
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
-    json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()})
+    let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if !h.subject.is_empty() {
+        row["subject"] = json!(h.subject);
+    }
+    row
 }
 
 fn turn_hash(line: &str, words: &str) -> i32 {
@@ -317,9 +333,15 @@ impl Desktop {
     pub(super) fn restore_hints(&mut self) {
         self.hints.clear();
         let m = &self.topics.memory;
-        for data in m["history"].as_array().into_iter().flatten().rev() {
+        for (index, data) in opportunities::history(&self.topics)
+            .iter()
+            .enumerate()
+            .rev()
+        {
             if let Some(mut hint) = hint_from(data) {
                 hint.hidden = true;
+                hint.record = Some(index);
+                hint.qa = data["qa"].as_u64().map(|n| n as usize);
                 self.hints.push(hint);
             }
         }
@@ -334,6 +356,16 @@ impl Desktop {
             } else if let Some(mut h) = hint_from(item) {
                 h.pinned = true;
                 self.hints.push(h)
+            }
+        }
+        for h in &self.hints {
+            if h.hidden
+                && h.record
+                    .and_then(|i| opportunities::history(&self.topics).get(i))
+                    .and_then(opportunities::stage)
+                    == Some(Stage::Live)
+            {
+                opportunities::change(&mut self.topics, h, Stage::Unaddressed);
             }
         }
     }
@@ -427,7 +459,12 @@ impl Desktop {
         }
     }
     pub(super) fn output(&self, mode: &str) -> &str {
-        self.streams.get(mode).map_or("", |s| &s.output)
+        let out = self.streams.get(mode).map_or("", |s| s.output.as_str());
+        if mode == "ask" {
+            crate::notes::visible_answer(out)
+        } else {
+            out
+        }
     }
     pub(super) fn can_ask(&self) -> bool {
         !self.session.queued.contains_key("ask")
@@ -447,7 +484,8 @@ impl Desktop {
     }
     // The pointer can stay in the list while its last timed item is pinned or replaced.
     pub(super) fn reading_hints(&self) -> bool {
-        self.hover && self.hints.iter().any(|h| !h.hidden && !h.pinned)
+        (self.hover || self.session.timers_paused)
+            && self.hints.iter().any(|h| !h.hidden && !h.pinned)
     }
 
     fn hold_presentation(&self) -> bool {
@@ -595,11 +633,22 @@ impl Desktop {
             cx.notify();
         }
         if !self.reading_hints() && !self.paused && self.recording {
+            let mut expired = false;
             for h in &mut self.hints {
                 if !h.hidden && !h.pinned {
                     h.remaining = h.remaining.saturating_sub(dt);
                     h.hidden = h.remaining.is_zero();
+                    if h.hidden && h.record.is_some() {
+                        opportunities::change(&mut self.topics, h, Stage::Unaddressed);
+                        expired = true;
+                    }
                 }
+            }
+            if expired {
+                if let Err(e) = self.save_topics(cx) {
+                    self.message = e;
+                }
+                cx.notify();
             }
         }
         if self.busy.is_some() || self.session.finishing && !self.streams.is_empty() {
@@ -705,26 +754,29 @@ impl Desktop {
                     && !preview.lines().any(|l| l.starts_with("Ja · "))
             });
             let interim = self.interim_due(preview);
-            let due = if mixed {
-                fresh_comment || self.session.hint_requested || self.session.retry_hint_at.is_some()
-            } else {
-                self.session.urgent
-                    || self.session.hint_requested
-                    || interim
-                    || self.session.retry_hint_at.is_some()
-                    || self.session.hint_due.map_or_else(
-                        || {
-                            ms.saturating_sub(self.last_hint) >= self.hint_interval(cx)
-                                && (self.session.hinted != self.transcript)
-                        },
-                        |at| {
-                            ms >= at
-                                && (board::overlap(&self.turns)
-                                    || preview.is_empty()
-                                    || self.prefs.listen && remote_preview(preview))
-                        },
-                    )
-            };
+            let due = self.session.qa_due.is_some()
+                || if mixed {
+                    fresh_comment
+                        || self.session.hint_requested
+                        || self.session.retry_hint_at.is_some()
+                } else {
+                    self.session.urgent
+                        || self.session.hint_requested
+                        || interim
+                        || self.session.retry_hint_at.is_some()
+                        || self.session.hint_due.map_or_else(
+                            || {
+                                ms.saturating_sub(self.last_hint) >= self.hint_interval(cx)
+                                    && (self.session.hinted != self.transcript)
+                            },
+                            |at| {
+                                ms >= at
+                                    && (board::overlap(&self.turns)
+                                        || preview.is_empty()
+                                        || self.prefs.listen && remote_preview(preview))
+                            },
+                        )
+                };
             let waiting_preview =
                 !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
             let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
@@ -930,7 +982,7 @@ impl Desktop {
         } else {
             Value::Null
         };
-        let active = self
+        let mut active = self
             .hints
             .iter()
             .filter(|h| {
@@ -944,6 +996,9 @@ impl Desktop {
             })
             .map(|h| (h.hint_id, h.text.clone(), h.intent.clone()))
             .collect::<Vec<_>>();
+        if mode == "memory" {
+            active.extend(self.include_waiting());
+        }
         let sent = Sent {
             tag,
             rows: self.turns.clone(),
@@ -966,6 +1021,7 @@ impl Desktop {
         // Keep the full evidence locally. Continuations need the current subject,
         // recent facts and stable ids, not a growing archive of quotes.
         for topic in &mut extra.topics {
+            topic.fields.remove("timeline");
             if topic.related.len() > 3 {
                 topic.related.drain(..topic.related.len() - 3);
             }
@@ -1129,6 +1185,31 @@ impl Desktop {
         json!({"microphone_active":count>0,"local_turn_count":count})
     }
     fn guidance(&mut self, priority: String, requested: bool, cx: &App) -> Option<Value> {
+        let qa = self
+            .session
+            .qa_due
+            .or_else(|| self.questions.iter().rposition(|q| q.answer.is_some()))
+            .filter(|_| self.prefs.use_qa)
+            .and_then(|i| {
+                self.questions
+                    .get(i)
+                    .filter(|q| q.answer.is_some())
+                    .map(|q| (i, q))
+            })
+            .map(|(i, q)| {
+                let id = q
+                    .topic_id
+                    .as_deref()
+                    .filter(|id| {
+                        self.topics
+                            .topics
+                            .iter()
+                            .any(|t| t.fields.get("id").is_some_and(|v| v == id))
+                    })
+                    .unwrap_or_default();
+                (i, id.to_owned())
+            });
+        let explore = self.session.qa_due.is_some() && self.prefs.use_qa;
         let prior = self
             .hints
             .iter()
@@ -1189,6 +1270,8 @@ impl Desktop {
             && self.prefs.listen
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
         let reword = requested && !prior.is_empty();
+        let explicitly_requested = requested;
+        let requested = requested || explore;
 
         self.session.retry_hint_at = None;
         self.session.priority.clear();
@@ -1232,6 +1315,7 @@ impl Desktop {
             );
             return None;
         }
+        self.session.qa_due = None;
         let mut echoes = hints::spoken(&self.transcript);
         echoes.extend(hints::spoken(&interim));
         if self.prefs.use_qa
@@ -1246,6 +1330,7 @@ impl Desktop {
         }
         self.session.hint_run = Some(hints::HintRun {
             commentary: coach,
+            qa,
             prior,
             priority: priority.clone(),
             invited: overlapping || coach || requested || listening || direct,
@@ -1257,7 +1342,7 @@ impl Desktop {
                             speaker == "Ja" && actions::question_mark(words)
                         })
                 }),
-            requested: requested || !priority.is_empty(),
+            requested: explicitly_requested || !priority.is_empty(),
             reword,
             echoes,
             goal: self.get("goal", cx),
@@ -1287,7 +1372,8 @@ impl Desktop {
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "direct":direct && !requested && !self.session.finishing,
             "priority":priority,"interim":interim,
-            "requested":requested,"while_listening":listening,
+            "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
+            "opportunities": opportunities::pending(&self.topics).take(12).map(|(_,r)|json!({"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
             "resolved":self.topics.memory["resolved_hints"],
@@ -1336,7 +1422,10 @@ impl Desktop {
             recent_hints: history
                 .iter()
                 .rev()
+                .filter(|h| h["at"].is_u64())
                 .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
                 .rev()
                 .filter_map(|h| {
                     let text = h["text"].as_str()?.chars().take(480).collect::<String>();
@@ -1350,24 +1439,32 @@ impl Desktop {
                 .active
                 .iter()
                 .enumerate()
-                .map(
-                    |(index, (_, text, intent))| json!({"index":index,"text":text,"intent":intent}),
-                )
+                .map(|(index, (id, text, intent))| {
+                    let mut data = json!({"index":index,"text":text,"intent":intent});
+                    if let Some(h) = self.hints.iter().find(|h| h.hint_id == *id) {
+                        data["topic"] = json!(h.topic);
+                        data["kind"] = json!(h.kind);
+                    }
+                    data
+                })
                 .collect(),
             last_qa: self
-                .questions
-                .iter()
-                .rev()
-                .find(|q| self.prefs.use_qa && q.answer.is_some())
-                .map(|q| {
+                .session
+                .hint_run
+                .as_ref()
+                .and_then(|run| run.qa.as_ref())
+                .filter(|_| mode == "hint" && self.prefs.use_qa)
+                .and_then(|(i, topic)| self.questions.get(*i).map(|q| (i, topic, q)))
+                .map(|(i, topic, q)| {
                     format!(
-                        "{} {}",
+                        "qa={i} topic={}\nPrivate question: {}\nAI hypothesis: {}",
+                        topic,
                         q.question.chars().take(350).collect::<String>(),
                         q.answer
                             .as_deref()
                             .unwrap_or_default()
                             .chars()
-                            .take(1100)
+                            .take(1050)
                             .collect::<String>()
                     )
                 }),
@@ -1454,6 +1551,18 @@ impl Desktop {
                     if current && let Some(questions) = questions {
                         match questions {
                             Ok(rows) => {
+                                if v.recording
+                                    && v.prefs.use_qa
+                                    && v.prefs.automatic
+                                    && reply.is_ok()
+                                    && let Some(draft) = &v.session.active_question
+                                    && draft.request_id.is_some()
+                                    && let Some(i) = rows.iter().position(|q| {
+                                        q.request_id == draft.request_id && q.answer.is_some()
+                                    })
+                                {
+                                    v.session.qa_due = Some(i);
+                                }
                                 v.questions = rows;
                                 v.ui.answer_scroll.scroll_to_bottom();
                             }
@@ -1662,6 +1771,14 @@ impl Desktop {
                     .hints
                     .iter()
                     .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
+                && h.record.is_none_or(|i| {
+                    opportunities::history(&topics).get(i).is_some_and(|r| {
+                        matches!(
+                            opportunities::stage(r),
+                            Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
+                        )
+                    })
+                })
             {
                 hints::remember_resolution(&mut topics, h, answer.turn_id, &answer.quote);
             }

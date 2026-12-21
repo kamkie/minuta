@@ -135,6 +135,7 @@ pub(super) fn merge(
     }
     // Retire pending proposals from older archives. Memory now owns closure.
     memory.as_object_mut()?.remove("reviews");
+    let mut proposals = vec![];
     let prior_len = state.topics.len();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
@@ -255,7 +256,8 @@ pub(super) fn merge(
                 } else {
                     q["index"].is_u64() && q["index"] == turn["index"]
                 };
-                same && q["quote"].as_str().is_some_and(|s| s.contains('?'))
+                same && (kind == Kind::Question
+                    || q["quote"].as_str().is_some_and(|s| s.contains('?')))
             })
         {
             continue;
@@ -265,6 +267,25 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
+        let timeline = item.fields.entry("timeline").or_insert(json!([]));
+        if let Some(rows) = timeline.as_array_mut() {
+            if rows.is_empty()
+                && let Some(prior) = old.and_then(|t| t.fields.get("evidence"))
+                && *prior != proof
+            {
+                rows.push(prior.clone());
+            }
+            if !rows.contains(&proof) {
+                rows.push(proof.clone());
+            }
+        }
+        let summary = field(change, "summary", 600);
+        if !summary.is_empty() {
+            item.fields.insert("summary".into(), json!(summary));
+        }
+        if !resolved && let Some(data) = change.get("opportunity") {
+            proposals.push((super::board::topic_key(&item), data, proof.clone()));
+        }
         if fact && let Some(turn_id) = turn["turn_id"].as_u64() {
             let detail = |key| {
                 if kind == Kind::Action {
@@ -332,6 +353,9 @@ pub(super) fn merge(
         } else {
             state.topics.push(item);
         }
+    }
+    for (topic, data, proof) in proposals {
+        super::opportunities::propose(state, &topic, data, &proof);
     }
     Some(())
 }
@@ -410,6 +434,34 @@ pub(super) fn reconcile_turns(
             })
         });
     }
+    if let Some(history) = state
+        .memory
+        .get_mut("history")
+        .and_then(Value::as_array_mut)
+    {
+        for item in history {
+            let valid = |proof: &Value| {
+                rows.iter().any(|r| {
+                    !muted.contains(&r.turn_id)
+                        && proof["turn_id"] == r.turn_id
+                        && proof["quote"].as_str().is_some_and(|q| {
+                            r.manual_edit.as_deref().unwrap_or(&r.raw_text).contains(q)
+                                || r.visible().contains(q)
+                        })
+                })
+            };
+            if item["resolution"].is_object() && !valid(&item["resolution"]) {
+                item["resolution"] = Value::Null;
+                item["state"] = json!(super::Stage::Unaddressed);
+            }
+            if item["source"].is_object()
+                && !valid(&item["source"])
+                && super::opportunities::waiting(item)
+            {
+                item["state"] = json!(super::Stage::Dismissed);
+            }
+        }
+    }
     state.highlights.retain(|h| {
         rows.iter().any(|r| {
             !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.raw_text.contains(&h.quote)
@@ -424,6 +476,17 @@ pub(super) fn reconcile_turns(
                     && r.raw_text.contains(&h.quote)
             })
         });
+        if let Some(rows_history) = topic
+            .fields
+            .get_mut("timeline")
+            .and_then(Value::as_array_mut)
+        {
+            let count = rows_history.len();
+            rows_history.retain_mut(|v| refresh(v, &lines, rows));
+            if count != rows_history.len() {
+                topic.fields.remove("summary");
+            }
+        }
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {
             if let Some(v) = topic.fields.get_mut(key)
@@ -434,6 +497,7 @@ pub(super) fn reconcile_turns(
             }
         }
         if !valid {
+            topic.fields.remove("summary");
             if topic.fields.get("manual") != Some(&Value::Bool(true)) {
                 topic.status = TopicStatus::Open;
             }
