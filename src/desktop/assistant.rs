@@ -1495,14 +1495,75 @@ impl Desktop {
             "minuta":minuta
         }))
     }
+    // Board continuations omit the general context. Keep the latest role, objective
+    // and recently discussed gaps available even across a socket checkpoint.
+    fn coaching(&self, sent: &Sent) -> Value {
+        let memory = &self.topics.memory;
+        let origin = if sent.goal.trim().is_empty() {
+            "unset"
+        } else if memory["auto_goal"] == sent.goal {
+            "automatic"
+        } else {
+            "user"
+        };
+        let mut coaching = json!({
+            "role":memory["role"], "purpose":memory["purpose"],
+            "goal_source":origin, "goal":sent.goal.chars().take(600).collect::<String>()
+        });
+        if self.session.hint_run.is_some() {
+            let recent = sent
+                .rows
+                .iter()
+                .rev()
+                .take(12)
+                .map(|row| row.turn_id)
+                .collect::<Vec<_>>();
+            let mut gaps = Vec::new();
+            for topic in sent.before.iter().filter(|t| conversation::open(t)) {
+                for q in &topic.questions {
+                    if !q.pending() || q.gaps.is_empty() {
+                        continue;
+                    }
+                    let Some(position) = q
+                        .answer
+                        .iter()
+                        .chain(&q.sources)
+                        .filter_map(|proof| proof["turn_id"].as_u64())
+                        .filter_map(|id| recent.iter().position(|&n| n == id))
+                        .min()
+                    else {
+                        continue;
+                    };
+                    gaps.push((position, topic, q));
+                }
+            }
+            gaps.sort_by_key(|entry| entry.0);
+            coaching["recent_gaps"] = json!(
+                gaps.into_iter()
+                    .take(3)
+                    .map(|(_, topic, q)| json!({
+                        "topic":board::topic_key(topic), "intent":q.intent, "gaps":q.gaps
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            coaching["remote_caption"] = json!(remote_preview(
+                self.meter["preview"].as_str().unwrap_or_default()
+            ));
+        }
+        coaching
+    }
+
     fn extra(
         &self,
         sent: &Sent,
         batch: Vec<Value>,
         image: Option<String>,
-        guidance: Value,
+        mut guidance: Value,
     ) -> crate::notes::Extra {
         let memory = &self.topics.memory;
+        if sent.mode == "memory" {
+            guidance["coaching"] = self.coaching(sent);
+        }
         let history = memory["history"]
             .as_array()
             .map(Vec::as_slice)
@@ -2017,6 +2078,54 @@ impl Desktop {
         true
     }
 
+    // A draft is only useful at the end of the answer it belongs to. Validate
+    // against the merged board and the current caption before normal ranking.
+    fn paused_follow_up(
+        &self,
+        topics: &store::MeetingTopics,
+        run: &hints::HintRun,
+        sent: &Sent,
+    ) -> Option<Value> {
+        if run.requested
+            || run.direct
+            || run.explore
+            || run.commentary
+            || !self.prefs.analysis
+            || !self.prefs.automatic
+            || !self.prefs.listen
+            || self.paused
+            || self.meter["interrupted"] == true
+            || self.meter["preview"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.transcript != sent.snapshot
+            || self.hints.iter().any(|h| !h.hidden)
+            || !self.session.held_hints.is_empty()
+            || topics.memory["phase"] != "discussion"
+        {
+            return None;
+        }
+        let last = self.turns.last()?.turn_id;
+        let line = self.lines.last()?;
+        if live::muted_line(line) || live::local(actions::split_line(line).1) {
+            return None;
+        }
+        opportunities::pending(topics).find_map(|(_, row)| {
+            let question = opportunities::linked_question(topics, row)?;
+            (opportunities::stage(row) == Some(Stage::Pending)
+                && row["source"]["turn_id"] == last
+                && matches!(row["kind"].as_str(), Some("ask" | "clarify" | "challenge"))
+                && question.state == store::AnswerState::Partial
+                && !question.gaps.is_empty()
+                && question.answer.as_ref()?["turn_id"] == last
+                && question
+                    .sources
+                    .iter()
+                    .any(|source| source["speaker"] == "Ja"))
+            .then(|| row.clone())
+        })
+    }
+
     fn complete_memory(
         &mut self,
         sent: Sent,
@@ -2029,8 +2138,8 @@ impl Desktop {
         let BoardUpdate {
             addressed,
             corrections,
-            hints,
-            hint_skip,
+            mut hints,
+            mut hint_skip,
         } = match merge_memory(
             &mut topics,
             &sent.snapshot,
@@ -2105,6 +2214,13 @@ impl Desktop {
         let mut held = None;
         let mut outcome = None;
         if let Some(mut run) = run {
+            if hints.is_empty()
+                && hint_skip == Some("mid_answer")
+                && let Some(draft) = self.paused_follow_up(&topics, &run, &sent)
+            {
+                hints.push(draft);
+                hint_skip = None;
+            }
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
@@ -2223,6 +2339,174 @@ mod hint_replay;
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+
+    #[gpui_kit::test]
+    fn coaching_follows_role_changes_and_keeps_an_accepted_goal(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.captions(
+                    "[00:01] Ja · What changed?\n[00:03] Ada · The queue grew.".into(),
+                    cx,
+                );
+                let sent = |v: &super::Desktop| super::Sent {
+                    mode: "memory",
+                    tag: Default::default(),
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: v.topics.goal.clone(),
+                    before: v.topics.topics.clone(),
+                    active: vec![],
+                    first: 0,
+                    cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                    more: false,
+                };
+                assert_eq!(v.coaching(&sent(v))["goal_source"], "unset");
+                let update = |role: &str, purpose: &str| {
+                    json!({
+                        "phase":"discussion", "changes":[], "hints":[],
+                        "role":role, "purpose":purpose, "suggested_goal":purpose
+                    })
+                    .to_string()
+                };
+                v.ui.notes.goal_open = true;
+                v.complete_memory(sent(v), update("Listener", "Learn what changed"), None, cx);
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.topics.goal, "Learn what changed");
+                v.ui.notes.goal_open = false;
+                assert_eq!(v.coaching(&sent(v))["purpose"], "Learn what changed");
+                assert_eq!(v.coaching(&sent(v))["goal_source"], "automatic");
+                for wording in ["Check what changed", "Understand what changed"] {
+                    let paraphrase = json!({
+                        "phase":"discussion", "changes":[], "hints":[],
+                        "role":"Listener", "purpose":"Learn what changed", "suggested_goal":wording
+                    });
+                    v.complete_memory(sent(v), paraphrase.to_string(), None, cx);
+                    assert!(v.goal_suggestion().is_none());
+                }
+                v.complete_memory(
+                    sent(v),
+                    update("Incident lead", "Coordinate recovery"),
+                    None,
+                    cx,
+                );
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.topics.goal, "Learn what changed");
+                assert_eq!(v.coaching(&sent(v))["role"], "Incident lead");
+                v.meter["ms"] = json!(v.ms() + 60_000);
+                v.ui.notes.goal_open = true;
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.topics.goal, "Learn what changed");
+                v.ui.notes.goal_open = false;
+                v.adopt_goal(w, cx).unwrap();
+                let extra = v.extra(&sent(v), vec![], None, json!({"live_hints":false}));
+                assert_eq!(extra.guidance["coaching"]["role"], "Incident lead");
+                assert_eq!(extra.guidance["coaching"]["goal"], "Coordinate recovery");
+                assert!(extra.guidance["coaching"]["recent_gaps"].is_null());
+                v.click(super::A::UseGoal, w, cx);
+                v.complete_memory(
+                    sent(v),
+                    update("Presenter", "Explain the results"),
+                    None,
+                    cx,
+                );
+                v.adopt_goal(w, cx).unwrap();
+                assert_eq!(v.coaching(&sent(v))["goal_source"], "user");
+                assert_eq!(v.coaching(&sent(v))["role"], "Presenter");
+                assert_eq!(v.topics.goal, "Coordinate recovery");
+                let saved = store::topics(&v.backend.root.join(v.id.as_ref().unwrap())).unwrap();
+                assert_eq!(saved.goal, "Coordinate recovery");
+                assert_eq!(saved.memory["role"], "Presenter");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn coaching_rechecks_recent_partial_answers_as_the_speaker_pauses(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.captions(
+                    "[00:01] Ja · Who owns this and when?\n[00:05] Ada · I do.".into(),
+                    cx,
+                );
+                v.meter = json!({"preview":"Ada · I can ship"});
+                v.session.hint_run = Some(Default::default());
+                let topic = json!({
+                    "id":"release","title":"Rollout","status":"open","questions":[
+                        {"intent":"when","text":"Who and when?","sources":[{"turn_id":1,"speaker":"Ja"}],
+                         "answer":{"turn_id":2},"state":"partial","gaps":["Date"]},
+                        {"intent":"old","text":"Where?","sources":[{"turn_id":77}],
+                         "state":"partial","gaps":["Room"]}
+                    ]
+                });
+                let mut sent = super::Sent {
+                    mode: "memory",
+                    tag: Default::default(),
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: String::new(),
+                    active: vec![],
+                    first: 0,
+                    cursor: vec![],
+                    more: false,
+                    before: vec![serde_json::from_value(topic).unwrap()],
+                };
+                let data = v.coaching(&sent);
+                assert_eq!(data["remote_caption"], true);
+                let mut board = store::MeetingTopics {
+                    topics:sent.before.clone(),
+                    memory:json!({"phase":"discussion","history":[{
+                        "state":"pending","kind":"clarify","intent":"when","id":"release",
+                        "text":"What is the ship date?", "source":{"turn_id":2}
+                    }]}),
+                    ..Default::default()
+                };
+                let mut run = super::hints::HintRun::default();
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                assert_eq!(
+                    data["recent_gaps"],
+                    json!([{"topic":"release","intent":"when","gaps":["Date"]}])
+                );
+                v.meter["preview"] = json!("");
+                assert_eq!(v.coaching(&sent)["remote_caption"], false);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_some());
+                v.meter["interrupted"]=json!(true);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                v.meter["interrupted"]=json!(false);
+                v.captions(
+                    format!("{}\n[00:07] Ada · I can ship next week.",v.transcript),
+                    cx,
+                );
+                sent.snapshot.clone_from(&v.transcript);
+                sent.rows.clone_from(&v.turns);
+                board.topics[0].questions[0].answer=Some(json!({"turn_id":3}));
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                let revision = json!({"kind":"clarify","intent":"when","text":"Which day next week?"});
+                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":3}));
+                assert_eq!(super::opportunities::history(&board).len(),1);
+                assert!(board.memory["history"][0]["at"].is_null());
+                let draft=v.paused_follow_up(&board,&run,&sent).unwrap();
+                let mut live=vec![];
+                assert_eq!(run.publish_items(&[draft],&mut board,&mut live,8000),"shown");
+                assert_eq!(live[0].text,"Which day next week?");
+                assert_eq!(board.memory["history"][0]["at"],8000);
+                assert!(board.memory["history"][0]["previous"].is_null());
+                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":4}));
+                assert_eq!(board.memory["history"][0]["source"]["turn_id"],3);
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                board.memory["history"][0]["state"]=json!("pending");
+                board.topics[0].questions[0].state=store::AnswerState::Answered;
+                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
+                sent.before[0].questions[0].state = store::AnswerState::Answered;
+                assert_eq!(v.coaching(&sent)["recent_gaps"], json!([]));
+            })
+        });
+    }
 
     #[tokio::test]
     #[ignore = "Streams a synthetic meeting and questions using a personal Claude or Gemini profile"]

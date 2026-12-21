@@ -342,21 +342,30 @@ pub(super) fn merge(
     merge_notes(&mut state.memory, available, data);
     let memory = &mut state.memory;
     memory["phase"] = json!(phase);
+    let mut perspective_changed = false;
+    for (key, limit) in [("focus", 600), ("role", 160), ("purpose", 400)] {
+        let text = field(data, key, limit);
+        if !text.is_empty() {
+            perspective_changed |= key != "focus" && memory[key] != text;
+            memory[key] = json!(text);
+        }
+    }
+    let automatic = !state.goal.is_empty() && memory["auto_goal"] == state.goal;
+    if automatic && perspective_changed {
+        // A queued revision belongs to the previous role and purpose.
+        memory["suggested_goal"] = Value::Null;
+    }
     let suggestion = field(data, "suggested_goal", 600);
-    if state.goal.trim().is_empty()
+    if (state.goal.trim().is_empty() || automatic && perspective_changed)
         && !suggestion.is_empty()
+        && suggestion != state.goal
         && !goal_dismissed(memory, &suggestion)
     {
         memory["suggested_goal"] = json!(suggestion);
     }
-    for key in ["focus", "role", "purpose"] {
-        let text = field(data, key, 600);
-        if !text.is_empty() {
-            memory[key] = json!(text);
-        }
-    }
     if phase == "listening"
         && state.goal.trim().is_empty()
+        && memory["purpose"].as_str().is_none_or(str::is_empty)
         && !turns.iter().take(new.end).any(|t| t["speaker"] == "Ja")
     {
         memory["purpose"] = memory["focus"].clone();
@@ -1516,7 +1525,7 @@ mod tests {
             merge(&mut state,&[],&remote,0..2,&json!({"phase":phase,"focus":"Now","purpose":"Old","changes":[change("Unrelated")]}), Some("")).unwrap();
             assert_eq!(state.topics.len(), 1);
             if phase == "listening" {
-                assert_eq!(state.memory["purpose"], "Now");
+                assert_eq!(state.memory["purpose"], "Old");
             }
         }
         assert!(

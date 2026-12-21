@@ -102,6 +102,7 @@ pub(super) struct MeetingSession {
     pub note_due: Option<u64>,
     pub refresh_board: bool,
     pub goal_requested: bool,
+    pub last_auto_goal_ms: Option<u64>,
     pub update_highlights: bool,
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
@@ -582,7 +583,9 @@ impl Desktop {
                 let value = if self.ui.preview_goal.is_some() {
                     self.get("goal_suggestion", cx)
                 } else {
-                    self.goal_suggestion()
+                    self.topics.memory["auto_goal"]
+                        .as_str()
+                        .or_else(|| self.goal_suggestion())
                         .unwrap_or(&self.topics.goal)
                         .to_owned()
                 };
@@ -590,6 +593,7 @@ impl Desktop {
                     let old = self.get("goal", cx);
                     let mut next = self.topics.clone();
                     next.memory["auto_goal"] = Value::Null;
+                    next.memory["suggested_goal"] = Value::Null;
                     next.memory["goal_cleared"] = json!(false);
                     self.set("goal", value.trim(), w, cx);
                     if let Err(e) = self.commit_topics(next, cx) {
@@ -601,9 +605,9 @@ impl Desktop {
                 }
             }
             A::EditGoal => {
-                if let Some(value) = self
-                    .goal_suggestion()
-                    .or_else(|| self.topics.memory["auto_goal"].as_str())
+                if let Some(value) = self.topics.memory["auto_goal"]
+                    .as_str()
+                    .or_else(|| self.goal_suggestion())
                     .map(str::to_owned)
                 {
                     self.set("goal_suggestion", value.clone(), w, cx);
@@ -617,8 +621,8 @@ impl Desktop {
                     .ui
                     .preview_goal
                     .as_deref()
-                    .or_else(|| self.goal_suggestion())
                     .or_else(|| self.topics.memory["auto_goal"].as_str())
+                    .or_else(|| self.goal_suggestion())
                     .map(str::to_owned)
                 else {
                     return Ok(());
