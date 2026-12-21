@@ -106,9 +106,11 @@ fn update_question(
     let end = proof["index"].as_u64().unwrap_or_default() as usize;
     let asked = change["asked"].as_u64().and_then(|i| turns.get(i as usize));
     let mut ids = Vec::new();
+    // A bad optional source leaves the question unchanged. The containing change
+    // already has independently checked evidence from a new turn.
     if let Some(list) = change["question_turn_ids"].as_array() {
         for v in list {
-            let Some(id) = v.as_u64() else { return false };
+            let Some(id) = v.as_u64() else { return true };
             ids.push(id);
         }
     }
@@ -131,7 +133,7 @@ fn update_question(
     let mut sources = vec![];
     for id in ids {
         let Some((index, t)) = turns.iter().enumerate().find(|(_, t)| t["turn_id"] == id) else {
-            return false;
+            return true;
         };
         let text = t["text"].as_str().unwrap_or_default();
         if index > end
@@ -143,7 +145,7 @@ fn update_question(
                     .iter()
                     .any(|q| q.sources.iter().any(|s| s["turn_id"] == id)))
         {
-            return false;
+            return true;
         }
         sources.push(evidence(t, text));
     }
@@ -772,6 +774,40 @@ pub(super) fn corrections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_question_links_preserve_independently_quoted_legacy_updates() {
+        let turns=(0..6).map(|i|json!({"index":i,"turn_id":i+1,"text":"The release is ready.","speaker":"Ada","muted":i==3})).collect::<Vec<_>>();
+        for refs in [
+            json!({"asked":0}),
+            json!({"asked":3}),
+            json!({"question_turn_ids":[999]}),
+        ] {
+            let mut board: MeetingTopics = serde_json::from_value(
+                json!({"topics":[{"title":"Release","id":"release","status":"open"}]}),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            let mut change = json!({"id":"release","turn_id":6,"quote":"release is ready","text":"Ready","state":"answered","known":"Ready"});
+            change
+                .as_object_mut()
+                .unwrap()
+                .extend(refs.as_object().unwrap().clone());
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                5..6,
+                &json!({"phase":"discussion","changes":[change]}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(board.topics[0].questions.is_empty());
+            assert!(!open(&board.topics[0]));
+            assert_eq!(board.topics[0].fields["evidence"]["turn_id"], 6);
+            assert_eq!(board.topics[0].related.len(), 1);
+        }
+    }
+
     #[test]
     fn spoken_questions_span_turns_and_close_independently() {
         let turns = [
