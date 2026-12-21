@@ -706,7 +706,7 @@ pub(super) fn reconcile_turns(
             rows.iter().any(|r| {
                 !muted.contains(&r.turn_id)
                     && note["turn_id"] == r.turn_id
-                    && note["quote"].as_str().is_none_or(|q|r.supports_result(q))
+                    && note["quote"].as_str().is_none_or(|q| r.supports_result(q))
             })
         });
     }

@@ -533,8 +533,10 @@ impl TranscriptTurn {
         }
     }
     // A user edit supersedes an outcome, while the original quote remains in history.
-    pub fn supports_result(&self,quote:&str)->bool{
-        self.manual_edit.as_deref().map_or_else(||self.supports(quote),|s|s.contains(quote))
+    pub fn supports_result(&self, quote: &str) -> bool {
+        self.manual_edit
+            .as_deref()
+            .map_or_else(|| self.supports(quote), |s| s.contains(quote))
     }
     pub fn supports(&self, quote: &str) -> bool {
         self.raw_text.contains(quote) || self.evidence_text().contains(quote)

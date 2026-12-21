@@ -77,7 +77,11 @@ pub(super) struct Addressed {
 impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter().any(|r| {
-            r.turn_id == self.turn_id && r.manual_edit.as_deref().unwrap_or(r.evidence_text()).contains(&self.quote)
+            r.turn_id == self.turn_id
+                && r.manual_edit
+                    .as_deref()
+                    .unwrap_or(r.evidence_text())
+                    .contains(&self.quote)
         })
     }
 }
@@ -1014,7 +1018,11 @@ impl Desktop {
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
             self.session.recheck_request = replay.map(|_| tag.request_id);
-            if replay.is_none() {self.session.recheck=None;} else {self.session.retry_analysis_at=None;}
+            if replay.is_none() {
+                self.session.recheck = None;
+            } else {
+                self.session.retry_analysis_at = None;
+            }
             if let Some(i) = replay {
                 let row = &self.turns[i];
                 guidance["corrected_turn"] = json!(row.turn_id);
@@ -1818,7 +1826,7 @@ impl Desktop {
             if mode == "memory" {
                 self.session.socket.invalidate();
                 self.session.goal_requested = false;
-                self.finish_recheck(&sent,true);
+                self.finish_recheck(&sent, true);
             }
             if let Some(mut run) = run {
                 run.discard(&mut self.hints);
@@ -1843,9 +1851,11 @@ impl Desktop {
                     run.discard(&mut self.hints);
                     self.log_hint(run, "failed");
                 }
-                if self.session.recheck_request==Some(sent.tag.request_id) && mode=="memory" {
-                    let transient=matches!(error,crate::notes::Failure::Transient(_));
-                    if !self.finish_recheck(&sent,transient){self.message=error.message();}
+                if self.session.recheck_request == Some(sent.tag.request_id) && mode == "memory" {
+                    let transient = matches!(error, crate::notes::Failure::Transient(_));
+                    if !self.finish_recheck(&sent, transient) {
+                        self.message = error.message();
+                    }
                     return;
                 }
                 if mode == "memory"
@@ -1940,20 +1950,31 @@ impl Desktop {
         }
     }
     // Retry a corrected turn once, including in an archived meeting without a live timer.
-    fn finish_recheck(&mut self,sent:&Sent,retry:bool)->bool{
-        if self.session.recheck_request!=Some(sent.tag.request_id){return false}
-        self.session.recheck_request=None;
-        self.session.socket.invalidate();
-        if self.session.recheck.is_some_and(|id|sent.rows.get(sent.first).is_none_or(|r|r.turn_id!=id)){
+    fn finish_recheck(&mut self, sent: &Sent, retry: bool) -> bool {
+        if self.session.recheck_request != Some(sent.tag.request_id) {
             return false;
         }
-        if retry && !self.session.recheck_retried && self.session.recheck.is_some() && !self.session.finishing && !self.session.stopping {
-            self.session.recheck_retried=true;
-            self.session.queued.insert("memory",None);
+        self.session.recheck_request = None;
+        self.session.socket.invalidate();
+        if self
+            .session
+            .recheck
+            .is_some_and(|id| sent.rows.get(sent.first).is_none_or(|r| r.turn_id != id))
+        {
+            return false;
+        }
+        if retry
+            && !self.session.recheck_retried
+            && self.session.recheck.is_some()
+            && !self.session.finishing
+            && !self.session.stopping
+        {
+            self.session.recheck_retried = true;
+            self.session.queued.insert("memory", None);
             return true;
         }
-        self.session.recheck=None;
-        self.session.recheck_retried=false;
+        self.session.recheck = None;
+        self.session.recheck_retried = false;
         false
     }
     fn retry_analysis(&mut self, run: Option<&hints::HintRun>, cx: &App) -> bool {
@@ -2025,8 +2046,10 @@ impl Desktop {
                 if let Some(run) = &run {
                     self.log_hint(run, "invalid");
                 }
-                if self.session.recheck_request==Some(sent.tag.request_id) {
-                    if !self.finish_recheck(&sent,true){ self.message=e; }
+                if self.session.recheck_request == Some(sent.tag.request_id) {
+                    if !self.finish_recheck(&sent, true) {
+                        self.message = e;
+                    }
                 } else if !self.retry_analysis(run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
@@ -2108,7 +2131,11 @@ impl Desktop {
                 run.skipped(&items, "save_failed");
                 self.log_hint(&run, "failed");
             }
-            if rechecking {self.finish_recheck(&sent,false);}else{self.session.failed.push(mode);}
+            if rechecking {
+                self.finish_recheck(&sent, false);
+            } else {
+                self.session.failed.push(mode);
+            }
             self.message = e;
             return;
         }
@@ -2152,8 +2179,8 @@ impl Desktop {
             self.message = e;
         }
         if rechecking {
-            self.finish_recheck(&sent,false);
-            self.session.memory_due=self.ms();
+            self.finish_recheck(&sent, false);
+            self.session.memory_due = self.ms();
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();

@@ -248,7 +248,7 @@ impl Desktop {
             .confirm(tr("Transcript corrected", "Poprawiono transkrypcję"));
         if self.prefs.analysis && self.has_meeting_speech() {
             self.session.recheck = Some(id);
-            self.session.recheck_retried=false;
+            self.session.recheck_retried = false;
             self.request("memory", w, cx)?;
         }
         Ok(())
