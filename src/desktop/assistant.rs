@@ -1923,12 +1923,13 @@ impl Desktop {
                     })
                 })
             {
-                hints::remember_resolution(&mut topics, h, answer.turn_id, &answer.quote);
-                if answer.attempted
-                    && let Some(i) = h.record
-                {
-                    topics.memory["history"][i]["resolution"]["outcome"] = json!("tested_unknown");
-                }
+                hints::remember_resolution(
+                    &mut topics,
+                    h,
+                    answer.turn_id,
+                    &answer.quote,
+                    answer.attempted,
+                );
             }
         }
         topics.memory["cursor"] = json!(sent.cursor);

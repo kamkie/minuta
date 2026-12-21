@@ -282,7 +282,7 @@ mod tests {
         let before = state.topics.clone();
         let answer = json!({"phase":"discussion","changes":[{"id":"item-1","state":"answered","known":"Extra nodes","summary":"Extra nodes increased spending","turn_id":2,"quote":"More nodes","gaps":[]}]});
         conversation::merge(&mut state, &before, &turns, 1..2, &answer, Some("")).unwrap();
-        hints::remember_resolution(&mut state, &live[0], 2, "More nodes");
+        hints::remember_resolution(&mut state, &live[0], 2, "More nodes", false);
         assert_eq!(
             state.topics[0].fields["timeline"].as_array().unwrap().len(),
             2
