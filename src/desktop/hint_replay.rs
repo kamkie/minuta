@@ -64,6 +64,7 @@ async fn participant_hint_fork() {
                 &reply,
                 0..rows.len(),
                 MemoryContext {
+                    live: None,
                     before: &[],
                     active: &[],
                     notes: Some(""),
@@ -176,6 +177,7 @@ async fn replay(socket: bool) {
                 &raw,
                 first..count,
                 MemoryContext {
+                    live: None,
                     before: &extra.topics,
                     active: &[],
                     notes: Some(""),

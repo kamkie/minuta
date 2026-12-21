@@ -2793,6 +2793,7 @@ fn commentary_recording_replay() {
         &data.to_string(),
         0..rows.len(),
         super::assistant::MemoryContext {
+            live: None,
             before: &[],
             active: &[],
             notes: Some(""),

@@ -123,6 +123,7 @@ pub(super) fn addressed_hints(
         .collect()
 }
 pub(super) struct MemoryContext<'a> {
+    pub live: Option<&'a Desktop>,
     pub active: &'a [(usize, String, String)],
     pub before: &'a [store::Topic],
     pub notes: Option<&'a str>,
@@ -151,6 +152,11 @@ pub(super) fn merge_memory(
         "Nieprawidłowa analiza rozmowy.",
     );
     let data = analysis_body(raw).ok_or(bad)?;
+    let addressed = addressed_hints(&data, context.active, rows, new.clone());
+    // Resolve the original cue on the staged board before merging its successor.
+    if let Some(live) = context.live {
+        live.resolve_before_drafting(topics, &addressed);
+    }
     conversation::merge(
         topics,
         context.before,
@@ -161,7 +167,6 @@ pub(super) fn merge_memory(
     )
     .ok_or(bad)?;
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
-    let addressed = addressed_hints(&data, context.active, rows, new.clone());
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
         Some(_) => (
@@ -2109,6 +2114,34 @@ impl Desktop {
                 .any(|(_, row)| opportunities::follow_up(row))
     }
 
+    fn resolve_before_drafting(&self, topics: &mut store::MeetingTopics, addressed: &[Addressed]) {
+        for answer in addressed {
+            if answer.valid(&self.turns)
+                && let Some(h) = self
+                    .hints
+                    .iter()
+                    .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
+                && h.record.is_none_or(|i| {
+                    opportunities::history(topics).get(i).is_some_and(|r| {
+                        r["text"] == h.text
+                            && matches!(
+                                opportunities::stage(r),
+                                Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
+                            )
+                    })
+                })
+            {
+                hints::remember_resolution(
+                    topics,
+                    h,
+                    answer.turn_id,
+                    &answer.quote,
+                    answer.attempted,
+                );
+            }
+        }
+    }
+
     fn complete_memory(
         &mut self,
         sent: Sent,
@@ -2130,6 +2163,7 @@ impl Desktop {
             &text,
             sent.first..sent.cursor.len(),
             MemoryContext {
+                live: Some(self),
                 active: &sent.active,
                 before: &sent.before,
                 notes: self
@@ -2156,31 +2190,6 @@ impl Desktop {
         };
         self.session.analysis_misses = 0;
         self.session.retry_analysis_at = None;
-        for answer in &addressed {
-            if answer.valid(&self.turns)
-                && let Some(h) = self
-                    .hints
-                    .iter()
-                    .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
-                && h.record.is_none_or(|i| {
-                    opportunities::history(&topics).get(i).is_some_and(|r| {
-                        r["text"] == h.text
-                            && matches!(
-                                opportunities::stage(r),
-                                Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
-                            )
-                    })
-                })
-            {
-                hints::remember_resolution(
-                    &mut topics,
-                    h,
-                    answer.turn_id,
-                    &answer.quote,
-                    answer.attempted,
-                );
-            }
-        }
         let rechecking = self.session.recheck_request == Some(sent.tag.request_id);
         if !rechecking {
             topics.memory["cursor"] = json!(&sent.cursor);
@@ -2423,6 +2432,56 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn answered_detail_and_queued_follow_up_can_share_one_response(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.prefs.automatic = true;
+                v.prefs.listen = true;
+                v.captions("[00:01] Ja · What failed and why?\n[00:04] Ada · Timed out.".into(), cx);
+                v.topics.topics = vec![serde_json::from_value(json!({
+                    "id":"network","title":"Network","status":"open","questions":[{
+                        "intent":"failure","text":"What failed and why?","state":"open",
+                        "sources":[{"turn_id":1,"index":0,"speaker":"Ja","quote":"What failed and why?"}]
+                    }]
+                })).unwrap()];
+                let mut old = super::hint_from(&json!({
+                    "topic":"network","kind":"clarify","intent":"failure","text":"What failed?"
+                })).unwrap();
+                super::hints::remember(&mut v.topics, &mut old, 2000);
+                let sent = super::Sent {
+                    mode: "memory", tag: Default::default(), rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(), goal: String::new(),
+                    before: v.topics.topics.clone(),
+                    active: vec![(old.hint_id,old.text.clone(),old.intent.clone())],
+                    first: 1, cursor: super::batch(&v.transcript,&v.turns,&json!({})).2, more:false,
+                };
+                v.hints.push(old);
+                let response = json!({
+                    "phase":"discussion","hints":[],"hint_skip":"mid_answer",
+                    "addressed":[{"index":0,"intent":"failure","turn_id":2,"quote":"Timed out.",
+                        "reason":"The symptom is known.","resolution":"answered"}],
+                    "changes":[{"id":"network","intent":"failure","turn_id":2,"quote":"Timed out.",
+                        "state":"partial","known":"Timeout","gaps":["Cause"],
+                        "opportunity":{"intent":"failure","kind":"clarify","text":"Why did it time out?"}}]
+                });
+                v.complete_memory(sent,response.to_string(),Some(Default::default()),cx);
+                let history=super::opportunities::history(&v.topics);
+                assert_eq!(history[0]["state"],"addressed");
+                assert_eq!(history[1]["state"],"pending");
+                assert_eq!(history[1]["text"],"Why did it time out?");
+                v.meter=json!({"ms":9000,"preview":""});
+                assert!(v.follow_up_ready());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn coaching_rechecks_recent_partial_answers_as_the_speaker_pauses(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -2594,6 +2653,7 @@ mod tests {
                 &raw,
                 i..i + 1,
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &extra.topics,
                     notes: Some(""),
@@ -2716,6 +2776,7 @@ mod tests {
                 &raw,
                 range.clone(),
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &extra.topics,
                     notes: Some(""),
@@ -2772,7 +2833,7 @@ mod tests {
             let reply=ask(&account,"gpt-6.1-terra","memory",super::prompt("summary_prompt"),"",&text,"",&extra,|_|{}).await.unwrap();
             let raw=reply.text.unwrap();
             println!("batch {i}: {raw}");
-            let update=merge_memory(&mut state,&text,&rows,&raw,i..i+1,super::MemoryContext{active:&[],before:&extra.topics,notes:Some("")}).unwrap();
+            let update=merge_memory(&mut state,&text,&rows,&raw,i..i+1,super::MemoryContext{live:None,active:&[],before:&extra.topics,notes:Some("")}).unwrap();
             let mut run=super::hints::HintRun{invited:true,..Default::default()};
             run.publish_items(&update.hints,&mut state,&mut live,i as u64*18000);
         }
@@ -2928,6 +2989,7 @@ mod tests {
                 &raw,
                 first..rows.len(),
                 super::MemoryContext {
+                    live: None,
                     active: &hints,
                     before: &[],
                     notes: Some(""),
@@ -3226,6 +3288,7 @@ mod tests {
             &data.to_string(),
             0..4,
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),
@@ -3342,6 +3405,7 @@ mod tests {
             &reply.text.unwrap(),
             0..rows.len(),
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),
@@ -3531,7 +3595,7 @@ mod tests {
                 let cursor=super::batch(original,&v.turns,&json!({})).2;
                 let data=json!({"phase":"discussion","changes":[{"title":"Site","intent":"Which site","turn":0,"quote":"Balmatros Towers","state":"open","gaps":["When?"]}],
                 "corrections":[{"turn_id":1,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Project name","confidence":0.99,"vocabulary":true}]});
-                let super::BoardUpdate{corrections:updates,..}=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,super::MemoryContext{active:&[],before:&[],notes:Some("")}).unwrap();
+                let super::BoardUpdate{corrections:updates,..}=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,super::MemoryContext{live:None,active:&[],before:&[],notes:Some("")}).unwrap();
                 v.topics.memory["cursor"]=json!(cursor);
                 v.apply_corrections(updates.clone(),cx).unwrap();
                 assert!(v.transcript.ends_with("Albatross Towers"));
@@ -4102,6 +4166,7 @@ mod tests {
             &raw.to_string(),
             1..2,
             super::MemoryContext {
+                live: None,
                 active: &active,
                 before: &[],
                 notes: Some(""),
@@ -4124,6 +4189,7 @@ mod tests {
                 "} bad {",
                 0..2,
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &[],
                     notes: Some("")
@@ -4140,6 +4206,7 @@ mod tests {
             &raw,
             0..2,
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),
