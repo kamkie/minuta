@@ -74,6 +74,7 @@ pub(super) fn record(
     previous: Option<usize>,
     status: Stage,
 ) {
+    link_subject(state, h);
     if !state.memory.is_object() {
         state.memory = json!({});
     }
@@ -225,6 +226,20 @@ mod tests {
         run.publish(release, &mut state, &mut live, 2);
         assert_eq!(pending(&state).count(), 1);
         assert!(history(&state)[1]["previous"].is_null());
+    }
+    #[test]
+    fn restored_hint_matches_a_topic_added_after_ranking() {
+        let mut state = store::MeetingTopics::default();
+        let mut h =
+            super::hint_from(&json!({"subject":"Cloud","kind":"ask","text":"What changed?"}))
+                .unwrap();
+        let turns =
+            [json!({"index":0,"speaker":"Ada","text":"Costs rose","turn_id":1,"time":"00:01"})];
+        let change = json!({"phase":"discussion","changes":[{"title":"Cloud","turn_id":1,"quote":"Costs rose","text":"Higher spend"}]});
+        conversation::merge(&mut state, &[], &turns, 0..1, &change, Some("")).unwrap();
+        super::record(&mut state, &mut h, 1000, None, Stage::Addressed);
+        assert_eq!(h.topic, "item-1");
+        assert_eq!(history(&state)[0]["id"], "item-1");
     }
     #[test]
     fn pending_to_live_to_late_answer_with_retracted_evidence() {

@@ -1611,6 +1611,8 @@ impl Desktop {
                 if let Some(h) = self.hints.get_mut(i) {
                     if h.record.is_none() {
                         hints::remember(&mut self.topics, h, ms);
+                    } else {
+                        opportunities::link_subject(&self.topics, h);
                     }
                     h.hidden = true;
                     h.pinned = false;
