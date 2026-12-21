@@ -1664,6 +1664,9 @@ impl Desktop {
                 }
             }
             A::ShowHint(i) => {
+                let Some(target) = self.hints.get(i).filter(|h| !h.hidden) else {
+                    return Ok(());
+                };
                 self.ui.no_hints = false;
                 self.ui.hint_scroll.scroll_to_item(
                     self.hints
@@ -1671,8 +1674,8 @@ impl Desktop {
                         .enumerate()
                         .filter(|(j, h)| {
                             !h.hidden
-                                && (h.pinned && !self.hints[i].pinned
-                                    || h.pinned == self.hints[i].pinned && *j < i)
+                                && (h.pinned && !target.pinned
+                                    || h.pinned == target.pinned && *j < i)
                         })
                         .count(),
                 );
