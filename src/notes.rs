@@ -815,20 +815,26 @@ impl OpenAiEvents {
 async fn stream_response(
     mut response: reqwest::Response,
     on_delta: impl Fn(&str) + Send + Sync,
-) -> Result<Value, String> {
+) -> Result<Value, Failure> {
     let mut events = OpenAiEvents::default();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
         .await
         .map_err(|_| {
-            crate::i18n::tr(
-                "OpenAI stopped sending the response.",
-                "OpenAI nie przesyła dalszej części odpowiedzi.",
+            Failure::Transient(
+                crate::i18n::tr(
+                    "OpenAI stopped sending the response.",
+                    "OpenAI nie przesyła dalszej części odpowiedzi.",
+                )
+                .into(),
             )
         })?
         .map_err(|_| {
-            crate::i18n::tr(
-                "Lost the connection to OpenAI.",
-                "Przerwano połączenie z OpenAI.",
+            Failure::Transient(
+                crate::i18n::tr(
+                    "Lost the connection to OpenAI.",
+                    "Przerwano połączenie z OpenAI.",
+                )
+                .into(),
             )
         })?
     {
@@ -836,16 +842,19 @@ async fn stream_response(
             return Ok(result);
         }
     }
-    Err(crate::i18n::tr(
-        "The OpenAI stream ended without a complete response.",
-        "Strumień OpenAI zakończył się bez pełnej odpowiedzi.",
-    )
-    .into())
+    Err(Failure::Transient(
+        crate::i18n::tr(
+            "The OpenAI stream ended without a complete response.",
+            "Strumień OpenAI zakończył się bez pełnej odpowiedzi.",
+        )
+        .into(),
+    ))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Failure {
     TooLong,
+    Transient(String),
     Other(String),
 }
 
@@ -855,11 +864,24 @@ impl From<String> for Failure {
     }
 }
 
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
 impl Failure {
+    fn http(status: u16, message: String) -> Self {
+        match status {
+            408 | 500..=599 => Self::Transient(message),
+            _ => Self::Other(message),
+        }
+    }
+
     pub fn message(self) -> String {
         match self {
             Self::TooLong => crate::i18n::tr("Context limit exceeded. Shorten the instructions or select a model with a larger context window.", "Przekroczono limit kontekstu. Skróć instrukcję lub wybierz model z większym kontekstem.").into(),
-            Self::Other(message) => message,
+            Self::Transient(message) | Self::Other(message) => message,
         }
     }
 }
@@ -1033,7 +1055,7 @@ pub async fn ask(
         .then(|| request.try_clone())
         .flatten();
     let mut response = request.json(&body).send().await.map_err(|e| {
-        if e.is_timeout() {
+        let message = if e.is_timeout() {
             localized_format!(
                 crate::i18n::current(),
                 "{name} timed out.",
@@ -1045,6 +1067,11 @@ pub async fn ask(
                 "Could not connect to {name}.",
                 "Nie udało się połączyć z {name}."
             )
+        };
+        if e.is_connect() || e.is_timeout() {
+            Failure::Transient(message)
+        } else {
+            Failure::Other(message)
         }
     })?;
     if matches!(response.status().as_u16(), 400 | 404)
@@ -1076,44 +1103,51 @@ pub async fn ask(
         if matches!(status, 400 | 413 | 422) && input_too_long(status, &error) {
             return Err(Failure::TooLong);
         }
-        return Err(match status {
-            400 => localized_format!(
-                crate::i18n::current(),
-                "Check the {name} API key, model and context length.",
-                "Sprawdź klucz API, model i długość kontekstu w {name}."
-            ),
-            401 => localized_format!(
-                crate::i18n::current(),
-                "{name} rejected the API key.",
-                "Odrzucono klucz API {name}."
-            ),
-            403 | 404 => localized_format!(
-                crate::i18n::current(),
-                "Check the model name and {name} project permissions.",
-                "Sprawdź nazwę modelu i uprawnienia projektu {name}."
-            ),
-            429 => localized_format!(
-                crate::i18n::current(),
-                "{name} request or spending limit reached.",
-                "Osiągnięto limit żądań lub wydatków w {name}."
-            ),
-            code => localized_format!(
-                crate::i18n::current(),
-                "{name} error (HTTP {code}).",
-                "Błąd {name} (HTTP {code})."
-            ),
-        }
-        .into());
+        return Err(Failure::http(
+            status,
+            match status {
+                400 => localized_format!(
+                    crate::i18n::current(),
+                    "Check the {name} API key, model and context length.",
+                    "Sprawdź klucz API, model i długość kontekstu w {name}."
+                ),
+                401 => localized_format!(
+                    crate::i18n::current(),
+                    "{name} rejected the API key.",
+                    "Odrzucono klucz API {name}."
+                ),
+                403 | 404 => localized_format!(
+                    crate::i18n::current(),
+                    "Check the model name and {name} project permissions.",
+                    "Sprawdź nazwę modelu i uprawnienia projektu {name}."
+                ),
+                429 => localized_format!(
+                    crate::i18n::current(),
+                    "{name} request or spending limit reached.",
+                    "Osiągnięto limit żądań lub wydatków w {name}."
+                ),
+                code => localized_format!(
+                    crate::i18n::current(),
+                    "{name} error (HTTP {code}).",
+                    "Błąd {name} (HTTP {code})."
+                ),
+            },
+        ));
     }
     let result = if body["stream"] == true {
         stream_response(response, on_delta).await?
     } else {
-        response.json().await.map_err(|_| {
-            localized_format!(
+        response.json().await.map_err(|e| {
+            let message = localized_format!(
                 crate::i18n::current(),
                 "Invalid response from {name}.",
                 "Nieprawidłowa odpowiedź {name}."
-            )
+            );
+            if e.is_timeout() || e.is_body() {
+                Failure::Transient(message)
+            } else {
+                Failure::Other(message)
+            }
         })?
     };
     if plan && plan_limit(&result) {
@@ -1129,6 +1163,21 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_transient_http_errors_retry() {
+        for code in [400, 401, 403, 404, 413, 429] {
+            assert!(matches!(
+                super::Failure::http(code, String::new()),
+                super::Failure::Other(_)
+            ));
+        }
+        for code in [408, 500, 502, 503, 504] {
+            assert!(matches!(
+                super::Failure::http(code, String::new()),
+                super::Failure::Transient(_)
+            ));
+        }
+    }
     use super::*;
 
     #[test]

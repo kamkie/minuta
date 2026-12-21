@@ -815,7 +815,7 @@ async fn assist(
     id: String,
     mut request: Request,
     on_delta: ReplyStream<String>,
-) -> Result<AssistReply> {
+) -> std::result::Result<AssistReply, notes::Failure> {
     let dir = store::folder(&app.root, &id)?;
     let asking = request.mode == "ask";
     let _guard = if asking || request.mode == "final" {
@@ -977,8 +977,7 @@ async fn assist(
             let _ = on_delta.send(part.to_owned());
         },
     )
-    .await
-    .map_err(notes::Failure::message)?;
+    .await?;
     let save_answer = if let (Some(index), Ok(answer)) = (question_index, &mut reply.text) {
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();
@@ -1009,7 +1008,7 @@ async fn assist(
         let _billing = app.billing.lock().unwrap();
         store::export(&dir)?;
     }
-    response
+    response.map_err(Into::into)
 }
 
 fn main() {

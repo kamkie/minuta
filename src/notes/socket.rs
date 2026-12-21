@@ -132,7 +132,7 @@ impl Session {
         body: &Value,
         turns: &[Value],
         on_delta: &impl Fn(&str),
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, super::Failure> {
         let tx = self.connect(key, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
@@ -155,11 +155,13 @@ impl Session {
         }
         // Never concatenate a second answer onto a partially published reply.
         if partial {
-            return Err(crate::i18n::tr(
-                "Lost the connection to OpenAI.",
-                "Przerwano połączenie z OpenAI.",
-            )
-            .into());
+            return Err(super::Failure::Transient(
+                crate::i18n::tr(
+                    "Lost the connection to OpenAI.",
+                    "Przerwano połączenie z OpenAI.",
+                )
+                .into(),
+            ));
         }
         responses(dir, "http_fallback", Some(lane));
         Ok(None)

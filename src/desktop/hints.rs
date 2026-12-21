@@ -17,6 +17,8 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub direct: bool,
+    pub explore: bool,
     pub skip_reply: bool,
     pub reword: bool,
     pub echoes: HashSet<String>,

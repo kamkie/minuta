@@ -784,9 +784,10 @@ impl Desktop {
                     .session
                     .hint_due
                     .is_some_and(|at| ms < at + self.prefs.pace(1200));
-            let analyze = (self.prefs.auto_notes || automatic)
-                && (changed && ms >= self.session.memory_due && !settling && !interrupted
-                    || note_due);
+            let analyze = self.session.retry_analysis_at.is_some()
+                || (self.prefs.auto_notes || automatic)
+                    && (changed && ms >= self.session.memory_due && !settling && !interrupted
+                        || note_due);
             if suggest || analyze {
                 mode = Some("memory");
             }
@@ -887,6 +888,7 @@ impl Desktop {
         }
         let snapshot = self.transcript.clone();
         let (batch, first, cursor, more) = if mode == "memory" {
+            self.session.retry_analysis_at = None;
             let (batch, mut first, cursor, more) =
                 batch(&snapshot, &self.turns, &self.topics.memory);
             let refresh = std::mem::take(&mut self.session.refresh_board);
@@ -1285,6 +1287,8 @@ impl Desktop {
         }
         self.session.hint_run = Some(hints::HintRun {
             commentary: coach,
+            direct,
+            explore,
             qa,
             prior,
             priority: priority.clone(),
@@ -1501,40 +1505,40 @@ impl Desktop {
                     return;
                 }
                 let current = sent.tag.snapshot_revision == v.session.revision;
-                let reply = r.and_then(|(reply, questions)| {
-                    if current && let Some(questions) = questions {
-                        match questions {
-                            Ok(rows) => {
-                                if v.recording
-                                    && v.prefs.use_qa
-                                    && v.prefs.automatic
-                                    && reply.is_ok()
-                                    && let Some(draft) = &v.session.active_question
-                                    && draft.request_id.is_some()
-                                    && let Some(i) = rows.iter().position(|q| {
-                                        q.request_id == draft.request_id && q.answer.is_some()
-                                    })
-                                {
-                                    v.session.qa_due = Some(i);
+                let reply =
+                    r.map_err(crate::notes::Failure::from)
+                        .and_then(|(reply, questions)| {
+                            if current && let Some(questions) = questions {
+                                match questions {
+                                    Ok(rows) => {
+                                        if v.recording
+                                            && v.prefs.use_qa
+                                            && v.prefs.automatic
+                                            && reply.is_ok()
+                                            && let Some(draft) = &v.session.active_question
+                                            && draft.request_id.is_some()
+                                            && let Some(i) = rows.iter().position(|q| {
+                                                q.request_id == draft.request_id
+                                                    && q.answer.is_some()
+                                            })
+                                        {
+                                            v.session.qa_due = Some(i);
+                                        }
+                                        v.questions = rows;
+                                        v.ui.answer_scroll.scroll_to_bottom();
+                                    }
+                                    Err(e) => {
+                                        v.session.questions_error = Some(e.clone());
+                                        v.message = e;
+                                    }
                                 }
-                                v.questions = rows;
-                                v.ui.answer_scroll.scroll_to_bottom();
                             }
-                            Err(e) => {
-                                v.session.questions_error = Some(e.clone());
-                                v.message = e;
-                            }
-                        }
-                    }
-                    reply
-                });
+                            reply
+                        });
                 if reply.is_err() && v.uses_plan() {
                     let profile = &v.prefs.account;
                     v.accounts["chatgpt"][profile] =
                         crate::chatgpt::status(&v.backend.root, profile);
-                }
-                if current && let Err(e) = &reply {
-                    v.message = e.clone();
                 }
                 v.complete(sent, reply, w, cx);
                 if let Some(queued) = v.session.queued.remove(mode) {
@@ -1571,7 +1575,7 @@ impl Desktop {
     fn complete(
         &mut self,
         sent: Sent,
-        r: Result<crate::AssistReply>,
+        r: std::result::Result<crate::AssistReply, crate::notes::Failure>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1622,24 +1626,34 @@ impl Desktop {
             self.session.memory_due = self.ms();
             return;
         }
-        let Ok(reply) = r else {
-            if let Some(run) = run {
-                run.discard(&mut self.hints);
-                self.log_hint(&run, "failed");
-            }
-            self.session.failed.push(mode);
-            if mode == "ask" {
-                if let Some(q) = self.session.active_question.take() {
-                    self.session.failed_questions.push(q);
+        let reply = match r {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(run) = &run {
+                    run.discard(&mut self.hints);
+                    self.log_hint(run, "failed");
                 }
-                if !self.recording
-                    && self.busy.is_none()
-                    && !self.session.queued.contains_key("ask")
+                if mode == "memory"
+                    && matches!(error, crate::notes::Failure::Transient(_))
+                    && self.retry_analysis(run.as_ref(), cx)
                 {
-                    self.reload(w, cx);
+                    return;
                 }
+                self.message = error.message();
+                self.session.failed.push(mode);
+                if mode == "ask" {
+                    if let Some(q) = self.session.active_question.take() {
+                        self.session.failed_questions.push(q);
+                    }
+                    if !self.recording
+                        && self.busy.is_none()
+                        && !self.session.queued.contains_key("ask")
+                    {
+                        self.reload(w, cx);
+                    }
+                }
+                return;
             }
-            return;
         };
         self.session.failed.retain(|name| *name != mode);
         match mode {
@@ -1673,6 +1687,40 @@ impl Desktop {
             }
         }
     }
+    fn retry_analysis(&mut self, run: Option<&hints::HintRun>, cx: &App) -> bool {
+        self.session.socket.invalidate();
+        self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
+        self.session.retry_analysis_at = None;
+        if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
+            return false;
+        }
+        let now = self.ms();
+        self.session.memory_due = now;
+        if let Some(run) = run {
+            if run.requested && !self.session.hint_requested {
+                self.session.hint_requested = true;
+                self.session.priority.clone_from(&run.priority);
+            }
+            if run.explore && self.session.qa_due.is_none() && self.prefs.use_qa {
+                self.session.qa_due = run.qa.as_ref().map(|(i, _)| *i);
+            }
+            if self.session.hinted == self.transcript {
+                self.session.urgent |= run.direct;
+                if run.commentary {
+                    self.session.commentary_sent = None;
+                }
+                self.session.hint_due = Some(now);
+            }
+        }
+        if !self.get("manual", cx).trim().is_empty() {
+            self.session.note_due.get_or_insert(now);
+        }
+        self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes;
+        self.session.retry_analysis_at =
+            Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));
+        true
+    }
+
     fn complete_memory(
         &mut self,
         sent: Sent,
@@ -1703,24 +1751,11 @@ impl Desktop {
         ) {
             Ok(items) => items,
             Err(e) => {
-                self.session.socket.invalidate();
-                if let Some(run) = run {
-                    self.log_hint(&run, "invalid");
+                if let Some(run) = &run {
+                    self.log_hint(run, "invalid");
                 }
-                self.session.memory_due = self.ms();
-                self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
-                if self.recording
-                    && (self.prefs.automatic || self.prefs.auto_notes)
-                    && self.session.analysis_misses < 3
-                {
-                    self.session.retry_analysis_at = Some(
-                        Instant::now()
-                            + Duration::from_secs(u64::from(self.session.analysis_misses) * 5),
-                    );
-                } else {
+                if !self.retry_analysis(run.as_ref(), cx) {
                     self.session.failed.push(mode);
-                }
-                if self.session.hint_requested || self.session.failed.contains(&mode) {
                     self.message = e;
                 }
                 return;
@@ -2653,6 +2688,59 @@ mod tests {
                 assert!(v.hints[0].hidden);
                 assert_eq!(v.hints[1].text, "Schedule a review");
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shared_analysis_retries_transient_failures_on_its_single_clock(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::notes::Failure;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.automatic = false;
+                v.prefs.auto_notes = false;
+                v.meter["ms"] = json!(15000);
+                v.captions("[00:02] Ada · We need a decision.".into(), cx);
+                v.click(super::A::Hint, w, cx);
+                let sent = |v: &super::Desktop| super::Sent {
+                    mode: "memory",
+                    tag: v.session.active["memory"],
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: String::new(),
+                    before: vec![],
+                    active: vec![],
+                    first: 0,
+                    cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                    more: false,
+                };
+                for delay in [5, 10] {
+                    let before = std::time::Instant::now();
+                    v.complete(sent(v), Err(Failure::Transient("offline".into())), w, cx);
+                    assert!(v.session.failed.is_empty());
+                    assert!(
+                        v.session.retry_analysis_at.unwrap()
+                            >= before + std::time::Duration::from_secs(delay)
+                    );
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                    assert!(v.streams.is_empty());
+                    v.session.retry_analysis_at = Some(before);
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                    assert_eq!(v.streams.len(), 1);
+                    assert!(v.session.hint_run.as_ref().unwrap().requested);
+                }
+                v.complete(sent(v), Err(Failure::Transient("offline".into())), w, cx);
+                assert!(v.session.retry_analysis_at.is_none());
+                assert!(v.session.failed.contains(&"memory"));
+                v.click(super::A::Hint, w, cx);
+                v.complete(sent(v), Err(Failure::Other("account".into())), w, cx);
+                assert!(v.session.retry_analysis_at.is_none());
+                assert!(v.session.failed.contains(&"memory"));
+            });
         });
     }
 
