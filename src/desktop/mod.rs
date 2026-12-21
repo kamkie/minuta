@@ -733,10 +733,14 @@ impl Desktop {
             cx.notify();
             return false;
         }
-        if let Err(e) = self
-            .save_personal(cx)
-            .and_then(|_| self.persist(cx))
-            .and_then(|_| {
+        if let Err(e)=self.save_personal(cx) {
+            self.session.tab=Tab::Personal;
+            self.ui.zoom=false;
+            self.message=e;
+            cx.notify();
+            return false;
+        }
+        if let Err(e) = self.persist(cx).and_then(|_| {
                 if self.id.is_some() && self.topic_error.is_none() {
                     self.save_topics(cx)
                 } else {

@@ -52,6 +52,7 @@ pub(super) struct MeetingSession {
     pub transcript_width: std::rc::Rc<std::cell::Cell<Pixels>>,
     pub manual_due: Option<Instant>,
     pub manual_export_changed: bool,
+    pub manual_save_failed:bool,
     pub inspect_pending: bool,
     pub rename: bool,
     pub suggested: String,
