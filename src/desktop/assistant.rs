@@ -1545,14 +1545,7 @@ impl Desktop {
                         crate::chatgpt::status(&v.backend.root, profile);
                 }
                 v.complete(sent, reply, w, cx);
-                if let Some(queued) = v.session.queued.remove(mode) {
-                    if mode == "memory"
-                        && (v.session.retry_analysis_at.is_some()
-                            || v.session.failed.contains(&mode))
-                    {
-                        // The shared timer owns recovery, including any queued manual intent.
-                        return;
-                    }
+                if let Some(queued) = v.take_queued(mode) {
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {
                             Ok(()) => return,
@@ -1566,6 +1559,24 @@ impl Desktop {
             },
         );
     }
+    fn take_queued(&mut self, mode: &'static str) -> Option<Option<workspace::QuestionDraft>> {
+        let queued = self.session.queued.remove(mode);
+        if mode == "memory" {
+            if self.session.failed.contains(&mode) {
+                // A terminal error ends the batch. A later refresh starts with fresh intent.
+                self.session.hint_requested = false;
+                self.session.priority.clear();
+                self.session.refresh_board = false;
+                return None;
+            }
+            if self.session.retry_analysis_at.is_some() {
+                // The shared timer will consume the pending intent.
+                return None;
+            }
+        }
+        queued
+    }
+
     fn owns(&self, sent: &Sent) -> bool {
         self.generation == sent.tag.meeting_generation
             && self.session.active.get(sent.mode) == Some(&sent.tag)
@@ -2807,7 +2818,13 @@ mod tests {
                 assert!(v.session.retry_analysis_at.is_none());
                 assert!(v.session.failed.contains(&"memory"));
                 v.click(super::A::Hint, w, cx);
+                v.click(super::A::Hint, w, cx);
+                assert!(v.session.queued.contains_key("memory"));
+                assert!(v.session.hint_requested);
                 v.complete(sent(v), Err(Failure::Other("account".into())), w, cx);
+                assert!(v.take_queued("memory").is_none());
+                assert!(!v.session.hint_requested);
+                assert!(!v.session.queued.contains_key("memory"));
                 assert!(v.session.retry_analysis_at.is_none());
                 assert!(v.session.failed.contains(&"memory"));
             });
