@@ -1017,8 +1017,15 @@ impl Desktop {
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
-            if let Some(i) = replay {
-                guidance["corrected_turn"] = json!(self.turns[i].turn_id);
+            self.session.recheck_request=replay.map(|_|tag.request_id);
+            self.session.recheck=None;
+            if let Some(i)=replay {
+                let row=&self.turns[i];
+                guidance["corrected_turn"]=json!(row.turn_id);
+                guidance["original_asr"]=json!(row.raw_text);
+                guidance["affected_topics"]=json!(self.topics.topics.iter().filter(|t|t.related.iter().any(|h|h.turn_id==row.turn_id)
+                    || t.fields.get("timeline").and_then(Value::as_array).is_some_and(|events|events.iter().any(|e|e["turn_id"]==row.turn_id)))
+                    .map(board::topic_key).collect::<Vec<_>>());
             }
             if !more
                 && (self.session.goal_requested
@@ -1863,8 +1870,9 @@ impl Desktop {
             }
             "memory" => {
                 let more = sent.more;
+                let rechecking=self.session.recheck_request==Some(sent.tag.request_id);
                 self.complete_memory(sent, reply.text, run, cx);
-                if self.recording
+                if self.recording && !rechecking
                     && !more
                     && !self.session.goal_requested
                     && !self.session.finishing
@@ -2019,14 +2027,15 @@ impl Desktop {
                 );
             }
         }
-        let rechecking = self.session.recheck.is_some_and(|id| {
-            sent.rows.get(sent.first).is_some_and(|r| r.turn_id == id)
-                && sent.cursor.len() == sent.first + 1
-        });
+        let rechecking = self.session.recheck_request==Some(sent.tag.request_id);
         if !rechecking {
             topics.memory["cursor"] = json!(sent.cursor);
         } else {
-            topics.memory = self.topics.memory.clone();
+            for key in ["focus","role","purpose"] {
+                topics.memory[key]=self.topics.memory[key].clone();
+            }
+            topics.memory["phase"]=self.topics.memory["phase"].clone();
+            topics.memory["suggested_goal"]=self.topics.memory["suggested_goal"].clone();
         }
         if self.transcript != sent.snapshot {
             conversation::reconcile_turns(&mut topics, &self.transcript, &self.turns);
@@ -2110,7 +2119,6 @@ impl Desktop {
             self.message = e;
         }
         if rechecking {
-            self.session.recheck = None;
             self.session.socket.invalidate();
             self.session.memory_due = self.ms();
             return;
