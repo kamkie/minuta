@@ -168,7 +168,7 @@ impl Desktop {
                     A::SuggestGoal,
                     label,
                     false,
-                    self.goal_suggestion().is_some() || !self.streams.contains_key("memory"),
+                    self.goal_suggestion().is_some() || self.can_suggest_goal(),
                     cx,
                 )
                 .secondary()

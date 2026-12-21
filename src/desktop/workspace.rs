@@ -543,9 +543,9 @@ impl Desktop {
                     self.set("goal_suggestion", value.to_owned(), w, cx);
                     self.ui.preview_goal = Some(value.to_owned());
                     self.areas["goal_suggestion"].update(cx, |e, cx| e.focus(w, cx));
-                } else if self.prefs.analysis && self.has_meeting_speech() {
-                    self.session.goal_requested = true;
+                } else if self.can_suggest_goal() {
                     self.click(A::Summary, w, cx);
+                    self.session.goal_requested = self.streams.contains_key("memory");
                 }
             }
             A::UseGoal => {

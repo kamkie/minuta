@@ -502,6 +502,7 @@ impl Desktop {
     pub(super) fn switch_analysis_model(&mut self) {
         self.session.socket = Default::default();
         self.session.active.remove("memory");
+        self.session.goal_requested = false;
         self.session.queued.remove("memory");
         self.streams.remove("memory");
         self.session.failed.retain(|v| *v != "memory");
@@ -811,6 +812,14 @@ impl Desktop {
             cx.notify();
         }
     }
+    pub(super) fn can_suggest_goal(&self) -> bool {
+        self.prefs.analysis
+            && self.has_meeting_speech()
+            && self.busy.is_none()
+            && !self.session.finishing
+            && !self.streams.contains_key("final")
+            && !self.streams.contains_key("memory")
+    }
     pub(super) fn request(
         &mut self,
         mode: &'static str,
@@ -888,6 +897,7 @@ impl Desktop {
             self.save_topics(cx)?;
         }
         let snapshot = self.transcript.clone();
+        let refreshing = self.session.refresh_board;
         let (batch, first, cursor, more) = if mode == "memory" {
             self.session.retry_analysis_at = None;
             let (batch, mut first, cursor, more) =
@@ -932,7 +942,10 @@ impl Desktop {
             let enabled = hints.is_some();
             guidance = hints.unwrap_or_else(|| json!({"minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
-            if self.session.goal_requested {
+            if !more
+                && (self.session.goal_requested
+                    || refreshing && self.get("goal", cx).trim().is_empty())
+            {
                 guidance["suggest_goal"] = json!(true);
             }
             self.session.memory_due = self.ms() + self.prefs.pace(5000);
@@ -1560,9 +1573,17 @@ impl Desktop {
                 if let Some(queued) = v.take_queued(mode) {
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {
-                            Ok(()) => return,
+                            Ok(()) => {
+                                if mode == "memory" && !v.streams.contains_key(mode) {
+                                    v.session.goal_requested = false;
+                                }
+                                return;
+                            }
                             Err(e) => v.message = e,
                         }
+                    }
+                    if mode == "memory" {
+                        v.session.goal_requested = false;
                     }
                     if let Some(q) = queued {
                         v.session.failed_questions.push(q);
@@ -1650,6 +1671,7 @@ impl Desktop {
         if stale {
             if mode == "memory" {
                 self.session.socket.invalidate();
+                self.session.goal_requested = false;
             }
             if let Some(run) = run {
                 run.discard(&mut self.hints);
@@ -1702,20 +1724,30 @@ impl Desktop {
                 }
             }
             "memory" => {
+                let more = sent.more;
                 self.complete_memory(sent, reply.text, run, cx);
                 if self.session.goal_requested && self.session.retry_analysis_at.is_none() {
-                    self.session.goal_requested = false;
-                    if self.goal_suggestion().is_some()
-                        && self.get("goal", cx).trim().is_empty()
-                        && !self.ui.goal
-                    {
-                        self.click(A::SuggestGoal, w, cx);
-                    } else if !self.session.failed.contains(&"memory") {
-                        self.message = tr(
-                            "No clear goal yet. You can set it manually.",
-                            "Cel nie jest jeszcze jasny. Możesz go ustawić ręcznie.",
-                        )
-                        .into();
+                    if more && !self.session.failed.contains(&mode) && !self.session.finishing {
+                        self.session.queued.insert(mode, None);
+                    } else {
+                        self.session.goal_requested = false;
+                        if !self.session.failed.contains(&mode)
+                            && !self.session.finishing
+                            && !self.ui.goal
+                            && self.get("goal", cx).trim().is_empty()
+                        {
+                            if let Some(value) = self.goal_suggestion().map(str::to_owned) {
+                                // Show the proposal without moving focus out of the user's active editor.
+                                self.set("goal_suggestion", value.clone(), w, cx);
+                                self.ui.preview_goal = Some(value);
+                            } else {
+                                self.message = tr(
+                                    "No clear goal yet. You can set it manually.",
+                                    "Cel nie jest jeszcze jasny. Możesz go ustawić ręcznie.",
+                                )
+                                .into();
+                            }
+                        }
                     }
                 }
                 self.offer_corrections();
@@ -2814,6 +2846,69 @@ mod tests {
                 assert_eq!(v.ui.hint_scroll.offset(), before);
                 assert!(v.hints[0].hidden);
                 assert_eq!(v.hints[1].text, "Schedule a review");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn goal_request_uses_final_batch_and_preserves_focus(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Focusable;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.captions(
+                    format!(
+                        "[00:02] Ada · {}\n[00:10] Ada · Who signs off?",
+                        "Budget ".repeat(1200)
+                    ),
+                    cx,
+                );
+                v.busy = Some("Busy".into());
+                v.click(super::A::SuggestGoal, w, cx);
+                assert!(!v.session.goal_requested);
+                v.busy = None;
+                v.click(super::A::SuggestGoal, w, cx);
+                assert!(v.session.goal_requested);
+                v.areas["manual"].update(cx, |a, cx| a.focus(w, cx));
+                for expected_more in [true, false] {
+                    let (_, first, cursor, more) =
+                        super::batch(&v.transcript, &v.turns, &v.topics.memory);
+                    assert_eq!(more, expected_more);
+                    let sent = super::Sent {
+                        mode: "memory",
+                        tag: v.session.active["memory"],
+                        rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(),
+                        goal: String::new(),
+                        before: vec![],
+                        active: vec![],
+                        first,
+                        cursor,
+                        more,
+                    };
+                    let goal = if more { "Early" } else { "Final" };
+                    v.complete(
+                        sent,
+                        Ok(crate::AssistReply {
+                            text: json!({"phase":"discussion","changes":[],"suggested_goal":goal})
+                                .to_string(),
+                            suggested_title: None,
+                        }),
+                        w,
+                        cx,
+                    );
+                    assert!(v.areas["manual"].read(cx).focus_handle(cx).is_focused(w));
+                    if more {
+                        assert!(v.ui.preview_goal.is_none());
+                        assert!(v.take_queued("memory").is_some());
+                        v.request("memory", w, cx).unwrap();
+                    }
+                }
+                assert_eq!(v.ui.preview_goal.as_deref(), Some("Final"));
+                assert!(!v.session.goal_requested);
             })
         });
     }
