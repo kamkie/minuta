@@ -138,7 +138,7 @@ pub(super) struct Workspace {
 
     pub add_topic: bool,
     pub topic_draft: String,
-    pub preview_goal: bool,
+    pub preview_goal: Option<String>,
     pub goal: bool,
     pub references: bool,
     pub bill: bool,
@@ -238,13 +238,13 @@ impl Desktop {
                 && self.fields["topic"].read(cx).focus_handle(cx).is_focused(w)
             {
                 self.cancel_topic(w, cx);
-            } else if self.ui.preview_goal
+            } else if self.ui.preview_goal.is_some()
                 && self.areas["goal_suggestion"]
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(w)
             {
-                self.ui.preview_goal = false;
+                self.ui.preview_goal = None;
                 w.focus(&self.focus, cx);
             } else if self.session.rename {
                 self.session.rename = false;
@@ -541,7 +541,7 @@ impl Desktop {
             A::SuggestGoal => {
                 if let Some(value) = self.goal_suggestion() {
                     self.set("goal_suggestion", value.to_owned(), w, cx);
-                    self.ui.preview_goal = true;
+                    self.ui.preview_goal = Some(value.to_owned());
                     self.areas["goal_suggestion"].update(cx, |e, cx| e.focus(w, cx));
                 } else if self.prefs.analysis && self.has_meeting_speech() {
                     self.session.goal_requested = true;
@@ -557,20 +557,33 @@ impl Desktop {
                         self.set("goal", old, w, cx);
                         return Err(e);
                     }
-                    self.ui.preview_goal = false;
+                    self.ui.preview_goal = None;
                     w.focus(&self.focus, cx);
                 }
             }
             A::DismissGoal => {
                 let mut next = self.topics.clone();
-                next.memory["dismissed_goal"] = json!(self.goal_suggestion());
-                next.memory["suggested_goal"] = Value::Null;
+                let Some(original) = self.ui.preview_goal.as_ref() else {
+                    return Ok(());
+                };
+                if !next.memory["dismissed_goals"].is_array() {
+                    next.memory["dismissed_goals"] = json!([]);
+                }
+                if !conversation::goal_dismissed(&next.memory, original) {
+                    next.memory["dismissed_goals"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(original));
+                }
+                if next.memory["suggested_goal"] == *original {
+                    next.memory["suggested_goal"] = Value::Null;
+                }
                 self.commit_topics(next, cx)?;
-                self.ui.preview_goal = false;
+                self.ui.preview_goal = None;
                 w.focus(&self.focus, cx);
             }
             A::Goal => {
-                self.ui.preview_goal = false;
+                self.ui.preview_goal = None;
                 if self.ui.goal {
                     self.save_topics(cx)?;
                 }

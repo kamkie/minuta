@@ -107,10 +107,9 @@ impl Desktop {
     }
     pub(super) fn goal_suggestion(&self) -> Option<&str> {
         let memory = &self.topics.memory;
-        ["suggested_goal", "purpose"]
-            .into_iter()
-            .filter_map(|k| memory[k].as_str())
-            .find(|s| !s.trim().is_empty() && memory["dismissed_goal"] != *s)
+        memory["suggested_goal"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !conversation::goal_dismissed(memory, s))
     }
     pub(super) fn goal_view(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
@@ -119,7 +118,7 @@ impl Desktop {
         if !self.recording {
             d = d.child(heading(t("Meeting goal"), c.muted_foreground));
         }
-        if self.ui.preview_goal {
+        if self.ui.preview_goal.is_some() {
             return d
                 .child(
                     self.small(tr("Suggested goal", "Proponowany cel"))

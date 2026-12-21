@@ -695,7 +695,7 @@ impl Desktop {
         self.questions.clear();
         self.ui.add_topic = false;
         self.ui.topic_draft.clear();
-        self.ui.preview_goal = false;
+        self.ui.preview_goal = None;
         self.ui.goal = false;
         self.ui.references = false;
         self.topics = Default::default();
@@ -1225,7 +1225,7 @@ impl Desktop {
             }
             topics.memory["purpose"] = json!("");
             topics.memory["suggested_goal"] = Value::Null;
-            self.ui.preview_goal = false;
+            self.ui.preview_goal = None;
             topics.memory["phase"] = json!("discussion");
         }
         for (i, t) in topics.topics.iter_mut().enumerate() {

@@ -85,6 +85,12 @@ fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
     }
 }
 
+pub(super) fn goal_dismissed(memory: &Value, goal: &str) -> bool {
+    memory["dismissed_goals"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|g| g == goal))
+}
+
 // The model identifies the question and its component turns. Resolve its references
 // against the same snapshot used for the containing board update.
 fn update_question(
@@ -284,7 +290,7 @@ pub(super) fn merge(
     let suggestion = field(data, "suggested_goal", 600);
     if state.goal.trim().is_empty()
         && !suggestion.is_empty()
-        && memory["dismissed_goal"] != suggestion
+        && !goal_dismissed(memory, &suggestion)
     {
         memory["suggested_goal"] = json!(suggestion);
     }

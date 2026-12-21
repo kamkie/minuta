@@ -1329,11 +1329,17 @@ fn goal_proposal_is_editable_before_acceptance(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             v.recording = true;
             v.begin_session();
-            v.topics.memory = serde_json::json!({"suggested_goal":"Compare costs"});
+            v.topics.memory =
+                serde_json::json!({"suggested_goal":"Compare costs","purpose":"Background audio"});
             v.click(A::SuggestGoal, w, cx);
             assert_eq!(v.get("goal_suggestion", cx), "Compare costs");
             assert!(v.get("goal", cx).is_empty());
             v.click(A::DismissGoal, w, cx);
+            assert!(v.goal_suggestion().is_none());
+            v.topics.memory["suggested_goal"] = serde_json::json!("Check prices");
+            v.click(A::SuggestGoal, w, cx);
+            v.click(A::DismissGoal, w, cx);
+            v.topics.memory["suggested_goal"] = serde_json::json!("Compare costs");
             assert!(v.goal_suggestion().is_none());
             v.topics.memory["suggested_goal"] = serde_json::json!("Compare trains");
             v.click(A::SuggestGoal, w, cx);
