@@ -66,11 +66,44 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
-    if let Some(old) = topic
-        .related
-        .iter_mut()
-        .find(|old| old.text == replaces || hint_key(&old.text) == hint_key(&h.text))
-    {
+    let rows = &mut topic.related;
+    let target = rows
+        .iter()
+        .position(|old| !h.entry_id.is_empty() && old.entry_id == h.entry_id)
+        .or_else(|| rows.iter().position(|old| old.text == replaces))
+        .or_else(|| {
+            rows.iter()
+                .position(|old| hint_key(&old.text) == hint_key(&h.text))
+        });
+    if let Some(i) = target {
+        h.entry_id.clone_from(&rows[i].entry_id);
+    }
+    if h.entry_id.is_empty() {
+        let next = topic.fields.entry("next_entry").or_insert(json!(0));
+        let slot = next.as_u64().unwrap_or_default();
+        h.entry_id = format!("e{}-{slot}", h.turn_id);
+        *next = json!(slot.saturating_add(1));
+    }
+    if let Some(index) = target {
+        let old = &mut rows[index];
+        if old.text != h.text
+            && let Some(previous) = topic
+                .fields
+                .get_mut("timeline")
+                .and_then(Value::as_array_mut)
+                .and_then(|rows| {
+                    rows.iter_mut()
+                        .find(|v| v["turn_id"] == old.turn_id && v["quote"] == old.quote)
+                })
+        {
+            if !previous["revisions"].is_array() {
+                previous["revisions"] = json!([]);
+            }
+            previous["revisions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(old.text));
+        }
         let tracked = topic.fields.contains_key("question")
             || topic.fields.contains_key("asked")
             || topic.fields.contains_key("known")

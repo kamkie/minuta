@@ -336,10 +336,20 @@ impl Desktop {
                 continue;
             };
             let live = self.hints.iter().any(|v| !v.hidden && v.record == Some(i));
+            let linked = opportunities::linked_question(&self.topics, r);
+            if !expanded && (linked.is_some() || opportunities::stage(r) == Some(Stage::Addressed))
+            {
+                continue;
+            }
             if !open && !expanded && !live && opportunities::waiting(r) {
                 continue;
             }
+            let historical = linked.is_some_and(|q| !q.pending()) && opportunities::waiting(r);
             let (label, color) = match opportunities::stage(r) {
+                _ if historical => (
+                    t("Previous hint").to_owned(),
+                    cx.theme().colors.muted_foreground,
+                ),
                 Some(Stage::Live) if live => (h.label().to_owned(), Self::hint_accent(cx)),
                 Some(Stage::Pending) => (
                     format!("{} · {}", t("Pending"), h.label()),
@@ -405,7 +415,12 @@ impl Desktop {
                 line = line.child(div().child(format!("{} · {}", t("Marked addressed"), h.text)));
             } else {
                 line = line.child(div().font_weight(FontWeight::MEDIUM).child(h.text));
-                if open && opportunities::waiting(r) && self.recording && self.prefs.analysis {
+                if open
+                    && !historical
+                    && opportunities::waiting(r)
+                    && self.recording
+                    && self.prefs.analysis
+                {
                     line = line.child(
                         row().child(
                             self.button(A::Promote(i), t("Show as hint"), cx)
@@ -574,14 +589,20 @@ impl Desktop {
                 d = d.child(card);
                 continue;
             }
-            let gaps: Vec<_> = item
-                .fields
-                .get("gaps")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+            let gaps: Vec<_> =
+                item.fields
+                    .get("gaps")
+                    .filter(|_| {
+                        item.questions.is_empty()
+                            || item.questions.iter().any(|q| {
+                                q.state == store::AnswerState::Partial && q.gaps.is_empty()
+                            })
+                    })
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
             let mut details = column()
                 .id(("topic-detail", n))
                 .test_support()
@@ -591,12 +612,29 @@ impl Desktop {
             let summary = ["summary", "known"]
                 .iter()
                 .find_map(|k| {
+                    if *k == "known" && !item.questions.is_empty() {
+                        return None;
+                    }
                     item.fields
                         .get(*k)
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or(&item.detail);
+                .or((item.questions.is_empty() && !item.detail.is_empty())
+                    .then_some(item.detail.as_str()))
+                .or_else(|| {
+                    // Legacy boards without a timeline need their original rows.
+                    item.fields.get("timeline")?.as_array()?.first()?;
+                    item.related
+                        .iter()
+                        .rev()
+                        .find(|h| {
+                            h.kind == store::Kind::Observation
+                                && !conversation::duplicates_note(&h.text, &manual)
+                        })
+                        .map(|h| h.text.as_str())
+                })
+                .unwrap_or_default();
             let mut shown = vec![hint_key(&item.title)];
             let open = conversation::open(item);
             if matches!(group, Covered)
@@ -640,6 +678,34 @@ impl Desktop {
                     Answered | Negative => (tr("Answered", "Odpowiedziano"), c.success),
                 };
                 let mut meta = row().gap_1p5().flex_wrap().child(Self::tag(label, color));
+                if q.pending()
+                    && !q.intent.is_empty()
+                    && let Some((index, r)) = opportunities::history(&self.topics)
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, r)| r["id"] == key && r["intent"] == q.intent)
+                    && let Some(label) = match opportunities::stage(r) {
+                        Some(Stage::Unaddressed) => Some(t("Unaddressed")),
+                        Some(Stage::Pending) => Some(t("Pending")),
+                        Some(Stage::Live) => Some(t("Hint")),
+                        _ => None,
+                    }
+                {
+                    meta = meta.child(Self::tag(label, Self::hint_accent(cx)));
+                    if !expanded
+                        && open
+                        && opportunities::waiting(r)
+                        && self.recording
+                        && self.prefs.analysis
+                    {
+                        meta = meta.child(
+                            self.button(A::Promote(index), t("Show as hint"), cx)
+                                .text_xs()
+                                .px_0p5(),
+                        );
+                    }
+                }
                 if let Some(first) = q.sources.first()
                     && let Some(id) = first["turn_id"].as_u64()
                     && let Some(&(time, speaker)) = sources.get(&id)
@@ -690,6 +756,17 @@ impl Desktop {
                     block = block.child(div().whitespace_normal().child(q.known.clone()));
                     shown.push(hint_key(&q.known));
                 }
+                if q.state == Partial {
+                    for gap in &q.gaps {
+                        if !shown.contains(&hint_key(gap)) {
+                            block = block.child(
+                                self.small(format!("{} · {gap}", t("Still open")))
+                                    .text_color(c.warning),
+                            );
+                            shown.push(hint_key(gap));
+                        }
+                    }
+                }
                 if q.pending() && self.prefs.analysis {
                     block = block.child(
                         row().child(
@@ -723,6 +800,7 @@ impl Desktop {
                 }
             }
             let mut proofs = BTreeMap::new();
+            let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 proofs
                     .entry(fact.turn_id)
@@ -739,29 +817,69 @@ impl Desktop {
                     continue;
                 }
                 shown.push(hint_key(&fact.text));
-                details = details.child(
-                    row()
-                        .id(format!("topic-fact-{n}-{i}"))
-                        .test_support()
-                        .gap_1()
-                        .items_start()
-                        .child(Self::badge(fact.kind, cx))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .whitespace_normal()
-                                .child(fact.text.clone()),
-                        ),
-                );
+                let fact_row = row()
+                    .id(format!("topic-fact-{n}-{i}"))
+                    .test_support()
+                    .gap_1()
+                    .items_start()
+                    .child(Self::badge(fact.kind, cx))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .child(fact.text.clone()),
+                    );
                 let meta = [fact.owner.as_str(), fact.deadline.as_str()]
                     .into_iter()
                     .filter(|v| !v.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let mut block = column().gap_1().child(fact_row);
                 if !meta.is_empty() {
-                    details = details.child(self.small(meta));
+                    block = block.child(
+                        div()
+                            .id(format!("topic-meta-{n}-{i}"))
+                            .test_support()
+                            .child(self.small(meta)),
+                    );
                 }
+                facts.push((fact.kind == store::Kind::Issue, block));
+            }
+            let issue_count = facts.iter().filter(|(issue, _)| *issue).count();
+            if issue_count > 1
+                && item
+                    .fields
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                let mut issues = Vec::new();
+                for (issue, block) in facts {
+                    if issue {
+                        issues.push(block);
+                    } else {
+                        details = details.child(block);
+                    }
+                }
+                let show = self.session.topic_issues.contains(&key);
+                let label = format!(
+                    "{} {} · {}",
+                    if show { "▾" } else { "▸" },
+                    tr("Reported issues", "Zgłoszone problemy"),
+                    issues.len()
+                );
+                details = details.child(
+                    row().child(
+                        self.button(A::TopicIssues(n), label, cx)
+                            .text_color(c.warning),
+                    ),
+                );
+                if show {
+                    details = details.child(column().gap_2().pl_2().children(issues));
+                }
+            } else {
+                details = details.children(facts.into_iter().map(|(_, block)| block));
             }
             if let Some(indices) = threads.get(&key) {
                 details = details.child(self.private_thread(&key, indices, cx));
@@ -847,6 +965,19 @@ impl Desktop {
                         let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
                         let mut facts = Vec::new();
+                        for previous in item
+                            .fields
+                            .get("timeline")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| v["turn_id"] == id)
+                            .filter_map(|v| v["revisions"].as_array())
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            facts.push(previous);
+                        }
                         for fact in item.related.iter().filter(|h| h.turn_id == id) {
                             if !facts.contains(&fact.text.as_str()) {
                                 facts.push(fact.text.as_str());

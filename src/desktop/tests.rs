@@ -1296,6 +1296,33 @@ fn topic_editor_cancels_restores_and_adds_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn summarized_issues_expand_without_opening_history(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));
+    f.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx| {
+            v.recording=true;v.begin_session();v.ui.no_hints=true;
+            v.topics=serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Editor","summary":"Two controls failed testing.","id":"editor","status":"open","related":[
+                    {"turn_id":1,"kind":"issue","text":"Close failed","quote":"Close","owner":"Anna","deadline":"Friday"},
+                    {"turn_id":2,"kind":"issue","text":"Save failed","quote":"Save"}
+                ]
+            }]})).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("topic-fact-0-0").is_empty());
+        assert!(w.find_all("topic-meta-0-0").is_empty());
+        w.click("TopicIssues(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("topic-fact-0-0").len(),1);
+        assert_eq!(w.find_all("topic-fact-0-1").len(),1);
+        assert_eq!(w.find_all("topic-meta-0-0").len(),1);
+        assert!(entity.read(cx).session.topic_history.is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn topic_without_summary_keeps_observations_visible(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx,|entity,w,cx|{
@@ -1323,13 +1350,35 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
         entity.update(cx,|v,cx|{
             v.recording=true;v.begin_session();v.prefs.analysis=true;v.ui.no_hints=true;
             v.captions("[03:21] Ja · How much more?\n[03:26] Ja · From 160 to 220?".into(),cx);
-            v.topics=serde_json::from_value(serde_json::json!({"topics":[{
+            v.topics=serde_json::from_value(serde_json::json!({"memory":{"history":[{"id":"train","intent":"energy","state":"unaddressed","kind":"revisit","text":"Can we return to energy?"}]},"topics":[{
                 "title":"Train","id":"train","status":"open","questions":[{"text":"Energy from 160 to 220?","intent":"energy","state":"open","sources":[{"turn_id":1,"quote":"How much more?"},{"turn_id":2,"quote":"From 160 to 220?"}]}],
                 "related":[{"kind":"question","turn_id":2,"text":"Energy from 160 to 220?","quote":"160 to 220"}],
                 "timeline":[{"turn_id":2,"quote":"From 160 to 220?"}]
             }]})).unwrap();
             cx.notify();
         });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("Promote(0)").len(),1);
+        entity.update(cx,|v,cx| {
+            let mut other = v.topics.topics[0].questions[0].clone();
+            other.intent = "another".into();
+            other.text = "Who owns the test?".into();
+            v.topics.topics[0].questions.push(other);
+            v.topics.topics[0].questions[0].state=crate::store::AnswerState::Answered;
+            assert_eq!(super::opportunities::pending(&v.topics).count(),0);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("Promote(0)").is_empty());
+        w.click("TopicHistory(0)",cx);
+        w.render_frame(cx);
+        assert!(w.find_all("Promote(0)").is_empty());
+        entity.update(cx,|v,cx| {
+            v.topics.topics[0].questions[0].state=crate::store::AnswerState::Open;
+            v.topics.topics[0].questions.pop();
+            cx.notify();
+        });
+        w.click("TopicHistory(0)",cx);
         w.render_frame(cx);
         w.click("TopicHistory(0)",cx);
         w.render_frame(cx);

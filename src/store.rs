@@ -73,6 +73,8 @@ pub struct SpokenQuestion {
     pub state: AnswerState,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub known: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<serde_json::Value>,
 }
@@ -122,6 +124,8 @@ pub enum Kind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Highlight {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entry_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

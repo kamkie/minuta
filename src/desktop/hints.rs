@@ -260,7 +260,10 @@ impl HintRun {
                 }
             }
             let priority = !self.priority.is_empty() && self.priority == h.topic;
-            if silent && !priority || !subject_open(state, &h) {
+            if (!self.priority.is_empty() && !priority)
+                || (silent && !priority)
+                || !subject_open(state, &h)
+            {
                 continue;
             }
             if h.topic.is_empty()
@@ -276,6 +279,14 @@ impl HintRun {
             let key = wording(&h.text);
             if key.is_empty()
                 || self.echoes.contains(&key)
+                    && !(self.requested
+                        && !h.intent.is_empty()
+                        && state.topics.iter().any(|t| {
+                            t.fields.get("id").is_some_and(|id| *id == h.topic)
+                                && t.questions
+                                    .iter()
+                                    .any(|q| q.pending() && q.intent == h.intent)
+                        }))
                 || memory["dismissed"].as_array().is_some_and(|a| {
                     a.iter()
                         .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
