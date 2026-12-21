@@ -294,21 +294,23 @@ impl Desktop {
         let manual = self.get("manual", cx);
         let mut threads = BTreeMap::<String, Vec<usize>>::new();
         for (i, q) in self.questions.iter().enumerate() {
+            let exists = |id: &&str| {
+                self.topics
+                    .topics
+                    .iter()
+                    .any(|t| board::topic_key(t) == *id)
+            };
             let topic = q
                 .topic_id
                 .as_deref()
+                .filter(exists)
                 .or_else(|| {
                     opportunities::history(&self.topics)
                         .iter()
                         .rev()
-                        .find(|r| r["qa"] == i)
-                        .and_then(|r| r["id"].as_str())
-                })
-                .filter(|id| {
-                    self.topics
-                        .topics
-                        .iter()
-                        .any(|t| board::topic_key(t) == *id)
+                        .filter(|r| r["qa"] == i)
+                        .filter_map(|r| r["id"].as_str())
+                        .find(exists)
                 })
                 .unwrap_or_default();
             threads.entry(topic.into()).or_default().push(i);
