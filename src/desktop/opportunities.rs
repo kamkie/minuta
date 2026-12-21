@@ -192,6 +192,13 @@ mod tests {
         let release =
             r#"{"kind":"ask","subject":"Release","intent":"owner","text":"Who owns the release?"}"#;
         run.publish(budget, &mut state, &mut live, 1);
+        run.publish(
+            &budget.replace("Budget", "Budget approval"),
+            &mut state,
+            &mut live,
+            2,
+        );
+        assert_eq!(live.len(), 1);
         run.prior = vec![(live[0].hint_id, live[0].clone())];
         run.publish(release, &mut state, &mut live, 2);
         assert_eq!(live.iter().filter(|h| !h.hidden).count(), 2);

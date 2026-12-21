@@ -37,11 +37,11 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .collect()
 }
 fn same(x: &Hint, y: &Hint) -> bool {
-    if x.topic.is_empty() && y.topic.is_empty() && hint_key(&x.subject) != hint_key(&y.subject) {
-        return false;
-    }
     wording(&x.text) == wording(&y.text)
-        || x.topic == y.topic && !x.intent.is_empty() && hint_key(&x.intent) == hint_key(&y.intent)
+        || x.topic == y.topic
+            && (!x.topic.is_empty() || hint_key(&x.subject) == hint_key(&y.subject))
+            && !x.intent.is_empty()
+            && hint_key(&x.intent) == hint_key(&y.intent)
 }
 pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
     h.topic.is_empty()
@@ -97,13 +97,13 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
         .into_iter()
         .flatten()
         .any(|item| {
-            if !super::opportunities::same_subject(h, &item["subject"]) {
-                return false;
-            }
             item["text"]
                 .as_str()
                 .is_some_and(|s| wording(s) == wording(&h.text))
-                || !h.intent.is_empty() && item["topic"] == h.topic && item["intent"] == h.intent
+                || !h.intent.is_empty()
+                    && item["topic"] == h.topic
+                    && item["intent"] == h.intent
+                    && super::opportunities::same_subject(h, &item["subject"])
         })
 }
 
@@ -295,7 +295,6 @@ impl HintRun {
             }
             if recent.iter().any(|p| {
                 !super::opportunities::waiting(p)
-                    && super::opportunities::same_subject(&h, &p["subject"])
                     && p["text"].as_str().is_some_and(|s| {
                         wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
                     })
