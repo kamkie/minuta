@@ -1465,7 +1465,14 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|s| s != &note);
                 let status = if changed {
-                    if self.session.manual_save_failed {tr("Save failed · Retry or discard your draft","Błąd zapisu · Ponów lub odrzuć zmiany")}else{tr("Unsaved changes", "Niezapisane zmiany")}
+                    if self.session.manual_save_failed {
+                        tr(
+                            "Save failed · Retry or discard your draft",
+                            "Błąd zapisu · Ponów lub odrzuć zmiany",
+                        )
+                    } else {
+                        tr("Unsaved changes", "Niezapisane zmiany")
+                    }
                 } else if self.session.manual_export_changed {
                     tr(
                         "Saved locally · Minuta.md was edited separately",
@@ -1483,8 +1490,16 @@ impl Desktop {
                     .child(div().flex_1())
                     .child(self.small(status))
                     .when(changed, |r| {
-                        r.child(self.button(A::RevertPersonal, if self.session.manual_save_failed{tr("Discard draft","Odrzuć wersję roboczą")}else{tr("Revert","Przywróć")}, cx))
-                            .child(self.button(A::SavePersonal, t("Save"), cx).primary())
+                        r.child(self.button(
+                            A::RevertPersonal,
+                            if self.session.manual_save_failed {
+                                tr("Discard draft", "Odrzuć wersję roboczą")
+                            } else {
+                                tr("Revert", "Przywróć")
+                            },
+                            cx,
+                        ))
+                        .child(self.button(A::SavePersonal, t("Save"), cx).primary())
                     });
                 d.child(column().id("saved-manual").test_support().flex_1().min_h_0().p_4().gap_2p5().bg(c.popover).rounded_b_xl()
                     .child(bar)

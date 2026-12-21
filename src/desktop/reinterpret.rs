@@ -1,6 +1,8 @@
 //! Explicit audio second pass. Keep the original ASR layer for inspection.
 use super::{view::column, *};
-fn wording(value:&str)->String{value.split_whitespace().collect::<Vec<_>>().join(" ")}
+fn wording(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 pub(super) struct RetryTurn {
     pub row: store::TranscriptTurn,
     pub proposal: Option<String>,
@@ -20,8 +22,8 @@ impl Desktop {
                     "Ponownie rozpoznaję wypowiedź…",
                 ))),
                 Some(proposed) => {
-                    let changed=wording(&self.get("edit",cx));
-                    let original=wording(retry.row.visible());
+                    let changed = wording(&self.get("edit", cx));
+                    let original = wording(retry.row.visible());
                     let apply = tr("Apply correction", "Zastosuj poprawkę");
                     d.child(self.field(
                         "edit",
@@ -233,8 +235,8 @@ impl Desktop {
         }
         let mut row = retry.row.clone();
         let id = row.turn_id;
-        let edited=wording(&self.get("edit",cx));
-        if edited.is_empty() || edited==wording(row.visible()){
+        let edited = wording(&self.get("edit", cx));
+        if edited.is_empty() || edited == wording(row.visible()) {
             return Err(tr(
                 "Edit the suggestion or cancel to keep the current wording.",
                 "Popraw propozycję lub anuluj, aby zachować obecną treść.",
@@ -283,8 +285,8 @@ fn changed() -> String {
 mod tests {
     use super::{A, Arc, RetryTurn, store};
     #[test]
-    fn spacing_is_not_an_audio_change(){
-        assert_eq!(super::wording("Two  words. \n"),"Two words.");
+    fn spacing_is_not_an_audio_change() {
+        assert_eq!(super::wording("Two  words. \n"), "Two words.");
     }
     #[gpui_kit::test]
     fn explicit_audio_review_preserves_the_original_and_rejects_stale_results(

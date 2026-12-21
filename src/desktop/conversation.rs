@@ -231,7 +231,11 @@ fn update_question(
     }
     // A later answer may repeat the question in the same turn. Keep its original sources.
     let readback = answers_earlier_question(item, change, proof);
-    if status==Open && q.answer.as_ref().is_some_and(|a|a["turn_id"]==proof["turn_id"]){
+    if status == Open
+        && q.answer
+            .as_ref()
+            .is_some_and(|a| a["turn_id"] == proof["turn_id"])
+    {
         return false;
     }
     if readback {
@@ -487,9 +491,18 @@ pub(super) fn merge(
             }
         });
         let readback = answers_earlier_question(&item, change, turn);
-        if readback && item.questions.iter().any(|q|change["intent"]==q.intent
-            && (hint_key(&q.text)==hint_key(&quote) || q.sources.iter().any(|s|s["turn_id"]!=turn["turn_id"]
-                && s["quote"].as_str().is_some_and(|earlier|hint_key(earlier)==hint_key(&quote))))) {
+        if readback
+            && item.questions.iter().any(|q| {
+                change["intent"] == q.intent
+                    && (hint_key(&q.text) == hint_key(&quote)
+                        || q.sources.iter().any(|s| {
+                            s["turn_id"] != turn["turn_id"]
+                                && s["quote"]
+                                    .as_str()
+                                    .is_some_and(|earlier| hint_key(earlier) == hint_key(&quote))
+                        }))
+            })
+        {
             continue;
         }
         if let Some(t) = change["asked"]
@@ -1373,29 +1386,38 @@ mod tests {
         merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
         let before = board.topics.clone();
         let id = &before[0].fields["id"];
-        let mut changes=json!([
+        let mut changes = json!([
             {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":"Can we mute it?","text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
             {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
         ]);
-        for _ in 0..2{
-            let mut current=board.clone();
-            merge(&mut current,&before,&turns,1..2,&json!({"phase":"discussion","changes":changes}),Some("")).unwrap();
-            let q=&current.topics[0].questions[0];
-            assert_eq!(q.state,AnswerState::Negative);
-            assert_eq!(q.sources.len(),1);
-            assert_eq!(q.sources[0]["turn_id"],34);
-            assert_eq!(q.answer.as_ref().unwrap()["turn_id"],126);
+        for _ in 0..2 {
+            let mut current = board.clone();
+            merge(
+                &mut current,
+                &before,
+                &turns,
+                1..2,
+                &json!({"phase":"discussion","changes":changes}),
+                Some(""),
+            )
+            .unwrap();
+            let q = &current.topics[0].questions[0];
+            assert_eq!(q.state, AnswerState::Negative);
+            assert_eq!(q.sources.len(), 1);
+            assert_eq!(q.sources[0]["turn_id"], 34);
+            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
             changes.as_array_mut().unwrap().reverse();
         }
     }
     #[test]
     fn repeated_question_is_not_an_answer_quote() {
-        let turns=[
+        let turns = [
             json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Can we mute it?"}),
-            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"Can we mute it?"})];
-        let mut board=MeetingTopics::default();
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"Can we mute it?"}),
+        ];
+        let mut board = MeetingTopics::default();
         merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":1,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
-        let before=board.topics.clone();
+        let before = board.topics.clone();
         merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[{"id":before[0].fields["id"],"kind":"question","intent":"mute","turn_id":2,"quote":"Can we mute it?","asked":1,"state":"answered","known":"Yes","gaps":[]}]}),Some("")).unwrap();
         assert!(board.topics[0].questions[0].pending());
         assert!(open(&board.topics[0]));

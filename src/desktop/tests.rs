@@ -780,26 +780,28 @@ fn saved_note_tabs_separate_the_summary_from_topic_cards(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn notes_conflict_preserves_draft_and_allows_navigation_and_discard(cx:&mut TestAppContext){
-    let f=Fixture::new(cx,true);
-    f.run(cx,|entity,w,cx|entity.update(cx,|v,cx|{
-        let dir=v.backend.root.join(ID);
-        v.click(A::Tab(super::Tab::Personal),w,cx);
-        v.set("manual","Local changes",w,cx);
-        let mut disk=crate::store::read(&dir).unwrap();
-        disk.manual="Other window".into();
-        crate::store::save(&dir,&disk).unwrap();
-        v.click(A::Tab(super::Tab::Full),w,cx);
-        assert_eq!(v.session.tab,super::Tab::Full);
-        assert!(!v.can_close(cx));
-        assert_eq!(v.session.tab,super::Tab::Personal);
-        assert!(v.session.manual_save_failed);
-        assert_eq!(v.get("manual",cx),"Local changes");
-        v.click(A::RevertPersonal,w,cx);
-        assert_eq!(v.get("manual",cx),"Other window");
-        assert!(v.can_close(cx));
-        assert_eq!(crate::store::read(&dir).unwrap().manual,"Other window");
-    }));
+fn notes_conflict_preserves_draft_and_allows_navigation_and_discard(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let dir = v.backend.root.join(ID);
+            v.click(A::Tab(super::Tab::Personal), w, cx);
+            v.set("manual", "Local changes", w, cx);
+            let mut disk = crate::store::read(&dir).unwrap();
+            disk.manual = "Other window".into();
+            crate::store::save(&dir, &disk).unwrap();
+            v.click(A::Tab(super::Tab::Full), w, cx);
+            assert_eq!(v.session.tab, super::Tab::Full);
+            assert!(!v.can_close(cx));
+            assert_eq!(v.session.tab, super::Tab::Personal);
+            assert!(v.session.manual_save_failed);
+            assert_eq!(v.get("manual", cx), "Local changes");
+            v.click(A::RevertPersonal, w, cx);
+            assert_eq!(v.get("manual", cx), "Other window");
+            assert!(v.can_close(cx));
+            assert_eq!(crate::store::read(&dir).unwrap().manual, "Other window");
+        })
+    });
 }
 #[gpui_kit::test]
 fn post_meeting_personal_notes_autosave_and_flush_on_navigation(cx: &mut TestAppContext) {

@@ -1290,9 +1290,9 @@ impl Desktop {
         }
         Ok(())
     }
-    pub(super) fn save_personal(&mut self,cx:&App)->Result<()> {
-        let result=self.write_personal(cx);
-        self.session.manual_save_failed=result.is_err();
+    pub(super) fn save_personal(&mut self, cx: &App) -> Result<()> {
+        let result = self.write_personal(cx);
+        self.session.manual_save_failed = result.is_err();
         result
     }
     fn write_personal(&mut self, cx: &App) -> Result<()> {
@@ -1550,24 +1550,29 @@ impl Desktop {
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
         if matches!(action, A::Tab(_) | A::Folder | A::ShowTasks) {
-            if let Err(e)=self.save_personal(cx){self.message=e;}
-        } else if matches!(action,A::Start|A::Open(_)|A::New|A::Final)
-            && let Err(e)=self.save_personal(cx) {
-            self.session.tab=Tab::Personal;
-            self.ui.zoom=false;
+            if let Err(e) = self.save_personal(cx) {
+                self.message = e;
+            }
+        } else if matches!(action, A::Start | A::Open(_) | A::New | A::Final)
+            && let Err(e) = self.save_personal(cx)
+        {
+            self.session.tab = Tab::Personal;
+            self.ui.zoom = false;
             return Err(e);
         }
         match action {
             A::SavePersonal => self.save_personal(cx)?,
             A::RevertPersonal => {
-                if self.session.manual_save_failed && let Ok(dir)=store::folder(&self.backend.root,&id)
-                    && let Ok(latest)=store::read(&dir) {
-                    self.session.saved_manual=Some(latest.manual);
+                if self.session.manual_save_failed
+                    && let Ok(dir) = store::folder(&self.backend.root, &id)
+                    && let Ok(latest) = store::read(&dir)
+                {
+                    self.session.saved_manual = Some(latest.manual);
                 }
                 if let Some(value) = &self.session.saved_manual {
                     self.set("manual", value.clone(), w, cx);
                 }
-                self.session.manual_save_failed=false;
+                self.session.manual_save_failed = false;
                 self.session.manual_due = None;
             }
             A::Sidebar => {
