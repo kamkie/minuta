@@ -931,7 +931,7 @@ impl Desktop {
             .session
             .waiting
             .remove(mode)
-            .filter(|_| !requested)
+            .filter(|_| !requested || !priority.is_empty())
             .map(|from| self.ms().saturating_sub(from));
         self.session.next_request += 1;
         let tag = RequestTag {
