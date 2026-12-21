@@ -235,7 +235,7 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         if let Some(pos) = dest
             .questions
             .iter()
-            .position(|v| json!(v) == *q || (!v.intent.is_empty() && q["intent"] == v.intent))
+            .position(|v| if v.intent.is_empty() {q["text"]==v.text} else {q["intent"]==v.intent})
         {
             let current = dest.questions.remove(pos);
             if let Some(old) = source.questions.iter_mut().find(|v| json!(v) == *q) {
@@ -251,7 +251,7 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         rows.retain(|v| {
             !entry["evidence"]
                 .as_array()
-                .is_some_and(|list| list.contains(v))
+                .is_some_and(|list| list.iter().any(|e|e["turn_id"]==v["turn_id"] && e["quote"]==v["quote"]))
         });
     }
     if entry["reopened"] == true
