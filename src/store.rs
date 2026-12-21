@@ -470,13 +470,13 @@ pub fn question_context(
     let mut remaining = 12000;
     let mut parent = reply_to;
     for (index, entry) in entries.iter().enumerate().rev() {
-        let Some(answer) = &entry.answer else {
-            continue;
-        };
         if reply_to.is_some() && parent != Some(index) {
             continue;
         }
         parent = entry.reply_to;
+        let Some(answer) = &entry.answer else {
+            continue;
+        };
         let question: String = entry.question.chars().take(remaining.min(1500)).collect();
         remaining -= question.chars().count();
         let answer: String = answer.chars().take(remaining.min(7000)).collect();
@@ -964,6 +964,13 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c[0]["question"], "start");
         assert_eq!(c[1]["question"], "follow");
+        let mut interrupted = Vec::from(history);
+        interrupted[2].answer = None;
+        interrupted.push(q("resume", Some(2)));
+        let c = question_context(&interrupted, Some(3)).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["question"], "start");
+        assert_eq!(c[1]["question"], "resume");
     }
 
     #[test]
