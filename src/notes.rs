@@ -1198,7 +1198,7 @@ pub async fn ask(
         ));
     }
     let result = if streaming {
-        stream::read(response, service, name, on_delta).await?
+        stream::read(response, service, name, mode, on_delta).await?
     } else {
         response.json().await.map_err(|e| {
             let message = localized_format!(

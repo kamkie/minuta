@@ -168,14 +168,24 @@ impl Events {
     }
 }
 
+fn first_chunk_wait(service: &str, mode: &str) -> Duration {
+    if matches!(service, "claude" | "gemini") && mode == "ask" {
+        Duration::from_secs(240)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
 pub(super) async fn read(
     mut response: reqwest::Response,
     service: &'static str,
     name: &str,
+    mode: &str,
     on_delta: impl Fn(&str) + Send + Sync,
 ) -> Result<Value, Failure> {
     let mut events = Events::new(service);
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
+    let mut wait = first_chunk_wait(service, mode);
+    while let Some(chunk) = tokio::time::timeout(wait, response.chunk())
         .await
         .map_err(|_| {
             Failure::Transient(localized_format!(
@@ -192,6 +202,7 @@ pub(super) async fn read(
             ))
         })?
     {
+        wait = Duration::from_secs(60);
         if let Some(result) = events.push(&chunk, &on_delta)? {
             return Ok(result);
         }
@@ -203,6 +214,15 @@ pub(super) async fn read(
 mod tests {
     use super::*;
     use crate::{notes::response_text, pricing::price};
+
+    #[test]
+    fn slow_questions_keep_their_initial_budget() {
+        for service in ["gemini", "claude"] {
+            assert_eq!(first_chunk_wait(service, "ask").as_secs(), 240);
+            assert_eq!(first_chunk_wait(service, "memory").as_secs(), 60);
+        }
+        assert_eq!(first_chunk_wait("openai", "ask").as_secs(), 60);
+    }
 
     fn replay(service: &'static str, frames: &[Value]) -> (String, Value) {
         let mut events = Events::new(service);
