@@ -228,7 +228,7 @@ pub(super) fn question_mark(words: &str) -> bool {
     words.contains(['?', '？', '؟', '՞', '፧'])
 }
 
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum VoiceAction {
     Ask,
@@ -1050,6 +1050,13 @@ impl Desktop {
     pub(super) fn log(&self, kind: &'static str) {
         self.log_fields(json!({"kind":kind}));
     }
+    pub(super) fn meeting_event(&self, mut event: Value) {
+        if let Some(id) = &self.id {
+            event["ms"] = json!(self.ms());
+            event["generation"] = json!(self.generation);
+            crate::diagnostics::meeting_event(&self.backend.root, id, event);
+        }
+    }
     pub(super) fn log_fields(&self, mut event: Value) {
         if let Some(id) = &self.id {
             event["ms"] = json!(self.ms());
@@ -1322,6 +1329,7 @@ impl Desktop {
         }
         self.topics = topics;
         if goal_changed {
+            self.meeting_event(json!({"kind":"goal_changed","goal":self.topics.goal}));
             self.session.revision += 1;
             for h in &mut self.hints {
                 if !h.pinned {
@@ -1615,7 +1623,7 @@ impl Desktop {
                 let path = store::export_overview(&dir, &self.summary)?;
                 self.message = format!(
                     "{} · {}",
-                    tr("Overview saved", "Zapisano przegląd"),
+                    tr("Note saved", "Zapisano notatkę"),
                     path.display()
                 );
             }
@@ -1717,6 +1725,7 @@ impl Desktop {
                     h.pinned = false;
                     opportunities::change(&mut self.topics, h, Stage::Addressed);
                     self.persist_pins(cx)?;
+                    self.log_hint_action(i, "addressed");
                 }
             }
             A::VoiceCommand(i) => {
@@ -1837,7 +1846,15 @@ impl Desktop {
                 }
             }
             A::Pin(index) | A::Hide(index) => {
-                self.change_hint(index, matches!(action, A::Pin(_)), cx)?
+                self.change_hint(index, matches!(action, A::Pin(_)), cx)?;
+                self.log_hint_action(
+                    index,
+                    if matches!(action, A::Pin(_)) {
+                        "toggle_pin"
+                    } else {
+                        "toggle_hidden"
+                    },
+                );
             }
             A::Check if idle && !self.ui.checking => {
                 self.ui.checking = true;
@@ -1961,6 +1978,11 @@ impl Desktop {
         }
         self.editing = None;
         Ok(())
+    }
+    fn log_hint_action(&self, index: usize, action: &'static str) {
+        if let Some(h) = self.hints.get(index) {
+            self.meeting_event(json!({"kind":"hint_action","action":action,"history":h.record,"text":h.text,"topic":h.topic,"hidden":h.hidden,"pinned":h.pinned}));
+        }
     }
     pub(super) fn change_hint(&mut self, index: usize, pin: bool, cx: &App) -> Result<()> {
         if !pin {

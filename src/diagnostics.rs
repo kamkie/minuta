@@ -1,4 +1,4 @@
-//! Application and meeting diagnostics. Store timings, counters and fixed event codes only.
+//! Technical diagnostics and a separate meeting timeline with hint proposals.
 use crate::{App, store};
 use serde_json::{Value, json};
 use std::{
@@ -8,6 +8,56 @@ use std::{
     sync::{LazyLock, mpsc},
 };
 use tokio::sync::oneshot;
+
+/// One candidate in the original model order, with the first decisive ranking rule.
+#[derive(serde::Serialize)]
+pub struct HintDecision {
+    pub index: usize,
+    pub reason: &'static str,
+    pub history: Option<usize>,
+    pub related_candidate: Option<usize>,
+    #[serde(skip)]
+    proposal: Value,
+}
+
+impl HintDecision {
+    pub fn selected(&self) -> bool {
+        matches!(self.reason, "new" | "update" | "unchanged")
+    }
+    pub fn new(index: usize, item: &Value, reason: &'static str) -> Self {
+        let mut proposal = json!({});
+        for (key, limit) in [
+            ("kind", 32),
+            ("text", 600),
+            ("why", 600),
+            ("intent", 180),
+            ("experiment", 120),
+            ("topic", 180),
+            ("subject", 180),
+        ] {
+            if let Some(text) = item[key].as_str() {
+                proposal[key] = json!(text.chars().take(limit).collect::<String>());
+            }
+        }
+        for key in ["update", "qa", "ttl_s"] {
+            if let Some(i) = item[key].as_u64() {
+                proposal[key] = json!(i);
+            }
+        }
+        Self {
+            index,
+            reason,
+            history: None,
+            related_candidate: None,
+            proposal,
+        }
+    }
+    pub fn topic(&mut self, topic: &str) {
+        if !topic.is_empty() {
+            self.proposal["linked_topic"] = json!(topic.chars().take(180).collect::<String>());
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct HintTiming {
@@ -19,6 +69,7 @@ pub struct HintTiming {
     pub first_visible_ms: Option<u64>,
     completed_ms: Option<u64>,
     pub proposed: usize,
+    pub decisions: Vec<HintDecision>,
     pub shown: usize,
     pub held: bool,
     pub hint_skip: Option<&'static str>,
@@ -48,19 +99,26 @@ impl HintTiming {
     }
     pub fn record(&self, root: &Path, id: &str, requested: bool, outcome: &'static str) {
         if let Ok(dir) = store::folder(root, id) {
-            let _ = queue(
-                &dir,
-                json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"held":self.held,
-                "hint_skip":self.hint_skip,
+            let event = json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"held":self.held,
+                "hint_skip":self.hint_skip, "candidates":self.decisions,
                 "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
-                "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms}),
-            );
+                "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms});
+            let mut timeline = event.clone();
+            for (index, decision) in self.decisions.iter().enumerate() {
+                timeline["candidates"][index]["proposal"] = decision.proposal.clone();
+            }
+            let _ = enqueue(&dir, Some(event), Some(timeline));
         }
     }
 }
 
 enum Work {
-    Write(PathBuf, Value, oneshot::Sender<io::Result<()>>),
+    Write(
+        PathBuf,
+        Option<Value>,
+        Option<Value>,
+        oneshot::Sender<io::Result<()>>,
+    ),
     #[cfg(test)]
     Flush(mpsc::Sender<()>),
 }
@@ -73,8 +131,11 @@ static WRITER: LazyLock<mpsc::SyncSender<Work>> = LazyLock::new(|| {
         .spawn(move || {
             for job in rx {
                 match job {
-                    Work::Write(dir, row, ack) => {
-                        let _ = ack.send(append(&dir, row));
+                    Work::Write(dir, diagnostic, meeting, ack) => {
+                        let first = diagnostic.map_or(Ok(()), |row| append(&dir, "app.log", row));
+                        let second =
+                            meeting.map_or(Ok(()), |row| append(&dir, "meeting-events.jsonl", row));
+                        let _ = ack.send(first.and(second));
                     }
                     #[cfg(test)]
                     Work::Flush(done) => {
@@ -87,11 +148,24 @@ static WRITER: LazyLock<mpsc::SyncSender<Work>> = LazyLock::new(|| {
 });
 
 fn queue(dir: &Path, event: Value) -> io::Result<oneshot::Receiver<io::Result<()>>> {
-    let row = json!({"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-        "version":crate::VERSION,"event":event});
+    enqueue(dir, Some(event), None)
+}
+
+fn enqueue(
+    dir: &Path,
+    diagnostic: Option<Value>,
+    meeting: Option<Value>,
+) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let wrap = |event: Value| json!({"at":at,"version":crate::VERSION,"event":event});
     let (tx, rx) = oneshot::channel();
     WRITER
-        .try_send(Work::Write(dir.into(), row, tx))
+        .try_send(Work::Write(
+            dir.into(),
+            diagnostic.map(wrap),
+            meeting.map(wrap),
+            tx,
+        ))
         .map_err(|_| io::Error::other("Log queue unavailable"))?;
     Ok(rx)
 }
@@ -121,12 +195,12 @@ pub fn flush() {
 
 const LIMIT: u64 = 2 * 1024 * 1024;
 
-fn append(dir: &Path, row: Value) -> io::Result<()> {
-    let path = dir.join("app.log");
+fn append(dir: &Path, name: &str, row: Value) -> io::Result<()> {
+    let path = dir.join(name);
     if fs::metadata(&path).is_ok_and(|m| m.len() >= LIMIT) {
         // A viewer may temporarily hold the archive open on Windows.
         // Keep appending to the current file and retry rotation on the next event.
-        let _ = fs::rename(&path, dir.join("app.log.1"));
+        let _ = fs::rename(&path, dir.join(format!("{name}.1")));
     }
     let mut line = serde_json::to_vec(&row)?;
     line.push(b'\n');
@@ -277,6 +351,7 @@ fn metadata(event: &Value) -> Option<Value> {
                 "manual",
                 "direct",
                 "listening",
+                "commentary",
                 "review",
                 "review_followup",
                 "automatic",
@@ -295,7 +370,18 @@ pub fn log_event(app: &App, id: &str, event: Value) {
     if let Some(row) = metadata(&event)
         && let Ok(dir) = store::folder(&app.root, id)
     {
-        let _ = queue(&dir, row);
+        let marker = matches!(
+            row["kind"].as_str(),
+            Some("start" | "resume" | "pause" | "continue" | "stop")
+        )
+        .then(|| row.clone());
+        let _ = enqueue(&dir, Some(row), marker);
+    }
+}
+
+pub fn meeting_event(root: &Path, id: &str, event: Value) {
+    if let Ok(dir) = store::folder(root, id) {
+        let _ = enqueue(&dir, None, Some(event));
     }
 }
 
@@ -317,12 +403,61 @@ mod tests {
     }
 
     #[test]
+    fn meeting_events_rotate_and_keep_suggestions_out_of_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "20250102030405000";
+        let dir = root.path().join(id);
+        fs::create_dir(&dir).unwrap();
+        for name in ["app.log", "meeting-events.jsonl"] {
+            fs::File::create(dir.join(name))
+                .unwrap()
+                .set_len(LIMIT)
+                .unwrap();
+        }
+        let mut timing = HintTiming::start(47, 199065, None, 199065);
+        timing.decisions.push(HintDecision::new(
+            0,
+            &json!({
+                "kind":"reply","text":"Local proposal","topic":"item-4","intent":"explain",
+                "question":"PRIVATE","prompt":"PRIVATE","key":"PRIVATE","qa":{"text":"PRIVATE"}
+            }),
+            "reply_suppressed",
+        ));
+        timing.record(root.path(), id, false, "filtered");
+        flush();
+        let log = fs::read_to_string(dir.join("app.log")).unwrap();
+        let events = fs::read_to_string(dir.join("meeting-events.jsonl")).unwrap();
+        assert!(
+            log.contains("reply_suppressed")
+                && !log.contains("Local proposal")
+                && !log.contains("item-4")
+        );
+        assert!(
+            events.contains("reply_suppressed")
+                && events.contains("Local proposal")
+                && events.contains("item-4")
+        );
+        assert!(!log.contains("PRIVATE") && !events.contains("PRIVATE"));
+        let tech: Value = serde_json::from_str(&log).unwrap();
+        let detailed: Value = serde_json::from_str(&events).unwrap();
+        assert_eq!(tech["at"], detailed["at"]);
+        assert_eq!(fs::metadata(dir.join("app.log.1")).unwrap().len(), LIMIT);
+        assert_eq!(
+            fs::metadata(dir.join("meeting-events.jsonl.1"))
+                .unwrap()
+                .len(),
+            LIMIT
+        );
+        assert!(!root.path().join("app.log").exists());
+    }
+
+    #[test]
     fn blocked_rotation_keeps_the_current_log_writable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.log");
         fs::File::create(&path).unwrap().set_len(LIMIT).unwrap();
         fs::create_dir(dir.path().join("app.log.1")).unwrap();
-        append(dir.path(), json!({"kind":"stop"})).unwrap();
+        append(dir.path(), "app.log", json!({"kind":"stop"})).unwrap();
         assert!(fs::metadata(path).unwrap().len() > LIMIT);
     }
 

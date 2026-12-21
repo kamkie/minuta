@@ -621,6 +621,7 @@ impl Desktop {
                         run.publish_items(&raw, &mut topics, &mut self.hints, ms)
                     } else {
                         run.discard(&mut self.hints);
+                        run.skipped(&raw, "stale");
                         "stale"
                     };
                 self.log_hint(&run, outcome);
@@ -1734,8 +1735,14 @@ impl Desktop {
                 self.session.socket.invalidate();
                 self.session.goal_requested = false;
             }
-            if let Some(run) = run {
+            if let Some(mut run) = run {
                 run.discard(&mut self.hints);
+                if let Ok(reply) = &r
+                    && let Ok(body) = serde_json::from_str::<Value>(&reply.text)
+                    && let Some(items) = body["hints"].as_array()
+                {
+                    run.skipped(items, "stale");
+                }
                 self.log_hint(&run, "stale");
             }
             if mode == "ask" {
@@ -1943,6 +1950,7 @@ impl Desktop {
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
+                run.skipped(&hints, "stopped");
                 outcome = Some((run, "stopped"));
             } else if self.hold_presentation() && !hints.is_empty() {
                 run.timing.held = true;
@@ -1964,9 +1972,51 @@ impl Desktop {
         let previous = std::mem::replace(&mut self.hints, live);
         if let Err(e) = self.commit_topics(topics, cx) {
             self.hints = previous;
+            if let Some((mut run, _)) = outcome {
+                run.timing.shown = 0;
+                run.timing.first_visible_ms = None;
+                for d in &mut run.timing.decisions {
+                    if d.selected() {
+                        d.reason = "save_failed";
+                        d.history = None;
+                    }
+                }
+                self.log_hint(&run, "failed");
+            } else if let Some((items, mut run)) = held {
+                run.skipped(&items, "save_failed");
+                self.log_hint(&run, "failed");
+            }
             self.session.failed.push(mode);
             self.message = e;
             return;
+        }
+        let changes = self
+            .topics
+            .topics
+            .iter()
+            .filter(|t| {
+                let key = board::topic_key(t);
+                sent.before
+                    .iter()
+                    .find(|old| board::topic_key(old) == key)
+                    .is_none_or(|old| {
+                        old.fields.get("evidence") != t.fields.get("evidence")
+                            || old.fields.get("summary") != t.fields.get("summary")
+                            || old.title != t.title
+                    })
+            })
+            .map(|t| {
+                json!({"id":board::topic_key(t),"title":t.title,"status":t.status,
+            "summary":t.fields.get("summary"),"evidence":t.fields.get("evidence")})
+            })
+            .collect::<Vec<_>>();
+        if !changes.is_empty() || !addressed.is_empty() {
+            let resolved=addressed.iter().filter(|a|a.valid(&self.turns)).map(|a|
+                json!({"turn_id":a.turn_id,"quote":a.quote,"text":a.text,"attempted":a.attempted})).collect::<Vec<_>>();
+            self.meeting_event(
+                json!({"kind":"board_update","request_id":sent.tag.request_id,
+                "topics":changes,"resolution_candidates":resolved}),
+            );
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
@@ -3293,6 +3343,19 @@ mod tests {
                         .any(|e| e["outcome"] == "shown" && e["proposed"] == 3 && e["shown"] == 1)
                 );
                 assert!(!log.contains("review starts") && !log.contains("testing?"));
+                let mixed=events.iter().find(|e|e["proposed"]==3).unwrap();
+                assert_eq!(mixed["candidates"][0]["reason"],"new");
+                assert_eq!(mixed["candidates"][1]["reason"],"reply_suppressed");
+                assert_eq!(mixed["candidates"][2]["reason"],"echo");
+                let timeline=std::fs::read_to_string(v.backend.root.join(v.id.as_ref().unwrap()).join("meeting-events.jsonl")).unwrap();
+                let rows: Vec<_>=timeline.lines().map(|l|serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone()).filter(|e|e["kind"]=="hint_lifecycle").collect();
+                assert_eq!(rows.len(),4);
+                assert_eq!(rows[1]["request_id"],mixed["request_id"]);
+                assert_eq!(rows[1]["request_start_ms"],mixed["request_start_ms"]);
+                assert_eq!(rows[1]["candidates"][1]["proposal"]["text"],"Testing is done.");
+                assert_eq!(rows[3]["outcome"],"filtered");
+                assert_eq!(rows[3]["candidates"][0]["proposal"]["text"],"What about testing?");
+                assert_eq!(rows[3]["candidates"][0]["reason"],"reply_suppressed");
             });
         });
     }

@@ -891,6 +891,7 @@ fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
     Ok(text)
 }
 
+pub const NOTE_MARKER: &str = "<!-- minuta:note -->";
 pub const DETAIL_MARKER: &str = "<!-- minuta:details -->";
 
 pub fn note_parts(text: &str) -> (&str, &str) {
@@ -899,6 +900,13 @@ pub fn note_parts(text: &str) -> (&str, &str) {
     let intro = text
         .split_once(DETAIL_MARKER)
         .map_or(text, |(first, _)| first);
+    if intro.contains(NOTE_MARKER) || intro.trim_start().starts_with("## TL;DR") {
+        return (
+            intro.trim(),
+            text.split_once(DETAIL_MARKER)
+                .map_or("", |(_, tail)| tail.trim()),
+        );
+    }
     if intro.split_whitespace().count() > 100
         && let Some((i, _)) = intro.match_indices("\n##").find(|(i, _)| *i > 200)
     {
@@ -913,6 +921,20 @@ pub fn note_parts(text: &str) -> (&str, &str) {
     (text.trim(), "")
 }
 
+pub fn note_layers(overview: &str) -> (&str, &str) {
+    if let Some((short, body)) = overview.split_once(NOTE_MARKER) {
+        (short.trim(), body.trim())
+    } else if let Some((title, body)) = overview.split_once('\n')
+        && title.trim() == "## TL;DR"
+        && let Some((i, _)) = body.match_indices("\n##").next()
+    {
+        let start = title.len() + 1 + i;
+        (overview[..start].trim(), overview[start..].trim())
+    } else {
+        (overview, "")
+    }
+}
+
 pub fn export_overview(dir: &Path, text: &str) -> Result<std::path::PathBuf> {
     use std::io::Write;
     let (overview, _) = note_parts(text);
@@ -920,7 +942,7 @@ pub fn export_overview(dir: &Path, text: &str) -> Result<std::path::PathBuf> {
         return Err(crate::i18n::tr("No summary.", "Brak podsumowania.").into());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(message)?;
-    writeln!(tmp, "{overview}").map_err(message)?;
+    writeln!(tmp, "{}", overview.replace(NOTE_MARKER, "")).map_err(message)?;
     let path = dir.join(format!(
         "Overview-{}.md",
         chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
@@ -939,6 +961,26 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_takeaway_and_practical_note_stay_together_in_the_note_export() {
+        let short = "## TL;DR\n\nThe rollout is ready.";
+        let body = format!(
+            "### Outcome\n{}\n### Next step\nVerify Friday.",
+            "Evidence. ".repeat(120)
+        );
+        let input = format!("{short}\n{NOTE_MARKER}\n{body}\n{DETAIL_MARKER}\n### Logs");
+        let (note, details) = note_parts(&input);
+        assert_eq!(note_layers(note), (short, body.as_str()));
+        assert_eq!(details, "### Logs");
+        let dir = tempfile::tempdir().unwrap();
+        let exported = fs::read_to_string(export_overview(dir.path(), &input).unwrap()).unwrap();
+        assert!(exported.contains(short) && exported.contains("Verify Friday."));
+        assert!(!exported.contains("Logs") && !exported.contains(NOTE_MARKER));
+        let missing = input.replace(NOTE_MARKER, "");
+        assert_eq!(note_layers(note_parts(&missing).0), (short, body.as_str()));
+        assert_eq!(note_layers("Old note"), ("Old note", ""));
+    }
+
     #[test]
     fn overview_and_explicit_replies_keep_their_own_context() {
         let note = "Decide Friday.\n<!-- minuta:details -->\nEvidence at 09:00.";
