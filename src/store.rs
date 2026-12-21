@@ -541,7 +541,7 @@ impl TranscriptTurn {
             .as_ref()
             .is_some_and(|c| c.source == "reinterpret")
         {
-            self.visible()
+            &self.display_text
         } else {
             &self.raw_text
         }

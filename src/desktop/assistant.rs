@@ -78,10 +78,7 @@ impl Addressed {
     pub(super) fn valid(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter().any(|r| {
             r.turn_id == self.turn_id
-                && r.manual_edit
-                    .as_deref()
-                    .unwrap_or(&r.raw_text)
-                    .contains(&self.quote)
+                && (r.evidence_text().contains(&self.quote) || r.manual_edit.as_ref().is_some_and(|s|s.contains(&self.quote)))
         })
     }
 }
@@ -2121,10 +2118,10 @@ impl Desktop {
         if rechecking {
             self.session.socket.invalidate();
             self.session.memory_due = self.ms();
-            return;
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();
+        if rechecking {return;}
         if sent.more {
             self.session.memory_due = self.ms();
             return;
