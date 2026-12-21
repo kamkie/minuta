@@ -3211,7 +3211,7 @@ fn conversation_content_is_model_classified() {
 }
 
 #[gpui_kit::test]
-fn live_goal_adopts_once_and_respects_dismissal_and_manual_text(cx: &mut TestAppContext) {
+fn live_goal_respects_dismissal_and_manual_text(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {

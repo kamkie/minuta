@@ -106,9 +106,10 @@ impl Desktop {
         d
     }
     pub(super) fn adopt_goal(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let old = self.get("goal", cx);
         if self.ui.goal
             || self.ui.preview_goal.is_some()
-            || !self.get("goal", cx).trim().is_empty()
+            || (!old.trim().is_empty() && self.topics.memory["auto_goal"] != old)
             || self.topics.memory["goal_cleared"] == true
         {
             return Ok(());
@@ -118,7 +119,6 @@ impl Desktop {
         };
         let mut next = self.topics.clone();
         next.memory["auto_goal"] = json!(value);
-        let old = self.get("goal", cx);
         self.set("goal", &value, w, cx);
         if let Err(e) = self.commit_topics(next, cx) {
             self.set("goal", old, w, cx);

@@ -1335,11 +1335,12 @@ impl Desktop {
             if !automatic {
                 topics.memory["auto_goal"] = Value::Null;
                 topics.memory["goal_cleared"] = json!(topics.goal.trim().is_empty());
+                topics.memory["role"] = Value::Null;
+                topics.memory["purpose"] = json!("");
+                topics.memory["phase"] = json!("discussion");
             }
-            topics.memory["purpose"] = json!("");
             topics.memory["suggested_goal"] = Value::Null;
             self.ui.preview_goal = None;
-            topics.memory["phase"] = json!("discussion");
         }
         for (i, t) in topics.topics.iter_mut().enumerate() {
             if t.fields
