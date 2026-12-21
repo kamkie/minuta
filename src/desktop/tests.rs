@@ -1376,6 +1376,29 @@ fn private_question_refines_one_live_opportunity(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn covered_subject_links_to_the_answer_without_promoting_old_hints(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            let mut board = v.topics.clone();
+            board.topics[0].status = crate::store::TopicStatus::Covered;
+            v.commit_topics(board, cx).unwrap();
+            v.reveal_topic(0, w);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("outcome-0/TurnEvidence(2)").len(), 1);
+        assert!(w.find_all("Promote(1)").is_empty());
+        assert!(entity.read(cx).hints[0].hidden);
+        w.click("TopicHistory(0)", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("Promote(1)").is_empty());
+        assert_eq!(w.find_all("topic-0/proof-1/TurnEvidence(2)").len(), 1);
+    });
+}
+
 fn sample_hint(text: &str) -> super::Hint {
     super::assistant::hint_from(&serde_json::json!({"kind":"ask","text":text,"why":"Because"}))
         .unwrap()

@@ -195,7 +195,13 @@ impl Desktop {
         d
     }
 
-    fn topic_opportunities(&self, key: &str, expanded: bool, cx: &Context<Self>) -> Div {
+    fn topic_opportunities(
+        &self,
+        key: &str,
+        expanded: bool,
+        open: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut d = column().gap_1p5().flex_shrink_0();
         for (i, r) in opportunities::history(&self.topics)
             .iter()
@@ -206,6 +212,9 @@ impl Desktop {
                 continue;
             };
             let live = self.hints.iter().any(|v| !v.hidden && v.record == Some(i));
+            if !open && !expanded && !live && opportunities::waiting(r) {
+                continue;
+            }
             let (label, color) = match opportunities::stage(r) {
                 Some(Stage::Live) if live => (h.label().to_owned(), Self::hint_accent(cx)),
                 Some(Stage::Pending) => (
@@ -272,7 +281,7 @@ impl Desktop {
                 line = line.child(div().child(format!("{} · {}", t("Marked addressed"), h.text)));
             } else {
                 line = line.child(div().font_weight(FontWeight::MEDIUM).child(h.text));
-                if opportunities::waiting(r) && self.recording && self.prefs.analysis {
+                if open && opportunities::waiting(r) && self.recording && self.prefs.analysis {
                     line = line.child(
                         row().child(
                             self.button(A::Promote(i), t("Show as hint"), cx)
@@ -329,7 +338,7 @@ impl Desktop {
             if let Some(q) = threads.get("") {
                 d = d.child(self.private_thread("", q, cx));
             }
-            d = d.child(self.topic_opportunities("", false, cx));
+            d = d.child(self.topic_opportunities("", false, true, cx));
         }
         if let Some(notes) = self.topics.memory["spoken_notes"]
             .as_array()
@@ -530,6 +539,36 @@ impl Desktop {
                     })
                     .unwrap_or(&item.detail);
                 let mut shown = vec![hint_key(&item.title)];
+                let open = conversation::open(item);
+                if matches!(group, Covered)
+                    && item.fields.get("manual") != Some(&Value::Bool(true))
+                    && let Some(id) = item
+                        .fields
+                        .get("evidence")
+                        .and_then(|v| v["turn_id"].as_u64())
+                    && let Some(&(time, speaker)) = sources.get(&id)
+                {
+                    let label = format!("{} · {time}", crate::i18n::current().speaker(speaker));
+                    details = details.child(
+                        row()
+                            .gap_1p5()
+                            .child(Self::badge(store::Kind::Observation, cx))
+                            .child(
+                                self.control_in(
+                                    &format!("outcome-{n}/"),
+                                    A::TurnEvidence(id),
+                                    label.clone(),
+                                    false,
+                                    true,
+                                    cx,
+                                )
+                                .label(label)
+                                .px_0p5()
+                                .text_xs()
+                                .text_color(c.primary),
+                            ),
+                    );
+                }
                 if !summary.is_empty()
                     && !shown.contains(&hint_key(summary))
                     && summary != gaps.join(" · ")
@@ -586,7 +625,7 @@ impl Desktop {
                 if let Some(indices) = threads.get(&key) {
                     details = details.child(self.private_thread(&key, indices, cx));
                 }
-                details = details.child(self.topic_opportunities(&key, expanded, cx));
+                details = details.child(self.topic_opportunities(&key, expanded, open, cx));
                 let mut legacy = vec![];
                 for (i, r) in ["question", "asked", "evidence", "timeline"]
                     .iter()
@@ -621,10 +660,11 @@ impl Desktop {
                 let total = proofs.len() + legacy.len();
                 let has_history = opportunities::history(&self.topics).iter().any(|r| {
                     r["id"] == key
-                        && matches!(
-                            opportunities::stage(r),
-                            Some(Stage::Revised | Stage::Dismissed | Stage::Addressed)
-                        )
+                        && (!open && opportunities::waiting(r)
+                            || matches!(
+                                opportunities::stage(r),
+                                Some(Stage::Revised | Stage::Dismissed | Stage::Addressed)
+                            ))
                 });
                 if total > 0 || has_history {
                     let title = if expanded {
