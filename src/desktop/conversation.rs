@@ -364,10 +364,11 @@ pub(super) fn merge(
         };
         let key = hint_key(&title);
         let alias = super::merge::alias(memory, &key);
-        let id = change["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or(alias.as_deref());
+        let explicit = change["id"].as_str().filter(|s| !s.is_empty());
+        let proposed=explicit.or(alias.as_deref());
+        let id = proposed.map(|id|super::merge::destination(memory,id))
+            .filter(|id| !super::merge::reserved(memory,id) || state.topics.iter().any(|t|super::board::topic_key(t)==*id));
+        if id.is_none() && proposed.is_some() && !state.topics.iter().any(|t|hint_key(&t.title)==key){continue;}
         let matches = |t: &Topic| match id {
             Some(id) => t.fields.get("id").is_some_and(|v| *v == id),
             None => !key.is_empty() && hint_key(&t.title) == key,

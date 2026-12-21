@@ -7,8 +7,11 @@ use super::{
     *,
 };
 
-pub(super) fn canonical<'a>(board: &'a MeetingTopics, mut id: &'a str) -> &'a str {
-    for entry in journal(board) {
+pub(super) fn canonical<'a>(board:&'a MeetingTopics,id:&'a str)->&'a str {
+    destination(&board.memory,id)
+}
+pub(super) fn destination<'a>(memory:&'a Value,mut id:&'a str)->&'a str {
+    for entry in memory["merges"].as_array().into_iter().flatten() {
         if entry["from"] == id
             && let Some(to) = entry["to"].as_str()
         {
