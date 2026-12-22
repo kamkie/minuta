@@ -785,21 +785,27 @@ impl Desktop {
                                 if v.generation == generation {
                                     if *open && v.turns.get(i).is_some_and(|r| r.turn_id == id) {
                                         v.click(A::Edit(i), w, cx);
-                                    } else if !*open {
-                                        // Both triggers see the same mouse-down. Let a new
-                                        // target take over before resuming the live tail.
-                                        let view = cx.entity().downgrade();
-                                        cx.defer(move |cx| {
-                                            let _ = view.update(cx, |v, cx| {
-                                                if v.generation == generation
-                                                    && v.session.turn_menu == Some(id)
-                                                    && v.editing == Some(i)
-                                                {
-                                                    v.close_turn_menu();
-                                                    cx.notify();
-                                                }
+                                    } else if !*open
+                                        && v.session.turn_menu == Some(id)
+                                        && v.editing == Some(i)
+                                    {
+                                        v.clear_turn_menu();
+                                        cx.notify();
+                                        // Both triggers see this mouse-down. Resume scrolling
+                                        // only after any replacement has taken over.
+                                        if v.session.resume_tail {
+                                            let view = cx.entity().downgrade();
+                                            cx.defer(move |cx| {
+                                                let _ = view.update(cx, |v, cx| {
+                                                    if v.generation == generation
+                                                        && v.session.turn_menu.is_none()
+                                                    {
+                                                        v.resume_turn_scroll();
+                                                        cx.notify();
+                                                    }
+                                                });
                                             });
-                                        });
+                                        }
                                     }
                                 }
                             });

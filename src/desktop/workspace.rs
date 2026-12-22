@@ -393,10 +393,16 @@ impl Desktop {
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
     }
     pub(super) fn close_turn_menu(&mut self) {
+        self.clear_turn_menu();
+        self.resume_turn_scroll();
+    }
+    pub(super) fn resume_turn_scroll(&mut self) {
+        if std::mem::take(&mut self.session.resume_tail) && self.recording {
+            self.list.set_follow_mode(FollowMode::Tail);
+        }
+    }
+    pub(super) fn clear_turn_menu(&mut self) {
         if self.session.turn_menu.take().is_some() {
-            if std::mem::take(&mut self.session.resume_tail) && self.recording {
-                self.list.set_follow_mode(FollowMode::Tail);
-            }
             self.session.turn_actions = false;
             self.session.reinterpret = None;
             self.editing = None;
