@@ -655,16 +655,8 @@ impl Desktop {
                 if arg == self.prefs.cadence {
                     return Ok(());
                 }
-                let old = self.prefs.pace(2);
                 self.prefs.cadence = arg;
                 let now = self.ms();
-                self.session.memory_due = now.saturating_add(
-                    self.session
-                        .memory_due
-                        .saturating_sub(now)
-                        .saturating_mul(self.prefs.pace(2))
-                        / old,
-                );
                 if self.session.hint_due.is_some() {
                     self.session.hint_due = Some(now + self.prefs.pace(900));
                 }
@@ -692,7 +684,6 @@ impl Desktop {
             }
             A::HintTime(arg) => {
                 self.prefs.automatic = arg != "0";
-                self.set("hint_seconds", arg, w, cx);
                 self.persist(cx)?;
             }
             A::NoteTime(arg) => {

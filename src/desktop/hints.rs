@@ -14,6 +14,7 @@ pub(super) struct HintRun {
     pub timing: crate::diagnostics::HintTiming,
     pub prior: Vec<(usize, Hint)>,
     pub preview: Vec<usize>,
+    pub preview_at: Option<u64>,
     pub priority: String,
     pub invited: bool,
     pub commentary: bool,
@@ -505,13 +506,25 @@ impl HintRun {
     }
     #[cfg(test)]
     pub fn preview(&mut self, raw: &str, state: &MeetingTopics, live: &mut Vec<Hint>) {
-        for (_, _, h) in self.ranked(&records(raw), state, live, true) {
+        self.preview_items(&records(raw), state, live, 0);
+    }
+
+    pub fn preview_items(
+        &mut self,
+        items: &[Value],
+        state: &MeetingTopics,
+        live: &mut Vec<Hint>,
+        ms: u64,
+    ) {
+        self.preview_at = Some(ms);
+        for (_, _, h) in self.ranked(items, state, live, true) {
             if live
                 .iter()
                 .any(|p| self.preview.contains(&p.hint_id) && same(p, &h))
             {
                 continue;
             }
+            self.timing.visible();
             self.timing.shown += 1;
             self.preview.push(h.hint_id);
             live.push(h);
@@ -588,7 +601,9 @@ impl HintRun {
                 .find(|p| self.preview.contains(&p.hint_id) && p.text == h.text)
             {
                 p.hidden = false;
-                remember(state, p, ms);
+                p.topic = h.topic;
+                p.qa = h.qa;
+                remember(state, p, self.preview_at.unwrap_or(ms));
                 decision.history = p.record;
             } else {
                 remember(state, &mut h, ms);

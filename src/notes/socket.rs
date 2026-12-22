@@ -433,7 +433,9 @@ impl Lanes {
                     r.waiting = false;
                 }
             }
-            Some("response.output_text.delta") if lane != "board" => {
+            Some("response.output_text.delta")
+                if lane != "board" || r.snapshot["guidance"]["live_hints"] == true =>
+            {
                 if let Some(s) = e["delta"].as_str().filter(|s| !s.is_empty()) {
                     r.streamed = true;
                     let _ = r.tx.send(Event::Text(s.into()));
