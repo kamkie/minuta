@@ -523,7 +523,7 @@ impl Lanes {
             self.reject(&e["response"]);
             return false;
         }
-        if super::plan_limit(&e) || matches!(e["status"].as_u64(), Some(401 | 403 | 429)) {
+        if super::plan_limit(&e) {
             self.reject(&e);
             return false;
         }
@@ -533,12 +533,20 @@ impl Lanes {
             e["stream_id"].as_str()
         };
         let Some(id) = id else {
+            if matches!(e["status"].as_u64(), Some(401 | 403 | 429)) {
+                self.reject(&e);
+                return false;
+            }
             return e["type"] != "error";
         };
         let Some(r) = self.active.get_mut(id) else {
             return true;
         };
         let lane = r.lane;
+        if matches!(e["status"].as_u64(), Some(401 | 403 | 429)) {
+            let _ = self.active.remove(lane).unwrap().tx.send(Event::Failed);
+            return true;
+        }
         r.started = Instant::now();
         match e["type"].as_str() {
             Some("response.in_progress") => {
@@ -1458,6 +1466,40 @@ mod tests {
         );
         assert!(rx.is_closed());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn request_rejection_preserves_other_streams_and_the_queue() {
+        for plan in [false, true] {
+            let mut lanes = Lanes {
+                plan,
+                ..Default::default()
+            };
+            let (tx, mut requests) = mpsc::unbounded_channel();
+            let mut ask = submit(&tx, "ask", 1, "mine");
+            let mut board = submit(&tx, "board", 1, "mine");
+            lanes.active.insert("ask", requests.try_recv().unwrap());
+            if plan {
+                lanes.queued.push_back(requests.try_recv().unwrap());
+            } else {
+                lanes.active.insert("board", requests.try_recv().unwrap());
+            }
+            let mut error = json!({"type":"error","status":429});
+            if !plan {
+                error["stream_id"] = json!("ask");
+            }
+            assert!(lanes.event(error, Path::new(".")));
+            assert!(matches!(ask.try_recv(), Ok(Event::Failed)));
+            assert!(matches!(
+                board.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            if plan {
+                assert_eq!(lanes.next().unwrap().lane, "board");
+            } else {
+                assert!(lanes.active.contains_key("board"));
+            }
+        }
     }
 
     #[test]
