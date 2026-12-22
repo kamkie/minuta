@@ -235,10 +235,20 @@ fn compact_hint(data: &mut Value, prev: &Value) {
     }
 }
 
+// Keep the least volatile part of a fresh board ahead of the sliding transcript
+// and per-turn guidance. This preserves the common prefix across checkpoints.
+#[derive(serde::Serialize)]
+struct BoardSeed {
+    topics: Value,
+    #[serde(flatten)]
+    rest: Value,
+}
+
 struct Parent {
     id: String,
     model: String,
     task: String,
+    seed_tokens: u64,
     checkpoint: bool,
     snapshot: Value,
 }
@@ -302,7 +312,7 @@ impl Request {
         // A seed, retry, or change in wording needs the full developer message.
         let task = match parent {
             Some(p) if self.lane == "board" && p.task == self.task => {
-                "Continue the same meeting board task with this update. Return the next JSON delta."
+                "Continue the same meeting board task with this update. Omitted board and hint history fields are unchanged. Return the next JSON delta."
                     .to_owned()
             }
             // The developer protocol persists across all continuations of a board seed.
@@ -364,9 +374,29 @@ impl Request {
                     data["removed_topic_ids"] = json!(removed);
                 }
             }
-            // The parent's output already contains generated focus and highlights.
-            data.as_object_mut().unwrap().remove("context");
-            data.as_object_mut().unwrap().remove("highlights");
+            if self.lane == "board" {
+                for key in [
+                    "context",
+                    "highlights",
+                    "spoken_notes",
+                    "recent_hints",
+                    "last_qa",
+                ] {
+                    if data.get(key) == prev.get(key) {
+                        data.as_object_mut().unwrap().remove(key);
+                    }
+                }
+                if let Some(guidance) = data.get_mut("guidance").and_then(Value::as_object_mut) {
+                    for key in ["pinned", "dismissed", "resolved", "opportunities"] {
+                        if guidance.get(key) == prev["guidance"].get(key) {
+                            guidance.remove(key);
+                        }
+                    }
+                }
+            } else {
+                data.as_object_mut().unwrap().remove("context");
+                data.as_object_mut().unwrap().remove("highlights");
+            }
             for name in [
                 "previous",
                 "goal",
@@ -386,7 +416,15 @@ impl Request {
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
         self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
-        self.body["input"][1]["content"][0]["text"] = json!(data.to_string());
+        let text = if !self.continued
+            && self.lane == "board"
+            && let Some(topics) = data.as_object_mut().unwrap().remove("topics")
+        {
+            serde_json::to_string(&BoardSeed { topics, rest: data }).unwrap()
+        } else {
+            data.to_string()
+        };
+        self.body["input"][1]["content"][0]["text"] = json!(text);
         Message::Text(self.body.to_string().into())
     }
 }
@@ -485,6 +523,13 @@ impl Lanes {
                         && result["status"] == "completed"
                         && let Some(id) = result["id"].as_str()
                     {
+                        // Bound the *growth* of this chain. A large starting board
+                        // used to force every subsequent request to be a full seed.
+                        let input = result["usage"]["input_tokens"].as_u64().unwrap_or_default();
+                        let seed_tokens = previous
+                            .as_ref()
+                            .filter(|_| r.continued)
+                            .map_or(input, |p| p.seed_tokens);
                         // The board's local recovery window moves forward. Keep an
                         // index of older turns this chain already contains so a
                         // broader question window sends only the missing speech.
@@ -506,10 +551,8 @@ impl Lanes {
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
                             task: r.task,
-                            checkpoint: result["usage"]["input_tokens"]
-                                .as_u64()
-                                .unwrap_or_default()
-                                >= 8192,
+                            seed_tokens,
+                            checkpoint: input.saturating_sub(seed_tokens) >= 8192,
                             snapshot: r.snapshot,
                         });
                     }
@@ -813,6 +856,7 @@ mod tests {
             id: "checkpoint".into(),
             model: "gpt-6.1-terra".into(),
             task: board.task,
+            seed_tokens: 0,
             checkpoint: false,
             snapshot: board.snapshot,
         };
@@ -864,6 +908,41 @@ mod tests {
         assert!(seed.contains(super::super::HINT_PROTOCOL));
         assert_eq!(full, hint.snapshot);
         assert_eq!(full["transcript"][0]["index"], 0);
+    }
+
+    #[tokio::test]
+    async fn large_boards_checkpoint_on_growth_and_preserve_local_changes() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut ws = accept(&server).await;
+        for (i, input) in [18000, 20000, 26192, 18100, 18700].into_iter().enumerate() {
+            let (reply, mut rx) = mpsc::unbounded_channel();
+            let seed = matches!(i, 0 | 3);
+            let topics = json!([{"id":"release","title":"Release"}]);
+            let data = json!({"topics":topics,"recent_hints":["Who signs off?"],"context":{"focus":i},
+                "guidance":{"live_hints":true,"interim":i,"resolved":["done"],"opportunities":if i==2{json!([])}else{json!(["date"])}}});
+            let body = json!({"model":"gpt-6.1-terra","input":data.to_string(),"store":false,"instructions":"board"});
+            tx.send(Request::new("board", &body, &[], reply)).unwrap();
+            let frame = read_frame(&mut ws, "board", (!seed).then_some("id-board")).await;
+            let raw = frame["input"][1]["content"][0]["text"].as_str().unwrap();
+            let sent: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(sent["context"], data["context"]);
+            assert_eq!(sent["guidance"]["interim"], i);
+            if seed {
+                assert!(raw.starts_with(r#"{"topics":"#));
+                assert_eq!(sent["topics"], topics);
+                assert_eq!(sent["recent_hints"], data["recent_hints"]);
+                assert_eq!(sent["guidance"], data["guidance"]);
+            } else {
+                assert!(sent.get("topics").is_none());
+                assert!(sent.get("recent_hints").is_none());
+                assert!(sent["guidance"].get("resolved").is_none());
+                if i == 2 {
+                    assert_eq!(sent["guidance"]["opportunities"], json!([]));
+                }
+            }
+            send(&mut ws,json!({"type":"response.completed","stream_id":"board","response":{"status":"completed","id":"id-board","usage":{"input_tokens":input}}})).await;
+            assert!(matches!(rx.recv().await, Some(Event::Done(_))));
+        }
     }
 
     #[tokio::test]
