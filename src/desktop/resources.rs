@@ -354,8 +354,8 @@ pub(super) fn t(key: &str) -> &str {
         "Fast" => "Szybko",
         "Balanced" => "Standardowo",
         "Economy" => "Oszczędnie",
-        "Fast groups nearby turns for less time and can use more requests." => {
-            "Tryb szybki krócej zbiera kolejne wypowiedzi i może zwiększyć liczbę żądań."
+        "Fast analyzes completed turns immediately." => {
+            "Tryb szybki analizuje wypowiedzi od razu po ich zakończeniu."
         }
         "Built-in" => "Wbudowany",
         "Provider snapshots" => "Wersje z datą od dostawcy",
@@ -428,8 +428,8 @@ pub(super) fn t(key: &str) -> &str {
             "Uwzględniaj ostatnie pytanie i odpowiedź w podpowiedziach"
         }
         "Suggest follow-ups while listening" => "Podpowiadaj pytania także podczas słuchania",
-        "Uses live captions during long turns. Additional hints can increase API costs." => {
-            "Korzysta z bieżących napisów podczas długich wypowiedzi. Dodatkowe podpowiedzi mogą zwiększyć koszty API."
+        "Checks pending follow-ups and includes live captions with new turns." => {
+            "Sprawdza oczekujące podpowiedzi i uwzględnia bieżące napisy przy nowych wypowiedziach."
         }
         "Reply in the language of the question. Start with a direct answer. Cite relevant statements and identify any missing facts needed to reach a conclusion." => {
             "Odpowiedz w języku pytania. Zacznij od konkretnej odpowiedzi. Przywołaj istotne wypowiedzi i zaznacz, czego brakuje do rozstrzygnięcia sprawy."

@@ -523,7 +523,7 @@ impl Desktop {
                     run.skip_reply = true;
                 }
                 // Coalesce nearby commits, including edits and local speech, in one board request.
-                self.session.hint_due = Some(ms + self.prefs.pace(900));
+                self.session.hint_due = Some(ms + self.prefs.turn_delay());
             }
         }
         if let Some(run) = &mut self.session.hint_run {
@@ -825,7 +825,6 @@ impl Desktop {
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
         self.generation += 1;
         self.streams.clear();
-        let ms = self.ms();
         for h in &self.hints {
             if !h.pinned && !h.hidden {
                 opportunities::change(&mut self.topics, h, Stage::Unaddressed);
@@ -847,7 +846,6 @@ impl Desktop {
             corrected_terms: old.corrected_terms,
             hinted: self.transcript.clone(),
             initial_text: self.transcript.clone(),
-            preview_ms: ms,
             ..Default::default()
         };
         self.last_analysis.clone_from(&self.transcript);

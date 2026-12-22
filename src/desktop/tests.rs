@@ -2527,7 +2527,7 @@ fn short_time_followup_survives_asr_punctuation(cx: &mut TestAppContext) {
                 assert!(!v.session.urgent);
                 v.captions(format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}"), cx);
                 assert_eq!(v.session.urgent, phrase.ends_with('?'), "{phrase}");
-                assert_eq!(v.session.hint_due, Some(v.ms() + v.prefs.pace(900)));
+                assert_eq!(v.session.hint_due, Some(v.ms() + v.prefs.turn_delay()));
                 v.captions(
                     format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}\n[00:06] Ja · {phrase}"),
                     cx,
@@ -3051,7 +3051,7 @@ fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
             v.prefs.cadence = "balanced".into();
             v.session.hint_due = Some(v.ms() + 900);
             v.click(A::Cadence("fast".into()), w, cx);
-            assert_eq!(v.session.hint_due, Some(v.ms() + 450));
+            assert_eq!(v.session.hint_due, Some(v.ms()));
             assert_eq!(v.prefs.pace(5000), 2500);
             assert_eq!(Preferences::load(&v.backend.root).unwrap().cadence, "fast");
             v.click(A::Cadence("economy".into()), w, cx);

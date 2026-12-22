@@ -658,7 +658,7 @@ impl Desktop {
                 self.prefs.cadence = arg;
                 let now = self.ms();
                 if self.session.hint_due.is_some() {
-                    self.session.hint_due = Some(now + self.prefs.pace(900));
+                    self.session.hint_due = Some(now + self.prefs.turn_delay());
                 }
                 self.persist(cx)?;
             }
@@ -823,6 +823,13 @@ impl Preferences {
     }
 }
 impl Preferences {
+    pub(super) fn turn_delay(&self) -> u64 {
+        if self.cadence == "fast" {
+            0
+        } else {
+            self.pace(900)
+        }
+    }
     pub(super) fn pace(&self, ms: u64) -> u64 {
         match self.cadence.as_str() {
             "fast" => ms / 2,
