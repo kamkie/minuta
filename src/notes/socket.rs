@@ -27,6 +27,7 @@ const IDLE: Duration = Duration::from_secs(60);
 pub struct Session {
     connection: Arc<Mutex<Option<Connection>>>,
     reset: Arc<AtomicBool>,
+    history: Arc<Mutex<Option<super::board::History>>>,
 }
 
 pub(super) fn lane(model: &str, mode: &str) -> Option<&'static str> {
@@ -94,6 +95,18 @@ impl Session {
     // A reply may finish on the wire and subsequently fail local validation.
     pub fn invalidate(&self) {
         self.reset.store(true, Ordering::Release);
+        *self.history.lock().unwrap() = None;
+    }
+
+    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) {
+        self.reset.store(true, Ordering::Release);
+        if mode == "memory" {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            use sha2::{Digest, Sha256};
+            let meeting = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+            body["prompt_cache_key"] = json!(URL_SAFE_NO_PAD.encode(meeting));
+            super::board::http(body, key, dir, &mut self.history.lock().unwrap());
+        }
     }
 
     // Start the handshake during speech. The first request still selects
@@ -132,6 +145,7 @@ impl Session {
         turns: &[Value],
         on_delta: &impl Fn(&str),
     ) -> Result<Option<Value>, super::Failure> {
+        *self.history.lock().unwrap() = None;
         let tx = self.connect(key, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
@@ -233,6 +247,80 @@ fn compact_hint(data: &mut Value, prev: &Value) {
     }
 }
 
+pub(super) fn compact(lane: &str, data: &mut Value, prev: &Value) {
+    let old = prev["transcript"].as_array().unwrap();
+    // The local recovery snapshot may predate the most recent checkpoint.
+    // A hint inherits only this chain. Keep changed and newly appended turns.
+    let floor = if lane == "hints" {
+        old.iter().filter_map(|t| t["index"].as_u64()).min()
+    } else {
+        None
+    };
+    data["transcript"].as_array_mut().unwrap().retain(|t| {
+        t["index"]
+            .as_u64()
+            .zip(floor)
+            .is_none_or(|(index, start)| index >= start)
+            && !old.contains(t)
+    });
+    if lane == "hints" {
+        compact_hint(data, prev);
+    }
+    // The parent already contains earlier topics. Send just local changes,
+    // including assigned IDs and manual removals.
+    if let Some(old) = prev["topics"].as_array()
+        && let Some(topics) = data["topics"].as_array_mut()
+    {
+        let removed = old
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .filter(|id| !topics.iter().any(|t| t["id"] == *id))
+            .collect::<Vec<_>>();
+        topics.retain(|t| !old.contains(t));
+        if topics.is_empty() {
+            data.as_object_mut().unwrap().remove("topics");
+        }
+        if !removed.is_empty() {
+            data["removed_topic_ids"] = json!(removed);
+        }
+    }
+    if lane == "board" {
+        super::board::topic_updates(data, prev);
+        for key in [
+            "context",
+            "highlights",
+            "spoken_notes",
+            "recent_hints",
+            "last_qa",
+        ] {
+            if data.get(key) == prev.get(key) {
+                data.as_object_mut().unwrap().remove(key);
+            }
+        }
+        if let Some(guidance) = data.get_mut("guidance").and_then(Value::as_object_mut) {
+            for key in ["pinned", "dismissed", "resolved", "opportunities"] {
+                if guidance.get(key) == prev["guidance"].get(key) {
+                    guidance.remove(key);
+                }
+            }
+        }
+    } else {
+        data.as_object_mut().unwrap().remove("context");
+        data.as_object_mut().unwrap().remove("highlights");
+    }
+    for name in [
+        "previous",
+        "goal",
+        "[My note]",
+        "requirements",
+        "active_hints",
+    ] {
+        if data[name] == prev[name] {
+            data.as_object_mut().unwrap().remove(name);
+        }
+    }
+}
+
 struct Parent {
     id: String,
     model: String,
@@ -306,7 +394,10 @@ impl Request {
                 } else {
                     &self.task
                 };
-                format!("{instructions}\nOmitted board and hint history fields are unchanged.")
+                format!(
+                    "{instructions}\n{}\nOmitted board and hint history fields are unchanged.",
+                    super::board::UPDATES
+                )
             }
             // The developer protocol persists across all continuations of a board seed.
             None if self.lane == "board" && self.snapshot["guidance"]["live_hints"].is_null() => {
@@ -330,77 +421,7 @@ impl Request {
         self.body["input"][0]["content"][0]["text"] = json!(task);
         let mut data = self.snapshot.clone();
         if let Some(parent) = parent {
-            let prev = &parent.snapshot;
-            let old = prev["transcript"].as_array().unwrap();
-            // The local recovery snapshot may predate the most recent checkpoint.
-            // A hint inherits only this chain. Keep changed and newly appended turns.
-            let floor = if self.lane == "hints" {
-                old.iter().filter_map(|t| t["index"].as_u64()).min()
-            } else {
-                None
-            };
-            data["transcript"].as_array_mut().unwrap().retain(|t| {
-                t["index"]
-                    .as_u64()
-                    .zip(floor)
-                    .is_none_or(|(index, start)| index >= start)
-                    && !old.contains(t)
-            });
-            if self.lane == "hints" {
-                compact_hint(&mut data, prev);
-            }
-            // The parent already contains earlier topics. Send just local changes,
-            // including assigned IDs and manual removals.
-            if let Some(old) = prev["topics"].as_array()
-                && let Some(topics) = data["topics"].as_array_mut()
-            {
-                let removed = old
-                    .iter()
-                    .filter_map(|t| t["id"].as_str())
-                    .filter(|id| !topics.iter().any(|t| t["id"] == *id))
-                    .collect::<Vec<_>>();
-                topics.retain(|t| !old.contains(t));
-                if topics.is_empty() {
-                    data.as_object_mut().unwrap().remove("topics");
-                }
-                if !removed.is_empty() {
-                    data["removed_topic_ids"] = json!(removed);
-                }
-            }
-            if self.lane == "board" {
-                for key in [
-                    "context",
-                    "highlights",
-                    "spoken_notes",
-                    "recent_hints",
-                    "last_qa",
-                ] {
-                    if data.get(key) == prev.get(key) {
-                        data.as_object_mut().unwrap().remove(key);
-                    }
-                }
-                if let Some(guidance) = data.get_mut("guidance").and_then(Value::as_object_mut) {
-                    for key in ["pinned", "dismissed", "resolved", "opportunities"] {
-                        if guidance.get(key) == prev["guidance"].get(key) {
-                            guidance.remove(key);
-                        }
-                    }
-                }
-            } else {
-                data.as_object_mut().unwrap().remove("context");
-                data.as_object_mut().unwrap().remove("highlights");
-            }
-            for name in [
-                "previous",
-                "goal",
-                "[My note]",
-                "requirements",
-                "active_hints",
-            ] {
-                if data[name] == prev[name] {
-                    data.as_object_mut().unwrap().remove(name);
-                }
-            }
+            compact(self.lane, &mut data, &parent.snapshot);
         }
         self.continued = parent.is_some();
         self.board_prefix = (self.lane == "board"
@@ -409,12 +430,15 @@ impl Request {
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
         self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
-        let text = if !self.continued && self.lane == "board" {
-            super::board_seed(data)
-        } else {
-            data.to_string()
-        };
-        self.body["input"][1]["content"][0]["text"] = json!(text);
+        // Preserve the final user content block (including any image) on
+        // retries. Rebuild all preceding records from the current snapshot.
+        let input = self.body["input"].as_array_mut().unwrap();
+        let mut current = input.pop().unwrap();
+        input.truncate(1);
+        let mut records = super::board::messages(data);
+        current["content"][0]["text"] = records.pop().unwrap()["content"].take();
+        input.extend(records);
+        input.push(current);
         Message::Text(self.body.to_string().into())
     }
 }
@@ -729,9 +753,28 @@ mod tests {
         assert_eq!(value["input"][1]["role"], "user");
         value
     }
+    fn payload(frame: &Value) -> Value {
+        let mut data = json!({});
+        for message in frame["input"].as_array().unwrap().iter().skip(1) {
+            assert_eq!(message["role"], "user");
+            let text = message["content"]
+                .as_str()
+                .or_else(|| message["content"][0]["text"].as_str())
+                .unwrap();
+            let part: Value = serde_json::from_str(text).unwrap();
+            for (key, value) in part.as_object().unwrap() {
+                if let Some(items) = data[key].as_array_mut() {
+                    items.extend_from_slice(value.as_array().unwrap());
+                } else {
+                    data[key] = value.clone();
+                }
+            }
+        }
+        data
+    }
+
     async fn read(ws: &mut Server, lane: &str, parent: Option<&str>) -> Value {
-        let value = read_frame(ws, lane, parent).await;
-        serde_json::from_str(value["input"][1]["content"][0]["text"].as_str().unwrap()).unwrap()
+        payload(&read_frame(ws, lane, parent).await)
     }
     async fn send(ws: &mut Server, event: Value) {
         ws.send(Message::Text(event.to_string().into()))
@@ -814,8 +857,9 @@ mod tests {
             ] {
                 assert!(!task.contains(value));
             }
-            let data = frame["input"][1]["content"][0]["text"].as_str().unwrap();
+            let data = payload(&frame).to_string();
             assert!(!data.contains(&custom));
+            assert_eq!(data.contains("meeting content"), lane == "board");
             if lane == "ask" {
                 assert!(data.contains("history content") && data.contains("question content"));
             }
@@ -871,9 +915,7 @@ mod tests {
         );
         let decode = |frame: Message| {
             let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-            let data: Value =
-                serde_json::from_str(frame["input"][1]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
+            let data = payload(&frame);
             (
                 frame["input"][0]["content"][0]["text"]
                     .as_str()
@@ -913,12 +955,16 @@ mod tests {
             let body = json!({"model":"gpt-6.1-terra","input":data.to_string(),"store":false,"instructions":"board"});
             tx.send(Request::new("board", &body, &[], reply)).unwrap();
             let frame = read_frame(&mut ws, "board", (!seed).then_some("id-board")).await;
-            let raw = frame["input"][1]["content"][0]["text"].as_str().unwrap();
-            let sent: Value = serde_json::from_str(raw).unwrap();
+            let sent = payload(&frame);
             assert_eq!(sent["context"], data["context"]);
             assert_eq!(sent["guidance"]["interim"], i);
             if seed {
-                assert!(raw.starts_with(r#"{"topics":"#));
+                assert!(
+                    frame["input"][1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(r#"{"topics":"#)
+                );
                 assert_eq!(sent["topics"], topics);
                 assert_eq!(sent["recent_hints"], data["recent_hints"]);
                 assert_eq!(sent["guidance"], data["guidance"]);
@@ -969,7 +1015,10 @@ mod tests {
         let update = read_frame(&mut ws, "board", Some("id-board")).await;
         assert_eq!(
             update["input"][0]["content"][0]["text"],
-            format!("Omit highlights\n{omission}")
+            format!(
+                "Omit highlights\n{}\n{omission}",
+                super::super::board::UPDATES
+            )
         );
         done(&mut ws, "board", &mut changed).await;
     }
@@ -1025,6 +1074,39 @@ mod tests {
         let mut next = submit(&tx, "ask", 2, "");
         read(&mut ws, "ask", Some("id-board")).await;
         done(&mut ws, "ask", &mut next).await;
+    }
+
+    #[tokio::test]
+    async fn board_sends_each_utterance_once_and_rebuilds_after_missing_parent() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let mut first = submit(&tx, "board", 2, "");
+        let mut ws = accept(&server).await;
+        let seed = read_frame(&mut ws, "board", None).await;
+        let indices = |frame: &Value| {
+            let messages = frame["input"].as_array().unwrap();
+            messages[1..messages.len() - 1]
+                .iter()
+                .filter_map(|m| {
+                    let item: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+                    let turns = item.get("transcript")?.as_array().unwrap();
+                    assert_eq!(turns.len(), 1);
+                    Some(turns[0]["index"].as_u64().unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(&seed), [0, 1]);
+        done(&mut ws, "board", &mut first).await;
+        let mut next = submit(&tx, "board", 4, "");
+        let delta = read_frame(&mut ws, "board", Some("id-board")).await;
+        assert_eq!(indices(&delta), [2, 3]);
+        send(
+            &mut ws,
+            json!({"type":"error","stream_id":"board","code":"previous_response_not_found"}),
+        )
+        .await;
+        let retry = read_frame(&mut ws, "board", None).await;
+        assert_eq!(indices(&retry), [0, 1, 2, 3]);
+        done(&mut ws, "board", &mut next).await;
     }
 
     #[tokio::test]

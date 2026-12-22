@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
+mod board;
 mod cache;
 pub(crate) mod effort;
 mod socket;
@@ -242,22 +243,6 @@ pub(super) fn streamed_hints(raw: &str, from: usize) -> Option<Vec<Value>> {
         }
     }
     None
-}
-
-// Serialize the stable board before the sliding transcript and per-turn
-// guidance so the common prefix survives both HTTP calls and socket resets.
-fn board_seed(mut data: Value) -> String {
-    #[derive(serde::Serialize)]
-    struct Seed {
-        topics: Value,
-        #[serde(flatten)]
-        rest: Value,
-    }
-    if let Some(topics) = data.as_object_mut().and_then(|o| o.remove("topics")) {
-        serde_json::to_string(&Seed { topics, rest: data }).unwrap()
-    } else {
-        data.to_string()
-    }
 }
 
 fn request_body(
@@ -509,11 +494,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     };
     let goal = (provider(model) == "gemini" && mode == "memory")
         .then(|| json!({"goal":input.as_object_mut().unwrap().remove("goal")}).to_string());
-    let input = if mode == "memory" && provider(model) == "openai" {
-        board_seed(input)
-    } else {
-        input.to_string()
-    };
+    let input = input.to_string();
     let model = model.trim();
     let mut body = match provider(model) {
         "gemini" => {
@@ -1094,12 +1075,9 @@ pub async fn ask(
     }
     let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
     if plan {
-        // The plan uses streaming HTTP. Discard any API-key parent before
-        // another billing switch can reuse it with a different meeting state.
-        if let Some((session, _, _)) = &extra.live {
-            session.invalidate();
+        if let Some((session, dir, _)) = &extra.live {
+            session.plan_request(mode, key, dir, &mut body);
         }
-        plan_body(&mut body);
     } else if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
         && let Some(result) = session
@@ -1111,6 +1089,14 @@ pub async fn ask(
             charge: crate::pricing::price(model, &result),
             text: response_text(service, &result, mode),
         });
+    }
+    // Standalone requests and socket fallbacks carry a self-contained board.
+    if service == "openai" && mode == "memory" && body["input"].is_string() {
+        let data = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        body["input"] = Value::Array(board::messages(data));
+    }
+    if plan {
+        plan_body(&mut body);
     }
     let client = CLIENT.as_ref().map_err(|_| {
         localized_format!(
@@ -1300,21 +1286,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_board_keeps_topics_first_across_turns() {
+    fn plan_board_appends_to_the_same_prefix_across_a_sliding_window() {
+        let session = Session::default();
         let mut extra = Extra {
             guidance: json!({"live_hints":true}),
             ..Default::default()
         };
-        for i in [1, 2] {
-            extra.turns = vec![json!({"turn_id":i,"text":"Next step"})];
+        let mut previous = Vec::new();
+        for end in 13..17 {
+            extra.first_new = end - 1;
+            extra.turns = (end - 13..end)
+                .map(|i| json!({"index":i,"turn_id":i+1,"text":format!("Turn {i}")}))
+                .collect();
+            extra.guidance["elapsed_ms"] = json!(end * 1000);
             let mut body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
+            session.plan_request("memory", "token", std::path::Path::new("one"), &mut body);
             plan_body(&mut body);
-            let text = body["input"][0]["content"].as_str().unwrap();
-            assert!(text.starts_with(r#"{"topics":[],"#));
-            let data: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(data["transcript"], json!(extra.turns));
-            assert_eq!(data["guidance"], extra.guidance);
+            let input = body["input"].as_array().unwrap();
+            assert!(input.starts_with(&previous));
+            assert_eq!(input[0]["role"], "developer");
+            assert!(input[1..].iter().all(|m| m["role"] == "user"));
+            assert!(body.get("instructions").is_none());
             assert_eq!(body["stream"], true);
+            assert_eq!(body["store"], false);
+            if !previous.is_empty() {
+                assert_eq!(input.len(), previous.len() + 2);
+            }
+            let last = input.len() - 1;
+            let turn: Value =
+                serde_json::from_str(input[last - 1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(turn["transcript"], json!([extra.turns.last().unwrap()]));
+            let controls: Value =
+                serde_json::from_str(input[last]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(controls["first_new"], end - 1);
+            assert_eq!(controls["guidance"], extra.guidance);
+            previous = input.clone();
         }
     }
 
