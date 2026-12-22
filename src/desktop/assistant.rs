@@ -399,6 +399,12 @@ fn preview_progress(previous: &str, current: &str, showing: bool) -> bool {
         .zip(words[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
+    // One coincidental last word does not identify a continuing caption.
+    let suffix = if prefix == 0 && suffix == 1 {
+        0
+    } else {
+        suffix
+    };
     let changed = &words[prefix..words.len() - suffix];
     let batch = if prefix + suffix == 0 {
         3
@@ -3264,6 +3270,7 @@ mod tests {
         ));
         assert!(!preview_progress("", "Ben · One\nAda · Two three", false));
         assert!(preview_progress(long, "Ada · When?", true));
+        assert!(preview_progress(long, "Ben · Weigh options today", true));
     }
 
     #[gpui_kit::test]
