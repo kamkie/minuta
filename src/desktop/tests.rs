@@ -1971,6 +1971,7 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             v.recording = true;
             v.begin_session();
+            v.list.set_follow_mode(super::FollowMode::Tail);
             v.captions("[00:02] Ja · Check delivery".into(), cx);
         });
         w.render_frame(cx);
@@ -1984,13 +1985,20 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
         assert_eq!(w.find_all("UseTurn(Note)").len(), 1);
         assert!(w.find_all("MicLabel(\"Ja\")").is_empty());
         entity.update(cx, |v, cx| {
-            v.captions(
-                "[00:02] Ja · Check delivery\n[00:04] Ada · Later".into(),
-                cx,
-            );
+            assert!(!v.list.is_following_tail());
+            let mut text = v.transcript.clone();
+            for second in 4..55 {
+                text.push_str(&format!("\n[00:{second:02}] Ada · Another turn"));
+            }
+            v.captions(text, cx);
             assert!(v.session.turn_menu.is_some());
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("UseTurn(Note)").len(), 1);
+        entity.update(cx, |v, cx| {
             v.captions("[00:02] Ja · Corrected\n[00:04] Ada · Later".into(), cx);
             assert!(v.session.turn_menu.is_none());
+            assert!(v.list.is_following_tail());
             assert!(v.speaker_target.is_none());
         });
     });

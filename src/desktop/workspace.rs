@@ -127,6 +127,7 @@ pub(super) struct MeetingSession {
     pub correction: Option<u64>,
     pub turn_menu: Option<u64>,
     pub turn_actions: bool,
+    pub resume_tail: bool,
     pub hint_block: Option<&'static str>,
     pub hint_notice: Option<&'static str>,
     pub comparison: super::documents::Comparison,
@@ -393,6 +394,9 @@ impl Desktop {
     }
     pub(super) fn close_turn_menu(&mut self) {
         if self.session.turn_menu.take().is_some() {
+            if std::mem::take(&mut self.session.resume_tail) && self.recording {
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
             self.session.turn_actions = false;
             self.session.reinterpret = None;
             self.editing = None;

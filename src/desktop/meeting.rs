@@ -491,7 +491,7 @@ impl Desktop {
                 .flex_shrink_0()
                 .gap_1p5()
                 .child(heading(t("Live transcript"), c.muted_foreground));
-            if !self.list.is_following_tail() {
+            if !self.session.resume_tail && !self.list.is_following_tail() {
                 bar = bar.child(self.button(A::Follow, t("↓ Live"), cx).primary().h(px(22.)));
             }
             let mut status = vec![];

@@ -1687,6 +1687,10 @@ impl Desktop {
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
                 self.session.turn_menu = Some(turn.turn_id);
+                if self.recording && self.list.is_following_tail() {
+                    self.session.resume_tail = true;
+                    self.list.set_follow_mode(FollowMode::Normal);
+                }
             }
             A::CloseTurn => self.close_turn_menu(),
             A::TurnActions(actions) => {
