@@ -419,7 +419,7 @@ impl Request {
             self.board = board;
             if parent.is_none_or(|p| p.task != self.task) {
                 let mut task = self.task.clone();
-                if self.snapshot["guidance"]["live_hints"].is_null() {
+                if parent.is_none() && self.snapshot["guidance"]["live_hints"].is_null() {
                     task = format!(
                         "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{task}",
                         super::HINT_PROTOCOL
@@ -862,13 +862,18 @@ mod tests {
                     let row: Value = serde_json::from_str(&line[1..]).unwrap();
                     match &line[..1] {
                         "T" => {
+                            let speaker = match row[2].as_str() {
+                                Some("J") => json!("Ja"),
+                                Some("R") => json!("Rozmówcy"),
+                                _ => row[2].clone(),
+                            };
                             if !data["transcript"].is_array() {
                                 data["transcript"] = json!([]);
                             }
                             data["transcript"]
                                 .as_array_mut()
                                 .unwrap()
-                                .push(json!({"turn_id":row[0],"index":row[1],"text":row[3]}));
+                                .push(json!({"turn_id":row[0],"index":row[1],"speaker":speaker,"text":row[3]}));
                         }
                         "C" => data
                             .as_object_mut()
