@@ -496,68 +496,32 @@ impl Desktop {
                 .zip(&rows)
                 .any(|(l, r)| r.turn_id > previous_id && !live::muted_line(l) && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
-            let last = lines
+            if let Some((line, row)) = lines
                 .iter()
                 .zip(&rows)
                 .rev()
-                .find(|(line, _)| !live::muted_line(line));
-            if board::overlap(&rows)
-                && rows.iter().any(|r| r.turn_id > previous_id)
-                && let Some((line, _)) = last
+                .find(|(line, _)| !live::muted_line(line))
+                && (late_mic
+                    || self
+                        .lines
+                        .iter()
+                        .zip(self.turns.iter())
+                        .rev()
+                        .find(|(l, _)| !live::muted_line(l))
+                        .is_none_or(|(_, old)| {
+                            old.turn_id != row.turn_id || old.raw_text != row.raw_text
+                        }))
             {
                 let (_, mic, words) = speech(line);
-                self.session.interrupted = false;
                 self.session.urgent = !mic && !late_mic && question_mark(words);
                 if (late_mic || mic || self.session.urgent)
                     && let Some(run) = &mut self.session.hint_run
                 {
+                    // A committed answer or a newer question can supersede an in-flight reply.
                     run.skip_reply = true;
                 }
+                // Coalesce nearby commits, including edits and local speech, in one board request.
                 self.session.hint_due = Some(ms + self.prefs.pace(900));
-            } else if late_mic {
-                // Independent streams can finish in reverse order. A mic
-                // interruption invalidates the pending remote fragment.
-                self.session.urgent = false;
-                self.session.hint_due = None;
-                self.session.hinted = text.clone();
-                self.session.interrupted = true;
-                self.hint_blocked("hint_skipped", "overlap");
-                if let Some(run) = &mut self.session.hint_run {
-                    run.skip_reply = true;
-                }
-            } else if let Some((line, row)) = last {
-                let (_, mic, words) = speech(line);
-                if self
-                    .lines
-                    .iter()
-                    .zip(self.turns.iter())
-                    .rev()
-                    .find(|(l, _)| !live::muted_line(l))
-                    .is_none_or(|(_, old)| {
-                        old.turn_id != row.turn_id || old.raw_text != row.raw_text
-                    })
-                {
-                    self.session.interrupted = mic;
-                    self.session.urgent = !mic && question_mark(words);
-                    if (mic || self.session.urgent)
-                        && let Some(run) = &mut self.session.hint_run
-                    {
-                        // A new question or answer can make a proposed reply stale.
-                        // Follow-ups still go through the current topic and echo checks.
-                        run.skip_reply = true;
-                    }
-                    self.session.hint_due =
-                        (!mic && !words.trim().is_empty()).then_some(ms + self.prefs.pace(900));
-                    if mic && self.prefs.listen && board::mic_only(&rows) {
-                        self.session.hinted = text.clone();
-                    } else if mic || words.trim().is_empty() {
-                        self.hint_blocked(
-                            "hint_skipped",
-                            if mic { "user_turn" } else { "no_turn" },
-                        );
-                        self.session.hinted = text.clone();
-                    }
-                }
             }
         }
         if let Some(run) = &mut self.session.hint_run {
@@ -747,7 +711,6 @@ impl Desktop {
         self.suggestions.clear();
 
         self.last_analysis.clear();
-        self.last_hint = 0;
         self.meter = json!({});
         self.peaks.fill(0.);
         self.meter_width.fill(0.);
@@ -852,7 +815,6 @@ impl Desktop {
             corrected_terms: old.corrected_terms,
             hinted: self.transcript.clone(),
             initial_text: self.transcript.clone(),
-            memory_due: ms,
             preview_ms: ms,
             ..Default::default()
         };
@@ -939,7 +901,6 @@ impl Desktop {
                     v.devices.active = active;
                     v.devices.reset_retry();
                     v.last_signal = [v.ms(); 2];
-                    v.last_hint = v.ms();
                     v.review = Value::Null;
                     v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
@@ -1096,6 +1057,7 @@ impl Desktop {
                 cx.notify();
             }
         }
+        self.preview_hints(cx);
         if let Some(rx) = &self.progress
             && let Some((i, n)) = rx.try_iter().last()
         {
@@ -1383,6 +1345,7 @@ impl Desktop {
                 }
             }
             self.session.hinted.clear();
+            self.session.hint_due = Some(self.ms());
             self.discard_held_hints();
             self.session.undone = None;
             self.session.priority.clear();

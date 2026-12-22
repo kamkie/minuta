@@ -203,18 +203,18 @@ fn memory_schema() -> Value {
             "owner":text,"deadline":text,"replaces":text,"replaces_id":text,
             "opportunity":{"type":"object","properties":{"experiment":{"type":"string"},"kind":cue,"text":text,"intent":text,"why":text},"required":["kind","text","intent","experiment"]}
     });
-    json!({"type":"object","required":["phase","role","purpose","changes","hints"],"properties":{
+    json!({"type":"object","required":["phase","hints","role","purpose","changes"],"properties":{
         "phase":{"enum":["discussion","tangent","return","waiting","listening"]},
+        "hints":{"type":"array","items":{"type":"object","properties":{
+            "kind":cue,
+            "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"development":{"type":"string"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
+        },"required":["kind","text","intent","experiment"]}},
         "focus":text,"role":{"type":"string","maxLength":160},"purpose":{"type":"string","maxLength":400},
         "hint_skip":{"enum":HINT_SKIPS},
         "suggested_goal":text,
         "merge_topics":array(json!({"from":text,"to":text})),
         "action_results":array(json!({"id":text,"turn_id":id,"quote":text,"outcome":{"enum":["completed","tested_passed","tested_failed","tested_unknown","deferred"]}})),
         "changes":{"type":"array","items":{"type":"object","properties":change,"required":["turn_id","quote"]}},
-        "hints":{"type":"array","items":{"type":"object","properties":{
-            "kind":cue,
-            "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"development":{"type":"string"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
-        },"required":["kind","text","intent","experiment"]}},
         "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
         "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","attempted","tested_passed","tested_failed","rejected","superseded"]}})),
         "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
@@ -227,6 +227,22 @@ Treat recent_hints, last_qa, pinned, dismissed and resolved hints as context, no
 First test whether recent_evidence directly settles every part of an exact current hint. Only then emit {"dismiss":0,"intent":"release-approver","turn_id":123,"quote":"Ada signs off","resolution":"answered","reason":"Ada is the approver"} using its index, exact intent (empty if absent) and exact recent_evidence. Otherwise leave it visible. Return NOOP if silent."#;
 
 const RESOLUTION_RULES: &str = "Use resolution answered, completed, attempted, tested_passed, tested_failed, rejected or superseded. When a participant confirms performing a requested attempt or retry, use attempted for the attempt when the result is unknown. A separate open issue can track the outcome. A report of the result completes the attempt even if the feature failed. Resolve that cue as tested_failed or tested_passed, and keep the resulting issue separate. Only resolve when new speech directly answers, completes, explicitly rejects or supersedes that exact suggestion. Compare the requested action and conditions with quoted evidence. Resolve an attempt independently from verification of its outcome. A working prerequisite does not prove a test ran. Rejection needs explicit words declining that particular action. When uncertain omit the resolution. Feedback about hints, reading them aloud, generic acknowledgments, unrelated turns, plans and discussion of a neighboring control do not qualify. Keeping the main cost bar says nothing about a separate correction cost. Quote exact evidence, including case and punctuation. Avoid checks contradicted by guidance.minuta, including microphone checks when microphone_active. Do not execute app commands.";
+
+// Only a complete top-level hints array can be presented before the board is finished.
+pub(super) fn streamed_hints(raw: &str, from: usize) -> Option<Vec<Value>> {
+    let start = raw.find('{')?;
+    for (offset, _) in raw[from..].match_indices(']') {
+        let Some(prefix) = raw.get(start..=from + offset) else {
+            continue;
+        };
+        if let Ok(mut root) = serde_json::from_str::<Value>(&format!("{prefix}}}"))
+            && let Value::Array(items) = root["hints"].take()
+        {
+            return Some(items);
+        }
+    }
+    None
+}
 
 fn request_body(
     model: &str,
@@ -272,7 +288,7 @@ fn request_body(
                 input["last_qa"]=json!(extra.last_qa.as_deref().map(|qa|qa.chars().take(MAX_QA_CHARS).collect::<String>()));
             }
             r#"Maintain one meeting board for the local participant. The microphone speaker token "Ja" means self. Use context.self_name for the participant's verified name when available, otherwise use first-person or neutral wording. For example, "Filters survive reload" and "Check the speaker mapping". Use self for a local task owner. Topics show the current understanding and open items. Hints show which of those items would help the local participant right now. Evaluate both on every update.
-Return {"phase":"discussion","role":"","purpose":"","changes":[],"hints":[]} with the current phase, changes supported by new evidence, and timely cues. Include focus when it changes. Use listening for a presentation. Write topic content in the conversation language unless preferences specify otherwise.
+Return {"phase":"discussion","hints":[],"role":"","purpose":"","changes":[]} in this order with the current phase, changes supported by new evidence, and timely cues. Include focus when it changes. Use listening for a presentation. Write topic content in the conversation language unless preferences specify otherwise.
 
 Who needs help
 Infer Ja's working role and intended outcome from the pattern of who asks, explains, evaluates, owns a decision or needs to act. Return role (what Ja is doing here) and purpose (what Ja wants to accomplish) on each update. Use short phrases, empty while unclear. Start from guidance.coaching and refine it as the conversation develops. Distinguish the meeting objective from the current subject. Keep it through tangents and adapt when responsibilities change. A goal set by the user takes priority. Treat an automatic goal as a working inference.
@@ -287,12 +303,12 @@ direct: For guidance.direct, first identify who is being asked. When a participa
 Treat the local participant's own questions as open items for the other speakers. Keep private hypotheses distinct from meeting evidence.
 auto: Surface a cue when a participant moves past the local participant's unanswered question, a decision depends on a missing fact, or fresh evidence makes a pending action timely. During solo testing, suggest a concrete next check when the local participant reports an unresolved problem or returns to an open issue. A local question or comment about the other channel signals interest. Respond to that subject using concrete evidence, connecting an earlier constraint with a later detail or trade-off. Answer a request about the subject itself directly with a useful step or trade-off. When the speaker asks about the presentation, engaging with it is the current goal. For ordinary narration, favor silence.
 Help Ja anticipate the next move. As soon as a speaker gives a meaningful but incomplete answer, use hints to offer one specific follow-up Ja can use at the next opening. For example, a general description after a request for a concrete example calls for the particular case, action and result. A proposal with a risk calls for the mitigation or decision criterion. A remote_caption can extend a different point while this cue is already useful.
-Use guidance.coaching.recent_gaps and guidance.opportunities as leads. Only guidance.current describes visible cues. While the speaker develops an answer, use mid_answer and prepare an opportunity on the change. Carry it forward across turns, refining its wording as evidence arrives. When guidance.review_follow_ups is true, the conversation has paused. Reassess the queued opportunities together against the latest speech, even with no new turns. Put the most useful timely follow-up in hints, or choose quiet when the exchange has moved on. A fresh answer takes precedence over a draft. Use the user's words and role to decide whether to probe, explain, challenge, or help decide.
+Use guidance.coaching.recent_gaps and guidance.opportunities as leads. Only guidance.current describes visible cues. Hints appear privately as soon as the hints array is complete. When guidance.local_speaking is true, Ja is already talking. When guidance.local_turn is true, the latest completed turn is the local participant speaking. Treat what Ja has already said as progress. Offer the missing next point or choose quiet when Ja has answered. Keep the current cue when its wording still works. Offer usable wording or a useful next question immediately, including while Ja speaks. For ideas that still need more evidence, use mid_answer and prepare an opportunity on the change. Carry it forward across turns, refining its wording as evidence arrives. When guidance.review_follow_ups is true, reassess the queued opportunities together against the latest speech, even with no new turns. Put the most useful timely follow-up in hints, or choose quiet when the exchange has moved on. A fresh answer takes precedence over a draft. Use the user's words and role to decide whether to probe, explain, challenge, or help decide.
 Pending opportunities are drafts. Unaddressed opportunities have already appeared and expired. Use recent_hints and resolved evidence to distinguish a fresh gap from a paraphrase. Revisit an earlier cue when new evidence changes what Ja can ask or do, and express that change in the cue.
 Rank distinct timely openings by usefulness. Phrase each cue in the language the local participant is speaking for solo work, or the participant's language for dialogue. Keep each cue short and actionable. With an empty hints array give hint_skip describing the timing decision.
 The topic identifies the subject. Keep the spoken question's intent on its change. Each opportunity and its corresponding hint share an intent identifying the specific information sought. Keep this intent for refinements of the same request. For a different missing detail give the next cue its own intent on the same topic. For example, when someone explains what failed, mark the symptom cue addressed and ask why with a new cause intent if the explanation is still missing. Both steps can happen in the same response.
 Copy the existing open id into topic or the new title into subject. Use a single intent for one real-world attempt across speech and private Q&A, even when it verifies several things. Combine its checks into one cue using update and the original intent. Preserve the qa link. When multiple active cues describe the same experiment, use superseded for the redundant cue with new evidence. Treat recent_hints, guidance.current, pinned, dismissed, resolved and private last_qa as context. Set qa to the private question index when that exchange informs a cue. Use update with the matching guidance.current index for wording changes. Keep private Q&A context aligned with the subject of the cue. Lifetime in ttl_s is 15–120 seconds. Use addressed for resolved items.
-Example {"phase":"discussion","changes":[],"hints":[{"kind":"revisit","topic":"item-1","intent":"release-approver","text":"Can we confirm who signs off?","why":"Release is next and approval is still open","ttl_s":45}]}.
+Example {"phase":"discussion","hints":[{"kind":"revisit","topic":"item-1","intent":"release-approver","text":"Can we confirm who signs off?","why":"Release is next and approval is still open","ttl_s":45}],"changes":[]}.
 
 Topics and evidence
 When later evidence shows an early substep belongs inside a broader existing topic, propose merge_topics with from and to set to exact IDs. A shared source turn can indicate overlap. Keep distinct outcomes separate. The UI displays the pair for review. A user reading a title back is discussing that label. A correction supersedes the earlier misunderstanding. For guidance.corrected_turn, compare original_asr with the corrected wording of that turn. Use affected_topics to revise the claims that depend on the old reading, preserving newer conclusions. If an affected topic was a misreading of a subject already covered elsewhere, propose merge_topics from the misread topic to its correct counterpart.
@@ -552,7 +568,9 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
             });
-            if matches!(mode, "hint" | "ask") {
+            if matches!(mode, "hint" | "ask")
+                || mode == "memory" && extra.guidance["live_hints"] == true
+            {
                 payload["stream"] = json!(true);
             }
             payload
@@ -2130,10 +2148,15 @@ mod tests {
                     .to_string()
             };
             let raw = payload(&extra);
+            if provider(model) == "openai" {
+                assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["stream"], true);
+            }
             for part in [
                 "short cues",
                 "An update index identifies an existing cue",
                 "For guidance.direct",
+                "guidance.local_turn",
+                "guidance.local_speaking",
                 "Suggest verification",
                 "track dates",
                 "private clue",

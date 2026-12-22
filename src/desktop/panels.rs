@@ -303,14 +303,6 @@ impl Desktop {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name(p)),
                 );
-            if p == Page::Prompts {
-                let cadence = |field| match self.get(field, cx).parse::<u64>().unwrap_or_default() {
-                    0 => tr("manual", "ręcznie").to_string(),
-                    n if n.is_multiple_of(60) => format!("{} min", n / 60),
-                    n => format!("{n} s"),
-                };
-                header = header.child(self.small(cadence("hint_seconds")));
-            }
             if p == Page::Ask && self.ui.panels.len() == 2 {
                 header = header.child(self.button(
                     A::Zoom,

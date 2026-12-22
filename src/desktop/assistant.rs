@@ -437,7 +437,7 @@ impl Desktop {
             return t(reason);
         }
         if !self.prefs.listen
-            && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(7000)
+            && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(900)
             && self.meter["preview"]
                 .as_str()
                 .is_some_and(|p| !p.trim().is_empty())
@@ -454,12 +454,6 @@ impl Desktop {
             _ if self.transcript.is_empty() => "Listening for a useful moment to speak.",
             _ => "Nothing to add right now.",
         })
-    }
-    pub(super) fn quiet(&self) -> bool {
-        matches!(
-            self.topics.memory["phase"].as_str(),
-            Some("waiting" | "tangent")
-        ) || self.topics.memory["phase"] == "listening" && !self.prefs.listen
     }
     pub(super) fn sync_hints(&mut self) {
         for h in &mut self.hints {
@@ -514,6 +508,41 @@ impl Desktop {
         self.hover && self.hints.iter().any(|h| !h.hidden && !h.pinned)
     }
 
+    pub(super) fn preview_hints(&mut self, cx: &mut Context<Self>) {
+        let (Some(stream), Some(run)) =
+            (self.streams.get("memory"), self.session.hint_run.as_ref())
+        else {
+            return;
+        };
+        if run.preview_at.is_some() || stream.output.len() <= run.preview_offset {
+            return;
+        }
+        if self.paused
+            || !self.recording
+            || self.session.finishing
+            || self.session.stopping
+            || self.hold_presentation()
+            || self
+                .session
+                .active
+                .get("memory")
+                .is_none_or(|tag| tag.snapshot_revision != self.session.revision)
+        {
+            return;
+        }
+        let ms = self.ms();
+        if run.goal != self.get("goal", cx) {
+            return;
+        }
+        let items = crate::notes::streamed_hints(&stream.output, run.preview_offset);
+        let run = self.session.hint_run.as_mut().unwrap();
+        run.preview_offset = stream.output.len();
+        if let Some(items) = items {
+            run.preview_items(&items, &self.topics, &mut self.hints, ms);
+            cx.notify();
+        }
+    }
+
     fn hold_presentation(&self) -> bool {
         self.hover && (!self.session.held_hints.is_empty() || self.hints.iter().any(|h| !h.hidden))
     }
@@ -549,29 +578,38 @@ impl Desktop {
         self.session.queued.remove("memory");
         self.streams.remove("memory");
         self.session.failed.retain(|v| *v != "memory");
-        self.session.hint_run = None;
+        if let Some(run) = self.session.hint_run.take() {
+            run.discard(&mut self.hints);
+        }
         self.discard_held_hints();
         self.session.analysis_misses = 0;
         self.session.retry_analysis_at = None;
-        self.session.memory_due = self.ms();
         self.session.hint_due = Some(self.ms());
     }
+    fn audible_preview<'a>(&self, preview: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.prefs.voice_commands {
+            // In-progress microphone drafts have no confirmed end timestamp.
+            std::borrow::Cow::Owned(
+                preview
+                    .lines()
+                    .filter(|l| {
+                        !l.split_once(" · ")
+                            .is_some_and(|(name, _)| live::local(name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            live::meeting_speech(preview)
+        }
+    }
+
     fn interim_due(&self, preview: &str) -> bool {
         self.prefs.listen
             && remote_preview(preview)
-            && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(7000)
+            && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(900)
             && self.session.last_preview != preview
     }
-    fn hint_interval(&self, cx: &App) -> u64 {
-        self.prefs.pace(
-            self.get("hint_seconds", cx)
-                .parse::<u64>()
-                .unwrap_or(15)
-                .clamp(3, 3600)
-                * 1000,
-        )
-    }
-
     pub(super) fn hint_status(&self, _cx: &App) -> String {
         let now = self.ms();
         if self.session.failed.contains(&"memory") {
@@ -590,21 +628,12 @@ impl Desktop {
         if preview.lines().any(|l| l.starts_with("Ja · ")) {
             return tr("Speaking", "Mówisz").into();
         }
-        if !preview.is_empty() && self.session.hint_block == Some("preview") {
-            return tr("Listening", "Słucham").into();
-        }
         if self.prefs.metrics {
             let at = self
                 .session
                 .note_due
                 .into_iter()
                 .chain(self.session.hint_due.filter(|_| self.prefs.automatic))
-                .chain(
-                    (self.last_analysis != self.transcript
-                        && self.has_meeting_speech()
-                        && self.session.hint_due.is_none())
-                    .then_some(self.session.memory_due),
-                )
                 .min();
             if let Some(ms) = at.filter(|at| *at > now) {
                 return format!("{} s", (ms - now).div_ceil(1000));
@@ -758,47 +787,22 @@ impl Desktop {
                 self.runtime
                     .spawn(async move { socket.warm(dir, profile).await });
             }
-            if preview.is_empty() || !remote_preview(preview) {
+            let audible = self.audible_preview(preview);
+            let preview = audible.trim();
+            if self.session.observed_preview != preview {
+                self.session.observed_preview = preview.into();
                 self.session.preview_ms = ms;
-                self.session.last_preview.clear();
+                if !remote_preview(preview) {
+                    self.session.last_preview.clear();
+                }
             }
-            let focus = hint_focus(&self.turns, preview, self.session.hint_requested)
-                .filter(|_| self.lines.last().is_none_or(|line| !live::muted_line(line)));
-            let mixed = focus.is_some();
-            let fresh_comment = focus.is_some_and(|row| {
-                self.prefs.listen
-                    && self.session.commentary_sent != Some(row.turn_id)
-                    && row.visible().split_whitespace().count() >= 4
-                    && row.span.is_some_and(|s| {
-                        ms.saturating_sub(s.end) >= self.prefs.pace(900)
-                            && ms.saturating_sub(s.end) < 20000
-                    })
-                    && !preview.lines().any(|l| l.starts_with("Ja · "))
-            });
             let interim = self.interim_due(preview);
             let due = self.session.qa_due.is_some()
-                || self.follow_up_ready()
-                || if mixed {
-                    fresh_comment || self.session.hint_requested
-                } else {
-                    self.session.urgent
-                        || self.session.hint_requested
-                        || interim
-                        || self.session.hint_due.map_or_else(
-                            || {
-                                ms.saturating_sub(self.last_hint) >= self.hint_interval(cx)
-                                    && (self.session.hinted != self.transcript)
-                            },
-                            |at| {
-                                ms >= at
-                                    && (board::overlap(&self.turns)
-                                        || preview.is_empty()
-                                        || self.prefs.listen && remote_preview(preview))
-                            },
-                        )
-                };
-            let waiting_preview =
-                !mixed && self.session.hint_due.is_some_and(|at| ms >= at) && !due;
+                || self.session.hint_requested
+                || self.session.urgent
+                || interim
+                || self.session.hint_due.is_some_and(|at| ms >= at)
+                || self.follow_up_ready();
             let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
             let manual = self.get("manual", cx);
             if self.session.observed_note.as_ref() != Some(&manual) {
@@ -818,33 +822,10 @@ impl Desktop {
                 return;
             }
             let automatic = self.prefs.automatic || self.session.hint_requested;
-            let blocked = self.meter["interrupted"] == true
-                && !board::overlap(&self.turns)
-                && !self.session.hint_requested
-                && (!interim || mixed);
-            suggest = automatic && due && !blocked && (self.has_meeting_speech() || interim);
-            if automatic && (waiting_preview || blocked && due) {
-                self.hint_blocked(
-                    "hint_deferred",
-                    if waiting_preview {
-                        "preview"
-                    } else {
-                        "overlap"
-                    },
-                );
-            }
-            // Let the caption settle before sending the board, so one batch can do both jobs.
-            let settling = automatic && !mixed && self.session.hint_due.is_some_and(|at| ms < at);
-            let interrupted = blocked
-                && due
-                && self
-                    .session
-                    .hint_due
-                    .is_some_and(|at| ms < at + self.prefs.pace(1200));
+            suggest = automatic && due && (self.has_meeting_speech() || interim);
+            let settling = self.session.hint_due.is_some_and(|at| ms < at);
             let analyze = self.session.retry_analysis_at.is_some()
-                || (self.prefs.auto_notes || automatic)
-                    && (changed && ms >= self.session.memory_due && !settling && !interrupted
-                        || note_due);
+                || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
             if suggest || analyze {
                 mode = Some("memory");
             }
@@ -1015,6 +996,10 @@ impl Desktop {
             } else {
                 None
             };
+            if !more && replay.is_none() && !self.prefs.automatic {
+                self.session.hint_due = None;
+                self.session.urgent = false;
+            }
             if hints.is_none() && first == cursor.len() && self.session.note_due.is_none() {
                 self.last_analysis = snapshot;
                 return Ok(());
@@ -1054,7 +1039,6 @@ impl Desktop {
             {
                 guidance["suggest_goal"] = json!(true);
             }
-            self.session.memory_due = self.ms() + self.prefs.pace(5000);
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
                 run.timing = crate::diagnostics::HintTiming::start(
@@ -1334,21 +1318,7 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let preview = self.meter["preview"].as_str().unwrap_or_default().trim();
-        let audible = if self.prefs.voice_commands {
-            // In-progress microphone drafts have no confirmed end timestamp.
-            std::borrow::Cow::Owned(
-                preview
-                    .lines()
-                    .filter(|l| {
-                        !l.split_once(" · ")
-                            .is_some_and(|(name, _)| live::local(name))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        } else {
-            live::meeting_speech(preview)
-        };
+        let audible = self.audible_preview(preview);
         let preview = audible.trim();
         let voice_request = self.session.voice_hint.take().filter(|_| requested);
         if self.prefs.voice_commands
@@ -1391,40 +1361,28 @@ impl Desktop {
         self.session.hint_requested = false;
         let direct = std::mem::take(&mut self.session.urgent) && commentary.is_none();
         self.session.hint_due = None;
-        self.last_hint = self.ms();
         self.session.hinted = self.transcript.clone();
         if !interim.is_empty() {
-            self.session.preview_ms = self.ms();
             self.session.last_preview = preview.into();
         }
         let overlapping = board::overlap(&self.turns);
         let mut audible_lines = self.lines.iter().rev().filter(|l| !live::muted_line(l));
         let last = audible_lines.next();
         let prior_line = audible_lines.next();
-        let user_last = !overlapping
-            && (self.meter["interrupted"] == true
-                || self.session.interrupted
-                || last.is_some_and(|l| actions::split_line(l).1 == "Ja"));
-        let coach = commentary.is_some_and(|r| {
-            requested || self.prefs.listen && self.meter["interrupted"] != true && r.span.is_some()
-        });
-        let solo_check = user_last
-            && !self.session.interrupted
-            && self.meter["interrupted"] != true
-            && self.prefs.listen
-            && board::mic_only(&self.turns)
-            && last.is_some_and(|l| actions::split_line(l).1 == "Ja");
-        if !coach
-            && (self.session.finishing
-                || user_last && !requested && !solo_check && interim.is_empty()
-                || self.quiet() && !requested && !direct && !listening && !solo_check)
+        let local_speaking = self.meter["interrupted"] == true
+            || preview.lines().any(|line| line.starts_with("Ja · "));
+        let local_turn = last.is_some_and(|l| actions::split_line(l).1 == "Ja");
+        let coach = commentary.is_some_and(|r| requested || self.prefs.listen && r.span.is_some());
+        if self.session.finishing
+            || !requested
+                && !direct
+                && !self.prefs.listen
+                && (commentary.is_some() || self.topics.memory["phase"] == "listening")
         {
             self.hint_blocked(
                 "hint_skipped",
                 if self.session.finishing {
                     "finishing"
-                } else if user_last {
-                    "user_turn"
                 } else {
                     "quiet"
                 },
@@ -1444,7 +1402,7 @@ impl Desktop {
         if coach {
             self.session.commentary_sent = commentary.map(|r| r.turn_id);
         }
-        let reviewing = !requested && !direct && !coach && self.follow_up_ready();
+        let reviewing = self.follow_up_ready();
         self.session.hint_run = Some(hints::HintRun {
             reviewing,
             commentary: coach,
@@ -1453,14 +1411,19 @@ impl Desktop {
             qa,
             prior,
             priority: priority.clone(),
-            invited: overlapping || coach || requested || listening || direct || solo_check,
+            invited: overlapping
+                || coach
+                || requested
+                || listening
+                || direct
+                || local_turn
+                || local_speaking
+                || reviewing,
             skip_reply: !direct
-                && last.is_some_and(|l| {
-                    actions::split_line(l).1 == "Ja"
-                        || prior_line.is_some_and(|p| {
-                            let (_, speaker, words) = actions::split_line(p);
-                            speaker == "Ja" && actions::question_mark(words)
-                        })
+                && !local_turn
+                && prior_line.is_some_and(|p| {
+                    let (_, speaker, words) = actions::split_line(p);
+                    speaker == "Ja" && actions::question_mark(words)
                 }),
             requested: explicitly_requested,
             voice_request: voice_request.clone(),
@@ -1496,7 +1459,7 @@ impl Desktop {
             "priority":priority,"interim":interim,
             "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
-            "review_follow_ups":reviewing,
+            "review_follow_ups":reviewing,"local_speaking":local_speaking,"local_turn":local_turn,
             "opportunities": opportunities::pending(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
@@ -1827,8 +1790,11 @@ impl Desktop {
             && self.session.active.get(sent.mode) == Some(&sent.tag)
     }
     fn log_hint_save_failure(&mut self, mut run: hints::HintRun) {
+        run.discard(&mut self.hints);
         run.timing.shown = 0;
-        run.timing.first_visible_ms = None;
+        if run.preview.is_empty() {
+            run.timing.first_visible_ms = None;
+        }
         for d in &mut run.timing.decisions {
             if d.selected() {
                 d.reason = "save_failed";
@@ -1914,7 +1880,6 @@ impl Desktop {
             if mode == "ask" {
                 self.session.active_question = None;
             }
-            self.session.memory_due = self.ms();
             return;
         }
         let reply = match r {
@@ -2060,7 +2025,6 @@ impl Desktop {
             return false;
         }
         let now = self.ms();
-        self.session.memory_due = now;
         if let Some(run) = run {
             if run.requested && !self.session.hint_requested {
                 self.session.hint_requested = true;
@@ -2097,18 +2061,10 @@ impl Desktop {
             && self.recording
             && !self.paused
             && !self.session.finishing
-            && !self.session.interrupted
-            && self.meter["interrupted"] != true
-            && !self.quiet()
-            && self.meter["preview"]
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
             && self.ms().saturating_sub(self.session.latest_change_ms) >= self.prefs.pace(900)
             && !self.hints.iter().any(|h| !h.hidden)
             && self.session.held_hints.is_empty()
-            && self.lines.last().is_some_and(|line| {
-                !live::muted_line(line) && !live::local(actions::split_line(line).1)
-            })
+            && self.has_meeting_speech()
             && opportunities::pending(&self.topics)
                 .take(12)
                 .any(|(_, row)| opportunities::follow_up(row))
@@ -2175,6 +2131,7 @@ impl Desktop {
             Ok(items) => items,
             Err(e) => {
                 if let Some(run) = &run {
+                    run.discard(&mut self.hints);
                     self.log_hint(run, "invalid");
                 }
                 if self.session.recheck_request == Some(sent.tag.request_id) {
@@ -2211,9 +2168,10 @@ impl Desktop {
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
+                run.discard(&mut live);
                 run.skipped(&hints, "stopped");
                 outcome = Some((run, "stopped"));
-            } else if self.hold_presentation() && !hints.is_empty() {
+            } else if run.preview.is_empty() && self.hold_presentation() && !hints.is_empty() {
                 run.timing.held = true;
                 held = Some((hints, run));
             } else {
@@ -2241,9 +2199,8 @@ impl Desktop {
             }
         }
         let queued = pending
-            && (!changed_drafts.is_empty()
-                || self.session.review_follow_ups
-                    && (!reviewed || sent.rows.len() < self.turns.len()));
+            && (!changed_drafts.is_empty() || self.session.review_follow_ups)
+            && (!reviewed || sent.rows.len() < self.turns.len());
         let previous = std::mem::replace(&mut self.hints, live);
         if let Err(e) = self.commit_topics(topics, cx) {
             self.hints = previous;
@@ -2309,7 +2266,6 @@ impl Desktop {
         }
         if rechecking {
             self.finish_recheck(&sent, false);
-            self.session.memory_due = self.ms();
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();
@@ -2317,7 +2273,6 @@ impl Desktop {
             return;
         }
         if sent.more {
-            self.session.memory_due = self.ms();
             return;
         }
         if self.topics.memory["phase"] == "return"
@@ -2530,7 +2485,7 @@ mod tests {
                 v.complete_memory(second,partial(3,"next week","Which day next week?"),None,cx);
                 assert_eq!(super::opportunities::history(&v.topics).len(),1);
                 v.meter = json!({"ms":12000,"preview":"","interrupted":true});
-                assert!(!v.follow_up_ready());
+                assert!(v.follow_up_ready());
                 v.meter["interrupted"] = json!(false);
                 assert!(v.follow_up_ready());
                 let guidance = v.guidance(String::new(),false,cx).unwrap();
@@ -3146,7 +3101,10 @@ mod tests {
                     cx,
                 );
                 v.session.urgent = false;
-                assert!(v.guidance(String::new(), false, cx).is_none());
+                let local = v.guidance(String::new(), false, cx).unwrap();
+                assert_eq!(local["local_turn"], true);
+                assert_eq!(local["local_speaking"], false);
+                v.session.hint_run = None;
                 v.click(super::A::Bring(0), w, cx);
                 let run = v.session.hint_run.as_ref().unwrap();
                 assert!(run.requested && run.invited);
@@ -3208,6 +3166,7 @@ mod tests {
                 for i in 1..=2 {
                     v.meter = json!({"ms":rows[i].span.unwrap().end + 1000});
                     v.update_captions(lines[1..=i].join("\n"), rows[1..=i].to_vec(), cx);
+                    v.meter["ms"] = json!(v.ms() + v.prefs.pace(900));
                     v.automate(std::time::Duration::ZERO, w, cx);
                     assert_eq!(v.session.commentary_sent, Some(rows[i].turn_id));
                     assert!(v.session.hint_run.take().unwrap().commentary);
@@ -3228,9 +3187,9 @@ mod tests {
                 v.prefs.cadence = "fast".into();
                 let preview = "Ada · Which build should we ship?";
                 let start = v.ms();
-                v.meter = json!({"ms":start+3499,"preview":preview});
+                v.meter = json!({"ms":start+449,"preview":preview});
                 assert!(!v.interim_due(preview));
-                v.meter["ms"] = json!(start + 4000);
+                v.meter["ms"] = json!(start + 450);
                 assert!(v.interim_due(preview));
                 assert_eq!(
                     v.guidance(String::new(), false, cx).unwrap()["interim"],
@@ -3342,6 +3301,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_top_level_hint_list_streams() {
+        let prefix = r#"{"phase":"discussion","hints":[{"kind":"reply","text":"Try ] here"}"#;
+        assert!(crate::notes::streamed_hints(prefix, 0).is_none());
+        assert!(crate::notes::streamed_hints(r#"{"changes":[{"hints":[]"#, 0).is_none());
+        let next = format!("{prefix}],\"changes\":[");
+        let items = crate::notes::streamed_hints(&next, prefix.len()).unwrap();
+        assert_eq!(items[0]["text"], "Try ] here");
+        assert!(crate::notes::streamed_hints(&next, next.len()).is_none());
+    }
+
+    #[test]
     fn question_history_preserves_more_than_twelve_unprocessed_turns() {
         let text = (0..35)
             .map(|i| format!("[00:{i:02}] Ja · Łódź {i}"))
@@ -3366,7 +3336,7 @@ mod tests {
                     cx,
                 );
                 v.topics.memory = json!({"phase":"listening","reviews":[{"id":"a"}]});
-                assert!(v.guidance(String::new(), false, cx).is_none());
+                assert!(!v.follow_up_ready());
             })
         });
     }
@@ -3982,9 +3952,8 @@ mod tests {
                 for _ in 0..3 {
                     v.automate(std::time::Duration::ZERO, w, cx);
                 }
-                assert!(v.session.hint_run.is_none());
-                assert!(v.streams.is_empty());
-                v.meter["interrupted"] = json!(false);
+                assert!(v.session.hint_run.is_some());
+                assert_eq!(v.streams.len(), 1);
                 v.automate(std::time::Duration::ZERO, w, cx);
                 let sent = |v: &super::Desktop| super::Sent {
                     mode: "memory",
@@ -4005,6 +3974,18 @@ mod tests {
                     })
                 };
                 let automatic = sent(v);
+                let prefix = r#"{"phase":"discussion","hints":[{"kind":"suggest","text":"Set a deadline for the decision."}],"changes":["#;
+                v.streams.get_mut("memory").unwrap().output = prefix.into();
+                v.paused = true;
+                v.preview_hints(cx);
+                assert!(v.hints.is_empty());
+                v.paused = false;
+                v.preview_hints(cx);
+                v.preview_hints(cx);
+                assert_eq!(v.hints.len(),1);
+                assert!(v.hints[0].record.is_none());
+                let card = v.hints[0].hint_id;
+                v.meter["interrupted"] = json!(false);
                 v.meter["ms"] = json!(294825);
                 v.captions(
                     format!(
@@ -4024,6 +4005,9 @@ mod tests {
                         .iter()
                         .any(|h| !h.hidden && h.text.contains("deadline"))
                 );
+                assert_eq!(v.hints.len(),1);
+                assert_eq!(v.hints[0].hint_id,card);
+                assert!(v.hints[0].record.is_some());
                 v.meter["ms"] = json!(303388);
                 v.click(super::A::Hint, w, cx);
                 let manual = sent(v);
@@ -4092,7 +4076,7 @@ mod tests {
                         (true, "filtered".into())
                     ]
                 );
-                assert_eq!(log.matches("hint_deferred").count(), 1);
+                assert_eq!(log.matches("hint_deferred").count(), 0);
                 let events: Vec<_> = log
                     .lines()
                     .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
@@ -4123,7 +4107,7 @@ mod tests {
                 assert_eq!(rows[1]["candidates"][1]["proposal"]["text"],"Testing is done.");
                 assert_eq!(rows[3]["outcome"],"filtered");
                 assert_eq!(rows[3]["candidates"][0]["proposal"]["text"],"What about testing?");
-                assert_eq!(rows[3]["candidates"][0]["reason"],"reply_suppressed");
+                assert_eq!(rows[3]["candidates"][0]["reason"],"echo");
             });
         });
     }

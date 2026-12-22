@@ -354,8 +354,8 @@ pub(super) fn t(key: &str) -> &str {
         "Fast" => "Szybko",
         "Balanced" => "Standardowo",
         "Economy" => "Oszczędnie",
-        "Applies live. Faster updates use more requests." => {
-            "Działa na żywo. Częstsze aktualizacje zwiększają liczbę żądań."
+        "Fast groups nearby turns for less time and can use more requests." => {
+            "Tryb szybki krócej zbiera kolejne wypowiedzi i może zwiększyć liczbę żądań."
         }
         "Built-in" => "Wbudowany",
         "Provider snapshots" => "Wersje z datą od dostawcy",
@@ -367,8 +367,8 @@ pub(super) fn t(key: &str) -> &str {
         "Medium" => "Średnie",
         "High · more context" => "Duże · więcej kontekstu",
         "Highest" => "Największe",
-        "For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text." => {
-            "Przy zmianach języka zacznij od średniego opóźnienia. Większe daje modelowi więcej kontekstu przed wyświetleniem tekstu."
+        "Minimal displays captions sooner. Higher latency gives the model more context." => {
+            "Minimalne opóźnienie przyspiesza wyświetlanie tekstu. Większe daje modelowi więcej kontekstu."
         }
         "Meeting context" => "Kontekst tego spotkania",
         "Topic, projects, names…" => "Temat spotkania, projekty, imiona…",
@@ -422,7 +422,6 @@ pub(super) fn t(key: &str) -> &str {
         "Show live costs, response times and audio levels" => {
             "Pokazuj na żywo koszty, czasy i poziomy dźwięku"
         }
-        "Frequency" => "Częstotliwość",
         "On demand" => "Na żądanie",
         "Restore defaults" => "Przywróć domyślną instrukcję",
         "Use the latest question and answer in hints" => {

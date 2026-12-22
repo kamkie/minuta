@@ -362,7 +362,9 @@ impl Desktop {
                 ],
                 cx,
             ))
-            .child(self.small(t("Applies live. Faster updates use more requests.")));
+            .child(self.small(t(
+                "Fast groups nearby turns for less time and can use more requests.",
+            )));
         if speech != "whisper" {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];
@@ -391,7 +393,7 @@ impl Desktop {
         d = d.child(self.button(A::Picker("browse"), t("Browse all provider models"), cx));
         if speech.starts_with("gpt-") && speech.contains("-live") {
             d=d.child(t("Latency")).child(self.menu(A::Delay,&self.get("delay",cx),[("minimal","Minimal"),("low","Low"),("medium","Medium"),("high","High · more context"),("xhigh","Highest")].map(|(k,v)|(k,t(v).into())).to_vec(),cx))
-          .child(self.small(t("For multilingual meetings, start with medium latency. Higher latency gives the model more context before it displays text.")));
+          .child(self.small(t("Minimal displays captions sooner. Higher latency gives the model more context.")));
         }
         d = d.child(self.field("context", t("Meeting context")));
         if self.recording {
@@ -694,39 +696,21 @@ impl Desktop {
                     ),
             );
             if open {
-                if id == "summary" {
+                if matches!(id, "summary" | "hint") {
+                    let (action, enabled): (fn(String) -> A, bool) = if id == "summary" {
+                        (A::NoteTime, self.prefs.auto_notes)
+                    } else {
+                        (A::HintTime, self.prefs.automatic)
+                    };
                     d = d.child(self.menu(
-                        A::NoteTime,
-                        if self.prefs.auto_notes { "1" } else { "0" },
+                        action,
+                        if enabled { "1" } else { "0" },
                         vec![
                             ("1", tr("With new turns", "Po nowych wypowiedziach").into()),
                             ("0", t("On demand").into()),
                         ],
                         cx,
                     ));
-                }
-                if id == "hint" {
-                    let values = vec!["3", "5", "8", "15", "30", "0"];
-                    d = d.child(t("Frequency")).child(
-                        self.menu(
-                            A::HintTime,
-                            &self.get(&format!("{id}_seconds"), cx),
-                            values
-                                .into_iter()
-                                .map(|n| {
-                                    (
-                                        n,
-                                        if n == "0" {
-                                            t("On demand").into()
-                                        } else {
-                                            format!("{} {n} s", tr("Every", "Co"))
-                                        },
-                                    )
-                                })
-                                .collect(),
-                            cx,
-                        ),
-                    );
                 }
                 if id == "final" {
                     d = d.child(self.toggle(

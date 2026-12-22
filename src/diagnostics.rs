@@ -72,6 +72,7 @@ pub struct HintTiming {
     pub proposed: usize,
     pub decisions: Vec<HintDecision>,
     pub shown: usize,
+    pub previewed: usize,
     pub held: bool,
     pub hint_skip: Option<&'static str>,
 }
@@ -100,7 +101,7 @@ impl HintTiming {
     }
     pub fn record(&self, root: &Path, id: &str, requested: bool, outcome: &'static str) {
         if let Ok(dir) = store::folder(root, id) {
-            let event = json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"held":self.held,
+            let event = json!({"kind":"hint_lifecycle","request_id":self.request_id,"manual":requested,"outcome":outcome,"proposed":self.proposed,"shown":self.shown,"previewed":self.previewed,"held":self.held,
                 "hint_skip":self.hint_skip, "candidates":self.decisions,
                 "first_change_ms":self.first_change_ms,"latest_change_ms":self.latest_change_ms,
                 "request_start_ms":self.request_start_ms,"first_visible_ms":self.first_visible_ms,"completed_ms":self.completed_ms});

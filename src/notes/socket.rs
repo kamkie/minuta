@@ -56,6 +56,7 @@ struct Request {
     waiting: bool,
     continued: bool,
     streamed: bool,
+    board_prefix: Option<String>,
     retried: bool,
     invalidate: bool,
 }
@@ -290,6 +291,7 @@ impl Request {
             waiting: false,
             continued: false,
             streamed: false,
+            board_prefix: None,
             retried: false,
             invalidate: false,
         }
@@ -378,6 +380,9 @@ impl Request {
             }
         }
         self.continued = parent.is_some();
+        self.board_prefix = (self.lane == "board"
+            && self.snapshot["guidance"]["live_hints"] == true)
+            .then(String::new);
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
         self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
@@ -433,10 +438,27 @@ impl Lanes {
                     r.waiting = false;
                 }
             }
-            Some("response.output_text.delta") if lane != "board" => {
+            Some("response.output_text.delta") => {
                 if let Some(s) = e["delta"].as_str().filter(|s| !s.is_empty()) {
-                    r.streamed = true;
-                    let _ = r.tx.send(Event::Text(s.into()));
+                    if lane == "board" {
+                        // An incomplete JSON prefix has no visible effect. Keep it local
+                        // so a reconnect can still replay the request from its snapshot.
+                        let Some(prefix) = &mut r.board_prefix else {
+                            return true;
+                        };
+                        let from = prefix.len();
+                        prefix.push_str(s);
+                        if let Some(items) = super::streamed_hints(prefix, from) {
+                            if !items.is_empty() {
+                                r.streamed = true;
+                                let _ = r.tx.send(Event::Text(std::mem::take(prefix)));
+                            }
+                            r.board_prefix = None;
+                        }
+                    } else {
+                        r.streamed = true;
+                        let _ = r.tx.send(Event::Text(s.into()));
+                    }
                 }
             }
             Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
@@ -1004,6 +1026,37 @@ mod tests {
         assert_eq!(delta["transcript"].as_array().unwrap().len(), 22);
         assert_eq!(delta["transcript"][0]["turn_id"], 13);
         done(&mut ws, "ask", &mut ask).await;
+    }
+
+    #[tokio::test]
+    async fn live_board_disconnect_during_hint_prefix_replays_cleanly() {
+        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let (reply, mut rx) = mpsc::unbounded_channel();
+        let data = json!({"guidance":{"live_hints":true}});
+        let body = json!({"model":"gpt-6-luna","store":false,"input":data.to_string()});
+        tx.send(Request::new("board", &body, &[], reply)).unwrap();
+        let mut ws = accept(&server).await;
+        let seed = read(&mut ws, "board", None).await;
+        send(
+            &mut ws,
+            json!({"type":"response.output_text.delta","stream_id":"board","delta":"{\"phase\":"}),
+        )
+        .await;
+        drop(ws);
+        let mut ws = timeout(Duration::from_secs(3), accept(&server))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut ws, "board", None).await, seed);
+        let prefix = r#"{"phase":"discussion","hints":[{"kind":"reply","text":"Friday"}]"#;
+        send(
+            &mut ws,
+            json!({"type":"response.output_text.delta","stream_id":"board","delta":prefix}),
+        )
+        .await;
+        assert!(
+            matches!(timeout(Duration::from_secs(3),rx.recv()).await.unwrap(),Some(Event::Text(s)) if s==prefix)
+        );
+        done(&mut ws, "board", &mut rx).await;
     }
 
     #[tokio::test]

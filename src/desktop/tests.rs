@@ -2469,7 +2469,7 @@ fn short_time_followup_survives_asr_punctuation(cx: &mut TestAppContext) {
                 assert!(!v.session.urgent);
                 v.captions(format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}"), cx);
                 assert_eq!(v.session.urgent, phrase.ends_with('?'), "{phrase}");
-                assert_eq!(v.session.hint_due, Some(v.ms() + 900));
+                assert_eq!(v.session.hint_due, Some(v.ms() + v.prefs.pace(900)));
                 v.captions(
                     format!("[00:02] Ja · Tak,\n[00:04] Ada · {phrase}\n[00:06] Ja · {phrase}"),
                     cx,
@@ -2988,13 +2988,16 @@ fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
             v.prefs.account = "personal".into();
             v.recording = true;
             v.begin_session();
-            v.session.memory_due = v.ms() + 60000;
+            assert_eq!(Preferences::default().cadence, "fast");
+            assert_eq!(v.get("delay", cx), "minimal");
+            v.prefs.cadence = "balanced".into();
+            v.session.hint_due = Some(v.ms() + 900);
             v.click(A::Cadence("fast".into()), w, cx);
-            assert_eq!(v.session.memory_due - v.ms(), 30000);
+            assert_eq!(v.session.hint_due, Some(v.ms() + 450));
             assert_eq!(v.prefs.pace(5000), 2500);
             assert_eq!(Preferences::load(&v.backend.root).unwrap().cadence, "fast");
             v.click(A::Cadence("economy".into()), w, cx);
-            assert_eq!(v.session.memory_due - v.ms(), 120000);
+            assert_eq!(v.session.hint_due, Some(v.ms() + 1800));
             assert_eq!(v.prefs.pace(900), 1800);
             {
                 let field = "memory_model";
