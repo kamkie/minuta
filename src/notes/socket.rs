@@ -55,10 +55,11 @@ pub(super) fn lane(model: &str, mode: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
 enum Event {
     Text(String),
     Done(Value),
-    Failed,
+    Rejected(u16),
 }
 struct Request {
     lane: &'static str,
@@ -196,10 +197,8 @@ impl Session {
                     }
                     return Ok(Some(result));
                 }
-                Event::Failed => {
-                    return Err(
-                        crate::i18n::tr("OpenAI stream error.", "Błąd strumienia OpenAI.").into(),
-                    );
+                Event::Rejected(status) => {
+                    return Err(super::Failure::provider(status, "OpenAI", auth.plan));
                 }
             }
         }
@@ -503,28 +502,23 @@ impl Lanes {
         })?;
         self.queued.remove(i)
     }
-    fn reject(&mut self, error: &Value) {
+    fn reject(&mut self, event: Event) {
         for request in self
             .active
             .drain()
             .map(|(_, r)| r)
             .chain(self.queued.drain(..))
         {
-            let event = if super::plan_limit(error) {
-                Event::Done(error.clone())
-            } else {
-                Event::Failed
-            };
-            let _ = request.tx.send(event);
+            let _ = request.tx.send(event.clone());
         }
     }
     fn event(&mut self, mut e: Value, dir: &Path) -> bool {
         if super::plan_limit(&e["response"]) {
-            self.reject(&e["response"]);
+            self.reject(Event::Done(e["response"].take()));
             return false;
         }
         if super::plan_limit(&e) {
-            self.reject(&e);
+            self.reject(Event::Done(e));
             return false;
         }
         let id = if self.plan {
@@ -532,21 +526,25 @@ impl Lanes {
         } else {
             e["stream_id"].as_str()
         };
-        let Some(id) = id else {
-            if matches!(e["status"].as_u64(), Some(401 | 403 | 429)) {
-                self.reject(&e);
+        let status = e["status"].as_u64().or_else(|| e["status_code"].as_u64());
+        if let Some(code @ (401 | 403 | 429)) = status {
+            let rejection = Event::Rejected(code as u16);
+            let Some(id) = id else {
+                self.reject(rejection);
                 return false;
+            };
+            if let Some(request) = self.active.remove(id) {
+                let _ = request.tx.send(rejection);
             }
+            return true;
+        }
+        let Some(id) = id else {
             return e["type"] != "error";
         };
         let Some(r) = self.active.get_mut(id) else {
             return true;
         };
         let lane = r.lane;
-        if matches!(e["status"].as_u64(), Some(401 | 403 | 429)) {
-            let _ = self.active.remove(lane).unwrap().tx.send(Event::Failed);
-            return true;
-        }
         r.started = Instant::now();
         match e["type"].as_str() {
             Some("response.in_progress") => {
@@ -639,16 +637,14 @@ impl Lanes {
                         });
                     }
                     let _ = r.tx.send(Event::Done(result));
-                } else if matches!(
-                    code,
-                    Some(
-                        "invalid_api_key"
-                            | "insufficient_quota"
-                            | "rate_limit_exceeded"
-                            | "model_not_found"
-                    )
-                ) {
-                    let _ = r.tx.send(Event::Failed);
+                } else {
+                    let status = match code {
+                        Some("invalid_api_key") => 401,
+                        Some("insufficient_quota" | "rate_limit_exceeded") => 429,
+                        Some("model_not_found") => 404,
+                        _ => return true,
+                    };
+                    let _ = r.tx.send(Event::Rejected(status));
                 }
             }
             _ => {}
@@ -713,7 +709,11 @@ async fn run(
                 .as_deref()
                 .and_then(|b| serde_json::from_slice(b).ok())
                 .unwrap_or(Value::Null);
-            lanes.reject(&error);
+            lanes.reject(if super::plan_limit(&error) {
+                Event::Done(error)
+            } else {
+                Event::Rejected(response.status().as_u16())
+            });
             return;
         }
         let Ok(Ok((mut ws, _))) = handshake else {
@@ -1414,6 +1414,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_plan_sign_in_uses_the_same_guidance_as_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::default();
+        let auth = Auth {
+            key: "token",
+            plan: true,
+        };
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        session.channel(auth, || tx);
+        for status in [401, 403, 429] {
+            let body = json!({"input":"{}"});
+            let reject = async {
+                let mut lanes = Lanes {
+                    plan: true,
+                    ..Default::default()
+                };
+                lanes.active.insert("board", requests.recv().await.unwrap());
+                assert!(lanes.event(json!({"type":"error","status":status}), dir.path()));
+            };
+            let ignore = |_: &str| panic!();
+            let send = session.send(auth, dir.path(), "board", &body, &[], &ignore);
+            let (result, ()) = tokio::join!(send, reject);
+            let failure = result.unwrap_err();
+            assert!(matches!(failure, super::super::Failure::Other(_)));
+            assert_eq!(
+                failure.message(),
+                super::super::Failure::provider(status, "OpenAI", true).message()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unavailable_socket_returns_original_http_request() {
         let dir = tempfile::tempdir().unwrap();
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1489,7 +1521,7 @@ mod tests {
                 error["stream_id"] = json!("ask");
             }
             assert!(lanes.event(error, Path::new(".")));
-            assert!(matches!(ask.try_recv(), Ok(Event::Failed)));
+            assert!(matches!(ask.try_recv(), Ok(Event::Rejected(429))));
             assert!(matches!(
                 board.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
