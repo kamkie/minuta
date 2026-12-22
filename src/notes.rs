@@ -1630,9 +1630,8 @@ mod tests {
         };
         for model in ["gpt-test", "gemini-test", "claude-test"] {
             for mode in ["memory", "hint", "ask", "summary", "final", "digest"] {
-                let body = request_body(model, mode, "", "", "test", "Kto?", &extra)
-                    .unwrap()
-                    .to_string();
+                let request = request_body(model, mode, "", "", "test", "Kto?", &extra).unwrap();
+                let body = request.to_string();
                 assert_eq!(
                     body.contains("criteria.md:7"),
                     matches!(mode, "memory" | "ask" | "hint")
@@ -1640,8 +1639,22 @@ mod tests {
                 assert!(body.contains("Termin wdrożenia"));
                 assert!(body.contains("Uzgodnić plan wydania"));
                 assert!(body.contains("Brakuje daty"));
-                assert_eq!(body.contains("first_new"), mode == "memory");
-                assert_eq!(body.contains("guidance"), matches!(mode, "memory" | "hint"));
+                let content = match provider(model) {
+                    "gemini" => &request["contents"][0]["parts"],
+                    "claude" => &request["messages"][0]["content"],
+                    _ => &request["input"],
+                };
+                let text = content.as_str().unwrap_or_else(|| {
+                    content.as_array().unwrap().last().unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                });
+                let data: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(data.get("first_new").is_some(), mode == "memory");
+                assert_eq!(
+                    data.get("guidance").is_some(),
+                    matches!(mode, "memory" | "hint")
+                );
             }
         }
     }
