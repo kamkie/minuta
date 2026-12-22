@@ -98,14 +98,25 @@ impl Session {
         *self.history.lock().unwrap() = None;
     }
 
-    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) {
+    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
         self.reset.store(true, Ordering::Release);
-        if mode == "memory" {
-            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-            use sha2::{Digest, Sha256};
-            let meeting = Sha256::digest(dir.as_os_str().as_encoded_bytes());
-            body["prompt_cache_key"] = json!(URL_SAFE_NO_PAD.encode(meeting));
-            super::board::http(body, key, dir, &mut self.history.lock().unwrap());
+        let meeting = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        body["prompt_cache_key"] = json!(URL_SAFE_NO_PAD.encode(meeting));
+        let mut history = self.history.lock().unwrap();
+        match mode {
+            "memory" => super::board::http(body, key, dir, &mut history),
+            "ask" => history.as_ref().is_some_and(|h| h.question(body, key, dir)),
+            _ => false,
+        }
+    }
+
+    // The local meeting survives a model-context refresh. Keep ordinary turns
+    // on one prefix until actual usage reaches the long-context price tier.
+    pub(super) fn plan_usage(&self, input: u64) {
+        if input >= crate::pricing::LONG_CONTEXT_INPUT {
+            self.invalidate();
         }
     }
 
@@ -325,7 +336,6 @@ struct Parent {
     id: String,
     model: String,
     task: String,
-    seed_tokens: u64,
     checkpoint: bool,
     snapshot: Value,
 }
@@ -520,14 +530,22 @@ impl Lanes {
                     .as_str()
                     .or_else(|| result["error"]["code"].as_str())
                     .or_else(|| e["code"].as_str());
-                let missing = code == Some("previous_response_not_found") && r.continued;
+                let missing = matches!(
+                    code,
+                    Some("previous_response_not_found" | "context_length_exceeded")
+                ) && r.continued;
                 let previous = if lane == "board" || missing {
                     self.parent.take()
                 } else {
                     None
                 };
                 if missing && !r.streamed {
-                    responses(dir, "previous_response_not_found", Some(lane));
+                    let reason = if code == Some("context_length_exceeded") {
+                        "context_length_exceeded"
+                    } else {
+                        "previous_response_not_found"
+                    };
+                    responses(dir, reason, Some(lane));
                     r.retried = true;
                     self.queued.push_front(r);
                 } else if result.is_object() {
@@ -537,13 +555,7 @@ impl Lanes {
                         && result["status"] == "completed"
                         && let Some(id) = result["id"].as_str()
                     {
-                        // Bound the *growth* of this chain. A large starting board
-                        // used to force every subsequent request to be a full seed.
                         let input = result["usage"]["input_tokens"].as_u64().unwrap_or_default();
-                        let seed_tokens = previous
-                            .as_ref()
-                            .filter(|_| r.continued)
-                            .map_or(input, |p| p.seed_tokens);
                         // The board's local recovery window moves forward. Keep an
                         // index of older turns this chain already contains so a
                         // broader question window sends only the missing speech.
@@ -565,8 +577,7 @@ impl Lanes {
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
                             task: r.task,
-                            seed_tokens,
-                            checkpoint: input.saturating_sub(seed_tokens) >= 8192,
+                            checkpoint: input >= crate::pricing::LONG_CONTEXT_INPUT,
                             snapshot: r.snapshot,
                         });
                     }
@@ -890,7 +901,6 @@ mod tests {
             id: "checkpoint".into(),
             model: "gpt-6.1-terra".into(),
             task: board.task,
-            seed_tokens: 0,
             checkpoint: false,
             snapshot: board.snapshot,
         };
@@ -943,10 +953,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_boards_checkpoint_on_growth_and_preserve_local_changes() {
+    async fn large_boards_continue_until_long_context_and_preserve_local_changes() {
         let (_dir, server, tx) = setup(ROLLOVER).await;
         let mut ws = accept(&server).await;
-        for (i, input) in [18000, 20000, 26192, 18100, 18700].into_iter().enumerate() {
+        for (i, input) in [18000, 33000, 272000, 18100, 18700].into_iter().enumerate() {
             let (reply, mut rx) = mpsc::unbounded_channel();
             let seed = matches!(i, 0 | 3);
             let topics = json!([{"id":"release","title":"Release"}]);

@@ -1344,8 +1344,12 @@ impl Desktop {
             && priority.is_empty()
             && self.prefs.listen
             && (self.topics.memory["phase"] == "listening" || !interim.is_empty());
-        let reword =
-            requested && voice_request.is_none() && priority.is_empty() && !prior.is_empty();
+        let steering = std::mem::take(&mut self.session.direction_pending);
+        let reword = requested
+            && !steering
+            && voice_request.is_none()
+            && priority.is_empty()
+            && !prior.is_empty();
         let explicitly_requested = requested;
         let requested = requested || explore;
 
@@ -1531,6 +1535,11 @@ impl Desktop {
             .unwrap_or_default();
         crate::notes::Extra {
             image,
+            direction: if self.recording && matches!(sent.mode, "memory" | "ask") {
+                self.session.direction.clone()
+            } else {
+                String::new()
+            },
             spoken_notes: memory["spoken_notes"].clone(),
             goal: sent.goal.clone(),
             context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"],

@@ -1368,6 +1368,41 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn meeting_session_steering_is_private_replaceable_and_clearable(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.prefs.analysis = true;
+            v.begin_session();
+            v.click(A::Panel(Page::Ask), w, cx);
+            v.set("question", "Focus on dates", w, cx);
+        });
+        w.render_frame(cx);
+        w.click("Steer", cx);
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.session.direction, "Focus on dates");
+            assert!(v.get("question", cx).is_empty());
+            assert_eq!(v.get("manual", cx), "Draft");
+            assert!(v.questions.is_empty());
+            assert!(v.streams.contains_key("memory"));
+            v.set("question", "Look for decisions", w, cx);
+        });
+        w.render_frame(cx);
+        w.click("Steer", cx);
+        assert_eq!(entity.read(cx).session.direction, "Look for decisions");
+        w.render_frame(cx);
+        w.click("ClearDirection", cx);
+        assert!(entity.read(cx).session.direction.is_empty());
+        entity.update(cx, |v, _| {
+            v.session.direction = "Old meeting".into();
+            v.begin_session();
+            assert!(v.session.direction.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn disabling_private_context_clears_the_pending_analysis(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

@@ -75,6 +75,8 @@ pub(super) enum UiAction {
     IncludeQ(usize),
     IncludeA(usize),
     Ask,
+    Steer,
+    ClearDirection,
     Hint,
     Summary,
     Final,
@@ -1776,6 +1778,32 @@ impl Desktop {
                 };
                 crate::set_note_selection(&self.backend, id, index, part, !*flag)?;
                 *flag = !*flag;
+            }
+            A::Steer | A::ClearDirection => {
+                if !self.recording || self.session.stopping || self.session.finishing {
+                    return Ok(());
+                }
+                let direction = if action == A::Steer {
+                    let text = self.get("question", cx).trim().to_owned();
+                    if text.is_empty() || self.session.image.is_some() {
+                        return Ok(());
+                    }
+                    self.set("question", "", w, cx);
+                    text
+                } else {
+                    self.session.socket = Default::default();
+                    String::new()
+                };
+                self.session.direction = direction;
+                self.discard_held_hints();
+                if let Some(run) = self.session.hint_run.take() {
+                    run.discard(&mut self.hints);
+                }
+                self.session.direction_pending = action == A::Steer;
+                if self.session.direction_pending && self.has_meeting_speech() && !self.paused {
+                    self.session.voice_hint = None;
+                    self.command(A::Hint, w, cx)?;
+                }
             }
             A::Ask | A::Hint | A::Summary | A::Final => {
                 let key = match action {

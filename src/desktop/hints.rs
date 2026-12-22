@@ -415,24 +415,6 @@ impl HintRun {
                 decision.reason = "dismissed";
                 continue;
             }
-            if !h.intent.is_empty()
-                && target.is_none()
-                && h.kind != "revisit"
-                && memory["phase"] != "return"
-                && let Some(offset) = recent.iter().rev().take(12).position(|p| {
-                    !super::opportunities::waiting(p)
-                        && p["id"] == h.topic
-                        && super::opportunities::same_subject(&h, &p["subject"])
-                        && !(p["state"] == "addressed" && open_follow_up(state, &h))
-                        && p["intent"]
-                            .as_str()
-                            .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
-                })
-            {
-                decision.reason = "recent_intent";
-                decision.history = Some(history.len() - 1 - offset);
-                continue;
-            }
             if let Some(offset) = recent.iter().rev().position(|p| {
                 !super::opportunities::waiting(p)
                     && p["text"].as_str().is_some_and(|s| {
@@ -760,6 +742,32 @@ mod tests {
 {"kind":"clarify","text":"Would you like to note this?"}"#;
         run.publish(raw, &mut state, &mut live, 12);
         assert_eq!(live.len(), 2);
+    }
+
+    #[test]
+    fn meeting_session_allows_specific_follow_up_to_revised_hint() {
+        let mut state = MeetingTopics::default();
+        state.topics.push(
+            serde_json::from_value(json!({"id":"upload","title":"Upload","status":"open"}))
+                .unwrap(),
+        );
+        let mut first = hint_from(
+            &json!({"kind":"ask","topic":"upload","text":"What went wrong?","intent":"failure"}),
+        )
+        .unwrap();
+        remember(&mut state, &mut first, 100);
+        state.memory["history"][0]["state"] = json!("revised");
+        let mut live = vec![];
+        let mut run = HintRun {
+            invited: true,
+            ..Default::default()
+        };
+        let next = json!({"kind":"ask","topic":"upload","text":"How did sharing a variable break the third request?","intent":"failure"});
+        assert_eq!(
+            run.publish_items(&[next], &mut state, &mut live, 200),
+            "shown"
+        );
+        assert_eq!(live.len(), 1);
     }
 
     #[test]

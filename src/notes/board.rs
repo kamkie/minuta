@@ -4,10 +4,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-// About one socket checkpoint of added text. Refresh before the replay
-// grows by another large board's worth of superseded state.
-const MAX_UPDATE_BYTES: usize = 32 * 1024;
-
 // Topic records can contain long question and evidence histories. Keep
 // changes to a known topic separate from the complete records for new IDs.
 pub(super) const UPDATES: &str = "Each topic_updates entry applies to the topic with that id. Its set fields replace earlier values, including whole arrays. Its remove list names deleted fields. removed_topic_ids deletes entire topics.";
@@ -71,10 +67,44 @@ pub(super) struct History {
     model: String,
     snapshot: Value,
     input: Vec<Value>,
-    growth: usize,
 }
 
 impl History {
+    // Private questions read the live session without advancing its speech cursor.
+    pub(super) fn question(&self, body: &mut Value, key: &str, dir: &Path) -> bool {
+        let credential: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        if self.credential != credential || self.dir != dir || body["model"] != self.model {
+            return false;
+        }
+        let current = body["input"].take();
+        let data = current
+            .as_str()
+            .or_else(|| current[0]["content"][0]["text"].as_str())
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        if !data.is_some_and(|d| {
+            ["[My note]", "requirements", "goal", "private_direction"]
+                .iter()
+                .all(|k| d.get(k) == self.snapshot.get(k))
+        }) {
+            body["input"] = current;
+            return false;
+        }
+        let mut input = self.input.clone();
+        let task = body
+            .as_object_mut()
+            .unwrap()
+            .remove("instructions")
+            .unwrap();
+        input.push(json!({"role":"developer","content":format!("Switch to private Q&A for this turn. Answer the latest question in prose using the meeting so far. The final message contains the current snapshot. {}",task.as_str().unwrap())}));
+        if let Value::Array(messages) = current {
+            input.extend(messages);
+        } else {
+            input.push(json!({"role":"user","content":current}));
+        }
+        body["input"] = Value::Array(input);
+        true
+    }
+
     fn follows(&self, current: &Value) -> bool {
         let prev = &self.snapshot;
         let old = prev["transcript"].as_array().unwrap();
@@ -93,19 +123,13 @@ impl History {
                 .iter()
                 .take_while(|t| t["index"].as_u64().is_some_and(|i| i < next))
                 .all(|t| old.contains(t))
-            && [
-                "[My note]",
-                "requirements",
-                "goal",
-                "last_qa",
-                "spoken_notes",
-            ]
-            .iter()
-            .all(|key| current.get(key) == prev.get(key))
+            && ["[My note]", "requirements", "goal", "spoken_notes"]
+                .iter()
+                .all(|key| current.get(key) == prev.get(key))
     }
 }
 
-pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option<History>) {
+pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option<History>) -> bool {
     let snapshot: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
     let task = body
         .as_object_mut()
@@ -129,17 +153,10 @@ pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option
         let mut delta = snapshot.clone();
         super::socket::compact("board", &mut delta, &h.snapshot);
         let update = messages(delta);
-        let bytes = update
-            .iter()
-            .map(|m| m["content"].as_str().unwrap().len())
-            .sum::<usize>();
-        if h.growth + bytes <= MAX_UPDATE_BYTES {
-            h.growth += bytes;
-            h.input.extend(update);
-            h.snapshot = snapshot;
-            body["input"] = Value::Array(h.input.clone());
-            return;
-        }
+        h.input.extend(update);
+        h.snapshot = snapshot;
+        body["input"] = Value::Array(h.input.clone());
+        return true;
     }
     let mut input = vec![developer];
     input.extend(messages(snapshot.clone()));
@@ -149,9 +166,9 @@ pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option
         model: model.into(),
         snapshot,
         input: input.clone(),
-        growth: 0,
     });
     body["input"] = Value::Array(input);
+    false
 }
 
 #[cfg(test)]
@@ -171,6 +188,38 @@ mod tests {
     fn send(session: &Session, mut body: Value, key: &str, dir: &str) -> Value {
         session.plan_request("memory", key, Path::new(dir), &mut body);
         body
+    }
+
+    #[test]
+    fn meeting_session_keeps_large_updates_and_forks_private_questions() {
+        let session = Session::default();
+        let seed = send(&session, snapshot(0, "Initial"), "token", "one");
+        let next = send(&session, snapshot(1, &"a".repeat(40000)), "token", "one");
+        let history = next["input"].as_array().unwrap();
+        assert!(history.starts_with(seed["input"].as_array().unwrap()));
+        let mut question = json!({"model":"gpt-6.1-terra","instructions":"answer","input":json!({"question":"Find our risk"}).to_string()});
+        let mut other = question.clone();
+        assert!(!session.plan_request("ask", "other", Path::new("one"), &mut other));
+        assert!(other["input"].is_string());
+        assert!(session.plan_request("ask", "token", Path::new("one"), &mut question));
+        assert!(question["input"].as_array().unwrap().starts_with(history));
+        assert!(
+            question["input"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Find our risk")
+        );
+        let more = send(&session, snapshot(2, "Next"), "token", "one");
+        assert!(more["input"].as_array().unwrap().starts_with(history));
+        assert!(!more.to_string().contains("Find our risk"));
+        session.plan_usage(crate::pricing::LONG_CONTEXT_INPUT);
+        assert_eq!(
+            send(&session, snapshot(3, "Current"), "token", "one"),
+            send(&Session::default(), snapshot(3, "Current"), "token", "one")
+        );
     }
 
     #[test]
@@ -225,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_or_oversized_plan_history_restarts_with_current_input() {
+    fn stale_plan_history_restarts_with_current_input() {
         for reason in [
             "invalidate",
             "correction",
@@ -234,7 +283,6 @@ mod tests {
             "account",
             "path",
             "instructions",
-            "size",
             "cursor",
         ] {
             let session = Session::default();
@@ -247,7 +295,6 @@ mod tests {
                 "note" => data["[My note]"] = json!("private"),
                 "model" => body["model"] = json!("another"),
                 "instructions" => body["instructions"] = json!("new"),
-                "size" => data["guidance"]["current"] = json!("x".repeat(MAX_UPDATE_BYTES)),
                 "cursor" => data["first_new"] = json!(0),
                 _ => {}
             }
