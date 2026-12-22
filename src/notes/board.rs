@@ -59,7 +59,7 @@ pub(super) fn messages(mut data: Value) -> Vec<Value> {
     messages
 }
 
-// A plan request has no socket parent. Replay the exact prior messages,
+// An HTTP fallback has no socket parent. Replay the exact prior messages,
 // then append only the changes. Keep the current snapshot for recovery.
 pub(super) struct History {
     credential: [u8; 32],

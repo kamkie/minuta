@@ -1032,6 +1032,14 @@ fn plan_limit(value: &Value) -> bool {
     value["error"]["code"] == LIMIT || value["code"] == LIMIT
 }
 
+async fn check_plan(account: &Account<'_>, key: &str, result: &Value) -> Result<(), Failure> {
+    if plan_limit(result) {
+        crate::chatgpt::pause(account.root, account.profile, key).await?;
+        return Err(crate::chatgpt::limit().into());
+    }
+    Ok(())
+}
+
 fn plan_body(body: &mut Value) {
     body["stream"] = json!(true);
     if body["input"].is_string() {
@@ -1079,23 +1087,29 @@ pub async fn ask(
         .into());
     }
     let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-    let mut expanded = false;
-    if plan {
-        if let Some((session, dir, _)) = &extra.live {
-            expanded = session.plan_request(mode, key, dir, &mut body);
-        }
-    } else if let Some((session, dir, turns)) = &extra.live
+    if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
-        && let Some(result) = session
-            .send(key, dir, lane, &body, turns, &on_delta)
-            .await?
     {
-        return Ok(Reply {
-            plan,
-            charge: crate::pricing::price(model, &result),
-            text: response_text(service, &result, mode),
-        });
+        let auth = socket::Auth { key, plan };
+        if let Some(result) = session
+            .send(auth, dir, lane, &body, turns, &on_delta)
+            .await?
+        {
+            if plan {
+                check_plan(account, key, &result).await?;
+            }
+            return Ok(Reply {
+                plan,
+                charge: crate::pricing::price(model, &result),
+                text: response_text(service, &result, mode),
+            });
+        }
     }
+    let expanded = plan
+        && extra
+            .live
+            .as_ref()
+            .is_some_and(|(session, dir, _)| session.plan_request(mode, key, dir, &mut body));
     // Standalone requests and socket fallbacks carry a self-contained board.
     if service == "openai" && mode == "memory" && body["input"].is_string() {
         let data = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
@@ -1199,10 +1213,7 @@ pub async fn ask(
         let error = response.text().await.unwrap_or_default();
         if plan {
             let code = serde_json::from_str::<Value>(&error).unwrap_or_default();
-            if plan_limit(&code) {
-                crate::chatgpt::pause(account.root, account.profile, key).await?;
-                return Err(crate::chatgpt::limit().into());
-            }
+            check_plan(account, key, &code).await?;
             if matches!(status, 401 | 403) {
                 return Err(crate::i18n::tr(
                     "Check ChatGPT sign-in and plan permissions in Accounts.",
@@ -1278,9 +1289,8 @@ pub async fn ask(
             }
         })?
     };
-    if plan && plan_limit(&result) {
-        crate::chatgpt::pause(account.root, account.profile, key).await?;
-        return Err(crate::chatgpt::limit().into());
+    if plan {
+        check_plan(account, key, &result).await?;
     }
     let charge = crate::pricing::price(model, &result);
     if plan
