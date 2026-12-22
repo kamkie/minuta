@@ -1449,7 +1449,7 @@ impl Desktop {
             "priority":priority,"interim":interim,
             "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
-            "review_follow_ups":reviewing,"local_speaking":local_speaking,
+            "review_follow_ups":reviewing,"local_speaking":local_speaking,"local_turn":local_turn,
             "opportunities": opportunities::pending(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
@@ -3091,7 +3091,9 @@ mod tests {
                     cx,
                 );
                 v.session.urgent = false;
-                assert!(v.guidance(String::new(), false, cx).is_some());
+                let local = v.guidance(String::new(), false, cx).unwrap();
+                assert_eq!(local["local_turn"], true);
+                assert_eq!(local["local_speaking"], false);
                 v.session.hint_run = None;
                 v.click(super::A::Bring(0), w, cx);
                 let run = v.session.hint_run.as_ref().unwrap();
@@ -3154,6 +3156,7 @@ mod tests {
                 for i in 1..=2 {
                     v.meter = json!({"ms":rows[i].span.unwrap().end + 1000});
                     v.update_captions(lines[1..=i].join("\n"), rows[1..=i].to_vec(), cx);
+                    v.meter["ms"] = json!(v.ms() + v.prefs.pace(900));
                     v.automate(std::time::Duration::ZERO, w, cx);
                     assert_eq!(v.session.commentary_sent, Some(rows[i].turn_id));
                     assert!(v.session.hint_run.take().unwrap().commentary);
@@ -4089,7 +4092,7 @@ mod tests {
                 assert_eq!(rows[1]["candidates"][1]["proposal"]["text"],"Testing is done.");
                 assert_eq!(rows[3]["outcome"],"filtered");
                 assert_eq!(rows[3]["candidates"][0]["proposal"]["text"],"What about testing?");
-                assert_eq!(rows[3]["candidates"][0]["reason"],"reply_suppressed");
+                assert_eq!(rows[3]["candidates"][0]["reason"],"echo");
             });
         });
     }
