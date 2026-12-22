@@ -123,6 +123,7 @@ pub(super) fn addressed_hints(
         .collect()
 }
 pub(super) struct MemoryContext<'a> {
+    pub live: Option<&'a Desktop>,
     pub active: &'a [(usize, String, String)],
     pub before: &'a [store::Topic],
     pub notes: Option<&'a str>,
@@ -151,6 +152,11 @@ pub(super) fn merge_memory(
         "Nieprawidłowa analiza rozmowy.",
     );
     let data = analysis_body(raw).ok_or(bad)?;
+    let addressed = addressed_hints(&data, context.active, rows, new.clone());
+    // Resolve the original cue on the staged board before merging its successor.
+    if let Some(live) = context.live {
+        live.resolve_before_drafting(topics, &addressed);
+    }
     conversation::merge(
         topics,
         context.before,
@@ -161,7 +167,6 @@ pub(super) fn merge_memory(
     )
     .ok_or(bad)?;
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
-    let addressed = addressed_hints(&data, context.active, rows, new.clone());
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
         Some(_) => (
@@ -772,6 +777,7 @@ impl Desktop {
             });
             let interim = self.interim_due(preview);
             let due = self.session.qa_due.is_some()
+                || self.follow_up_ready()
                 || if mixed {
                     fresh_comment || self.session.hint_requested
                 } else {
@@ -1438,7 +1444,9 @@ impl Desktop {
         if coach {
             self.session.commentary_sent = commentary.map(|r| r.turn_id);
         }
+        let reviewing = !requested && !direct && !coach && self.follow_up_ready();
         self.session.hint_run = Some(hints::HintRun {
+            reviewing,
             commentary: coach,
             direct,
             explore,
@@ -1488,7 +1496,8 @@ impl Desktop {
             "priority":priority,"interim":interim,
             "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
-            "opportunities": opportunities::pending(&self.topics).take(12).map(|(_,r)|json!({"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"]})).collect::<Vec<_>>(),
+            "review_follow_ups":reviewing,
+            "opportunities": opportunities::pending(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
             "resolved":self.topics.memory["resolved_hints"],
@@ -2078,52 +2087,59 @@ impl Desktop {
         true
     }
 
-    // A draft is only useful at the end of the answer it belongs to. Validate
-    // against the merged board and the current caption before normal ranking.
-    fn paused_follow_up(
-        &self,
-        topics: &store::MeetingTopics,
-        run: &hints::HintRun,
-        sent: &Sent,
-    ) -> Option<Value> {
-        if run.requested
-            || run.direct
-            || run.explore
-            || run.commentary
-            || !self.prefs.analysis
-            || !self.prefs.automatic
-            || !self.prefs.listen
-            || self.paused
-            || self.meter["interrupted"] == true
-            || self.meter["preview"]
+    // One wake-up for the whole queue. New turns join the next board batch.
+    // The model sees the merged drafts and decides what still needs asking.
+    fn follow_up_ready(&self) -> bool {
+        self.session.review_follow_ups
+            && self.prefs.analysis
+            && self.prefs.automatic
+            && self.prefs.listen
+            && self.recording
+            && !self.paused
+            && !self.session.finishing
+            && !self.session.interrupted
+            && self.meter["interrupted"] != true
+            && !self.quiet()
+            && self.meter["preview"]
                 .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-            || self.transcript != sent.snapshot
-            || self.hints.iter().any(|h| !h.hidden)
-            || !self.session.held_hints.is_empty()
-            || topics.memory["phase"] != "discussion"
-        {
-            return None;
-        }
-        let last = self.turns.last()?.turn_id;
-        let line = self.lines.last()?;
-        if live::muted_line(line) || live::local(actions::split_line(line).1) {
-            return None;
-        }
-        opportunities::pending(topics).find_map(|(_, row)| {
-            let question = opportunities::linked_question(topics, row)?;
-            (opportunities::stage(row) == Some(Stage::Pending)
-                && row["source"]["turn_id"] == last
-                && matches!(row["kind"].as_str(), Some("ask" | "clarify" | "challenge"))
-                && question.state == store::AnswerState::Partial
-                && !question.gaps.is_empty()
-                && question.answer.as_ref()?["turn_id"] == last
-                && question
-                    .sources
+                .is_none_or(|s| s.trim().is_empty())
+            && self.ms().saturating_sub(self.session.latest_change_ms) >= self.prefs.pace(900)
+            && !self.hints.iter().any(|h| !h.hidden)
+            && self.session.held_hints.is_empty()
+            && self.lines.last().is_some_and(|line| {
+                !live::muted_line(line) && !live::local(actions::split_line(line).1)
+            })
+            && opportunities::pending(&self.topics)
+                .take(12)
+                .any(|(_, row)| opportunities::follow_up(row))
+    }
+
+    fn resolve_before_drafting(&self, topics: &mut store::MeetingTopics, addressed: &[Addressed]) {
+        for answer in addressed {
+            if answer.valid(&self.turns)
+                && let Some(h) = self
+                    .hints
                     .iter()
-                    .any(|source| source["speaker"] == "Ja"))
-            .then(|| row.clone())
-        })
+                    .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
+                && h.record.is_none_or(|i| {
+                    opportunities::history(topics).get(i).is_some_and(|r| {
+                        r["text"] == h.text
+                            && matches!(
+                                opportunities::stage(r),
+                                Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
+                            )
+                    })
+                })
+            {
+                hints::remember_resolution(
+                    topics,
+                    h,
+                    answer.turn_id,
+                    &answer.quote,
+                    answer.attempted,
+                );
+            }
+        }
     }
 
     fn complete_memory(
@@ -2138,8 +2154,8 @@ impl Desktop {
         let BoardUpdate {
             addressed,
             corrections,
-            mut hints,
-            mut hint_skip,
+            hints,
+            hint_skip,
         } = match merge_memory(
             &mut topics,
             &sent.snapshot,
@@ -2147,6 +2163,7 @@ impl Desktop {
             &text,
             sent.first..sent.cursor.len(),
             MemoryContext {
+                live: Some(self),
                 active: &sent.active,
                 before: &sent.before,
                 notes: self
@@ -2173,30 +2190,6 @@ impl Desktop {
         };
         self.session.analysis_misses = 0;
         self.session.retry_analysis_at = None;
-        for answer in &addressed {
-            if answer.valid(&self.turns)
-                && let Some(h) = self
-                    .hints
-                    .iter()
-                    .find(|h| h.hint_id == answer.hint_id && h.text == answer.text && !h.pinned)
-                && h.record.is_none_or(|i| {
-                    opportunities::history(&topics).get(i).is_some_and(|r| {
-                        matches!(
-                            opportunities::stage(r),
-                            Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
-                        )
-                    })
-                })
-            {
-                hints::remember_resolution(
-                    &mut topics,
-                    h,
-                    answer.turn_id,
-                    &answer.quote,
-                    answer.attempted,
-                );
-            }
-        }
         let rechecking = self.session.recheck_request == Some(sent.tag.request_id);
         if !rechecking {
             topics.memory["cursor"] = json!(&sent.cursor);
@@ -2213,14 +2206,8 @@ impl Desktop {
         let mut live = self.hints.clone();
         let mut held = None;
         let mut outcome = None;
+        let reviewed = run.as_ref().is_some_and(|r| r.reviewing);
         if let Some(mut run) = run {
-            if hints.is_empty()
-                && hint_skip == Some("mid_answer")
-                && let Some(draft) = self.paused_follow_up(&topics, &run, &sent)
-            {
-                hints.push(draft);
-                hint_skip = None;
-            }
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
             if self.session.finishing || !self.recording || self.session.stopping {
@@ -2243,6 +2230,20 @@ impl Desktop {
                 outcome = Some((run, result));
             }
         }
+        let mut changed_drafts = Vec::new();
+        let mut pending = false;
+        for (i, row) in opportunities::pending(&topics).take(12) {
+            if opportunities::follow_up(row) {
+                pending = true;
+                if opportunities::history(&self.topics).get(i) != Some(row) {
+                    changed_drafts.push(i);
+                }
+            }
+        }
+        let queued = pending
+            && (!changed_drafts.is_empty()
+                || self.session.review_follow_ups
+                    && (!reviewed || sent.rows.len() < self.turns.len()));
         let previous = std::mem::replace(&mut self.hints, live);
         if let Err(e) = self.commit_topics(topics, cx) {
             self.hints = previous;
@@ -2260,6 +2261,13 @@ impl Desktop {
             self.message = e;
             return;
         }
+        if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
+            self.meeting_event(
+                json!({"kind":"follow_up_queue","request_id":sent.tag.request_id,
+                "changed_history":changed_drafts,"reviewed":reviewed,"queued":queued}),
+            );
+        }
+        self.session.review_follow_ups = queued;
         let changes = self
             .topics
             .topics
@@ -2424,86 +2432,144 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn answered_detail_and_queued_follow_up_can_share_one_response(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.prefs.automatic = true;
+                v.prefs.listen = true;
+                v.captions("[00:01] Ja · What failed and why?\n[00:04] Ada · Timed out.".into(), cx);
+                v.topics.topics = vec![serde_json::from_value(json!({
+                    "id":"network","title":"Network","status":"open","questions":[{
+                        "intent":"failure","text":"What failed and why?","state":"open",
+                        "sources":[{"turn_id":1,"index":0,"speaker":"Ja","quote":"What failed and why?"}]
+                    }]
+                })).unwrap()];
+                let mut old = super::hint_from(&json!({
+                    "topic":"network","kind":"clarify","intent":"failure","text":"What failed?"
+                })).unwrap();
+                super::hints::remember(&mut v.topics, &mut old, 2000);
+                let sent = super::Sent {
+                    mode: "memory", tag: Default::default(), rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(), goal: String::new(),
+                    before: v.topics.topics.clone(),
+                    active: vec![(old.hint_id,old.text.clone(),old.intent.clone())],
+                    first: 1, cursor: super::batch(&v.transcript,&v.turns,&json!({})).2, more:false,
+                };
+                v.hints.push(old);
+                let response = json!({
+                    "phase":"discussion","hints":[],"hint_skip":"mid_answer",
+                    "addressed":[{"index":0,"intent":"failure","turn_id":2,"quote":"Timed out.",
+                        "reason":"The symptom is known.","resolution":"answered"}],
+                    "changes":[{"id":"network","intent":"failure","turn_id":2,"quote":"Timed out.",
+                        "state":"partial","known":"Timeout","gaps":["Cause"],
+                        "opportunity":{"intent":"failure","kind":"clarify","text":"Why did it time out?"}}]
+                });
+                v.complete_memory(sent,response.to_string(),Some(Default::default()),cx);
+                let history=super::opportunities::history(&v.topics);
+                assert_eq!(history[0]["state"],"addressed");
+                assert_eq!(history[1]["state"],"pending");
+                assert_eq!(history[1]["text"],"Why did it time out?");
+                let ready_at = v.session.latest_change_ms + v.prefs.pace(900);
+                v.meter = json!({"ms":ready_at - 1,"preview":""});
+                assert!(!v.follow_up_ready());
+                v.meter["ms"] = json!(ready_at);
+                assert!(v.follow_up_ready());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn coaching_rechecks_recent_partial_answers_as_the_speaker_pauses(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
         f.run(cx, |entity, _, cx| {
             entity.update(cx, |v, cx| {
-                v.captions(
-                    "[00:01] Ja · Who owns this and when?\n[00:05] Ada · I do.".into(),
-                    cx,
-                );
+                v.recording = true;
+                v.begin_session();
+                v.prefs.listen = true;
+                v.prefs.automatic = true;
+                v.prefs.analysis = true;
+                let send = |v: &mut super::Desktop| {
+                    let (_, first, cursor, more) = super::batch(&v.transcript, &v.turns, &v.topics.memory);
+                    super::Sent {
+                        mode: "memory", tag: Default::default(), rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(), goal: String::new(),
+                        before: v.topics.topics.clone(), active: v.include_waiting(), first, cursor, more,
+                    }
+                };
+                v.captions("[00:01] Ja · Who owns this and when?\n[00:05] Ada · I do.".into(), cx);
+                let first = send(v);
                 v.meter = json!({"preview":"Ada · I can ship"});
                 v.session.hint_run = Some(Default::default());
-                let topic = json!({
-                    "id":"release","title":"Rollout","status":"open","questions":[
-                        {"intent":"when","text":"Who and when?","sources":[{"turn_id":1,"speaker":"Ja"}],
-                         "answer":{"turn_id":2},"state":"partial","gaps":["Date"]},
-                        {"intent":"old","text":"Where?","sources":[{"turn_id":77}],
-                         "state":"partial","gaps":["Room"]}
-                    ]
-                });
-                let mut sent = super::Sent {
-                    mode: "memory",
-                    tag: Default::default(),
-                    rows: v.turns.clone(),
-                    snapshot: v.transcript.clone(),
-                    goal: String::new(),
-                    active: vec![],
-                    first: 0,
-                    cursor: vec![],
-                    more: false,
-                    before: vec![serde_json::from_value(topic).unwrap()],
-                };
-                let data = v.coaching(&sent);
-                assert_eq!(data["remote_caption"], true);
-                let mut board = store::MeetingTopics {
-                    topics:sent.before.clone(),
-                    memory:json!({"phase":"discussion","history":[{
-                        "state":"pending","kind":"clarify","intent":"when","id":"release",
-                        "text":"What is the ship date?", "source":{"turn_id":2}
-                    }]}),
-                    ..Default::default()
-                };
-                let mut run = super::hints::HintRun::default();
-                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                assert_eq!(
-                    data["recent_gaps"],
-                    json!([{"topic":"release","intent":"when","gaps":["Date"]}])
-                );
-                v.meter["preview"] = json!("");
-                assert_eq!(v.coaching(&sent)["remote_caption"], false);
-                assert!(v.paused_follow_up(&board,&run,&sent).is_some());
-                v.meter["interrupted"]=json!(true);
-                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                v.meter["interrupted"]=json!(false);
-                v.captions(
-                    format!("{}\n[00:07] Ada · I can ship next week.",v.transcript),
-                    cx,
-                );
-                sent.snapshot.clone_from(&v.transcript);
-                sent.rows.clone_from(&v.turns);
-                board.topics[0].questions[0].answer=Some(json!({"turn_id":3}));
-                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                let revision = json!({"kind":"clarify","intent":"when","text":"Which day next week?"});
-                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":3}));
-                assert_eq!(super::opportunities::history(&board).len(),1);
-                assert!(board.memory["history"][0]["at"].is_null());
-                let draft=v.paused_follow_up(&board,&run,&sent).unwrap();
-                let mut live=vec![];
-                assert_eq!(run.publish_items(&[draft],&mut board,&mut live,8000),"shown");
-                assert_eq!(live[0].text,"Which day next week?");
-                assert_eq!(board.memory["history"][0]["at"],8000);
-                assert!(board.memory["history"][0]["previous"].is_null());
-                super::opportunities::propose(&mut board,"release",&revision,&json!({"turn_id":4}));
-                assert_eq!(board.memory["history"][0]["source"]["turn_id"],3);
-                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                board.memory["history"][0]["state"]=json!("pending");
-                board.topics[0].questions[0].state=store::AnswerState::Answered;
-                assert!(v.paused_follow_up(&board,&run,&sent).is_none());
-                sent.before[0].questions[0].state = store::AnswerState::Answered;
-                assert_eq!(v.coaching(&sent)["recent_gaps"], json!([]));
+                assert_eq!(v.coaching(&first)["remote_caption"], true);
+                let partial = |turn, quote: &str, text: &str| json!({
+                    "phase":"discussion", "hints":[], "hint_skip":"mid_answer",
+                    "changes":[{"title":"Rollout","kind":"question","question_text":"Who and when?",
+                        "question_turn_ids":[1],"intent":"rollout","state":"partial","known":"Ada owns it.",
+                        "gaps":["Date"], "turn_id":turn,"quote":quote,
+                        "opportunity":{"intent":"ship-date","kind":"clarify","text":text}}]
+                }).to_string();
+
+                // The next turn arrived while the first analysis was still in flight.
+                v.captions(format!("{}\n[00:07] Ada · I can ship next week.",v.transcript),cx);
+                let run = v.session.hint_run.take();
+                v.complete_memory(first, partial(2,"I do.","What is the ship date?"),run,cx);
+                assert!(v.session.review_follow_ups);
+                assert!(!v.follow_up_ready());
+                let second = send(v);
+                assert_eq!(second.active[0].1, "What is the ship date?");
+                assert_eq!(second.first, 2);
+                // A board-only refresh can refine the queued question.
+                v.complete_memory(second,partial(3,"next week","Which day next week?"),None,cx);
+                assert_eq!(super::opportunities::history(&v.topics).len(),1);
+                v.meter = json!({"ms":12000,"preview":"","interrupted":true});
+                assert!(!v.follow_up_ready());
+                v.meter["interrupted"] = json!(false);
+                assert!(v.follow_up_ready());
+                let guidance = v.guidance(String::new(),false,cx).unwrap();
+                assert_eq!(guidance["review_follow_ups"],true);
+                assert_eq!(guidance["opportunities"][0]["question_intent"],"rollout");
+                let pause = send(v);
+                assert_eq!(pause.active[0].1,"Which day next week?");
+                assert_eq!(v.coaching(&pause)["recent_gaps"][0]["gaps"],json!(["Date"]));
+                assert_eq!(v.coaching(&pause)["remote_caption"],false);
+                let run = v.session.hint_run.take();
+                v.complete_memory(pause, json!({"phase":"discussion","changes":[],"hints":[],
+                    "hint_skip":"quiet"}).to_string(),run,cx);
+                assert!(!v.follow_up_ready());
+                assert!(v.hints.iter().all(|h|h.hidden));
+                assert_eq!(super::opportunities::pending(&v.topics).count(),1);
+
+                let next=send(v);
+                v.complete_memory(next,json!({"phase":"discussion","changes":[],
+                    "hints":[{"topic":"item-1","intent":"ship-date","kind":"clarify","text":"Which day can you ship?"}]
+                }).to_string(),Some(Default::default()),cx);
+                assert_eq!(v.hints.len(),1);
+                assert!(!v.hints[0].hidden);
+                assert_eq!(v.hints[0].text,"Which day can you ship?");
+                let history=super::opportunities::history(&v.topics);
+                assert_eq!(history.len(),1);
+                assert_eq!(history[0]["at"],12000);
+                assert!(history[0]["previous"].is_null());
+                assert_eq!(history[0]["source"]["turn_id"],3);
+                v.topics.memory["history"][0]["state"]=json!("unaddressed");
+                v.hints[0].hidden=true;
+                let revision=send(v);
+                v.complete_memory(revision,json!({"phase":"discussion","changes":[],
+                    "hints":[{"topic":"item-1","intent":"ship-date","kind":"revisit","text":"Can we confirm the day before we finish?"}]
+                }).to_string(),Some(Default::default()),cx);
+                assert_eq!(v.topics.memory["history"][1]["question_intent"],"rollout");
+                v.topics.memory["history"][1]["state"]=json!("unaddressed");
+                assert_eq!(super::opportunities::pending(&v.topics).count(),1);
+                v.topics.topics[0].questions[0].state=store::AnswerState::Answered;
+                assert_eq!(super::opportunities::pending(&v.topics).count(),0);
             })
         });
     }
@@ -2590,6 +2656,7 @@ mod tests {
                 &raw,
                 i..i + 1,
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &extra.topics,
                     notes: Some(""),
@@ -2712,6 +2779,7 @@ mod tests {
                 &raw,
                 range.clone(),
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &extra.topics,
                     notes: Some(""),
@@ -2768,7 +2836,7 @@ mod tests {
             let reply=ask(&account,"gpt-6.1-terra","memory",super::prompt("summary_prompt"),"",&text,"",&extra,|_|{}).await.unwrap();
             let raw=reply.text.unwrap();
             println!("batch {i}: {raw}");
-            let update=merge_memory(&mut state,&text,&rows,&raw,i..i+1,super::MemoryContext{active:&[],before:&extra.topics,notes:Some("")}).unwrap();
+            let update=merge_memory(&mut state,&text,&rows,&raw,i..i+1,super::MemoryContext{live:None,active:&[],before:&extra.topics,notes:Some("")}).unwrap();
             let mut run=super::hints::HintRun{invited:true,..Default::default()};
             run.publish_items(&update.hints,&mut state,&mut live,i as u64*18000);
         }
@@ -2924,6 +2992,7 @@ mod tests {
                 &raw,
                 first..rows.len(),
                 super::MemoryContext {
+                    live: None,
                     active: &hints,
                     before: &[],
                     notes: Some(""),
@@ -3222,6 +3291,7 @@ mod tests {
             &data.to_string(),
             0..4,
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),
@@ -3338,6 +3408,7 @@ mod tests {
             &reply.text.unwrap(),
             0..rows.len(),
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),
@@ -3527,7 +3598,7 @@ mod tests {
                 let cursor=super::batch(original,&v.turns,&json!({})).2;
                 let data=json!({"phase":"discussion","changes":[{"title":"Site","intent":"Which site","turn":0,"quote":"Balmatros Towers","state":"open","gaps":["When?"]}],
                 "corrections":[{"turn_id":1,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Project name","confidence":0.99,"vocabulary":true}]});
-                let super::BoardUpdate{corrections:updates,..}=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,super::MemoryContext{active:&[],before:&[],notes:Some("")}).unwrap();
+                let super::BoardUpdate{corrections:updates,..}=merge_memory(&mut v.topics,original,&v.turns,&data.to_string(),0..1,super::MemoryContext{live:None,active:&[],before:&[],notes:Some("")}).unwrap();
                 v.topics.memory["cursor"]=json!(cursor);
                 v.apply_corrections(updates.clone(),cx).unwrap();
                 assert!(v.transcript.ends_with("Albatross Towers"));
@@ -4098,6 +4169,7 @@ mod tests {
             &raw.to_string(),
             1..2,
             super::MemoryContext {
+                live: None,
                 active: &active,
                 before: &[],
                 notes: Some(""),
@@ -4120,6 +4192,7 @@ mod tests {
                 "} bad {",
                 0..2,
                 super::MemoryContext {
+                    live: None,
                     active: &[],
                     before: &[],
                     notes: Some("")
@@ -4136,6 +4209,7 @@ mod tests {
             &raw,
             0..2,
             super::MemoryContext {
+                live: None,
                 active: &[],
                 before: &[],
                 notes: Some(""),

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct HintRun {
+    pub reviewing: bool,
     pub qa: Option<(usize, String)>,
     pub timing: crate::diagnostics::HintTiming,
     pub prior: Vec<(usize, Hint)>,
@@ -105,6 +106,20 @@ pub(super) fn remember_resolution(
     items.drain(..items.len().saturating_sub(12));
 }
 
+// A participant can answer one part while the model identifies a different gap
+// on the same question. The shared intent alone cannot settle that gap.
+pub(super) fn open_follow_up(state: &MeetingTopics, h: &Hint) -> bool {
+    h.experiment.is_empty()
+        && !h.intent.is_empty()
+        && matches!(h.kind.as_str(), "ask" | "clarify" | "challenge")
+        && state.topics.iter().any(|t| {
+            t.fields.get("id").is_some_and(|id| *id == h.topic)
+                && t.questions
+                    .iter()
+                    .any(|q| q.intent == h.intent && q.pending() && !q.gaps.is_empty())
+        })
+}
+
 fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
     state.memory["resolved_hints"]
         .as_array()
@@ -121,6 +136,7 @@ fn resolved(state: &MeetingTopics, h: &Hint) -> bool {
                     && item["topic"] == h.topic
                     && item["intent"] == h.intent
                     && super::opportunities::same_subject(h, &item["subject"])
+                    && !open_follow_up(state, h)
         })
 }
 
@@ -405,6 +421,7 @@ impl HintRun {
                     !super::opportunities::waiting(p)
                         && p["id"] == h.topic
                         && super::opportunities::same_subject(&h, &p["subject"])
+                        && !(p["state"] == "addressed" && open_follow_up(state, &h))
                         && p["intent"]
                             .as_str()
                             .is_some_and(|s| hint_key(s) == hint_key(&h.intent))
@@ -576,7 +593,11 @@ impl HintRun {
             } else {
                 remember(state, &mut h, ms);
                 decision.history = h.record;
-                live.push(h);
+                if let Some(draft) = live.iter_mut().find(|p| p.hidden && p.record == h.record) {
+                    *draft = h;
+                } else {
+                    live.push(h);
+                }
             }
         }
         outcome
@@ -719,6 +740,42 @@ mod tests {
 {"kind":"clarify","text":"Would you like to note this?"}"#;
         run.publish(raw, &mut state, &mut live, 12);
         assert_eq!(live.len(), 2);
+    }
+
+    #[test]
+    fn answered_detail_leaves_room_for_the_next_gap_in_the_same_question() {
+        let mut board = MeetingTopics {
+            topics: vec![
+                serde_json::from_value(json!({
+                    "id":"network","title":"Network","status":"open","questions":[{
+                        "intent":"failure","text":"What broke and why?","sources":[],
+                        "state":"partial","known":"Timeout","gaps":["Cause"]
+                    }]
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let first =
+            json!({"kind":"clarify","topic":"network","intent":"failure","text":"What failed?"});
+        let next = json!({"text":"Why did it time out?","kind":"clarify","topic":"network","intent":"failure"});
+        let mut old = hint_from(&first).unwrap();
+        remember(&mut board, &mut old, 1000);
+        remember_resolution(&mut board, &old, 4, "Timeout", false);
+        let mut live = vec![];
+        let mut run = HintRun::default();
+        assert_eq!(
+            run.publish_items(&[first], &mut board, &mut live, 2000),
+            "filtered"
+        );
+        assert_eq!(run.timing.decisions[0].reason, "already_resolved");
+        assert_eq!(
+            run.publish_items(&[next], &mut board, &mut live, 3000),
+            "shown"
+        );
+        assert_eq!(live[0].text, "Why did it time out?");
+        board.topics[0].questions[0].gaps.clear();
+        assert!(resolved(&board, &live[0]));
     }
 
     #[test]
