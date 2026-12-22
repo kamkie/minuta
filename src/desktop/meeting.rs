@@ -785,7 +785,10 @@ impl Desktop {
                                 if v.generation == generation {
                                     if *open && v.turns.get(i).is_some_and(|r| r.turn_id == id) {
                                         v.click(A::Edit(i), w, cx);
-                                    } else if !*open && v.session.turn_menu == Some(id) {
+                                    } else if !*open
+                                        && v.session.turn_menu == Some(id)
+                                        && v.editing == Some(i)
+                                    {
                                         v.close_turn_menu();
                                         cx.notify();
                                     }

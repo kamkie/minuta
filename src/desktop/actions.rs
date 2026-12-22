@@ -571,11 +571,35 @@ impl Desktop {
                 }
             }
         }
-        if let Some(id) = self.session.turn_menu
-            && let Some((index, line)) = &self.speaker_target
-            && (lines.get(*index) != Some(line) || rows.get(*index).is_none_or(|r| r.turn_id != id))
-        {
-            self.close_turn_menu();
+        if let Some(id) = self.session.turn_menu {
+            // The other audio channel may insert an earlier turn while a paid
+            // retry is in flight. Track the selected utterance across that move.
+            let target = rows.iter().position(|row| row.turn_id == id);
+            if let Some(i) = target
+                && let Some(line) = lines.get(i)
+                && let Some((old, previous)) = &self.speaker_target
+                && self.turns.get(*old).is_some_and(|row| {
+                    row.raw_text == rows[i].raw_text && row.manual_edit == rows[i].manual_edit
+                })
+                && split_line(previous).2 == split_line(line).2
+                && self
+                    .session
+                    .reinterpret
+                    .as_ref()
+                    .is_none_or(|retry| retry.row == rows[i])
+            {
+                self.speaker_target = Some((i, line.clone()));
+                self.editing = Some(i);
+            } else {
+                if self.session.reinterpret.is_some() {
+                    self.message = tr(
+                        "Audio review closed because the turn changed.",
+                        "Zamknięto odsłuch, bo wypowiedź się zmieniła.",
+                    )
+                    .into();
+                }
+                self.close_turn_menu();
+            }
         }
         let groups = meeting::overlaps(&rows);
         if let Some(changed) = self
