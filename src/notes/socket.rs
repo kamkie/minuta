@@ -285,6 +285,7 @@ pub(super) fn compact(lane: &str, data: &mut Value, prev: &Value) {
         }
     }
     if lane == "board" {
+        super::board::topic_updates(data, prev);
         for key in [
             "context",
             "highlights",
@@ -393,7 +394,10 @@ impl Request {
                 } else {
                     &self.task
                 };
-                format!("{instructions}\nOmitted board and hint history fields are unchanged.")
+                format!(
+                    "{instructions}\n{}\nOmitted board and hint history fields are unchanged.",
+                    super::board::UPDATES
+                )
             }
             // The developer protocol persists across all continuations of a board seed.
             None if self.lane == "board" && self.snapshot["guidance"]["live_hints"].is_null() => {
@@ -1011,7 +1015,10 @@ mod tests {
         let update = read_frame(&mut ws, "board", Some("id-board")).await;
         assert_eq!(
             update["input"][0]["content"][0]["text"],
-            format!("Omit highlights\n{omission}")
+            format!(
+                "Omit highlights\n{}\n{omission}",
+                super::super::board::UPDATES
+            )
         );
         done(&mut ws, "board", &mut changed).await;
     }

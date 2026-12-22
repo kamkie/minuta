@@ -8,9 +8,47 @@ use std::path::{Path, PathBuf};
 // grows by another large board's worth of superseded state.
 const MAX_UPDATE_BYTES: usize = 32 * 1024;
 
+// Topic records can contain long question and evidence histories. Keep
+// changes to a known topic separate from the complete records for new IDs.
+pub(super) const UPDATES: &str = "Each topic_updates entry applies to the topic with that id. Its set fields replace earlier values, including whole arrays. Its remove list names deleted fields. removed_topic_ids deletes entire topics.";
+
+pub(super) fn topic_updates(data: &mut Value, previous: &Value) {
+    let Some(topics) = data.get_mut("topics").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut updates = Vec::new();
+    topics.retain(|topic| {
+        let Some(id) = topic["id"].as_str().filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Some(old) = previous["topics"]
+            .as_array()
+            .and_then(|items| items.iter().find(|t| t["id"] == id))
+        else {
+            return true;
+        };
+        let mut set = topic.as_object().unwrap().clone();
+        set.retain(|k, v| old.get(k) != Some(v));
+        let remove = old
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| topic.get(k).is_none())
+            .collect::<Vec<_>>();
+        updates.push(json!({"id":id, "set":set, "remove":remove}));
+        false
+    });
+    if topics.is_empty() {
+        data.as_object_mut().unwrap().remove("topics");
+    }
+    if !updates.is_empty() {
+        data["topic_updates"] = Value::Array(updates);
+    }
+}
+
 pub(super) fn messages(mut data: Value) -> Vec<Value> {
     let mut messages = Vec::new();
-    for key in ["topics", "transcript"] {
+    for key in ["topics", "topic_updates", "transcript"] {
         if let Some(items) = data.get_mut(key).and_then(Value::as_array_mut)
             && !items.is_empty()
         {
@@ -75,7 +113,7 @@ pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option
         .remove("instructions")
         .unwrap();
     let instructions = format!(
-        "{}\nEach update ends with first_new and current guidance. Combine transcript messages by turn_id and topic messages by id. Later versions replace earlier ones. Omitted board and hint history fields are unchanged.",
+        "{}\nEach update ends with first_new and current guidance. Combine transcript messages by turn_id and topic messages by id. Later versions replace earlier ones. {UPDATES} Omitted board and hint history fields are unchanged.",
         task.as_str().unwrap()
     );
     let developer = json!({"role":"developer","content":instructions});
@@ -153,9 +191,37 @@ mod tests {
             .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(updates.len(), 3);
-        assert_eq!(updates[0]["topics"], data["topics"]);
+        assert_eq!(
+            updates[0]["topic_updates"],
+            json!([{"id":"b","set":{"title":"New"},"remove":[]} ])
+        );
         assert_eq!(updates[1]["transcript"], json!([data["transcript"][1]]));
         assert_eq!(updates[2]["removed_topic_ids"], json!(["a"]));
+    }
+
+    #[test]
+    fn topic_updates_distinguish_deletion_from_null_and_replace_arrays() {
+        let old = json!({"topics":[{"id":"a","title":"Keep","owner":"A","when":"Friday",
+            "related":[{"id":1},{"id":2}]},{"id":"b","title":"Obsolete"}]});
+        let mut current = json!({"topics":[{"id":"a","title":"Keep","owner":null,"related":[{"id":2}]},
+            {"id":"c","title":"New"},{"title":"Unassigned"}]});
+        topic_updates(&mut current, &old);
+        assert_eq!(
+            current["topics"],
+            json!([{"id":"c","title":"New"},{"title":"Unassigned"}])
+        );
+        assert_eq!(
+            current["topic_updates"],
+            json!([{"id":"a","set":{"owner":null,"related":[{"id":2}]},"remove":["when"]}])
+        );
+        let user_messages = messages(current);
+        assert_eq!(user_messages.len(), 4);
+        assert!(user_messages.iter().all(|m| m["role"] == "user"));
+        assert!(
+            !serde_json::to_string(&user_messages)
+                .unwrap()
+                .contains("Keep")
+        );
     }
 
     #[test]
