@@ -86,7 +86,17 @@ fn records(events: &mut Vec<String>, tag: char, old: &Value, new: &Value) {
 fn hint(state: &mut State, prev: &State, events: &mut Vec<String>, row: &Value) -> usize {
     let text = row["text"].as_str().unwrap_or_default();
     let mut fields = json!({});
-    for key in ["intent", "kind", "topic", "experiment", "subject"] {
+    // The local timer pauses during reading. Visibility changes are authoritative;
+    // a countdown derived from elapsed meeting time would drift.
+    for key in [
+        "intent",
+        "kind",
+        "topic",
+        "experiment",
+        "subject",
+        "why",
+        "ttl_s",
+    ] {
         if let Some(v) = row.get(key).filter(|v| !v.is_null() && *v != "") {
             fields[key] = v.clone();
         }
@@ -109,13 +119,22 @@ fn hint(state: &mut State, prev: &State, events: &mut Vec<String>, row: &Value) 
         }
         return id;
     }
-    state.metadata.push(fields.clone());
     state.ids.insert(key, next);
-    let source = prev
-        .proposals
-        .iter()
-        .position(|v| v["text"] == text)
-        .map_or_else(|| json!(text), |index| json!(index));
+    let proposal = prev.proposals.iter().position(|v| v["text"] == text);
+    let mut known = fields.clone();
+    if let Some(i) = proposal {
+        // A visible cue from a fresh snapshot or a fork needs its own
+        // rationale. The board already has these fields for its own reply.
+        for key in ["why", "ttl_s"] {
+            if known.get(key).is_none()
+                && let Some(v) = prev.proposals[i].get(key)
+            {
+                known[key] = v.clone();
+            }
+        }
+    }
+    state.metadata.push(known);
+    let source = proposal.map_or_else(|| json!(text), |index| json!(index));
     events.push(format!("H{}", json!([next, source, fields])));
     next
 }
@@ -376,6 +395,26 @@ mod tests {
         );
         let (_, recovered) = batch(&current, None);
         assert_eq!(text(&recovered).matches("Cost?").count(), 1);
+    }
+
+    #[test]
+    fn restored_hint_metadata_is_sent_once_and_countdown_stays_local() {
+        let visible = json!({"active_hints":[{"text":"When?"}],"guidance":{"current":[
+            {"text":"When?","why":"Need a date","ttl_s":45,"remaining_s":39}]}});
+        let (state, seed) = batch(&visible, None);
+        assert!(text(&seed).contains("Need a date") && text(&seed).contains("ttl_s"));
+        let mut next = visible.clone();
+        next["guidance"]["current"][0]["remaining_s"] = json!(30);
+        assert_eq!(
+            text(&batch(&next, Some((&visible, &state))).1),
+            "B[null,\"auto\"]"
+        );
+        let prev = State {
+            proposals: vec![visible["guidance"]["current"][0].clone()],
+            ..State::default()
+        };
+        let wire = text(&batch(&visible, Some((&json!({}), &prev))).1);
+        assert!(!wire.contains("Need a date") && !wire.contains("When?"));
     }
 
     #[test]
