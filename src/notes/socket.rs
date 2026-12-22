@@ -694,8 +694,16 @@ async fn run(
         if let Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) = &handshake
             && matches!(response.status().as_u16(), 401 | 403 | 429)
         {
-            // A warm connection can be refused before the first turn arrives.
-            if lanes.queued.is_empty()
+            let error = response
+                .body()
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            let limit = super::plan_limit(&error);
+            // Report persistent refusals to the first caller. A temporary
+            // 429 during warm-up belongs only to requests already waiting.
+            if (response.status().as_u16() != 429 || limit)
+                && lanes.queued.is_empty()
                 && let Some(r) = rx.recv().await
             {
                 lanes.queued.push_back(r);
@@ -704,12 +712,7 @@ async fn run(
             while let Ok(r) = rx.try_recv() {
                 lanes.queued.push_back(r);
             }
-            let error = response
-                .body()
-                .as_deref()
-                .and_then(|b| serde_json::from_slice(b).ok())
-                .unwrap_or(Value::Null);
-            lanes.reject(if super::plan_limit(&error) {
+            lanes.reject(if limit {
                 Event::Done(error)
             } else {
                 Event::Rejected(response.status().as_u16())
@@ -1395,6 +1398,20 @@ mod tests {
         assert_eq!(seed["[My note]"], "mine");
         assert_eq!(seed["transcript"].as_array().unwrap().len(), 2);
         done(&mut ws, "board", &mut board).await;
+    }
+
+    #[tokio::test]
+    async fn temporary_warmup_refusal_retires_the_channel_before_future_turns() {
+        use tokio::io::AsyncWriteExt;
+        for plan in [false, true] {
+            let (_dir, server, tx) = setup_with_plan(ROLLOVER, plan).await;
+            let (mut stream, _) = server.accept().await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), tx.closed()).await.unwrap();
+        }
     }
 
     #[tokio::test]
