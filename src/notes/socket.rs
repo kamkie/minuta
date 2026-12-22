@@ -100,13 +100,11 @@ impl Session {
     // its current credential and controls what is sent to the model.
     pub async fn warm(&self, dir: PathBuf, profile: String) {
         let Some(root) = dir.parent() else { return };
-        let key = match crate::chatgpt::access(root, &profile, false).await {
-            Ok(Some(token)) => token,
-            Ok(None) => match crate::live::provider_key("openai", &profile) {
-                Ok(key) => key,
-                Err(_) => return,
-            },
-            Err(_) => return,
+        let Ok(None) = crate::chatgpt::access(root, &profile, false).await else {
+            return;
+        };
+        let Ok(key) = crate::live::provider_key("openai", &profile) else {
+            return;
         };
         self.connect(key.trim(), &dir);
     }
@@ -233,15 +231,6 @@ fn compact_hint(data: &mut Value, prev: &Value) {
             }
         }
     }
-}
-
-// Keep the least volatile part of a fresh board ahead of the sliding transcript
-// and per-turn guidance. This preserves the common prefix across checkpoints.
-#[derive(serde::Serialize)]
-struct BoardSeed {
-    topics: Value,
-    #[serde(flatten)]
-    rest: Value,
 }
 
 struct Parent {
@@ -416,11 +405,8 @@ impl Request {
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
         self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
-        let text = if !self.continued
-            && self.lane == "board"
-            && let Some(topics) = data.as_object_mut().unwrap().remove("topics")
-        {
-            serde_json::to_string(&BoardSeed { topics, rest: data }).unwrap()
+        let text = if !self.continued && self.lane == "board" {
+            super::board_seed(data)
         } else {
             data.to_string()
         };

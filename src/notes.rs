@@ -244,6 +244,22 @@ pub(super) fn streamed_hints(raw: &str, from: usize) -> Option<Vec<Value>> {
     None
 }
 
+// Serialize the stable board before the sliding transcript and per-turn
+// guidance so the common prefix survives both HTTP calls and socket resets.
+fn board_seed(mut data: Value) -> String {
+    #[derive(serde::Serialize)]
+    struct Seed {
+        topics: Value,
+        #[serde(flatten)]
+        rest: Value,
+    }
+    if let Some(topics) = data.as_object_mut().and_then(|o| o.remove("topics")) {
+        serde_json::to_string(&Seed { topics, rest: data }).unwrap()
+    } else {
+        data.to_string()
+    }
+}
+
 fn request_body(
     model: &str,
     mode: &str,
@@ -493,7 +509,11 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     };
     let goal = (provider(model) == "gemini" && mode == "memory")
         .then(|| json!({"goal":input.as_object_mut().unwrap().remove("goal")}).to_string());
-    let input = input.to_string();
+    let input = if mode == "memory" && provider(model) == "openai" {
+        board_seed(input)
+    } else {
+        input.to_string()
+    };
     let model = model.trim();
     let mut body = match provider(model) {
         "gemini" => {
@@ -1073,24 +1093,24 @@ pub async fn ask(
         .into());
     }
     let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-    if let Some((session, dir, turns)) = &extra.live
+    if plan {
+        // The plan uses streaming HTTP. Discard any API-key parent before
+        // another billing switch can reuse it with a different meeting state.
+        if let Some((session, _, _)) = &extra.live {
+            session.invalidate();
+        }
+        plan_body(&mut body);
+    } else if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
         && let Some(result) = session
             .send(key, dir, lane, &body, turns, &on_delta)
             .await?
     {
-        if plan && plan_limit(&result) {
-            crate::chatgpt::pause(account.root, account.profile, key).await?;
-            return Err(crate::chatgpt::limit().into());
-        }
         return Ok(Reply {
             plan,
             charge: crate::pricing::price(model, &result),
             text: response_text(service, &result, mode),
         });
-    }
-    if plan {
-        plan_body(&mut body);
     }
     let client = CLIENT.as_ref().map_err(|_| {
         localized_format!(
@@ -1278,6 +1298,25 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn plan_board_keeps_topics_first_across_turns() {
+        let mut extra = Extra {
+            guidance: json!({"live_hints":true}),
+            ..Default::default()
+        };
+        for i in [1, 2] {
+            extra.turns = vec![json!({"turn_id":i,"text":"Next step"})];
+            let mut body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
+            plan_body(&mut body);
+            let text = body["input"][0]["content"].as_str().unwrap();
+            assert!(text.starts_with(r#"{"topics":[],"#));
+            let data: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(data["transcript"], json!(extra.turns));
+            assert_eq!(data["guidance"], extra.guidance);
+            assert_eq!(body["stream"], true);
+        }
+    }
 
     #[test]
     fn chatgpt_catalog_and_streamed_input() {

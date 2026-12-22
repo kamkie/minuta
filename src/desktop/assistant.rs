@@ -772,6 +772,7 @@ impl Desktop {
             let preview = self.meter["preview"].as_str().unwrap_or_default();
             if !preview.is_empty()
                 && !self.prefs.account.is_empty()
+                && !self.uses_plan()
                 && self.session.socket_account.is_empty()
                 && self.prefs.automatic
                 && crate::notes::provider(&self.get("memory_model", cx)) == "openai"
