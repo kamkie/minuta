@@ -154,12 +154,19 @@ fn project_hints(state: &mut State, prev: &State, events: &mut Vec<String>) {
         };
         let mut order = Vec::new();
         let mut details = json!({});
+        let mut unlinked = Vec::new();
         for row in rows
             .as_ref()
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
+            // Legacy evidence can predate hint IDs and text. Keep those
+            // rows in guidance instead of merging them into one empty H.
+            if name == "resolved" && row["text"].as_str().is_none_or(str::is_empty) {
+                unlinked.push(row.clone());
+                continue;
+            }
             let id = hint(state, prev, events, row);
             order.push(id);
             if let Some(text) = row["text"].as_str() {
@@ -184,6 +191,9 @@ fn project_hints(state: &mut State, prev: &State, events: &mut Vec<String>) {
                 };
                 details[key.to_string()] = Value::Object(data);
             }
+        }
+        if !unlinked.is_empty() {
+            state.guidance["resolved"] = Value::Array(unlinked);
         }
         match name {
             "opportunities" | "resolved" => {
@@ -395,6 +405,19 @@ mod tests {
         );
         let (_, recovered) = batch(&current, None);
         assert_eq!(text(&recovered).matches("Cost?").count(), 1);
+    }
+
+    #[test]
+    fn legacy_resolutions_with_no_hint_keep_distinct_evidence() {
+        let snapshot = json!({"guidance":{"resolved":[{"turn_id":1,"quote":"First"},{"turn_id":9,"quote":"Second"}]}});
+        let (state, seed) = batch(&snapshot, None);
+        assert_eq!(state.guidance["resolved"], snapshot["guidance"]["resolved"]);
+        assert!(!text(&seed).contains("H["));
+        let (_, next) = batch(
+            &json!({"guidance":{"resolved":[]}}),
+            Some((&snapshot, &state)),
+        );
+        assert!(text(&next).contains(r#""resolved":{"$delete":true}"#));
     }
 
     #[test]
