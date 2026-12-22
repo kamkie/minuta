@@ -23,6 +23,19 @@ use tokio_tungstenite::{
 const ROLLOVER: Duration = Duration::from_secs(57 * 60);
 const IDLE: Duration = Duration::from_secs(60);
 
+fn cache_key(dir: &Path, body: &mut Value) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let meeting = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+    body["prompt_cache_key"] = json!(URL_SAFE_NO_PAD.encode(meeting));
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Auth<'a> {
+    pub key: &'a str,
+    pub plan: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Session {
     connection: Arc<Mutex<Option<Connection>>>,
@@ -42,10 +55,11 @@ pub(super) fn lane(model: &str, mode: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
 enum Event {
     Text(String),
     Done(Value),
-    Failed,
+    Rejected(u16),
 }
 struct Request {
     lane: &'static str,
@@ -64,6 +78,7 @@ struct Request {
 
 struct Connection {
     credential: [u8; 32],
+    plan: bool,
     sender: mpsc::UnboundedSender<Request>,
 }
 
@@ -72,14 +87,15 @@ impl Session {
     // or a manual change of billing source must start with a fresh board snapshot.
     fn channel(
         &self,
-        key: &str,
+        auth: Auth<'_>,
         connect: impl FnOnce() -> mpsc::UnboundedSender<Request>,
     ) -> mpsc::UnboundedSender<Request> {
         use sha2::{Digest, Sha256};
-        let credential: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let credential: [u8; 32] = Sha256::digest(auth.key.as_bytes()).into();
         let mut current = self.connection.lock().unwrap();
         if let Some(active) = current.as_ref()
             && active.credential == credential
+            && active.plan == auth.plan
             && !active.sender.is_closed()
         {
             return active.sender.clone();
@@ -87,6 +103,7 @@ impl Session {
         let sender = connect();
         *current = Some(Connection {
             credential,
+            plan: auth.plan,
             sender: sender.clone(),
         });
         sender
@@ -99,11 +116,8 @@ impl Session {
     }
 
     pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        use sha2::{Digest, Sha256};
         self.reset.store(true, Ordering::Release);
-        let meeting = Sha256::digest(dir.as_os_str().as_encoded_bytes());
-        body["prompt_cache_key"] = json!(URL_SAFE_NO_PAD.encode(meeting));
+        cache_key(dir, body);
         let mut history = self.history.lock().unwrap();
         match mode {
             "memory" => super::board::http(body, key, dir, &mut history),
@@ -124,22 +138,31 @@ impl Session {
     // its current credential and controls what is sent to the model.
     pub async fn warm(&self, dir: PathBuf, profile: String) {
         let Some(root) = dir.parent() else { return };
-        let Ok(None) = crate::chatgpt::access(root, &profile, false).await else {
-            return;
+        let (key, plan) = match crate::chatgpt::access(root, &profile, false).await {
+            Ok(Some(token)) => (token, true),
+            Ok(None) => match crate::live::provider_key("openai", &profile) {
+                Ok(key) => (key, false),
+                Err(_) => return,
+            },
+            Err(_) => return,
         };
-        let Ok(key) = crate::live::provider_key("openai", &profile) else {
-            return;
-        };
-        self.connect(key.trim(), &dir);
+        self.connect(
+            Auth {
+                key: key.trim(),
+                plan,
+            },
+            &dir,
+        );
     }
 
-    fn connect(&self, key: &str, dir: &Path) -> mpsc::UnboundedSender<Request> {
-        self.channel(key, || {
+    fn connect(&self, auth: Auth<'_>, dir: &Path) -> mpsc::UnboundedSender<Request> {
+        self.channel(auth, || {
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(run(
                 rx,
                 dir.into(),
-                key.into(),
+                auth.key.into(),
+                auth.plan,
                 "wss://api.openai.com/v1/responses".into(),
                 ROLLOVER,
             ));
@@ -149,15 +172,14 @@ impl Session {
 
     pub(super) async fn send(
         &self,
-        key: &str,
+        auth: Auth<'_>,
         dir: &Path,
         lane: &'static str,
         body: &Value,
         turns: &[Value],
         on_delta: &impl Fn(&str),
     ) -> Result<Option<Value>, super::Failure> {
-        *self.history.lock().unwrap() = None;
-        let tx = self.connect(key, dir);
+        let tx = self.connect(auth, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
         request.invalidate = self.reset.swap(false, Ordering::AcqRel);
@@ -169,11 +191,14 @@ impl Session {
                     partial = true;
                     on_delta(&s);
                 }
-                Event::Done(result) => return Ok(Some(result)),
-                Event::Failed => {
-                    return Err(
-                        crate::i18n::tr("OpenAI stream error.", "Błąd strumienia OpenAI.").into(),
-                    );
+                Event::Done(result) => {
+                    if lane == "board" {
+                        *self.history.lock().unwrap() = None;
+                    }
+                    return Ok(Some(result));
+                }
+                Event::Rejected(status) => {
+                    return Err(super::Failure::provider(status, "OpenAI", auth.plan));
                 }
             }
         }
@@ -394,7 +419,10 @@ impl Request {
         }
     }
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
-        let parent = parent.filter(|p| self.body["model"] == p.model);
+        let parent = parent.filter(|p| {
+            self.body["model"] == p.model
+                && self.snapshot.get("private_direction") == p.snapshot.get("private_direction")
+        });
         // A board continuation already has the complete task in its history.
         // A seed, retry, or change in wording needs the full developer message.
         let task = match parent {
@@ -455,6 +483,7 @@ impl Request {
 
 #[derive(Default)]
 struct Lanes {
+    plan: bool,
     queued: VecDeque<Request>,
     active: HashMap<&'static str, Request>,
     parent: Option<Parent>,
@@ -462,30 +491,54 @@ struct Lanes {
 
 impl Lanes {
     fn next(&mut self) -> Option<Request> {
+        // The direct ChatGPT route sends untagged events. Only one request
+        // can own the reader at a time, including private question forks.
+        if self.plan && !self.active.is_empty() {
+            return None;
+        }
         let i = self.queued.iter().position(|r| {
             !self.active.contains_key(r.lane)
                 && (r.lane != "board" || !self.active.values().any(|a| a.waiting))
         })?;
         self.queued.remove(i)
     }
+    fn reject(&mut self, event: Event) {
+        for request in self
+            .active
+            .drain()
+            .map(|(_, r)| r)
+            .chain(self.queued.drain(..))
+        {
+            let _ = request.tx.send(event.clone());
+        }
+    }
     fn event(&mut self, mut e: Value, dir: &Path) -> bool {
-        if super::plan_limit(&e) || super::plan_limit(&e["response"]) {
-            let error = if super::plan_limit(&e) {
-                e
-            } else {
-                e["response"].take()
-            };
-            for request in self
-                .active
-                .drain()
-                .map(|(_, r)| r)
-                .chain(self.queued.drain(..))
-            {
-                let _ = request.tx.send(Event::Done(error.clone()));
-            }
+        if super::plan_limit(&e["response"]) {
+            self.reject(Event::Done(e["response"].take()));
             return false;
         }
-        let Some(id) = e["stream_id"].as_str() else {
+        if super::plan_limit(&e) {
+            self.reject(Event::Done(e));
+            return false;
+        }
+        let id = if self.plan {
+            self.active.keys().next().copied()
+        } else {
+            e["stream_id"].as_str()
+        };
+        let status = e["status"].as_u64().or_else(|| e["status_code"].as_u64());
+        if let Some(code @ (401 | 403 | 429)) = status {
+            let rejection = Event::Rejected(code as u16);
+            let Some(id) = id else {
+                self.reject(rejection);
+                return false;
+            };
+            if let Some(request) = self.active.remove(id) {
+                let _ = request.tx.send(rejection);
+            }
+            return true;
+        }
+        let Some(id) = id else {
             return e["type"] != "error";
         };
         let Some(r) = self.active.get_mut(id) else {
@@ -534,7 +587,9 @@ impl Lanes {
                     code,
                     Some("previous_response_not_found" | "context_length_exceeded")
                 ) && r.continued;
-                let previous = if lane == "board" || missing {
+                // The untagged route retains only the latest response. A
+                // private reply consumes its parent but is never board input.
+                let previous = if self.plan || lane == "board" || missing {
                     self.parent.take()
                 } else {
                     None
@@ -582,16 +637,14 @@ impl Lanes {
                         });
                     }
                     let _ = r.tx.send(Event::Done(result));
-                } else if matches!(
-                    code,
-                    Some(
-                        "invalid_api_key"
-                            | "insufficient_quota"
-                            | "rate_limit_exceeded"
-                            | "model_not_found"
-                    )
-                ) {
-                    let _ = r.tx.send(Event::Failed);
+                } else {
+                    let status = match code {
+                        Some("invalid_api_key") => 401,
+                        Some("insufficient_quota" | "rate_limit_exceeded") => 429,
+                        Some("model_not_found") => 404,
+                        _ => return true,
+                    };
+                    let _ = r.tx.send(Event::Rejected(status));
                 }
             }
             _ => {}
@@ -613,10 +666,14 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<Request>,
     dir: PathBuf,
     key: String,
+    plan: bool,
     url: String,
     lifetime: Duration,
 ) {
-    let mut lanes = Lanes::default();
+    let mut lanes = Lanes {
+        plan,
+        ..Default::default()
+    };
     let mut reconnect = false;
     let mut initial = true;
     loop {
@@ -633,8 +690,36 @@ async fn run(
             return;
         };
         request.headers_mut().insert("Authorization", auth);
-        let Ok(Ok((mut ws, _))) = timeout(Duration::from_secs(5), connect_async(request)).await
-        else {
+        let handshake = timeout(Duration::from_secs(5), connect_async(request)).await;
+        if let Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) = &handshake
+            && matches!(response.status().as_u16(), 401 | 403 | 429)
+        {
+            let error = response
+                .body()
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            let limit = super::plan_limit(&error);
+            // Report persistent refusals to the first caller. A temporary
+            // 429 during warm-up belongs only to requests already waiting.
+            if (response.status().as_u16() != 429 || limit)
+                && lanes.queued.is_empty()
+                && let Some(r) = rx.recv().await
+            {
+                lanes.queued.push_back(r);
+            }
+            rx.close();
+            while let Ok(r) = rx.try_recv() {
+                lanes.queued.push_back(r);
+            }
+            lanes.reject(if limit {
+                Event::Done(error)
+            } else {
+                Event::Rejected(response.status().as_u16())
+            });
+            return;
+        }
+        let Ok(Ok((mut ws, _))) = handshake else {
             responses(&dir, "unavailable", None);
             lanes.queued.clear();
             // Fall back immediately for the rest of this burst.
@@ -665,6 +750,10 @@ async fn run(
                         crate::diagnostics::checkpoint(&dir, lane, r.invalidate);
                     }
                     let parent = lanes.parent.as_ref().filter(|_| !r.retried);
+                    if plan {
+                        r.body.as_object_mut().unwrap().remove("stream_id");
+                        cache_key(&dir, &mut r.body);
+                    }
                     let frame = r.frame(parent);
                     responses(
                         &dir,
@@ -799,8 +888,9 @@ mod tests {
             Some(Event::Done(_))
         ));
     }
-    async fn setup(
+    async fn setup_with_plan(
         lifetime: Duration,
+        plan: bool,
     ) -> (
         tempfile::TempDir,
         TcpListener,
@@ -813,10 +903,69 @@ mod tests {
             rx,
             dir.path().into(),
             "test".into(),
+            plan,
             format!("ws://{}", server.local_addr().unwrap()),
             lifetime,
         ));
         (dir, server, tx)
+    }
+
+    async fn setup(
+        lifetime: Duration,
+    ) -> (
+        tempfile::TempDir,
+        TcpListener,
+        mpsc::UnboundedSender<Request>,
+    ) {
+        setup_with_plan(lifetime, false).await
+    }
+
+    #[tokio::test]
+    async fn plan_serializes_untagged_replies_and_keeps_private_answers_out_of_the_board() {
+        let (_dir, server, tx) = setup_with_plan(ROLLOVER, true).await;
+        let mut board = submit(&tx, "board", 1, "mine");
+        let mut next = submit(&tx, "board", 2, "mine");
+        let mut ask = submit(&tx, "ask", 2, "mine");
+        let mut resume = submit(&tx, "board", 3, "mine");
+        let mut ws = accept(&server).await;
+        let mut cache = None;
+        for (rx, parent, id, count) in [
+            (&mut board, None, "one", 1),
+            (&mut next, Some("one"), "two", 1),
+            (&mut ask, Some("two"), "private", 0),
+            (&mut resume, None, "three", 3),
+        ] {
+            let msg = timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert!(frame.get("stream_id").is_none());
+            assert_eq!(frame["store"], false);
+            assert_eq!(frame["previous_response_id"], json!(parent));
+            let key = frame["prompt_cache_key"].as_str().unwrap();
+            assert_eq!(cache.get_or_insert_with(|| key.to_owned()).as_str(), key);
+            assert_eq!(
+                payload(&frame)["transcript"].as_array().unwrap().len(),
+                count
+            );
+            if id == "private" {
+                send(
+                    &mut ws,
+                    json!({"type":"response.output_text.delta","delta":"answer"}),
+                )
+                .await;
+                assert!(matches!(rx.recv().await, Some(Event::Text(text)) if text == "answer"));
+            }
+            assert!(timeout(Duration::from_millis(40), ws.next()).await.is_err());
+            send(
+                &mut ws,
+                json!({"type":"response.completed","response":{"status":"completed","id":id}}),
+            )
+            .await;
+            assert!(matches!(rx.recv().await, Some(Event::Done(value)) if value["id"] == id));
+        }
     }
 
     #[tokio::test]
@@ -1252,16 +1401,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporary_warmup_refusal_retires_the_channel_before_future_turns() {
+        use tokio::io::AsyncWriteExt;
+        for plan in [false, true] {
+            let (_dir, server, tx) = setup_with_plan(ROLLOVER, plan).await;
+            let (mut stream, _) = server.accept().await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), tx.closed()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_limit_during_warmup_reaches_the_first_request_without_http_fallback() {
+        use tokio::io::AsyncWriteExt;
+        let (_dir, server, tx) = setup_with_plan(ROLLOVER, true).await;
+        let (mut stream, _) = server.accept().await.unwrap();
+        let error = r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#;
+        let response = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\n\r\n{error}",
+            error.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let mut reply = submit(&tx, "board", 1, "mine");
+        let event = timeout(Duration::from_secs(3), reply.recv()).await.unwrap();
+        assert!(matches!(event, Some(Event::Done(e)) if super::super::plan_limit(&e)));
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_sign_in_uses_the_same_guidance_as_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::default();
+        let auth = Auth {
+            key: "token",
+            plan: true,
+        };
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        session.channel(auth, || tx);
+        for status in [401, 403, 429] {
+            let body = json!({"input":"{}"});
+            let reject = async {
+                let mut lanes = Lanes {
+                    plan: true,
+                    ..Default::default()
+                };
+                lanes.active.insert("board", requests.recv().await.unwrap());
+                assert!(lanes.event(json!({"type":"error","status":status}), dir.path()));
+            };
+            let ignore = |_: &str| panic!();
+            let send = session.send(auth, dir.path(), "board", &body, &[], &ignore);
+            let (result, ()) = tokio::join!(send, reject);
+            let failure = result.unwrap_err();
+            assert!(matches!(failure, super::super::Failure::Other(_)));
+            assert_eq!(
+                failure.message(),
+                super::super::Failure::provider(status, "OpenAI", true).message()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unavailable_socket_returns_original_http_request() {
         let dir = tempfile::tempdir().unwrap();
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let session = Session::default();
-        session.channel("key", || tx);
+        let auth = Auth {
+            key: "key",
+            plan: true,
+        };
+        session.channel(auth, || tx);
         tokio::spawn(run(
             rx,
             dir.path().into(),
             "key".into(),
+            auth.plan,
             format!("ws://{}", server.local_addr().unwrap()),
             ROLLOVER,
         ));
@@ -1270,7 +1486,7 @@ mod tests {
         });
         let body = json!({"stream":true,"store":false,"input":"{}"});
         let result = session
-            .send("key", dir.path(), "hints", &body, &[], &|_| panic!())
+            .send(auth, dir.path(), "hints", &body, &[], &|_| panic!())
             .await
             .unwrap();
         assert_eq!(result, None);
@@ -1282,13 +1498,57 @@ mod tests {
     fn refresh_or_billing_change_drops_the_old_authenticated_channel() {
         let session = Session::default();
         let (first, mut rx) = mpsc::unbounded_channel();
-        session.channel("plan", || first);
-        session.channel("plan", || panic!("same credential should reuse the socket"));
+        let auth = Auth {
+            key: "plan",
+            plan: true,
+        };
+        session.channel(auth, || first);
+        session.channel(auth, || panic!("same credential should reuse the socket"));
         assert!(!rx.is_closed());
         let (next, _rx) = mpsc::unbounded_channel();
-        session.channel("api", || next);
+        session.channel(
+            Auth {
+                plan: false,
+                ..auth
+            },
+            || next,
+        );
         assert!(rx.is_closed());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn request_rejection_preserves_other_streams_and_the_queue() {
+        for plan in [false, true] {
+            let mut lanes = Lanes {
+                plan,
+                ..Default::default()
+            };
+            let (tx, mut requests) = mpsc::unbounded_channel();
+            let mut ask = submit(&tx, "ask", 1, "mine");
+            let mut board = submit(&tx, "board", 1, "mine");
+            lanes.active.insert("ask", requests.try_recv().unwrap());
+            if plan {
+                lanes.queued.push_back(requests.try_recv().unwrap());
+            } else {
+                lanes.active.insert("board", requests.try_recv().unwrap());
+            }
+            let mut error = json!({"type":"error","status":429});
+            if !plan {
+                error["stream_id"] = json!("ask");
+            }
+            assert!(lanes.event(error, Path::new(".")));
+            assert!(matches!(ask.try_recv(), Ok(Event::Rejected(429))));
+            assert!(matches!(
+                board.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            if plan {
+                assert_eq!(lanes.next().unwrap().lane, "board");
+            } else {
+                assert!(lanes.active.contains_key("board"));
+            }
+        }
     }
 
     #[test]

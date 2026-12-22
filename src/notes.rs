@@ -964,6 +964,47 @@ impl Failure {
         }
     }
 
+    fn provider(status: u16, name: &str, plan: bool) -> Self {
+        if plan && matches!(status, 401 | 403) {
+            return crate::i18n::tr(
+                "Check ChatGPT sign-in and plan permissions in Accounts.",
+                "Sprawdź logowanie i uprawnienia planu ChatGPT w panelu Konta.",
+            )
+            .to_owned()
+            .into();
+        }
+        Self::http(
+            status,
+            match status {
+                400 => localized_format!(
+                    crate::i18n::current(),
+                    "Check the {name} API key, model and context length.",
+                    "Sprawdź klucz API, model i długość kontekstu w {name}."
+                ),
+                401 => localized_format!(
+                    crate::i18n::current(),
+                    "{name} rejected the API key.",
+                    "Odrzucono klucz API {name}."
+                ),
+                403 | 404 => localized_format!(
+                    crate::i18n::current(),
+                    "Check the model name and {name} project permissions.",
+                    "Sprawdź nazwę modelu i uprawnienia projektu {name}."
+                ),
+                429 => localized_format!(
+                    crate::i18n::current(),
+                    "{name} request or spending limit reached.",
+                    "Osiągnięto limit żądań lub wydatków w {name}."
+                ),
+                code => localized_format!(
+                    crate::i18n::current(),
+                    "{name} error (HTTP {code}).",
+                    "Błąd {name} (HTTP {code})."
+                ),
+            },
+        )
+    }
+
     pub fn message(self) -> String {
         match self {
             Self::TooLong => crate::i18n::tr("Context limit exceeded. Shorten the instructions or select a model with a larger context window.", "Przekroczono limit kontekstu. Skróć instrukcję lub wybierz model z większym kontekstem.").into(),
@@ -1032,6 +1073,14 @@ fn plan_limit(value: &Value) -> bool {
     value["error"]["code"] == LIMIT || value["code"] == LIMIT
 }
 
+async fn check_plan(account: &Account<'_>, key: &str, result: &Value) -> Result<(), Failure> {
+    if plan_limit(result) {
+        crate::chatgpt::pause(account.root, account.profile, key).await?;
+        return Err(crate::chatgpt::limit().into());
+    }
+    Ok(())
+}
+
 fn plan_body(body: &mut Value) {
     body["stream"] = json!(true);
     if body["input"].is_string() {
@@ -1079,23 +1128,29 @@ pub async fn ask(
         .into());
     }
     let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-    let mut expanded = false;
-    if plan {
-        if let Some((session, dir, _)) = &extra.live {
-            expanded = session.plan_request(mode, key, dir, &mut body);
-        }
-    } else if let Some((session, dir, turns)) = &extra.live
+    if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
-        && let Some(result) = session
-            .send(key, dir, lane, &body, turns, &on_delta)
-            .await?
     {
-        return Ok(Reply {
-            plan,
-            charge: crate::pricing::price(model, &result),
-            text: response_text(service, &result, mode),
-        });
+        let auth = socket::Auth { key, plan };
+        if let Some(result) = session
+            .send(auth, dir, lane, &body, turns, &on_delta)
+            .await?
+        {
+            if plan {
+                check_plan(account, key, &result).await?;
+            }
+            return Ok(Reply {
+                plan,
+                charge: crate::pricing::price(model, &result),
+                text: response_text(service, &result, mode),
+            });
+        }
     }
+    let expanded = plan
+        && extra
+            .live
+            .as_ref()
+            .is_some_and(|(session, dir, _)| session.plan_request(mode, key, dir, &mut body));
     // Standalone requests and socket fallbacks carry a self-contained board.
     if service == "openai" && mode == "memory" && body["input"].is_string() {
         let data = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
@@ -1199,18 +1254,7 @@ pub async fn ask(
         let error = response.text().await.unwrap_or_default();
         if plan {
             let code = serde_json::from_str::<Value>(&error).unwrap_or_default();
-            if plan_limit(&code) {
-                crate::chatgpt::pause(account.root, account.profile, key).await?;
-                return Err(crate::chatgpt::limit().into());
-            }
-            if matches!(status, 401 | 403) {
-                return Err(crate::i18n::tr(
-                    "Check ChatGPT sign-in and plan permissions in Accounts.",
-                    "Sprawdź logowanie i uprawnienia planu ChatGPT w panelu Konta.",
-                )
-                .to_owned()
-                .into());
-            }
+            check_plan(account, key, &code).await?;
         }
         if input_too_long(status, &error) {
             // A size rejection happens before any output was streamed. Retry
@@ -1231,36 +1275,7 @@ pub async fn ask(
             }
             return Err(Failure::TooLong);
         }
-        return Err(Failure::http(
-            status,
-            match status {
-                400 => localized_format!(
-                    crate::i18n::current(),
-                    "Check the {name} API key, model and context length.",
-                    "Sprawdź klucz API, model i długość kontekstu w {name}."
-                ),
-                401 => localized_format!(
-                    crate::i18n::current(),
-                    "{name} rejected the API key.",
-                    "Odrzucono klucz API {name}."
-                ),
-                403 | 404 => localized_format!(
-                    crate::i18n::current(),
-                    "Check the model name and {name} project permissions.",
-                    "Sprawdź nazwę modelu i uprawnienia projektu {name}."
-                ),
-                429 => localized_format!(
-                    crate::i18n::current(),
-                    "{name} request or spending limit reached.",
-                    "Osiągnięto limit żądań lub wydatków w {name}."
-                ),
-                code => localized_format!(
-                    crate::i18n::current(),
-                    "{name} error (HTTP {code}).",
-                    "Błąd {name} (HTTP {code})."
-                ),
-            },
-        ));
+        return Err(Failure::provider(status, name, plan));
     }
     let result = if streaming {
         stream::read(response, service, name, mode, on_delta).await?
@@ -1278,9 +1293,8 @@ pub async fn ask(
             }
         })?
     };
-    if plan && plan_limit(&result) {
-        crate::chatgpt::pause(account.root, account.profile, key).await?;
-        return Err(crate::chatgpt::limit().into());
+    if plan {
+        check_plan(account, key, &result).await?;
     }
     let charge = crate::pricing::price(model, &result);
     if plan
