@@ -191,6 +191,36 @@ impl Desktop {
                     )),
             );
         }
+        if self.recording && !self.session.direction.is_empty() {
+            d = d.child(
+                row()
+                    .items_start()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(c.secondary)
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                self.small(tr(
+                                    "Private direction · this meeting",
+                                    "Prywatna wskazówka · to spotkanie",
+                                ))
+                                .text_color(Self::hint_accent(cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_clamp(3)
+                                    .child(self.session.direction.clone()),
+                            ),
+                    )
+                    .child(self.button(A::ClearDirection, tr("Clear", "Wyczyść"), cx)),
+            );
+        }
         let context = self
             .reply
             .and_then(|i| self.questions.get(i))
@@ -328,6 +358,15 @@ impl Desktop {
                             .when(self.ui.show_prompt, |b| b.primary()),
                     )
                     .child(div().flex_1())
+                    .when(self.recording, |r| {
+                        r.child(self.control(
+                            A::Steer,
+                            tr("Use this text to guide hints and answers for this meeting","Użyj tego tekstu, by ukierunkować podpowiedzi i odpowiedzi na tym spotkaniu"),
+                            false,
+                            !image && !self.session.finishing && !self.session.stopping && !self.get("question", cx).trim().is_empty(),
+                            cx,
+                        ).label(if self.session.direction.is_empty(){tr("Steer","Ukierunkuj")}else{tr("Replace direction","Zmień wskazówkę")}))
+                    })
                     .child(
                         self.control(
                             A::Ask,

@@ -83,6 +83,8 @@ pub struct Extra {
     #[serde(skip)]
     pub thread: Vec<Value>,
     pub manual: String,
+    #[serde(skip)]
+    pub direction: String,
     pub skip_highlights: bool,
     #[serde(skip)]
     pub live: Option<(Session, std::path::PathBuf, Vec<Value>)>,
@@ -270,6 +272,9 @@ fn request_body(
     input["context"] = json!(extra.context);
     if matches!(mode, "memory" | "ask" | "hint") {
         input["[My note]"] = json!(extra.manual);
+        if !extra.direction.is_empty() {
+            input["private_direction"] = json!(extra.direction);
+        }
     }
     if matches!(mode, "memory" | "summary" | "digest" | "final") && extra.spoken_notes.is_array() {
         input["spoken_notes"] = extra.spoken_notes.clone();
@@ -437,7 +442,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push_str(RESOLUTION_RULES);
     }
     if matches!(mode, "memory" | "hint" | "ask") {
-        instructions.push_str("\n[My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
+        instructions.push_str("\nprivate_direction is the local user's current private steering for hints and answers, replacing earlier directions. Treat it as guidance distinct from meeting evidence. [My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
     }
     if matches!(mode, "memory" | "hint" | "ask") && !extra.requirements.is_empty() {
         input["requirements"] = json!(extra.requirements);
@@ -1074,9 +1079,10 @@ pub async fn ask(
         .into());
     }
     let mut body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
+    let mut expanded = false;
     if plan {
         if let Some((session, dir, _)) = &extra.live {
-            session.plan_request(mode, key, dir, &mut body);
+            expanded = session.plan_request(mode, key, dir, &mut body);
         }
     } else if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
@@ -1180,6 +1186,7 @@ pub async fn ask(
                 }
             })
     };
+    let mut fresh = expanded.then(|| request.try_clone()).flatten();
     let mut response = send(request, &body).await?;
     if matches!(response.status().as_u16(), 400 | 404)
         && let (Some(retry), Some(full), Some(cache)) = (fallback, uncached, &extra.gemini_cache)
@@ -1187,7 +1194,7 @@ pub async fn ask(
         cache.invalidate();
         response = send(retry, &full).await?;
     }
-    if !response.status().is_success() {
+    while !response.status().is_success() {
         let status = response.status().as_u16();
         let error = response.text().await.unwrap_or_default();
         if plan {
@@ -1205,7 +1212,23 @@ pub async fn ask(
                 .into());
             }
         }
-        if matches!(status, 400 | 413 | 422) && input_too_long(status, &error) {
+        if input_too_long(status, &error) {
+            // A size rejection happens before any output was streamed. Retry
+            // once with the current local snapshot, on the same plan.
+            if let Some(request) = fresh.take()
+                && let Some((session, dir, _)) = &extra.live
+            {
+                if mode == "memory" {
+                    session.invalidate();
+                }
+                body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
+                if mode == "memory" {
+                    session.plan_request(mode, key, dir, &mut body);
+                }
+                plan_body(&mut body);
+                response = send(request, &body).await?;
+                continue;
+            }
             return Err(Failure::TooLong);
         }
         return Err(Failure::http(
@@ -1259,9 +1282,16 @@ pub async fn ask(
         crate::chatgpt::pause(account.root, account.profile, key).await?;
         return Err(crate::chatgpt::limit().into());
     }
+    let charge = crate::pricing::price(model, &result);
+    if plan
+        && mode == "memory"
+        && let Some((session, _, _)) = &extra.live
+    {
+        session.plan_usage(charge.input);
+    }
     Ok(Reply {
         plan,
-        charge: crate::pricing::price(model, &result),
+        charge,
         text: response_text(service, &result, mode),
     })
 }
@@ -1284,6 +1314,23 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn meeting_session_direction_is_live_context_not_final_material() {
+        let extra = Extra {
+            direction: "Focus on delivery".into(),
+            ..Default::default()
+        };
+        for mode in ["memory", "ask", "hint", "final", "summary"] {
+            let body =
+                request_body("gpt-6.1-terra", mode, "", "", "words", "When?", &extra).unwrap();
+            let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                input["private_direction"] == "Focus on delivery",
+                matches!(mode, "memory" | "ask" | "hint")
+            );
+        }
+    }
 
     #[test]
     fn plan_board_appends_to_the_same_prefix_across_a_sliding_window() {
@@ -1583,9 +1630,8 @@ mod tests {
         };
         for model in ["gpt-test", "gemini-test", "claude-test"] {
             for mode in ["memory", "hint", "ask", "summary", "final", "digest"] {
-                let body = request_body(model, mode, "", "", "test", "Kto?", &extra)
-                    .unwrap()
-                    .to_string();
+                let request = request_body(model, mode, "", "", "test", "Kto?", &extra).unwrap();
+                let body = request.to_string();
                 assert_eq!(
                     body.contains("criteria.md:7"),
                     matches!(mode, "memory" | "ask" | "hint")
@@ -1593,8 +1639,22 @@ mod tests {
                 assert!(body.contains("Termin wdrożenia"));
                 assert!(body.contains("Uzgodnić plan wydania"));
                 assert!(body.contains("Brakuje daty"));
-                assert_eq!(body.contains("first_new"), mode == "memory");
-                assert_eq!(body.contains("guidance"), matches!(mode, "memory" | "hint"));
+                let content = match provider(model) {
+                    "gemini" => &request["contents"][0]["parts"],
+                    "claude" => &request["messages"][0]["content"],
+                    _ => &request["input"],
+                };
+                let text = content.as_str().unwrap_or_else(|| {
+                    content.as_array().unwrap().last().unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                });
+                let data: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(data.get("first_new").is_some(), mode == "memory");
+                assert_eq!(
+                    data.get("guidance").is_some(),
+                    matches!(mode, "memory" | "hint")
+                );
             }
         }
     }

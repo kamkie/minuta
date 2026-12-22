@@ -37,6 +37,8 @@ pub(super) enum Split {
 }
 #[derive(Default)]
 pub(super) struct MeetingSession {
+    pub direction: String,
+    pub direction_pending: bool,
     pub talk: Option<talk::Talk>,
     pub voice_entries: Vec<talk::Entry>,
     pub voice_pending: bool,

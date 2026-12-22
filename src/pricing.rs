@@ -17,6 +17,8 @@ pub struct Charge {
 // https://developers.openai.com/api/docs/pricing and /api/docs/models/{model}
 // https://aistudio.google.com/docs/pricing
 // https://platform.claude.com/docs/en/about-claude/pricing
+pub(crate) const LONG_CONTEXT_INPUT: u64 = 272_000;
+
 pub(crate) fn bundled(model: &str, input: u64) -> Option<(f64, f64, f64)> {
     let model = base_model(model);
     let (i, c, o) = match model {
@@ -80,7 +82,7 @@ pub(crate) fn bundled(model: &str, input: u64) -> Option<(f64, f64, f64)> {
             });
         }
     };
-    Some(if input > 272_000 {
+    Some(if input > LONG_CONTEXT_INPUT {
         (2. * i, 2. * c, 1.5 * o)
     } else {
         (i, c, o)

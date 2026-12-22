@@ -150,7 +150,7 @@ Choose **Live analysis · Topics and Hints** in **Models and account**. One mode
 
 Minuta estimates your role and what you want to achieve as people speak. It keeps draft follow-ups as the speaker adds details. With automatic hints and **Suggest follow-ups while listening** enabled, Minuta can review the drafts together while you speak. A new draft can trigger one extra request even if the room goes quiet. The model can drop an answered question and ask about a remaining gap. For example, when you’re leading a design review it might ask for the trade-off behind a choice. When you’re presenting the design it might help you explain that trade-off.
 
-An automatic goal can change as the conversation becomes clearer. **Accept** or edit it to keep your wording. To steer hints mid-meeting, write a direction in **My notes**, such as “Focus on who owns the next step.” If you include the latest private Q&A in hints, you can also give that direction in **Questions**.
+An automatic goal can change as the conversation becomes clearer. **Accept** or edit it to keep your wording. Use **Steer** in the question panel for private, meeting-specific guidance. **My notes** still provides personal context.
 
 Each supported text model has an **Effort** menu. Minuta remembers the selection separately for each account, task and model, even when two tasks use the same model. **Auto** shows Minuta's choice for latency-sensitive tasks. **Default** lets the provider decide. A change applies to the next request.
 
@@ -209,6 +209,10 @@ Topics keep their insertion order across status changes and private follow-ups. 
 **Reference files** accepts UTF-8 TXT, MD and CSV files, such as a release plan or a career path. Choose **Add folder** to attach supported files directly inside the selected directory. Subfolders are skipped. Minuta ranks excerpts locally using the recent transcript, goal, questions and open gaps. It sends up to four matching excerpts of 600 characters each, including filenames and line numbers, to live analysis and questions. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
 
 ### Ask a question
+
+During recording, type a direction such as “Watch for commitments without an owner” and select **Steer**. Minuta uses it for live hints and private answers throughout this meeting. If speech is available, Minuta requests a hint immediately. **Replace direction** applies new text. **Clear** removes the direction. The direction is private live context and stays out of the transcript, saved Q&A and final notes.
+
+Hints and questions use the same meeting context. A private question can stream while live analysis continues. **Use the latest question and answer in hints** controls whether that exchange informs future hints. Minuta keeps the local board and transcript when it refreshes model context after a correction, a change in private context or a long conversation.
 
 Select **Ask a question**. Press **Enter** to send or **Shift+Enter** for a new line. **Prompt** edits the shared instructions for live and post-meeting questions. **Questions only** expands the question panel when two panels are open. **Both panels** restores the previous layout.
 
