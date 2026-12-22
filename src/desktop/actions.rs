@@ -46,6 +46,8 @@ pub(super) enum UiAction {
     Later(usize),
     Reopen(usize),
     Edit(usize),
+    TurnActions(bool),
+    CloseTurn,
     Speaker,
     MicLabel(&'static str),
     UseTurn(talk::UseTurn),
@@ -568,6 +570,12 @@ impl Desktop {
                     }
                 }
             }
+        }
+        if let Some(id) = self.session.turn_menu
+            && let Some((index, line)) = &self.speaker_target
+            && (lines.get(*index) != Some(line) || rows.get(*index).is_none_or(|r| r.turn_id != id))
+        {
+            self.close_turn_menu();
         }
         let groups = meeting::overlaps(&rows);
         if let Some(changed) = self
@@ -1644,7 +1652,9 @@ impl Desktop {
                 }
             }
             A::Edit(index) if self.busy.is_none() => {
-                let Some(line) = self.lines.get(index) else {
+                self.close_turn_menu();
+                let (Some(line), Some(turn)) = (self.lines.get(index), self.turns.get(index))
+                else {
                     return Ok(());
                 };
                 let (_, speaker, text) = split_line(line);
@@ -1652,7 +1662,11 @@ impl Desktop {
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
-                self.open_modal(Page::Speaker, w, cx);
+                self.session.turn_menu = Some(turn.turn_id);
+            }
+            A::CloseTurn => self.close_turn_menu(),
+            A::TurnActions(actions) => {
+                self.session.turn_actions = actions;
             }
             A::UseTurn(op) => self.use_turn(op, w, cx)?,
             A::RetryAudio => self.retry_audio(w, cx)?,
@@ -2017,9 +2031,7 @@ impl Desktop {
                 }
             }
         }
-        if self.ui.modal == Some(Page::Speaker) {
-            self.close_modal(w, cx);
-        }
+        self.close_turn_menu();
         self.editing = None;
         Ok(())
     }

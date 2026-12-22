@@ -1,6 +1,6 @@
 //! Explicit voice input and actions on an existing transcript turn.
 use super::actions::{Intent, VoiceAction};
-use super::view::{column, row};
+use super::view::{column, icon, left_row, row};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,12 +482,115 @@ impl Desktop {
         }
         Ok(())
     }
-    pub(super) fn turn_actions(&self, cx: &Context<Self>) -> Div {
-        let mut menu = column().gap_1();
-        if self.speaker_target.is_none() {
-            return menu;
+    pub(super) fn turn_menu(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let Some((_, line)) = &self.speaker_target else {
+            return div();
+        };
+        let (stamp, speaker, _) = actions::split_line(line);
+        let c = cx.theme().colors;
+        let actions = self.session.turn_actions;
+        let mut menu = column().w(px(306.)).text_sm().gap_1p5();
+        let mut bar = row().gap_1().border_b_1().border_color(c.border).pb_1p5();
+        for (tab, label) in [
+            (false, tr("Speaker", "Mówca")),
+            (true, tr("Actions", "Akcje")),
+        ] {
+            bar = bar.child(
+                self.control(A::TurnActions(tab), label, actions == tab, true, cx)
+                    .label(label),
+            );
         }
-        menu = menu.child(self.audio_retry_control(cx));
+        menu = menu.child(
+            bar.child(div().flex_1())
+                .child(self.small(stamp.to_owned())),
+        );
+        if actions {
+            menu = menu.child(self.turn_actions(cx));
+        } else if live::local(speaker) {
+            let lang = crate::i18n::current();
+            for (label, detail) in [
+                ("Ja", tr("Part of the conversation", "Wypowiedź w rozmowie")),
+                (
+                    live::MUTED,
+                    tr(
+                        "Private speech while muted",
+                        "Prywatna wypowiedź po wyciszeniu",
+                    ),
+                ),
+                (
+                    live::COMMAND,
+                    tr("Addressed to Minuta", "Wypowiedź do Minuty"),
+                ),
+            ] {
+                let active = speaker == label;
+                let title = lang.speaker(label);
+                menu = menu.child(
+                    self.control(A::MicLabel(label), title, active, true, cx)
+                        .w_full()
+                        .h_auto()
+                        .py_1p5()
+                        .child(
+                            left_row()
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .items_start()
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                                        .child(self.small(detail)),
+                                )
+                                .when(active, |r| r.child(div().text_color(c.primary).child("✓"))),
+                        ),
+                );
+            }
+            menu = menu.child(self.small(tr(
+                "Changing the label won’t run a command.",
+                "Zmiana oznaczenia nie uruchamia polecenia.",
+            )));
+        } else {
+            menu = menu
+                .child(self.field("speaker", tr("Name for this turn", "Mówca tej wypowiedzi")))
+                .child(
+                    row()
+                        .gap_1p5()
+                        .child(self.button(A::Unknown, t("Others"), cx))
+                        .child(div().flex_1())
+                        .child(self.button(A::Speaker, t("Save"), cx).primary()),
+                )
+                .child(
+                    column()
+                        .border_t_1()
+                        .border_color(c.border)
+                        .pt_1p5()
+                        .child(self.button(
+                            A::Channel,
+                            tr(
+                                "Name all remote turns (1:1)",
+                                "Przypisz do całego kanału (1:1)",
+                            ),
+                            cx,
+                        ))
+                        .child(self.small(tr("Keeps manual edits.", "Zachowuje ręczne zmiany."))),
+                );
+        }
+        column().child(
+            column()
+                .id("turn-menu")
+                .test_support()
+                .max_h(w.viewport_size().height - px(70.))
+                .child(menu.flex_shrink_0())
+                .overflow_y_scrollbar(),
+        )
+    }
+
+    fn turn_actions(&self, cx: &Context<Self>) -> Div {
+        let mut menu = column().gap_1();
+        if self.session.reinterpret.is_some() {
+            return menu.child(self.audio_retry_control(cx)).child(self.button(
+                A::CloseTurn,
+                t("Cancel"),
+                cx,
+            ));
+        }
         for (op, label) in [
             (UseTurn::Ask, tr("Ask Minuta", "Zapytaj Minutę")),
             (
@@ -509,9 +612,25 @@ impl Desktop {
             {
                 continue;
             }
-            menu = menu.child(self.button(A::UseTurn(op), label, cx));
+            let glyph = match op {
+                UseTurn::Ask => Glyph::Sparkles,
+                UseTurn::Thread => Glyph::MessageSquareText,
+                UseTurn::Note => Glyph::NotebookPen,
+                UseTurn::Action => Glyph::ClipboardCheck,
+                UseTurn::Command => Glyph::SquareTerminal,
+            };
+            menu = menu.child(
+                self.control(A::UseTurn(op), label, false, true, cx)
+                    .w_full()
+                    .child(left_row().child(icon(glyph, 16., cx)).child(label)),
+            );
         }
-        menu
+        menu.child(
+            self.audio_retry_control(cx)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .pt_1p5(),
+        )
     }
     pub(super) fn use_turn(
         &mut self,
@@ -530,7 +649,7 @@ impl Desktop {
             )
             .into());
         }
-        self.close_modal(w, cx);
+        self.close_turn_menu();
         match op {
             UseTurn::Ask => self.spoken_question(text, self.fresh_voice_question(cx), w, cx),
             UseTurn::Thread => self.spoken_question(text, self.thread_target(cx), w, cx),

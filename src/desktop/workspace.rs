@@ -125,6 +125,8 @@ pub(super) struct MeetingSession {
     pub initial_words: Option<std::collections::HashSet<String>>,
     pub hint_requested: bool,
     pub correction: Option<u64>,
+    pub turn_menu: Option<u64>,
+    pub turn_actions: bool,
     pub hint_block: Option<&'static str>,
     pub hint_notice: Option<&'static str>,
     pub comparison: super::documents::Comparison,
@@ -247,7 +249,10 @@ impl Desktop {
             {
                 return;
             }
-            if !self.ui.menu.is_empty() {
+            if self.session.turn_menu.is_some() {
+                self.close_turn_menu();
+                w.focus(&self.focus, cx);
+            } else if !self.ui.menu.is_empty() {
                 self.ui.menu.clear();
             } else if !self.ui.picker.is_empty() && self.ui.visible(Page::Models) {
                 self.ui.picker.clear();
@@ -323,7 +328,7 @@ impl Desktop {
             } else if focused("language_search") {
                 A::LanguageAdd("")
             } else if focused("speaker")
-                && (self.ui.modal == Some(Page::Speaker)
+                && (self.session.turn_menu.is_some() && !self.session.turn_actions
                     || self.ui.modal.is_none()
                         && self.session.tab == Tab::Quality
                         && self.editing.is_some())
@@ -386,6 +391,15 @@ impl Desktop {
         self.ui.remove(p);
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
     }
+    pub(super) fn close_turn_menu(&mut self) {
+        if self.session.turn_menu.take().is_some() {
+            self.session.turn_actions = false;
+            self.session.reinterpret = None;
+            self.editing = None;
+            self.speaker_target = None;
+        }
+    }
+
     pub(super) fn close_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ui.modal == Some(Page::Update) && self.busy.is_some() {
             return;
@@ -398,11 +412,7 @@ impl Desktop {
             let _ = crate::teams_test(&self.backend, "stop".into(), String::new());
         }
         w.focus(&self.focus, cx);
-        if self.ui.modal.take() == Some(Page::Speaker) {
-            self.session.reinterpret = None;
-            self.editing = None;
-            self.speaker_target = None;
-        }
+        self.ui.modal = None;
         self.ui.menu.clear();
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
     }
@@ -487,6 +497,7 @@ impl Desktop {
                 }
             }
             A::Tab(arg) if !self.recording && self.id.is_some() => {
+                self.close_turn_menu();
                 if self.session.tab == Tab::Quality && self.progress.is_some() {
                     return Ok(());
                 }

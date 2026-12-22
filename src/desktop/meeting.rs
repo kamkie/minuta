@@ -577,6 +577,7 @@ impl Desktop {
         }
         let generation = self.generation;
         let selected = self.session.correction;
+        let open_turn = self.session.turn_menu;
         let transcript = list(self.list.clone(), move |i, _, cx| {
             let mut slot = column().w_full().flex_shrink_0();
             if let Some(entries) = private.get(&i) {
@@ -759,25 +760,46 @@ impl Desktop {
                         c.foreground
                     })
                     .font_weight(FontWeight::BOLD)
-                    .max_w(relative(0.35))
                     .truncate()
                     .child(name.clone());
-                if !editable {
-                    r = r.child(person);
-                } else {
-                    let weak = weak.clone();
+                if let Some(turn) = turns.get(i).filter(|_| editable) {
+                    let id = turn.turn_id;
+                    let view = weak.clone();
+                    let content = weak.clone();
+                    let trigger = Button::new(("speaker", i))
+                        .ghost()
+                        .small()
+                        .h(px(22.))
+                        .px_0()
+                        .max_w(px(width * 0.35))
+                        .accessibility_label(name)
+                        .child(person.underline());
                     r = r.child(
-                        person
-                            .id(("speaker", i))
-                            .role(Role::Button)
-                            .aria_label(name)
-                            .test_support()
-                            .cursor_pointer()
-                            .underline()
-                            .on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |v, cx| v.click(A::Edit(i), w, cx));
-                            }),
+                        gpui_kit::component::popover::Popover::new(format!(
+                            "speaker-menu-{generation}-{id}"
+                        ))
+                        .trigger(trigger)
+                        .open(open_turn == Some(id))
+                        .on_open_change(move |open, w, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                if v.generation == generation {
+                                    if *open && v.turns.get(i).is_some_and(|r| r.turn_id == id) {
+                                        v.click(A::Edit(i), w, cx);
+                                    } else if !*open && v.session.turn_menu == Some(id) {
+                                        v.close_turn_menu();
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .content(move |_, w, cx| {
+                            content
+                                .update(cx, |v, cx| v.turn_menu(w, cx))
+                                .unwrap_or_else(|_| div())
+                        }),
                     );
+                } else {
+                    r = r.child(person.max_w(relative(0.35)));
                 }
             }
             slot.child(

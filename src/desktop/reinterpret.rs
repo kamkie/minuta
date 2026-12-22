@@ -75,11 +75,16 @@ impl Desktop {
                 self.busy.is_none() && !self.session.stopping,
                 cx,
             )
-            .label(label),
+            .w_full()
+            .child(
+                view::left_row()
+                    .child(view::icon(Glyph::Headphones, 16., cx))
+                    .child(label),
+            ),
         )
         .child(self.small(tr(
-            "gpt-transcribe · Selected audio only · API charges apply",
-            "gpt-transcribe · Tylko wybrany fragment · Opłata za API",
+            "gpt-transcribe · Selected clip only · Paid API",
+            "gpt-transcribe · Wybrany fragment · Płatne API",
         )))
     }
 
@@ -260,7 +265,7 @@ impl Desktop {
         self.session.socket.invalidate();
         self.discard_held_hints();
         self.session.inspect_pending = true;
-        self.close_modal(w, cx);
+        self.close_turn_menu();
         self.save_topics(cx)?;
         self.meeting_event(json!({"kind":"reinterpret_applied","turn_id":id}));
         self.ui

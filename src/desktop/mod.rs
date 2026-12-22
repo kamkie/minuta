@@ -226,7 +226,6 @@ enum Page {
     History,
     Locale,
     Merge,
-    Speaker,
 }
 
 struct Reply {
