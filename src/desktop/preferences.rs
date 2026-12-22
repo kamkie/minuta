@@ -362,9 +362,7 @@ impl Desktop {
                 ],
                 cx,
             ))
-            .child(self.small(t(
-                "Fast groups nearby turns for less time and can use more requests.",
-            )));
+            .child(self.small(t("Fast analyzes completed turns immediately.")));
         if speech != "whisper" {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];
@@ -729,9 +727,22 @@ impl Desktop {
                     )
                     .child(self.button(A::Reset(key.to_owned()), t("Restore defaults"), cx));
                 if id == "hint" {
-                    d=d.child(self.toggle(Flag::UseQa,t("Use the latest question and answer in hints"),self.prefs.use_qa,cx))
-               .child(self.toggle(Flag::Listen,t("Suggest follow-ups while listening"),self.prefs.listen,cx))
-               .child(self.small(t("Uses live captions during long turns. Additional hints can increase API costs.")));
+                    d = d
+                        .child(self.toggle(
+                            Flag::UseQa,
+                            t("Use the latest question and answer in hints"),
+                            self.prefs.use_qa,
+                            cx,
+                        ))
+                        .child(self.toggle(
+                            Flag::Listen,
+                            t("Suggest follow-ups while listening"),
+                            self.prefs.listen,
+                            cx,
+                        ))
+                        .child(self.small(t(
+                            "Checks pending follow-ups and includes live captions with new turns.",
+                        )));
                 }
             }
         }
