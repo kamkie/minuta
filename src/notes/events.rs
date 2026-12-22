@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub(super) const SCHEMA: &str = r#"
 Minuta v1 input. Each batch updates the same meeting. Keep unchanged state across batches. Apply events in order, then give one board JSON response in the existing output schema.
 T[turn_id,index,speaker,text,time,display_text?,muted?] adds or corrects a transcript turn. J means Ja, R means Rozmówcy. Text is evidence, display_text is the corrected rendering. The latest three audible turns supply recent_evidence.
-H[id,text,metadata] defines a hint. An integer instead of text copies the text at that zero-based position in your immediately preceding hints response. Metadata holds the app's accepted intent, kind and topic.
+H[id,text,metadata] defines a hint. An integer instead of text copies the text at that zero-based position in your immediately preceding hints response. Metadata holds the app's accepted intent, kind and topic. M[id,patch] updates its metadata.
 S[list,ids] replaces an ordered list of H ids. active = active_hints, shown = guidance.current, recent = recent_hints. Use the zero-based position in active for addressed and in shown for update. H ids identify records across list changes.
 O[id,details] updates an opportunity for that hint. R[id,details] records resolved evidence. D[direction] sets private_direction. A null direction clears it.
 P[topic_id,patch] updates a topic. C[patch] updates other meeting fields, G[patch] updates guidance. Patches merge recursively by field. Questions and related entries can be keyed by intent and entry_id. Arrays replace values. {"$delete":true} removes the corresponding field or record.
@@ -16,6 +16,7 @@ B[first_new,hint_mode] completes the batch. Use T indices from first_new onward 
 pub(super) struct State {
     // IDs are local to the authenticated response chain.
     ids: HashMap<String, usize>,
+    metadata: Vec<Value>,
     recent: HashMap<String, usize>,
     topics: Value,
     controls: Value,
@@ -95,17 +96,28 @@ fn hint(state: &mut State, prev: &State, events: &mut Vec<String>, row: &Value) 
     {
         fields["topic"] = json!(id);
     }
-    let key = json!([text, fields]).to_string();
+    // Visible, pending and resolved views carry different optional fields.
+    let key = json!([text, fields["intent"], fields["topic"]]).to_string();
     let next = state.ids.len();
-    *state.ids.entry(key).or_insert_with(|| {
-        let source = prev
-            .proposals
-            .iter()
-            .position(|v| v["text"] == text)
-            .map_or_else(|| json!(text), |index| json!(index));
-        events.push(format!("H{}", json!([next, source, fields])));
-        next
-    })
+    if let Some(&id) = state.ids.get(&key) {
+        let known = &mut state.metadata[id];
+        let changes = fields.as_object_mut().unwrap();
+        changes.retain(|k, v| known.get(k) != Some(v));
+        if !changes.is_empty() {
+            known.as_object_mut().unwrap().extend(changes.clone());
+            events.push(format!("M{}", json!([id, fields])));
+        }
+        return id;
+    }
+    state.metadata.push(fields.clone());
+    state.ids.insert(key, next);
+    let source = prev
+        .proposals
+        .iter()
+        .position(|v| v["text"] == text)
+        .map_or_else(|| json!(text), |index| json!(index));
+    events.push(format!("H{}", json!([next, source, fields])));
+    next
 }
 
 fn project_hints(state: &mut State, prev: &State, events: &mut Vec<String>) {
@@ -195,6 +207,7 @@ pub(super) fn batch(snapshot: &Value, previous: Option<(&Value, &State)>) -> (St
     let (old, prev) = previous.unwrap_or((&Value::Null, &empty));
     let mut state = State {
         ids: prev.ids.clone(),
+        metadata: prev.metadata.clone(),
         controls: snapshot.clone(),
         ..State::default()
     };
@@ -355,6 +368,20 @@ mod tests {
         );
         let (_, recovered) = batch(&current, None);
         assert_eq!(text(&recovered).matches("Cost?").count(), 1);
+    }
+
+    #[test]
+    fn optional_hint_fields_do_not_split_one_hint_across_views() {
+        let base = json!({"text":"When?","topic":"a","intent":"date","kind":"ask"});
+        let live = json!({"active_hints":[base],"guidance":{"current":[
+            {"id":"a","text":"When?","intent":"date","kind":"ask","subject":"Timing"}]}});
+        let (state, seed) = batch(&live, None);
+        assert_eq!(text(&seed).matches("When?").count(), 1);
+        assert!(text(&seed).contains(r#"M[0,{"subject":"Timing"}]"#));
+        let resolved = json!({"guidance":{"resolved":[{"text":"When?","intent":"date","topic":"a","turn_id":5}]}});
+        let (_, next) = batch(&resolved, Some((&live, &state)));
+        assert!(text(&next).contains(r#"R[0,{"turn_id":5}]"#));
+        assert!(!text(&next).contains("When?"));
     }
 
     #[test]
