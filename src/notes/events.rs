@@ -8,7 +8,7 @@ Minuta v1 input. Each batch updates the same meeting. Keep unchanged state acros
 T[turn_id,index,speaker,text,time,display_text?,muted?] adds or corrects a transcript turn. J means Ja, R means Rozmówcy. Text is evidence, display_text is the corrected rendering. The latest three audible turns supply recent_evidence.
 H[id,text,metadata] defines a hint. An integer instead of text copies the text at that zero-based position in your immediately preceding hints response. Metadata holds the app's accepted intent, kind and topic. M[id,patch] updates its metadata.
 S[list,ids] replaces an ordered list of H ids. active = active_hints, shown = guidance.current, recent = recent_hints. Use the zero-based position in active for addressed and in shown for update. H ids identify records across list changes.
-O[id,details] updates an opportunity for that hint. R[id,details] records resolved evidence. D[direction] sets private_direction. A null direction clears it.
+O[history,details] updates an opportunity by history index. Its hint field is the H id. R[id,details] records resolved evidence. D[direction] sets private_direction. A null direction clears it.
 P[topic_id,patch] updates a topic. C[patch] updates other meeting fields, G[patch] updates guidance. Patches merge recursively by field. Questions and related entries can be keyed by intent and entry_id. Arrays replace values. {"$delete":true} removes the corresponding field or record.
 B[first_new,hint_mode] completes the batch. Use T indices from first_new onward for new evidence, citing turn_id in your answer. A batch can request help without fresh speech. Use the latest local state to reconcile your previous suggestions."#;
 
@@ -155,7 +155,15 @@ fn project_hints(state: &mut State, prev: &State, events: &mut Vec<String>) {
                 for key in ["text", "intent", "kind", "topic", "experiment", "subject"] {
                     data.remove(key);
                 }
-                details[id.to_string()] = Value::Object(data);
+                let key = if name == "opportunities" {
+                    data.insert("hint".into(), json!(id));
+                    data.remove("history")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(id as u64)
+                } else {
+                    id as u64
+                };
+                details[key.to_string()] = Value::Object(data);
             }
         }
         match name {
@@ -357,17 +365,34 @@ mod tests {
         let (state, delta) = batch(&current, Some((&start, &state)));
         let wire = text(&delta);
         assert!(wire.contains("H[0,1,") && !wire.contains("Cost?"));
-        assert!(wire.contains(r#"S["shown",[0]]"#) && wire.contains("O[0,"));
+        assert!(wire.contains(r#"S["shown",[0]]"#) && wire.contains("O[5,"));
         let mut next = current.clone();
         next["guidance"]["current"] = json!([]);
         next["guidance"]["opportunities"] = json!([]);
         let (_, delta) = batch(&next, Some((&current, &state)));
         assert_eq!(
             text(&delta),
-            "O[0,{\"$delete\":true}]\nS[\"shown\",[]]\nB[0,\"auto\"]"
+            "O[5,{\"$delete\":true}]\nS[\"shown\",[]]\nB[0,\"auto\"]"
         );
         let (_, recovered) = batch(&current, None);
         assert_eq!(text(&recovered).matches("Cost?").count(), 1);
+    }
+
+    #[test]
+    fn equal_wording_preserves_separate_opportunities() {
+        let rows = json!({"guidance":{"opportunities":[
+            {"history":7,"text":"Who?","state":"pending"},
+            {"history":8,"text":"Who?","state":"unaddressed"}]}});
+        let (state, seed) = batch(&rows, None);
+        assert_eq!(text(&seed).matches("Who?").count(), 1);
+        assert!(text(&seed).contains("O[7,") && text(&seed).contains("O[8,"));
+        let mut next = rows.clone();
+        next["guidance"]["opportunities"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let (_, events) = batch(&next, Some((&rows, &state)));
+        assert_eq!(text(&events), "O[7,{\"$delete\":true}]\nB[null,\"auto\"]");
     }
 
     #[test]
