@@ -1791,7 +1791,7 @@ impl Desktop {
     }
     fn log_hint_save_failure(&mut self, mut run: hints::HintRun) {
         run.discard(&mut self.hints);
-        run.timing.shown = run.preview.len();
+        run.timing.shown = 0;
         if run.preview.is_empty() {
             run.timing.first_visible_ms = None;
         }

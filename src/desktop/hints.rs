@@ -526,7 +526,7 @@ impl HintRun {
                 continue;
             }
             self.timing.visible();
-            self.timing.shown += 1;
+            self.timing.previewed += 1;
             self.preview.push(h.hint_id);
             live.push(h);
         }
@@ -558,14 +558,18 @@ impl HintRun {
         ms: u64,
     ) -> &'static str {
         let selected = self.ranked(items, state, live, false);
-        let outcome = if !selected.is_empty() || self.timing.first_visible_ms.is_some() {
+        let outcome = if !selected.is_empty()
+            || live
+                .iter()
+                .any(|h| h.pinned && !h.hidden && self.preview.contains(&h.hint_id))
+        {
             "shown"
         } else if items.iter().any(|v| v["kind"].is_string()) {
             "filtered"
         } else {
             "silent"
         };
-        self.timing.shown = self.timing.shown.max(selected.len());
+        self.timing.shown = selected.len();
         self.discard(live);
         if !selected.is_empty() {
             self.timing.visible();
@@ -818,6 +822,20 @@ mod tests {
         );
         run.publish(again, &mut loaded, &mut live, 2);
         assert_eq!(live.len(), 1);
+    }
+
+    #[test]
+    fn retired_preview_does_not_count_as_a_published_reply() {
+        let mut run = HintRun::default();
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let raw = r#"{"kind":"reply","text":"Friday works"}"#;
+        run.preview(raw, &state, &mut live);
+        run.skip_reply = true;
+        assert_eq!(run.publish(raw, &mut state, &mut live, 100), "filtered");
+        assert!(live[0].hidden);
+        assert_eq!((run.timing.previewed, run.timing.shown), (1, 0));
+        assert!(run.timing.first_visible_ms.is_some());
     }
 
     #[test]
