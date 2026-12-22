@@ -300,9 +300,13 @@ impl Request {
         // A board continuation already has the complete task in its history.
         // A seed, retry, or change in wording needs the full developer message.
         let task = match parent {
-            Some(p) if self.lane == "board" && p.task == self.task => {
-                "Continue the same meeting board task with this update. Omitted board and hint history fields are unchanged. Return the next JSON delta."
-                    .to_owned()
+            Some(p) if self.lane == "board" => {
+                let instructions = if p.task == self.task {
+                    "Continue the same meeting board task with this update. Return the next JSON delta."
+                } else {
+                    &self.task
+                };
+                format!("{instructions}\nOmitted board and hint history fields are unchanged.")
             }
             // The developer protocol persists across all continuations of a board seed.
             None if self.lane == "board" && self.snapshot["guidance"]["live_hints"].is_null() => {
@@ -947,6 +951,13 @@ mod tests {
         let mut same = submit_board("Include highlights");
         let delta = read_frame(&mut ws, "board", Some("id-board")).await;
         assert_ne!(delta["input"][0], seed["input"][0]);
+        let omission = "Omitted board and hint history fields are unchanged.";
+        assert!(
+            delta["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(omission)
+        );
         send(
             &mut ws,
             json!({"type":"error","stream_id":"board","code":"previous_response_not_found"}),
@@ -956,7 +967,10 @@ mod tests {
         done(&mut ws, "board", &mut same).await;
         let mut changed = submit_board("Omit highlights");
         let update = read_frame(&mut ws, "board", Some("id-board")).await;
-        assert_eq!(update["input"][0]["content"][0]["text"], "Omit highlights");
+        assert_eq!(
+            update["input"][0]["content"][0]["text"],
+            format!("Omit highlights\n{omission}")
+        );
         done(&mut ws, "board", &mut changed).await;
     }
 
