@@ -1676,7 +1676,6 @@ impl Desktop {
                 }
             }
             A::Edit(index) if self.busy.is_none() => {
-                self.close_turn_menu();
                 let (Some(line), Some(turn)) = (self.lines.get(index), self.turns.get(index))
                 else {
                     return Ok(());
@@ -1686,6 +1685,9 @@ impl Desktop {
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
+                // Replacing an open menu keeps the current scroll anchor.
+                self.session.reinterpret = None;
+                self.session.turn_actions = false;
                 self.session.turn_menu = Some(turn.turn_id);
                 if self.recording && self.list.is_following_tail() {
                     self.session.resume_tail = true;

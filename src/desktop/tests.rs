@@ -1972,10 +1972,13 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
             v.recording = true;
             v.begin_session();
             v.list.set_follow_mode(super::FollowMode::Tail);
-            v.captions("[00:02] Ja · Check delivery".into(), cx);
+            v.captions(
+                "[00:01] Ada · Hello\n[00:02] Ja · Check delivery".into(),
+                cx,
+            );
         });
         w.render_frame(cx);
-        w.click(("speaker", 0usize), cx);
+        w.click(("speaker", 1usize), cx);
         w.render_frame(cx);
         assert!(entity.read(cx).ui.modal.is_none());
         assert_eq!(w.find("MicLabel(\"Ja\")").checked(), Some(true));
@@ -1995,6 +1998,12 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert_eq!(w.find_all("UseTurn(Note)").len(), 1);
+        let before = w.find(("speaker", 0usize)).bounds();
+        w.click(("speaker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).editing, Some(0));
+        assert_eq!(w.find(("speaker", 0usize)).bounds(), before);
+        assert!(!entity.read(cx).list.is_following_tail());
         entity.update(cx, |v, cx| {
             v.captions("[00:02] Ja · Corrected\n[00:04] Ada · Later".into(), cx);
             assert!(v.session.turn_menu.is_none());
