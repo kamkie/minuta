@@ -508,7 +508,15 @@ impl Desktop {
         self.hover && self.hints.iter().any(|h| !h.hidden && !h.pinned)
     }
 
-    pub(super) fn preview_hints(&mut self, from: usize, cx: &App) {
+    pub(super) fn preview_hints(&mut self, cx: &mut Context<Self>) {
+        let (Some(stream), Some(run)) =
+            (self.streams.get("memory"), self.session.hint_run.as_ref())
+        else {
+            return;
+        };
+        if run.preview_at.is_some() || stream.output.len() <= run.preview_offset {
+            return;
+        }
         if self.paused
             || !self.recording
             || self.session.finishing
@@ -523,13 +531,15 @@ impl Desktop {
             return;
         }
         let ms = self.ms();
-        let goal = self.get("goal", cx);
-        if let Some(run) = &mut self.session.hint_run
-            && run.goal == goal
-            && run.preview_at.is_none()
-            && let Some(items) = crate::notes::streamed_hints(&self.streams["memory"].output, from)
-        {
+        if run.goal != self.get("goal", cx) {
+            return;
+        }
+        let items = crate::notes::streamed_hints(&stream.output, run.preview_offset);
+        let run = self.session.hint_run.as_mut().unwrap();
+        run.preview_offset = stream.output.len();
+        if let Some(items) = items {
             run.preview_items(&items, &self.topics, &mut self.hints, ms);
+            cx.notify();
         }
     }
 
@@ -3966,7 +3976,12 @@ mod tests {
                 let automatic = sent(v);
                 let prefix = r#"{"phase":"discussion","hints":[{"kind":"suggest","text":"Set a deadline for the decision."}],"changes":["#;
                 v.streams.get_mut("memory").unwrap().output = prefix.into();
-                v.preview_hints(0,cx);
+                v.paused = true;
+                v.preview_hints(cx);
+                assert!(v.hints.is_empty());
+                v.paused = false;
+                v.preview_hints(cx);
+                v.preview_hints(cx);
                 assert_eq!(v.hints.len(),1);
                 assert!(v.hints[0].record.is_none());
                 let card = v.hints[0].hint_id;

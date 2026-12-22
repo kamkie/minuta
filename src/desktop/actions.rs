@@ -1049,22 +1049,15 @@ impl Desktop {
             cx.notify();
         }
         self.update_activity(now, cx);
-        let mut board_delta = None;
         for (&mode, stream) in &mut self.streams {
-            let from = stream.output.len();
             if stream.drain(mode) {
-                if mode == "memory" {
-                    board_delta = Some(from);
-                }
                 if mode == "ask" {
                     self.ui.answer_scroll.scroll_to_bottom();
                 }
                 cx.notify();
             }
         }
-        if let Some(from) = board_delta {
-            self.preview_hints(from, cx);
-        }
+        self.preview_hints(cx);
         if let Some(rx) = &self.progress
             && let Some((i, n)) = rx.try_iter().last()
         {
