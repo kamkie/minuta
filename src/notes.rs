@@ -228,6 +228,22 @@ First test whether recent_evidence directly settles every part of an exact curre
 
 const RESOLUTION_RULES: &str = "Use resolution answered, completed, attempted, tested_passed, tested_failed, rejected or superseded. When a participant confirms performing a requested attempt or retry, use attempted for the attempt when the result is unknown. A separate open issue can track the outcome. A report of the result completes the attempt even if the feature failed. Resolve that cue as tested_failed or tested_passed, and keep the resulting issue separate. Only resolve when new speech directly answers, completes, explicitly rejects or supersedes that exact suggestion. Compare the requested action and conditions with quoted evidence. Resolve an attempt independently from verification of its outcome. A working prerequisite does not prove a test ran. Rejection needs explicit words declining that particular action. When uncertain omit the resolution. Feedback about hints, reading them aloud, generic acknowledgments, unrelated turns, plans and discussion of a neighboring control do not qualify. Keeping the main cost bar says nothing about a separate correction cost. Quote exact evidence, including case and punctuation. Avoid checks contradicted by guidance.minuta, including microphone checks when microphone_active. Do not execute app commands.";
 
+// Only a complete top-level hints array can be presented before the board is finished.
+pub(super) fn streamed_hints(raw: &str, from: usize) -> Option<Vec<Value>> {
+    let start = raw.find('{')?;
+    for (offset, _) in raw[from..].match_indices(']') {
+        let Some(prefix) = raw.get(start..=from + offset) else {
+            continue;
+        };
+        if let Ok(mut root) = serde_json::from_str::<Value>(&format!("{prefix}}}"))
+            && let Value::Array(items) = root["hints"].take()
+        {
+            return Some(items);
+        }
+    }
+    None
+}
+
 fn request_body(
     model: &str,
     mode: &str,

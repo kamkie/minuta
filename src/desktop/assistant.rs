@@ -139,22 +139,6 @@ fn analysis_body(raw: &str) -> Option<Value> {
     serde_json::from_str(raw.get(raw.find('{')?..=raw.rfind('}')?)?).ok()
 }
 
-// Only a complete top-level hints array can be presented before the board is finished.
-fn streamed_hints(raw: &str, from: usize) -> Option<Vec<Value>> {
-    let start = raw.find('{')?;
-    for (offset, _) in raw[from..].match_indices(']') {
-        let Some(prefix) = raw.get(start..=from + offset) else {
-            continue;
-        };
-        if let Ok(mut root) = serde_json::from_str::<Value>(&format!("{prefix}}}"))
-            && let Value::Array(items) = root["hints"].take()
-        {
-            return Some(items);
-        }
-    }
-    None
-}
-
 pub(super) fn merge_memory(
     topics: &mut store::MeetingTopics,
     transcript: &str,
@@ -543,7 +527,7 @@ impl Desktop {
         if let Some(run) = &mut self.session.hint_run
             && run.goal == goal
             && run.preview_at.is_none()
-            && let Some(items) = streamed_hints(&self.streams["memory"].output, from)
+            && let Some(items) = crate::notes::streamed_hints(&self.streams["memory"].output, from)
         {
             run.preview_items(&items, &self.topics, &mut self.hints, ms);
         }
@@ -3306,12 +3290,12 @@ mod tests {
     #[test]
     fn only_a_complete_top_level_hint_list_streams() {
         let prefix = r#"{"phase":"discussion","hints":[{"kind":"reply","text":"Try ] here"}"#;
-        assert!(super::streamed_hints(prefix, 0).is_none());
-        assert!(super::streamed_hints(r#"{"changes":[{"hints":[]"#, 0).is_none());
+        assert!(crate::notes::streamed_hints(prefix, 0).is_none());
+        assert!(crate::notes::streamed_hints(r#"{"changes":[{"hints":[]"#, 0).is_none());
         let next = format!("{prefix}],\"changes\":[");
-        let items = super::streamed_hints(&next, prefix.len()).unwrap();
+        let items = crate::notes::streamed_hints(&next, prefix.len()).unwrap();
         assert_eq!(items[0]["text"], "Try ] here");
-        assert!(super::streamed_hints(&next, next.len()).is_none());
+        assert!(crate::notes::streamed_hints(&next, next.len()).is_none());
     }
 
     #[test]
