@@ -2,9 +2,6 @@ use super::view::{column, heading, row};
 use super::*;
 
 pub(super) fn name(p: Page) -> &'static str {
-    if p == Page::Speaker {
-        return tr("Transcript actions", "Akcje wypowiedzi");
-    }
     if p == Page::Merge {
         return tr("Merge topics", "Połącz tematy");
     }
@@ -150,50 +147,6 @@ impl Desktop {
             Page::Costs => self.costs(cx),
             Page::Topics => self.topics_view(cx),
             Page::Keys => self.keys(cx),
-            Page::Speaker
-                if self
-                    .speaker_target
-                    .as_ref()
-                    .is_some_and(|(_, line)| live::local(actions::split_line(line).1)) =>
-            {
-                let lang = crate::i18n::current();
-                let mut panel = d.child(self.small(tr(
-                    "Change attribution only. No command will run.",
-                    "Zmień oznaczenie wypowiedzi. Polecenie nie zostanie wykonane.",
-                )));
-                for label in ["Ja", live::MUTED, live::COMMAND] {
-                    panel = panel.child(self.button(A::MicLabel(label), lang.speaker(label), cx));
-                }
-                panel
-                    .child(self.turn_actions(cx))
-                    .child(self.button(A::Close, t("Cancel"), cx))
-            }
-            Page::Speaker => d
-                .child(
-                    self.speaker_target
-                        .as_ref()
-                        .map(|(_, s)| crate::i18n::current().transcript(s))
-                        .unwrap_or_default(),
-                )
-                .child(self.field("speaker", t("Speaker")))
-                .child(self.turn_actions(cx))
-                .child(
-                    row()
-                        .justify_end()
-                        .gap_1p5()
-                        .child(self.button(A::Unknown, t("Others"), cx))
-                        .child(self.button(A::Close, t("Cancel"), cx))
-                        .child(self.button(A::Speaker, t("Save"), cx).primary()),
-                )
-                .child(
-                    self.button(
-                        A::Channel,
-                        t("Apply to all computer audio (1:1), keeping manual edits"),
-                        cx,
-                    )
-                    .h_auto()
-                    .py_2(),
-                ),
             Page::Locale => d
                 .child(self.small(tr(
                     "Your transcription languages will stay the same.",

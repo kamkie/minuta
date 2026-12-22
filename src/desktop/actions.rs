@@ -46,6 +46,8 @@ pub(super) enum UiAction {
     Later(usize),
     Reopen(usize),
     Edit(usize),
+    TurnActions(bool),
+    CloseTurn,
     Speaker,
     MicLabel(&'static str),
     UseTurn(talk::UseTurn),
@@ -567,6 +569,36 @@ impl Desktop {
                         }
                     }
                 }
+            }
+        }
+        if let Some(id) = self.session.turn_menu {
+            // The other audio channel may insert an earlier turn while a paid
+            // retry is in flight. Track the selected utterance across that move.
+            let target = rows.iter().position(|row| row.turn_id == id);
+            if let Some(i) = target
+                && let Some(line) = lines.get(i)
+                && let Some((old, previous)) = &self.speaker_target
+                && self.turns.get(*old).is_some_and(|row| {
+                    row.raw_text == rows[i].raw_text && row.manual_edit == rows[i].manual_edit
+                })
+                && split_line(previous).2 == split_line(line).2
+                && self
+                    .session
+                    .reinterpret
+                    .as_ref()
+                    .is_none_or(|retry| retry.row == rows[i])
+            {
+                self.speaker_target = Some((i, line.clone()));
+                self.editing = Some(i);
+            } else {
+                if self.session.reinterpret.is_some() {
+                    self.message = tr(
+                        "Audio review closed because the turn changed.",
+                        "Zamknięto odsłuch, bo wypowiedź się zmieniła.",
+                    )
+                    .into();
+                }
+                self.close_turn_menu();
             }
         }
         let groups = meeting::overlaps(&rows);
@@ -1644,7 +1676,8 @@ impl Desktop {
                 }
             }
             A::Edit(index) if self.busy.is_none() => {
-                let Some(line) = self.lines.get(index) else {
+                let (Some(line), Some(turn)) = (self.lines.get(index), self.turns.get(index))
+                else {
                     return Ok(());
                 };
                 let (_, speaker, text) = split_line(line);
@@ -1652,7 +1685,18 @@ impl Desktop {
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
-                self.open_modal(Page::Speaker, w, cx);
+                // Replacing an open menu keeps the current scroll anchor.
+                self.session.reinterpret = None;
+                self.session.turn_actions = false;
+                self.session.turn_menu = Some(turn.turn_id);
+                if self.recording && self.list.is_following_tail() {
+                    self.session.resume_tail = true;
+                    self.list.set_follow_mode(FollowMode::Normal);
+                }
+            }
+            A::CloseTurn => self.close_turn_menu(),
+            A::TurnActions(actions) => {
+                self.session.turn_actions = actions;
             }
             A::UseTurn(op) => self.use_turn(op, w, cx)?,
             A::RetryAudio => self.retry_audio(w, cx)?,
@@ -2017,9 +2061,7 @@ impl Desktop {
                 }
             }
         }
-        if self.ui.modal == Some(Page::Speaker) {
-            self.close_modal(w, cx);
-        }
+        self.close_turn_menu();
         self.editing = None;
         Ok(())
     }

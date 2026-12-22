@@ -75,11 +75,16 @@ impl Desktop {
                 self.busy.is_none() && !self.session.stopping,
                 cx,
             )
-            .label(label),
+            .w_full()
+            .child(
+                view::left_row()
+                    .child(view::icon(Glyph::Headphones, 16., cx))
+                    .child(label),
+            ),
         )
         .child(self.small(tr(
-            "gpt-transcribe · Selected audio only · API charges apply",
-            "gpt-transcribe · Tylko wybrany fragment · Opłata za API",
+            "gpt-transcribe · Selected clip only · Paid API",
+            "gpt-transcribe · Wybrany fragment · Płatne API",
         )))
     }
 
@@ -255,12 +260,16 @@ impl Desktop {
             confidence: 1.,
             vocabulary: false,
         });
-        self.apply_corrections(vec![row], cx)?;
+        let review = self.session.reinterpret.take();
+        if let Err(error) = self.apply_corrections(vec![row], cx) {
+            self.session.reinterpret = review;
+            return Err(error);
+        }
         self.session.revision += 1;
         self.session.socket.invalidate();
         self.discard_held_hints();
         self.session.inspect_pending = true;
-        self.close_modal(w, cx);
+        self.close_turn_menu();
         self.save_topics(cx)?;
         self.meeting_event(json!({"kind":"reinterpret_applied","turn_id":id}));
         self.ui
@@ -289,6 +298,34 @@ mod tests {
         assert_eq!(super::wording("Two  words. \n"), "Two words.");
     }
     #[gpui_kit::test]
+    fn audio_review_tracks_a_turn_across_late_insertions(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.captions("[00:05] Ada · Friday".into(), cx);
+                v.click(A::Edit(0), w, cx);
+                let row = v.turns[0].clone();
+                v.session.reinterpret = Some(RetryTurn {
+                    row: row.clone(),
+                    proposal: None,
+                    token: Arc::new(()),
+                });
+                v.update_captions(
+                    "[00:02] Ja · When?\n[00:05] Ada · Friday".into(),
+                    vec![store::TranscriptTurn::new(2, "When?"), row.clone()],
+                    cx,
+                );
+                assert_eq!(v.editing, Some(1));
+                assert_eq!(v.speaker_target.as_ref().unwrap().0, 1);
+                assert_eq!(v.session.reinterpret.as_ref().unwrap().row, row);
+                v.captions("[00:02] Ja · When?".into(), cx);
+                assert!(v.session.turn_menu.is_none() && v.session.reinterpret.is_none());
+                assert!(!v.message.is_empty());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn explicit_audio_review_preserves_the_original_and_rejects_stale_results(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -310,6 +347,7 @@ mod tests {
                 v.session.reinterpret.as_mut().unwrap().row = row.clone();
                 v.set("edit", "Corrected", w, cx);
                 v.apply_audio(w, cx).unwrap();
+                assert!(v.message.is_empty());
                 let saved = store::document(&v.backend.root.join(v.id.as_ref().unwrap())).unwrap();
                 assert_eq!(saved.turns[0].raw_text, row.raw_text);
                 assert_eq!(saved.turns[0].visible(), "Corrected");

@@ -875,7 +875,13 @@ fn archived_transcript_scrollbar_moves_and_exposes_audio_retry(cx: &mut TestAppC
         w.click(("speaker", 12usize), cx);
         w.render_frame(cx);
         assert_eq!(entity.read(cx).editing, Some(12));
+        assert!(entity.read(cx).ui.modal.is_none());
+        assert!(w.find_all("RetryAudio").is_empty());
+        w.click("TurnActions(true)", cx);
+        w.render_frame(cx);
         assert_eq!(w.find_all("RetryAudio").len(), 1);
+        w.press("escape", cx);
+        assert!(entity.read(cx).session.turn_menu.is_none());
     });
 }
 
@@ -1959,11 +1965,62 @@ fn language_theme_and_editor_hotkeys(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
-fn speaker_dialog_and_update_guard(cx: &mut TestAppContext) {
+fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.list.set_follow_mode(super::FollowMode::Tail);
+            v.captions(
+                "[00:01] Ada · Hello\n[00:02] Ja · Check delivery".into(),
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        w.click(("speaker", 1usize), cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).ui.modal.is_none());
+        assert_eq!(w.find("MicLabel(\"Ja\")").checked(), Some(true));
+        assert!(w.find_all("UseTurn(Command)").is_empty());
+        w.click("TurnActions(true)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("UseTurn(Note)").len(), 1);
+        assert!(w.find_all("MicLabel(\"Ja\")").is_empty());
+        entity.update(cx, |v, cx| {
+            assert!(!v.list.is_following_tail());
+            let mut text = v.transcript.clone();
+            for second in 4..55 {
+                text.push_str(&format!("\n[00:{second:02}] Ada · Another turn"));
+            }
+            v.captions(text, cx);
+            assert!(v.session.turn_menu.is_some());
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("UseTurn(Note)").len(), 1);
+        let before = w.find(("speaker", 0usize)).bounds();
+        w.click(("speaker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).editing, Some(0));
+        assert_eq!(w.find(("speaker", 0usize)).bounds(), before);
+        assert!(!entity.read(cx).list.is_following_tail());
+        entity.update(cx, |v, cx| {
+            v.captions("[00:02] Ja · Corrected\n[00:04] Ada · Later".into(), cx);
+            assert!(v.session.turn_menu.is_none());
+            assert!(v.list.is_following_tail());
+            assert!(v.speaker_target.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn speaker_menu_and_update_guard(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.captions("[00:02] Ada (?) · Hello".into(), cx);
+            v.saved_transcript();
+            v.click(A::Tab(super::Tab::Full), w, cx);
             v.busy = Some("Loading");
             v.click(A::Edit(0), w, cx);
             assert!(v.ui.modal.is_none());
@@ -1971,17 +2028,18 @@ fn speaker_dialog_and_update_guard(cx: &mut TestAppContext) {
             v.streams
                 .insert("memory", super::Reply::new(std::sync::mpsc::channel().1));
             v.click(A::Edit(0), w, cx);
-            assert_eq!(v.ui.modal, Some(Page::Speaker));
+            assert!(v.ui.modal.is_none());
+            assert!(v.session.turn_menu.is_some());
             v.streams.clear();
             assert_eq!(v.get("speaker", cx), "Ada");
         });
         w.render_frame(cx);
         w.click("Unknown", cx);
         assert_eq!(entity.read(cx).get("speaker", cx), "Others");
-        assert_eq!(entity.read(cx).ui.modal, Some(Page::Speaker));
+        assert!(entity.read(cx).session.turn_menu.is_some());
         entity.update(cx, |v, cx| {
             v.click(A::Channel, w, cx);
-            assert!(v.ui.modal.is_none());
+            assert!(v.session.turn_menu.is_none());
         });
     });
     f.settle(cx);

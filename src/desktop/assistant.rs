@@ -362,14 +362,60 @@ fn hint_focus<'a>(
     None
 }
 
-fn remote_preview(preview: &str) -> bool {
-    !preview.is_empty()
-        && preview.lines().any(|l| {
-            l.split_once(" · ").is_some_and(|(who, words)| {
-                !live::local(who) && words.split_whitespace().count() >= 3
-            })
-        })
+fn remote_speech(preview: &str) -> impl Iterator<Item = &str> {
+    preview.lines().filter_map(|line| {
+        let (who, words) = line.split_once(" · ")?;
+        (!live::local(who)).then_some(words)
+    })
 }
+
+fn remote_preview(preview: &str) -> bool {
+    remote_speech(preview)
+        .any(|words| words.split_whitespace().count() >= 3 || actions::question_mark(words))
+}
+
+// Compare with the last caption the model actually received. Provider deltas and
+// microphone overlap can both change the display without adding remote evidence.
+fn preview_progress(previous: &str, current: &str, showing: bool) -> bool {
+    if !remote_preview(current) {
+        return false;
+    }
+    let before = remote_speech(previous)
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
+    let words = remote_speech(current)
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
+    let prefix = before
+        .iter()
+        .zip(&words)
+        .take_while(|(a, b)| a == b)
+        .count();
+    // A correction to an early word or an insertion in a preceding draft
+    // leaves a suffix that the model has already seen.
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(words[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // One coincidental last word does not identify a continuing caption.
+    let suffix = if prefix == 0 && suffix == 1 {
+        0
+    } else {
+        suffix
+    };
+    let changed = &words[prefix..words.len() - suffix];
+    let batch = if prefix + suffix == 0 {
+        3
+    } else if showing {
+        10
+    } else {
+        4
+    };
+    changed.len() >= batch || changed.iter().any(|part| actions::question_mark(part))
+}
+
 impl Desktop {
     pub(super) fn restore_hints(&mut self) {
         self.hints.clear();
@@ -606,9 +652,13 @@ impl Desktop {
 
     fn interim_due(&self, preview: &str) -> bool {
         self.prefs.listen
-            && remote_preview(preview)
             && self.ms().saturating_sub(self.session.preview_ms) >= self.prefs.pace(900)
             && self.session.last_preview != preview
+            && preview_progress(
+                &self.session.last_preview,
+                preview,
+                self.hints.iter().any(|h| !h.hidden && !h.pinned),
+            )
     }
     pub(super) fn hint_status(&self, _cx: &App) -> String {
         let now = self.ms();
@@ -792,7 +842,7 @@ impl Desktop {
             if self.session.observed_preview != preview {
                 self.session.observed_preview = preview.into();
                 self.session.preview_ms = ms;
-                if !remote_preview(preview) {
+                if remote_speech(preview).next().is_none() {
                     self.session.last_preview.clear();
                 }
             }
@@ -1339,7 +1389,9 @@ impl Desktop {
             .filter(|_| priority.is_empty() && !self.session.finishing);
         let interim = if commentary.is_none()
             && !self.session.finishing
-            && (self.session.hint_requested || self.interim_due(preview))
+            // Piggyback on requests triggered by committed turns, even when a
+            // small caption update would not warrant its own request.
+            && (self.session.hint_requested || self.prefs.listen && remote_preview(preview))
         {
             preview
                 .chars()
@@ -3174,6 +3226,51 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn interim_requests_accumulate_only_new_remote_words() {
+        use super::preview_progress;
+        let old = "Ada · We can ship";
+        assert!(preview_progress("", old, false));
+        assert!(!preview_progress(
+            old,
+            "Ja · How soon?\nAda · We can ship today",
+            false
+        ));
+        assert!(preview_progress(old, "Ada · We can ship today?", true));
+        assert!(preview_progress(
+            old,
+            "Ada · We can ship later this afternoon instead",
+            false
+        ));
+        assert!(!preview_progress(
+            old,
+            "Ada · We can ship later this afternoon instead",
+            true
+        ));
+        assert!(preview_progress(
+            old,
+            "Ada · We can ship later this afternoon instead if the customer accepts the risk",
+            true
+        ));
+        assert!(preview_progress(old, "Ben · Here is another option", true));
+        assert!(!preview_progress(old, old, false));
+        let long = "Ada · We can ship it on Friday if QA signs off today";
+        assert!(!preview_progress(long, &long.replace("can", "could"), true));
+        assert!(!preview_progress(
+            long,
+            &long.replace("ship", "ship,"),
+            false
+        ));
+        assert!(!preview_progress(
+            "Ben · First\nAda · We can ship it on Friday if QA signs off today",
+            "Ben · First point\nAda · We can ship it on Friday if QA signs off today",
+            true
+        ));
+        assert!(!preview_progress("", "Ben · One\nAda · Two three", false));
+        assert!(preview_progress(long, "Ada · When?", true));
+        assert!(preview_progress(long, "Ben · Weigh options today", true));
     }
 
     #[gpui_kit::test]
