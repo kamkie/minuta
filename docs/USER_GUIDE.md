@@ -110,9 +110,9 @@ In **My notes**, use **Hold to dictate** to append speech directly. Release to k
 
 In **Questions**, choose **Reply to this answer** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
 
-Click the speaker of a recorded turn to ask about it, use it in the current thread, save a note, create an action or run it as a command. Changing the speaker label by itself edits attribution.
+Click a speaker name to open a menu beside that turn. **Speaker** changes the attribution. For microphone speech, choose the label that describes how you were speaking. **Actions** lets you ask about the turn, use it in the current thread, save a note, create an action or run a command. Changing the label by itself runs no command.
 
-Choose **Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. Compare the result and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
+Choose **Actions → Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. Compare the result and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
 
 A command Minuta cannot recognize appears in Questions when open. Otherwise it appears below Hints. Temporary notices count down for 15 seconds. With Hints closed, they use a separate footer below the live panels.
 
@@ -144,7 +144,7 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. A question mark in a remote caption can trigger an immediate live update. Minuta groups nearby turns for 450 ms on **Fast** (the default), 900 ms on **Balanced** and 1.8 seconds on **Economy**. While listening, it can also use a changed remote caption once it settles. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. A question mark in a remote caption can trigger an immediate live update. Minuta groups nearby turns for 450 ms on **Fast** (the default), 900 ms on **Balanced** and 1.8 seconds on **Economy**. While listening, Minuta groups small revisions to an unfinished remote caption, especially when a hint is already visible. A new question can still trigger a check, and the next completed turn carries the latest caption with it. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
 
 Choose **Live analysis · Topics and Hints** in **Models and account**. One model reads the current batch and returns topic updates, live notes and timely suggestions in one response. It can update the board without offering a hint. Minuta uses your existing Topics model and its effort setting for this shared request. Questions and final notes keep their separate models.
 
@@ -228,7 +228,7 @@ The saved meeting opens on **Note** for a quick overview. **Details** contains s
 
 Open **My notes** to edit your own text after a meeting. Minuta saves your changes locally as you type. **Save** writes pending edits immediately and **Revert** restores the last saved text. The full Markdown export includes your notes. If you also edited that section outside Minuta, check the export separately. **Regenerate notes** in Quality updates the AI summary when you choose.
 
-In **Transcript**, drag the scrollbar to move through a saved meeting or jump to a timestamp from Topics. Select the underlined speaker, then **Reinterpret this turn from audio** to preview a correction for that turn.
+In **Transcript**, drag the scrollbar to move through a saved meeting or jump to a timestamp from Topics. Select the underlined speaker, then **Actions → Reinterpret this turn from audio** to preview a correction for that turn.
 
 Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
