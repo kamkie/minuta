@@ -377,27 +377,37 @@ fn remote_preview(preview: &str) -> bool {
 // Compare with the last caption the model actually received. Provider deltas and
 // microphone overlap can both change the display without adding remote evidence.
 fn preview_progress(previous: &str, current: &str, showing: bool) -> bool {
-    let mut before = remote_speech(previous).flat_map(str::split_whitespace);
-    let mut words = remote_speech(current).flat_map(str::split_whitespace);
-    let mut common = 0;
-    for word in words.by_ref() {
-        if before.next() == Some(word) {
-            common += 1;
-            continue;
-        }
-        let batch = if common == 0 {
-            3
-        } else if showing {
-            10
-        } else {
-            4
-        };
-        return std::iter::once(word)
-            .chain(words)
-            .enumerate()
-            .any(|(i, part)| i + 1 >= batch || actions::question_mark(part));
+    if !remote_preview(current) {
+        return false;
     }
-    false
+    let before = remote_speech(previous)
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
+    let words = remote_speech(current)
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
+    let prefix = before
+        .iter()
+        .zip(&words)
+        .take_while(|(a, b)| a == b)
+        .count();
+    // A correction to an early word or an insertion in a preceding draft
+    // leaves a suffix that the model has already seen.
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(words[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let changed = &words[prefix..words.len() - suffix];
+    let batch = if prefix + suffix == 0 {
+        3
+    } else if showing {
+        10
+    } else {
+        4
+    };
+    changed.len() >= batch || changed.iter().any(|part| actions::question_mark(part))
 }
 
 impl Desktop {
@@ -3240,6 +3250,20 @@ mod tests {
         ));
         assert!(preview_progress(old, "Ben · Here is another option", true));
         assert!(!preview_progress(old, old, false));
+        let long = "Ada · We can ship it on Friday if QA signs off today";
+        assert!(!preview_progress(long, &long.replace("can", "could"), true));
+        assert!(!preview_progress(
+            long,
+            &long.replace("ship", "ship,"),
+            false
+        ));
+        assert!(!preview_progress(
+            "Ben · First\nAda · We can ship it on Friday if QA signs off today",
+            "Ben · First point\nAda · We can ship it on Friday if QA signs off today",
+            true
+        ));
+        assert!(!preview_progress("", "Ben · One\nAda · Two three", false));
+        assert!(preview_progress(long, "Ada · When?", true));
     }
 
     #[gpui_kit::test]
