@@ -27,17 +27,15 @@ impl HintDecision {
     pub fn selected(&self) -> bool {
         matches!(self.reason, "new" | "update" | "unchanged")
     }
-    // Both duplicate decisions refer to a candidate already selected for delivery.
+    // A requested batch duplicate shares the selected card's wording.
     pub fn handled_request(&self) -> bool {
         self.selected()
             || matches!(
                 self.reason,
                 "dismissed_during_reply"
-                    | "update_hidden"
                     | "visible_duplicate"
                     | "update_pinned"
                     | "batch_duplicate"
-                    | "duplicate_update"
             )
     }
     pub fn new(index: usize, item: &Value, reason: &'static str) -> Self {
