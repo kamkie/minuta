@@ -146,6 +146,15 @@ impl Session {
     }
 
     // A reply may finish on the wire and subsequently fail local validation.
+    pub fn detach(&self) {
+        if let Some(c) = self.connection.lock().unwrap().as_ref()
+            && let Some(p) = c.board.lock().unwrap().as_mut()
+        {
+            p.id.clear();
+            responses(&c.dir, "transient_error", Some("board"));
+        }
+    }
+
     pub fn invalidate(&self, reason: &'static str) {
         *self.reset.lock().unwrap() = Some(reason);
         if let Some(c) = self.connection.lock().unwrap().as_ref() {
@@ -202,7 +211,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
+    pub(crate) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
         let auth = Auth {
             key,
             plan: true,
