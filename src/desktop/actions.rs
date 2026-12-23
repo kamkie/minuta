@@ -2112,6 +2112,10 @@ impl Desktop {
             .iter_mut()
             .chain(self.session.held_hints.iter_mut().map(|(_, r)| r))
         {
+            if !pin && !self.hints[index].hidden {
+                run.dismissed_during
+                    .insert(hint_key(&self.hints[index].text));
+            }
             if run.preview.contains(&hint_id) {
                 preview = true;
                 run.preview.retain(|i| *i != hint_id);

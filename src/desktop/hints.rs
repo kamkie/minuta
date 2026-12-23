@@ -21,6 +21,7 @@ pub(super) struct HintRun {
     pub commentary: bool,
     pub requested: bool,
     pub local_turns: Vec<u64>,
+    pub dismissed_during: HashSet<String>,
     pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
@@ -286,6 +287,10 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if self.dismissed_during.contains(&wording(&h.text)) {
+                decision.reason = "dismissed_during_reply";
+                continue;
+            }
             // A dictated card can be word-for-word identical to a whole transcript turn.
             let question = self
                 .qa
@@ -296,6 +301,7 @@ impl HintRun {
                     || self.explore && question.is_some()
                     || item["request_turn_id"].as_u64().is_some_and(|id| {
                         self.local_turns.contains(&id)
+                            && memory["closed_requests"].get(id.to_string()).is_none()
                             && !history.iter().any(|row| row["request_turn_id"] == id)
                     }));
             super::opportunities::link_subject(state, &mut h);
@@ -642,6 +648,15 @@ impl HintRun {
         ms: u64,
     ) -> &'static str {
         let selected = self.ranked(items, state, live, false);
+        for (item, decision) in items.iter().zip(&self.timing.decisions) {
+            if item["requested"] == true
+                && matches!(decision.reason, "dismissed_during_reply" | "update_hidden")
+                && let Some(id) = item["request_turn_id"].as_u64()
+                && self.local_turns.contains(&id)
+            {
+                state.memory["closed_requests"][id.to_string()] = json!(true);
+            }
+        }
         let outcome = if !selected.is_empty()
             || live
                 .iter()
@@ -718,6 +733,37 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismissal_after_preview_wins_over_the_pending_request() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        let items =
+            [json!({"kind":"suggest","requested":true,"request_turn_id":3,"text":"Ready to ship"})];
+        run.preview_items(&items, &state, &mut live, 1);
+        let key = wording(&live[0].text);
+        run.dismissed_during.insert(key.clone());
+        run.preview.clear();
+        live[0].hidden = true;
+        state.memory = json!({"dismissed":[key]});
+        assert_eq!(
+            run.publish_items(&items, &mut state, &mut live, 2),
+            "filtered"
+        );
+        let mut later = HintRun {
+            local_turns: vec![3, 4],
+            ..Default::default()
+        };
+        assert_eq!(
+            later.publish_items(&items, &mut state, &mut live, 3),
+            "filtered"
+        );
+        assert!(live.iter().all(|h| h.hidden));
+    }
 
     #[test]
     fn dictated_card_survives_commentary_echo_and_private_followup() {
