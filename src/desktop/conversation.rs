@@ -452,7 +452,9 @@ pub(super) fn merge(
             let item = &state.topics[i];
             let returning = change["kind"] == "question"
                 && item.fields.get("manual") != Some(&json!(true))
-                && matches!(item.status, TopicStatus::Covered);
+                && (matches!(item.status, TopicStatus::Covered)
+                    || matches!(item.status, TopicStatus::Deferred)
+                        && item.fields.get("manual") == Some(&Value::Bool(false)));
             if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
                 || old.is_some_and(|prior| {
@@ -1519,6 +1521,34 @@ mod tests {
         assert_eq!(state.topics[0].fields["question"]["time"], "49:43");
         assert_eq!(state.topics[0].fields["evidence"]["time"], "49:59");
     }
+    #[test]
+    fn a_new_question_can_resume_an_automatically_deferred_topic() {
+        let turns = vec![
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Can we discuss retrieval later?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"How did you verify the answers?"}),
+        ];
+        let mut original = MeetingTopics::default();
+        merge(&mut original,&[],&turns,0..1,&json!({"changes":[
+            {"title":"Retrieval","kind":"question","turn_id":1,"quote":"discuss retrieval later",
+             "question_text":"Can we discuss retrieval later?","intent":"retrieval","question_turn_ids":[1],"state":"deferred"}
+        ]}),Some("")).unwrap();
+        assert!(matches!(original.topics[0].status, TopicStatus::Deferred));
+        for manual in [true, false] {
+            let mut board = original.clone();
+            board.topics[0]
+                .fields
+                .insert("manual".into(), json!(manual));
+            let before = board.topics.clone();
+            let update = json!({"changes":[{"id":before[0].fields["id"],"kind":"question",
+                "turn_id":2,"quote":"verify the answers","question_text":"How did you verify the answers?",
+                "intent":"validation","question_turn_ids":[2],"state":"open"}]});
+            merge(&mut board, &before, &turns, 1..2, &update, Some("")).unwrap();
+            assert_eq!(open(&board.topics[0]), !manual);
+            assert_eq!(board.topics[0].questions.len(), if manual { 1 } else { 2 });
+            assert!(!board.topics[0].questions[0].pending());
+        }
+    }
+
     #[test]
     fn manual_state_wins_and_corrected_automatic_evidence_reopens() {
         let mut question = change("Schema");
