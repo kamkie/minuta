@@ -345,9 +345,10 @@ impl HintRun {
                         == Some(super::opportunities::Stage::Unaddressed);
                 let fresh_revision = decision.expired_during_update
                     && wording(&h.text) != wording(&now.text)
-                    && item["development"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty());
+                    && (self.reword
+                        || item["development"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()));
                 if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
@@ -992,6 +993,10 @@ invalid
             assert_eq!(run.timing.decisions[0].reason, "update_hidden");
             assert!(run.timing.decisions[0].expired_during_update);
         }
+        run.reword = true;
+        let reword = [json!({"kind":"ask","text":"Why these tests?","update":0})];
+        assert_eq!(run.ranked(&reword, &state, &live, false).len(), 1);
+        run.reword = false;
         assert_eq!(run.publish(revision, &mut state, &mut live, 4), "shown");
         assert!(run.timing.decisions[0].expired_during_update);
         assert_eq!(live[0].text, "Which test survived a change?");
