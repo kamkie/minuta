@@ -6,10 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::{
     sync::mpsc,
@@ -39,7 +36,7 @@ pub(super) struct Auth<'a> {
 #[derive(Clone, Default)]
 pub struct Session {
     connection: Arc<Mutex<Option<Connection>>>,
-    reset: Arc<AtomicBool>,
+    reset: Arc<Mutex<Option<&'static str>>>,
     history: Arc<Mutex<Option<super::board::History>>>,
 }
 
@@ -74,7 +71,7 @@ struct Request {
     streamed: bool,
     board_prefix: Option<String>,
     retried: bool,
-    invalidate: bool,
+    invalidate: Option<&'static str>,
 }
 
 struct Connection {
@@ -120,13 +117,13 @@ impl Session {
     }
 
     // A reply may finish on the wire and subsequently fail local validation.
-    pub fn invalidate(&self) {
-        self.reset.store(true, Ordering::Release);
+    pub fn invalidate(&self, reason: &'static str) {
+        *self.reset.lock().unwrap() = Some(reason);
         *self.history.lock().unwrap() = None;
     }
 
     pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
-        self.reset.store(true, Ordering::Release);
+        self.reset.lock().unwrap().get_or_insert("http_fallback");
         cache_key(dir, body);
         let mut history = self.history.lock().unwrap();
         match mode {
@@ -140,7 +137,7 @@ impl Session {
     // on one prefix until actual usage reaches the long-context price tier.
     pub(super) fn plan_usage(&self, input: u64) {
         if input >= crate::pricing::LONG_CONTEXT_INPUT {
-            self.invalidate();
+            self.invalidate("input_tokens");
         }
     }
 
@@ -195,7 +192,7 @@ impl Session {
         let tx = self.connect(auth, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
-        request.invalidate = self.reset.swap(false, Ordering::AcqRel);
+        request.invalidate = self.reset.lock().unwrap().take();
         let _ = tx.send(request);
         let mut partial = false;
         while let Some(event) = rx.recv().await {
@@ -352,7 +349,7 @@ struct Parent {
     id: String,
     model: String,
     task: String,
-    checkpoint: bool,
+    input_tokens: u64,
     snapshot: Value,
     board: events::State,
 }
@@ -408,7 +405,7 @@ impl Request {
             streamed: false,
             board_prefix: None,
             retried: false,
-            invalidate: false,
+            invalidate: None,
         }
     }
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
@@ -589,6 +586,20 @@ impl Lanes {
                 } else {
                     None
                 };
+                if let Some(ref p) = previous
+                    && !missing
+                {
+                    let reason = if lane != "board" {
+                        Some("private_response")
+                    } else if result["status"] != "completed" || !result["id"].is_string() {
+                        Some("incomplete_board")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        crate::diagnostics::checkpoint(dir, lane, reason, Some(p.input_tokens));
+                    }
+                }
                 if missing && !r.streamed {
                     let reason = if code == Some("context_length_exceeded") {
                         "context_length_exceeded"
@@ -628,7 +639,7 @@ impl Lanes {
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
                             task: r.task,
-                            checkpoint: input >= crate::pricing::LONG_CONTEXT_INPUT,
+                            input_tokens: input,
                             snapshot: r.snapshot,
                             board: r.board,
                         });
@@ -740,11 +751,12 @@ async fn run(
             if Instant::now() < expires {
                 while let Some(mut r) = lanes.next() {
                     let lane = r.lane;
-                    if r.invalidate
-                        || lane == "board" && lanes.parent.as_ref().is_some_and(|p| p.checkpoint)
-                    {
+                    let prior = lanes.parent.as_ref().map(|p| p.input_tokens);
+                    let threshold = lane == "board"
+                        && prior.is_some_and(|n| n >= crate::pricing::LONG_CONTEXT_INPUT);
+                    if let Some(reason) = r.invalidate.or(threshold.then_some("input_tokens")) {
                         lanes.parent = None;
-                        crate::diagnostics::checkpoint(&dir, lane, r.invalidate);
+                        crate::diagnostics::checkpoint(&dir, lane, reason, prior);
                     }
                     let parent = lanes.parent.as_ref().filter(|_| !r.retried);
                     if plan {
@@ -752,6 +764,9 @@ async fn run(
                         cache_key(&dir, &mut r.body);
                     }
                     let frame = r.frame(parent);
+                    if lane == "board" && parent.is_some() && !r.continued {
+                        crate::diagnostics::checkpoint(&dir, lane, "model_changed", prior);
+                    }
                     responses(
                         &dir,
                         if r.waiting {
@@ -1089,7 +1104,7 @@ mod tests {
             id: "checkpoint".into(),
             model: "gpt-6.1-terra".into(),
             task: board.task,
-            checkpoint: false,
+            input_tokens: 0,
             snapshot: board.snapshot,
             board: events::State::default(),
         };
@@ -1143,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_boards_continue_until_long_context_and_preserve_local_changes() {
-        let (_dir, server, tx) = setup(ROLLOVER).await;
+        let (dir, server, tx) = setup(ROLLOVER).await;
         let mut ws = accept(&server).await;
         for (i, input) in [18000, 33000, 272000, 18100, 18700].into_iter().enumerate() {
             let (reply, mut rx) = mpsc::unbounded_channel();
@@ -1177,6 +1192,17 @@ mod tests {
             send(&mut ws,json!({"type":"response.completed","stream_id":"board","response":{"status":"completed","id":"id-board","usage":{"input_tokens":input}}})).await;
             assert!(matches!(rx.recv().await, Some(Event::Done(_))));
         }
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
+        let checkpoints: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].clone())
+            .filter(|e| e["event"] == "checkpoint")
+            .collect();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["reason"], "input_tokens");
+        assert_eq!(checkpoints[0]["previous_input_tokens"], 272000);
+        assert_eq!(checkpoints[0]["threshold"], 272000);
     }
 
     #[tokio::test]

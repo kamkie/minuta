@@ -560,7 +560,7 @@ impl Desktop {
             });
             if !compatible || changed_mute {
                 self.session.revision += 1;
-                self.session.socket.invalidate();
+                self.session.socket.invalidate("transcript_changed");
                 self.discard_held_hints();
                 self.session.undone = None;
                 if !self.reading_hints() {

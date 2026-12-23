@@ -222,7 +222,7 @@ mod tests {
             let mut body = snapshot(1, "Current");
             let mut data: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
             match reason {
-                "invalidate" => session.invalidate(),
+                "invalidate" => session.invalidate("test"),
                 "correction" => data["transcript"][0]["text"] = json!("corrected"),
                 "note" => data["[My note]"] = json!("private"),
                 "model" => body["model"] = json!("another"),

@@ -496,7 +496,11 @@ impl Desktop {
         self.session.undone = None;
         self.session.revision += 1;
         self.discard_held_hints();
-        self.session.socket.invalidate();
+        self.session.socket.invalidate(if undoing {
+            "merge_undone"
+        } else {
+            "topic_merge"
+        });
         self.meeting_event(
             json!({"kind":if undoing{"merge_undone"}else{"topics_merged"},"from":a,"to":b}),
         );

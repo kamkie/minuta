@@ -1264,7 +1264,7 @@ pub async fn ask(
                 && let Some((session, dir, _)) = &extra.live
             {
                 if mode == "memory" {
-                    session.invalidate();
+                    session.invalidate("context_length_exceeded");
                 }
                 body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
                 if mode == "memory" {

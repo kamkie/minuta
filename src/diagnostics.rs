@@ -172,15 +172,10 @@ fn enqueue(
     Ok(rx)
 }
 
-pub fn checkpoint(dir: &Path, lane: &str, invalidated: bool) {
-    let reason = if invalidated {
-        "invalidated"
-    } else {
-        "input_tokens"
-    };
+pub fn checkpoint(dir: &Path, lane: &str, reason: &'static str, prior: Option<u64>) {
     let _ = queue(
         dir,
-        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane}),
+        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane,"previous_input_tokens":prior,"threshold":crate::pricing::LONG_CONTEXT_INPUT}),
     );
 }
 pub fn responses(dir: &Path, event: &'static str, lane: Option<&'static str>) {

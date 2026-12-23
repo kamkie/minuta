@@ -1869,7 +1869,7 @@ impl Desktop {
                 && (sent.goal != self.get("goal", cx) || !sent.compatible(&self.turns));
         if stale {
             if mode == "memory" {
-                self.session.socket.invalidate();
+                self.session.socket.invalidate("stale");
                 self.session.goal_requested = false;
                 self.finish_recheck(&sent, true);
             }
@@ -1904,7 +1904,7 @@ impl Desktop {
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
-                    && self.retry_analysis(run.as_ref(), cx)
+                    && self.retry_analysis("transient_error", run.as_ref(), cx)
                 {
                     return;
                 }
@@ -1999,7 +1999,7 @@ impl Desktop {
             return false;
         }
         self.session.recheck_request = None;
-        self.session.socket.invalidate();
+        self.session.socket.invalidate("recheck");
         if self
             .session
             .recheck
@@ -2023,8 +2023,13 @@ impl Desktop {
         self.session.recheck_retried = false;
         false
     }
-    fn retry_analysis(&mut self, run: Option<&hints::HintRun>, cx: &App) -> bool {
-        self.session.socket.invalidate();
+    fn retry_analysis(
+        &mut self,
+        reason: &'static str,
+        run: Option<&hints::HintRun>,
+        cx: &App,
+    ) -> bool {
+        self.session.socket.invalidate(reason);
         self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
         self.session.retry_analysis_at = None;
         if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
@@ -2144,7 +2149,7 @@ impl Desktop {
                     if !self.finish_recheck(&sent, true) {
                         self.message = e;
                     }
-                } else if !self.retry_analysis(run.as_ref(), cx) {
+                } else if !self.retry_analysis("invalid_reply", run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
                 }
