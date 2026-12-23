@@ -190,6 +190,9 @@ pub(crate) const HINT_SKIPS: [&str; 5] = [
 
 // Shared by the HTTP and socket paths. Keep optional board deltas compatible
 // with providers that support only text and with incremental JSON responses.
+pub(crate) static MEMORY_SCHEMA: std::sync::LazyLock<Value> =
+    std::sync::LazyLock::new(memory_schema);
+
 fn memory_schema() -> Value {
     let array = |fields: Value| {
         let keys = fields.as_object().unwrap().keys().collect::<Vec<_>>();
@@ -410,7 +413,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         instructions.push_str(
             "\nBoard JSON Schema. An update index identifies an existing cue being reworded. ",
         );
-        let mut schema = memory_schema();
+        let mut schema = MEMORY_SCHEMA.clone();
         if provider(model) == "gemini" {
             schema["properties"]["changes"]["items"]["properties"]["id"]["description"] = json!(
                 "Existing topic ID copied from input topics. For a new topic, supply title instead. Minuta assigns its ID."

@@ -318,13 +318,13 @@ pub(super) fn merge(
     let fields = data.as_object()?;
     let mut recognized = fields.is_empty();
     for (name, value) in fields {
-        let valid = match name.as_str() {
-            "phase" | "role" | "purpose" | "focus" | "suggested_goal" | "hint_skip" => {
-                value.is_string() || value.is_null()
-            }
-            "changes" | "hints" | "spoken_notes" | "discoveries" | "addressed" | "corrections"
-            | "action_results" | "merge_topics" => value.as_array()?.iter().all(Value::is_object),
-            _ => continue,
+        let Some(property) = crate::notes::MEMORY_SCHEMA["properties"].get(name) else {
+            continue;
+        };
+        let valid = if property["type"] == "array" {
+            value.as_array()?.iter().all(Value::is_object)
+        } else {
+            value.is_string() || value.is_null()
         };
         if !valid {
             return None;
