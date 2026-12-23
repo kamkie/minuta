@@ -351,7 +351,7 @@ impl HintRun {
                 if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
-                    } else if now.hidden {
+                    } else if now.hidden && !fresh_revision {
                         "update_hidden"
                     } else {
                         "update_changed"
@@ -968,7 +968,17 @@ invalid
         use crate::desktop::{Stage, opportunities};
         opportunities::change(&mut state, &live[0], Stage::Unaddressed);
         assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_hidden");
+        assert!(!run.timing.decisions[0].expired_during_update);
         live[0].remaining = std::time::Duration::ZERO;
+        live[0].pinned = true;
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_pinned");
+        live[0].pinned = false;
+        live[0].text = "Another revision".into();
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_changed");
+        live[0].text.clone_from(&run.prior[0].1.text);
         for stage in [Stage::Dismissed, Stage::Addressed, Stage::Revised] {
             opportunities::change(&mut state, &live[0], stage);
             assert_eq!(run.publish(revision, &mut state, &mut live, 2), "filtered");
@@ -979,6 +989,8 @@ invalid
             r#"{"kind":"ask","text":"Why these tests?","update":0}"#,
         ] {
             assert_eq!(run.publish(stale, &mut state, &mut live, 3), "filtered");
+            assert_eq!(run.timing.decisions[0].reason, "update_hidden");
+            assert!(run.timing.decisions[0].expired_during_update);
         }
         assert_eq!(run.publish(revision, &mut state, &mut live, 4), "shown");
         assert!(run.timing.decisions[0].expired_during_update);
