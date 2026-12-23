@@ -14,6 +14,7 @@ pub(super) struct Hint {
     pub topic: String,
     pub intent: String,
     pub experiment: String,
+    pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
     pub remaining: Duration,
@@ -222,6 +223,7 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
     Some(Hint {
         hint_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         record: None,
+        covered_follow_up: item["covered_follow_up"] == true,
         qa: None,
         subject: item["subject"]
             .as_str()
@@ -254,6 +256,9 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
     let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if h.covered_follow_up {
+        row["covered_follow_up"] = json!(true);
+    }
     if !h.experiment.is_empty() {
         row["experiment"] = json!(h.experiment);
     }

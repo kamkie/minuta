@@ -50,17 +50,20 @@ fn same(x: &Hint, y: &Hint) -> bool {
             && !x.intent.is_empty()
             && hint_key(&x.intent) == hint_key(&y.intent)
 }
+fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
+    matches!(t.status, super::store::TopicStatus::Covered)
+        && t.fields.get("manual") != Some(&Value::Bool(true))
+        && !t
+            .questions
+            .iter()
+            .any(|q| q.intent == intent && !q.pending())
+}
+
 pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
     h.topic.is_empty()
         || state.topics.iter().any(|t| {
             t.fields.get("id").is_some_and(|id| *id == h.topic)
-                && (conversation::open(t)
-                    || matches!(t.status, super::store::TopicStatus::Covered)
-                        && t.fields.get("manual") != Some(&Value::Bool(true))
-                        && !t
-                            .questions
-                            .iter()
-                            .any(|q| q.intent == h.intent && !q.pending()))
+                && (conversation::open(t) || h.covered_follow_up && covered_gap(t, &h.intent))
         })
 }
 #[cfg(test)]
@@ -381,6 +384,11 @@ impl HintRun {
                 decision.reason = "quiet_phase";
                 continue;
             }
+            // Only a new or revised cue can outlive the transition to Covered.
+            h.covered_follow_up = state.topics.iter().any(|t| {
+                t.fields.get("id").is_some_and(|id| *id == h.topic) && covered_gap(t, &h.intent)
+            }) && target
+                .is_none_or(|(_, old)| old.covered_follow_up || old.text != h.text);
             if !subject_open(state, &h) {
                 decision.reason = "topic_unavailable";
                 continue;
@@ -602,6 +610,7 @@ impl HintRun {
             {
                 p.hidden = false;
                 p.topic = h.topic;
+                p.covered_follow_up = h.covered_follow_up;
                 p.qa = h.qa;
                 remember(state, p, self.preview_at.unwrap_or(ms));
                 decision.history = p.record;
@@ -951,6 +960,13 @@ invalid
             assert_eq!(run.ranked(&item, &state, &[], partial)[0].2.topic, "item-9");
         }
         assert!(!conversation::open(&state.topics[0]));
+        let earlier = hint_from(&item[0]).unwrap();
+        assert!(!subject_open(&state, &earlier));
+        let mut live = vec![];
+        run.preview_items(&item, &state, &mut live, 10);
+        run.publish_items(&item, &mut state, &mut live, 11);
+        assert!(subject_open(&state, &live[0]));
+        assert!(state.memory["history"][0]["covered_follow_up"] == true);
         state.topics[0].fields.insert("manual".into(), json!(true));
         assert!(run.ranked(&item, &state, &[], false).is_empty());
         state.topics[0].fields.insert("manual".into(), json!(false));
