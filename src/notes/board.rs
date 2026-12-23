@@ -1,8 +1,8 @@
 //! A board update is a sequence of topic records, individual utterances and
 //! one message with the current controls. Speech stays in user messages.
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 
 pub(super) fn messages(mut data: Value) -> Vec<Value> {
     let mut messages = Vec::new();
@@ -21,115 +21,27 @@ pub(super) fn messages(mut data: Value) -> Vec<Value> {
     messages
 }
 
-// An HTTP fallback has no socket parent. Replay the exact prior messages,
-// then append only the changes. Keep the current snapshot for recovery.
-pub(super) struct History {
-    credential: [u8; 32],
-    dir: PathBuf,
-    model: String,
-    snapshot: Value,
-    board: super::events::State,
-    input: Vec<Value>,
-}
-
-impl History {
-    // Private questions read the live session without advancing its speech cursor.
-    pub(super) fn question(&self, body: &mut Value, key: &str, dir: &Path) -> bool {
-        let credential: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-        if self.credential != credential || self.dir != dir || body["model"] != self.model {
-            return false;
-        }
-        let current = body["input"].take();
-        let data = current
-            .as_str()
-            .or_else(|| current[0]["content"][0]["text"].as_str())
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        if !data.is_some_and(|d| {
-            ["[My note]", "requirements", "goal", "private_direction"]
-                .iter()
-                .all(|k| d.get(k) == self.snapshot.get(k))
-        }) {
-            body["input"] = current;
-            return false;
-        }
-        let mut input = self.input.clone();
-        let task = body
-            .as_object_mut()
+pub(super) fn follows(prev: &Value, current: &Value) -> bool {
+    let old = prev["transcript"].as_array().unwrap();
+    let Some(next) = old
+        .iter()
+        .filter_map(|v| v["index"].as_u64())
+        .max()
+        .and_then(|i| i.checked_add(1))
+    else {
+        return false;
+    };
+    // Refreshes, corrections and replaced private context start a clean history.
+    current["first_new"] == next
+        && current["transcript"]
+            .as_array()
             .unwrap()
-            .remove("instructions")
-            .unwrap();
-        input.push(json!({"role":"developer","content":format!("Switch to private Q&A for this turn. Answer the latest question in prose using the meeting so far. The final message contains the current snapshot. {}",task.as_str().unwrap())}));
-        if let Value::Array(messages) = current {
-            input.extend(messages);
-        } else {
-            input.push(json!({"role":"user","content":current}));
-        }
-        body["input"] = Value::Array(input);
-        true
-    }
-
-    fn follows(&self, current: &Value) -> bool {
-        let prev = &self.snapshot;
-        let old = prev["transcript"].as_array().unwrap();
-        let Some(next) = old
-            .last()
-            .and_then(|v| v["index"].as_u64())
-            .and_then(|i| i.checked_add(1))
-        else {
-            return false;
-        };
-        // Refreshes, corrections and replaced private context start a clean history.
-        current["first_new"] == next
-            && current["transcript"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .take_while(|t| t["index"].as_u64().is_some_and(|i| i < next))
-                .all(|t| old.contains(t))
-            && ["[My note]", "requirements", "goal", "spoken_notes"]
-                .iter()
-                .all(|key| current.get(key) == prev.get(key))
-    }
-}
-
-pub(super) fn http(body: &mut Value, key: &str, dir: &Path, history: &mut Option<History>) -> bool {
-    let snapshot: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
-    let task = body
-        .as_object_mut()
-        .unwrap()
-        .remove("instructions")
-        .unwrap();
-    let instructions = format!("{}\n{}", task.as_str().unwrap(), super::events::SCHEMA);
-    let developer = json!({"role":"developer","content":instructions});
-    let credential: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-    let model = body["model"].as_str().unwrap();
-    if let Some(h) = history.as_mut()
-        && h.credential == credential
-        && h.dir == dir
-        && h.model == model
-        && h.input.first() == Some(&developer)
-        && h.follows(&snapshot)
-    {
-        let (board, update) = super::events::batch(&snapshot, Some((&h.snapshot, &h.board)));
-        h.board = board;
-        h.input.extend(update);
-        h.snapshot = snapshot;
-        body["input"] = Value::Array(h.input.clone());
-        return true;
-    }
-    let mut input = vec![developer];
-    let (board, seed) = super::events::batch(&snapshot, None);
-    input.extend(seed);
-    *history = Some(History {
-        credential,
-        dir: dir.into(),
-        model: model.into(),
-        snapshot,
-        board,
-        input: input.clone(),
-    });
-    body["input"] = Value::Array(input);
-    false
+            .iter()
+            .take_while(|t| t["index"].as_u64().is_some_and(|i| i < next))
+            .all(|t| old.contains(t))
+        && ["[My note]", "requirements", "goal", "spoken_notes"]
+            .iter()
+            .all(|key| current.get(key) == prev.get(key))
 }
 
 #[cfg(test)]
@@ -176,7 +88,7 @@ mod tests {
         let more = send(&session, snapshot(2, "Next"), "token", "one");
         assert!(more["input"].as_array().unwrap().starts_with(history));
         assert!(!more.to_string().contains("Find our risk"));
-        session.plan_usage(crate::pricing::LONG_CONTEXT_INPUT);
+        session.invalidate("input_tokens");
         assert_eq!(
             send(&session, snapshot(3, "Current"), "token", "one"),
             send(&Session::default(), snapshot(3, "Current"), "token", "one")

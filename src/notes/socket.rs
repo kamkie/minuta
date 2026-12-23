@@ -39,7 +39,6 @@ pub struct Session {
     connection: Arc<Mutex<Option<Connection>>>,
     limit: Option<u64>,
     reset: Arc<Mutex<Option<&'static str>>>,
-    history: Arc<Mutex<Option<super::board::History>>>,
 }
 
 pub(super) fn lane(model: &str, mode: &str) -> Option<&'static str> {
@@ -149,26 +148,85 @@ impl Session {
     // A reply may finish on the wire and subsequently fail local validation.
     pub fn invalidate(&self, reason: &'static str) {
         *self.reset.lock().unwrap() = Some(reason);
-        *self.history.lock().unwrap() = None;
+        if let Some(c) = self.connection.lock().unwrap().as_ref() {
+            *c.board.lock().unwrap() = None;
+        }
     }
 
-    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
-        self.reset.lock().unwrap().get_or_insert("http_fallback");
+    // A failed handshake can route this turn over HTTP. Reuse the same journal so
+    // both the outage and the return to WebSocket preserve the board prefix.
+    pub(super) fn http_request(
+        &self,
+        auth: Auth<'_>,
+        dir: &Path,
+        lane: &'static str,
+        body: &mut Value,
+        turns: &[Value],
+    ) -> Option<HttpTurn> {
+        use sha2::{Digest, Sha256};
+        let credential: [u8; 32] = Sha256::digest(auth.key.as_bytes()).into();
+        let board = self
+            .connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| {
+                c.dir == dir && c.plan == auth.plan && c.owner == auth.login.unwrap_or(credential)
+            })
+            .map(|c| c.board.clone())?;
+        let mut r = Request::new(lane, body, turns, mpsc::unbounded_channel().0);
+        r.limit = self.limit();
+        r.invalidate = self.reset.lock().unwrap().take();
+        {
+            let mut saved = board.lock().unwrap();
+            if let Some(p) = saved.as_mut() {
+                if lane != "board" && p.model != r.body["model"] {
+                    return None;
+                }
+                if lane == "board"
+                    && p.http
+                    && (p.task != r.task || !super::board::follows(&p.snapshot, &r.snapshot))
+                {
+                    r.invalidate = Some("http_snapshot_changed");
+                }
+            }
+            r.checkpoint(&mut saved, dir);
+            // HTTP cannot reference the socket's response ID. An independent
+            // HTTP question leaves an existing socket parent available.
+            r.prepare(saved.as_ref(), true);
+        }
         cache_key(dir, body);
-        let mut history = self.history.lock().unwrap();
-        match mode {
-            "memory" => super::board::http(body, key, dir, &mut history),
-            "ask" => history.as_ref().is_some_and(|h| h.question(body, key, dir)),
-            _ => false,
-        }
+        body["input"] = r.body["input"].take();
+        body["instructions"] = r.body["instructions"].take();
+        Some(HttpTurn { request: r, board })
     }
 
-    // The local meeting survives a model-context refresh. Keep ordinary turns
-    // on one prefix until actual usage reaches the long-context price tier.
-    pub(super) fn plan_usage(&self, input: u64) {
-        if input >= self.limit() {
-            self.invalidate("input_tokens");
+    #[cfg(test)]
+    pub(super) fn plan_request(&self, mode: &str, key: &str, dir: &Path, body: &mut Value) -> bool {
+        let auth = Auth {
+            key,
+            plan: true,
+            login: None,
+        };
+        let turns: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        if mode == "memory" {
+            self.channel(auth, dir, |_, _| mpsc::unbounded_channel().0);
         }
+        let Some(http) = self.http_request(
+            auth,
+            dir,
+            lane("gpt-6.1-terra", mode).unwrap(),
+            body,
+            turns["transcript"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        ) else {
+            return false;
+        };
+        let expanded = http.expanded();
+        http.complete(body, &json!({"status":"completed"}));
+        expanded
     }
 
     // Start the handshake during speech. The first request still selects
@@ -235,9 +293,6 @@ impl Session {
                     on_delta(&s);
                 }
                 Event::Done(result) => {
-                    if lane == "board" {
-                        *self.history.lock().unwrap() = None;
-                    }
                     return Ok(Some(result));
                 }
                 Event::Rejected(status) => {
@@ -378,8 +433,26 @@ fn compact(lane: &str, data: &mut Value, prev: &Value) {
     }
 }
 
+pub(super) struct HttpTurn {
+    request: Request,
+    board: SharedBoard,
+}
+impl HttpTurn {
+    pub(super) fn expanded(&self) -> bool {
+        self.request.replaying
+    }
+    pub(super) fn complete(mut self, body: &Value, result: &Value) {
+        if self.request.lane == "board" && result["status"] == "completed" {
+            self.request.body["input"] = body["input"].clone();
+            self.request
+                .commit(&mut self.board.lock().unwrap(), result, None);
+        }
+    }
+}
+
 type SharedBoard = Arc<Mutex<Option<Parent>>>;
 struct Parent {
+    http: bool,
     history: Vec<Value>,
     id: String,
     model: String,
@@ -452,14 +525,84 @@ impl Request {
             invalidate: None,
         }
     }
+    fn checkpoint(&mut self, saved: &mut Option<Parent>, dir: &Path) {
+        let lane = self.lane;
+        let prior = saved.as_ref().map(|p| p.input_tokens);
+        let threshold = lane == "board" && prior.is_some_and(|n| n >= self.limit);
+        let model_changed = lane == "board"
+            && saved
+                .as_ref()
+                .is_some_and(|p| p.model != self.body["model"]);
+        if let Some(reason) = self
+            .invalidate
+            .take()
+            .or(model_changed.then_some("model_changed"))
+            .or(threshold.then_some("input_tokens"))
+        {
+            *saved = None;
+            crate::diagnostics::checkpoint(dir, lane, reason, prior, self.limit);
+        }
+    }
+    fn commit(&mut self, parent: &mut Option<Parent>, result: &Value, response_id: Option<&str>) {
+        let id = response_id.unwrap_or_default();
+        let input = result["usage"]["input_tokens"].as_u64().unwrap_or_default();
+        // The board's local recovery window moves forward. Keep an
+        // index of older turns this chain already contains so a
+        // broader question window sends only the missing speech.
+        let mut history = Vec::new();
+        if (self.continued || self.replaying)
+            && let Some(mut old) = parent.take()
+        {
+            if self.continued {
+                history = old.history;
+            }
+            let current = self.snapshot["transcript"].as_array_mut().unwrap();
+            if let Some(first) = current.first().and_then(|t| t["index"].as_u64()) {
+                current.extend(
+                    old.snapshot["transcript"]
+                        .as_array_mut()
+                        .unwrap()
+                        .drain(..)
+                        .filter(|t| t["index"].as_u64().is_some_and(|i| i < first)),
+                );
+            }
+        }
+        self.board.completed(result);
+        // A replay frame already contains its whole prefix. Commit exactly once,
+        // including the model's original output items, after completion.
+        history.append(self.body["input"].as_array_mut().unwrap());
+        if let Some(items) = result["output"].as_array() {
+            for item in items {
+                let mut output = item.clone();
+                if let Some(fields) = output.as_object_mut() {
+                    fields.remove("id");
+                }
+                history.push(output);
+            }
+        }
+        *parent = Some(Parent {
+            http: response_id.is_none(),
+            history,
+            id: id.into(),
+            model: self.body["model"].as_str().unwrap().into(),
+            task: std::mem::take(&mut self.task),
+            input_tokens: input,
+            snapshot: self.snapshot.take(),
+            board: std::mem::take(&mut self.board),
+        });
+    }
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
+        self.prepare(parent, false);
+        Message::Text(self.body.to_string().into())
+    }
+    fn prepare(&mut self, parent: Option<&Parent>, http: bool) {
         let parent = parent.filter(|p| {
             self.body["model"] == p.model
                 && (self.lane == "board"
                     || self.snapshot.get("private_direction")
                         == p.snapshot.get("private_direction"))
         });
-        self.continued = parent.is_some_and(|p| !p.id.is_empty());
+        self.continued = !http && parent.is_some_and(|p| !p.id.is_empty());
         self.replaying = parent.is_some() && !self.continued;
         self.board_prefix = (self.lane == "board"
             && self.snapshot["guidance"]["live_hints"] == true)
@@ -489,7 +632,7 @@ impl Request {
                 input.splice(0..0, previous.history.iter().cloned());
             }
             self.body["input"] = Value::Array(input);
-            return Message::Text(self.body.to_string().into());
+            return;
         }
         let task = match parent {
             Some(p) if self.lane == "hints" => {
@@ -522,7 +665,6 @@ impl Request {
         current["content"][0]["text"] = records.pop().unwrap()["content"].take();
         input.extend(records);
         input.push(current);
-        Message::Text(self.body.to_string().into())
     }
 }
 
@@ -652,56 +794,8 @@ impl Lanes {
                     r.retried = true;
                     self.queued.push_front(r);
                 } else if result.is_object() {
-                    // Bound billed history even on busy meetings with no disconnects.
-                    // Keep the latest response available for forks until the next board update.
-                    if lane == "board"
-                        && result["status"] == "completed"
-                        && let Some(id) = result["id"].as_str()
-                    {
-                        let input = result["usage"]["input_tokens"].as_u64().unwrap_or_default();
-                        // The board's local recovery window moves forward. Keep an
-                        // index of older turns this chain already contains so a
-                        // broader question window sends only the missing speech.
-                        let mut history = Vec::new();
-                        if (r.continued || r.replaying)
-                            && let Some(mut old) = parent.take()
-                        {
-                            if r.continued {
-                                history = old.history;
-                            }
-                            let current = r.snapshot["transcript"].as_array_mut().unwrap();
-                            if let Some(first) = current.first().and_then(|t| t["index"].as_u64()) {
-                                current.extend(
-                                    old.snapshot["transcript"]
-                                        .as_array_mut()
-                                        .unwrap()
-                                        .drain(..)
-                                        .filter(|t| t["index"].as_u64().is_some_and(|i| i < first)),
-                                );
-                            }
-                        }
-                        r.board.completed(&result);
-                        // A replay frame already contains its whole prefix. Commit exactly once,
-                        // including the model's original output items, after completion.
-                        history.append(r.body["input"].as_array_mut().unwrap());
-                        if let Some(items) = result["output"].as_array() {
-                            for item in items {
-                                let mut output = item.clone();
-                                if let Some(fields) = output.as_object_mut() {
-                                    fields.remove("id");
-                                }
-                                history.push(output);
-                            }
-                        }
-                        *parent = Some(Parent {
-                            history,
-                            id: id.into(),
-                            model: r.body["model"].as_str().unwrap().into(),
-                            task: r.task,
-                            input_tokens: input,
-                            snapshot: r.snapshot,
-                            board: r.board,
-                        });
+                    if lane == "board" && result["status"] == "completed" {
+                        r.commit(&mut parent, &result, result["id"].as_str());
                     }
                     let _ = r.tx.send(Event::Done(result));
                 } else {
@@ -820,19 +914,7 @@ async fn run(
                     cache_key(&dir, &mut r.body);
                     let frame = {
                         let mut saved = lanes.parent.lock().unwrap();
-                        let prior = saved.as_ref().map(|p| p.input_tokens);
-                        let threshold = lane == "board" && prior.is_some_and(|n| n >= r.limit);
-                        let model_changed = lane == "board"
-                            && saved.as_ref().is_some_and(|p| p.model != r.body["model"]);
-                        if let Some(reason) = r
-                            .invalidate
-                            .take()
-                            .or(model_changed.then_some("model_changed"))
-                            .or(threshold.then_some("input_tokens"))
-                        {
-                            *saved = None;
-                            crate::diagnostics::checkpoint(&dir, lane, reason, prior, r.limit);
-                        }
+                        r.checkpoint(&mut saved, &dir);
                         r.frame(saved.as_ref())
                     };
                     responses(
@@ -1172,6 +1254,7 @@ mod tests {
             std::slice::from_ref(&old),
         );
         let mut parent = Parent {
+            http: false,
             id: "checkpoint".into(),
             history: vec![],
             model: "gpt-6.1-terra".into(),
@@ -1305,7 +1388,10 @@ mod tests {
             json!({"type":"error","stream_id":"board","code":"previous_response_not_found"}),
         )
         .await;
-        assert_eq!(read_frame(&mut ws, "board", None).await, seed);
+        let replay = read_frame(&mut ws, "board", None).await;
+        let mut expected = seed["input"].as_array().unwrap().clone();
+        expected.extend_from_slice(delta["input"].as_array().unwrap());
+        assert_eq!(replay["input"], json!(expected));
         done(&mut ws, "board", &mut same).await;
         let mut changed = submit_board("Omit highlights");
         let update = read_frame(&mut ws, "board", Some("id-board")).await;
@@ -1449,6 +1535,49 @@ mod tests {
     }
 
     #[test]
+    fn http_between_sockets_preserves_both_sides_of_each_completed_turn() {
+        let session = Session::default();
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Auth {
+            key: "one",
+            plan: true,
+            login: Some([1; 32]),
+        };
+        let body =
+            json!({"model":"gpt-6.1-terra","input":"{}","instructions":"board","store":false});
+        let make = |text: &str| json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]});
+        let request = || Request::new("board", &body, &[], mpsc::unbounded_channel().0);
+        let mut ws = request();
+        ws.frame(None);
+        session.channel(auth, dir.path(), |_, shared| {
+            ws.commit(
+                &mut shared.lock().unwrap(),
+                &make("first reply"),
+                Some("old-socket-id"),
+            );
+            mpsc::unbounded_channel().0
+        });
+        let mut http = body.clone();
+        let turn = session
+            .http_request(auth, dir.path(), "board", &mut http, &[])
+            .unwrap();
+        assert!(turn.expanded());
+        assert!(http.to_string().contains("first reply"));
+        assert!(!http.to_string().contains("old-socket-id"));
+        turn.complete(&http, &make("second reply"));
+        session.channel(Auth { key: "two", ..auth }, dir.path(), |_, shared| {
+            let mut next = request();
+            next.frame(shared.lock().unwrap().as_ref());
+            assert!(next.replaying);
+            assert!(next.body["previous_response_id"].is_null());
+            for text in ["first reply", "second reply"] {
+                assert_eq!(next.body.to_string().matches(text).count(), 1);
+            }
+            mpsc::unbounded_channel().0
+        });
+    }
+
+    #[test]
     fn only_a_refresh_of_the_same_login_and_meeting_moves_the_history() {
         let session = Session::default();
         let dir = Path::new("meeting");
@@ -1485,6 +1614,7 @@ mod tests {
             let (tx, _rx) = mpsc::unbounded_channel();
             session.channel(original, dir, |_, board| {
                 *board.lock().unwrap() = Some(Parent {
+                    http: false,
                     id: "old-id".into(),
                     history: vec![json!("only here")],
                     model: String::new(),

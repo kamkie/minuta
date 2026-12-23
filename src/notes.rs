@@ -1151,11 +1151,18 @@ pub async fn ask(
             });
         }
     }
-    let expanded = plan
-        && extra
-            .live
-            .as_ref()
-            .is_some_and(|(session, dir, _)| session.plan_request(mode, key, dir, &mut body));
+    let http_turn = |body: &mut Value| {
+        let (session, dir, turns) = extra.live.as_ref()?;
+        session.http_request(
+            socket::Auth { key, plan, login },
+            dir,
+            socket::lane(model, mode)?,
+            body,
+            turns,
+        )
+    };
+    let mut turn = http_turn(&mut body);
+    let expanded = turn.as_ref().is_some_and(socket::HttpTurn::expanded);
     // Standalone requests and socket fallbacks carry a self-contained board.
     if service == "openai" && mode == "memory" && body["input"].is_string() {
         let data = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
@@ -1265,16 +1272,18 @@ pub async fn ask(
             // A size rejection happens before any output was streamed. Retry
             // once with the current local snapshot, on the same plan.
             if let Some(request) = fresh.take()
-                && let Some((session, dir, _)) = &extra.live
+                && let Some((session, _, _)) = &extra.live
             {
-                if mode == "memory" {
-                    session.invalidate("context_length_exceeded");
-                }
                 body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-                if mode == "memory" {
-                    session.plan_request(mode, key, dir, &mut body);
+                turn = if mode == "memory" {
+                    session.invalidate("context_length_exceeded");
+                    http_turn(&mut body)
+                } else {
+                    None
+                };
+                if plan {
+                    plan_body(&mut body);
                 }
-                plan_body(&mut body);
                 response = send(request, &body).await?;
                 continue;
             }
@@ -1302,11 +1311,8 @@ pub async fn ask(
         check_plan(account, key, &result).await?;
     }
     let charge = crate::pricing::price(model, &result);
-    if plan
-        && mode == "memory"
-        && let Some((session, _, _)) = &extra.live
-    {
-        session.plan_usage(charge.input);
+    if let Some(turn) = turn {
+        turn.complete(&body, &result);
     }
     Ok(Reply {
         plan,
@@ -1372,7 +1378,7 @@ mod tests {
             assert!(input.starts_with(&previous));
             assert_eq!(input[0]["role"], "developer");
             assert!(input[1..].iter().all(|m| m["role"] == "user"));
-            assert!(body.get("instructions").is_none());
+            assert_eq!(body["instructions"], super::MEETING_INSTRUCTIONS);
             assert_eq!(body["stream"], true);
             assert_eq!(body["store"], false);
             if !previous.is_empty() {
