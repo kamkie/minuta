@@ -676,7 +676,7 @@ impl HintRun {
                                 .is_some_and(|text| wording(text) == wording(&h.text))
                     })
                     .filter_map(|item| item["request_turn_id"].as_u64())
-                    .filter(|id| self.local_turns.contains(id))
+                    .filter(|id| self.fresh_turn(&state.memory, *id))
                     .collect();
                 self.preview_requests.insert(h.hint_id, turns);
             }
@@ -886,6 +886,26 @@ mod tests {
         assert!(!run.voice_handled);
         assert!(live[1].hidden);
         assert_eq!(state.memory["handled_requests"]["12"], true);
+    }
+
+    #[test]
+    fn stale_same_wording_does_not_take_credit_for_a_voice_preview() {
+        let mut state = MeetingTopics::default();
+        state.memory = json!({"handled_requests":{"7":true}});
+        let mut run = HintRun {
+            voice_request: Some("Pricing".into()),
+            local_turns: vec![7],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":7,"text":"Check pricing"}),
+            json!({"kind":"suggest","requested":true,"text":"Check pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 1);
+        run.accept_preview(&live[0], &mut state);
+        assert!(run.voice_handled);
     }
 
     #[test]
