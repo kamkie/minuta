@@ -301,8 +301,7 @@ impl HintRun {
                     || self.explore && question.is_some()
                     || item["request_turn_id"].as_u64().is_some_and(|id| {
                         self.local_turns.contains(&id)
-                            && memory["closed_requests"].get(id.to_string()).is_none()
-                            && !history.iter().any(|row| row["request_turn_id"] == id)
+                            && memory["handled_requests"].get(id.to_string()).is_none()
                     }));
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = question {
@@ -648,13 +647,17 @@ impl HintRun {
         ms: u64,
     ) -> &'static str {
         let selected = self.ranked(items, state, live, false);
+        // Several requests can share one visible card and one history row.
         for (item, decision) in items.iter().zip(&self.timing.decisions) {
             if item["requested"] == true
-                && matches!(decision.reason, "dismissed_during_reply" | "update_hidden")
+                && matches!(
+                    decision.reason,
+                    "new" | "update" | "dismissed_during_reply" | "update_hidden"
+                )
                 && let Some(id) = item["request_turn_id"].as_u64()
                 && self.local_turns.contains(&id)
             {
-                state.memory["closed_requests"][id.to_string()] = json!(true);
+                state.memory["handled_requests"][id.to_string()] = json!(true);
             }
         }
         let outcome = if !selected.is_empty()
@@ -718,13 +721,6 @@ impl HintRun {
                 } else {
                     live.push(h);
                 }
-            }
-            if let Some(id) = items[candidate]["request_turn_id"].as_u64()
-                && items[candidate]["requested"] == true
-                && self.local_turns.contains(&id)
-                && let Some(i) = decision.history
-            {
-                state.memory["history"][i]["request_turn_id"] = json!(id);
             }
         }
         outcome
@@ -1161,6 +1157,31 @@ invalid
     }
 
     #[test]
+    fn successive_requests_for_one_visible_card_are_both_remembered() {
+        let mut state = MeetingTopics::default();
+        let mut live: Vec<Hint> = vec![];
+        for id in [9, 12] {
+            let mut run = HintRun {
+                local_turns: vec![9, 12],
+                prior: live.iter().map(|h| (h.hint_id, h.clone())).collect(),
+                ..Default::default()
+            };
+            let items = [
+                json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":"Ready to ship"}),
+            ];
+            assert_eq!(
+                run.publish_items(&items, &mut state, &mut live, id),
+                "shown"
+            );
+        }
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            state.memory["handled_requests"],
+            json!({"9":true,"12":true})
+        );
+    }
+
+    #[test]
     fn new_request_renews_a_card_expiring_during_the_reply() {
         let mut state = MeetingTopics::default();
         let item = json!({"kind":"suggest","intent":"status","text":"Ready to ship","requested":true,"request_turn_id":9});
@@ -1181,7 +1202,7 @@ invalid
         );
         assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
         assert!(!live[0].remaining.is_zero());
-        assert_eq!(state.memory["history"][1]["request_turn_id"], 9);
+        assert_eq!(state.memory["handled_requests"]["9"], true);
     }
 
     #[test]
