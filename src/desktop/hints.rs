@@ -373,12 +373,12 @@ impl HintRun {
                         .and_then(|i| history.get(i))
                         .and_then(super::opportunities::stage)
                         == Some(super::opportunities::Stage::Unaddressed);
-                let fresh_revision = decision.expired_during_update
-                    && wording(&h.text) != wording(&now.text)
+                let revision = wording(&h.text) != wording(&now.text)
                     && (self.reword
                         || item["development"]
                             .as_str()
                             .is_some_and(|s| !s.trim().is_empty()));
+                let fresh_revision = decision.expired_during_update && (requested_card || revision);
                 if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
@@ -661,7 +661,7 @@ impl HintRun {
                 let Some(i) = live.iter().position(|v| v.hint_id == id) else {
                     continue;
                 };
-                if live[i].text != h.text {
+                if live[i].text != h.text || decision.expired_during_update {
                     super::opportunities::record(
                         state,
                         &mut h,
@@ -1103,6 +1103,30 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn new_request_renews_a_card_expiring_during_the_reply() {
+        let mut state = MeetingTopics::default();
+        let item = json!({"kind":"suggest","intent":"status","text":"Ready to ship","requested":true,"request_turn_id":9});
+        let mut old = hint_from(&item).unwrap();
+        remember(&mut state, &mut old, 0);
+        let mut run = HintRun {
+            local_turns: vec![9],
+            prior: vec![(old.hint_id, old.clone())],
+            ..Default::default()
+        };
+        old.hidden = true;
+        old.remaining = std::time::Duration::ZERO;
+        super::super::opportunities::change(&mut state, &old, super::super::Stage::Unaddressed);
+        let mut live = vec![old];
+        assert_eq!(
+            run.publish_items(&[item], &mut state, &mut live, 60_000),
+            "shown"
+        );
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
+        assert!(!live[0].remaining.is_zero());
+        assert_eq!(state.memory["history"][1]["request_turn_id"], 9);
     }
 
     #[test]
