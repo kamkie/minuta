@@ -574,6 +574,14 @@ pub(super) fn merge(
         if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
             continue;
         }
+        // An invalid source can leave the question list unchanged. Keep a parked
+        // topic intact before attaching evidence or queuing an opportunity.
+        if matches!(item.status, TopicStatus::Deferred)
+            && !resolved
+            && !item.questions.iter().any(SpokenQuestion::pending)
+        {
+            continue;
+        }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
         if let Some(rows) = timeline.as_array_mut() {
             if rows.is_empty()
@@ -1550,6 +1558,13 @@ mod tests {
             let update = json!({"changes":[{"id":before[0].fields["id"],"kind":"question",
                 "turn_id":3,"quote":"verify the answers","question_text":"How did you verify the answers?",
                 "intent":"validation","question_turn_ids":[3],"state":"open"}]});
+            let mut invalid = update.clone();
+            invalid["changes"][0]["question_turn_ids"] = json!([999]);
+            invalid["changes"][0]["opportunity"] =
+                json!({"kind":"ask","text":"Who verified?","intent":"evaluator"});
+            merge(&mut board, &before, &turns, 2..3, &invalid, Some("")).unwrap();
+            assert_eq!(json!(board.topics), json!(before));
+            assert!(super::super::opportunities::history(&board).is_empty());
             merge(&mut board, &before, &turns, 2..3, &update, Some("")).unwrap();
             let resumed = manual == Some(false);
             assert_eq!(open(&board.topics[0]), resumed);
