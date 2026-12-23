@@ -189,13 +189,26 @@ impl Session {
         r.invalidate = self.reset.lock().unwrap().take();
         {
             let mut saved = board.lock().unwrap();
-            if lane != "board" && saved.as_ref().is_some_and(|p| p.model != r.body["model"]) {
-                return None;
-            }
             r.checkpoint(&mut saved, dir);
-            // HTTP cannot reference the socket's response ID. An independent
-            // HTTP question leaves an existing socket parent available.
-            r.prepare(saved.as_ref(), true);
+            if lane == "board" {
+                r.prepare(saved.as_ref(), true);
+            } else {
+                // A compacted board plus the socket's recent turns can omit older
+                // speech. Keep the original question, transcript and attachments.
+                let previous = saved.as_ref().filter(|p| {
+                    p.model == r.body["model"]
+                        && p.snapshot.get("private_direction")
+                            == r.snapshot.get("private_direction")
+                })?;
+                let mut input = previous.history.clone();
+                input.push(json!({"role":"developer","content":r.task}));
+                match body["input"].take() {
+                    Value::Array(items) => input.extend(items),
+                    text => input.push(json!({"role":"user","content":text})),
+                }
+                r.replaying = true;
+                r.body["input"] = Value::Array(input);
+            }
         }
         cache_key(dir, body);
         body["input"] = r.body["input"].take();
@@ -489,7 +502,7 @@ impl Request {
         if input.is_string() {
             input = json!([{"role":"user","content":[{"type":"input_text"}]}]);
         }
-        // Only the socket copy is reshaped. HTTP fallback keeps its original prompt.
+        // Retain the original request outside this copy for HTTP recovery.
         let instructions = body["instructions"].as_str().unwrap_or_default();
         let mut task = instructions
             .strip_prefix(super::MEETING_INSTRUCTIONS)
@@ -1631,6 +1644,45 @@ mod tests {
             }
             mpsc::unbounded_channel().0
         });
+    }
+
+    #[test]
+    fn fallback_question_after_a_checkpoint_keeps_the_original_transcript() {
+        let session = Session::default();
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Auth {
+            key: "one",
+            plan: false,
+            login: None,
+        };
+        session.channel(auth, dir.path(), |_, _| mpsc::unbounded_channel().0);
+        let mut question = json!({"model":"gpt-6.1-terra","instructions":"answer","input":json!({"transcript":"early evidence","question":"private"}).to_string()});
+        let original = question.clone();
+        assert!(
+            session
+                .http_request(auth, dir.path(), "ask", &mut question, &[])
+                .is_none()
+        );
+        assert_eq!(question, original);
+        let mut board = json!({"model":"gpt-6.1-terra","input":"{}","instructions":"board"});
+        let turn = session
+            .http_request(auth, dir.path(), "board", &mut board, &[])
+            .unwrap();
+        turn.complete(&board, &json!({"status":"completed"}));
+        let turn = session
+            .http_request(auth, dir.path(), "ask", &mut question, &[])
+            .unwrap();
+        assert_eq!(
+            question["input"].as_array().unwrap().last().unwrap()["content"],
+            original["input"]
+        );
+        turn.complete(&question, &json!({"status":"completed"}));
+        let binding = session.connection.lock().unwrap();
+        let parent = binding.as_ref().unwrap().board.lock().unwrap();
+        assert_eq!(
+            parent.as_ref().unwrap().history.as_slice(),
+            board["input"].as_array().unwrap().as_slice()
+        );
     }
 
     #[test]
