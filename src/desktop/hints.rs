@@ -50,7 +50,7 @@ fn same(x: &Hint, y: &Hint) -> bool {
             && !x.intent.is_empty()
             && hint_key(&x.intent) == hint_key(&y.intent)
 }
-fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
+pub(super) fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
     matches!(t.status, super::store::TopicStatus::Covered)
         && t.fields.get("manual") != Some(&Value::Bool(true))
         && !t
@@ -966,8 +966,16 @@ invalid
         run.preview_items(&item, &state, &mut live, 10);
         run.publish_items(&item, &mut state, &mut live, 11);
         assert!(subject_open(&state, &live[0]));
-        assert!(state.memory["history"][0]["covered_follow_up"] == true);
+        assert_eq!(state.memory["history"][0]["covered_follow_up"], true);
+        crate::desktop::opportunities::change(
+            &mut state,
+            &live[0],
+            crate::desktop::Stage::Unaddressed,
+        );
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 1);
+        assert_eq!(crate::desktop::opportunities::drafts(&state).count(), 0);
         state.topics[0].fields.insert("manual".into(), json!(true));
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 0);
         assert!(run.ranked(&item, &state, &[], false).is_empty());
         state.topics[0].fields.insert("manual".into(), json!(false));
         state.topics[0].status = crate::store::TopicStatus::Deferred;
