@@ -1049,6 +1049,14 @@ impl Desktop {
             }
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
+                run.new_local_turns = batch
+                    .iter()
+                    .filter(|t| {
+                        t["role"] == "self"
+                            && t["index"].as_u64().is_some_and(|i| i >= first as u64)
+                    })
+                    .filter_map(|t| t["turn_id"].as_u64())
+                    .collect();
                 run.timing = crate::diagnostics::HintTiming::start(
                     tag.request_id,
                     now,

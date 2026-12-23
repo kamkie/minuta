@@ -20,6 +20,7 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub new_local_turns: Vec<u64>,
     pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
@@ -272,11 +273,19 @@ impl HintRun {
                 continue;
             };
             // A dictated card can be word-for-word identical to a whole transcript turn.
-            let requested_card = item["requested"] == true;
+            let question = self
+                .qa
+                .as_ref()
+                .filter(|(index, _)| item["qa"].as_u64() == Some(*index as u64));
+            let requested_card = item["requested"] == true
+                && (self.voice_request.is_some()
+                    || self.explore && question.is_some()
+                    || item["request_turn_id"].as_u64().is_some_and(|id| {
+                        self.new_local_turns.contains(&id)
+                            && !history.iter().any(|row| row["request_turn_id"] == id)
+                    }));
             super::opportunities::link_subject(state, &mut h);
-            if let Some((index, topic)) = &self.qa
-                && item["qa"].as_u64() == Some(*index as u64)
-            {
+            if let Some((index, topic)) = question {
                 if h.topic.is_empty() && !requested_card {
                     h.topic = topic.clone();
                 }
@@ -680,6 +689,13 @@ impl HintRun {
                     live.push(h);
                 }
             }
+            if let Some(id) = items[candidate]["request_turn_id"].as_u64()
+                && items[candidate]["requested"] == true
+                && self.new_local_turns.contains(&id)
+                && let Some(i) = decision.history
+            {
+                state.memory["history"][i]["request_turn_id"] = json!(id);
+            }
         }
         outcome
     }
@@ -696,6 +712,7 @@ mod tests {
             commentary: true,
             invited: true,
             echoes: spoken("[00:01] Ja · Show a hint saying\n[00:03] Ja · Ready to ship"),
+            new_local_turns: vec![2],
             ..Default::default()
         };
         let mut card = json!({"kind":"reply","text":"Ready to ship","intent":"show-status"});
@@ -705,6 +722,7 @@ mod tests {
             "filtered"
         );
         card["requested"] = json!(true);
+        card["request_turn_id"] = json!(2);
         run.preview_items(&items(&card), &state, &mut live, 2);
         assert_eq!(live.len(), 1);
         assert_eq!(
@@ -719,6 +737,17 @@ mod tests {
             ..Default::default()
         };
         live[0].hidden = true;
+        super::super::opportunities::change(&mut state, &live[0], super::super::Stage::Unaddressed);
+        let mut later = HintRun {
+            new_local_turns: vec![2, 3],
+            ..Default::default()
+        };
+        assert_eq!(
+            later.publish_items(&items(&card), &mut state, &mut live, 4),
+            "filtered"
+        );
+        assert!(live.iter().all(|h| h.hidden));
+        card["request_turn_id"] = Value::Null;
         card["qa"] = json!(1);
         card["kind"] = json!("suggest");
         assert_eq!(
