@@ -453,8 +453,18 @@ impl HintRun {
                     old.covered_follow_up || wording(&old.text) != wording(&h.text)
                 });
             if !subject_open(state, &h) {
-                decision.reason = "topic_unavailable";
-                continue;
+                if !requested_card {
+                    decision.reason = "topic_unavailable";
+                    continue;
+                }
+                if h.subject.is_empty()
+                    && let Some(topic) = topic
+                {
+                    h.subject.clone_from(&topic.title);
+                }
+                h.topic.clear();
+                h.covered_follow_up = false;
+                decision.topic(&h.topic);
             }
             if h.topic.is_empty()
                 && target.is_none()
@@ -823,6 +833,26 @@ mod tests {
         let card = live.iter().find(|h| !h.hidden).unwrap();
         assert_eq!(card.qa, Some(1));
         assert!(card.topic.is_empty());
+    }
+
+    #[test]
+    fn requested_card_keeps_the_subject_without_reopening_a_closed_topic() {
+        let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"covered","manual":true}
+        ]}))
+        .unwrap();
+        let mut run = HintRun {
+            local_turns: vec![4],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":4,"topic":"delivery","text":"Delivery confirmed"}),
+        ];
+        assert_eq!(run.publish_items(&items, &mut state, &mut live, 2), "shown");
+        assert_eq!(live[0].subject, "Delivery");
+        assert!(live[0].topic.is_empty());
+        assert!(!conversation::open(&state.topics[0]));
     }
 
     #[test]
