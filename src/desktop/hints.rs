@@ -847,8 +847,10 @@ mod tests {
 
     #[test]
     fn new_voice_request_preserves_an_earlier_dictation_dismissal() {
-        let mut state = MeetingTopics::default();
-        state.memory = json!({"handled_requests":{"3":true},"dismissed":["ready to ship"]});
+        let mut state = MeetingTopics {
+            memory: json!({"handled_requests":{"3":true},"dismissed":["ready to ship"]}),
+            ..Default::default()
+        };
         let mut run = HintRun {
             voice_request: Some("Pricing".into()),
             local_turns: vec![3],
@@ -890,8 +892,10 @@ mod tests {
 
     #[test]
     fn stale_same_wording_does_not_take_credit_for_a_voice_preview() {
-        let mut state = MeetingTopics::default();
-        state.memory = json!({"handled_requests":{"7":true}});
+        let mut state = MeetingTopics {
+            memory: json!({"handled_requests":{"7":true}}),
+            ..Default::default()
+        };
         let mut run = HintRun {
             voice_request: Some("Pricing".into()),
             local_turns: vec![7],
