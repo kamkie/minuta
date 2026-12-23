@@ -578,7 +578,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
             });
-            if mode == "memory" && extra.live.is_some() {
+            if mode == "memory" && extra.live.is_some() && !effort::levels(model).is_empty() {
                 payload["include"] = json!(["reasoning.encrypted_content"]);
             }
             if matches!(mode, "hint" | "ask")
@@ -1363,6 +1363,20 @@ mod tests {
                 matches!(mode, "memory" | "ask" | "hint")
             );
         }
+    }
+
+    #[test]
+    fn live_board_requests_encrypted_items_only_for_known_reasoning_models() {
+        let extra = Extra {
+            live: Some((Session::default(), "meeting".into(), vec![])),
+            ..Default::default()
+        };
+        let board = |model| request_body(model, "memory", "", "", "", "", &extra).unwrap();
+        assert!(board("gpt-4.1").get("include").is_none());
+        assert_eq!(
+            board("gpt-6.1-terra")["include"],
+            json!(["reasoning.encrypted_content"])
+        );
     }
 
     #[test]
