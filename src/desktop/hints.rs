@@ -20,6 +20,11 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    pub local_turns: Vec<u64>,
+    pub dismissed_during: HashSet<String>,
+    pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
+    pub voice_handled: bool,
+    pub qa_handled: bool,
     pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
@@ -49,6 +54,27 @@ fn same(x: &Hint, y: &Hint) -> bool {
             && (!x.topic.is_empty() || hint_key(&x.subject) == hint_key(&y.subject))
             && !x.intent.is_empty()
             && hint_key(&x.intent) == hint_key(&y.intent)
+}
+fn matches_card(x: &Hint, y: &Hint, requested: bool) -> bool {
+    if requested {
+        wording(&x.text) == wording(&y.text)
+    } else {
+        same(x, y)
+    }
+}
+fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
+    if !x.topic.is_empty() && !y.topic.is_empty() {
+        return x.topic == y.topic;
+    }
+    let subject = |h: &Hint| {
+        state
+            .topics
+            .iter()
+            .find(|t| !h.topic.is_empty() && t.fields.get("id").is_some_and(|id| *id == h.topic))
+            .map_or_else(|| hint_key(&h.subject), |t| hint_key(&t.title))
+    };
+    let key = subject(x);
+    !key.is_empty() && key == subject(y)
 }
 pub(super) fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
     matches!(t.status, super::store::TopicStatus::Covered)
@@ -175,6 +201,10 @@ pub(super) fn resolves(item: &Value, intent: &str) -> bool {
 }
 
 impl HintRun {
+    fn fresh_turn(&self, memory: &Value, id: u64) -> bool {
+        self.local_turns.contains(&id) && memory["handled_requests"].get(id.to_string()).is_none()
+    }
+
     #[cfg(test)]
     pub fn dismiss(
         &self,
@@ -243,7 +273,7 @@ impl HintRun {
         state: &MeetingTopics,
         live: &[Hint],
         partial: bool,
-    ) -> Vec<(usize, Option<usize>, Hint)> {
+    ) -> Vec<(usize, Option<usize>, Hint, bool)> {
         let memory = &state.memory;
         let history = memory["history"]
             .as_array()
@@ -271,23 +301,40 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            if self.dismissed_during.contains(&wording(&h.text)) {
+                decision.reason = "dismissed_during_reply";
+                continue;
+            }
+            // A dictated card can be word-for-word identical to a whole transcript turn.
+            let question = self
+                .qa
+                .as_ref()
+                .filter(|(index, _)| item["qa"].as_u64() == Some(*index as u64));
+            let turn_id = item["request_turn_id"].as_u64();
+            let requested_card = item["requested"] == true
+                && (self.explore && question.is_some()
+                    || turn_id.is_some_and(|id| self.fresh_turn(memory, id))
+                    || turn_id.is_none() && self.voice_request.is_some());
             super::opportunities::link_subject(state, &mut h);
-            if let Some((index, topic)) = &self.qa
-                && item["qa"].as_u64() == Some(*index as u64)
-            {
-                if h.topic.is_empty() {
+            if let Some((index, topic)) = question {
+                if h.topic.is_empty() && !requested_card {
                     h.topic = topic.clone();
                 }
-                if topic.is_empty() || h.topic == *topic {
+                if requested_card || topic.is_empty() || h.topic == *topic {
                     h.qa = Some(*index);
                 }
             }
             decision.topic(&h.topic);
-            if !self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h) {
+            if !self.requested
+                && !requested_card
+                && h.kind != "reply"
+                && h.kind != "revisit"
+                && resolved(state, &h)
+            {
                 decision.reason = "already_resolved";
                 continue;
             }
-            if (self.skip_reply || self.commentary) && h.kind == "reply" {
+            if !requested_card && (self.skip_reply || self.commentary) && h.kind == "reply" {
                 decision.reason = if self.skip_reply {
                     "reply_suppressed"
                 } else {
@@ -296,13 +343,30 @@ impl HintRun {
                 continue;
             }
             // The same reply can close an attempt and ask for its result.
-            let target = self.target(item, &h).filter(|(_, old)| {
-                old.intent == h.intent
-                    || old.experiment.is_empty()
-                    || old.experiment != h.experiment
-                    || !resolved(state, old)
-            });
-            if item["update"].is_number() && target.is_none() {
+            let target = if requested_card {
+                self.prior.iter().find(|(id, old)| {
+                    matches_card(old, &h, true)
+                        && live.iter().any(|now| {
+                            now.hint_id == *id
+                                && now.text == old.text
+                                && (!now.hidden
+                                    || now.remaining.is_zero()
+                                        && now
+                                            .record
+                                            .and_then(|i| history.get(i))
+                                            .and_then(super::opportunities::stage)
+                                            == Some(super::opportunities::Stage::Unaddressed))
+                        })
+                })
+            } else {
+                self.target(item, &h).filter(|(_, old)| {
+                    old.intent == h.intent
+                        || old.experiment.is_empty()
+                        || old.experiment != h.experiment
+                        || !resolved(state, old)
+                })
+            };
+            if !requested_card && item["update"].is_number() && target.is_none() {
                 decision.reason = "unknown_update";
                 continue;
             }
@@ -319,7 +383,11 @@ impl HintRun {
                 if h.subject.is_empty() {
                     h.subject.clone_from(&old.subject);
                 }
-                if !old.topic.is_empty() && !h.topic.is_empty() && old.topic != h.topic {
+                if !requested_card
+                    && !old.topic.is_empty()
+                    && !h.topic.is_empty()
+                    && old.topic != h.topic
+                {
                     decision.reason = "update_topic_mismatch";
                     continue;
                 }
@@ -343,12 +411,12 @@ impl HintRun {
                         .and_then(|i| history.get(i))
                         .and_then(super::opportunities::stage)
                         == Some(super::opportunities::Stage::Unaddressed);
-                let fresh_revision = decision.expired_during_update
-                    && wording(&h.text) != wording(&now.text)
+                let revision = wording(&h.text) != wording(&now.text)
                     && (self.reword
                         || item["development"]
                             .as_str()
                             .is_some_and(|s| !s.trim().is_empty()));
+                let fresh_revision = decision.expired_during_update && (requested_card || revision);
                 if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
@@ -395,7 +463,7 @@ impl HintRun {
                 decision.reason = "other_priority";
                 continue;
             }
-            if silent && !priority {
+            if silent && !priority && !requested_card {
                 decision.reason = "quiet_phase";
                 continue;
             }
@@ -418,8 +486,18 @@ impl HintRun {
                     old.covered_follow_up || wording(&old.text) != wording(&h.text)
                 });
             if !subject_open(state, &h) {
-                decision.reason = "topic_unavailable";
-                continue;
+                if !requested_card {
+                    decision.reason = "topic_unavailable";
+                    continue;
+                }
+                if h.subject.is_empty()
+                    && let Some(topic) = topic
+                {
+                    h.subject.clone_from(&topic.title);
+                }
+                h.topic.clear();
+                h.covered_follow_up = false;
+                decision.topic(&h.topic);
             }
             if h.topic.is_empty()
                 && target.is_none()
@@ -437,7 +515,8 @@ impl HintRun {
                 decision.reason = "empty_wording";
                 continue;
             }
-            if self.echoes.contains(&key)
+            if !requested_card
+                && self.echoes.contains(&key)
                 && !(self.requested
                     && !h.intent.is_empty()
                     && state.topics.iter().any(|t| {
@@ -450,26 +529,31 @@ impl HintRun {
                 decision.reason = "echo";
                 continue;
             }
-            if memory["dismissed"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
-            }) {
+            // Honor a fresh request without undoing dismissal for automatic cues.
+            if !requested_card
+                && memory["dismissed"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
+                })
+            {
                 decision.reason = "dismissed";
                 continue;
             }
-            if let Some(offset) = recent.iter().rev().position(|p| {
-                let expired = super::opportunities::stage(p)
-                    == Some(super::opportunities::Stage::Unaddressed);
-                p["text"].as_str().is_some_and(|s| {
-                    wording(s) == key
-                        && if expired {
-                            !self.requested && !self.reword
-                        } else {
-                            !super::opportunities::waiting(p)
-                                && !self.prior.iter().any(|(_, v)| v.text == s)
-                        }
+            if !requested_card
+                && let Some(offset) = recent.iter().rev().position(|p| {
+                    let expired = super::opportunities::stage(p)
+                        == Some(super::opportunities::Stage::Unaddressed);
+                    p["text"].as_str().is_some_and(|s| {
+                        wording(s) == key
+                            && if expired {
+                                !self.requested && !self.reword
+                            } else {
+                                !super::opportunities::waiting(p)
+                                    && !self.prior.iter().any(|(_, v)| v.text == s)
+                            }
+                    })
                 })
-            }) {
+            {
                 decision.reason =
                     if super::opportunities::stage(&history[history.len() - 1 - offset])
                         == Some(super::opportunities::Stage::Unaddressed)
@@ -484,7 +568,10 @@ impl HintRun {
             let index = target.map(|p| p.0);
             if let Some(other) = live.iter().find(|other| {
                 let i = other.hint_id;
-                Some(i) != index && !other.hidden && !self.preview.contains(&i) && same(other, &h)
+                Some(i) != index
+                    && !other.hidden
+                    && !self.preview.contains(&i)
+                    && matches_card(other, &h, requested_card)
             }) {
                 decision.reason = "visible_duplicate";
                 decision.history = other.record;
@@ -494,7 +581,7 @@ impl HintRun {
                 .preview
                 .iter()
                 .filter_map(|i| live.iter().find(|v| v.hint_id == *i))
-                .find(|p| (p.hidden || p.pinned) && same(p, &h))
+                .find(|p| (p.hidden || p.pinned) && matches_card(p, &h, requested_card))
             {
                 decision.reason = "preview_hidden_or_pinned";
                 decision.history = previous.record;
@@ -517,14 +604,17 @@ impl HintRun {
                     .unwrap_or(self.prior.len())
                     + 2
             };
-            proposals.push((rank, i, index, h));
+            proposals.push((rank, i, index, h, requested_card));
         }
-        proposals.sort_by_key(|r| r.0);
+        proposals.sort_by_key(|r| (!r.4, r.0));
         let mut selected = vec![];
         let mut replaced = HashSet::new();
-        for (_, i, index, h) in proposals {
+        for (_, i, index, h, requested_card) in proposals {
             let decision = &mut decisions[i];
-            if let Some((prior, _, _)) = selected.iter().find(|(_, _, other)| same(&h, other)) {
+            if let Some((prior, _, _, _)) = selected
+                .iter()
+                .find(|(_, _, other, _)| matches_card(&h, other, requested_card))
+            {
                 decision.reason = "batch_duplicate";
                 decision.related_candidate = Some(*prior);
                 continue;
@@ -536,7 +626,7 @@ impl HintRun {
                 continue;
             }
             decision.reason = if index.is_some() { "update" } else { "new" };
-            selected.push((i, index, h));
+            selected.push((i, index, h, requested_card));
         }
         if !partial {
             self.timing.decisions = decisions;
@@ -556,17 +646,55 @@ impl HintRun {
         ms: u64,
     ) {
         self.preview_at = Some(ms);
-        for (_, _, h) in self.ranked(items, state, live, true) {
+        for (_, _, h, requested) in self.ranked(items, state, live, true) {
+            // The streamed hints precede addressed. Publish a follow-up together
+            // with retirement of the previous card on this topic.
+            if live.iter().any(|old| {
+                !old.hidden
+                    && !old.pinned
+                    && same_topic(state, old, &h)
+                    && self.prior.iter().any(|(id, _)| *id == old.hint_id)
+            }) {
+                continue;
+            }
             if live
                 .iter()
-                .any(|p| self.preview.contains(&p.hint_id) && same(p, &h))
+                .any(|p| self.preview.contains(&p.hint_id) && matches_card(p, &h, requested))
             {
                 continue;
             }
             self.timing.visible();
             self.timing.previewed += 1;
             self.preview.push(h.hint_id);
+            if requested {
+                let turns = items
+                    .iter()
+                    .filter(|item| {
+                        item["requested"] == true
+                            && item["text"]
+                                .as_str()
+                                .is_some_and(|text| wording(text) == wording(&h.text))
+                    })
+                    .filter_map(|item| item["request_turn_id"].as_u64())
+                    .filter(|id| self.fresh_turn(&state.memory, *id))
+                    .collect();
+                self.preview_requests.insert(h.hint_id, turns);
+            }
             live.push(h);
+        }
+    }
+    // A user action commits a preview even if the remaining stream fails.
+    pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
+        self.preview.retain(|i| *i != h.hint_id);
+        if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
+            // An older Q&A can inform a voice request without being its source.
+            let fresh_question = self.explore && h.qa.is_some();
+            self.qa_handled |= fresh_question;
+            self.voice_handled |=
+                self.voice_request.is_some() && turns.is_empty() && !fresh_question;
+            for id in turns {
+                state.memory["handled_requests"][id.to_string()] = json!(true);
+            }
         }
     }
     pub fn discard(&self, live: &mut [Hint]) {
@@ -596,6 +724,16 @@ impl HintRun {
         ms: u64,
     ) -> &'static str {
         let selected = self.ranked(items, state, live, false);
+        // Several requests can share one visible card and one history row.
+        for (item, decision) in items.iter().zip(&self.timing.decisions) {
+            if item["requested"] == true
+                && decision.handled_request()
+                && let Some(id) = item["request_turn_id"].as_u64()
+                && self.local_turns.contains(&id)
+            {
+                state.memory["handled_requests"][id.to_string()] = json!(true);
+            }
+        }
         let outcome = if !selected.is_empty()
             || live
                 .iter()
@@ -612,13 +750,13 @@ impl HintRun {
         if !selected.is_empty() {
             self.timing.visible();
         }
-        for (candidate, target, mut h) in selected {
+        for (candidate, target, mut h, requested_card) in selected {
             let decision = &mut self.timing.decisions[candidate];
             if let Some(id) = target {
                 let Some(i) = live.iter().position(|v| v.hint_id == id) else {
                     continue;
                 };
-                if live[i].text != h.text {
+                if live[i].text != h.text || decision.expired_during_update {
                     super::opportunities::record(
                         state,
                         &mut h,
@@ -632,7 +770,9 @@ impl HintRun {
                     live.push(old);
                 } else {
                     decision.reason = "unchanged";
-                    h.remaining = h.remaining.min(live[i].remaining);
+                    if !requested_card {
+                        h.remaining = h.remaining.min(live[i].remaining);
+                    }
                     h.hint_id = id;
                     h.record = live[i].record;
                     h.qa = h.qa.or(live[i].qa);
@@ -665,6 +805,264 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismissal_after_preview_wins_over_the_pending_request() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        let items =
+            [json!({"kind":"suggest","requested":true,"request_turn_id":3,"text":"Ready to ship"})];
+        run.preview_items(&items, &state, &mut live, 1);
+        let key = wording(&live[0].text);
+        run.dismissed_during.insert(key.clone());
+        run.accept_preview(&live[0], &mut state);
+        live[0].hidden = true;
+        state.memory["dismissed"] = json!([key]);
+        let mut retry = HintRun {
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        assert_eq!(
+            retry.publish_items(&items, &mut state, &mut live, 2),
+            "filtered"
+        );
+        assert_eq!(
+            run.publish_items(&items, &mut state, &mut live, 2),
+            "filtered"
+        );
+        let mut later = HintRun {
+            local_turns: vec![3, 4],
+            ..Default::default()
+        };
+        assert_eq!(
+            later.publish_items(&items, &mut state, &mut live, 3),
+            "filtered"
+        );
+        assert!(live.iter().all(|h| h.hidden));
+    }
+
+    #[test]
+    fn new_voice_request_preserves_an_earlier_dictation_dismissal() {
+        let mut state = MeetingTopics {
+            memory: json!({"handled_requests":{"3":true},"dismissed":["ready to ship"]}),
+            ..Default::default()
+        };
+        let mut run = HintRun {
+            voice_request: Some("Pricing".into()),
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":3,"text":"Ready to ship"}),
+            json!({"kind":"suggest","requested":true,"text":"Check pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].text, "Check pricing");
+        run.publish_items(&items, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
+    }
+
+    #[test]
+    fn pinned_dictation_leaves_a_separate_voice_request_pending_for_retry() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            local_turns: vec![12],
+            voice_request: Some("Pricing".into()),
+            ..Default::default()
+        };
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":12,"text":"Ready to ship"}),
+            json!({"kind":"suggest","requested":true,"text":"Ask about pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        live[0].pinned = true;
+        run.accept_preview(&live[0], &mut state);
+        run.discard(&mut live);
+        assert!(!run.voice_handled);
+        assert!(live[1].hidden);
+        assert_eq!(state.memory["handled_requests"]["12"], true);
+    }
+
+    #[test]
+    fn stale_same_wording_does_not_take_credit_for_a_voice_preview() {
+        let mut state = MeetingTopics {
+            memory: json!({"handled_requests":{"7":true}}),
+            ..Default::default()
+        };
+        let mut run = HintRun {
+            voice_request: Some("Pricing".into()),
+            local_turns: vec![7],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":7,"text":"Check pricing"}),
+            json!({"kind":"suggest","requested":true,"text":"Check pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 1);
+        run.accept_preview(&live[0], &mut state);
+        assert!(run.voice_handled);
+    }
+
+    #[test]
+    fn dismissed_private_and_voice_previews_consume_the_retry() {
+        for (voice, fresh, linked) in [
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut state = MeetingTopics::default();
+            let mut run = HintRun {
+                voice_request: voice.then(|| "status".into()),
+                explore: fresh,
+                qa: linked.then(|| (0, String::new())),
+                ..Default::default()
+            };
+            let mut live = vec![];
+            let items = [json!({"kind":"suggest","requested":true,"qa":0,"text":"Ready to ship"})];
+            run.preview_items(&items, &state, &mut live, 1);
+            run.accept_preview(&live[0], &mut state);
+            assert_eq!(run.voice_handled, voice && !fresh);
+            assert_eq!(run.qa_handled, fresh);
+        }
+    }
+
+    #[test]
+    fn dictated_card_survives_commentary_echo_and_private_followup() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            commentary: true,
+            invited: true,
+            echoes: spoken("[00:01] Ja · Show a hint saying\n[00:03] Ja · Ready to ship"),
+            local_turns: vec![2],
+            ..Default::default()
+        };
+        let mut card = json!({"kind":"reply","text":"Ready to ship","intent":"show-status"});
+        let items = |v: &Value| vec![v.clone()];
+        assert_eq!(
+            run.publish_items(&items(&card), &mut state, &mut live, 1),
+            "filtered"
+        );
+        card["requested"] = json!(true);
+        card["request_turn_id"] = json!(2);
+        run.preview_items(&items(&card), &state, &mut live, 2);
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            run.publish_items(&items(&card), &mut state, &mut live, 3),
+            "shown"
+        );
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
+        let mut qa = HintRun {
+            qa: Some((1, "earlier-question".into())),
+            explore: true,
+            commentary: true,
+            ..Default::default()
+        };
+        live[0].hidden = true;
+        super::super::opportunities::change(&mut state, &live[0], super::super::Stage::Unaddressed);
+        let mut later = HintRun {
+            local_turns: vec![2, 3],
+            ..Default::default()
+        };
+        assert_eq!(
+            later.publish_items(&items(&card), &mut state, &mut live, 4),
+            "filtered"
+        );
+        assert!(live.iter().all(|h| h.hidden));
+        card["request_turn_id"] = Value::Null;
+        card["qa"] = json!(1);
+        card["kind"] = json!("suggest");
+        state.memory["dismissed"] = json!(["ready to ship"]);
+        assert_eq!(
+            later.publish_items(&items(&card), &mut state, &mut live, 4),
+            "filtered"
+        );
+        assert_eq!(later.timing.decisions[0].reason, "dismissed");
+        assert_eq!(
+            qa.publish_items(&items(&card), &mut state, &mut live, 4),
+            "shown"
+        );
+        let card = live.iter().find(|h| !h.hidden).unwrap();
+        assert_eq!(card.qa, Some(1));
+        assert!(card.topic.is_empty());
+    }
+
+    #[test]
+    fn requested_card_keeps_the_subject_without_reopening_a_closed_topic() {
+        let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"covered","manual":true}
+        ]}))
+        .unwrap();
+        let mut run = HintRun {
+            local_turns: vec![4],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":4,"topic":"delivery","text":"Delivery confirmed"}),
+        ];
+        assert_eq!(run.publish_items(&items, &mut state, &mut live, 2), "shown");
+        assert_eq!(live[0].subject, "Delivery");
+        assert!(live[0].topic.is_empty());
+        assert!(!conversation::open(&state.topics[0]));
+    }
+
+    #[test]
+    fn subject_matches_a_followup_before_and_after_topic_creation() {
+        let state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"open"}
+        ]}))
+        .unwrap();
+        let mut old =
+            hint_from(&json!({"kind":"suggest","subject":"delivery","text":"Check delivery."}))
+                .unwrap();
+        let mut next =
+            hint_from(&json!({"kind":"suggest","subject":"Delivery!","text":"Check routing."}))
+                .unwrap();
+        assert!(same_topic(&state, &old, &next));
+        next.subject.clear();
+        next.topic = "delivery".into();
+        assert!(same_topic(&state, &old, &next));
+        old.subject.clear();
+        assert!(!same_topic(&state, &old, &next));
+        next.topic.clear();
+        assert!(!same_topic(&state, &old, &next));
+    }
+
+    #[test]
+    fn followup_appears_with_retirement_while_unrelated_cues_stream() {
+        let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"open"}
+        ]}))
+        .unwrap();
+        let old = hint_from(&json!({"kind":"suggest","topic":"delivery","intent":"arrival","text":"Check delivery."})).unwrap();
+        let mut run = HintRun {
+            prior: vec![(old.hint_id, old.clone())],
+            ..Default::default()
+        };
+        let mut live = vec![old];
+        let items = [
+            json!({"kind":"suggest","topic":"delivery","intent":"routing","text":"Check the destination."}),
+            json!({"kind":"suggest","text":"Confirm the budget."}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[1].text, "Confirm the budget.");
+        live[0].hidden = true;
+        run.publish_items(&items, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 2);
+        assert!(live.iter().any(|h| !h.hidden && h.intent == "routing"));
+    }
 
     #[test]
     fn one_experiment_updates_across_topics_and_sources() {
@@ -951,6 +1349,184 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn requested_repeat_can_move_topics_while_visible_or_expiring() {
+        for expired in [false, true] {
+            let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+                {"id":"a","title":"Build","status":"open"},
+                {"id":"b","title":"Release","status":"open"}
+            ]}))
+            .unwrap();
+            let mut old =
+                hint_from(&json!({"kind":"suggest","topic":"a","text":"Ready to ship"})).unwrap();
+            remember(&mut state, &mut old, 0);
+            let mut run = HintRun {
+                local_turns: vec![7],
+                prior: vec![(old.hint_id, old.clone())],
+                ..Default::default()
+            };
+            old.remaining = std::time::Duration::from_secs(1);
+            if expired {
+                old.hidden = true;
+                old.remaining = std::time::Duration::ZERO;
+                super::super::opportunities::change(
+                    &mut state,
+                    &old,
+                    super::super::Stage::Unaddressed,
+                );
+            }
+            let mut live = vec![old];
+            let item = json!({"kind":"suggest","topic":"b","text":"Ready to ship","requested":true,"request_turn_id":7});
+            assert_eq!(
+                run.publish_items(&[item], &mut state, &mut live, 45_000),
+                "shown"
+            );
+            let shown = live.iter().filter(|h| !h.hidden).collect::<Vec<_>>();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].topic, "b");
+            assert_eq!(shown[0].remaining, shown[0].lifetime);
+            assert_eq!(state.memory["handled_requests"]["7"], true);
+        }
+    }
+
+    #[test]
+    fn a_retiring_card_cannot_swallow_two_requests_targeting_the_same_index() {
+        let mut state = MeetingTopics::default();
+        let old = hint_from(&json!({"kind":"suggest","text":"Build","intent":"status"})).unwrap();
+        let mut run = HintRun {
+            local_turns: vec![4, 5],
+            prior: vec![(old.hint_id, old.clone())],
+            ..Default::default()
+        };
+        let mut live = vec![old];
+        live[0].hidden = true;
+        let items=[(4,"Build"),(5,"Rollback")].map(|(id,text)|json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":text,"intent":"status","update":0}));
+        run.publish_items(&items, &mut state, &mut live, 12);
+        assert_eq!(
+            live.iter()
+                .filter(|h| !h.hidden)
+                .map(|h| h.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Build", "Rollback"]
+        );
+        assert_eq!(state.memory["handled_requests"], json!({"4":true,"5":true}));
+    }
+
+    #[test]
+    fn distinct_requested_wordings_on_one_subject_survive_pin_and_batch_deduplication() {
+        let items = [(9, "March price"), (12, "Support included?")].map(|(id,text)|json!({
+            "kind":"suggest","requested":true,"request_turn_id":id,"text":text,"intent":"price","subject":"Quote"
+        }));
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            local_turns: vec![9, 12],
+            ..Default::default()
+        };
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 2);
+        live[0].pinned = true;
+        run.accept_preview(&live[0], &mut state);
+        assert_eq!(state.memory["handled_requests"], json!({"9":true}));
+        run.publish_items(&items, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 2);
+        assert_eq!(live[1].text, "Support included?");
+        assert_eq!(
+            state.memory["handled_requests"],
+            json!({"9":true,"12":true})
+        );
+    }
+
+    #[test]
+    fn duplicate_requests_are_consumed_when_one_card_is_published_or_pinned() {
+        let items = [9, 12].map(|id|json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":"Ready to ship"}));
+        for pinned in [false, true] {
+            let mut state = MeetingTopics::default();
+            let mut live = vec![];
+            let mut run = HintRun {
+                local_turns: vec![9, 12],
+                ..Default::default()
+            };
+            run.preview_items(&items, &state, &mut live, 1);
+            assert_eq!(live.len(), 1);
+            if pinned {
+                live[0].pinned = true;
+                run.preview.clear();
+            }
+            run.publish_items(&items, &mut state, &mut live, 2);
+            assert_eq!(
+                state.memory["handled_requests"],
+                json!({"9":true,"12":true})
+            );
+            live[0].hidden = true;
+            state.memory["dismissed"] = json!(["ready to ship"]);
+            let mut later = HintRun {
+                local_turns: vec![9, 12],
+                ..Default::default()
+            };
+            assert_eq!(
+                later.publish_items(&items, &mut state, &mut live, 3),
+                "filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn successive_requests_for_one_visible_card_are_both_remembered() {
+        let mut state = MeetingTopics::default();
+        let mut live: Vec<Hint> = vec![];
+        for id in [9, 12] {
+            if let Some(card) = live.first_mut() {
+                card.remaining = std::time::Duration::from_secs(1);
+            }
+            let mut run = HintRun {
+                local_turns: vec![9, 12],
+                prior: live.iter().map(|h| (h.hint_id, h.clone())).collect(),
+                ..Default::default()
+            };
+            let mut items = vec![
+                json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":"Ready to ship"}),
+            ];
+            if id == 12 {
+                items.insert(0, json!({"kind":"reply","text":"Ready to ship"}));
+            }
+            assert_eq!(
+                run.publish_items(&items, &mut state, &mut live, id),
+                "shown"
+            );
+        }
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].remaining, live[0].lifetime);
+        assert_eq!(
+            state.memory["handled_requests"],
+            json!({"9":true,"12":true})
+        );
+    }
+
+    #[test]
+    fn new_request_renews_a_card_expiring_during_the_reply() {
+        let mut state = MeetingTopics::default();
+        let item = json!({"kind":"suggest","intent":"status","text":"Ready to ship","requested":true,"request_turn_id":9});
+        let mut old = hint_from(&item).unwrap();
+        remember(&mut state, &mut old, 0);
+        let mut run = HintRun {
+            local_turns: vec![9],
+            prior: vec![(old.hint_id, old.clone())],
+            ..Default::default()
+        };
+        old.hidden = true;
+        old.remaining = std::time::Duration::ZERO;
+        super::super::opportunities::change(&mut state, &old, super::super::Stage::Unaddressed);
+        let mut live = vec![old];
+        assert_eq!(
+            run.publish_items(&[item], &mut state, &mut live, 60_000),
+            "shown"
+        );
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
+        assert!(!live[0].remaining.is_zero());
+        assert_eq!(state.memory["handled_requests"]["9"], true);
     }
 
     #[test]

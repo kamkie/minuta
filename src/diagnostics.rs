@@ -27,6 +27,17 @@ impl HintDecision {
     pub fn selected(&self) -> bool {
         matches!(self.reason, "new" | "update" | "unchanged")
     }
+    // A requested batch duplicate shares the selected card's wording.
+    pub fn handled_request(&self) -> bool {
+        self.selected()
+            || matches!(
+                self.reason,
+                "dismissed_during_reply"
+                    | "visible_duplicate"
+                    | "update_pinned"
+                    | "batch_duplicate"
+            )
+    }
     pub fn new(index: usize, item: &Value, reason: &'static str) -> Self {
         let mut proposal = json!({});
         for (key, limit) in [
@@ -43,10 +54,13 @@ impl HintDecision {
                 proposal[key] = json!(text.chars().take(limit).collect::<String>());
             }
         }
-        for key in ["update", "qa", "ttl_s"] {
+        for key in ["update", "qa", "ttl_s", "request_turn_id"] {
             if let Some(i) = item[key].as_u64() {
                 proposal[key] = json!(i);
             }
+        }
+        if item["requested"] == true {
+            proposal["requested"] = json!(true);
         }
         Self {
             index,

@@ -839,7 +839,7 @@ async fn assist(
         root: &app.root,
         profile: &request.account,
     };
-    if request.mode == "summary"
+    if matches!(request.mode.as_str(), "summary" | "final" | "ask")
         && let Some(report) = costs::Report::load(&dir)
     {
         let mut measured = serde_json::to_value(report).map_err(|e| e.to_string())?;

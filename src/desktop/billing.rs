@@ -31,7 +31,12 @@ pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
 }
 
 fn task_price(task: &Value) -> String {
-    let price = price(task);
+    let plan = count(&task["plan_calls"]);
+    let price = if plan > 0 && plan == count(&task["calls"]) {
+        t("ChatGPT plan").into()
+    } else {
+        price(task)
+    };
     let mode = task["mode"].as_str().unwrap_or_default();
     match cache_rate(std::slice::from_ref(task), mode) {
         Some(rate) => format!("{price} · {rate} {}", t("cached")),
@@ -182,7 +187,7 @@ impl Desktop {
                     )
                     .child(self.small(task["model"].as_str().unwrap_or_default().to_owned()));
                 let plan = count(&task["plan_calls"]);
-                if plan > 0 {
+                if plan > 0 && plan < count(&task["calls"]) {
                     d = d.child(self.small(format!("{} × {plan}", t("ChatGPT plan"))));
                 }
                 let timing = &task["timing"];
@@ -324,6 +329,31 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_calls_show_usage_separately_from_api_charges() {
+        use super::super::meeting::values;
+        use serde_json::json;
+        let mut cost = json!({"audio_usd":0.05,"llm_usd":0.0,"tasks":[
+            {"mode":"memory","calls":44,"plan_calls":44,"usd":0,"input":100,"cached":95},
+            {"mode":"ask","calls":2,"plan_calls":2,"usd":0},
+            {"mode":"final","calls":1,"plan_calls":1,"usd":0}
+        ]});
+        let rows = values(&cost, 300_000);
+        assert!(rows.contains(&("Live LLM", "ChatGPT plan × 46".into())));
+        assert!(rows.contains(&("Final note", "ChatGPT plan × 1".into())));
+        assert!(rows.contains(&("Live rate", "0.600 USD/h".into())));
+        assert_eq!(
+            super::task_price(&cost["tasks"][0]),
+            "ChatGPT plan · 95.0% cached"
+        );
+        cost["tasks"][1]["plan_calls"] = json!(1);
+        cost["tasks"][1]["usd"] = json!(0.02);
+        cost["llm_usd"] = json!(0.02);
+        let rows = values(&cost, 300_000);
+        assert!(rows.contains(&("Live LLM", "0.0200 USD · ChatGPT plan × 45".into())));
+        assert!(rows.contains(&("Total ≈", "0.0700 USD".into())));
+    }
+
     #[test]
     fn cache_rates_weight_tokens_across_meetings_and_models() {
         use super::super::meeting::values;

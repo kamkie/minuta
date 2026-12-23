@@ -1049,6 +1049,13 @@ impl Desktop {
             }
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
+                // A note-only pass can advance first before hint_due. Include the
+                // local context carried by this batch, even when first == cursor.len().
+                run.local_turns = batch
+                    .iter()
+                    .filter(|t| t["role"] == "self")
+                    .filter_map(|t| t["turn_id"].as_u64())
+                    .collect();
                 run.timing = crate::diagnostics::HintTiming::start(
                     tag.request_id,
                     now,
@@ -1455,7 +1462,9 @@ impl Desktop {
             let last = tasks.iter()
                 .find(|task| task["mode"] == mode && task["model"] == model)
                 .map(|task| &task["timing"]["last"]["total_ms"]);
-            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last,"input_cache_rate":cache})
+            let plan = self.uses_plan() && crate::notes::provider(&model) == "openai";
+            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last,"input_cache_rate":cache,
+                "billing":if plan {"ChatGPT plan (no API charge)"} else {"API"}})
         });
         let mut minuta = self.mic_state();
         minuta["models"] = json!(models);
@@ -2051,12 +2060,13 @@ impl Desktop {
         }
         let now = self.ms();
         if let Some(run) = run {
-            if run.requested && !self.session.hint_requested {
+            if run.requested && !run.voice_handled && !self.session.hint_requested {
                 self.session.hint_requested = true;
                 self.session.voice_hint.clone_from(&run.voice_request);
                 self.session.priority.clone_from(&run.priority);
             }
-            if run.explore && self.session.qa_due.is_none() && self.prefs.use_qa {
+            if run.explore && !run.qa_handled && self.session.qa_due.is_none() && self.prefs.use_qa
+            {
                 self.session.qa_due = run.qa.as_ref().map(|(i, _)| *i);
             }
             if self.session.hinted == self.transcript {
@@ -3072,6 +3082,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn dismiss_streamed_request_before_retry(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                let items = [json!({"kind":"suggest","text":"Ready, to ship!","requested":true,"request_turn_id":3})];
+                let mut run = super::hints::HintRun { local_turns: vec![3], ..Default::default() };
+                run.preview_items(&items, &v.topics, &mut v.hints, 100);
+                v.session.hint_run = Some(run);
+                v.change_hint(0, false, cx).unwrap();
+                let mut run = v.session.hint_run.take().unwrap();
+                assert!(run.dismissed_during.contains("ready to ship"));
+                assert_eq!(v.topics.memory["handled_requests"]["3"],true);
+                assert_eq!(run.publish_items(&items,&mut v.topics,&mut v.hints,200),"filtered");
+                assert!(v.hints.iter().all(|h|h.hidden));
+            })
+        })
+    }
+
+    #[gpui_kit::test]
     fn answered_hint_can_retire_independently_of_its_topic(cx: &mut gpui_kit::TestAppContext) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
         f.run(cx, |entity, w, cx| {
@@ -3193,10 +3224,18 @@ mod tests {
                 for i in 1..=2 {
                     v.meter = json!({"ms":rows[i].span.unwrap().end + 1000});
                     v.update_captions(lines[1..=i].join("\n"), rows[1..=i].to_vec(), cx);
+                    if i == 2 {
+                        // The board already processed the speech while hints were settling.
+                        v.topics.memory["cursor"] =
+                            json!(super::batch(&v.transcript, &v.turns, &json!({})).2);
+                        v.last_analysis = v.transcript.clone();
+                    }
                     v.meter["ms"] = json!(v.ms() + v.prefs.pace(900));
                     v.automate(std::time::Duration::ZERO, w, cx);
                     assert_eq!(v.session.commentary_sent, Some(rows[i].turn_id));
-                    assert!(v.session.hint_run.take().unwrap().commentary);
+                    let run = v.session.hint_run.take().unwrap();
+                    assert!(run.commentary);
+                    assert!(run.local_turns.contains(&rows[i].turn_id));
                     v.streams.remove("memory");
                 }
             });

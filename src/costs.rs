@@ -115,6 +115,20 @@ pub(crate) struct Subtotal {
     pub usd: f64,
     pub missing: u64,
     pub present: bool,
+    pub plan_calls: u64,
+    pub calls: u64,
+}
+
+impl Subtotal {
+    pub fn display(&self, price: String, plan: &str) -> String {
+        if self.plan_calls == 0 {
+            price
+        } else if self.plan_calls == self.calls && self.usd == 0. && self.missing == 0 {
+            format!("{plan} × {}", self.plan_calls)
+        } else {
+            format!("{price} · {plan} × {}", self.plan_calls)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -126,10 +140,13 @@ pub(crate) struct ModelCosts {
 }
 
 impl ModelCosts {
-    pub fn from_tasks<'a>(total: f64, tasks: impl Iterator<Item = (&'a str, f64, u64)>) -> Self {
+    pub fn from_tasks<'a>(
+        total: f64,
+        tasks: impl Iterator<Item = (&'a str, f64, u64, u64, u64)>,
+    ) -> Self {
         let mut costs = Self::default();
         let mut accounted = 0.;
-        for (mode, usd, missing) in tasks {
+        for (mode, usd, missing, calls, plan_calls) in tasks {
             let group = match mode {
                 "memory" | "hint" | "ask" | "summary" => &mut costs.live,
                 "final" | "digest" => &mut costs.final_note,
@@ -139,6 +156,8 @@ impl ModelCosts {
             group.present = true;
             group.usd += usd;
             group.missing += missing;
+            group.calls += calls;
+            group.plan_calls += plan_calls;
             accounted += usd;
         }
         // Older totals may include charges with no per-task breakdown.
@@ -306,14 +325,15 @@ impl Report {
         }
     }
     pub fn markdown(&self, lang: crate::i18n::Language) -> String {
-        self.cost_block(lang, false)
+        self.cost_block(lang, false, true)
     }
 
     pub fn update_markdown(&self, md: &str, current: &Self) -> Option<String> {
         use crate::i18n::Language;
         for lang in [Language::English, Language::Polish] {
-            for legacy in [false, true] {
-                let prior = self.cost_block(lang, legacy);
+            // Before plan labels, both repair layouts displayed only dollar amounts.
+            for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
+                let prior = self.cost_block(lang, legacy, show_plan);
                 for crlf in [false, true] {
                     let lines = |s: &str| {
                         if crlf {
@@ -332,7 +352,7 @@ impl Report {
         None
     }
 
-    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool) -> String {
+    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool, show_plan: bool) -> String {
         let charges = AudioCharges::new(
             self.audio_usd,
             self.partial_audio,
@@ -363,7 +383,7 @@ impl Report {
             self.llm_usd,
             self.tasks
                 .iter()
-                .map(|t| (t.mode.as_str(), t.usd, t.missing)),
+                .map(|t| (t.mode.as_str(), t.usd, t.missing, t.calls, t.plan_calls)),
         );
         let mut llm = String::new();
         for (name, group) in [
@@ -376,7 +396,11 @@ impl Report {
             (lang.text("Other LLM", "Pozostałe LLM"), costs.other),
         ] {
             if group.present {
-                llm.push_str(&format!("- {name} — {:.6} USD\n", group.usd));
+                let mut amount = format!("{:.6} USD", group.usd);
+                if show_plan {
+                    amount = group.display(amount, lang.text("ChatGPT plan", "Plan ChatGPT"));
+                }
+                llm.push_str(&format!("- {name} — {amount}\n"));
             }
         }
         if self.missing > 0 {
@@ -473,7 +497,17 @@ mod tests {
         };
         report.record("ask", "model", usage.clone(), true);
         assert_eq!(report.llm_usd, 0.);
+        assert!(
+            report
+                .markdown(crate::i18n::Language::Polish)
+                .contains("Plan ChatGPT × 1")
+        );
         report.add("ask", "model", usage);
+        assert!(
+            report
+                .markdown(crate::i18n::Language::English)
+                .contains("0.050000 USD · ChatGPT plan × 1")
+        );
         assert_eq!(report.llm_usd, 0.05);
         assert_eq!(report.tasks[0].plan_calls, 1);
         assert_eq!(report.tasks[0].input, 80);
@@ -535,6 +569,12 @@ mod tests {
         let mut old = Report::new("gpt-live-transcribe");
         old.audio([60_000, 0]);
         old.repair(60_000);
+        old.tasks.push(Task {
+            mode: "memory".into(),
+            calls: 4,
+            plan_calls: 4,
+            ..Default::default()
+        });
         let mut updated = old.clone();
         updated.repair(60_000);
         for lang in [Language::English, Language::Polish] {
@@ -542,8 +582,10 @@ mod tests {
             assert!(fresh.contains("gpt-live-transcribe) — 0.017000 USD"));
             assert!(fresh.contains("gpt-transcribe) — 0.009000 USD"));
             assert!(fresh.contains("0.026000 USD"));
-            for legacy in [false, true] {
-                let prior = old.cost_block(lang, legacy);
+            assert!(fresh.contains("× 4"));
+            for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
+                let prior = old.cost_block(lang, legacy, show_plan);
+                assert_eq!(prior.contains("× 4"), show_plan);
                 let mut doc = format!("User notes\n{prior}Transcript");
                 let mut expected = format!("User notes\n{fresh}Transcript");
                 for _ in 0..2 {
