@@ -325,14 +325,15 @@ impl Report {
         }
     }
     pub fn markdown(&self, lang: crate::i18n::Language) -> String {
-        self.cost_block(lang, false)
+        self.cost_block(lang, false, true)
     }
 
     pub fn update_markdown(&self, md: &str, current: &Self) -> Option<String> {
         use crate::i18n::Language;
         for lang in [Language::English, Language::Polish] {
-            for legacy in [false, true] {
-                let prior = self.cost_block(lang, legacy);
+            // Before plan labels, both repair layouts displayed only dollar amounts.
+            for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
+                let prior = self.cost_block(lang, legacy, show_plan);
                 for crlf in [false, true] {
                     let lines = |s: &str| {
                         if crlf {
@@ -351,7 +352,7 @@ impl Report {
         None
     }
 
-    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool) -> String {
+    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool, show_plan: bool) -> String {
         let charges = AudioCharges::new(
             self.audio_usd,
             self.partial_audio,
@@ -395,10 +396,10 @@ impl Report {
             (lang.text("Other LLM", "Pozostałe LLM"), costs.other),
         ] {
             if group.present {
-                let amount = group.display(
-                    format!("{:.6} USD", group.usd),
-                    lang.text("ChatGPT plan", "Plan ChatGPT"),
-                );
+                let mut amount = format!("{:.6} USD", group.usd);
+                if show_plan {
+                    amount = group.display(amount, lang.text("ChatGPT plan", "Plan ChatGPT"));
+                }
                 llm.push_str(&format!("- {name} — {amount}\n"));
             }
         }
@@ -568,6 +569,12 @@ mod tests {
         let mut old = Report::new("gpt-live-transcribe");
         old.audio([60_000, 0]);
         old.repair(60_000);
+        old.tasks.push(Task {
+            mode: "memory".into(),
+            calls: 4,
+            plan_calls: 4,
+            ..Default::default()
+        });
         let mut updated = old.clone();
         updated.repair(60_000);
         for lang in [Language::English, Language::Polish] {
@@ -575,8 +582,10 @@ mod tests {
             assert!(fresh.contains("gpt-live-transcribe) — 0.017000 USD"));
             assert!(fresh.contains("gpt-transcribe) — 0.009000 USD"));
             assert!(fresh.contains("0.026000 USD"));
-            for legacy in [false, true] {
-                let prior = old.cost_block(lang, legacy);
+            assert!(fresh.contains("× 4"));
+            for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
+                let prior = old.cost_block(lang, legacy, show_plan);
+                assert_eq!(prior.contains("× 4"), show_plan);
                 let mut doc = format!("User notes\n{prior}Transcript");
                 let mut expected = format!("User notes\n{fresh}Transcript");
                 for _ in 0..2 {
