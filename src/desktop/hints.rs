@@ -22,6 +22,9 @@ pub(super) struct HintRun {
     pub requested: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
+    pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
+    pub voice_handled: bool,
+    pub qa_handled: bool,
     pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
@@ -608,7 +611,7 @@ impl HintRun {
         ms: u64,
     ) {
         self.preview_at = Some(ms);
-        for (_, _, h, _) in self.ranked(items, state, live, true) {
+        for (_, _, h, requested) in self.ranked(items, state, live, true) {
             // The streamed hints precede addressed. Publish a follow-up together
             // with retirement of the previous card on this topic.
             if live.iter().any(|old| {
@@ -628,7 +631,30 @@ impl HintRun {
             self.timing.visible();
             self.timing.previewed += 1;
             self.preview.push(h.hint_id);
+            if requested {
+                let turns = items
+                    .iter()
+                    .filter(|item| {
+                        item["requested"] == true
+                            && hint_from(item).is_some_and(|other| same(&other, &h))
+                    })
+                    .filter_map(|item| item["request_turn_id"].as_u64())
+                    .filter(|id| self.local_turns.contains(id))
+                    .collect();
+                self.preview_requests.insert(h.hint_id, turns);
+            }
             live.push(h);
+        }
+    }
+    // A user action commits a preview even if the remaining stream fails.
+    pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
+        self.preview.retain(|i| *i != h.hint_id);
+        if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
+            self.qa_handled |= self.explore && h.qa.is_some();
+            self.voice_handled |= self.voice_request.is_some();
+            for id in turns {
+                state.memory["handled_requests"][id.to_string()] = json!(true);
+            }
         }
     }
     pub fn discard(&self, live: &mut [Hint]) {
@@ -753,9 +779,17 @@ mod tests {
         run.preview_items(&items, &state, &mut live, 1);
         let key = wording(&live[0].text);
         run.dismissed_during.insert(key.clone());
-        run.preview.clear();
+        run.accept_preview(&live[0], &mut state);
         live[0].hidden = true;
-        state.memory = json!({"dismissed":[key]});
+        state.memory["dismissed"] = json!([key]);
+        let mut retry = HintRun {
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        assert_eq!(
+            retry.publish_items(&items, &mut state, &mut live, 2),
+            "filtered"
+        );
         assert_eq!(
             run.publish_items(&items, &mut state, &mut live, 2),
             "filtered"
@@ -769,6 +803,25 @@ mod tests {
             "filtered"
         );
         assert!(live.iter().all(|h| h.hidden));
+    }
+
+    #[test]
+    fn dismissed_private_and_voice_previews_consume_the_retry() {
+        for voice in [false, true] {
+            let mut state = MeetingTopics::default();
+            let mut run = HintRun {
+                voice_request: voice.then(|| "status".into()),
+                explore: !voice,
+                qa: (!voice).then(|| (0, String::new())),
+                ..Default::default()
+            };
+            let mut live = vec![];
+            let items = [json!({"kind":"suggest","requested":true,"qa":0,"text":"Ready to ship"})];
+            run.preview_items(&items, &state, &mut live, 1);
+            run.accept_preview(&live[0], &mut state);
+            assert_eq!(run.voice_handled, voice);
+            assert_eq!(run.qa_handled, !voice);
+        }
     }
 
     #[test]

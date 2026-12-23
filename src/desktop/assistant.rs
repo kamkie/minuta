@@ -2060,12 +2060,13 @@ impl Desktop {
         }
         let now = self.ms();
         if let Some(run) = run {
-            if run.requested && !self.session.hint_requested {
+            if run.requested && !run.voice_handled && !self.session.hint_requested {
                 self.session.hint_requested = true;
                 self.session.voice_hint.clone_from(&run.voice_request);
                 self.session.priority.clone_from(&run.priority);
             }
-            if run.explore && self.session.qa_due.is_none() && self.prefs.use_qa {
+            if run.explore && !run.qa_handled && self.session.qa_due.is_none() && self.prefs.use_qa
+            {
                 self.session.qa_due = run.qa.as_ref().map(|(i, _)| *i);
             }
             if self.session.hinted == self.transcript {
@@ -3078,6 +3079,27 @@ mod tests {
             }
         }
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[gpui_kit::test]
+    fn dismiss_streamed_request_before_retry(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                let items = [json!({"kind":"suggest","text":"Ready, to ship!","requested":true,"request_turn_id":3})];
+                let mut run = super::hints::HintRun { local_turns: vec![3], ..Default::default() };
+                run.preview_items(&items, &v.topics, &mut v.hints, 100);
+                v.session.hint_run = Some(run);
+                v.change_hint(0, false, cx).unwrap();
+                let mut run = v.session.hint_run.take().unwrap();
+                assert!(run.dismissed_during.contains("ready to ship"));
+                assert_eq!(v.topics.memory["handled_requests"]["3"],true);
+                assert_eq!(run.publish_items(&items,&mut v.topics,&mut v.hints,200),"filtered");
+                assert!(v.hints.iter().all(|h|h.hidden));
+            })
+        })
     }
 
     #[gpui_kit::test]
