@@ -578,6 +578,9 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
             });
+            if mode == "memory" && extra.live.is_some() {
+                payload["include"] = json!(["reasoning.encrypted_content"]);
+            }
             if matches!(mode, "hint" | "ask")
                 || mode == "memory" && extra.guidance["live_hints"] == true
             {
@@ -1268,15 +1271,20 @@ pub async fn ask(
             let code = serde_json::from_str::<Value>(&error).unwrap_or_default();
             check_plan(account, key, &code).await?;
         }
-        if input_too_long(status, &error) {
-            // A size rejection happens before any output was streamed. Retry
+        let too_long = input_too_long(status, &error);
+        if too_long || status == 400 && fresh.is_some() {
+            // Input rejection happens before any output was streamed. Retry
             // once with the current local snapshot, on the same plan.
             if let Some(request) = fresh.take()
                 && let Some((session, _, _)) = &extra.live
             {
                 body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
                 turn = if mode == "memory" {
-                    session.invalidate("context_length_exceeded");
+                    session.invalidate(if too_long {
+                        "context_length_exceeded"
+                    } else {
+                        "replay_rejected"
+                    });
                     http_turn(&mut body)
                 } else {
                     None

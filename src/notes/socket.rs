@@ -582,6 +582,11 @@ impl Request {
         history.append(self.body["input"].as_array_mut().unwrap());
         if let Some(items) = result["output"].as_array() {
             for item in items {
+                if item["type"] == "reasoning"
+                    && item["encrypted_content"].as_str().is_none_or(str::is_empty)
+                {
+                    continue;
+                }
                 let mut output = item.clone();
                 if let Some(fields) = output.as_object_mut() {
                     fields.remove("id");
@@ -781,12 +786,15 @@ impl Lanes {
                     .or_else(|| e["code"].as_str());
                 let overflow =
                     code == Some("context_length_exceeded") && (r.continued || r.replaying);
-                let missing =
-                    overflow || code == Some("previous_response_not_found") && r.continued;
+                let rejected = r.replaying
+                    && (status == Some(400) || code == Some("invalid_encrypted_content"));
+                let missing = overflow
+                    || rejected
+                    || code == Some("previous_response_not_found") && r.continued;
                 let mut parent = self.parent.lock().unwrap();
                 // Losing the remote reference does not invalidate completed local turns.
                 // A private reply consumes the plan connection's only ID, never the board.
-                if overflow {
+                if overflow || rejected {
                     *parent = None;
                 } else if (missing || self.plan || lane == "board")
                     && let Some(p) = parent.as_mut()
@@ -796,6 +804,8 @@ impl Lanes {
                 if missing && !r.streamed {
                     let reason = if code == Some("context_length_exceeded") {
                         "context_length_exceeded"
+                    } else if rejected {
+                        "replay_rejected"
                     } else {
                         "previous_response_not_found"
                     };
@@ -1471,12 +1481,13 @@ mod tests {
         let mut ws = accept(&server).await;
         let seed = read_frame(&mut ws, "board", None).await;
         let output = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"{}","annotations":[]}]});
+        let reasoning = json!({"type":"reasoning","encrypted_content":"opaque","summary":[]});
         let mut wire_output = output.clone();
         wire_output["id"] = json!("msg-old");
         send(
             &mut ws,
             json!({"type":"response.completed","stream_id":"board","response":{
-            "id":"a","status":"completed","output":[wire_output],"usage":{"input_tokens":12000}}}),
+            "id":"a","status":"completed","output":[{"type":"reasoning","summary":[]},reasoning,wire_output],"usage":{"input_tokens":12000}}}),
         )
         .await;
         assert!(matches!(first.recv().await, Some(Event::Done(_))));
@@ -1489,6 +1500,7 @@ mod tests {
         let mut ws = accept(&server).await;
         let replay = read_frame(&mut ws, "board", None).await;
         let mut expected = seed["input"].as_array().unwrap().clone();
+        expected.push(reasoning);
         expected.push(output);
         expected.extend_from_slice(delta["input"].as_array().unwrap());
         expected.extend_from_slice(lost["input"].as_array().unwrap());
