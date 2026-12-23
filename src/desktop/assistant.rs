@@ -1049,12 +1049,11 @@ impl Desktop {
             }
             let now = self.ms();
             if let Some(run) = &mut self.session.hint_run {
-                run.new_local_turns = batch
+                // A note-only pass can advance first before hint_due. Include the
+                // local context carried by this batch, even when first == cursor.len().
+                run.local_turns = batch
                     .iter()
-                    .filter(|t| {
-                        t["role"] == "self"
-                            && t["index"].as_u64().is_some_and(|i| i >= first as u64)
-                    })
+                    .filter(|t| t["role"] == "self")
                     .filter_map(|t| t["turn_id"].as_u64())
                     .collect();
                 run.timing = crate::diagnostics::HintTiming::start(
@@ -3203,10 +3202,18 @@ mod tests {
                 for i in 1..=2 {
                     v.meter = json!({"ms":rows[i].span.unwrap().end + 1000});
                     v.update_captions(lines[1..=i].join("\n"), rows[1..=i].to_vec(), cx);
+                    if i == 2 {
+                        // The board already processed the speech while hints were settling.
+                        v.topics.memory["cursor"] =
+                            json!(super::batch(&v.transcript, &v.turns, &json!({})).2);
+                        v.last_analysis = v.transcript.clone();
+                    }
                     v.meter["ms"] = json!(v.ms() + v.prefs.pace(900));
                     v.automate(std::time::Duration::ZERO, w, cx);
                     assert_eq!(v.session.commentary_sent, Some(rows[i].turn_id));
-                    assert!(v.session.hint_run.take().unwrap().commentary);
+                    let run = v.session.hint_run.take().unwrap();
+                    assert!(run.commentary);
+                    assert!(run.local_turns.contains(&rows[i].turn_id));
                     v.streams.remove("memory");
                 }
             });

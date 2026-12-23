@@ -20,7 +20,7 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
-    pub new_local_turns: Vec<u64>,
+    pub local_turns: Vec<u64>,
     pub voice_request: Option<String>,
     pub direct: bool,
     pub explore: bool,
@@ -295,7 +295,7 @@ impl HintRun {
                 && (self.voice_request.is_some()
                     || self.explore && question.is_some()
                     || item["request_turn_id"].as_u64().is_some_and(|id| {
-                        self.new_local_turns.contains(&id)
+                        self.local_turns.contains(&id)
                             && !history.iter().any(|row| row["request_turn_id"] == id)
                     }));
             super::opportunities::link_subject(state, &mut h);
@@ -703,7 +703,7 @@ impl HintRun {
             }
             if let Some(id) = items[candidate]["request_turn_id"].as_u64()
                 && items[candidate]["requested"] == true
-                && self.new_local_turns.contains(&id)
+                && self.local_turns.contains(&id)
                 && let Some(i) = decision.history
             {
                 state.memory["history"][i]["request_turn_id"] = json!(id);
@@ -724,7 +724,7 @@ mod tests {
             commentary: true,
             invited: true,
             echoes: spoken("[00:01] Ja · Show a hint saying\n[00:03] Ja · Ready to ship"),
-            new_local_turns: vec![2],
+            local_turns: vec![2],
             ..Default::default()
         };
         let mut card = json!({"kind":"reply","text":"Ready to ship","intent":"show-status"});
@@ -751,7 +751,7 @@ mod tests {
         live[0].hidden = true;
         super::super::opportunities::change(&mut state, &live[0], super::super::Stage::Unaddressed);
         let mut later = HintRun {
-            new_local_turns: vec![2, 3],
+            local_turns: vec![2, 3],
             ..Default::default()
         };
         assert_eq!(
