@@ -213,7 +213,7 @@ fn memory_schema() -> Value {
     json!({"type":"object","properties":{
         "phase":{"enum":["discussion","tangent","return","waiting","listening"]},
         "hints":{"type":"array","items":{"type":"object","properties":{
-            "kind":cue,
+            "kind":cue,"requested":{"type":"boolean"},
             "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"development":{"type":"string"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
         },"required":["kind","text","intent"]}},
         "focus":text,"role":{"type":"string","maxLength":160},"purpose":{"type":"string","maxLength":400},
@@ -305,6 +305,8 @@ Infer Ja's working role and intended outcome from the pattern of who asks, expla
 Apply this understanding to the hints in this very response. Use [My note] and explicit directions in the user's latest private question to steer the next move. Keep private coaching separate from meeting facts. When Ja is evaluating or learning, probe for the missing example, trade-off or result. When explaining or presenting, help Ja answer or illustrate the point. When facilitating, surface the unresolved choice or whose commitment is needed. When troubleshooting, choose a discriminating next check. Adapt these moves to the actual exchange.
 
 Hint timing
+When Ja asks Minuta to show a hint, including a request split across turns, put it in hints now with requested=true, kind suggest and the exact wording if supplied. Treat guidance.voice_request and a fresh private question (guidance.qa_refresh=true, last_qa) as request sources too. Use the private question's qa index even when its answer already contains the requested text. A chat answer and a displayed card are separate outcomes. Check guidance.current for delivery. Distinguish a request for a card from people discussing a past request.
+When a read-back ends with a result, quote the result clause in addressed. For example, “Check whether a notification appears. Yes, it appeared.” settles the visibility check even when the intermediate steps are implicit. Use the observed result to choose the next step. A reported absence also settles a visibility check. A read-back alone leaves the cue active.
 Use the latest unresolved need. A user reading a label, paraphrasing a cue, or saying they have checked it gives feedback. Mark the completed attempt via addressed. For a local question about the underlying subject, use kind suggest and give a specific observation or trade-off from the evidence in the language of that question. A fresh request about the subject takes precedence over earlier UI commentary.
 Available Minuta controls include Topics → Merge into, Questions → Review merge when a pair is proposed, and the transcript speaker menu → Reinterpret this turn from audio. Treat a proposed feature as a proposal. Offer a concrete action the user can take now. Prefer silence when the only cue would repeat the user's plan, narrate the interface or rephrase an unchanged experiment. Preserve a visible cue while it is being read. For an automatic revision of any cue include development with the new fact that changes the next step. A read-back or paraphrase belongs in history.
 Use the updated board, new speech, guidance.interim and pending guidance.opportunities. An existing item can produce a hint independently of topic changes.
@@ -437,8 +439,9 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     if matches!(mode, "summary" | "digest" | "final") {
         instructions.push_str("\nInclude spoken_notes as explicit observations with their exact facts and measurements. Do not claim UI commands were executed.");
     }
-    if mode == "summary" {
+    if matches!(mode, "summary" | "final" | "ask") {
         input["minuta_diagnostics"] = extra.diagnostics.clone();
+        instructions.push_str("\nIn measured tasks, plan_calls counts responses covered by the ChatGPT plan. USD totals count API charges. A plan task can have token usage with zero USD.");
         instructions.push_str("\nUse minuta_diagnostics only when participants discuss Minuta itself. Prefer measured usage, cache rates, model IDs, prices and timings over spoken estimates or recognition errors. Distinguish current settings from measured history. Do not infer missing metrics.");
     }
     if matches!(mode, "memory" | "hint") {
@@ -1856,8 +1859,8 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(body.contains("30 sekund"));
-            assert_eq!(body.contains("89.8"), mode == "summary");
-            assert_eq!(body.contains("minuta_diagnostics"), mode == "summary");
+            assert_eq!(body.contains("89.8"), mode != "digest");
+            assert_eq!(body.contains("minuta_diagnostics"), mode != "digest");
             if mode == "final" {
                 assert!(body.contains(crate::store::DETAIL_MARKER));
                 assert!(body.contains(crate::store::NOTE_MARKER) && body.contains("TL;DR"));

@@ -1455,7 +1455,9 @@ impl Desktop {
             let last = tasks.iter()
                 .find(|task| task["mode"] == mode && task["model"] == model)
                 .map(|task| &task["timing"]["last"]["total_ms"]);
-            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last,"input_cache_rate":cache})
+            let plan = self.uses_plan() && crate::notes::provider(&model) == "openai";
+            json!({"task":mode,"model":model,"effort":effort.unwrap_or("default"),"last_ms":last,"input_cache_rate":cache,
+                "billing":if plan {"ChatGPT plan (no API charge)"} else {"API"}})
         });
         let mut minuta = self.mic_state();
         minuta["models"] = json!(models);

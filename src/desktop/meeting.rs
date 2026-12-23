@@ -212,6 +212,8 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
                 task["mode"].as_str().unwrap_or_default(),
                 task["usd"].as_f64().unwrap_or_default(),
                 task["missing"].as_u64().unwrap_or_default(),
+                task["calls"].as_u64().unwrap_or_default(),
+                task["plan_calls"].as_u64().unwrap_or_default(),
             )
         }),
     );
@@ -240,11 +242,14 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         if group.present {
             rows.push((
                 name,
-                if group.usd == 0. && group.missing > 0 {
-                    t("unpriced").into()
-                } else {
-                    amount(group.usd)
-                },
+                group.display(
+                    if group.usd == 0. && group.missing > 0 {
+                        t("unpriced").into()
+                    } else {
+                        amount(group.usd)
+                    },
+                    t("ChatGPT plan"),
+                ),
             ));
         }
     }

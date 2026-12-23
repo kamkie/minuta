@@ -445,6 +445,8 @@ fn frames(time: Duration) -> usize {
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub struct CaptureStats {
+    first_input_ms: Option<u64>,
+    first_signal_ms: Option<u64>,
     trimmed_frames: u64,
     input_frames: u64,
     gap_frames: u64,
@@ -646,6 +648,9 @@ impl Mix {
             return;
         }
         stats.gap_frames += start.saturating_sub(cursor) as u64;
+        stats
+            .first_input_ms
+            .get_or_insert(first as u64 * 1000 / u64::from(RATE));
         self.pending
             .resize(self.pending.len().max(end - self.written), [0.0; 2]);
         let mut peak = 0.0_f32;
@@ -656,7 +661,17 @@ impl Mix {
             peak = peak.max(mixed.abs());
         }
         self.peaks[index] = Some((peak.min(1.0), now));
-        self.mic_signal |= index == 0 && peak >= 1.0 / 32767.0;
+        if peak >= 1.0 / 32767.0 {
+            self.mic_signal |= index == 0;
+            if stats.first_signal_ms.is_none()
+                && let Some(offset) = self
+                    .pending
+                    .range(first - self.written..end - self.written)
+                    .position(|frame| frame[index].abs() >= 1.0 / 32767.0)
+            {
+                stats.first_signal_ms = Some((first + offset) as u64 * 1000 / u64::from(RATE));
+            }
+        }
         *position = end;
     }
 
@@ -1131,8 +1146,14 @@ mod tests {
         mix.add(0, &[0.; 240], start + tick, tick);
         mix.add(1, &[0.5; 240], start + tick, tick);
         assert!(!mix.mic_signal);
-        mix.add(0, &[0.1; 240], start + tick * 2, tick);
+        assert_eq!(mix.stats[0].first_input_ms, Some(0));
+        assert_eq!(mix.stats[0].first_signal_ms, None);
+        let mut input = [0.; 240];
+        input[120] = 0.1;
+        mix.add(0, &input, start + tick * 2, tick);
         assert!(mix.mic_signal);
+        assert_eq!(mix.stats[0].first_signal_ms, Some(15));
+        assert_eq!(mix.stats[1].first_signal_ms, Some(0));
         mix.pause(true, start + tick * 3);
         assert!(!mix.mic_signal);
     }

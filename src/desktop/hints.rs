@@ -271,23 +271,30 @@ impl HintRun {
             let Some(mut h) = hint_from(item) else {
                 continue;
             };
+            // A dictated card can be word-for-word identical to a whole transcript turn.
+            let requested_card = item["requested"] == true;
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = &self.qa
                 && item["qa"].as_u64() == Some(*index as u64)
             {
-                if h.topic.is_empty() {
+                if h.topic.is_empty() && !requested_card {
                     h.topic = topic.clone();
                 }
-                if topic.is_empty() || h.topic == *topic {
+                if requested_card || topic.is_empty() || h.topic == *topic {
                     h.qa = Some(*index);
                 }
             }
             decision.topic(&h.topic);
-            if !self.requested && h.kind != "reply" && h.kind != "revisit" && resolved(state, &h) {
+            if !self.requested
+                && !requested_card
+                && h.kind != "reply"
+                && h.kind != "revisit"
+                && resolved(state, &h)
+            {
                 decision.reason = "already_resolved";
                 continue;
             }
-            if (self.skip_reply || self.commentary) && h.kind == "reply" {
+            if !requested_card && (self.skip_reply || self.commentary) && h.kind == "reply" {
                 decision.reason = if self.skip_reply {
                     "reply_suppressed"
                 } else {
@@ -395,7 +402,7 @@ impl HintRun {
                 decision.reason = "other_priority";
                 continue;
             }
-            if silent && !priority {
+            if silent && !priority && !requested_card {
                 decision.reason = "quiet_phase";
                 continue;
             }
@@ -437,7 +444,8 @@ impl HintRun {
                 decision.reason = "empty_wording";
                 continue;
             }
-            if self.echoes.contains(&key)
+            if !requested_card
+                && self.echoes.contains(&key)
                 && !(self.requested
                     && !h.intent.is_empty()
                     && state.topics.iter().any(|t| {
@@ -457,19 +465,21 @@ impl HintRun {
                 decision.reason = "dismissed";
                 continue;
             }
-            if let Some(offset) = recent.iter().rev().position(|p| {
-                let expired = super::opportunities::stage(p)
-                    == Some(super::opportunities::Stage::Unaddressed);
-                p["text"].as_str().is_some_and(|s| {
-                    wording(s) == key
-                        && if expired {
-                            !self.requested && !self.reword
-                        } else {
-                            !super::opportunities::waiting(p)
-                                && !self.prior.iter().any(|(_, v)| v.text == s)
-                        }
+            if !requested_card
+                && let Some(offset) = recent.iter().rev().position(|p| {
+                    let expired = super::opportunities::stage(p)
+                        == Some(super::opportunities::Stage::Unaddressed);
+                    p["text"].as_str().is_some_and(|s| {
+                        wording(s) == key
+                            && if expired {
+                                !self.requested && !self.reword
+                            } else {
+                                !super::opportunities::waiting(p)
+                                    && !self.prior.iter().any(|(_, v)| v.text == s)
+                            }
+                    })
                 })
-            }) {
+            {
                 decision.reason =
                     if super::opportunities::stage(&history[history.len() - 1 - offset])
                         == Some(super::opportunities::Stage::Unaddressed)
@@ -557,6 +567,18 @@ impl HintRun {
     ) {
         self.preview_at = Some(ms);
         for (_, _, h) in self.ranked(items, state, live, true) {
+            // The streamed hints precede addressed. Publish a follow-up together
+            // with retirement of the previous card on this topic.
+            if !h.topic.is_empty()
+                && live.iter().any(|old| {
+                    !old.hidden
+                        && !old.pinned
+                        && old.topic == h.topic
+                        && self.prior.iter().any(|(id, _)| *id == old.hint_id)
+                })
+            {
+                continue;
+            }
             if live
                 .iter()
                 .any(|p| self.preview.contains(&p.hint_id) && same(p, &h))
@@ -665,6 +687,73 @@ impl HintRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictated_card_survives_commentary_echo_and_private_followup() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            commentary: true,
+            invited: true,
+            echoes: spoken("[00:01] Ja · Show a hint saying\n[00:03] Ja · Ready to ship"),
+            ..Default::default()
+        };
+        let mut card = json!({"kind":"reply","text":"Ready to ship","intent":"show-status"});
+        let items = |v: &Value| vec![v.clone()];
+        assert_eq!(
+            run.publish_items(&items(&card), &mut state, &mut live, 1),
+            "filtered"
+        );
+        card["requested"] = json!(true);
+        run.preview_items(&items(&card), &state, &mut live, 2);
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            run.publish_items(&items(&card), &mut state, &mut live, 3),
+            "shown"
+        );
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
+        let mut qa = HintRun {
+            qa: Some((1, "earlier-question".into())),
+            explore: true,
+            commentary: true,
+            ..Default::default()
+        };
+        live[0].hidden = true;
+        card["qa"] = json!(1);
+        card["kind"] = json!("suggest");
+        assert_eq!(
+            qa.publish_items(&items(&card), &mut state, &mut live, 4),
+            "shown"
+        );
+        let card = live.iter().find(|h| !h.hidden).unwrap();
+        assert_eq!(card.qa, Some(1));
+        assert!(card.topic.is_empty());
+    }
+
+    #[test]
+    fn followup_appears_with_retirement_while_unrelated_cues_stream() {
+        let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"open"}
+        ]}))
+        .unwrap();
+        let old = hint_from(&json!({"kind":"suggest","topic":"delivery","intent":"arrival","text":"Check delivery."})).unwrap();
+        let mut run = HintRun {
+            prior: vec![(old.hint_id, old.clone())],
+            ..Default::default()
+        };
+        let mut live = vec![old];
+        let items = [
+            json!({"kind":"suggest","topic":"delivery","intent":"routing","text":"Check the destination."}),
+            json!({"kind":"suggest","text":"Confirm the budget."}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[1].text, "Confirm the budget.");
+        live[0].hidden = true;
+        run.publish_items(&items, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 2);
+        assert!(live.iter().any(|h| !h.hidden && h.intent == "routing"));
+    }
 
     #[test]
     fn one_experiment_updates_across_topics_and_sources() {
