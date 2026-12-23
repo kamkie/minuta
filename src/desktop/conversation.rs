@@ -320,7 +320,7 @@ pub(super) fn merge(
     for (name, value) in fields {
         let valid = match name.as_str() {
             "phase" | "role" | "purpose" | "focus" | "suggested_goal" | "hint_skip" => {
-                value.is_string()
+                value.is_string() || value.is_null()
             }
             "changes" | "hints" | "spoken_notes" | "discoveries" | "addressed" | "corrections"
             | "action_results" | "merge_topics" => value.as_array()?.iter().all(Value::is_object),
@@ -338,7 +338,7 @@ pub(super) fn merge(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let phase = data.get("phase").map_or_else(
+    let phase = data.get("phase").filter(|v| !v.is_null()).map_or_else(
         || {
             state.memory["phase"]
                 .as_str()

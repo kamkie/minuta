@@ -3696,10 +3696,14 @@ mod tests {
             .unwrap();
         let silent = apply("{}").unwrap();
         assert!(silent.hints.is_empty() && silent.hint_skip.is_none());
-        let cue =
-            apply(r#"{"hints":[{"kind":"ask","text":"What changed?","intent":"diff"}]}"#).unwrap();
+        let cue = apply(
+            r#"{"hint_skip":null,"hints":[{"kind":"ask","text":"What changed?","intent":"diff"}]}"#,
+        )
+        .unwrap();
         assert_eq!(cue.hints.len(), 1);
         apply(r#"Here is the update: {"focus":"latency"} Done."#).unwrap();
+        apply(r#"{"focus":null,"phase":null,"role":null,"purpose":null,"suggested_goal":null}"#)
+            .unwrap();
         for bad in [
             "[{}]",
             "null",
