@@ -201,6 +201,10 @@ pub(super) fn resolves(item: &Value, intent: &str) -> bool {
 }
 
 impl HintRun {
+    fn fresh_turn(&self, memory: &Value, id: u64) -> bool {
+        self.local_turns.contains(&id) && memory["handled_requests"].get(id.to_string()).is_none()
+    }
+
     #[cfg(test)]
     pub fn dismiss(
         &self,
@@ -306,13 +310,11 @@ impl HintRun {
                 .qa
                 .as_ref()
                 .filter(|(index, _)| item["qa"].as_u64() == Some(*index as u64));
+            let turn_id = item["request_turn_id"].as_u64();
             let requested_card = item["requested"] == true
-                && (self.voice_request.is_some()
-                    || self.explore && question.is_some()
-                    || item["request_turn_id"].as_u64().is_some_and(|id| {
-                        self.local_turns.contains(&id)
-                            && memory["handled_requests"].get(id.to_string()).is_none()
-                    }));
+                && (self.explore && question.is_some()
+                    || turn_id.is_some_and(|id| self.fresh_turn(memory, id))
+                    || turn_id.is_none() && self.voice_request.is_some());
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = question {
                 if h.topic.is_empty() && !requested_card {
@@ -841,6 +843,27 @@ mod tests {
             "filtered"
         );
         assert!(live.iter().all(|h| h.hidden));
+    }
+
+    #[test]
+    fn new_voice_request_preserves_an_earlier_dictation_dismissal() {
+        let mut state = MeetingTopics::default();
+        state.memory = json!({"handled_requests":{"3":true},"dismissed":["ready to ship"]});
+        let mut run = HintRun {
+            voice_request: Some("Pricing".into()),
+            local_turns: vec![3],
+            ..Default::default()
+        };
+        let mut live = vec![];
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":3,"text":"Ready to ship"}),
+            json!({"kind":"suggest","requested":true,"text":"Check pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].text, "Check pricing");
+        run.publish_items(&items, &mut state, &mut live, 2);
+        assert_eq!(live.iter().filter(|h| !h.hidden).count(), 1);
     }
 
     #[test]
