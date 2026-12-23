@@ -334,7 +334,21 @@ impl HintRun {
                     decision.reason = "update_missing";
                     continue;
                 };
-                if now.pinned || now.hidden || now.text != old.text {
+                // A timer can run out while the model is revising a visible card.
+                // Keep the new evidence and the existing history chain in that case.
+                decision.expired_during_update = now.hidden
+                    && now.remaining.is_zero()
+                    && now
+                        .record
+                        .and_then(|i| history.get(i))
+                        .and_then(super::opportunities::stage)
+                        == Some(super::opportunities::Stage::Unaddressed);
+                let fresh_revision = decision.expired_during_update
+                    && wording(&h.text) != wording(&now.text)
+                    && item["development"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
                     } else if now.hidden {
@@ -934,6 +948,44 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn expiry_during_revision_keeps_only_a_new_step_with_evidence() {
+        let mut state = MeetingTopics::default();
+        let mut old =
+            hint_from(&json!({"kind":"ask","text":"Why integration tests?","intent":"tradeoff"}))
+                .unwrap();
+        remember(&mut state, &mut old, 0);
+        let mut live = vec![old.clone()];
+        let mut run = HintRun {
+            prior: vec![(old.hint_id, old)],
+            invited: true,
+            ..Default::default()
+        };
+        live[0].hidden = true;
+        let revision = r#"{"kind":"ask","text":"Which test survived a change?","intent":"tradeoff","update":0,"development":"Unit tests needed rewrites."}"#;
+        use crate::desktop::{Stage, opportunities};
+        opportunities::change(&mut state, &live[0], Stage::Unaddressed);
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        live[0].remaining = std::time::Duration::ZERO;
+        for stage in [Stage::Dismissed, Stage::Addressed, Stage::Revised] {
+            opportunities::change(&mut state, &live[0], stage);
+            assert_eq!(run.publish(revision, &mut state, &mut live, 2), "filtered");
+        }
+        opportunities::change(&mut state, &live[0], Stage::Unaddressed);
+        for stale in [
+            r#"{"kind":"ask","text":"Why integration tests!","update":0,"development":"More evidence"}"#,
+            r#"{"kind":"ask","text":"Why these tests?","update":0}"#,
+        ] {
+            assert_eq!(run.publish(stale, &mut state, &mut live, 3), "filtered");
+        }
+        assert_eq!(run.publish(revision, &mut state, &mut live, 4), "shown");
+        assert!(run.timing.decisions[0].expired_during_update);
+        assert_eq!(live[0].text, "Which test survived a change?");
+        assert!(!live[0].hidden && !live[0].remaining.is_zero());
+        assert_eq!(state.memory["history"][1]["previous"], 0);
+        assert_eq!(state.memory["history"][0]["state"], "revised");
     }
 
     #[test]

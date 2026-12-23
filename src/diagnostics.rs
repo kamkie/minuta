@@ -18,6 +18,7 @@ pub struct HintDecision {
     pub related_candidate: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_state: Option<&'static str>,
+    pub expired_during_update: bool,
     #[serde(skip)]
     proposal: Value,
 }
@@ -53,6 +54,7 @@ impl HintDecision {
             history: None,
             related_candidate: None,
             topic_state: None,
+            expired_during_update: false,
             proposal,
         }
     }
