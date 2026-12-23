@@ -21,29 +21,6 @@ pub(super) fn messages(mut data: Value) -> Vec<Value> {
     messages
 }
 
-pub(super) fn follows(prev: &Value, current: &Value) -> bool {
-    let old = prev["transcript"].as_array().unwrap();
-    let Some(next) = old
-        .iter()
-        .filter_map(|v| v["index"].as_u64())
-        .max()
-        .and_then(|i| i.checked_add(1))
-    else {
-        return false;
-    };
-    // Refreshes, corrections and replaced private context start a clean history.
-    current["first_new"] == next
-        && current["transcript"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .take_while(|t| t["index"].as_u64().is_some_and(|i| i < next))
-            .all(|t| old.contains(t))
-        && ["[My note]", "requirements", "goal", "spoken_notes"]
-            .iter()
-            .all(|key| current.get(key) == prev.get(key))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_plan_history_restarts_with_current_input() {
+    fn fallback_retains_steering_but_resets_for_replaced_sessions() {
         for reason in [
             "invalidate",
             "correction",
@@ -150,11 +127,25 @@ mod tests {
             };
             let dir = if reason == "path" { "two" } else { "one" };
             let result = send(&session, body.clone(), key, dir);
-            assert_eq!(
-                result,
-                send(&Session::default(), body, key, dir),
-                "{reason}"
-            );
+            if matches!(reason, "correction" | "note" | "instructions" | "cursor") {
+                let input = result["input"].as_array().unwrap();
+                let prefix = seed["input"].as_array().unwrap();
+                assert!(input.starts_with(prefix), "{reason}");
+                let tail = json!(&input[prefix.len()..]).to_string();
+                let expected = match reason {
+                    "correction" => "corrected",
+                    "note" => "private",
+                    "instructions" => "new",
+                    _ => "B[0,",
+                };
+                assert!(tail.contains(expected), "{reason}");
+            } else {
+                assert_eq!(
+                    result,
+                    send(&Session::default(), body, key, dir),
+                    "{reason}"
+                );
+            }
             if reason == "path" {
                 assert_ne!(result["prompt_cache_key"], seed["prompt_cache_key"]);
             }

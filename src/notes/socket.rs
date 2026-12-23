@@ -188,16 +188,8 @@ impl Session {
         r.invalidate = self.reset.lock().unwrap().take();
         {
             let mut saved = board.lock().unwrap();
-            if let Some(p) = saved.as_mut() {
-                if lane != "board" && p.model != r.body["model"] {
-                    return None;
-                }
-                if lane == "board"
-                    && p.http
-                    && (p.task != r.task || !super::board::follows(&p.snapshot, &r.snapshot))
-                {
-                    r.invalidate = Some("http_snapshot_changed");
-                }
+            if lane != "board" && saved.as_ref().is_some_and(|p| p.model != r.body["model"]) {
+                return None;
             }
             r.checkpoint(&mut saved, dir);
             // HTTP cannot reference the socket's response ID. An independent
@@ -461,7 +453,6 @@ impl HttpTurn {
 
 type SharedBoard = Arc<Mutex<Option<Parent>>>;
 struct Parent {
-    http: bool,
     history: Vec<Value>,
     id: String,
     model: String,
@@ -595,7 +586,6 @@ impl Request {
             }
         }
         *parent = Some(Parent {
-            http: response_id.is_none(),
             history,
             id: id.into(),
             model: self.body["model"].as_str().unwrap().into(),
@@ -1273,7 +1263,6 @@ mod tests {
             std::slice::from_ref(&old),
         );
         let mut parent = Parent {
-            http: false,
             id: "checkpoint".into(),
             history: vec![],
             model: "gpt-6.1-terra".into(),
@@ -1635,7 +1624,6 @@ mod tests {
             let (tx, _rx) = mpsc::unbounded_channel();
             session.channel(original, dir, |_, board| {
                 *board.lock().unwrap() = Some(Parent {
-                    http: false,
                     id: "old-id".into(),
                     history: vec![json!("only here")],
                     model: String::new(),
