@@ -137,12 +137,13 @@ pub(super) struct BoardUpdate {
 }
 
 fn analysis_body(raw: &str) -> Option<Value> {
-    let body = raw.trim();
-    let body = body
-        .strip_prefix("```")
-        .and_then(|s| s.strip_suffix("```"))
-        .map_or(body, |s| s.strip_prefix("json").unwrap_or(s).trim());
-    serde_json::from_str(body).ok()
+    let start = raw.find('{')?;
+    // Providers sometimes wrap the object in a fence or a short explanation.
+    // Preserve the outer shape when a reply contains an array of objects.
+    if raw[..start].trim_end().ends_with('[') {
+        return None;
+    }
+    serde_json::from_str(raw.get(start..=raw.rfind('}')?)?).ok()
 }
 
 pub(super) fn merge_memory(
@@ -3684,7 +3685,7 @@ mod tests {
         let cue =
             apply(r#"{"hints":[{"kind":"ask","text":"What changed?","intent":"diff"}]}"#).unwrap();
         assert_eq!(cue.hints.len(), 1);
-        apply(r#"{"focus":"latency"}"#).unwrap();
+        apply(r#"Here is the update: {"focus":"latency"} Done."#).unwrap();
         for bad in [
             "[{}]",
             "null",
