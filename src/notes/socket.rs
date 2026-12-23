@@ -70,6 +70,7 @@ struct Request {
     waiting: bool,
     continued: bool,
     replaying: bool,
+    standalone: bool,
     limit: u64,
     streamed: bool,
     board_prefix: Option<String>,
@@ -518,6 +519,7 @@ impl Request {
             waiting: false,
             continued: false,
             replaying: false,
+            standalone: false,
             limit: crate::pricing::LONG_CONTEXT_INPUT,
             streamed: false,
             board_prefix: None,
@@ -544,6 +546,11 @@ impl Request {
         }
     }
     fn commit(&mut self, parent: &mut Option<Parent>, result: &Value, response_id: Option<&str>) {
+        // An invalidation may have discarded the prefix during a streamed response.
+        // Never install a delta as a complete replacement for that missing prefix.
+        if (self.continued || self.replaying) && parent.is_none() {
+            return;
+        }
         let id = response_id.unwrap_or_default();
         let input = result["usage"]["input_tokens"].as_u64().unwrap_or_default();
         // The board's local recovery window moves forward. Keep an
@@ -784,12 +791,17 @@ impl Lanes {
                 let mut parent = self.parent.lock().unwrap();
                 // Losing the remote reference does not invalidate completed local turns.
                 // A private reply consumes the plan connection's only ID, never the board.
-                if overflow || rejected {
+                if (overflow || rejected) && lane == "board" {
                     *parent = None;
-                } else if (missing || self.plan || lane == "board")
-                    && let Some(p) = parent.as_mut()
-                {
-                    p.id.clear();
+                } else {
+                    r.standalone = overflow || rejected;
+                    if let Some(p) = parent.as_mut()
+                        && (self.plan
+                            || lane == "board"
+                            || missing && !r.standalone && r.body["previous_response_id"] == p.id)
+                    {
+                        p.id.clear();
+                    }
                 }
                 if missing && !r.streamed {
                     let reason = if code == Some("context_length_exceeded") {
@@ -924,7 +936,7 @@ async fn run(
                     let frame = {
                         let mut saved = lanes.parent.lock().unwrap();
                         r.checkpoint(&mut saved, &dir);
-                        r.frame(saved.as_ref())
+                        r.frame(saved.as_ref().filter(|_| !r.standalone))
                     };
                     responses(
                         &dir,
@@ -1542,6 +1554,40 @@ mod tests {
         crate::diagnostics::flush();
         let log = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
         assert!(log.contains("\"threshold\":64000"));
+    }
+
+    #[test]
+    fn a_private_overflow_preserves_an_inflight_board_prefix_and_invalidation_discards_it() {
+        let mut lanes = Lanes::default();
+        let dir = tempfile::tempdir().unwrap();
+        let make = |lane| {
+            Request::new(
+                lane,
+                &json!({"model":"gpt-6.1-terra","input":"{}"}),
+                &[],
+                mpsc::unbounded_channel().0,
+            )
+        };
+        let mut seed = make("board");
+        seed.frame(None);
+        seed.commit(&mut lanes.parent.lock().unwrap(), &json!({}), Some("seed"));
+        let mut board = make("board");
+        board.frame(lanes.parent.lock().unwrap().as_ref());
+        let mut ask = make("ask");
+        ask.frame(lanes.parent.lock().unwrap().as_ref());
+        lanes.active.insert("ask", ask);
+        assert!(lanes.event(
+            json!({"type":"error","stream_id":"ask","code":"context_length_exceeded"}),
+            dir.path()
+        ));
+        assert!(lanes.queued[0].standalone);
+        assert_eq!(lanes.parent.lock().unwrap().as_ref().unwrap().id, "seed");
+        let mut lost = None;
+        board.commit(&mut lost, &json!({}), Some("orphan"));
+        assert!(lost.is_none());
+        board.commit(&mut lanes.parent.lock().unwrap(), &json!({}), Some("next"));
+        let saved = lanes.parent.lock().unwrap();
+        assert_eq!(saved.as_ref().unwrap().history[0]["role"], "developer");
     }
 
     #[test]
