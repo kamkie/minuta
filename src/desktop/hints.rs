@@ -381,7 +381,11 @@ impl HintRun {
                 if h.subject.is_empty() {
                     h.subject.clone_from(&old.subject);
                 }
-                if !old.topic.is_empty() && !h.topic.is_empty() && old.topic != h.topic {
+                if !requested_card
+                    && !old.topic.is_empty()
+                    && !h.topic.is_empty()
+                    && old.topic != h.topic
+                {
                     decision.reason = "update_topic_mismatch";
                     continue;
                 }
@@ -1298,6 +1302,46 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn requested_repeat_can_move_topics_while_visible_or_expiring() {
+        for expired in [false, true] {
+            let mut state: MeetingTopics = serde_json::from_value(json!({"topics":[
+                {"id":"a","title":"Build","status":"open"},
+                {"id":"b","title":"Release","status":"open"}
+            ]}))
+            .unwrap();
+            let mut old =
+                hint_from(&json!({"kind":"suggest","topic":"a","text":"Ready to ship"})).unwrap();
+            remember(&mut state, &mut old, 0);
+            let mut run = HintRun {
+                local_turns: vec![7],
+                prior: vec![(old.hint_id, old.clone())],
+                ..Default::default()
+            };
+            old.remaining = std::time::Duration::from_secs(1);
+            if expired {
+                old.hidden = true;
+                old.remaining = std::time::Duration::ZERO;
+                super::super::opportunities::change(
+                    &mut state,
+                    &old,
+                    super::super::Stage::Unaddressed,
+                );
+            }
+            let mut live = vec![old];
+            let item = json!({"kind":"suggest","topic":"b","text":"Ready to ship","requested":true,"request_turn_id":7});
+            assert_eq!(
+                run.publish_items(&[item], &mut state, &mut live, 45_000),
+                "shown"
+            );
+            let shown = live.iter().filter(|h| !h.hidden).collect::<Vec<_>>();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].topic, "b");
+            assert_eq!(shown[0].remaining, shown[0].lifetime);
+            assert_eq!(state.memory["handled_requests"]["7"], true);
+        }
     }
 
     #[test]
