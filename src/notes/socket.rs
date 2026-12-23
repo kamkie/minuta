@@ -89,7 +89,7 @@ impl Session {
     fn channel(
         &self,
         auth: Auth<'_>,
-        connect: impl FnOnce() -> mpsc::UnboundedSender<Request>,
+        connect: impl FnOnce(Option<&'static str>) -> mpsc::UnboundedSender<Request>,
     ) -> mpsc::UnboundedSender<Request> {
         use sha2::{Digest, Sha256};
         let credential: [u8; 32] = Sha256::digest(auth.key.as_bytes()).into();
@@ -101,7 +101,16 @@ impl Session {
         {
             return active.sender.clone();
         }
-        let sender = connect();
+        let reason = current.as_ref().map(|active| {
+            if active.plan != auth.plan {
+                "billing_changed"
+            } else if active.credential != credential {
+                "credential_changed"
+            } else {
+                "worker_ended"
+            }
+        });
+        let sender = connect(reason);
         *current = Some(Connection {
             credential,
             plan: auth.plan,
@@ -157,7 +166,10 @@ impl Session {
     }
 
     fn connect(&self, auth: Auth<'_>, dir: &Path) -> mpsc::UnboundedSender<Request> {
-        self.channel(auth, || {
+        self.channel(auth, |reason| {
+            if let Some(reason) = reason {
+                responses(dir, reason, None);
+            }
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(run(
                 rx,
@@ -724,7 +736,7 @@ async fn run(
         );
         reconnect = true;
         let expires = Instant::now() + lifetime;
-        'socket: loop {
+        let reason = 'socket: loop {
             if Instant::now() < expires {
                 while let Some(mut r) = lanes.next() {
                     let lane = r.lane;
@@ -756,13 +768,12 @@ async fn run(
                         timeout(Duration::from_secs(5), ws.send(frame)).await,
                         Ok(Ok(()))
                     ) {
-                        break 'socket;
+                        break 'socket "write_failed";
                     }
                 }
             } else if lanes.active.is_empty() {
-                responses(&dir, "rollover", None);
                 let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
-                break;
+                break "rollover";
             }
             let deadline = lanes
                 .active
@@ -776,17 +787,20 @@ async fn run(
                     let _=timeout(Duration::from_secs(1),ws.close(None)).await;
                     return;
                 },
-                _=sleep_until(deadline)=>if !lanes.active.is_empty(){break;},
+                _=sleep_until(deadline)=>if !lanes.active.is_empty(){break "response_timeout";},
                 msg=ws.next()=>match msg{
                     Some(Ok(Message::Text(text)))=>{
-                        let Ok(event)=serde_json::from_str(&text) else {break;};
-                        if !lanes.event(event,&dir){break;}
+                        let Ok(event)=serde_json::from_str(&text) else {break "invalid_json";};
+                        if !lanes.event(event,&dir){break "event_rejected";}
                     }
-                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                    Some(Ok(Message::Close(_)))=>break "peer_closed",
+                    None=>break "stream_ended",
+                    Some(Err(_))=>break "read_failed",
                     _=>{}
                 }
             }
-        }
+        };
+        responses(&dir, reason, None);
         responses(&dir, "disconnected", None);
         lanes.reset();
     }
@@ -1462,7 +1476,7 @@ mod tests {
             plan: true,
         };
         let (tx, mut requests) = mpsc::unbounded_channel();
-        session.channel(auth, || tx);
+        session.channel(auth, |_| tx);
         for status in [401, 403, 429] {
             let body = json!({"input":"{}"});
             let reject = async {
@@ -1495,7 +1509,7 @@ mod tests {
             key: "key",
             plan: true,
         };
-        session.channel(auth, || tx);
+        session.channel(auth, |_| tx);
         tokio::spawn(run(
             rx,
             dir.path().into(),
@@ -1525,8 +1539,15 @@ mod tests {
             key: "plan",
             plan: true,
         };
-        session.channel(auth, || first);
-        session.channel(auth, || panic!("same credential should reuse the socket"));
+        session.channel(Auth { key: "old", ..auth }, |reason| {
+            assert_eq!(reason, None);
+            mpsc::unbounded_channel().0
+        });
+        session.channel(auth, |reason| {
+            assert_eq!(reason, Some("credential_changed"));
+            first
+        });
+        session.channel(auth, |_| panic!("same credential should reuse the socket"));
         assert!(!rx.is_closed());
         let (next, _rx) = mpsc::unbounded_channel();
         session.channel(
@@ -1534,7 +1555,10 @@ mod tests {
                 plan: false,
                 ..auth
             },
-            || next,
+            |reason| {
+                assert_eq!(reason, Some("billing_changed"));
+                next
+            },
         );
         assert!(rx.is_closed());
         assert!(rx.try_recv().is_err());

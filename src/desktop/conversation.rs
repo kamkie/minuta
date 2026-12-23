@@ -314,18 +314,39 @@ pub(super) fn merge(
     data: &Value,
     notes: Option<&str>,
 ) -> Option<()> {
-    let changes = match data.get("changes") {
-        Some(list) => list.as_array()?.as_slice(),
-        None if data["spoken_notes"].is_array()
-            || data["discoveries"].is_array()
-            || data["addressed"].is_array()
-            || data["corrections"].is_array() =>
-        {
-            &[]
+    // {} acknowledges this batch. A malformed delta must leave the cursor retryable.
+    let fields = data.as_object()?;
+    let mut recognized = fields.is_empty();
+    for (name, value) in fields {
+        let valid = match name.as_str() {
+            "phase" | "role" | "purpose" | "focus" | "suggested_goal" | "hint_skip" => {
+                value.is_string()
+            }
+            "changes" | "hints" | "spoken_notes" | "discoveries" | "addressed" | "corrections"
+            | "action_results" | "merge_topics" => value.as_array()?.iter().all(Value::is_object),
+            _ => continue,
+        };
+        if !valid {
+            return None;
         }
-        None => return None,
-    };
-    let phase = field(data, "phase", 24).to_lowercase();
+        recognized = true;
+    }
+    if !recognized {
+        return None;
+    }
+    let changes = data["changes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let phase = data.get("phase").map_or_else(
+        || {
+            state.memory["phase"]
+                .as_str()
+                .unwrap_or("discussion")
+                .to_owned()
+        },
+        |_| field(data, "phase", 24).to_lowercase(),
+    );
     if !matches!(
         phase.as_str(),
         "discussion" | "tangent" | "listening" | "waiting" | "return"

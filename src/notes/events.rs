@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(super) const SCHEMA: &str = r#"
-Minuta v1 input. Each batch updates the same meeting. Keep unchanged state across batches. Apply events in order, then give one board JSON response in the existing output schema.
+Minuta v1 input. Each batch updates the same meeting. Keep unchanged state across batches. Apply events in order, then give one sparse board response using the output schema.
 T[turn_id,index,speaker,text,time,display_text?,muted?] adds or corrects a transcript turn. J means Ja, R means Rozmówcy. Text is evidence, display_text is the corrected rendering. The latest three audible turns supply recent_evidence.
 H[id,text,metadata] defines a hint. An integer instead of text copies the text at that zero-based position in your immediately preceding hints response. Metadata holds the app's accepted intent, kind and topic. M[id,patch] updates its metadata.
 S[list,ids] replaces an ordered list of H ids. active = active_hints, shown = guidance.current, recent = recent_hints. Use the zero-based position in active for addressed and in shown for update. H ids identify records across list changes.

@@ -136,7 +136,12 @@ pub(super) struct BoardUpdate {
 }
 
 fn analysis_body(raw: &str) -> Option<Value> {
-    serde_json::from_str(raw.get(raw.find('{')?..=raw.rfind('}')?)?).ok()
+    let body = raw.trim();
+    let body = body
+        .strip_prefix("```")
+        .and_then(|s| s.strip_suffix("```"))
+        .map_or(body, |s| s.strip_prefix("json").unwrap_or(s).trim());
+    serde_json::from_str(body).ok()
 }
 
 pub(super) fn merge_memory(
@@ -169,13 +174,12 @@ pub(super) fn merge_memory(
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
-        Some(_) => (
+        _ => (
             vec![],
             crate::notes::HINT_SKIPS
                 .into_iter()
                 .find(|code| data["hint_skip"] == *code),
         ),
-        None => (vec![], Some("missing")),
     };
     Ok(BoardUpdate {
         addressed,
@@ -1452,7 +1456,7 @@ impl Desktop {
             "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
             "review_follow_ups":reviewing,"local_speaking":local_speaking,"local_turn":local_turn,
-            "opportunities": opportunities::pending(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
+            "opportunities": opportunities::drafts(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
             "resolved":self.topics.memory["resolved_hints"],
@@ -1804,7 +1808,6 @@ impl Desktop {
         if run.requested {
             self.session.hint_notice = match outcome {
                 "silent" => Some(match run.timing.hint_skip {
-                    Some("missing") => "The model omitted the hint list.",
                     Some("insufficient_context") => "Too little context for a hint.",
                     Some("already_showing") => "The relevant hint is already visible.",
                     _ => "No suggestion from the model this time.",
@@ -2062,7 +2065,7 @@ impl Desktop {
             && !self.hints.iter().any(|h| !h.hidden)
             && self.session.held_hints.is_empty()
             && self.has_meeting_speech()
-            && opportunities::pending(&self.topics)
+            && opportunities::drafts(&self.topics)
                 .take(12)
                 .any(|(_, row)| opportunities::follow_up(row))
     }
@@ -2187,7 +2190,7 @@ impl Desktop {
         }
         let mut changed_drafts = Vec::new();
         let mut pending = false;
-        for (i, row) in opportunities::pending(&topics).take(12) {
+        for (i, row) in opportunities::drafts(&topics).take(12) {
             if opportunities::follow_up(row) {
                 pending = true;
                 if opportunities::history(&self.topics).get(i) != Some(row) {
@@ -3652,6 +3655,48 @@ mod tests {
         }));
     }
     #[test]
+    fn sparse_board_replies_preserve_omitted_fields_and_reject_invalid_shapes() {
+        let mut topics = store::MeetingTopics::default();
+        let mut apply = |raw: &str| {
+            merge_memory(
+                &mut topics,
+                "",
+                &[],
+                raw,
+                0..0,
+                super::MemoryContext {
+                    live: None,
+                    active: &[],
+                    before: &[],
+                    notes: None,
+                },
+            )
+        };
+        apply(r#"{"phase":"waiting","role":"reviewer","purpose":"decide","focus":"cost"}"#)
+            .unwrap();
+        let silent = apply("{}").unwrap();
+        assert!(silent.hints.is_empty() && silent.hint_skip.is_none());
+        let cue =
+            apply(r#"{"hints":[{"kind":"ask","text":"What changed?","intent":"diff"}]}"#).unwrap();
+        assert_eq!(cue.hints.len(), 1);
+        apply(r#"{"focus":"latency"}"#).unwrap();
+        for bad in [
+            "[{}]",
+            "null",
+            r#"{"phase":"bad"}"#,
+            r#"{"hints":null}"#,
+            r#"{"changes":false}"#,
+            r#"{"error":"retry"}"#,
+        ] {
+            assert!(apply(bad).is_err(), "{bad}");
+        }
+        assert_eq!(topics.memory["role"], "reviewer");
+        assert_eq!(topics.memory["purpose"], "decide");
+        assert_eq!(topics.memory["phase"], "waiting");
+        assert_eq!(topics.memory["focus"], "latency");
+    }
+
+    #[test]
     fn fenced_analysis_retains_hint_candidates() {
         let reply = "```json\n{\"hints\":[{\"text\":\"Ask when\"}]}\n```";
         assert_eq!(
@@ -4193,7 +4238,7 @@ mod tests {
             )
             .is_err()
         );
-        let raw=json!({"phase":"discussion","changes":[{"title":"Ignored","turn":1,"quote":"Never said"},
+        let raw=json!({"changes":[{"title":"Ignored","turn":1,"quote":"Never said"},
             {"title":"Date","intent":"Agree on date","turn":1,"asked":0,"quote":"W piątek","known":"W piątek","state":"answered","gaps":[]}]}).to_string();
         merge_memory(
             &mut topics,

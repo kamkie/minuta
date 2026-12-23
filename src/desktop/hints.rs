@@ -52,10 +52,16 @@ fn same(x: &Hint, y: &Hint) -> bool {
 }
 pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
     h.topic.is_empty()
-        || state
-            .topics
-            .iter()
-            .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
+        || state.topics.iter().any(|t| {
+            t.fields.get("id").is_some_and(|id| *id == h.topic)
+                && (conversation::open(t)
+                    || matches!(t.status, super::store::TopicStatus::Covered)
+                        && t.fields.get("manual") != Some(&Value::Bool(true))
+                        && !t
+                            .questions
+                            .iter()
+                            .any(|q| q.intent == h.intent && !q.pending()))
+        })
 }
 #[cfg(test)]
 pub(super) fn records(raw: &str) -> Vec<Value> {
@@ -416,10 +422,17 @@ impl HintRun {
                 continue;
             }
             if let Some(offset) = recent.iter().rev().position(|p| {
-                !super::opportunities::waiting(p)
-                    && p["text"].as_str().is_some_and(|s| {
-                        wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
-                    })
+                let expired = super::opportunities::stage(p)
+                    == Some(super::opportunities::Stage::Unaddressed);
+                p["text"].as_str().is_some_and(|s| {
+                    wording(s) == key
+                        && if expired {
+                            !self.requested && !self.reword
+                        } else {
+                            !super::opportunities::waiting(p)
+                                && !self.prior.iter().any(|(_, v)| v.text == s)
+                        }
+                })
             }) {
                 decision.reason = "recent_wording";
                 decision.history = Some(history.len() - 1 - offset);
@@ -894,6 +907,57 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn expiry_keeps_late_answers_but_does_not_offer_the_same_card_again() {
+        let mut state = MeetingTopics {
+            memory: json!({"history":[{"id":"","text":"What changed?","state":"unaddressed","at":10}]}),
+            ..Default::default()
+        };
+        let mut run = HintRun::default();
+        let item = [json!({"kind":"suggest","intent":"details","text":"What changed?"})];
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 1);
+        assert_eq!(crate::desktop::opportunities::drafts(&state).count(), 0);
+        for partial in [true, false] {
+            assert!(run.ranked(&item, &state, &[], partial).is_empty());
+        }
+        assert_eq!(run.timing.decisions[0].reason, "recent_wording");
+        let fresh = [
+            json!({"kind":"suggest","intent":"details","text":"Compare the old delay to the new one."}),
+        ];
+        assert_eq!(run.ranked(&fresh, &state, &[], false).len(), 1);
+        run.requested = true;
+        assert_eq!(run.ranked(&item, &state, &[], false).len(), 1);
+        run.requested = false;
+        state.memory["history"][0]["state"] = json!("pending");
+        assert_eq!(run.ranked(&item, &state, &[], false).len(), 1);
+    }
+
+    #[test]
+    fn fresh_gap_on_a_covered_topic_keeps_its_link_and_respects_manual_closure() {
+        let mut state = MeetingTopics::default();
+        let mut run = HintRun::default();
+        let item = [
+            json!({"kind":"ask","topic":"item-9","text":"How would you catch regressions before merging?","intent":"premerge"}),
+        ];
+        state.topics.push(
+            serde_json::from_value(
+                json!({"title":"Testing","id":"item-9","status":"covered","manual":false}),
+            )
+            .unwrap(),
+        );
+        for partial in [true, false] {
+            assert_eq!(run.ranked(&item, &state, &[], partial)[0].2.topic, "item-9");
+        }
+        assert!(!conversation::open(&state.topics[0]));
+        state.topics[0].fields.insert("manual".into(), json!(true));
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
+        state.topics[0].fields.insert("manual".into(), json!(false));
+        state.topics[0].status = crate::store::TopicStatus::Deferred;
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
+        state.topics.clear();
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
     }
 
     #[test]
