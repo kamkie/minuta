@@ -1113,13 +1113,14 @@ pub async fn ask(
         _ => "OpenAI",
     };
     let token = if service == "openai" {
-        crate::chatgpt::access(account.root, account.profile, false).await?
+        crate::chatgpt::credentials(account.root, account.profile, false).await?
     } else {
         None
     };
     let plan = token.is_some();
+    let login = token.as_ref().map(|(_, login)| *login);
     let key = match token {
-        Some(token) => token,
+        Some((token, _)) => token,
         None => crate::live::provider_key(service, account.profile)?,
     };
     let key = key.trim();
@@ -1135,7 +1136,7 @@ pub async fn ask(
     if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
     {
-        let auth = socket::Auth { key, plan };
+        let auth = socket::Auth { key, plan, login };
         if let Some(result) = session
             .send(auth, dir, lane, &body, turns, &on_delta)
             .await?

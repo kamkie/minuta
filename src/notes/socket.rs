@@ -31,11 +31,13 @@ fn cache_key(dir: &Path, body: &mut Value) {
 pub(super) struct Auth<'a> {
     pub key: &'a str,
     pub plan: bool,
+    pub login: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Default)]
 pub struct Session {
     connection: Arc<Mutex<Option<Connection>>>,
+    limit: Option<u64>,
     reset: Arc<Mutex<Option<&'static str>>>,
     history: Arc<Mutex<Option<super::board::History>>>,
 }
@@ -68,6 +70,8 @@ struct Request {
     started: Instant,
     waiting: bool,
     continued: bool,
+    replaying: bool,
+    limit: u64,
     streamed: bool,
     board_prefix: Option<String>,
     retried: bool,
@@ -76,22 +80,38 @@ struct Request {
 
 struct Connection {
     credential: [u8; 32],
+    owner: [u8; 32],
+    dir: PathBuf,
+    board: SharedBoard,
     plan: bool,
     sender: mpsc::UnboundedSender<Request>,
 }
 
 impl Session {
-    // Parent IDs and billing belong to the authenticated connection. A token refresh
-    // or a manual change of billing source must start with a fresh board snapshot.
+    pub fn with_limit(mut self, tokens: u64) -> Self {
+        self.limit = Some(tokens);
+        self
+    }
+    fn limit(&self) -> u64 {
+        self.limit
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::pricing::LONG_CONTEXT_INPUT)
+            .min(crate::pricing::LONG_CONTEXT_INPUT)
+    }
+    // A response ID belongs to one socket. The committed board belongs to the login.
     fn channel(
         &self,
         auth: Auth<'_>,
-        connect: impl FnOnce(Option<&'static str>) -> mpsc::UnboundedSender<Request>,
+        dir: &Path,
+        connect: impl FnOnce(Option<&'static str>, SharedBoard) -> mpsc::UnboundedSender<Request>,
     ) -> mpsc::UnboundedSender<Request> {
         use sha2::{Digest, Sha256};
         let credential: [u8; 32] = Sha256::digest(auth.key.as_bytes()).into();
+        let owner = auth.login.unwrap_or(credential);
         let mut current = self.connection.lock().unwrap();
         if let Some(active) = current.as_ref()
+            && active.dir == dir
+            && active.owner == owner
             && active.credential == credential
             && active.plan == auth.plan
             && !active.sender.is_closed()
@@ -107,9 +127,19 @@ impl Session {
                 "worker_ended"
             }
         });
-        let sender = connect(reason);
+        // Move only completed history. An old worker finishing later cannot mutate the new chain.
+        let prior = current
+            .as_ref()
+            .filter(|c| c.dir == dir && c.plan == auth.plan && c.owner == owner)
+            .and_then(|c| c.board.lock().unwrap().take())
+            .map(Parent::detached);
+        let board = Arc::new(Mutex::new(prior));
+        let sender = connect(reason, board.clone());
         *current = Some(Connection {
             credential,
+            owner,
+            dir: dir.into(),
+            board,
             plan: auth.plan,
             sender: sender.clone(),
         });
@@ -136,7 +166,7 @@ impl Session {
     // The local meeting survives a model-context refresh. Keep ordinary turns
     // on one prefix until actual usage reaches the long-context price tier.
     pub(super) fn plan_usage(&self, input: u64) {
-        if input >= crate::pricing::LONG_CONTEXT_INPUT {
+        if input >= self.limit() {
             self.invalidate("input_tokens");
         }
     }
@@ -145,10 +175,10 @@ impl Session {
     // its current credential and controls what is sent to the model.
     pub async fn warm(&self, dir: PathBuf, profile: String) {
         let Some(root) = dir.parent() else { return };
-        let (key, plan) = match crate::chatgpt::access(root, &profile, false).await {
-            Ok(Some(token)) => (token, true),
+        let (key, login) = match crate::chatgpt::credentials(root, &profile, false).await {
+            Ok(Some((token, login))) => (token, Some(login)),
             Ok(None) => match crate::live::provider_key("openai", &profile) {
-                Ok(key) => (key, false),
+                Ok(key) => (key, None),
                 Err(_) => return,
             },
             Err(_) => return,
@@ -156,14 +186,15 @@ impl Session {
         self.connect(
             Auth {
                 key: key.trim(),
-                plan,
+                plan: login.is_some(),
+                login,
             },
             &dir,
         );
     }
 
     fn connect(&self, auth: Auth<'_>, dir: &Path) -> mpsc::UnboundedSender<Request> {
-        self.channel(auth, |reason| {
+        self.channel(auth, dir, |reason, board| {
             if let Some(reason) = reason {
                 responses(dir, reason, None);
             }
@@ -175,6 +206,7 @@ impl Session {
                 auth.plan,
                 "wss://api.openai.com/v1/responses".into(),
                 ROLLOVER,
+                board,
             ));
             tx
         })
@@ -192,6 +224,7 @@ impl Session {
         let tx = self.connect(auth, dir);
         let (reply, mut rx) = mpsc::unbounded_channel();
         let mut request = Request::new(lane, body, turns, reply);
+        request.limit = self.limit();
         request.invalidate = self.reset.lock().unwrap().take();
         let _ = tx.send(request);
         let mut partial = false;
@@ -345,7 +378,9 @@ fn compact(lane: &str, data: &mut Value, prev: &Value) {
     }
 }
 
+type SharedBoard = Arc<Mutex<Option<Parent>>>;
 struct Parent {
+    history: Vec<Value>,
     id: String,
     model: String,
     task: String,
@@ -353,6 +388,13 @@ struct Parent {
     snapshot: Value,
     board: events::State,
 }
+impl Parent {
+    fn detached(mut self) -> Self {
+        self.id.clear();
+        self
+    }
+}
+
 impl Request {
     fn new(
         lane: &'static str,
@@ -402,6 +444,8 @@ impl Request {
             started: Instant::now(),
             waiting: false,
             continued: false,
+            replaying: false,
+            limit: crate::pricing::LONG_CONTEXT_INPUT,
             streamed: false,
             board_prefix: None,
             retried: false,
@@ -415,13 +459,14 @@ impl Request {
                     || self.snapshot.get("private_direction")
                         == p.snapshot.get("private_direction"))
         });
-        self.continued = parent.is_some();
+        self.continued = parent.is_some_and(|p| !p.id.is_empty());
+        self.replaying = parent.is_some() && !self.continued;
         self.board_prefix = (self.lane == "board"
             && self.snapshot["guidance"]["live_hints"] == true)
             .then(String::new);
         self.waiting = self.continued && self.lane != "board";
         self.started = Instant::now();
-        self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
+        self.body["previous_response_id"] = json!(parent.filter(|_| self.continued).map(|p| &p.id));
         if self.lane == "board" {
             let (board, mut input) =
                 events::batch(&self.snapshot, parent.map(|p| (&p.snapshot, &p.board)));
@@ -440,6 +485,9 @@ impl Request {
                     json!({"role":"developer","content":[{"type":"input_text","text":task}]}),
                 );
             }
+            if let Some(previous) = parent.filter(|_| self.replaying) {
+                input.splice(0..0, previous.history.iter().cloned());
+            }
             self.body["input"] = Value::Array(input);
             return Message::Text(self.body.to_string().into());
         }
@@ -455,7 +503,8 @@ impl Request {
             }
             _ => self.task.clone(),
         };
-        self.body["input"][0]["content"][0]["text"] = json!(task);
+        let instructions =
+            json!({"role":"developer","content":[{"type":"input_text","text":task}]});
         let mut data = self.snapshot.clone();
         if let Some(parent) = parent {
             compact(self.lane, &mut data, &parent.snapshot);
@@ -464,7 +513,11 @@ impl Request {
         // retries. Rebuild all preceding records from the current snapshot.
         let input = self.body["input"].as_array_mut().unwrap();
         let mut current = input.pop().unwrap();
-        input.truncate(1);
+        input.clear();
+        if let Some(previous) = parent.filter(|_| self.replaying) {
+            input.extend(previous.history.iter().cloned());
+        }
+        input.push(instructions);
         let mut records = super::board::messages(data);
         current["content"][0]["text"] = records.pop().unwrap()["content"].take();
         input.extend(records);
@@ -478,7 +531,7 @@ struct Lanes {
     plan: bool,
     queued: VecDeque<Request>,
     active: HashMap<&'static str, Request>,
-    parent: Option<Parent>,
+    parent: SharedBoard,
 }
 
 impl Lanes {
@@ -575,30 +628,19 @@ impl Lanes {
                     .as_str()
                     .or_else(|| result["error"]["code"].as_str())
                     .or_else(|| e["code"].as_str());
-                let missing = matches!(
-                    code,
-                    Some("previous_response_not_found" | "context_length_exceeded")
-                ) && r.continued;
-                // The untagged route retains only the latest response. A
-                // private reply consumes its parent but is never board input.
-                let previous = if self.plan || lane == "board" || missing {
-                    self.parent.take()
-                } else {
-                    None
-                };
-                if let Some(ref p) = previous
-                    && !missing
+                let overflow =
+                    code == Some("context_length_exceeded") && (r.continued || r.replaying);
+                let missing =
+                    overflow || code == Some("previous_response_not_found") && r.continued;
+                let mut parent = self.parent.lock().unwrap();
+                // Losing the remote reference does not invalidate completed local turns.
+                // A private reply consumes the plan connection's only ID, never the board.
+                if overflow {
+                    *parent = None;
+                } else if (missing || self.plan || lane == "board")
+                    && let Some(p) = parent.as_mut()
                 {
-                    let reason = if lane != "board" {
-                        Some("private_response")
-                    } else if result["status"] != "completed" || !result["id"].is_string() {
-                        Some("incomplete_board")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = reason {
-                        crate::diagnostics::checkpoint(dir, lane, reason, Some(p.input_tokens));
-                    }
+                    p.id.clear();
                 }
                 if missing && !r.streamed {
                     let reason = if code == Some("context_length_exceeded") {
@@ -620,9 +662,13 @@ impl Lanes {
                         // The board's local recovery window moves forward. Keep an
                         // index of older turns this chain already contains so a
                         // broader question window sends only the missing speech.
-                        if r.continued
-                            && let Some(mut old) = previous
+                        let mut history = Vec::new();
+                        if (r.continued || r.replaying)
+                            && let Some(mut old) = parent.take()
                         {
+                            if r.continued {
+                                history = old.history;
+                            }
                             let current = r.snapshot["transcript"].as_array_mut().unwrap();
                             if let Some(first) = current.first().and_then(|t| t["index"].as_u64()) {
                                 current.extend(
@@ -635,7 +681,20 @@ impl Lanes {
                             }
                         }
                         r.board.completed(&result);
-                        self.parent = Some(Parent {
+                        // A replay frame already contains its whole prefix. Commit exactly once,
+                        // including the model's original output items, after completion.
+                        history.append(r.body["input"].as_array_mut().unwrap());
+                        if let Some(items) = result["output"].as_array() {
+                            for item in items {
+                                let mut output = item.clone();
+                                if let Some(fields) = output.as_object_mut() {
+                                    fields.remove("id");
+                                }
+                                history.push(output);
+                            }
+                        }
+                        *parent = Some(Parent {
+                            history,
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
                             task: r.task,
@@ -660,7 +719,9 @@ impl Lanes {
         true
     }
     fn reset(&mut self) {
-        self.parent = None;
+        if let Some(p) = self.parent.lock().unwrap().as_mut() {
+            p.id.clear();
+        }
         for (_, mut r) in self.active.drain() {
             if !r.streamed && !r.retried {
                 r.retried = true;
@@ -677,8 +738,10 @@ async fn run(
     plan: bool,
     url: String,
     lifetime: Duration,
+    parent: SharedBoard,
 ) {
     let mut lanes = Lanes {
+        parent,
         plan,
         ..Default::default()
     };
@@ -751,25 +814,32 @@ async fn run(
             if Instant::now() < expires {
                 while let Some(mut r) = lanes.next() {
                     let lane = r.lane;
-                    let prior = lanes.parent.as_ref().map(|p| p.input_tokens);
-                    let threshold = lane == "board"
-                        && prior.is_some_and(|n| n >= crate::pricing::LONG_CONTEXT_INPUT);
-                    if let Some(reason) = r.invalidate.or(threshold.then_some("input_tokens")) {
-                        lanes.parent = None;
-                        crate::diagnostics::checkpoint(&dir, lane, reason, prior);
-                    }
-                    let parent = lanes.parent.as_ref().filter(|_| !r.retried);
                     if plan {
                         r.body.as_object_mut().unwrap().remove("stream_id");
-                        cache_key(&dir, &mut r.body);
                     }
-                    let frame = r.frame(parent);
-                    if lane == "board" && parent.is_some() && !r.continued {
-                        crate::diagnostics::checkpoint(&dir, lane, "model_changed", prior);
-                    }
+                    cache_key(&dir, &mut r.body);
+                    let frame = {
+                        let mut saved = lanes.parent.lock().unwrap();
+                        let prior = saved.as_ref().map(|p| p.input_tokens);
+                        let threshold = lane == "board" && prior.is_some_and(|n| n >= r.limit);
+                        let model_changed = lane == "board"
+                            && saved.as_ref().is_some_and(|p| p.model != r.body["model"]);
+                        if let Some(reason) = r
+                            .invalidate
+                            .take()
+                            .or(model_changed.then_some("model_changed"))
+                            .or(threshold.then_some("input_tokens"))
+                        {
+                            *saved = None;
+                            crate::diagnostics::checkpoint(&dir, lane, reason, prior, r.limit);
+                        }
+                        r.frame(saved.as_ref())
+                    };
                     responses(
                         &dir,
-                        if r.waiting {
+                        if r.replaying {
+                            "replay"
+                        } else if r.waiting {
                             "fork"
                         } else if r.continued {
                             "continue"
@@ -960,6 +1030,7 @@ mod tests {
             plan,
             format!("ws://{}", server.local_addr().unwrap()),
             lifetime,
+            Default::default(),
         ));
         (dir, server, tx)
     }
@@ -1102,6 +1173,7 @@ mod tests {
         );
         let mut parent = Parent {
             id: "checkpoint".into(),
+            history: vec![],
             model: "gpt-6.1-terra".into(),
             task: board.task,
             input_tokens: 0,
@@ -1295,6 +1367,144 @@ mod tests {
         let mut next = submit(&tx, "ask", 2, "");
         read(&mut ws, "ask", Some("id-board")).await;
         done(&mut ws, "ask", &mut next).await;
+    }
+
+    #[tokio::test]
+    async fn replay_restores_ordered_input_and_output_once_then_resumes_deltas() {
+        let (dir, server, tx) = setup(ROLLOVER).await;
+        let mut first = submit(&tx, "board", 1, "first note");
+        let mut ws = accept(&server).await;
+        let seed = read_frame(&mut ws, "board", None).await;
+        let output = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"{}","annotations":[]}]});
+        let mut wire_output = output.clone();
+        wire_output["id"] = json!("msg-old");
+        send(
+            &mut ws,
+            json!({"type":"response.completed","stream_id":"board","response":{
+            "id":"a","status":"completed","output":[wire_output],"usage":{"input_tokens":12000}}}),
+        )
+        .await;
+        assert!(matches!(first.recv().await, Some(Event::Done(_))));
+        let mut second = submit(&tx, "board", 2, "changed");
+        let delta = read_frame(&mut ws, "board", Some("a")).await;
+        done(&mut ws, "board", &mut second).await;
+        let mut third = submit(&tx, "board", 3, "changed");
+        let lost = read_frame(&mut ws, "board", Some("id-board")).await;
+        drop(ws);
+        let mut ws = accept(&server).await;
+        let replay = read_frame(&mut ws, "board", None).await;
+        let mut expected = seed["input"].as_array().unwrap().clone();
+        expected.push(output);
+        expected.extend_from_slice(delta["input"].as_array().unwrap());
+        expected.extend_from_slice(lost["input"].as_array().unwrap());
+        assert_eq!(replay["input"], json!(expected));
+        assert_eq!(replay["prompt_cache_key"], seed["prompt_cache_key"]);
+        done(&mut ws, "board", &mut third).await;
+        let mut fourth = submit(&tx, "board", 4, "changed");
+        let frame = read_frame(&mut ws, "board", Some("id-board")).await;
+        assert_eq!(payload(&frame)["transcript"].as_array().unwrap().len(), 1);
+        send(
+            &mut ws,
+            json!({"type":"error","stream_id":"board","code":"previous_response_not_found"}),
+        )
+        .await;
+        let again = read_frame(&mut ws, "board", None).await;
+        expected.extend_from_slice(frame["input"].as_array().unwrap());
+        assert_eq!(again["input"], json!(expected));
+        send(
+            &mut ws,
+            json!({"type":"error","stream_id":"board","code":"context_length_exceeded"}),
+        )
+        .await;
+        let compact = read_frame(&mut ws, "board", None).await;
+        assert!(!compact.to_string().contains("first note"));
+        done(&mut ws, "board", &mut fourth).await;
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
+        assert_eq!(log.matches("\"event\":\"replay\"").count(), 2);
+        assert!(!log.contains("first note"));
+    }
+
+    #[tokio::test]
+    async fn selected_threshold_replaces_history_even_after_reconnect() {
+        let (dir, server, tx) = setup(ROLLOVER).await;
+        let mut rx = submit(&tx, "board", 1, "old version");
+        let mut ws = accept(&server).await;
+        read_frame(&mut ws, "board", None).await;
+        send(&mut ws,json!({"type":"response.completed","stream_id":"board","response":{"status":"completed","id":"first","usage":{"input_tokens":64000}}})).await;
+        assert!(matches!(rx.recv().await, Some(Event::Done(_))));
+        drop(ws);
+        let (reply, mut rx) = mpsc::unbounded_channel();
+        let body = json!({"model":"gpt-6-luna","store":false,"input":"{}"});
+        let mut r = Request::new("board", &body, &[], reply);
+        r.limit = Session::default().with_limit(64_000).limit();
+        tx.send(r).unwrap();
+        let mut ws = accept(&server).await;
+        let frame = read_frame(&mut ws, "board", None).await;
+        assert!(!frame.to_string().contains("old version"));
+        done(&mut ws, "board", &mut rx).await;
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
+        assert!(log.contains("\"threshold\":64000"));
+    }
+
+    #[test]
+    fn only_a_refresh_of_the_same_login_and_meeting_moves_the_history() {
+        let session = Session::default();
+        let dir = Path::new("meeting");
+        let original = Auth {
+            key: "one",
+            plan: true,
+            login: Some([1; 32]),
+        };
+        let rotated = Auth {
+            key: "two",
+            ..original
+        };
+        for (next, path, expected) in [
+            (rotated, dir, true),
+            (
+                Auth {
+                    login: Some([2; 32]),
+                    ..rotated
+                },
+                dir,
+                false,
+            ),
+            (rotated, Path::new("other"), false),
+            (
+                Auth {
+                    login: None,
+                    plan: false,
+                    ..rotated
+                },
+                dir,
+                false,
+            ),
+        ] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            session.channel(original, dir, |_, board| {
+                *board.lock().unwrap() = Some(Parent {
+                    id: "old-id".into(),
+                    history: vec![json!("only here")],
+                    model: String::new(),
+                    task: String::new(),
+                    input_tokens: 17,
+                    snapshot: json!({}),
+                    board: Default::default(),
+                });
+                tx
+            });
+            session.channel(next, path, |_, board| {
+                let p = board.lock().unwrap();
+                assert_eq!(p.is_some(), expected);
+                if let Some(p) = p.as_ref() {
+                    assert!(p.id.is_empty());
+                    assert_eq!(p.history, [json!("only here")]);
+                }
+                mpsc::unbounded_channel().0
+            });
+        }
     }
 
     #[tokio::test]
@@ -1500,9 +1710,10 @@ mod tests {
         let auth = Auth {
             key: "token",
             plan: true,
+            login: Some([1; 32]),
         };
         let (tx, mut requests) = mpsc::unbounded_channel();
-        session.channel(auth, |_| tx);
+        session.channel(auth, dir.path(), |_, _| tx);
         for status in [401, 403, 429] {
             let body = json!({"input":"{}"});
             let reject = async {
@@ -1534,8 +1745,9 @@ mod tests {
         let auth = Auth {
             key: "key",
             plan: true,
+            login: Some([1; 32]),
         };
-        session.channel(auth, |_| tx);
+        session.channel(auth, dir.path(), |_, _| tx);
         tokio::spawn(run(
             rx,
             dir.path().into(),
@@ -1543,6 +1755,7 @@ mod tests {
             auth.plan,
             format!("ws://{}", server.local_addr().unwrap()),
             ROLLOVER,
+            Default::default(),
         ));
         tokio::spawn(async move {
             drop(server.accept().await.unwrap());
@@ -1564,16 +1777,20 @@ mod tests {
         let auth = Auth {
             key: "plan",
             plan: true,
+            login: Some([1; 32]),
         };
-        session.channel(Auth { key: "old", ..auth }, |reason| {
+        let dir = Path::new("one");
+        session.channel(Auth { key: "old", ..auth }, dir, |reason, _| {
             assert_eq!(reason, None);
             mpsc::unbounded_channel().0
         });
-        session.channel(auth, |reason| {
+        session.channel(auth, dir, |reason, _| {
             assert_eq!(reason, Some("credential_changed"));
             first
         });
-        session.channel(auth, |_| panic!("same credential should reuse the socket"));
+        session.channel(auth, dir, |_, _| {
+            panic!("same credential should reuse the socket")
+        });
         assert!(!rx.is_closed());
         let (next, _rx) = mpsc::unbounded_channel();
         session.channel(
@@ -1581,7 +1798,8 @@ mod tests {
                 plan: false,
                 ..auth
             },
-            |reason| {
+            dir,
+            |reason, _| {
                 assert_eq!(reason, Some("billing_changed"));
                 next
             },

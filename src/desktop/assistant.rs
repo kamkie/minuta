@@ -1153,7 +1153,10 @@ impl Desktop {
             .min(end);
             let recent = turns(&sent.snapshot, &sent.rows[..end], start);
             extra.live = Some((
-                self.session.socket.clone(),
+                self.session
+                    .socket
+                    .clone()
+                    .with_limit(self.prefs.compact_at),
                 self.backend.root.join(&id),
                 recent,
             ));

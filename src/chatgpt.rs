@@ -129,10 +129,20 @@ struct Profile {
 
 #[derive(Serialize, Deserialize)]
 struct Tokens {
+    // One sign-in can rotate access tokens without changing the owner of a live meeting.
+    #[serde(default)]
+    login: Option<[u8; 32]>,
     access_token: String,
     refresh_token: String,
     scope: String,
     expires_at: i64,
+}
+
+impl Tokens {
+    fn login(&self) -> [u8; 32] {
+        self.login
+            .unwrap_or_else(|| Sha256::digest(self.access_token.as_bytes()).into())
+    }
 }
 
 impl Profile {
@@ -223,6 +233,7 @@ impl Grant {
             .or_else(|| previous.map(|t| t.scope.clone()))
             .ok_or_else(invalid)?;
         Ok(Tokens {
+            login: previous.map(Tokens::login),
             access_token: self.access_token,
             refresh_token: self
                 .refresh_token
@@ -264,6 +275,16 @@ fn expired(error: &Value) -> bool {
 
 /// None means the user chose API billing. A broken or expired plan is never a key.
 pub async fn access(root: &Path, account: &str, discovery: bool) -> Result<Option<String>> {
+    Ok(credentials(root, account, discovery)
+        .await?
+        .map(|(key, _)| key))
+}
+
+pub async fn credentials(
+    root: &Path,
+    account: &str,
+    discovery: bool,
+) -> Result<Option<(String, [u8; 32])>> {
     let _guard = SESSION.lock().await;
     let mut profile = Profile::read(root, account)?;
     if !profile.use_plan {
@@ -277,7 +298,7 @@ pub async fn access(root: &Path, account: &str, discovery: bool) -> Result<Optio
     }
     let tokens = profile.tokens.as_ref().ok_or_else(reconnect)?;
     if tokens.expires_at > Utc::now().timestamp() + 90 {
-        return Ok(Some(tokens.access_token.clone()));
+        return Ok(Some((tokens.access_token.clone(), tokens.login())));
     }
     if tokens.refresh_token.is_empty() {
         profile.tokens = None;
@@ -308,7 +329,7 @@ pub async fn access(root: &Path, account: &str, discovery: bool) -> Result<Optio
     if !profile.allowed() {
         return Err(reconnect());
     }
-    Ok(profile.tokens.map(|t| t.access_token))
+    Ok(profile.tokens.map(|t| (t.access_token.clone(), t.login())))
 }
 
 async fn revoke(profile: &Profile) -> Result<()> {
@@ -716,6 +737,7 @@ mod tests {
     #[test]
     fn refresh_rotates_credentials_and_honors_scope_changes() {
         let old = Tokens {
+            login: None,
             access_token: "old".into(),
             refresh_token: "previous".into(),
             scope: PERMISSION.into(),
@@ -726,6 +748,8 @@ mod tests {
         }))
         .unwrap();
         let latest = grant.tokens(Some(&old)).unwrap();
+        assert_eq!(latest.login(), old.login());
+        assert_ne!(latest.access_token, old.access_token);
         assert_eq!(latest.scope, PERMISSION);
         assert_eq!(latest.refresh_token, "rotated");
         let grant: Grant = serde_json::from_value(json!({
@@ -781,6 +805,7 @@ mod tests {
             client_id: "issued".into(),
             subject: "alice".into(),
             tokens: Some(Tokens {
+                login: None,
                 access_token: "private-access-token".into(),
                 refresh_token: String::new(),
                 expires_at: Utc::now().timestamp() + 1200,
