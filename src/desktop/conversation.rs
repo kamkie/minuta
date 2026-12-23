@@ -314,18 +314,39 @@ pub(super) fn merge(
     data: &Value,
     notes: Option<&str>,
 ) -> Option<()> {
-    let changes = match data.get("changes") {
-        Some(list) => list.as_array()?.as_slice(),
-        None if data["spoken_notes"].is_array()
-            || data["discoveries"].is_array()
-            || data["addressed"].is_array()
-            || data["corrections"].is_array() =>
-        {
-            &[]
+    // {} acknowledges this batch. A malformed delta must leave the cursor retryable.
+    let fields = data.as_object()?;
+    let mut recognized = fields.is_empty();
+    for (name, value) in fields {
+        let Some(property) = crate::notes::MEMORY_SCHEMA["properties"].get(name) else {
+            continue;
+        };
+        let valid = if property["type"] == "array" {
+            value.as_array()?.iter().all(Value::is_object)
+        } else {
+            value.is_string() || value.is_null()
+        };
+        if !valid {
+            return None;
         }
-        None => return None,
-    };
-    let phase = field(data, "phase", 24).to_lowercase();
+        recognized = true;
+    }
+    if !recognized {
+        return None;
+    }
+    let changes = data["changes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let phase = data.get("phase").filter(|v| !v.is_null()).map_or_else(
+        || {
+            state.memory["phase"]
+                .as_str()
+                .unwrap_or("discussion")
+                .to_owned()
+        },
+        |_| field(data, "phase", 24).to_lowercase(),
+    );
     if !matches!(
         phase.as_str(),
         "discussion" | "tangent" | "listening" | "waiting" | "return"
@@ -431,7 +452,9 @@ pub(super) fn merge(
             let item = &state.topics[i];
             let returning = change["kind"] == "question"
                 && item.fields.get("manual") != Some(&json!(true))
-                && matches!(item.status, TopicStatus::Covered);
+                && (matches!(item.status, TopicStatus::Covered)
+                    || matches!(item.status, TopicStatus::Deferred)
+                        && item.fields.get("manual") == Some(&Value::Bool(false)));
             if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
                 || old.is_some_and(|prior| {
@@ -549,6 +572,14 @@ pub(super) fn merge(
         }
         let proof = evidence(turn, &quote);
         if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
+            continue;
+        }
+        // An invalid source can leave the question list unchanged. Keep a parked
+        // topic intact before attaching evidence or queuing an opportunity.
+        if matches!(item.status, TopicStatus::Deferred)
+            && !resolved
+            && !item.questions.iter().any(SpokenQuestion::pending)
+        {
             continue;
         }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
@@ -1498,6 +1529,50 @@ mod tests {
         assert_eq!(state.topics[0].fields["question"]["time"], "49:43");
         assert_eq!(state.topics[0].fields["evidence"]["time"], "49:59");
     }
+    #[test]
+    fn a_new_question_can_resume_an_automatically_deferred_topic() {
+        let turns = vec![
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Have you worked on retrieval?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"Let's come back to this later."}),
+            json!({"turn_id":3,"index":2,"speaker":"Ja","text":"How did you verify the answers?"}),
+        ];
+        let mut original = MeetingTopics::default();
+        merge(&mut original,&[],&turns,0..1,&json!({"changes":[
+            {"title":"Retrieval","kind":"question","turn_id":1,"quote":"worked on retrieval",
+             "question_text":"Have you worked on retrieval?","intent":"retrieval","question_turn_ids":[1],"state":"open"}
+        ]}),Some("")).unwrap();
+        let initial = original.topics.clone();
+        let defer = json!({"changes":[{"id":initial[0].fields["id"], "kind":"question","turn_id":2,
+             "quote":"come back to this later","intent":"retrieval","state":"deferred","known":"Return later."}]});
+        merge(&mut original, &initial, &turns, 1..2, &defer, Some("")).unwrap();
+        assert!(matches!(original.topics[0].status, TopicStatus::Deferred));
+        assert_eq!(original.topics[0].fields.get("manual"), Some(&json!(false)));
+        for manual in [Some(false), Some(true), None] {
+            let mut board = original.clone();
+            if manual == Some(true) {
+                board.topics[0].fields.insert("manual".into(), json!(true));
+            } else if manual.is_none() {
+                board.topics[0].fields.remove("manual");
+            }
+            let before = board.topics.clone();
+            let update = json!({"changes":[{"id":before[0].fields["id"],"kind":"question",
+                "turn_id":3,"quote":"verify the answers","question_text":"How did you verify the answers?",
+                "intent":"validation","question_turn_ids":[3],"state":"open"}]});
+            let mut invalid = update.clone();
+            invalid["changes"][0]["question_turn_ids"] = json!([999]);
+            invalid["changes"][0]["opportunity"] =
+                json!({"kind":"ask","text":"Who verified?","intent":"evaluator"});
+            merge(&mut board, &before, &turns, 2..3, &invalid, Some("")).unwrap();
+            assert_eq!(json!(board.topics), json!(before));
+            assert!(super::super::opportunities::history(&board).is_empty());
+            merge(&mut board, &before, &turns, 2..3, &update, Some("")).unwrap();
+            let resumed = manual == Some(false);
+            assert_eq!(open(&board.topics[0]), resumed);
+            assert_eq!(board.topics[0].questions.len(), if resumed { 2 } else { 1 });
+            assert!(!board.topics[0].questions[0].pending());
+        }
+    }
+
     #[test]
     fn manual_state_wins_and_corrected_automatic_evidence_reopens() {
         let mut question = change("Schema");

@@ -16,6 +16,9 @@ pub struct HintDecision {
     pub reason: &'static str,
     pub history: Option<usize>,
     pub related_candidate: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_state: Option<&'static str>,
+    pub expired_during_update: bool,
     #[serde(skip)]
     proposal: Value,
 }
@@ -50,6 +53,8 @@ impl HintDecision {
             reason,
             history: None,
             related_candidate: None,
+            topic_state: None,
+            expired_during_update: false,
             proposal,
         }
     }
@@ -172,15 +177,10 @@ fn enqueue(
     Ok(rx)
 }
 
-pub fn checkpoint(dir: &Path, lane: &str, invalidated: bool) {
-    let reason = if invalidated {
-        "invalidated"
-    } else {
-        "input_tokens"
-    };
+pub fn checkpoint(dir: &Path, lane: &str, reason: &'static str, prior: Option<u64>) {
     let _ = queue(
         dir,
-        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane}),
+        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane,"previous_input_tokens":prior,"threshold":crate::pricing::LONG_CONTEXT_INPUT}),
     );
 }
 pub fn responses(dir: &Path, event: &'static str, lane: Option<&'static str>) {
@@ -288,6 +288,8 @@ fn metadata(event: &Value) -> Option<Value> {
             | "hint_empty"
             | "hint_preview"
             | "hint_cleared"
+            | "hint_expired"
+            | "model_usage"
             | "request_started"
             | "request_finished"
             | "request_failed"
@@ -318,6 +320,14 @@ fn metadata(event: &Value) -> Option<Value> {
         "inactive",
         "quiet",
         "repeated",
+        "history",
+        "ttl_s",
+        "input_tokens",
+        "cached_tokens",
+        "output_tokens",
+        "reply_bytes",
+        "delta_fields",
+        "addressed",
     ] {
         if let Some(n) = event[field].as_u64() {
             out[field] = json!(n);
@@ -326,6 +336,8 @@ fn metadata(event: &Value) -> Option<Value> {
     for field in [
         "manual",
         "listening_enabled",
+        "covered_follow_up",
+        "plan",
         "finishing",
         "analysis",
         "priority",
@@ -436,6 +448,7 @@ mod tests {
             }),
             "reply_suppressed",
         ));
+        timing.decisions[0].topic_state = Some("covered");
         timing.record(root.path(), id, false, "filtered");
         flush();
         let log = fs::read_to_string(dir.join("app.log")).unwrap();
@@ -453,6 +466,7 @@ mod tests {
         assert!(!log.contains("PRIVATE") && !events.contains("PRIVATE"));
         let tech: Value = serde_json::from_str(&log).unwrap();
         let detailed: Value = serde_json::from_str(&events).unwrap();
+        assert_eq!(tech["event"]["candidates"][0]["topic_state"], "covered");
         assert_eq!(tech["at"], detailed["at"]);
         assert_eq!(fs::metadata(dir.join("app.log.1")).unwrap().len(), LIMIT);
         assert_eq!(
@@ -472,6 +486,19 @@ mod tests {
         fs::create_dir(dir.path().join("app.log.1")).unwrap();
         append(dir.path(), "app.log", json!({"kind":"stop"})).unwrap();
         assert!(fs::metadata(path).unwrap().len() > LIMIT);
+    }
+
+    #[test]
+    fn board_diagnostics_keep_counts_and_history_links_without_meeting_text() {
+        for event in [
+            json!({"kind":"hint_expired","history":3,"ttl_s":45,"covered_follow_up":true}),
+            json!({"kind":"model_usage","plan":true,"input_tokens":7100,"cached_tokens":6000,"output_tokens":2}),
+            json!({"kind":"analysis_finished","request_id":4,"delta_fields":0,"reply_bytes":2,"addressed":0}),
+        ] {
+            let mut raw = event.clone();
+            raw["text"] = json!("PRIVATE");
+            assert_eq!(metadata(&raw), Some(event));
+        }
     }
 
     #[test]

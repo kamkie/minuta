@@ -14,6 +14,7 @@ pub(super) struct Hint {
     pub topic: String,
     pub intent: String,
     pub experiment: String,
+    pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
     pub remaining: Duration,
@@ -129,6 +130,7 @@ pub(super) struct MemoryContext<'a> {
     pub notes: Option<&'a str>,
 }
 pub(super) struct BoardUpdate {
+    delta_fields: usize,
     addressed: Vec<Addressed>,
     corrections: Vec<TranscriptTurn>,
     hints: Vec<Value>,
@@ -136,7 +138,13 @@ pub(super) struct BoardUpdate {
 }
 
 fn analysis_body(raw: &str) -> Option<Value> {
-    serde_json::from_str(raw.get(raw.find('{')?..=raw.rfind('}')?)?).ok()
+    let start = raw.find('{')?;
+    // Providers sometimes wrap the object in a fence or a short explanation.
+    // Preserve the outer shape when a reply contains an array of objects.
+    if raw[..start].trim_end().ends_with('[') {
+        return None;
+    }
+    serde_json::from_str(raw.get(start..=raw.rfind('}')?)?).ok()
 }
 
 pub(super) fn merge_memory(
@@ -169,15 +177,15 @@ pub(super) fn merge_memory(
     let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
-        Some(_) => (
+        _ => (
             vec![],
             crate::notes::HINT_SKIPS
                 .into_iter()
                 .find(|code| data["hint_skip"] == *code),
         ),
-        None => (vec![], Some("missing")),
     };
     Ok(BoardUpdate {
+        delta_fields: data.as_object().map_or(0, |fields| fields.len()),
         addressed,
         corrections,
         hints,
@@ -218,6 +226,7 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
     Some(Hint {
         hint_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         record: None,
+        covered_follow_up: item["covered_follow_up"] == true,
         qa: None,
         subject: item["subject"]
             .as_str()
@@ -250,6 +259,9 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
     let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if h.covered_follow_up {
+        row["covered_follow_up"] = json!(true);
+    }
     if !h.experiment.is_empty() {
         row["experiment"] = json!(h.experiment);
     }
@@ -681,18 +693,23 @@ impl Desktop {
             cx.notify();
         }
         if !self.reading_hints() && !self.paused && self.recording {
-            let mut expired = false;
+            let mut expired = Vec::new();
             for h in &mut self.hints {
                 if !h.hidden && !h.pinned {
                     h.remaining = h.remaining.saturating_sub(dt);
                     h.hidden = h.remaining.is_zero();
-                    if h.hidden && h.record.is_some() {
+                    if h.hidden
+                        && let Some(history) = h.record
+                    {
                         opportunities::change(&mut self.topics, h, Stage::Unaddressed);
-                        expired = true;
+                        expired.push((history, h.lifetime.as_secs(), h.covered_follow_up));
                     }
                 }
             }
-            if expired {
+            if !expired.is_empty() {
+                for (history, ttl, covered) in expired {
+                    self.log_fields(json!({"kind":"hint_expired","history":history,"ttl_s":ttl,"covered_follow_up":covered}));
+                }
                 if let Err(e) = self.save_topics(cx) {
                     self.message = e;
                 }
@@ -1452,7 +1469,7 @@ impl Desktop {
             "voice_request":voice_request,
             "qa_refresh":explore,"requested":explicitly_requested,"while_listening":listening,
             "review_follow_ups":reviewing,"local_speaking":local_speaking,"local_turn":local_turn,
-            "opportunities": opportunities::pending(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
+            "opportunities": opportunities::drafts(&self.topics).take(12).map(|(i,r)|json!({"history":i,"state":r["state"],"topic":r["id"],"kind":r["kind"],"intent":r["intent"],"text":r["text"],"question_intent":r["question_intent"],"source_turn":r["source"]["turn_id"]})).collect::<Vec<_>>(),
             "current":current,"reword":reword,"pinned":self.topics.memory["pins"],
             "dismissed":self.topics.memory["dismissed"],
             "resolved":self.topics.memory["resolved_hints"],
@@ -1804,7 +1821,6 @@ impl Desktop {
         if run.requested {
             self.session.hint_notice = match outcome {
                 "silent" => Some(match run.timing.hint_skip {
-                    Some("missing") => "The model omitted the hint list.",
                     Some("insufficient_context") => "Too little context for a hint.",
                     Some("already_showing") => "The relevant hint is already visible.",
                     _ => "No suggestion from the model this time.",
@@ -1860,7 +1876,7 @@ impl Desktop {
                 && (sent.goal != self.get("goal", cx) || !sent.compatible(&self.turns));
         if stale {
             if mode == "memory" {
-                self.session.socket.invalidate();
+                self.session.socket.invalidate("stale");
                 self.session.goal_requested = false;
                 self.finish_recheck(&sent, true);
             }
@@ -1895,7 +1911,7 @@ impl Desktop {
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
-                    && self.retry_analysis(run.as_ref(), cx)
+                    && self.retry_analysis("transient_error", run.as_ref(), cx)
                 {
                     return;
                 }
@@ -1990,7 +2006,7 @@ impl Desktop {
             return false;
         }
         self.session.recheck_request = None;
-        self.session.socket.invalidate();
+        self.session.socket.invalidate("recheck");
         if self
             .session
             .recheck
@@ -2014,8 +2030,13 @@ impl Desktop {
         self.session.recheck_retried = false;
         false
     }
-    fn retry_analysis(&mut self, run: Option<&hints::HintRun>, cx: &App) -> bool {
-        self.session.socket.invalidate();
+    fn retry_analysis(
+        &mut self,
+        reason: &'static str,
+        run: Option<&hints::HintRun>,
+        cx: &App,
+    ) -> bool {
+        self.session.socket.invalidate(reason);
         self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
         self.session.retry_analysis_at = None;
         if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
@@ -2062,7 +2083,7 @@ impl Desktop {
             && !self.hints.iter().any(|h| !h.hidden)
             && self.session.held_hints.is_empty()
             && self.has_meeting_speech()
-            && opportunities::pending(&self.topics)
+            && opportunities::drafts(&self.topics)
                 .take(12)
                 .any(|(_, row)| opportunities::follow_up(row))
     }
@@ -2105,6 +2126,7 @@ impl Desktop {
         let mode = sent.mode;
         let mut topics = self.topics.clone();
         let BoardUpdate {
+            delta_fields,
             addressed,
             corrections,
             hints,
@@ -2135,7 +2157,7 @@ impl Desktop {
                     if !self.finish_recheck(&sent, true) {
                         self.message = e;
                     }
-                } else if !self.retry_analysis(run.as_ref(), cx) {
+                } else if !self.retry_analysis("invalid_reply", run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
                 }
@@ -2187,7 +2209,7 @@ impl Desktop {
         }
         let mut changed_drafts = Vec::new();
         let mut pending = false;
-        for (i, row) in opportunities::pending(&topics).take(12) {
+        for (i, row) in opportunities::drafts(&topics).take(12) {
             if opportunities::follow_up(row) {
                 pending = true;
                 if opportunities::history(&self.topics).get(i) != Some(row) {
@@ -2256,6 +2278,7 @@ impl Desktop {
         }
         self.log_fields(
             json!({"kind":"analysis_finished","mode":"memory","request_id":sent.tag.request_id,
+            "delta_fields":delta_fields,"reply_bytes":text.len(),"addressed":addressed.len(),
             "phase":self.topics.memory["phase"],"topics":self.topics.topics.len()}),
         );
         if let Err(e) = self.apply_corrections(corrections, cx) {
@@ -3652,6 +3675,52 @@ mod tests {
         }));
     }
     #[test]
+    fn sparse_board_replies_preserve_omitted_fields_and_reject_invalid_shapes() {
+        let mut topics = store::MeetingTopics::default();
+        let mut apply = |raw: &str| {
+            merge_memory(
+                &mut topics,
+                "",
+                &[],
+                raw,
+                0..0,
+                super::MemoryContext {
+                    live: None,
+                    active: &[],
+                    before: &[],
+                    notes: None,
+                },
+            )
+        };
+        apply(r#"{"phase":"waiting","role":"reviewer","purpose":"decide","focus":"cost"}"#)
+            .unwrap();
+        let silent = apply("{}").unwrap();
+        assert!(silent.hints.is_empty() && silent.hint_skip.is_none());
+        let cue = apply(
+            r#"{"hint_skip":null,"hints":[{"kind":"ask","text":"What changed?","intent":"diff"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cue.hints.len(), 1);
+        apply(r#"Here is the update: {"focus":"latency"} Done."#).unwrap();
+        apply(r#"{"focus":null,"phase":null,"role":null,"purpose":null,"suggested_goal":null}"#)
+            .unwrap();
+        for bad in [
+            "[{}]",
+            "null",
+            r#"{"phase":"bad"}"#,
+            r#"{"hints":null}"#,
+            r#"{"changes":false}"#,
+            r#"{"error":"retry"}"#,
+        ] {
+            assert!(apply(bad).is_err(), "{bad}");
+        }
+        assert_eq!(topics.memory["role"], "reviewer");
+        assert_eq!(topics.memory["purpose"], "decide");
+        assert_eq!(topics.memory["phase"], "waiting");
+        assert_eq!(topics.memory["focus"], "latency");
+    }
+
+    #[test]
     fn fenced_analysis_retains_hint_candidates() {
         let reply = "```json\n{\"hints\":[{\"text\":\"Ask when\"}]}\n```";
         assert_eq!(
@@ -4193,7 +4262,7 @@ mod tests {
             )
             .is_err()
         );
-        let raw=json!({"phase":"discussion","changes":[{"title":"Ignored","turn":1,"quote":"Never said"},
+        let raw=json!({"changes":[{"title":"Ignored","turn":1,"quote":"Never said"},
             {"title":"Date","intent":"Agree on date","turn":1,"asked":0,"quote":"W piątek","known":"W piątek","state":"answered","gaps":[]}]}).to_string();
         merge_memory(
             &mut topics,

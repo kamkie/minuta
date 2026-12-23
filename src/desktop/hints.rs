@@ -50,12 +50,21 @@ fn same(x: &Hint, y: &Hint) -> bool {
             && !x.intent.is_empty()
             && hint_key(&x.intent) == hint_key(&y.intent)
 }
+pub(super) fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
+    matches!(t.status, super::store::TopicStatus::Covered)
+        && t.fields.get("manual") != Some(&Value::Bool(true))
+        && !t
+            .questions
+            .iter()
+            .any(|q| q.intent == intent && !q.pending())
+}
+
 pub(super) fn subject_open(state: &MeetingTopics, h: &Hint) -> bool {
     h.topic.is_empty()
-        || state
-            .topics
-            .iter()
-            .any(|t| t.fields.get("id").is_some_and(|id| *id == h.topic) && conversation::open(t))
+        || state.topics.iter().any(|t| {
+            t.fields.get("id").is_some_and(|id| *id == h.topic)
+                && (conversation::open(t) || h.covered_follow_up && covered_gap(t, &h.intent))
+        })
 }
 #[cfg(test)]
 pub(super) fn records(raw: &str) -> Vec<Value> {
@@ -325,10 +334,25 @@ impl HintRun {
                     decision.reason = "update_missing";
                     continue;
                 };
-                if now.pinned || now.hidden || now.text != old.text {
+                // A timer can run out while the model is revising a visible card.
+                // Keep the new evidence and the existing history chain in that case.
+                decision.expired_during_update = now.hidden
+                    && now.remaining.is_zero()
+                    && now
+                        .record
+                        .and_then(|i| history.get(i))
+                        .and_then(super::opportunities::stage)
+                        == Some(super::opportunities::Stage::Unaddressed);
+                let fresh_revision = decision.expired_during_update
+                    && wording(&h.text) != wording(&now.text)
+                    && (self.reword
+                        || item["development"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()));
+                if now.pinned || now.hidden && !fresh_revision || now.text != old.text {
                     decision.reason = if now.pinned {
                         "update_pinned"
-                    } else if now.hidden {
+                    } else if now.hidden && !fresh_revision {
                         "update_hidden"
                     } else {
                         "update_changed"
@@ -375,6 +399,24 @@ impl HintRun {
                 decision.reason = "quiet_phase";
                 continue;
             }
+            // Only a new or revised cue can outlive the transition to Covered.
+            let topic = state
+                .topics
+                .iter()
+                .find(|t| t.fields.get("id").is_some_and(|id| *id == h.topic));
+            decision.topic_state = Some(match topic {
+                None if h.topic.is_empty() => "subject",
+                None => "missing",
+                Some(t) if conversation::open(t) => "open",
+                Some(t) if matches!(t.status, super::store::TopicStatus::Deferred) => "deferred",
+                Some(t) if t.fields.get("manual") == Some(&Value::Bool(true)) => "manual_covered",
+                Some(t) if covered_gap(t, &h.intent) => "covered",
+                Some(_) => "answered",
+            });
+            h.covered_follow_up = topic.is_some_and(|t| covered_gap(t, &h.intent))
+                && target.is_none_or(|(_, old)| {
+                    old.covered_follow_up || wording(&old.text) != wording(&h.text)
+                });
             if !subject_open(state, &h) {
                 decision.reason = "topic_unavailable";
                 continue;
@@ -416,12 +458,26 @@ impl HintRun {
                 continue;
             }
             if let Some(offset) = recent.iter().rev().position(|p| {
-                !super::opportunities::waiting(p)
-                    && p["text"].as_str().is_some_and(|s| {
-                        wording(s) == key && !self.prior.iter().any(|(_, v)| v.text == s)
-                    })
+                let expired = super::opportunities::stage(p)
+                    == Some(super::opportunities::Stage::Unaddressed);
+                p["text"].as_str().is_some_and(|s| {
+                    wording(s) == key
+                        && if expired {
+                            !self.requested && !self.reword
+                        } else {
+                            !super::opportunities::waiting(p)
+                                && !self.prior.iter().any(|(_, v)| v.text == s)
+                        }
+                })
             }) {
-                decision.reason = "recent_wording";
+                decision.reason =
+                    if super::opportunities::stage(&history[history.len() - 1 - offset])
+                        == Some(super::opportunities::Stage::Unaddressed)
+                    {
+                        "expired_wording"
+                    } else {
+                        "recent_wording"
+                    };
                 decision.history = Some(history.len() - 1 - offset);
                 continue;
             }
@@ -589,6 +645,7 @@ impl HintRun {
             {
                 p.hidden = false;
                 p.topic = h.topic;
+                p.covered_follow_up = h.covered_follow_up;
                 p.qa = h.qa;
                 remember(state, p, self.preview_at.unwrap_or(ms));
                 decision.history = p.record;
@@ -894,6 +951,134 @@ invalid
         assert_eq!(state.memory["history"][1]["at"], 43);
         assert_eq!(run.timing.decisions[0].history, Some(1));
         assert_eq!(state.memory["history"][1]["previous"], 0);
+    }
+
+    #[test]
+    fn expiry_during_revision_keeps_only_a_new_step_with_evidence() {
+        let mut state = MeetingTopics::default();
+        let mut old =
+            hint_from(&json!({"kind":"ask","text":"Why integration tests?","intent":"tradeoff"}))
+                .unwrap();
+        remember(&mut state, &mut old, 0);
+        let mut live = vec![old.clone()];
+        let mut run = HintRun {
+            prior: vec![(old.hint_id, old)],
+            invited: true,
+            ..Default::default()
+        };
+        live[0].hidden = true;
+        let revision = r#"{"kind":"ask","text":"Which test survived a change?","intent":"tradeoff","update":0,"development":"Unit tests needed rewrites."}"#;
+        use crate::desktop::{Stage, opportunities};
+        opportunities::change(&mut state, &live[0], Stage::Unaddressed);
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_hidden");
+        assert!(!run.timing.decisions[0].expired_during_update);
+        live[0].remaining = std::time::Duration::ZERO;
+        live[0].pinned = true;
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_pinned");
+        live[0].pinned = false;
+        live[0].text = "Another revision".into();
+        assert_eq!(run.publish(revision, &mut state, &mut live, 1), "filtered");
+        assert_eq!(run.timing.decisions[0].reason, "update_changed");
+        live[0].text.clone_from(&run.prior[0].1.text);
+        for stage in [Stage::Dismissed, Stage::Addressed, Stage::Revised] {
+            opportunities::change(&mut state, &live[0], stage);
+            assert_eq!(run.publish(revision, &mut state, &mut live, 2), "filtered");
+        }
+        opportunities::change(&mut state, &live[0], Stage::Unaddressed);
+        for stale in [
+            r#"{"kind":"ask","text":"Why integration tests!","update":0,"development":"More evidence"}"#,
+            r#"{"kind":"ask","text":"Why these tests?","update":0}"#,
+        ] {
+            assert_eq!(run.publish(stale, &mut state, &mut live, 3), "filtered");
+            assert_eq!(run.timing.decisions[0].reason, "update_hidden");
+            assert!(run.timing.decisions[0].expired_during_update);
+        }
+        run.reword = true;
+        let reword = [json!({"kind":"ask","text":"Why these tests?","update":0})];
+        assert_eq!(run.ranked(&reword, &state, &live, false).len(), 1);
+        run.reword = false;
+        assert_eq!(run.publish(revision, &mut state, &mut live, 4), "shown");
+        assert!(run.timing.decisions[0].expired_during_update);
+        assert_eq!(live[0].text, "Which test survived a change?");
+        assert!(!live[0].hidden && !live[0].remaining.is_zero());
+        assert_eq!(state.memory["history"][1]["previous"], 0);
+        assert_eq!(state.memory["history"][0]["state"], "revised");
+    }
+
+    #[test]
+    fn expiry_keeps_late_answers_but_does_not_offer_the_same_card_again() {
+        let mut state = MeetingTopics {
+            memory: json!({"history":[{"id":"","text":"What changed?","state":"unaddressed","at":10}]}),
+            ..Default::default()
+        };
+        let mut run = HintRun::default();
+        let item = [json!({"kind":"suggest","intent":"details","text":"What changed?"})];
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 1);
+        assert_eq!(crate::desktop::opportunities::drafts(&state).count(), 0);
+        for partial in [true, false] {
+            assert!(run.ranked(&item, &state, &[], partial).is_empty());
+        }
+        assert_eq!(run.timing.decisions[0].reason, "expired_wording");
+        let fresh = [
+            json!({"kind":"suggest","intent":"details","text":"Compare the old delay to the new one."}),
+        ];
+        assert_eq!(run.ranked(&fresh, &state, &[], false).len(), 1);
+        run.requested = true;
+        assert_eq!(run.ranked(&item, &state, &[], false).len(), 1);
+        run.requested = false;
+        state.memory["history"][0]["state"] = json!("pending");
+        assert_eq!(run.ranked(&item, &state, &[], false).len(), 1);
+    }
+
+    #[test]
+    fn fresh_gap_on_a_covered_topic_keeps_its_link_and_respects_manual_closure() {
+        let mut state = MeetingTopics::default();
+        let mut run = HintRun::default();
+        let item = [
+            json!({"kind":"ask","topic":"item-9","text":"How would you catch regressions before merging?","intent":"premerge"}),
+        ];
+        state.topics.push(
+            serde_json::from_value(
+                json!({"title":"Testing","id":"item-9","status":"covered","manual":false}),
+            )
+            .unwrap(),
+        );
+        for partial in [true, false] {
+            assert_eq!(run.ranked(&item, &state, &[], partial)[0].2.topic, "item-9");
+        }
+        assert!(!conversation::open(&state.topics[0]));
+        let earlier = hint_from(&item[0]).unwrap();
+        assert!(!subject_open(&state, &earlier));
+        let mut edit = item.clone();
+        edit[0]["text"] = json!(earlier.text.to_uppercase());
+        edit[0]["update"] = json!(0);
+        run.prior.push((earlier.hint_id, earlier.clone()));
+        assert!(run.ranked(&edit, &state, &[earlier], false).is_empty());
+        assert_eq!(run.timing.decisions[0].reason, "topic_unavailable");
+        run.prior.clear();
+        let mut live = vec![];
+        run.preview_items(&item, &state, &mut live, 10);
+        run.publish_items(&item, &mut state, &mut live, 11);
+        assert!(subject_open(&state, &live[0]));
+        assert_eq!(state.memory["history"][0]["covered_follow_up"], true);
+        crate::desktop::opportunities::change(
+            &mut state,
+            &live[0],
+            crate::desktop::Stage::Unaddressed,
+        );
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 1);
+        assert_eq!(crate::desktop::opportunities::drafts(&state).count(), 0);
+        state.topics[0].fields.insert("manual".into(), json!(true));
+        assert_eq!(crate::desktop::opportunities::pending(&state).count(), 0);
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
+        assert_eq!(run.timing.decisions[0].topic_state, Some("manual_covered"));
+        state.topics[0].fields.insert("manual".into(), json!(false));
+        state.topics[0].status = crate::store::TopicStatus::Deferred;
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
+        state.topics.clear();
+        assert!(run.ranked(&item, &state, &[], false).is_empty());
     }
 
     #[test]

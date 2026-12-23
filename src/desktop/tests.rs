@@ -439,6 +439,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
             let ttl = std::time::Duration::from_secs(120);
             v.hints.push(super::assistant::Hint {
                 hint_id: usize::MAX,
+                covered_follow_up: false,
                 record: None,
                 qa: None,
                 subject: String::new(),

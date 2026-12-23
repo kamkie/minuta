@@ -266,7 +266,7 @@ impl Desktop {
             return Err(error);
         }
         self.session.revision += 1;
-        self.session.socket.invalidate();
+        self.session.socket.invalidate("reinterpret");
         self.discard_held_hints();
         self.session.inspect_pending = true;
         self.close_turn_menu();

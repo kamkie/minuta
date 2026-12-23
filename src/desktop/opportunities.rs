@@ -181,6 +181,11 @@ pub(super) fn linked_question<'a>(
         .find(|q| q.intent == intent)
 }
 
+// Expired cues stay addressable for late answers and manual promotion.
+pub(super) fn drafts(state: &store::MeetingTopics) -> impl Iterator<Item = (usize, &Value)> {
+    pending(state).filter(|(_, row)| stage(row) == Some(Stage::Pending))
+}
+
 pub(super) fn follow_up(row: &Value) -> bool {
     stage(row) == Some(Stage::Pending)
         && matches!(row["kind"].as_str(), Some("ask" | "clarify" | "challenge"))
@@ -192,10 +197,12 @@ pub(super) fn pending(state: &store::MeetingTopics) -> impl Iterator<Item = (usi
         waiting(r)
             && linked_question(state, r).is_none_or(store::SpokenQuestion::pending)
             && (r["id"] == ""
-                || state
-                    .topics
-                    .iter()
-                    .any(|t| conversation::open(t) && t.fields.get("id") == Some(&r["id"])))
+                || state.topics.iter().any(|t| {
+                    t.fields.get("id") == Some(&r["id"])
+                        && (conversation::open(t)
+                            || r["covered_follow_up"] == true
+                                && hints::covered_gap(t, r["intent"].as_str().unwrap_or_default()))
+                }))
     })
 }
 

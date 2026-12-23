@@ -102,7 +102,6 @@ pub(super) fn t(key: &str) -> &str {
             "Wypowiedź nadal trwa. Wybierz „Podpowiedz”, aby użyć bieżących napisów."
         }
         "Too little context for a hint." => "Za mało kontekstu na podpowiedź.",
-        "The model omitted the hint list." => "Model pominął listę podpowiedzi.",
         "The relevant hint is already visible." => "Odpowiednia podpowiedź jest już widoczna.",
         "No suggestion from the model this time." => {
             "Tym razem model nie zaproponował podpowiedzi."
