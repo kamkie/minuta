@@ -578,6 +578,9 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
                 "model": model, "store": false,
                 "instructions": instructions, "input": input,
             });
+            if mode == "memory" && extra.live.is_some() && !effort::levels(model).is_empty() {
+                payload["include"] = json!(["reasoning.encrypted_content"]);
+            }
             if matches!(mode, "hint" | "ask")
                 || mode == "memory" && extra.guidance["live_hints"] == true
             {
@@ -1113,13 +1116,14 @@ pub async fn ask(
         _ => "OpenAI",
     };
     let token = if service == "openai" {
-        crate::chatgpt::access(account.root, account.profile, false).await?
+        crate::chatgpt::credentials(account.root, account.profile, false).await?
     } else {
         None
     };
     let plan = token.is_some();
+    let login = token.as_ref().map(|(_, login)| *login);
     let key = match token {
-        Some(token) => token,
+        Some((token, _)) => token,
         None => crate::live::provider_key(service, account.profile)?,
     };
     let key = key.trim();
@@ -1135,7 +1139,7 @@ pub async fn ask(
     if let Some((session, dir, turns)) = &extra.live
         && let Some(lane) = socket::lane(model, mode)
     {
-        let auth = socket::Auth { key, plan };
+        let auth = socket::Auth { key, plan, login };
         if let Some(result) = session
             .send(auth, dir, lane, &body, turns, &on_delta)
             .await?
@@ -1150,11 +1154,18 @@ pub async fn ask(
             });
         }
     }
-    let expanded = plan
-        && extra
-            .live
-            .as_ref()
-            .is_some_and(|(session, dir, _)| session.plan_request(mode, key, dir, &mut body));
+    let http_turn = |body: &mut Value| {
+        let (session, dir, turns) = extra.live.as_ref()?;
+        session.http_request(
+            socket::Auth { key, plan, login },
+            dir,
+            socket::lane(model, mode)?,
+            body,
+            turns,
+        )
+    };
+    let mut turn = http_turn(&mut body);
+    let expanded = turn.as_ref().is_some_and(socket::HttpTurn::expanded);
     // Standalone requests and socket fallbacks carry a self-contained board.
     if service == "openai" && mode == "memory" && body["input"].is_string() {
         let data = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
@@ -1260,20 +1271,27 @@ pub async fn ask(
             let code = serde_json::from_str::<Value>(&error).unwrap_or_default();
             check_plan(account, key, &code).await?;
         }
-        if input_too_long(status, &error) {
-            // A size rejection happens before any output was streamed. Retry
+        let too_long = input_too_long(status, &error);
+        if too_long || status == 400 && fresh.is_some() {
+            // Input rejection happens before any output was streamed. Retry
             // once with the current local snapshot, on the same plan.
             if let Some(request) = fresh.take()
-                && let Some((session, dir, _)) = &extra.live
+                && let Some((session, _, _)) = &extra.live
             {
-                if mode == "memory" {
-                    session.invalidate("context_length_exceeded");
-                }
                 body = request_body(model, mode, prompt, previous, transcript, question, extra)?;
-                if mode == "memory" {
-                    session.plan_request(mode, key, dir, &mut body);
+                turn = if mode == "memory" {
+                    session.invalidate(if too_long {
+                        "context_length_exceeded"
+                    } else {
+                        "replay_rejected"
+                    });
+                    http_turn(&mut body)
+                } else {
+                    None
+                };
+                if plan {
+                    plan_body(&mut body);
                 }
-                plan_body(&mut body);
                 response = send(request, &body).await?;
                 continue;
             }
@@ -1301,11 +1319,8 @@ pub async fn ask(
         check_plan(account, key, &result).await?;
     }
     let charge = crate::pricing::price(model, &result);
-    if plan
-        && mode == "memory"
-        && let Some((session, _, _)) = &extra.live
-    {
-        session.plan_usage(charge.input);
+    if let Some(turn) = turn {
+        turn.complete(&body, &result);
     }
     Ok(Reply {
         plan,
@@ -1351,6 +1366,20 @@ mod tests {
     }
 
     #[test]
+    fn live_board_requests_encrypted_items_only_for_known_reasoning_models() {
+        let extra = Extra {
+            live: Some((Session::default(), "meeting".into(), vec![])),
+            ..Default::default()
+        };
+        let board = |model| request_body(model, "memory", "", "", "", "", &extra).unwrap();
+        assert!(board("gpt-4.1").get("include").is_none());
+        assert_eq!(
+            board("gpt-6.1-terra")["include"],
+            json!(["reasoning.encrypted_content"])
+        );
+    }
+
+    #[test]
     fn plan_board_appends_to_the_same_prefix_across_a_sliding_window() {
         let session = Session::default();
         let mut extra = Extra {
@@ -1371,7 +1400,7 @@ mod tests {
             assert!(input.starts_with(&previous));
             assert_eq!(input[0]["role"], "developer");
             assert!(input[1..].iter().all(|m| m["role"] == "user"));
-            assert!(body.get("instructions").is_none());
+            assert_eq!(body["instructions"], super::MEETING_INSTRUCTIONS);
             assert_eq!(body["stream"], true);
             assert_eq!(body["store"], false);
             if !previous.is_empty() {

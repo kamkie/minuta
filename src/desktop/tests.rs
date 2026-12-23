@@ -3083,6 +3083,12 @@ fn live_cadence_and_model_switch(cx: &mut TestAppContext) {
             v.recording = true;
             v.begin_session();
             assert_eq!(Preferences::default().cadence, "fast");
+            assert_eq!(v.prefs.compact_at, 272_000);
+            v.click(A::CompactAt("64000".into()), w, cx);
+            assert_eq!(
+                Preferences::load(&v.backend.root).unwrap().compact_at,
+                64_000
+            );
             assert_eq!(v.get("delay", cx), "minimal");
             v.prefs.cadence = "balanced".into();
             v.session.hint_due = Some(v.ms() + 900);

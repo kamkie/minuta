@@ -169,6 +169,7 @@ pub(super) enum UiAction {
     ChooseFirst,
     Delay(String),
     Cadence(String),
+    CompactAt(String),
     HintTime(String),
     Effort(&'static str, String),
     NoteTime(String),

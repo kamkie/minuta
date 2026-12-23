@@ -651,6 +651,14 @@ impl Desktop {
                     return Err(t("Whisper is for transcription only.").into());
                 }
             }
+            A::CompactAt(arg) => {
+                if let Ok(limit) = arg.parse::<u64>()
+                    && (1..=crate::pricing::LONG_CONTEXT_INPUT).contains(&limit)
+                {
+                    self.prefs.compact_at = limit;
+                    self.persist(cx)?;
+                }
+            }
             A::Cadence(arg) => {
                 if arg == self.prefs.cadence {
                     return Ok(());

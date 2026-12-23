@@ -349,6 +349,11 @@ pub(super) fn t(key: &str) -> &str {
         "Live latency is unavailable for this transcription model." => {
             "Ten model nie obsługuje zmiany opóźnienia w trakcie nagrania."
         }
+        "tokens" => "tokenów",
+        "Compact OpenAI context at" => "Skróć kontekst OpenAI po",
+        "After this many input tokens, the next update starts from the meeting board and recent speech." => {
+            "Po osiągnięciu progu kolejna aktualizacja użyje stanu spotkania i ostatnich wypowiedzi."
+        }
         "Topics & Hints cadence" => "Częstotliwość tematów i podpowiedzi",
         "Fast" => "Szybko",
         "Balanced" => "Standardowo",

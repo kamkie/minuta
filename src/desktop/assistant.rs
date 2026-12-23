@@ -1153,7 +1153,10 @@ impl Desktop {
             .min(end);
             let recent = turns(&sent.snapshot, &sent.rows[..end], start);
             extra.live = Some((
-                self.session.socket.clone(),
+                self.session
+                    .socket
+                    .clone()
+                    .with_limit(self.prefs.compact_at),
                 self.backend.root.join(&id),
                 recent,
             ));
@@ -2036,7 +2039,11 @@ impl Desktop {
         run: Option<&hints::HintRun>,
         cx: &App,
     ) -> bool {
-        self.session.socket.invalidate(reason);
+        if reason == "transient_error" {
+            self.session.socket.detach();
+        } else {
+            self.session.socket.invalidate(reason);
+        }
         self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
         self.session.retry_analysis_at = None;
         if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
@@ -3979,9 +3986,17 @@ mod tests {
                     cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
                     more: false,
                 };
+                let dir=tempfile::tempdir().unwrap();
+                let board=|first|json!({"model":"gpt-6.1-terra","instructions":"board",
+                    "input":json!({"first_new":first,"transcript":[{"turn_id":first,"index":first,"text":"evidence"}]}).to_string()});
+                let mut seed=board(0);
+                v.session.socket.plan_request("memory","token",dir.path(),&mut seed);
                 for delay in [5, 10] {
                     let before = std::time::Instant::now();
                     v.complete(sent(v), Err(Failure::Transient("offline".into())), w, cx);
+                    let mut next=board(delay/5);
+                    assert!(v.session.socket.plan_request("memory","token",dir.path(),&mut next));
+                    assert!(next["input"].as_array().unwrap().starts_with(seed["input"].as_array().unwrap()));
                     assert!(v.session.failed.is_empty());
                     assert!(
                         v.session.retry_analysis_at.unwrap()

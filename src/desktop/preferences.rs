@@ -362,7 +362,12 @@ impl Desktop {
                 ],
                 cx,
             ))
-            .child(self.small(t("Fast analyzes completed turns immediately.")));
+            .child(self.small(t("Fast analyzes completed turns immediately.")))
+            .child(t("Compact OpenAI context at"))
+            .child(self.menu(A::CompactAt, &self.prefs.compact_at.to_string(),
+                ["32000","64000","96000","128000","192000","272000"].into_iter()
+                    .map(|n|(n,format!("{}k {}",&n[..n.len()-3],t("tokens")))).collect(),cx))
+            .child(self.small(t("After this many input tokens, the next update starts from the meeting board and recent speech.")));
         if speech != "whisper" {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];

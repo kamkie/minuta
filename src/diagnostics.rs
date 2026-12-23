@@ -177,10 +177,16 @@ fn enqueue(
     Ok(rx)
 }
 
-pub fn checkpoint(dir: &Path, lane: &str, reason: &'static str, prior: Option<u64>) {
+pub fn checkpoint(
+    dir: &Path,
+    lane: &str,
+    reason: &'static str,
+    prior: Option<u64>,
+    threshold: u64,
+) {
     let _ = queue(
         dir,
-        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane,"previous_input_tokens":prior,"threshold":crate::pricing::LONG_CONTEXT_INPUT}),
+        json!({"kind":"responses_ws","event":"checkpoint","reason":reason,"stream_id":lane,"previous_input_tokens":prior,"threshold":threshold}),
     );
 }
 pub fn responses(dir: &Path, event: &'static str, lane: Option<&'static str>) {
