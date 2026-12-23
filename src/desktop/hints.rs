@@ -481,10 +481,13 @@ impl HintRun {
                 decision.reason = "echo";
                 continue;
             }
-            if memory["dismissed"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
-            }) {
+            // Honor a fresh request without undoing dismissal for automatic cues.
+            if !requested_card
+                && memory["dismissed"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v.as_str().is_some_and(|s| wording(s) == key))
+                })
+            {
                 decision.reason = "dismissed";
                 continue;
             }
@@ -762,6 +765,12 @@ mod tests {
         card["request_turn_id"] = Value::Null;
         card["qa"] = json!(1);
         card["kind"] = json!("suggest");
+        state.memory["dismissed"] = json!(["ready to ship"]);
+        assert_eq!(
+            later.publish_items(&items(&card), &mut state, &mut live, 4),
+            "filtered"
+        );
+        assert_eq!(later.timing.decisions[0].reason, "dismissed");
         assert_eq!(
             qa.publish_items(&items(&card), &mut state, &mut live, 4),
             "shown"
