@@ -682,7 +682,8 @@ impl HintRun {
         self.preview.retain(|i| *i != h.hint_id);
         if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
             self.qa_handled |= self.explore && h.qa.is_some();
-            self.voice_handled |= self.voice_request.is_some();
+            self.voice_handled |=
+                self.voice_request.is_some() && turns.is_empty() && h.qa.is_none();
             for id in turns {
                 state.memory["handled_requests"][id.to_string()] = json!(true);
             }
@@ -834,6 +835,28 @@ mod tests {
             "filtered"
         );
         assert!(live.iter().all(|h| h.hidden));
+    }
+
+    #[test]
+    fn pinned_dictation_leaves_a_separate_voice_request_pending_for_retry() {
+        let mut state = MeetingTopics::default();
+        let mut live = vec![];
+        let mut run = HintRun {
+            local_turns: vec![12],
+            voice_request: Some("Pricing".into()),
+            ..Default::default()
+        };
+        let items = [
+            json!({"kind":"suggest","requested":true,"request_turn_id":12,"text":"Ready to ship"}),
+            json!({"kind":"suggest","requested":true,"text":"Ask about pricing"}),
+        ];
+        run.preview_items(&items, &state, &mut live, 1);
+        live[0].pinned = true;
+        run.accept_preview(&live[0], &mut state);
+        run.discard(&mut live);
+        assert!(!run.voice_handled);
+        assert!(live[1].hidden);
+        assert_eq!(state.memory["handled_requests"]["12"], true);
     }
 
     #[test]
