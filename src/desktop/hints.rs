@@ -51,6 +51,20 @@ fn same(x: &Hint, y: &Hint) -> bool {
             && !x.intent.is_empty()
             && hint_key(&x.intent) == hint_key(&y.intent)
 }
+fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
+    if !x.topic.is_empty() && !y.topic.is_empty() {
+        return x.topic == y.topic;
+    }
+    let subject = |h: &Hint| {
+        state
+            .topics
+            .iter()
+            .find(|t| !h.topic.is_empty() && t.fields.get("id").is_some_and(|id| *id == h.topic))
+            .map_or_else(|| hint_key(&h.subject), |t| hint_key(&t.title))
+    };
+    let key = subject(x);
+    !key.is_empty() && key == subject(y)
+}
 pub(super) fn covered_gap(t: &super::store::Topic, intent: &str) -> bool {
     matches!(t.status, super::store::TopicStatus::Covered)
         && t.fields.get("manual") != Some(&Value::Bool(true))
@@ -578,14 +592,12 @@ impl HintRun {
         for (_, _, h) in self.ranked(items, state, live, true) {
             // The streamed hints precede addressed. Publish a follow-up together
             // with retirement of the previous card on this topic.
-            if !h.topic.is_empty()
-                && live.iter().any(|old| {
-                    !old.hidden
-                        && !old.pinned
-                        && old.topic == h.topic
-                        && self.prior.iter().any(|(id, _)| *id == old.hint_id)
-                })
-            {
+            if live.iter().any(|old| {
+                !old.hidden
+                    && !old.pinned
+                    && same_topic(state, old, &h)
+                    && self.prior.iter().any(|(id, _)| *id == old.hint_id)
+            }) {
                 continue;
             }
             if live
@@ -757,6 +769,28 @@ mod tests {
         let card = live.iter().find(|h| !h.hidden).unwrap();
         assert_eq!(card.qa, Some(1));
         assert!(card.topic.is_empty());
+    }
+
+    #[test]
+    fn subject_matches_a_followup_before_and_after_topic_creation() {
+        let state: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"delivery","title":"Delivery","status":"open"}
+        ]}))
+        .unwrap();
+        let mut old =
+            hint_from(&json!({"kind":"suggest","subject":"delivery","text":"Check delivery."}))
+                .unwrap();
+        let mut next =
+            hint_from(&json!({"kind":"suggest","subject":"Delivery!","text":"Check routing."}))
+                .unwrap();
+        assert!(same_topic(&state, &old, &next));
+        next.subject.clear();
+        next.topic = "delivery".into();
+        assert!(same_topic(&state, &old, &next));
+        old.subject.clear();
+        assert!(!same_topic(&state, &old, &next));
+        next.topic.clear();
+        assert!(!same_topic(&state, &old, &next));
     }
 
     #[test]
