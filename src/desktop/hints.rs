@@ -414,7 +414,9 @@ impl HintRun {
                 Some(_) => "answered",
             });
             h.covered_follow_up = topic.is_some_and(|t| covered_gap(t, &h.intent))
-                && target.is_none_or(|(_, old)| old.covered_follow_up || old.text != h.text);
+                && target.is_none_or(|(_, old)| {
+                    old.covered_follow_up || wording(&old.text) != wording(&h.text)
+                });
             if !subject_open(state, &h) {
                 decision.reason = "topic_unavailable";
                 continue;
@@ -1049,6 +1051,13 @@ invalid
         assert!(!conversation::open(&state.topics[0]));
         let earlier = hint_from(&item[0]).unwrap();
         assert!(!subject_open(&state, &earlier));
+        let mut edit = item.clone();
+        edit[0]["text"] = json!(earlier.text.to_uppercase());
+        edit[0]["update"] = json!(0);
+        run.prior.push((earlier.hint_id, earlier.clone()));
+        assert!(run.ranked(&edit, &state, &[earlier], false).is_empty());
+        assert_eq!(run.timing.decisions[0].reason, "topic_unavailable");
+        run.prior.clear();
         let mut live = vec![];
         run.preview_items(&item, &state, &mut live, 10);
         run.publish_items(&item, &mut state, &mut live, 11);
