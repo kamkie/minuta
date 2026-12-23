@@ -1,6 +1,6 @@
 //! One reader and one connection per live meeting. Only the board advances
 //! the shared parent. A fork holds that parent until the server accepts it.
-use super::{Duration, Value, json};
+use super::{Duration, Value, events, json};
 use crate::diagnostics::responses;
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -66,6 +66,7 @@ struct Request {
     task: String,
     body: Value,
     snapshot: Value,
+    board: events::State,
     tx: mpsc::UnboundedSender<Event>,
     started: Instant,
     waiting: bool,
@@ -283,7 +284,7 @@ fn compact_hint(data: &mut Value, prev: &Value) {
     }
 }
 
-pub(super) fn compact(lane: &str, data: &mut Value, prev: &Value) {
+fn compact(lane: &str, data: &mut Value, prev: &Value) {
     let old = prev["transcript"].as_array().unwrap();
     // The local recovery snapshot may predate the most recent checkpoint.
     // A hint inherits only this chain. Keep changed and newly appended turns.
@@ -320,30 +321,8 @@ pub(super) fn compact(lane: &str, data: &mut Value, prev: &Value) {
             data["removed_topic_ids"] = json!(removed);
         }
     }
-    if lane == "board" {
-        super::board::topic_updates(data, prev);
-        for key in [
-            "context",
-            "highlights",
-            "spoken_notes",
-            "recent_hints",
-            "last_qa",
-        ] {
-            if data.get(key) == prev.get(key) {
-                data.as_object_mut().unwrap().remove(key);
-            }
-        }
-        if let Some(guidance) = data.get_mut("guidance").and_then(Value::as_object_mut) {
-            for key in ["pinned", "dismissed", "resolved", "opportunities"] {
-                if guidance.get(key) == prev["guidance"].get(key) {
-                    guidance.remove(key);
-                }
-            }
-        }
-    } else {
-        data.as_object_mut().unwrap().remove("context");
-        data.as_object_mut().unwrap().remove("highlights");
-    }
+    data.as_object_mut().unwrap().remove("context");
+    data.as_object_mut().unwrap().remove("highlights");
     for name in [
         "previous",
         "goal",
@@ -363,6 +342,7 @@ struct Parent {
     task: String,
     checkpoint: bool,
     snapshot: Value,
+    board: events::State,
 }
 impl Request {
     fn new(
@@ -408,6 +388,7 @@ impl Request {
             task,
             body,
             snapshot,
+            board: events::State::default(),
             tx,
             started: Instant::now(),
             waiting: false,
@@ -421,30 +402,39 @@ impl Request {
     fn frame(&mut self, parent: Option<&Parent>) -> Message {
         let parent = parent.filter(|p| {
             self.body["model"] == p.model
-                && self.snapshot.get("private_direction") == p.snapshot.get("private_direction")
+                && (self.lane == "board"
+                    || self.snapshot.get("private_direction")
+                        == p.snapshot.get("private_direction"))
         });
-        // A board continuation already has the complete task in its history.
-        // A seed, retry, or change in wording needs the full developer message.
+        self.continued = parent.is_some();
+        self.board_prefix = (self.lane == "board"
+            && self.snapshot["guidance"]["live_hints"] == true)
+            .then(String::new);
+        self.waiting = self.continued && self.lane != "board";
+        self.started = Instant::now();
+        self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
+        if self.lane == "board" {
+            let (board, mut input) =
+                events::batch(&self.snapshot, parent.map(|p| (&p.snapshot, &p.board)));
+            self.board = board;
+            if parent.is_none_or(|p| p.task != self.task) {
+                let mut task = self.task.clone();
+                if parent.is_none() && self.snapshot["guidance"]["live_hints"].is_null() {
+                    task = format!(
+                        "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{task}",
+                        super::HINT_PROTOCOL
+                    );
+                }
+                task.push_str(events::SCHEMA);
+                input.insert(
+                    0,
+                    json!({"role":"developer","content":[{"type":"input_text","text":task}]}),
+                );
+            }
+            self.body["input"] = Value::Array(input);
+            return Message::Text(self.body.to_string().into());
+        }
         let task = match parent {
-            Some(p) if self.lane == "board" => {
-                let instructions = if p.task == self.task {
-                    "Continue the same meeting board task with this update. Return the next JSON delta."
-                } else {
-                    &self.task
-                };
-                format!(
-                    "{instructions}\n{}\nOmitted board and hint history fields are unchanged.",
-                    super::board::UPDATES
-                )
-            }
-            // The developer protocol persists across all continuations of a board seed.
-            None if self.lane == "board" && self.snapshot["guidance"]["live_hints"].is_null() => {
-                format!(
-                    "Only for a future HINT request, use this protocol:\n{}\nEnd of HINT protocol. Current task: board update.\n{}",
-                    super::HINT_PROTOCOL,
-                    self.task
-                )
-            }
             Some(p) if self.lane == "hints" => {
                 let task = self.task.replacen(super::HINT_PROTOCOL,
                     "HINT request. Apply the HINT protocol. Use active_hints as current if unchanged. Latest guidance replaces prior flags.",1);
@@ -461,13 +451,6 @@ impl Request {
         if let Some(parent) = parent {
             compact(self.lane, &mut data, &parent.snapshot);
         }
-        self.continued = parent.is_some();
-        self.board_prefix = (self.lane == "board"
-            && self.snapshot["guidance"]["live_hints"] == true)
-            .then(String::new);
-        self.waiting = self.continued && self.lane != "board";
-        self.started = Instant::now();
-        self.body["previous_response_id"] = json!(parent.map(|p| &p.id));
         // Preserve the final user content block (including any image) on
         // retries. Rebuild all preceding records from the current snapshot.
         let input = self.body["input"].as_array_mut().unwrap();
@@ -628,12 +611,14 @@ impl Lanes {
                                 );
                             }
                         }
+                        r.board.completed(&result);
                         self.parent = Some(Parent {
                             id: id.into(),
                             model: r.body["model"].as_str().unwrap().into(),
                             task: r.task,
                             checkpoint: input >= crate::pricing::LONG_CONTEXT_INPUT,
                             snapshot: r.snapshot,
+                            board: r.board,
                         });
                     }
                     let _ = r.tx.send(Event::Done(result));
@@ -849,18 +834,58 @@ mod tests {
         assert_eq!(value["stream_id"], lane);
         assert_eq!(value["previous_response_id"], json!(parent));
         assert_eq!(value["instructions"], crate::notes::MEETING_INSTRUCTIONS);
-        assert_eq!(value["input"][0]["role"], "developer");
-        assert_eq!(value["input"][1]["role"], "user");
+        let first = &value["input"][0]["role"];
+        if lane != "board" || parent.is_none() {
+            assert_eq!(first, "developer");
+        }
+        assert_eq!(
+            value["input"][usize::from(first == "developer")]["role"],
+            "user"
+        );
         value
     }
     fn payload(frame: &Value) -> Value {
         let mut data = json!({});
-        for message in frame["input"].as_array().unwrap().iter().skip(1) {
+        for message in frame["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] != "developer")
+        {
             assert_eq!(message["role"], "user");
             let text = message["content"]
                 .as_str()
                 .or_else(|| message["content"][0]["text"].as_str())
                 .unwrap();
+            if !text.starts_with('{') {
+                for line in text.lines() {
+                    let row: Value = serde_json::from_str(&line[1..]).unwrap();
+                    match &line[..1] {
+                        "T" => {
+                            let speaker = match row[2].as_str() {
+                                Some("J") => json!("Ja"),
+                                Some("R") => json!("Rozmówcy"),
+                                _ => row[2].clone(),
+                            };
+                            if !data["transcript"].is_array() {
+                                data["transcript"] = json!([]);
+                            }
+                            data["transcript"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({"turn_id":row[0],"index":row[1],"speaker":speaker,"text":row[3]}));
+                        }
+                        "C" => data
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(row[0].as_object().unwrap().clone()),
+                        "G" => data["guidance"] = row[0].clone(),
+                        "P" => data["topics"][row[0].as_str().unwrap()] = row[1].clone(),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             let part: Value = serde_json::from_str(text).unwrap();
             for (key, value) in part.as_object().unwrap() {
                 if let Some(items) = data[key].as_array_mut() {
@@ -1052,6 +1077,7 @@ mod tests {
             task: board.task,
             checkpoint: false,
             snapshot: board.snapshot,
+            board: events::State::default(),
         };
         let corrected = json!({"turn_id":41,"index":40,"text":"B","display_text":"C"});
         parent.snapshot["transcript"]
@@ -1110,29 +1136,28 @@ mod tests {
             let seed = matches!(i, 0 | 3);
             let topics = json!([{"id":"release","title":"Release"}]);
             let data = json!({"topics":topics,"recent_hints":["Who signs off?"],"context":{"focus":i},
-                "guidance":{"live_hints":true,"interim":i,"resolved":["done"],"opportunities":if i==2{json!([])}else{json!(["date"])}}});
+                "guidance":{"live_hints":true,"interim":i,"resolved":[{"text":"done"}],"opportunities":if i==2{json!([])}else{json!([{"text":"date","history":3}])}}});
             let body = json!({"model":"gpt-6.1-terra","input":data.to_string(),"store":false,"instructions":"board"});
             tx.send(Request::new("board", &body, &[], reply)).unwrap();
             let frame = read_frame(&mut ws, "board", (!seed).then_some("id-board")).await;
             let sent = payload(&frame);
             assert_eq!(sent["context"], data["context"]);
             assert_eq!(sent["guidance"]["interim"], i);
+            let wire = frame["input"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
             if seed {
+                assert_eq!(sent["topics"]["release"], topics[0]);
                 assert!(
-                    frame["input"][1]["content"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with(r#"{"topics":"#)
+                    wire.contains("Who signs off?")
+                        && wire.contains("done")
+                        && wire.contains("date")
                 );
-                assert_eq!(sent["topics"], topics);
-                assert_eq!(sent["recent_hints"], data["recent_hints"]);
-                assert_eq!(sent["guidance"], data["guidance"]);
             } else {
                 assert!(sent.get("topics").is_none());
-                assert!(sent.get("recent_hints").is_none());
-                assert!(sent["guidance"].get("resolved").is_none());
+                assert!(!wire.contains("Who signs off?") && !wire.contains("done"));
                 if i == 2 {
-                    assert_eq!(sent["guidance"]["opportunities"], json!([]));
+                    assert!(wire.contains("O[") && wire.contains("$delete"));
                 }
             }
             send(&mut ws,json!({"type":"response.completed","stream_id":"board","response":{"status":"completed","id":"id-board","usage":{"input_tokens":input}}})).await;
@@ -1156,12 +1181,12 @@ mod tests {
         let mut same = submit_board("Include highlights");
         let delta = read_frame(&mut ws, "board", Some("id-board")).await;
         assert_ne!(delta["input"][0], seed["input"][0]);
-        let omission = "Omitted board and hint history fields are unchanged.";
+        assert_eq!(delta["input"].as_array().unwrap().len(), 1);
         assert!(
-            delta["input"][0]["content"][0]["text"]
+            delta["input"][0]["content"]
                 .as_str()
                 .unwrap()
-                .ends_with(omission)
+                .starts_with("B[")
         );
         send(
             &mut ws,
@@ -1174,10 +1199,7 @@ mod tests {
         let update = read_frame(&mut ws, "board", Some("id-board")).await;
         assert_eq!(
             update["input"][0]["content"][0]["text"],
-            format!(
-                "Omit highlights\n{}\n{omission}",
-                super::super::board::UPDATES
-            )
+            format!("Omit highlights{}", events::SCHEMA)
         );
         done(&mut ws, "board", &mut changed).await;
     }
@@ -1242,14 +1264,15 @@ mod tests {
         let mut ws = accept(&server).await;
         let seed = read_frame(&mut ws, "board", None).await;
         let indices = |frame: &Value| {
-            let messages = frame["input"].as_array().unwrap();
-            messages[1..messages.len() - 1]
+            frame["input"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .filter_map(|m| {
-                    let item: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
-                    let turns = item.get("transcript")?.as_array().unwrap();
-                    assert_eq!(turns.len(), 1);
-                    Some(turns[0]["index"].as_u64().unwrap())
+                .filter_map(|m| m["content"].as_str()?.strip_prefix('T'))
+                .map(|s| {
+                    serde_json::from_str::<Value>(s).unwrap()[1]
+                        .as_u64()
+                        .unwrap()
                 })
                 .collect::<Vec<_>>()
         };

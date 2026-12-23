@@ -3,6 +3,7 @@ use reqwest::Client;
 mod board;
 mod cache;
 pub(crate) mod effort;
+mod events;
 mod socket;
 mod stream;
 pub use cache::GeminiCache;
@@ -1374,13 +1375,19 @@ mod tests {
                 assert_eq!(input.len(), previous.len() + 2);
             }
             let last = input.len() - 1;
-            let turn: Value =
-                serde_json::from_str(input[last - 1]["content"].as_str().unwrap()).unwrap();
-            assert_eq!(turn["transcript"], json!([extra.turns.last().unwrap()]));
-            let controls: Value =
-                serde_json::from_str(input[last]["content"].as_str().unwrap()).unwrap();
-            assert_eq!(controls["first_new"], end - 1);
-            assert_eq!(controls["guidance"], extra.guidance);
+            let turn: Value = serde_json::from_str(
+                input[last - 1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix('T')
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(turn[0], end);
+            assert_eq!(turn[3], format!("Turn {}", end - 1));
+            let controls = input[last]["content"].as_str().unwrap();
+            assert!(controls.ends_with(&format!("B{}", json!([end - 1, "auto"]))));
+            assert!(controls.contains(&format!("\"elapsed_ms\":{}", end * 1000)));
             previous = input.clone();
         }
     }
