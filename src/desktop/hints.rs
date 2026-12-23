@@ -681,9 +681,11 @@ impl HintRun {
     pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
         self.preview.retain(|i| *i != h.hint_id);
         if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
-            self.qa_handled |= self.explore && h.qa.is_some();
+            // An older Q&A can inform a voice request without being its source.
+            let fresh_question = self.explore && h.qa.is_some();
+            self.qa_handled |= fresh_question;
             self.voice_handled |=
-                self.voice_request.is_some() && turns.is_empty() && h.qa.is_none();
+                self.voice_request.is_some() && turns.is_empty() && !fresh_question;
             for id in turns {
                 state.memory["handled_requests"][id.to_string()] = json!(true);
             }
@@ -861,20 +863,25 @@ mod tests {
 
     #[test]
     fn dismissed_private_and_voice_previews_consume_the_retry() {
-        for voice in [false, true] {
+        for (voice, fresh, linked) in [
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let mut state = MeetingTopics::default();
             let mut run = HintRun {
                 voice_request: voice.then(|| "status".into()),
-                explore: !voice,
-                qa: (!voice).then(|| (0, String::new())),
+                explore: fresh,
+                qa: linked.then(|| (0, String::new())),
                 ..Default::default()
             };
             let mut live = vec![];
             let items = [json!({"kind":"suggest","requested":true,"qa":0,"text":"Ready to ship"})];
             run.preview_items(&items, &state, &mut live, 1);
             run.accept_preview(&live[0], &mut state);
-            assert_eq!(run.voice_handled, voice);
-            assert_eq!(run.qa_handled, !voice);
+            assert_eq!(run.voice_handled, voice && !fresh);
+            assert_eq!(run.qa_handled, fresh);
         }
     }
 
