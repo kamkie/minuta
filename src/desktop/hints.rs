@@ -570,7 +570,7 @@ impl HintRun {
             };
             proposals.push((rank, i, index, h, requested_card));
         }
-        proposals.sort_by_key(|r| r.0);
+        proposals.sort_by_key(|r| (!r.4, r.0));
         let mut selected = vec![];
         let mut replaced = HashSet::new();
         for (_, i, index, h, requested_card) in proposals {
@@ -661,10 +661,7 @@ impl HintRun {
         // Several requests can share one visible card and one history row.
         for (item, decision) in items.iter().zip(&self.timing.decisions) {
             if item["requested"] == true
-                && matches!(
-                    decision.reason,
-                    "new" | "update" | "dismissed_during_reply" | "update_hidden"
-                )
+                && decision.handled_request()
                 && let Some(id) = item["request_turn_id"].as_u64()
                 && self.local_turns.contains(&id)
             {
@@ -1190,6 +1187,40 @@ invalid
     }
 
     #[test]
+    fn duplicate_requests_are_consumed_when_one_card_is_published_or_pinned() {
+        let items = [9, 12].map(|id|json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":"Ready to ship"}));
+        for pinned in [false, true] {
+            let mut state = MeetingTopics::default();
+            let mut live = vec![];
+            let mut run = HintRun {
+                local_turns: vec![9, 12],
+                ..Default::default()
+            };
+            run.preview_items(&items, &state, &mut live, 1);
+            assert_eq!(live.len(), 1);
+            if pinned {
+                live[0].pinned = true;
+                run.preview.clear();
+            }
+            run.publish_items(&items, &mut state, &mut live, 2);
+            assert_eq!(
+                state.memory["handled_requests"],
+                json!({"9":true,"12":true})
+            );
+            live[0].hidden = true;
+            state.memory["dismissed"] = json!(["ready to ship"]);
+            let mut later = HintRun {
+                local_turns: vec![9, 12],
+                ..Default::default()
+            };
+            assert_eq!(
+                later.publish_items(&items, &mut state, &mut live, 3),
+                "filtered"
+            );
+        }
+    }
+
+    #[test]
     fn successive_requests_for_one_visible_card_are_both_remembered() {
         let mut state = MeetingTopics::default();
         let mut live: Vec<Hint> = vec![];
@@ -1202,9 +1233,12 @@ invalid
                 prior: live.iter().map(|h| (h.hint_id, h.clone())).collect(),
                 ..Default::default()
             };
-            let items = [
+            let mut items = vec![
                 json!({"kind":"suggest","requested":true,"request_turn_id":id,"text":"Ready to ship"}),
             ];
+            if id == 12 {
+                items.insert(0, json!({"kind":"reply","text":"Ready to ship"}));
+            }
             assert_eq!(
                 run.publish_items(&items, &mut state, &mut live, id),
                 "shown"
