@@ -259,7 +259,7 @@ impl HintRun {
         state: &MeetingTopics,
         live: &[Hint],
         partial: bool,
-    ) -> Vec<(usize, Option<usize>, Hint)> {
+    ) -> Vec<(usize, Option<usize>, Hint, bool)> {
         let memory = &state.memory;
         let history = memory["history"]
             .as_array()
@@ -558,14 +558,15 @@ impl HintRun {
                     .unwrap_or(self.prior.len())
                     + 2
             };
-            proposals.push((rank, i, index, h));
+            proposals.push((rank, i, index, h, requested_card));
         }
         proposals.sort_by_key(|r| r.0);
         let mut selected = vec![];
         let mut replaced = HashSet::new();
-        for (_, i, index, h) in proposals {
+        for (_, i, index, h, requested_card) in proposals {
             let decision = &mut decisions[i];
-            if let Some((prior, _, _)) = selected.iter().find(|(_, _, other)| same(&h, other)) {
+            if let Some((prior, _, _, _)) = selected.iter().find(|(_, _, other, _)| same(&h, other))
+            {
                 decision.reason = "batch_duplicate";
                 decision.related_candidate = Some(*prior);
                 continue;
@@ -577,7 +578,7 @@ impl HintRun {
                 continue;
             }
             decision.reason = if index.is_some() { "update" } else { "new" };
-            selected.push((i, index, h));
+            selected.push((i, index, h, requested_card));
         }
         if !partial {
             self.timing.decisions = decisions;
@@ -597,7 +598,7 @@ impl HintRun {
         ms: u64,
     ) {
         self.preview_at = Some(ms);
-        for (_, _, h) in self.ranked(items, state, live, true) {
+        for (_, _, h, _) in self.ranked(items, state, live, true) {
             // The streamed hints precede addressed. Publish a follow-up together
             // with retirement of the previous card on this topic.
             if live.iter().any(|old| {
@@ -676,7 +677,7 @@ impl HintRun {
         if !selected.is_empty() {
             self.timing.visible();
         }
-        for (candidate, target, mut h) in selected {
+        for (candidate, target, mut h, requested_card) in selected {
             let decision = &mut self.timing.decisions[candidate];
             if let Some(id) = target {
                 let Some(i) = live.iter().position(|v| v.hint_id == id) else {
@@ -696,7 +697,9 @@ impl HintRun {
                     live.push(old);
                 } else {
                     decision.reason = "unchanged";
-                    h.remaining = h.remaining.min(live[i].remaining);
+                    if !requested_card {
+                        h.remaining = h.remaining.min(live[i].remaining);
+                    }
                     h.hint_id = id;
                     h.record = live[i].record;
                     h.qa = h.qa.or(live[i].qa);
@@ -1161,6 +1164,9 @@ invalid
         let mut state = MeetingTopics::default();
         let mut live: Vec<Hint> = vec![];
         for id in [9, 12] {
+            if let Some(card) = live.first_mut() {
+                card.remaining = std::time::Duration::from_secs(1);
+            }
             let mut run = HintRun {
                 local_turns: vec![9, 12],
                 prior: live.iter().map(|h| (h.hint_id, h.clone())).collect(),
@@ -1175,6 +1181,7 @@ invalid
             );
         }
         assert_eq!(live.len(), 1);
+        assert_eq!(live[0].remaining, live[0].lifetime);
         assert_eq!(
             state.memory["handled_requests"],
             json!({"9":true,"12":true})
