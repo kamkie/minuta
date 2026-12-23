@@ -130,6 +130,7 @@ pub(super) struct MemoryContext<'a> {
     pub notes: Option<&'a str>,
 }
 pub(super) struct BoardUpdate {
+    delta_fields: usize,
     addressed: Vec<Addressed>,
     corrections: Vec<TranscriptTurn>,
     hints: Vec<Value>,
@@ -184,6 +185,7 @@ pub(super) fn merge_memory(
         ),
     };
     Ok(BoardUpdate {
+        delta_fields: data.as_object().map_or(0, |fields| fields.len()),
         addressed,
         corrections,
         hints,
@@ -691,18 +693,23 @@ impl Desktop {
             cx.notify();
         }
         if !self.reading_hints() && !self.paused && self.recording {
-            let mut expired = false;
+            let mut expired = Vec::new();
             for h in &mut self.hints {
                 if !h.hidden && !h.pinned {
                     h.remaining = h.remaining.saturating_sub(dt);
                     h.hidden = h.remaining.is_zero();
-                    if h.hidden && h.record.is_some() {
+                    if h.hidden
+                        && let Some(history) = h.record
+                    {
                         opportunities::change(&mut self.topics, h, Stage::Unaddressed);
-                        expired = true;
+                        expired.push((history, h.lifetime.as_secs(), h.covered_follow_up));
                     }
                 }
             }
-            if expired {
+            if !expired.is_empty() {
+                for (history, ttl, covered) in expired {
+                    self.log_fields(json!({"kind":"hint_expired","history":history,"ttl_s":ttl,"covered_follow_up":covered}));
+                }
                 if let Err(e) = self.save_topics(cx) {
                     self.message = e;
                 }
@@ -2119,6 +2126,7 @@ impl Desktop {
         let mode = sent.mode;
         let mut topics = self.topics.clone();
         let BoardUpdate {
+            delta_fields,
             addressed,
             corrections,
             hints,
@@ -2270,6 +2278,7 @@ impl Desktop {
         }
         self.log_fields(
             json!({"kind":"analysis_finished","mode":"memory","request_id":sent.tag.request_id,
+            "delta_fields":delta_fields,"reply_bytes":text.len(),"addressed":addressed.len(),
             "phase":self.topics.memory["phase"],"topics":self.topics.topics.len()}),
         );
         if let Err(e) = self.apply_corrections(corrections, cx) {

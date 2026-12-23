@@ -385,10 +385,21 @@ impl HintRun {
                 continue;
             }
             // Only a new or revised cue can outlive the transition to Covered.
-            h.covered_follow_up = state.topics.iter().any(|t| {
-                t.fields.get("id").is_some_and(|id| *id == h.topic) && covered_gap(t, &h.intent)
-            }) && target
-                .is_none_or(|(_, old)| old.covered_follow_up || old.text != h.text);
+            let topic = state
+                .topics
+                .iter()
+                .find(|t| t.fields.get("id").is_some_and(|id| *id == h.topic));
+            decision.topic_state = Some(match topic {
+                None if h.topic.is_empty() => "subject",
+                None => "missing",
+                Some(t) if conversation::open(t) => "open",
+                Some(t) if matches!(t.status, super::store::TopicStatus::Deferred) => "deferred",
+                Some(t) if t.fields.get("manual") == Some(&Value::Bool(true)) => "manual_covered",
+                Some(t) if covered_gap(t, &h.intent) => "covered",
+                Some(_) => "answered",
+            });
+            h.covered_follow_up = topic.is_some_and(|t| covered_gap(t, &h.intent))
+                && target.is_none_or(|(_, old)| old.covered_follow_up || old.text != h.text);
             if !subject_open(state, &h) {
                 decision.reason = "topic_unavailable";
                 continue;
@@ -442,7 +453,14 @@ impl HintRun {
                         }
                 })
             }) {
-                decision.reason = "recent_wording";
+                decision.reason =
+                    if super::opportunities::stage(&history[history.len() - 1 - offset])
+                        == Some(super::opportunities::Stage::Unaddressed)
+                    {
+                        "expired_wording"
+                    } else {
+                        "recent_wording"
+                    };
                 decision.history = Some(history.len() - 1 - offset);
                 continue;
             }
@@ -931,7 +949,7 @@ invalid
         for partial in [true, false] {
             assert!(run.ranked(&item, &state, &[], partial).is_empty());
         }
-        assert_eq!(run.timing.decisions[0].reason, "recent_wording");
+        assert_eq!(run.timing.decisions[0].reason, "expired_wording");
         let fresh = [
             json!({"kind":"suggest","intent":"details","text":"Compare the old delay to the new one."}),
         ];
@@ -977,6 +995,7 @@ invalid
         state.topics[0].fields.insert("manual".into(), json!(true));
         assert_eq!(crate::desktop::opportunities::pending(&state).count(), 0);
         assert!(run.ranked(&item, &state, &[], false).is_empty());
+        assert_eq!(run.timing.decisions[0].topic_state, Some("manual_covered"));
         state.topics[0].fields.insert("manual".into(), json!(false));
         state.topics[0].status = crate::store::TopicStatus::Deferred;
         assert!(run.ranked(&item, &state, &[], false).is_empty());

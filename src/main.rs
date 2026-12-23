@@ -1004,6 +1004,14 @@ async fn assist(
         Ok(())
     };
     let mode = if after { "followup" } else { &request.mode };
+    diagnostics::log_event(
+        app,
+        &id,
+        serde_json::json!({
+            "kind":"model_usage","mode":mode,"plan":reply.plan,
+            "input_tokens":reply.charge.input,"cached_tokens":reply.charge.cached,"output_tokens":reply.charge.output
+        }),
+    );
     update_bill(app, &dir, &id, |report| {
         report.record(mode, request.model.trim(), reply.charge, reply.plan);
         Ok(())
