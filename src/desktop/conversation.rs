@@ -1524,27 +1524,36 @@ mod tests {
     #[test]
     fn a_new_question_can_resume_an_automatically_deferred_topic() {
         let turns = vec![
-            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Can we discuss retrieval later?"}),
-            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"How did you verify the answers?"}),
+            json!({"turn_id":1,"index":0,"speaker":"Ja","text":"Have you worked on retrieval?"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ja","text":"Let's come back to this later."}),
+            json!({"turn_id":3,"index":2,"speaker":"Ja","text":"How did you verify the answers?"}),
         ];
         let mut original = MeetingTopics::default();
         merge(&mut original,&[],&turns,0..1,&json!({"changes":[
-            {"title":"Retrieval","kind":"question","turn_id":1,"quote":"discuss retrieval later",
-             "question_text":"Can we discuss retrieval later?","intent":"retrieval","question_turn_ids":[1],"state":"deferred"}
+            {"title":"Retrieval","kind":"question","turn_id":1,"quote":"worked on retrieval",
+             "question_text":"Have you worked on retrieval?","intent":"retrieval","question_turn_ids":[1],"state":"open"}
         ]}),Some("")).unwrap();
+        let initial = original.topics.clone();
+        let defer = json!({"changes":[{"id":initial[0].fields["id"], "kind":"question","turn_id":2,
+             "quote":"come back to this later","intent":"retrieval","state":"deferred","known":"Return later."}]});
+        merge(&mut original, &initial, &turns, 1..2, &defer, Some("")).unwrap();
         assert!(matches!(original.topics[0].status, TopicStatus::Deferred));
-        for manual in [true, false] {
+        assert_eq!(original.topics[0].fields.get("manual"), Some(&json!(false)));
+        for manual in [Some(false), Some(true), None] {
             let mut board = original.clone();
-            board.topics[0]
-                .fields
-                .insert("manual".into(), json!(manual));
+            if manual == Some(true) {
+                board.topics[0].fields.insert("manual".into(), json!(true));
+            } else if manual.is_none() {
+                board.topics[0].fields.remove("manual");
+            }
             let before = board.topics.clone();
             let update = json!({"changes":[{"id":before[0].fields["id"],"kind":"question",
-                "turn_id":2,"quote":"verify the answers","question_text":"How did you verify the answers?",
-                "intent":"validation","question_turn_ids":[2],"state":"open"}]});
-            merge(&mut board, &before, &turns, 1..2, &update, Some("")).unwrap();
-            assert_eq!(open(&board.topics[0]), !manual);
-            assert_eq!(board.topics[0].questions.len(), if manual { 1 } else { 2 });
+                "turn_id":3,"quote":"verify the answers","question_text":"How did you verify the answers?",
+                "intent":"validation","question_turn_ids":[3],"state":"open"}]});
+            merge(&mut board, &before, &turns, 2..3, &update, Some("")).unwrap();
+            let resumed = manual == Some(false);
+            assert_eq!(open(&board.topics[0]), resumed);
+            assert_eq!(board.topics[0].questions.len(), if resumed { 2 } else { 1 });
             assert!(!board.topics[0].questions[0].pending());
         }
     }
