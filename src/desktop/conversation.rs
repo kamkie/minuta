@@ -965,7 +965,8 @@ pub(super) fn corrections(
     data: &Value,
     sent: &[crate::store::TranscriptTurn],
 ) -> Vec<crate::store::TranscriptTurn> {
-    let mut updates = vec![];
+    let mut by_row =
+        std::collections::BTreeMap::<usize, Vec<(Range<usize>, crate::store::Correction)>>::new();
     for candidate in data["corrections"].as_array().into_iter().flatten() {
         let Some(confidence) = candidate["confidence"]
             .as_f64()
@@ -990,7 +991,7 @@ pub(super) fn corrections(
         {
             continue;
         }
-        let Some(row) = sent.iter().find(|r| {
+        let Some((index, row)) = sent.iter().enumerate().find(|(_, r)| {
             r.turn_id == candidate["turn_id"].as_u64().unwrap_or(0)
                 && r.manual_edit.is_none()
                 && r.correction.is_none()
@@ -998,26 +999,55 @@ pub(super) fn corrections(
         }) else {
             continue;
         };
-        if updates
-            .iter()
-            .any(|r: &crate::store::TranscriptTurn| r.turn_id == row.turn_id)
-        {
-            continue;
-        }
         let (left, right) = row.raw_text.split_once(&heard).unwrap();
         if left.ends_with(char::is_alphanumeric) || right.starts_with(char::is_alphanumeric) {
             continue;
         }
-        let mut next = row.clone();
-        next.display_text = format!("{left}{likely}{right}");
-        next.correction = Some(crate::store::Correction {
-            vocabulary,
-            heard,
-            likely,
-            reason,
-            confidence,
-            source: "memory".into(),
-        });
+        let range = left.len()..left.len() + heard.len();
+        let edits = by_row.entry(index).or_default();
+        if edits
+            .iter()
+            .any(|(r, _)| r.start < range.end && range.start < r.end)
+        {
+            continue;
+        }
+        edits.push((
+            range,
+            crate::store::Correction {
+                vocabulary,
+                heard,
+                likely,
+                reason,
+                confidence,
+                source: "memory".into(),
+            },
+        ));
+    }
+    let mut updates = Vec::new();
+    for (index, mut edits) in by_row {
+        let mut next = sent[index].clone();
+        next.display_text.clone_from(&next.raw_text);
+        // All offsets refer to the unmodified transcript. Apply right to left,
+        // then store one reversible change for the existing per-turn UI.
+        edits.sort_by_key(|(r, _)| r.start);
+        for (range, correction) in edits.iter().rev() {
+            next.display_text
+                .replace_range(range.clone(), &correction.likely);
+        }
+        let mut combined = edits[0].1.clone();
+        if edits.len() > 1 {
+            let start = edits[0].0.start;
+            let tail = next.raw_text.len() - edits.last().unwrap().0.end;
+            combined.heard = next.raw_text[start..next.raw_text.len() - tail].into();
+            combined.likely = next.display_text[start..next.display_text.len() - tail].into();
+            combined.vocabulary = false;
+            for (_, edit) in &edits[1..] {
+                combined.confidence = combined.confidence.min(edit.confidence);
+                combined.reason.push(' ');
+                combined.reason.push_str(&edit.reason);
+            }
+        }
+        next.correction = Some(combined);
         updates.push(next);
     }
     updates
@@ -1309,6 +1339,29 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn independent_repairs_use_original_offsets_and_keep_the_original_quote() {
+        let row = crate::store::TranscriptTurn::new(73, "Zły  A przykład jest na końcu B.");
+        let edit = |heard: &str, likely: &str| {
+            json!({"turn_id":73,"heard":heard,"likely":likely,
+            "confidence":0.97,"reason":"context","vocabulary":false})
+        };
+        let data = json!({"corrections":[edit("B","zdania"),edit("A","krótki"),edit("A przykład","ignored")]});
+        let corrected = corrections(&data, std::slice::from_ref(&row));
+        assert_eq!(corrected.len(), 1);
+        assert_eq!(
+            corrected[0].visible(),
+            "Zły  krótki przykład jest na końcu zdania."
+        );
+        assert_eq!(corrected[0].raw_text, row.raw_text);
+        let c = corrected[0].correction.as_ref().unwrap();
+        assert_eq!(
+            row.raw_text.replace(&c.heard, &c.likely),
+            corrected[0].visible()
+        );
+        assert!(!c.vocabulary);
+    }
+
     #[test]
     fn correction_requires_a_model_vocabulary_decision() {
         let row = crate::store::TranscriptTurn::new(73, "Example");
