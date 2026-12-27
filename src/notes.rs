@@ -303,8 +303,10 @@ fn request_body(
                     && turn["muted"] != true && turn["display_text"].is_null()
             }).filter_map(|turn| turn["turn_id"].as_u64()).collect::<Vec<_>>();
             if !review.is_empty() {
-                input["proofread"] = json!({"turn_ids":review,
-                    "task":"Return corrections for phonetic ASR mistakes including stray foreign fragments in ordinary speech. Check each turn against its neighbors before summarizing. Prefer the closest sound in context, preserving the speaker's grammar and wording across the boundary."});
+                // Board events send only changed fields. Keep the task and
+                // its IDs together so each fresh batch carries both.
+                input["proofread"] = json!([{"turn_ids":review,
+                    "task":"Before summarizing, return corrections for phonetic ASR mistakes. Prioritize stray foreign fragments, garbled words and out-of-context acronyms. Read across turns for the closest sound that fits the sentence. Keep genuine technical terms, language switches and the speaker's grammar."}]);
             }
             input["active_hints"] = json!(extra.active_hints);
             input["guidance"] = json!(extra.guidance);
@@ -1414,7 +1416,7 @@ mod tests {
         };
         let body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
         let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
-        assert_eq!(input["proofread"]["turn_ids"], json!([15, 20]));
+        assert_eq!(input["proofread"][0]["turn_ids"], json!([15, 20]));
     }
 
     #[test]
@@ -1456,6 +1458,7 @@ mod tests {
             assert_eq!(turn[0], end);
             assert_eq!(turn[3], format!("Turn {}", end - 1));
             let controls = input[last]["content"].as_str().unwrap();
+            assert!(controls.contains("phonetic ASR"));
             assert!(controls.ends_with(&format!("B{}", json!([end - 1, "auto"]))));
             assert!(controls.contains(&format!("\"elapsed_ms\":{}", end * 1000)));
             previous = input.clone();
