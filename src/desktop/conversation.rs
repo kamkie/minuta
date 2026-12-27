@@ -496,10 +496,7 @@ pub(super) fn merge(
             && !hint_key(&text).is_empty()
             && notes.is_some_and(|manual| !duplicates_note(&text, manual))
             && !removed(memory, &text);
-        if resolved
-            && (known.is_empty()
-                || !gaps.is_empty()
-                || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)")))
+        if resolved && (known.is_empty() || !gaps.is_empty())
             || known.is_empty()
                 && gaps.is_empty()
                 && !fact
@@ -572,6 +569,19 @@ pub(super) fn merge(
         }
         let proof = evidence(turn, &quote);
         if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
+            continue;
+        }
+        // A tentative name can support an identity-independent answer. Check
+        // the staged question so a rejected link cannot close the topic.
+        if resolved
+            && turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
+            && !(change["speaker_independent"] == true
+                && answers_earlier_question(&item, change, turn)
+                && item
+                    .questions
+                    .iter()
+                    .any(|q| q.intent == change["intent"] && q.answer.as_ref() == Some(&proof)))
+        {
             continue;
         }
         // An invalid source can leave the question list unchanged. Keep a parked
@@ -1406,7 +1416,7 @@ mod tests {
         assert_eq!(state.topics[1].fields["gaps"], json!([]));
     }
     #[test]
-    fn provisional_attribution_supports_observations_but_not_closure() {
+    fn provisional_attribution_supports_observations_but_not_unlinked_closure() {
         let mut turns = turns();
         turns[1]["speaker"] = json!("Adam (?)");
         let mut state = MeetingTopics::default();
@@ -1423,6 +1433,66 @@ mod tests {
         .unwrap();
         assert_eq!(state.topics.len(), 1);
         assert!(open(&state.topics[0]));
+    }
+    #[test]
+    fn tentative_speaker_can_settle_a_linked_factual_question() {
+        let turns = [
+            json!({"turn_id":12,"index":0,"speaker":"Speaker 1 (?)","text":"Is it the same size?"}),
+            json!({"turn_id":9,"index":1,"speaker":"Speaker 1 (?)","text":"Slightly smaller."}),
+        ];
+        let mut board = MeetingTopics::default();
+        let question = json!({"title":"Dimensions","kind":"question","intent":"size","turn_id":12,
+            "text":"Is it the same size?","quote":"Is it the same size?","state":"open"});
+        merge(
+            &mut board,
+            &[],
+            &turns,
+            0..1,
+            &json!({"changes":[question]}),
+            Some(""),
+        )
+        .unwrap();
+        let answer = json!({"id":board.topics[0].fields["id"],"kind":"observation","intent":"size",
+            "turn_id":9,"quote":"Slightly smaller.","known":"It is smaller.","state":"answered",
+            "speaker_independent":true,"gaps":[]});
+        for (key, value) in [
+            ("speaker_independent", json!(false)),
+            ("speaker_independent", json!("true")),
+            ("question_turn_ids", json!([99])),
+            ("intent", json!("different")),
+            ("quote", json!("Much smaller.")),
+            ("state", json!("deferred")),
+            ("gaps", json!(["Width?"])),
+        ] {
+            let mut change = answer.clone();
+            change[key] = value;
+            let mut trial = board.clone();
+            merge(
+                &mut trial,
+                &board.topics,
+                &turns,
+                1..2,
+                &json!({"changes":[change]}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(trial.topics[0].questions[0].pending(), "{key}");
+            assert!(open(&trial.topics[0]));
+        }
+        let before = board.topics.clone();
+        merge(
+            &mut board,
+            &before,
+            &turns,
+            1..2,
+            &json!({"changes":[answer]}),
+            Some(""),
+        )
+        .unwrap();
+        let q = &board.topics[0].questions[0];
+        assert!(!open(&board.topics[0]));
+        assert!(!q.pending());
+        assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 9);
     }
     #[test]
     fn readback_with_a_negative_answer_closes_an_earlier_question() {

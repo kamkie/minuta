@@ -32,6 +32,11 @@ pub fn provider(model: &str) -> &'static str {
 
 const QUESTION_BLOCK: usize = 4096;
 
+// Later speech can disambiguate a fragment in the previous few turns.
+pub(crate) fn correction_start(first_new: usize) -> usize {
+    first_new.saturating_sub(3)
+}
+
 pub(crate) fn question_window(model: &str, bytes: usize) -> usize {
     // Shift the start in blocks within the documented 48,000-byte limit.
     // OpenAI manages its own socket history.
@@ -204,6 +209,7 @@ fn memory_schema() -> Value {
     let change = json!({            "kind":{"enum":["question","observation","action","decision","deferred","issue","proposal"]},
             "support":array(json!({"turn_id":id,"quote":text})),
             "question_turn_ids":{"type":"array","items":id},"question_text":text,"intent":text,
+            "speaker_independent":{"type":"boolean"},
             "state":{"enum":["open","partial","tentative","unknown","answered","negative","deferred"]},
             "turn_id":id,"quote":text,"text":text,"summary":{"type":"string"},"id":text,"title":text,
             "known":text,"gaps":{"type":"array","items":text},"asked":{"type":"integer","minimum":0},
@@ -291,6 +297,15 @@ fn request_body(
             // Numbered, complete turns from the same snapshot used to validate quotes.
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
+            let first = correction_start(extra.first_new) as u64;
+            let review = extra.turns.iter().filter(|turn| {
+                turn["index"].as_u64().is_some_and(|i| i >= first)
+                    && turn["muted"] != true && turn["display_text"].is_null()
+            }).filter_map(|turn| turn["turn_id"].as_u64()).collect::<Vec<_>>();
+            if !review.is_empty() {
+                input["proofread"] = json!({"turn_ids":review,
+                    "task":"Return corrections for phonetic ASR mistakes including stray foreign fragments in ordinary speech. Check each turn against its neighbors before summarizing. Prefer the closest sound in context, preserving the speaker's grammar and wording across the boundary."});
+            }
             input["active_hints"] = json!(extra.active_hints);
             input["guidance"] = json!(extra.guidance);
             if extra.guidance["live_hints"]==true {
@@ -328,6 +343,7 @@ Capture the local participant's substantive findings immediately, including earl
 Match each development to the existing workflow and the specific item it changes. Return one entry per change in meaning. A repeat belongs in the evidence timeline. Example {"title":"Search","kind":"observation","summary":"Filters survive a reload.","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. For an updated proposal, preference, correction or decision copy the earlier related entry's entry_id into replaces_id and write the new current state. Example: alternatives narrowed to a tentative preference revise one proposal. Use replaces with exact previous text for legacy entries. Skip duplicates of [My note]. kind: observation for facts, issue for a reported problem, proposal for a proposed change, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.
 When the goal is empty and Ja's objective becomes apparent, offer suggested_goal as a short sentence combining role and intended outcome. Refine an automatic goal when new evidence materially changes that understanding. When guidance.suggest_goal is true, propose the best goal supported by the current topics. Use the goal to rank hints. Organize Topics by the outcome a reader would look up. Split independent workflows inside a project or test session, for example input routing, notification layout and content quality. Group observations, issues and proposals about the same outcome under its existing id. A subject with its own separate outcome can have its own topic. Keep uncertain fragments with their surrounding subject.
 Capture every substantive spoken question as kind question, including a question split over turns. Supply its concise complete wording in question_text, a stable intent specific to that question, question_turn_ids listing the source turn_id values in order, and a quote from the newest contributing turn. On continuation, extend the same intent. For example {"title":"Travel","kind":"question","question_text":"When does the return train depart?","intent":"return-departure","question_turn_ids":[14,16],"turn_id":16,"quote":"the return train","state":"open"}. Keep each question independently in topics[].questions. Match later spoken answers to the original intent and quote the answering turn. When someone reads back a tracked question and states the answer, use the existing intent and quote the answer clause. A decision that a requested feature is unavailable or not planned resolves a question about its availability with state negative, the decision in known and gaps []. Distinguish the question from any separate issue that remains open. Check open questions in topics[].questions against each new turn, including a speaker correcting a stale unanswered badge. A new turn can both restate and answer an earlier question. Treat the quoted answer clause as evidence of the outcome. Example: a user reads "Where do I export?" then says the team ruled out export. Return a single change with the original id and intent, state negative, known describing the decision, empty gaps and the exact answer quote, even if an earlier pass already attached that turn to the question. An AI answer in private Q&A is context for hints. Meeting evidence determines the answer state.
+When a presenter poses a question and then answers it, track both even while listening. A comparison or qualification can settle the question implicitly. If your summary contains the answer, record it on that question in the same update with its intent, state, known, gaps and exact answer quote. For a speaker marked (?) set speaker_independent true on answers established by the words regardless of who spoke (e.g. a reported measurement or comparison), false when identity matters (e.g. personal commitments, ownership or authorization).
 For a spoken tentative answer use state tentative and put the hypothesis in known. When someone explicitly says the answer is unknown or disputed, use state unknown and explain the uncertainty in known. An open question has received no answer. Keep these questions available for later evidence. Match questions to the subject of their answer, including when a speaker transitions to a new topic.
 For tracked questions include intent, asked (original question index if new), state, known (cumulative answer), gaps (missing parts of a partial answer, [] for open). Use open or partial for outstanding issues. Revisit open issues on new evidence. Close each independently with answered, negative or deferred, known result and empty gaps when the quoted turn explicitly settles that exact issue, including the local participant confirming a check or identifying an earlier typo. A related remark or partial answer leaves the outstanding parts open. Preserve uncertainty. Do not duplicate known in text.
 For actions supply a stable intent shared with the corresponding opportunity and cue. Refine both as a task is clarified. Match later test reports to context.actions and return action_results with the exact id, outcome, turn_id and quote. A reported failure completes the test and leaves an issue for investigation. For example {"id":"item-2/e9-0","outcome":"tested_failed","turn_id":12,"quote":"the button did nothing"}. Use tested_unknown for an explicitly performed test whose outcome remains unknown. Record the result even when the corresponding hint has expired. Use a separate intent for the investigation.
@@ -335,12 +351,13 @@ Write the compact card first. For each topic with observations, refresh summary 
 Each fact has one home. Put question wording in question_text, status in state, answer in known. Keep proposals, actions and issues in their labeled rows. A question and its badge can tell the whole story. Use summary: "" to clear stale context. Keep earlier alternatives and chronology in history.
 For a useful next move, including a gap in a tracked question, attach opportunity to the corresponding change even when timing favors waiting. Example {"kind":"clarify","intent":"release-approver","text":"Who signs off?","why":"Owner missing"}. Pair an addressed hint with a topic update when the evidence changes its status.
 Use earlier turns to interpret short replies and separate a user's test from incidental media.
-When a question and its answer arrive together, put the original question index in asked and the answering turn's turn_id and exact quote on the answered change. Example {"id":"cost","kind":"observation","asked":4,"turn_id":6,"quote":"Extra nodes cost $2,000","state":"answered","known":"Extra nodes cost $2,000","gaps":[]}.
+When a question and its answer arrive together, put the original question index in asked and the answering turn's turn_id and exact quote on the answered change. Example {"id":"cost","kind":"observation","intent":"node-cost","asked":4,"turn_id":6,"quote":"Extra nodes cost $2,000","state":"answered","speaker_independent":true,"known":"Extra nodes cost $2,000","gaps":[]}.
 For hints and opportunities, fill experiment with the stable id of the single physical action the user would perform. Omit experiment for ordinary non-test suggestions. First look in active_hints for an action the user can do once to satisfy both requests. Reuse its experiment and intent, collect the observations in a single sentence and update that card. Example: “Send a message and check the log” followed by “Send it and see if it reached the destination” share experiment "send-message" across sources and topics. Update the original to “Send it once and check both the log and delivery”. A fresh topic, label or source can refer to the same experiment. Keep separate operations distinct. Revisit only when new information changes the next step.
 On every update, first match reports of actions performed against the full active_hints array. When the speaker says a reminder still asks them to repeat a test they already repeated, match the outstanding retry by context and resolve that reminder in addressed with resolution attempted, exact index, intent and new quote. Record the attempt under its existing topic. The result can remain unknown. A separate reminder topic would duplicate the existing experiment. When reporting progress on one workflow, revise its existing issue or proposal with replaces_id. Use the same topic for visibility, execution, failure and retry of a single operation.
 For each active_hints entry, including previously expired reminders, check the latest evidence independently of the topic status. Include matching addressed entries alongside changes, including when a participant supplies the requested detail without prompting. Example {"index":0,"intent":"node-cost","turn_id":6,"quote":"Extra nodes cost $2,000","resolution":"answered","reason":"Ada confirmed the node cost"}. Copy index and intent exactly (empty intent if absent).
 For spoken_notes, capture explicit microphone requests by the local participant to record a specific fact or measurement immediately in any language. Return the exact raw quote from the request and a clean text containing the requested fact in its original language, preserving values and units. Do not duplicate the note in changes. A request to control the app, start a timer or run a countdown is a non-executable UI command. Omit it from notes and changes. Never claim execution. A remote participant saying to note something remains ordinary meeting evidence.
 When the participants refer back to an earlier turn, include support with earlier turn_id and exact quote pairs on the new change to recover relevant evidence in its timeline. When a participant refers to an on-screen label or message, use guidance.minuta.ui_labels and recent_status as spelling context, including across languages. For several nearby mistaken labels in one utterance, return a single correction spanning them, up to six words. Use the corrected meaning consistently in the board and hints, quoting the raw words for evidence. For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
+Proofread the requested turns independently of topic changes. Put corrections immediately after hints, before changes. Reconstruct the spoken sentence across turn boundaries in its original language. An isolated foreign word, acronym or garbled syllables can be a sound-alike for ordinary speech. When sound, grammar and meaning strongly agree, make the repair explicit even if the gist is clear. Preserve genuine language switches, loanwords and relevant technical terms. Example for Polish "Eye teraz wracamy do domu" in a travel narrative: {"corrections":[{"turn_id":17,"heard":"Eye","likely":"I","reason":"Polish conjunction fits the sound and sentence","confidence":0.98,"vocabulary":false}]}. Copy heard from text including repeated spaces and supply the most confident repair per turn (up to six words).
 For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id throughout."#.to_owned()
         }
         "hint" => {
@@ -1380,6 +1397,24 @@ mod tests {
             board("gpt-6.1-terra")["include"],
             json!(["reasoning.encrypted_content"])
         );
+    }
+
+    #[test]
+    fn proofreading_targets_recent_raw_speech_by_id() {
+        let extra = Extra {
+            first_new: 5,
+            turns: vec![
+                json!({"index":1,"turn_id":17,"text":"Older"}),
+                json!({"index":2,"turn_id":15,"text":"Earlier fragment"}),
+                json!({"index":3,"turn_id":18,"text":"","muted":true}),
+                json!({"index":4,"turn_id":19,"text":"Raw","display_text":"Corrected"}),
+                json!({"index":5,"turn_id":20,"text":"New context"}),
+            ],
+            ..Default::default()
+        };
+        let body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
+        let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        assert_eq!(input["proofread"]["turn_ids"], json!([15, 20]));
     }
 
     #[test]
