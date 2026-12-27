@@ -117,8 +117,10 @@ fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &st
     let Some(intent) = change["intent"].as_str().filter(|s| !s.is_empty()) else {
         return false;
     };
-    matches!(change["state"].as_str(), Some("answered" | "negative"))
-        && text.matches(answer).count() == 1
+    matches!(
+        change["state"].as_str(),
+        Some("partial" | "tentative" | "unknown" | "answered" | "negative" | "deferred")
+    ) && text.matches(answer).count() == 1
         && item.questions.iter().any(|q| {
             q.intent == intent
                 && q.sources.last().is_some_and(|s| {
@@ -627,6 +629,7 @@ pub(super) fn merge(
         if resolved
             && turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
             && !(change["speaker_independent"] == true
+                && matches!(status.as_str(), "answered" | "negative")
                 && (later_in_turn || answers_earlier_question(&item, change, turn))
                 && item
                     .questions
@@ -1707,6 +1710,33 @@ mod tests {
         merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[{"id":before[0].fields["id"],"kind":"question","intent":"mute","turn_id":2,"quote":"Can we mute it?","asked":1,"state":"answered","known":"Yes","gaps":[]}]}),Some("")).unwrap();
         assert!(board.topics[0].questions[0].pending());
         assert!(open(&board.topics[0]));
+    }
+
+    #[test]
+    fn same_turn_uncertainty_is_kept_and_deferral_requires_confirmed_attribution() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for state in ["tentative", "unknown", "partial", "deferred"] {
+                let turns = [
+                    json!({"index":0,"turn_id":5,"speaker":speaker,"text":"How much? To be confirmed."}),
+                ];
+                let mut board = MeetingTopics::default();
+                let gaps = if state == "partial" {
+                    vec!["Tax"]
+                } else {
+                    vec![]
+                };
+                let data = json!({"changes":[
+                    {"title":"Cost","kind":"question","turn_id":5,"intent":"cost","text":"How much?","quote":"How much?"},
+                    {"title":"Cost","turn_id":5,"intent":"cost","quote":"To be confirmed.","known":"Pending confirmation","state":state,"speaker_independent":true,"gaps":gaps}
+                ]});
+                merge(&mut board, &[], &turns, 0..1, &data, Some("")).unwrap();
+                let q = &board.topics[0].questions[0];
+                let blocked = state == "deferred" && speaker != "Ada";
+                assert_eq!(json!(q.state), if blocked { "open" } else { state });
+                assert_eq!(q.answer.is_some(), !blocked);
+                assert_eq!(q.pending(), state != "deferred" || blocked);
+            }
+        }
     }
 
     #[test]
