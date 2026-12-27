@@ -8,6 +8,8 @@
 
 Run `cargo test --locked --release multilingual_model_replay -- --ignored --nocapture` with `MINUTA_FIXTURES` set to the parent of the December 20 recordings. The opt-in check sends selected M1, M3, M4 and M5 excerpts plus synthetic German and Czech cases to the personal OpenAI and Gemini profiles and incurs usage charges. M1 supplies the archived spelling repair as context to test vocabulary classification. M5 (22:34) checks early observations during playback and two unrelated remarks that previously dismissed hints.
 
+For the December 27 monologue, set `MINUTA_MONOLOGUE_DIR` to the saved meeting folder and run `cargo test --locked --release monologue_replay -- --ignored --nocapture`. The test replays the 125 raw transcript turns in 17 batches through the personal OpenAI profile. It checks four speech recognition repairs, a genuine English term and the answer to an earlier question. It uses the configured plan or API billing and prints excerpts locally. The saved meeting stays unchanged.
+
 ## Build on Windows
 
 Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.

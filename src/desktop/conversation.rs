@@ -110,6 +110,28 @@ fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool 
         })
 }
 
+fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
+    let Some(text) = turn["text"].as_str() else {
+        return false;
+    };
+    let Some(intent) = change["intent"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        change["state"].as_str(),
+        Some("partial" | "tentative" | "unknown" | "answered" | "negative" | "deferred")
+    ) && item.questions.iter().any(|q| {
+        q.intent == intent
+            && q.sources.last().is_some_and(|s| {
+                s["turn_id"] == turn["turn_id"]
+                    && s["quote"].as_str().is_some_and(|asked| {
+                        text.rsplit_once(asked)
+                            .is_some_and(|(_, tail)| tail.contains(answer))
+                    })
+            })
+    })
+}
+
 fn update_question(
     item: &mut Topic,
     change: &Value,
@@ -117,6 +139,7 @@ fn update_question(
     gaps: &[String],
     turns: &[Value],
     first: usize,
+    later_in_turn: bool,
 ) -> bool {
     use AnswerState::*;
     let intent = field(change, "intent", 600);
@@ -156,6 +179,7 @@ fn update_question(
             ids.push(id);
         }
     }
+    let split = ids.iter().any(|id| proof["turn_id"] != *id);
     let mut sources = vec![];
     for id in ids {
         let Some((index, t)) = turns.iter().enumerate().find(|(_, t)| t["turn_id"] == id) else {
@@ -173,7 +197,15 @@ fn update_question(
         {
             return true;
         }
-        sources.push(evidence(t, text));
+        if status == Open && change["kind"] == "question" && index == end {
+            let mut clause = proof.clone();
+            if split {
+                clause["continuation"] = json!(true);
+            }
+            sources.push(clause);
+        } else {
+            sources.push(evidence(t, text));
+        }
     }
     let existing = existing.or_else(|| {
         item.questions.iter().position(|q| {
@@ -238,7 +270,13 @@ fn update_question(
     {
         return false;
     }
-    if readback {
+    // Only a question explicitly spanning multiple source IDs needs the
+    // answering turn as a source. A paraphrased readback stands on its own.
+    let continuation = later_in_turn
+        && q.sources
+            .last()
+            .is_some_and(|last| last["continuation"] == true);
+    if readback && !continuation {
         q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
         sources.retain(|s| s["turn_id"] != proof["turn_id"]);
     }
@@ -260,10 +298,11 @@ fn update_question(
             .join(" ");
     }
     if status != Open {
-        if q.sources
-            .iter()
-            .any(|s| s["index"].as_u64().is_some_and(|i| i as usize >= end))
-        {
+        if q.sources.iter().any(|s| {
+            s["index"]
+                .as_u64()
+                .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
+        }) {
             return false;
         }
         q.answer = Some(proof.clone());
@@ -395,6 +434,7 @@ pub(super) fn merge(
     memory.as_object_mut()?.remove("reviews");
     let mut proposals = vec![];
     let prior_len = state.topics.len();
+    let mut reopened = std::collections::BTreeSet::new();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -458,7 +498,7 @@ pub(super) fn merge(
             if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
                 || old.is_some_and(|prior| {
-                    (!open(prior) && !returning)
+                    (!open(prior) && !returning && !reopened.contains(&i))
                         || prior.title != item.title
                         || prior.fields.get("id") != item.fields.get("id")
                         || prior.fields.get("manual") != item.fields.get("manual")
@@ -496,10 +536,7 @@ pub(super) fn merge(
             && !hint_key(&text).is_empty()
             && notes.is_some_and(|manual| !duplicates_note(&text, manual))
             && !removed(memory, &text);
-        if resolved
-            && (known.is_empty()
-                || !gaps.is_empty()
-                || turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)")))
+        if resolved && (known.is_empty() || !gaps.is_empty())
             || known.is_empty()
                 && gaps.is_empty()
                 && !fact
@@ -523,6 +560,7 @@ pub(super) fn merge(
             }
         });
         let readback = answers_earlier_question(&item, change, turn);
+        let later_in_turn = answers_later_in_turn(&item, change, turn, &quote);
         if readback
             && item.questions.iter().any(|q| {
                 change["intent"] == q.intent
@@ -554,6 +592,7 @@ pub(super) fn merge(
         if resolved
             && status != "deferred"
             && !readback
+            && !later_in_turn
             && item.fields.get("asked").is_some_and(|q| {
                 let same = if q["turn_id"].is_u64() {
                     q["turn_id"] == turn["turn_id"]
@@ -571,7 +610,29 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
-        if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
+        if !update_question(
+            &mut item,
+            change,
+            &proof,
+            &gaps,
+            turns,
+            new.start,
+            later_in_turn,
+        ) {
+            continue;
+        }
+        // A tentative name can support an identity-independent answer. Check
+        // the staged question so a rejected link cannot close the topic.
+        if resolved
+            && turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
+            && !(change["speaker_independent"] == true
+                && matches!(status.as_str(), "answered" | "negative")
+                && (later_in_turn || answers_earlier_question(&item, change, turn))
+                && item
+                    .questions
+                    .iter()
+                    .any(|q| q.intent == change["intent"] && q.answer.as_ref() == Some(&proof)))
+        {
             continue;
         }
         // An invalid source can leave the question list unchanged. Keep a parked
@@ -721,6 +782,11 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
+            // A question can reopen a closed topic before its answer arrives
+            // in this same update. The original snapshot still says closed.
+            if !open(&state.topics[i]) && open(&item) {
+                reopened.insert(i);
+            }
             state.topics[i] = item;
         } else {
             state.topics.push(item);
@@ -916,7 +982,8 @@ pub(super) fn corrections(
     data: &Value,
     sent: &[crate::store::TranscriptTurn],
 ) -> Vec<crate::store::TranscriptTurn> {
-    let mut updates = vec![];
+    let mut by_row =
+        std::collections::BTreeMap::<usize, Vec<(Range<usize>, crate::store::Correction)>>::new();
     for candidate in data["corrections"].as_array().into_iter().flatten() {
         let Some(confidence) = candidate["confidence"]
             .as_f64()
@@ -941,7 +1008,7 @@ pub(super) fn corrections(
         {
             continue;
         }
-        let Some(row) = sent.iter().find(|r| {
+        let Some((index, row)) = sent.iter().enumerate().find(|(_, r)| {
             r.turn_id == candidate["turn_id"].as_u64().unwrap_or(0)
                 && r.manual_edit.is_none()
                 && r.correction.is_none()
@@ -949,26 +1016,60 @@ pub(super) fn corrections(
         }) else {
             continue;
         };
-        if updates
-            .iter()
-            .any(|r: &crate::store::TranscriptTurn| r.turn_id == row.turn_id)
-        {
-            continue;
-        }
         let (left, right) = row.raw_text.split_once(&heard).unwrap();
         if left.ends_with(char::is_alphanumeric) || right.starts_with(char::is_alphanumeric) {
             continue;
         }
-        let mut next = row.clone();
-        next.display_text = format!("{left}{likely}{right}");
-        next.correction = Some(crate::store::Correction {
-            vocabulary,
-            heard,
-            likely,
-            reason,
-            confidence,
-            source: "memory".into(),
-        });
+        let range = left.len()..left.len() + heard.len();
+        let edits = by_row.entry(index).or_default();
+        if edits
+            .iter()
+            .any(|(r, _)| r.start < range.end && range.start < r.end)
+        {
+            continue;
+        }
+        edits.push((
+            range,
+            crate::store::Correction {
+                vocabulary,
+                heard,
+                likely,
+                reason,
+                confidence,
+                source: "memory".into(),
+            },
+        ));
+    }
+    let mut updates = Vec::new();
+    for (index, mut edits) in by_row {
+        let mut next = sent[index].clone();
+        next.display_text.clone_from(&next.raw_text);
+        // All offsets refer to the unmodified transcript. Apply right to left,
+        // then store one reversible change for the existing per-turn UI.
+        edits.sort_by_key(|(r, _)| r.start);
+        for (range, correction) in edits.iter().rev() {
+            next.display_text
+                .replace_range(range.clone(), &correction.likely);
+        }
+        let mut combined = edits[0].1.clone();
+        if edits.len() > 1 {
+            let start = edits[0].0.start;
+            let tail = next.raw_text.len() - edits.last().unwrap().0.end;
+            combined.heard = next.raw_text[start..next.raw_text.len() - tail].into();
+            combined.likely = next.display_text[start..next.display_text.len() - tail].into();
+            combined.vocabulary = false;
+            next.correction_terms = edits
+                .iter()
+                .filter(|(_, c)| c.vocabulary)
+                .map(|(_, c)| c.likely.clone())
+                .collect();
+            for (_, edit) in &edits[1..] {
+                combined.confidence = combined.confidence.min(edit.confidence);
+                combined.reason.push(' ');
+                combined.reason.push_str(&edit.reason);
+            }
+        }
+        next.correction = Some(combined);
         updates.push(next);
     }
     updates
@@ -1261,6 +1362,29 @@ mod tests {
         );
     }
     #[test]
+    fn independent_repairs_use_original_offsets_and_keep_the_original_quote() {
+        let row = crate::store::TranscriptTurn::new(73, "Zły  A przykład jest na końcu B.");
+        let edit = |heard: &str, likely: &str| {
+            json!({"turn_id":73,"heard":heard,"likely":likely,
+            "confidence":0.97,"reason":"context","vocabulary":false})
+        };
+        let data = json!({"corrections":[edit("B","zdania"),edit("A","krótki"),edit("A przykład","ignored")]});
+        let corrected = corrections(&data, std::slice::from_ref(&row));
+        assert_eq!(corrected.len(), 1);
+        assert_eq!(
+            corrected[0].visible(),
+            "Zły  krótki przykład jest na końcu zdania."
+        );
+        assert_eq!(corrected[0].raw_text, row.raw_text);
+        let c = corrected[0].correction.as_ref().unwrap();
+        assert_eq!(
+            row.raw_text.replace(&c.heard, &c.likely),
+            corrected[0].visible()
+        );
+        assert!(!c.vocabulary);
+    }
+
+    #[test]
     fn correction_requires_a_model_vocabulary_decision() {
         let row = crate::store::TranscriptTurn::new(73, "Example");
         for (likely, expected) in [
@@ -1406,7 +1530,7 @@ mod tests {
         assert_eq!(state.topics[1].fields["gaps"], json!([]));
     }
     #[test]
-    fn provisional_attribution_supports_observations_but_not_closure() {
+    fn provisional_attribution_supports_observations_but_not_unlinked_closure() {
         let mut turns = turns();
         turns[1]["speaker"] = json!("Adam (?)");
         let mut state = MeetingTopics::default();
@@ -1425,38 +1549,152 @@ mod tests {
         assert!(open(&state.topics[0]));
     }
     #[test]
-    fn readback_with_a_negative_answer_closes_an_earlier_question() {
+    fn tentative_speaker_can_settle_a_linked_factual_question() {
         let turns = [
-            json!({"turn_id":34,"index":0,"speaker":"Ja","text":"Can we mute it?"}),
-            json!({"turn_id":126,"index":1,"speaker":"Ja","text":"Can we mute it? We decided against it."}),
+            json!({"turn_id":12,"index":0,"speaker":"Speaker 1 (?)","text":"Is it the same size?"}),
+            json!({"turn_id":9,"index":1,"speaker":"Speaker 1 (?)","text":"Slightly smaller."}),
         ];
         let mut board = MeetingTopics::default();
-        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
-        let before = board.topics.clone();
-        let id = &before[0].fields["id"];
-        let mut changes = json!([
-            {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":"Can we mute it?","text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
-            {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
-        ]);
-        for _ in 0..2 {
-            let mut current = board.clone();
+        let question = json!({"title":"Dimensions","kind":"question","intent":"size","turn_id":12,
+            "text":"Is it the same size?","quote":"Is it the same size?","state":"open"});
+        merge(
+            &mut board,
+            &[],
+            &turns,
+            0..1,
+            &json!({"changes":[question]}),
+            Some(""),
+        )
+        .unwrap();
+        let answer = json!({"id":board.topics[0].fields["id"],"kind":"observation","intent":"size",
+            "turn_id":9,"quote":"Slightly smaller.","known":"It is smaller.","state":"answered",
+            "speaker_independent":true,"gaps":[]});
+        for (key, value) in [
+            ("speaker_independent", json!(false)),
+            ("speaker_independent", json!("true")),
+            ("question_turn_ids", json!([99])),
+            ("intent", json!("different")),
+            ("quote", json!("Much smaller.")),
+            ("state", json!("deferred")),
+            ("gaps", json!(["Width?"])),
+        ] {
+            let mut change = answer.clone();
+            change[key] = value;
+            let mut trial = board.clone();
             merge(
-                &mut current,
-                &before,
+                &mut trial,
+                &board.topics,
                 &turns,
                 1..2,
-                &json!({"phase":"discussion","changes":changes}),
+                &json!({"changes":[change]}),
                 Some(""),
             )
             .unwrap();
-            let q = &current.topics[0].questions[0];
-            assert_eq!(q.state, AnswerState::Negative);
-            assert_eq!(q.sources.len(), 1);
-            assert_eq!(q.sources[0]["turn_id"], 34);
-            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
-            changes.as_array_mut().unwrap().reverse();
+            assert!(trial.topics[0].questions[0].pending(), "{key}");
+            assert!(open(&trial.topics[0]));
+        }
+        let before = board.topics.clone();
+        merge(
+            &mut board,
+            &before,
+            &turns,
+            1..2,
+            &json!({"changes":[answer]}),
+            Some(""),
+        )
+        .unwrap();
+        let q = &board.topics[0].questions[0];
+        assert!(!open(&board.topics[0]));
+        assert!(!q.pending());
+        assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 9);
+    }
+    #[test]
+    fn a_reopened_topic_accepts_its_answer_in_the_same_update() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for same_turn in [false, true] {
+                let turns = [
+                    json!({"turn_id":1,"index":0,"speaker":speaker,"text":if same_turn {"Heavier? Lighter."} else {"Heavier?"}}),
+                    json!({"turn_id":2,"index":1,"speaker":speaker,"text":"Lighter."}),
+                ];
+                let mut board: MeetingTopics = serde_json::from_value(json!({"topics":[
+                    {"id":"dimensions","title":"Size","status":"covered","manual":false}
+                ]}))
+                .unwrap();
+                let before = board.topics.clone();
+                let end = if same_turn { 1 } else { 2 };
+                let data = json!({"changes":[
+                    {"id":"dimensions","turn_id":1,"kind":"question","intent":"weight","quote":"Heavier?","text":"Heavier?"},
+                    {"id":"dimensions","turn_id":end,"kind":"observation","intent":"weight","quote":"Lighter.","known":"Lighter","state":"answered","speaker_independent":true}
+                ]});
+                merge(&mut board, &before, &turns, 0..end, &data, Some("")).unwrap();
+                let topic = &board.topics[0];
+                assert!(!open(topic));
+                assert_eq!(topic.questions[0].answer.as_ref().unwrap()["turn_id"], end);
+            }
         }
     }
+
+    #[test]
+    fn readback_with_a_negative_answer_closes_an_earlier_question() {
+        for repeated in ["Can we mute it?", "So can we mute this?"] {
+            let turns = [
+                json!({"turn_id":34,"index":0,"time":"00:01","speaker":"Ja","text":"Can we mute it?"}),
+                json!({"turn_id":126,"index":1,"time":"00:02","speaker":"Ja","text":format!("{repeated} We decided against it.")}),
+            ];
+            let mut board = MeetingTopics::default();
+            merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
+            let before = board.topics.clone();
+            let id = &before[0].fields["id"];
+            let mut changes = json!([
+                {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":repeated,"text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
+                {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
+            ]);
+            for _ in 0..2 {
+                let mut current = board.clone();
+                merge(
+                    &mut current,
+                    &before,
+                    &turns,
+                    1..2,
+                    &json!({"phase":"discussion","changes":changes}),
+                    Some(""),
+                )
+                .unwrap();
+                let q = &current.topics[0].questions[0];
+                assert_eq!(q.state, AnswerState::Negative);
+                assert_eq!(q.sources.len(), 1);
+                assert_eq!(q.sources[0]["turn_id"], 34);
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
+                let text = format!(
+                    "[00:01] Ja · Can we mute it?\n[00:02] Ja (muted) · {repeated} We decided against it."
+                );
+                let mut rows = crate::store::TranscriptTurn::legacy(&text);
+                rows[0].turn_id = 34;
+                rows[1].turn_id = 126;
+                reconcile_turns(&mut current, &text, &rows);
+                assert!(current.topics[0].questions[0].pending());
+                changes.as_array_mut().unwrap().reverse();
+            }
+        }
+    }
+    #[test]
+    fn answer_after_a_split_question_keeps_both_clauses() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ada","text":"How much"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ada","text":"does it cost? Five euros."}),
+        ];
+        let mut board = MeetingTopics::default();
+        let data = json!({"changes":[
+            {"title":"Cost","kind":"question","turn_id":2,"intent":"cost","question_turn_ids":[1,2],"question_text":"How much does it cost?","quote":"does it cost?"},
+            {"title":"Cost","kind":"observation","turn_id":2,"intent":"cost","quote":"Five euros.","known":"Five euros","state":"answered"}
+        ]});
+        merge(&mut board, &[], &turns, 0..2, &data, Some("")).unwrap();
+        let q = &board.topics[0].questions[0];
+        assert_eq!(q.sources.len(), 2);
+        assert_eq!(q.sources[1]["quote"], "does it cost?");
+        assert!(!q.pending());
+    }
+
     #[test]
     fn repeated_question_is_not_an_answer_quote() {
         let turns = [
@@ -1469,6 +1707,89 @@ mod tests {
         merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[{"id":before[0].fields["id"],"kind":"question","intent":"mute","turn_id":2,"quote":"Can we mute it?","asked":1,"state":"answered","known":"Yes","gaps":[]}]}),Some("")).unwrap();
         assert!(board.topics[0].questions[0].pending());
         assert!(open(&board.topics[0]));
+    }
+
+    #[test]
+    fn same_turn_uncertainty_is_kept_and_deferral_requires_confirmed_attribution() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for state in ["tentative", "unknown", "partial", "deferred"] {
+                let turns = [
+                    json!({"index":0,"turn_id":5,"speaker":speaker,"text":"How much? To be confirmed."}),
+                ];
+                let mut board = MeetingTopics::default();
+                let gaps = if state == "partial" {
+                    vec!["Tax"]
+                } else {
+                    vec![]
+                };
+                let data = json!({"changes":[
+                    {"title":"Cost","kind":"question","turn_id":5,"intent":"cost","text":"How much?","quote":"How much?"},
+                    {"title":"Cost","turn_id":5,"intent":"cost","quote":"To be confirmed.","known":"Pending confirmation","state":state,"speaker_independent":true,"gaps":gaps}
+                ]});
+                merge(&mut board, &[], &turns, 0..1, &data, Some("")).unwrap();
+                let q = &board.topics[0].questions[0];
+                let blocked = state == "deferred" && speaker != "Ada";
+                assert_eq!(json!(q.state), if blocked { "open" } else { state });
+                assert_eq!(q.answer.is_some(), !blocked);
+                assert_eq!(q.pending(), state != "deferred" || blocked);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_short_answers_can_follow_distinct_question_clauses() {
+        let turns = [
+            json!({"index":0,"turn_id":7,"speaker":"Ada","text":"Smaller? Smaller? Yes. Does it fit? Yes."}),
+        ];
+        let mut board = MeetingTopics::default();
+        let mut changes = vec![];
+        for (intent, question) in [("size", "Smaller?"), ("fit", "Does it fit?")] {
+            changes.push(json!({"title":"Dimensions","kind":"question","turn_id":7,"intent":intent,"text":question,"quote":question}));
+            changes.push(json!({"title":"Dimensions","kind":"observation","turn_id":7,"intent":intent,"quote":"Yes.","known":"Yes","state":"answered"}));
+        }
+        merge(
+            &mut board,
+            &[],
+            &turns,
+            0..1,
+            &json!({"changes":changes}),
+            Some(""),
+        )
+        .unwrap();
+        let topic = &board.topics[0];
+        assert_eq!(topic.questions.len(), 2);
+        assert!(
+            topic
+                .questions
+                .iter()
+                .all(|q| q.state == AnswerState::Answered)
+        );
+    }
+
+    #[test]
+    fn same_turn_answer_needs_a_distinct_later_quote() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for (quote, closed) in [
+                ("Smaller.", true),
+                ("Same size?", false),
+                ("Earlier.", false),
+                ("size? Smaller.", false),
+            ] {
+                let turns = [
+                    json!({"index":0,"turn_id":5,"speaker":speaker,"text":"Earlier. Same size? Smaller."}),
+                ];
+                let mut board = MeetingTopics::default();
+                let data = json!({"changes":[
+                    {"title":"Size","kind":"question","turn_id":5,"intent":"compare","text":"Same size?","quote":"Same size?","asked":0},
+                    {"title":"Size","kind":"observation","turn_id":5,"intent":"compare","quote":quote,"known":"Smaller","state":"answered","speaker_independent":true}
+                ]});
+                merge(&mut board, &[], &turns, 0..1, &data, Some("")).unwrap();
+                let q = &board.topics[0].questions[0];
+                assert_eq!(q.sources[0]["quote"], "Same size?");
+                assert_eq!(q.pending(), !closed);
+                assert_eq!(open(&board.topics[0]), !closed);
+            }
+        }
     }
 
     #[test]

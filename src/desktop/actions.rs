@@ -638,7 +638,8 @@ impl Desktop {
         let mut rows = (*self.turns).clone();
         let mut lines = (*self.lines).clone();
         let mut accepted = Vec::new();
-        for update in changes {
+        let mut terms = Vec::new();
+        for mut update in changes {
             let Some(i) = rows.iter().position(|r| {
                 r.turn_id == update.turn_id
                     && r.raw_text == update.raw_text
@@ -655,6 +656,12 @@ impl Desktop {
                 continue;
             };
             lines[i] = format!("{label} · {}", update.visible());
+            terms.append(&mut update.correction_terms);
+            if let Some(c) = &update.correction
+                && c.vocabulary
+            {
+                terms.push(c.likely.clone());
+            }
             rows[i] = update.clone();
             accepted.push(update);
         }
@@ -664,17 +671,15 @@ impl Desktop {
         if let Some(id) = &self.id {
             crate::correct_words(&self.backend, id, &accepted)?;
         }
-        for r in accepted {
-            if let Some(c) = r.correction
-                && c.vocabulary
-                && crate::discovery::dictionary_term(&c.likely)
+        for term in terms {
+            if crate::discovery::dictionary_term(&term)
                 && !self
                     .session
                     .corrected_terms
                     .iter()
-                    .any(|v| v.to_lowercase() == c.likely.to_lowercase())
+                    .any(|v| v.to_lowercase() == term.to_lowercase())
             {
-                self.session.corrected_terms.push(c.likely);
+                self.session.corrected_terms.push(term);
             }
         }
         self.offer_corrections();

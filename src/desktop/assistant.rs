@@ -50,7 +50,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
-            if row.visible() != row.evidence_text() {
+            // Accepted reinterpretations and edits restoring the original
+            // wording also count as reviewed, even if both strings match.
+            if row.manual_edit.is_some() || row.correction.is_some() || row.visible() != row.evidence_text() {
                 turn["display_text"] = json!(row.visible());
             }
             turn
@@ -174,7 +176,10 @@ pub(super) fn merge_memory(
         context.notes,
     )
     .ok_or(bad)?;
-    let corrections = conversation::corrections(&data, &rows[new.start.saturating_sub(3)..new.end]);
+    let corrections = conversation::corrections(
+        &data,
+        &rows[crate::notes::correction_start(new.start)..new.end],
+    );
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
         _ => (
@@ -2725,6 +2730,112 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Replays the December 27 monologue with the personal OpenAI profile"]
+    async fn monologue_replay() {
+        use crate::notes::{Account, Extra, ask};
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_MONOLOGUE_DIR").unwrap());
+        let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        let mut rows = store::load_turns(&dir, &text).unwrap();
+        assert_eq!(rows.len(), 125);
+        for row in &mut rows {
+            row.correction = None;
+            row.display_text = row.raw_text.clone();
+        }
+        let account = Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        std::fs::create_dir_all("_scratch").unwrap();
+        let scratch = tempfile::tempdir_in("_scratch").unwrap();
+        let session = crate::notes::Session::default();
+        let mut state = store::MeetingTopics::default();
+        let mut start = 0;
+        // Separate the question and answer. Batch the rest for a shorter replay.
+        let boundaries = [
+            5, 6, 7, 17, 26, 34, 43, 48, 57, 65, 75, 85, 95, 105, 115, 121,
+        ];
+        for end in boundaries.into_iter().chain([rows.len()]) {
+            let turns = super::turns(&text, &rows[..end], 0);
+            let extra = Extra {
+                first_new: start,
+                topics: state.topics.clone(),
+                turns: turns.clone(),
+                live: Some((session.clone(), scratch.path().into(), turns)),
+                hint_preferences: Some(super::prompt("hint_prompt").into()),
+                guidance: json!({"live_hints":true,"current":[]}),
+                ..Default::default()
+            };
+            let reply = ask(
+                &account,
+                "gpt-6.1-terra",
+                "memory",
+                super::prompt("summary_prompt"),
+                "",
+                "",
+                "",
+                &extra,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let raw = reply.text.unwrap();
+            let update = merge_memory(
+                &mut state,
+                &text,
+                &rows,
+                &raw,
+                start..end,
+                super::MemoryContext {
+                    live: None,
+                    active: &[],
+                    before: &extra.topics,
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+            println!(
+                "through {end}, plan={}, corrections={}",
+                reply.plan,
+                update.corrections.len()
+            );
+            for row in update.corrections {
+                let i = rows.iter().position(|r| r.turn_id == row.turn_id).unwrap();
+                println!("{}: {} => {}", row.turn_id, row.raw_text, row.visible());
+                rows[i] = row;
+            }
+            start = end;
+        }
+        let question = state
+            .topics
+            .iter()
+            .flat_map(|t| &t.questions)
+            .find(|q| q.sources.iter().any(|s| s["turn_id"] == 6))
+            .unwrap();
+        assert!(!question.pending());
+        assert_eq!(question.answer.as_ref().unwrap()["turn_id"], 7);
+        for (id, expected) in [
+            (5, "jeden do jednego"),
+            (31, "pikantny"),
+            (45, "zapach"),
+            (120, "masę"),
+        ] {
+            let row = rows.iter().find(|r| r.turn_id == id).unwrap();
+            assert!(
+                row.visible().to_lowercase().contains(expected)
+                    && row.correction.as_ref().is_some_and(|c| !c.vocabulary),
+                "turn {id}"
+            );
+        }
+        assert!(
+            rows.iter()
+                .find(|r| r.turn_id == 59)
+                .unwrap()
+                .visible()
+                .contains("flavor enhancer")
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "Runs a synthetic three-step energy discussion with the personal OpenAI profile"]
     async fn spoken_question_replay() {
         use crate::notes::{Account, Extra, ask};
@@ -2812,7 +2923,7 @@ mod tests {
         let session = crate::notes::Session::default();
         let mut text = String::new();
         let mut live = vec![];
-        for (i,line) in ["[00:02] Ada · The release is on Friday. We still need a rollback threshold. Can you propose one?",
+        for (i,line) in ["[00:02] Ada · The API release is on Friday. We still need a rollback threshold. Can you propose one?",
             "[00:20] Adam · Przejdźmy do osobnego tematu. Koszt biura wzrósł o 40 procent. Czy możesz poprosić o rozbicie faktury?"].iter().enumerate(){
             if i>0{text.push('\n');}
             text.push_str(line);
@@ -2829,6 +2940,7 @@ mod tests {
             let raw=reply.text.unwrap();
             println!("batch {i}: {raw}");
             let update=merge_memory(&mut state,&text,&rows,&raw,i..i+1,super::MemoryContext{live:None,active:&[],before:&extra.topics,notes:Some("")}).unwrap();
+            assert!(update.corrections.is_empty());
             let mut run=super::hints::HintRun{invited:true,..Default::default()};
             run.publish_items(&update.hints,&mut state,&mut live,i as u64*18000);
         }
@@ -3477,6 +3589,25 @@ mod tests {
         );
     }
     #[test]
+    fn accepted_wording_stays_marked_even_when_it_matches_evidence() {
+        let text = "[00:01] Ja · Same\n[00:02] Ada · Corrected";
+        let mut rows = TranscriptTurn::legacy(text);
+        rows[0].manual_edit = Some("Same".into());
+        rows[1].raw_text = "Original".into();
+        rows[1].correction = Some(store::Correction {
+            vocabulary: false,
+            heard: "Original".into(),
+            likely: "Corrected".into(),
+            reason: "repair".into(),
+            confidence: 1.,
+            source: "reinterpret".into(),
+        });
+        for turn in super::turns(text, &rows, 0) {
+            assert_eq!(turn["display_text"], turn["text"]);
+        }
+    }
+
+    #[test]
     fn muted_rows_keep_ids_but_cannot_supply_analysis_evidence() {
         let text =
             "[00:01] Ja · Test\n[00:02] Ja (muted) · Aside\n[00:03] Ja → Minuta · Add a topic";
@@ -3631,6 +3762,28 @@ mod tests {
             assert_eq!(v.hints.len(),1);
             assert!(v.session.hint_run.is_none());
         }));
+    }
+
+    #[gpui_kit::test]
+    fn combined_repairs_suggest_only_the_individual_term(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx,|entity,_,cx|{
+            entity.update(cx,|v,cx|{
+                let dir=v.backend.root.join(v.id.as_ref().unwrap());
+                let original="[00:02] Ja · Meat at Balmatros Towers";
+                store::replace(&store::transcript_path(&dir).unwrap(),original).unwrap();
+                v.captions(original.into(),cx);
+                let data=json!({"corrections":[
+                    {"turn_id":1,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Name","confidence":0.99,"vocabulary":true},
+                    {"turn_id":1,"heard":"Meat","likely":"Meet","reason":"Verb","confidence":0.99,"vocabulary":false}
+                ]});
+                v.apply_corrections(conversation::corrections(&data,&v.turns),cx).unwrap();
+                assert!(v.transcript.ends_with("Meet at Albatross Towers"));
+                assert_eq!(v.session.corrected_terms,["Albatross Towers"]);
+                assert_eq!(v.suggestions[0]["value"],"Albatross Towers");
+                assert!(v.turns[0].correction_terms.is_empty());
+            });
+        });
     }
 
     #[gpui_kit::test]
