@@ -266,7 +266,18 @@ fn update_question(
     {
         return false;
     }
-    if readback && !later_in_turn {
+    let continuation = later_in_turn
+        && q.sources.last().is_some_and(|last| {
+            let clause = hint_key(last["quote"].as_str().unwrap_or_default());
+            clause != hint_key(&q.text)
+                && !q.sources.iter().any(|s| {
+                    s["turn_id"] != proof["turn_id"]
+                        && s["quote"]
+                            .as_str()
+                            .is_some_and(|earlier| hint_key(earlier) == clause)
+                })
+        });
+    if readback && !continuation {
         q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
         sources.retain(|s| s["turn_id"] != proof["turn_id"]);
     }
@@ -1589,8 +1600,8 @@ mod tests {
     #[test]
     fn readback_with_a_negative_answer_closes_an_earlier_question() {
         let turns = [
-            json!({"turn_id":34,"index":0,"speaker":"Ja","text":"Can we mute it?"}),
-            json!({"turn_id":126,"index":1,"speaker":"Ja","text":"Can we mute it? We decided against it."}),
+            json!({"turn_id":34,"index":0,"time":"00:01","speaker":"Ja","text":"Can we mute it?"}),
+            json!({"turn_id":126,"index":1,"time":"00:02","speaker":"Ja","text":"Can we mute it? We decided against it."}),
         ];
         let mut board = MeetingTopics::default();
         merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
@@ -1616,9 +1627,33 @@ mod tests {
             assert_eq!(q.sources.len(), 1);
             assert_eq!(q.sources[0]["turn_id"], 34);
             assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
+            let text = "[00:01] Ja · Can we mute it?\n[00:02] Ja (muted) · Can we mute it? We decided against it.";
+            let mut rows = crate::store::TranscriptTurn::legacy(text);
+            rows[0].turn_id = 34;
+            rows[1].turn_id = 126;
+            reconcile_turns(&mut current, text, &rows);
+            assert!(current.topics[0].questions[0].pending());
             changes.as_array_mut().unwrap().reverse();
         }
     }
+    #[test]
+    fn answer_after_a_split_question_keeps_both_clauses() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"speaker":"Ada","text":"How much"}),
+            json!({"turn_id":2,"index":1,"speaker":"Ada","text":"does it cost? Five euros."}),
+        ];
+        let mut board = MeetingTopics::default();
+        let data = json!({"changes":[
+            {"title":"Cost","kind":"question","turn_id":2,"intent":"cost","question_turn_ids":[1,2],"question_text":"How much does it cost?","quote":"does it cost?"},
+            {"title":"Cost","kind":"observation","turn_id":2,"intent":"cost","quote":"Five euros.","known":"Five euros","state":"answered"}
+        ]});
+        merge(&mut board, &[], &turns, 0..2, &data, Some("")).unwrap();
+        let q = &board.topics[0].questions[0];
+        assert_eq!(q.sources.len(), 2);
+        assert_eq!(q.sources[1]["quote"], "does it cost?");
+        assert!(!q.pending());
+    }
+
     #[test]
     fn repeated_question_is_not_an_answer_quote() {
         let turns = [
