@@ -435,6 +435,7 @@ pub(super) fn merge(
     memory.as_object_mut()?.remove("reviews");
     let mut proposals = vec![];
     let prior_len = state.topics.len();
+    let mut reopened = std::collections::BTreeSet::new();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -498,7 +499,7 @@ pub(super) fn merge(
             if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
                 || old.is_some_and(|prior| {
-                    (!open(prior) && !returning)
+                    (!open(prior) && !returning && !reopened.contains(&i))
                         || prior.title != item.title
                         || prior.fields.get("id") != item.fields.get("id")
                         || prior.fields.get("manual") != item.fields.get("manual")
@@ -781,6 +782,11 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
+            // A question can reopen a closed topic before its answer arrives
+            // in this same update. The original snapshot still says closed.
+            if !open(&state.topics[i]) && open(&item) {
+                reopened.insert(i);
+            }
             state.topics[i] = item;
         } else {
             state.topics.push(item);
@@ -1602,6 +1608,32 @@ mod tests {
         assert!(!q.pending());
         assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 9);
     }
+    #[test]
+    fn a_reopened_topic_accepts_its_answer_in_the_same_update() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for same_turn in [false, true] {
+                let turns = [
+                    json!({"turn_id":1,"index":0,"speaker":speaker,"text":if same_turn {"Heavier? Lighter."} else {"Heavier?"}}),
+                    json!({"turn_id":2,"index":1,"speaker":speaker,"text":"Lighter."}),
+                ];
+                let mut board: MeetingTopics = serde_json::from_value(json!({"topics":[
+                    {"id":"dimensions","title":"Size","status":"covered","manual":false}
+                ]}))
+                .unwrap();
+                let before = board.topics.clone();
+                let end = if same_turn { 1 } else { 2 };
+                let data = json!({"changes":[
+                    {"id":"dimensions","turn_id":1,"kind":"question","intent":"weight","quote":"Heavier?","text":"Heavier?"},
+                    {"id":"dimensions","turn_id":end,"kind":"observation","intent":"weight","quote":"Lighter.","known":"Lighter","state":"answered","speaker_independent":true}
+                ]});
+                merge(&mut board, &before, &turns, 0..end, &data, Some("")).unwrap();
+                let topic = &board.topics[0];
+                assert!(!open(topic));
+                assert_eq!(topic.questions[0].answer.as_ref().unwrap()["turn_id"], end);
+            }
+        }
+    }
+
     #[test]
     fn readback_with_a_negative_answer_closes_an_earlier_question() {
         let turns = [
