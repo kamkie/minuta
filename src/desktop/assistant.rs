@@ -50,7 +50,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
-            if row.visible() != row.evidence_text() {
+            // Accepted reinterpretations and edits restoring the original
+            // wording also count as reviewed, even if both strings match.
+            if row.manual_edit.is_some() || row.correction.is_some() || row.visible() != row.evidence_text() {
                 turn["display_text"] = json!(row.visible());
             }
             turn
@@ -3585,6 +3587,25 @@ mod tests {
                 .all(|t| t.fields["evidence"]["turn_id"].is_number())
         );
     }
+    #[test]
+    fn accepted_wording_stays_marked_even_when_it_matches_evidence() {
+        let text = "[00:01] Ja · Same\n[00:02] Ada · Corrected";
+        let mut rows = TranscriptTurn::legacy(text);
+        rows[0].manual_edit = Some("Same".into());
+        rows[1].raw_text = "Original".into();
+        rows[1].correction = Some(store::Correction {
+            vocabulary: false,
+            heard: "Original".into(),
+            likely: "Corrected".into(),
+            reason: "repair".into(),
+            confidence: 1.,
+            source: "reinterpret".into(),
+        });
+        for turn in super::turns(text, &rows, 0) {
+            assert_eq!(turn["display_text"], turn["text"]);
+        }
+    }
+
     #[test]
     fn muted_rows_keep_ids_but_cannot_supply_analysis_evidence() {
         let text =
