@@ -110,6 +110,29 @@ fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool 
         })
 }
 
+fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
+    let Some(text) = turn["text"].as_str() else {
+        return false;
+    };
+    let Some(intent) = change["intent"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(change["state"].as_str(), Some("answered" | "negative"))
+        && text.matches(answer).count() == 1
+        && item.questions.iter().any(|q| {
+            q.intent == intent
+                && q.sources.last().is_some_and(|s| {
+                    s["turn_id"] == turn["turn_id"]
+                        && s["quote"].as_str().is_some_and(|asked| {
+                            text.matches(asked).count() == 1
+                                && text
+                                    .split_once(asked)
+                                    .is_some_and(|(_, tail)| tail.contains(answer))
+                        })
+                })
+        })
+}
+
 fn update_question(
     item: &mut Topic,
     change: &Value,
@@ -117,6 +140,7 @@ fn update_question(
     gaps: &[String],
     turns: &[Value],
     first: usize,
+    later_in_turn: bool,
 ) -> bool {
     use AnswerState::*;
     let intent = field(change, "intent", 600);
@@ -173,7 +197,11 @@ fn update_question(
         {
             return true;
         }
-        sources.push(evidence(t, text));
+        if status == Open && change["kind"] == "question" && index == end {
+            sources.push(proof.clone());
+        } else {
+            sources.push(evidence(t, text));
+        }
     }
     let existing = existing.or_else(|| {
         item.questions.iter().position(|q| {
@@ -238,7 +266,7 @@ fn update_question(
     {
         return false;
     }
-    if readback {
+    if readback && !later_in_turn {
         q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
         sources.retain(|s| s["turn_id"] != proof["turn_id"]);
     }
@@ -260,10 +288,11 @@ fn update_question(
             .join(" ");
     }
     if status != Open {
-        if q.sources
-            .iter()
-            .any(|s| s["index"].as_u64().is_some_and(|i| i as usize >= end))
-        {
+        if q.sources.iter().any(|s| {
+            s["index"]
+                .as_u64()
+                .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
+        }) {
             return false;
         }
         q.answer = Some(proof.clone());
@@ -520,6 +549,7 @@ pub(super) fn merge(
             }
         });
         let readback = answers_earlier_question(&item, change, turn);
+        let later_in_turn = answers_later_in_turn(&item, change, turn, &quote);
         if readback
             && item.questions.iter().any(|q| {
                 change["intent"] == q.intent
@@ -551,6 +581,7 @@ pub(super) fn merge(
         if resolved
             && status != "deferred"
             && !readback
+            && !later_in_turn
             && item.fields.get("asked").is_some_and(|q| {
                 let same = if q["turn_id"].is_u64() {
                     q["turn_id"] == turn["turn_id"]
@@ -568,7 +599,15 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
-        if !update_question(&mut item, change, &proof, &gaps, turns, new.start) {
+        if !update_question(
+            &mut item,
+            change,
+            &proof,
+            &gaps,
+            turns,
+            new.start,
+            later_in_turn,
+        ) {
             continue;
         }
         // A tentative name can support an identity-independent answer. Check
@@ -576,7 +615,7 @@ pub(super) fn merge(
         if resolved
             && turn["speaker"].as_str().is_some_and(|s| s.ends_with("(?)"))
             && !(change["speaker_independent"] == true
-                && answers_earlier_question(&item, change, turn)
+                && (later_in_turn || answers_earlier_question(&item, change, turn))
                 && item
                     .questions
                     .iter()
@@ -1539,6 +1578,32 @@ mod tests {
         merge(&mut board,&before,&turns,1..2,&json!({"phase":"discussion","changes":[{"id":before[0].fields["id"],"kind":"question","intent":"mute","turn_id":2,"quote":"Can we mute it?","asked":1,"state":"answered","known":"Yes","gaps":[]}]}),Some("")).unwrap();
         assert!(board.topics[0].questions[0].pending());
         assert!(open(&board.topics[0]));
+    }
+
+    #[test]
+    fn same_turn_answer_needs_a_distinct_later_quote() {
+        for speaker in ["Ada", "Speaker 1 (?)"] {
+            for (quote, closed) in [
+                ("Smaller.", true),
+                ("Same size?", false),
+                ("Earlier.", false),
+                ("size? Smaller.", false),
+            ] {
+                let turns = [
+                    json!({"index":0,"turn_id":5,"speaker":speaker,"text":"Earlier. Same size? Smaller."}),
+                ];
+                let mut board = MeetingTopics::default();
+                let data = json!({"changes":[
+                    {"title":"Size","kind":"question","turn_id":5,"intent":"compare","text":"Same size?","quote":"Same size?","asked":0},
+                    {"title":"Size","kind":"observation","turn_id":5,"intent":"compare","quote":quote,"known":"Smaller","state":"answered","speaker_independent":true}
+                ]});
+                merge(&mut board, &[], &turns, 0..1, &data, Some("")).unwrap();
+                let q = &board.topics[0].questions[0];
+                assert_eq!(q.sources[0]["quote"], "Same size?");
+                assert_eq!(q.pending(), !closed);
+                assert_eq!(open(&board.topics[0]), !closed);
+            }
+        }
     }
 
     #[test]
