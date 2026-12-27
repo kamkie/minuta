@@ -2745,6 +2745,7 @@ mod tests {
             root: dir.parent().unwrap(),
             profile: "personal",
         };
+        std::fs::create_dir_all("_scratch").unwrap();
         let scratch = tempfile::tempdir_in("_scratch").unwrap();
         let session = crate::notes::Session::default();
         let mut state = store::MeetingTopics::default();
