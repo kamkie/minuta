@@ -119,7 +119,7 @@ impl Desktop {
                 } else {
                     "Retry"
                 });
-                let action = failed.map_or_else(|| A::Retry(i), A::RetryFailed);
+                let action = failed.map_or(A::Retry(i), A::RetryFailed);
                 card = card.child(self.small(t("No saved answer."))).child(
                     self.control(action, label, false, self.can_ask(), cx)
                         .child(label),
