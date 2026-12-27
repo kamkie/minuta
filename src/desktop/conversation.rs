@@ -180,6 +180,7 @@ fn update_question(
             ids.push(id);
         }
     }
+    let split = ids.iter().any(|id| proof["turn_id"] != *id);
     let mut sources = vec![];
     for id in ids {
         let Some((index, t)) = turns.iter().enumerate().find(|(_, t)| t["turn_id"] == id) else {
@@ -198,7 +199,11 @@ fn update_question(
             return true;
         }
         if status == Open && change["kind"] == "question" && index == end {
-            sources.push(proof.clone());
+            let mut clause = proof.clone();
+            if split {
+                clause["continuation"] = json!(true);
+            }
+            sources.push(clause);
         } else {
             sources.push(evidence(t, text));
         }
@@ -266,17 +271,12 @@ fn update_question(
     {
         return false;
     }
+    // Only a question explicitly spanning multiple source IDs needs the
+    // answering turn as a source. A paraphrased readback stands on its own.
     let continuation = later_in_turn
-        && q.sources.last().is_some_and(|last| {
-            let clause = hint_key(last["quote"].as_str().unwrap_or_default());
-            clause != hint_key(&q.text)
-                && !q.sources.iter().any(|s| {
-                    s["turn_id"] != proof["turn_id"]
-                        && s["quote"]
-                            .as_str()
-                            .is_some_and(|earlier| hint_key(earlier) == clause)
-                })
-        });
+        && q.sources
+            .last()
+            .is_some_and(|last| last["continuation"] == true);
     if readback && !continuation {
         q.sources.retain(|s| s["turn_id"] != proof["turn_id"]);
         sources.retain(|s| s["turn_id"] != proof["turn_id"]);
@@ -1636,41 +1636,45 @@ mod tests {
 
     #[test]
     fn readback_with_a_negative_answer_closes_an_earlier_question() {
-        let turns = [
-            json!({"turn_id":34,"index":0,"time":"00:01","speaker":"Ja","text":"Can we mute it?"}),
-            json!({"turn_id":126,"index":1,"time":"00:02","speaker":"Ja","text":"Can we mute it? We decided against it."}),
-        ];
-        let mut board = MeetingTopics::default();
-        merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
-        let before = board.topics.clone();
-        let id = &before[0].fields["id"];
-        let mut changes = json!([
-            {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":"Can we mute it?","text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
-            {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
-        ]);
-        for _ in 0..2 {
-            let mut current = board.clone();
-            merge(
-                &mut current,
-                &before,
-                &turns,
-                1..2,
-                &json!({"phase":"discussion","changes":changes}),
-                Some(""),
-            )
-            .unwrap();
-            let q = &current.topics[0].questions[0];
-            assert_eq!(q.state, AnswerState::Negative);
-            assert_eq!(q.sources.len(), 1);
-            assert_eq!(q.sources[0]["turn_id"], 34);
-            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
-            let text = "[00:01] Ja · Can we mute it?\n[00:02] Ja (muted) · Can we mute it? We decided against it.";
-            let mut rows = crate::store::TranscriptTurn::legacy(text);
-            rows[0].turn_id = 34;
-            rows[1].turn_id = 126;
-            reconcile_turns(&mut current, text, &rows);
-            assert!(current.topics[0].questions[0].pending());
-            changes.as_array_mut().unwrap().reverse();
+        for repeated in ["Can we mute it?", "So can we mute this?"] {
+            let turns = [
+                json!({"turn_id":34,"index":0,"time":"00:01","speaker":"Ja","text":"Can we mute it?"}),
+                json!({"turn_id":126,"index":1,"time":"00:02","speaker":"Ja","text":format!("{repeated} We decided against it.")}),
+            ];
+            let mut board = MeetingTopics::default();
+            merge(&mut board,&[],&turns,0..1,&json!({"phase":"discussion","changes":[{"title":"Controls","kind":"question","intent":"mute","turn_id":34,"text":"Can we mute it?","quote":"Can we mute it?","state":"open"}]}),Some("")).unwrap();
+            let before = board.topics.clone();
+            let id = &before[0].fields["id"];
+            let mut changes = json!([
+                {"id":id,"kind":"question","intent":"mute","turn_id":126,"quote":repeated,"text":"Can we mute it?","question_turn_ids":[126],"state":"open"},
+                {"id":id,"kind":"observation","intent":"mute","turn_id":126,"quote":"We decided against it.","asked":1,"question_turn_ids":[126],"state":"negative","known":"No mute control planned.","gaps":[]}
+            ]);
+            for _ in 0..2 {
+                let mut current = board.clone();
+                merge(
+                    &mut current,
+                    &before,
+                    &turns,
+                    1..2,
+                    &json!({"phase":"discussion","changes":changes}),
+                    Some(""),
+                )
+                .unwrap();
+                let q = &current.topics[0].questions[0];
+                assert_eq!(q.state, AnswerState::Negative);
+                assert_eq!(q.sources.len(), 1);
+                assert_eq!(q.sources[0]["turn_id"], 34);
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], 126);
+                let text = format!(
+                    "[00:01] Ja · Can we mute it?\n[00:02] Ja (muted) · {repeated} We decided against it."
+                );
+                let mut rows = crate::store::TranscriptTurn::legacy(&text);
+                rows[0].turn_id = 34;
+                rows[1].turn_id = 126;
+                reconcile_turns(&mut current, &text, &rows);
+                assert!(current.topics[0].questions[0].pending());
+                changes.as_array_mut().unwrap().reverse();
+            }
         }
     }
     #[test]
