@@ -604,6 +604,10 @@ pub struct TranscriptTurn {
     pub raw_text: String,
     pub display_text: String,
     pub correction: Option<Correction>,
+    // Individual vocabulary candidates travel with a combined live update
+    // until the UI accepts it. Only the reversible text edit is archived.
+    #[serde(skip)]
+    pub correction_terms: Vec<String>,
     pub manual_edit: Option<String>,
 }
 
@@ -615,6 +619,7 @@ impl TranscriptTurn {
             raw_text: text.into(),
             display_text: text.into(),
             correction: None,
+            correction_terms: Vec::new(),
             manual_edit: None,
         }
     }

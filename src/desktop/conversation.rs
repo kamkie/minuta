@@ -1052,6 +1052,11 @@ pub(super) fn corrections(
             combined.heard = next.raw_text[start..next.raw_text.len() - tail].into();
             combined.likely = next.display_text[start..next.display_text.len() - tail].into();
             combined.vocabulary = false;
+            next.correction_terms = edits
+                .iter()
+                .filter(|(_, c)| c.vocabulary)
+                .map(|(_, c)| c.likely.clone())
+                .collect();
             for (_, edit) in &edits[1..] {
                 combined.confidence = combined.confidence.min(edit.confidence);
                 combined.reason.push(' ');

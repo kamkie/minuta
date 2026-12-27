@@ -3765,6 +3765,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn combined_repairs_suggest_only_the_individual_term(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx,|entity,_,cx|{
+            entity.update(cx,|v,cx|{
+                let dir=v.backend.root.join(v.id.as_ref().unwrap());
+                let original="[00:02] Ja · Meat at Balmatros Towers";
+                store::replace(&store::transcript_path(&dir).unwrap(),original).unwrap();
+                v.captions(original.into(),cx);
+                let data=json!({"corrections":[
+                    {"turn_id":1,"heard":"Balmatros Towers","likely":"Albatross Towers","reason":"Name","confidence":0.99,"vocabulary":true},
+                    {"turn_id":1,"heard":"Meat","likely":"Meet","reason":"Verb","confidence":0.99,"vocabulary":false}
+                ]});
+                v.apply_corrections(conversation::corrections(&data,&v.turns),cx).unwrap();
+                assert!(v.transcript.ends_with("Meet at Albatross Towers"));
+                assert_eq!(v.session.corrected_terms,["Albatross Towers"]);
+                assert_eq!(v.suggestions[0]["value"],"Albatross Towers");
+                assert!(v.turns[0].correction_terms.is_empty());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
     fn corrected_turn_and_manual_override_keep_raw_evidence(cx: &mut gpui_kit::TestAppContext) {
         let f = crate::desktop::tests::Fixture::new(cx, true);
         f.run(cx,|entity,_,cx|{
