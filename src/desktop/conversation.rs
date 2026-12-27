@@ -120,19 +120,16 @@ fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &st
     matches!(
         change["state"].as_str(),
         Some("partial" | "tentative" | "unknown" | "answered" | "negative" | "deferred")
-    ) && text.matches(answer).count() == 1
-        && item.questions.iter().any(|q| {
-            q.intent == intent
-                && q.sources.last().is_some_and(|s| {
-                    s["turn_id"] == turn["turn_id"]
-                        && s["quote"].as_str().is_some_and(|asked| {
-                            text.matches(asked).count() == 1
-                                && text
-                                    .split_once(asked)
-                                    .is_some_and(|(_, tail)| tail.contains(answer))
-                        })
-                })
-        })
+    ) && item.questions.iter().any(|q| {
+        q.intent == intent
+            && q.sources.last().is_some_and(|s| {
+                s["turn_id"] == turn["turn_id"]
+                    && s["quote"].as_str().is_some_and(|asked| {
+                        text.rsplit_once(asked)
+                            .is_some_and(|(_, tail)| tail.contains(answer))
+                    })
+            })
+    })
 }
 
 fn update_question(
@@ -1737,6 +1734,36 @@ mod tests {
                 assert_eq!(q.pending(), state != "deferred" || blocked);
             }
         }
+    }
+
+    #[test]
+    fn repeated_short_answers_can_follow_distinct_question_clauses() {
+        let turns = [
+            json!({"index":0,"turn_id":7,"speaker":"Ada","text":"Smaller? Smaller? Yes. Does it fit? Yes."}),
+        ];
+        let mut board = MeetingTopics::default();
+        let mut changes = vec![];
+        for (intent, question) in [("size", "Smaller?"), ("fit", "Does it fit?")] {
+            changes.push(json!({"title":"Dimensions","kind":"question","turn_id":7,"intent":intent,"text":question,"quote":question}));
+            changes.push(json!({"title":"Dimensions","kind":"observation","turn_id":7,"intent":intent,"quote":"Yes.","known":"Yes","state":"answered"}));
+        }
+        merge(
+            &mut board,
+            &[],
+            &turns,
+            0..1,
+            &json!({"changes":changes}),
+            Some(""),
+        )
+        .unwrap();
+        let topic = &board.topics[0];
+        assert_eq!(topic.questions.len(), 2);
+        assert!(
+            topic
+                .questions
+                .iter()
+                .all(|q| q.state == AnswerState::Answered)
+        );
     }
 
     #[test]
