@@ -91,7 +91,7 @@ fn corrected_guidance(
                 .collect::<String>()
         );
         guidance["spelling_review"] = json!(
-            "The audio pass recovered a short possible name. Check its phonetic spelling using the following spelling_context. When the complete name and context strongly identify a standard spelling, return a corrections entry for corrected_turn, with heard copied exactly from corrected_text and likely giving the close spelling. Use the spelling in the summary, quoting corrected_text for evidence. Keep ordinary phrases generic."
+            "Check the short audio reading against the preceding transcript and the following spelling_context. Separate run-together titles, names and places. If the pronunciation and context strongly identify the standard spelling, return a corrections entry for corrected_turn with the affected words copied exactly from corrected_text in heard and the close spelling in likely. Use the spelling in the summary, quoting corrected_text for evidence. Keep ordinary phrases generic."
         );
     }
     guidance["corrected_turn"] = json!(row.turn_id);
@@ -249,7 +249,7 @@ pub(super) fn merge_memory(
     if new.len() == 1
         && let Some(row) = rows.get(new.start)
         && row.short_reference()
-        && turns[new.start]["muted"] != true
+        && turns.get(new.start).is_some_and(|t| t["muted"] != true)
         && let Some(update) = conversation::reference_spelling(&data, row)
     {
         corrections.push(update);

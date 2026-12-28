@@ -1230,36 +1230,15 @@ pub(super) fn reference_spelling(
     let audio = TranscriptTurn::new(row.turn_id, row.visible());
     let proposal = corrections(data, &[audio]).pop()?;
     let mut edit = proposal.correction?;
-    // Bound the edit distance on the changed fragment, not on surrounding
-    // context. A name spelling must not substitute a different number.
-    let letters = |s: &str| {
-        s.to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .collect::<Vec<_>>()
+    let edits = if proposal.memory_edits.is_empty() {
+        std::slice::from_ref(&edit)
+    } else {
+        &proposal.memory_edits
     };
-    let a = letters(&edit.heard);
-    let b = letters(&edit.likely);
-    if a.is_empty()
-        || b.is_empty()
-        || edit
-            .heard
-            .chars()
-            .chain(edit.likely.chars())
-            .any(char::is_numeric)
+    if !edits
+        .iter()
+        .all(|change| close_spelling(&change.heard, &change.likely))
     {
-        return None;
-    }
-    let mut distance = (0..=b.len()).collect::<Vec<_>>();
-    for (i, c) in a.iter().enumerate() {
-        let mut previous = distance[0];
-        distance[0] = i + 1;
-        for (j, d) in b.iter().enumerate() {
-            let cost = (previous + usize::from(c != d)).min(1 + distance[j].min(distance[j + 1]));
-            previous = std::mem::replace(&mut distance[j + 1], cost);
-        }
-    }
-    if distance[b.len()] * 2 > a.len().max(b.len()) {
         return None;
     }
     let mut next = row.clone();
@@ -1270,6 +1249,49 @@ pub(super) fn reference_spelling(
     next.correction = Some(edit);
     next.display_text = proposal.display_text;
     Some(next)
+}
+
+fn close_spelling(heard: &str, likely: &str) -> bool {
+    let mut old = heard.split_whitespace().collect::<Vec<_>>();
+    let mut new = likely.split_whitespace().collect::<Vec<_>>();
+    // Unchanged context must not increase the distance allowed for a name.
+    while !old.is_empty() && old.last() == new.last() {
+        old.pop();
+        new.pop();
+    }
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[start..], &new[start..]);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == b.len() {
+        return a.iter().zip(b).all(|(s, t)| s == t || close_letters(s, t));
+    }
+    close_letters(&a.join(" "), &b.join(" "))
+}
+
+fn close_letters(heard: &str, likely: &str) -> bool {
+    let letters = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect::<Vec<_>>()
+    };
+    let a = letters(heard);
+    let b = letters(likely);
+    if a.is_empty() || b.is_empty() || heard.chars().chain(likely.chars()).any(char::is_numeric) {
+        return false;
+    }
+    let mut distance = (0..=b.len()).collect::<Vec<_>>();
+    for (i, c) in a.iter().enumerate() {
+        let mut previous = distance[0];
+        distance[0] = i + 1;
+        for (j, d) in b.iter().enumerate() {
+            let cost = (previous + usize::from(c != d)).min(1 + distance[j].min(distance[j + 1]));
+            previous = std::mem::replace(&mut distance[j + 1], cost);
+        }
+    }
+    distance[b.len()] * 2 <= a.len().max(b.len())
 }
 
 #[cfg(test)]
@@ -1292,6 +1314,23 @@ mod tests {
         assert_eq!(fixed.visible(), "Mr. John Smythe");
         assert_eq!(fixed.evidence_text(), "Mr. Jon Smythe");
         assert_eq!(fixed.raw_text, "Mister");
+        let mut manual = fixed.clone();
+        manual.manual_edit = Some("Dr. Lee".into());
+        assert_eq!(manual.visible(), "Dr. Lee");
+        assert!(manual.supports_result("Dr. Lee"));
+        assert!(!manual.supports_result("Jon"));
+        assert_eq!(manual.evidence_text(), "Mr. Jon Smythe");
+        assert!(!close_spelling(
+            "Here is the bishop Paul",
+            "Here is the bishop Peter"
+        ));
+        assert!(!close_spelling("Mr. Jon Smythe", "Mr. Charles Smythe"));
+        assert!(close_spelling(
+            "4th century Jon Smythe",
+            "4th century John Smythe"
+        ));
+        assert!(!close_spelling("Jon 4th", "John 5th"));
+        assert!(!close_spelling("Jon Smythe Paul", "John Smythe Peter"));
         assert!(reference_spelling(&data("Elizabeth"), &row).is_none());
         assert!(reference_spelling(&data("Jon2"), &row).is_none());
         row.manual_edit = Some("Jon".into());
