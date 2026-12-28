@@ -9,18 +9,24 @@ async fn nemotron_before_stop() {
     let path = root.join("audio.flac");
     let ms = crate::recording::duration_ms(&path).unwrap();
     let rows = crate::store::document(&root).unwrap().turns;
+    let remote = rows
+        .iter()
+        .filter(|r| r.span.is_some_and(|s| s.source == 1))
+        .collect::<Vec<_>>();
     let mut spans = rows
         .iter()
         .filter_map(|r| r.span.filter(|s| s.source == 1))
         .peekable();
     let dir = tempfile::tempdir().unwrap();
     let feed = Feed::default();
-    let worker = crate::voices::Worker::start(&feed, dir.path());
+    feed.lock().unwrap().languages = config().languages;
+    let worker = crate::voices::Worker::start(&feed, dir.path(), true);
     let clock = Instant::now();
     let mut seen = BTreeSet::new();
     let mut drafts = BTreeSet::new();
     let mut turns = Turns::default();
     let mut next = 0;
+    let mut split_at = BTreeSet::new();
     for base in (0..ms).step_by(30000) {
         let clip = crate::recording::computer_clip(&path, base, (ms - base).min(30000)).unwrap();
         for (i, chunk) in clip.chunks(1200).enumerate() {
@@ -34,6 +40,17 @@ async fn nemotron_before_stop() {
                 pcm,
             });
             let mut c = feed.lock().unwrap();
+            for (&(start, _), row) in &c.turns {
+                if !row.dialogue.is_empty() && split_at.insert(start) {
+                    let end = c.spans[&(start, 1)].0;
+                    println!(
+                        "Split turn {} after {} ms, {} parts",
+                        row.turn_id,
+                        at.saturating_sub(end),
+                        row.dialogue.len()
+                    );
+                }
+            }
             if let Some(voice) = c.current_voice(at)
                 && seen.insert(voice.clone())
             {
@@ -72,14 +89,14 @@ async fn nemotron_before_stop() {
                     )
                     .unwrap();
                 let done = json!({"type":"conversation.item.input_audio_transcription.completed",
-                                  "item_id":id,"transcript":format!("Turn {next}")});
+                                  "item_id":id,"transcript":remote[next-1].raw_text});
                 turns.event(1, &done, &mut c).unwrap();
                 assert!(c.draft_starts.is_empty());
             }
         }
     }
     {
-        let c = feed.lock().unwrap();
+        let mut c = feed.lock().unwrap();
         let labeled = c
             .transcript()
             .lines()
@@ -93,8 +110,193 @@ async fn nemotron_before_stop() {
         );
         assert_eq!(c.voices.status, Some("ready"));
         assert!(seen.len() >= 2 && !drafts.is_empty() && labeled > 0 && mixed > 0);
+        assert!(split_at.len() >= 2);
+        let before = c.turns();
+        let mut voices = BTreeSet::new();
+        for r in &before {
+            if !r.dialogue.is_empty() {
+                assert_eq!(
+                    r.dialogue
+                        .iter()
+                        .map(|p| p.text.as_str())
+                        .collect::<String>(),
+                    r.visible()
+                );
+                voices.extend(
+                    r.dialogue
+                        .iter()
+                        .filter_map(|p| crate::speakers::number(&p.speaker)),
+                );
+            }
+        }
+        assert_eq!(voices.len(), seen.len());
+        // Supply a late Teams row for a real excerpt and a manual assignment
+        // for the other voice(s). These are test names, not meeting metadata.
+        let example = before
+            .iter()
+            .flat_map(|r| &r.dialogue)
+            .filter(|p| p.start + 50_000 >= ms && crate::speakers::number(&p.speaker).is_some())
+            .max_by_key(|p| p.text.len())
+            .unwrap();
+        let number = crate::speakers::number(&example.speaker).unwrap();
+        let entry = crate::teams::Entry {
+            name: "Ada".into(),
+            time: "".into(),
+            text: example.text.trim().into(),
+        };
+        assert!(c.panel_update(vec![entry], ms));
+        c.checkpoint(dir.path());
+        assert_eq!(c.resolve_voice(&example.speaker), "Ada");
+        for &n in &voices {
+            if n != number {
+                c.name_voice(dir.path(), n, &format!("Test {n}")).unwrap();
+            }
+        }
+        let named = c.turns();
+        let mut changed = 0;
+        for (old, new) in before.iter().zip(&named) {
+            assert_eq!(old.turn_id, new.turn_id);
+            assert_eq!(old.visible(), new.visible());
+            assert_eq!(old.dialogue.len(), new.dialogue.len());
+            for (p, q) in old.dialogue.iter().zip(&new.dialogue) {
+                if let Some(n) = crate::speakers::number(&p.speaker) {
+                    assert_eq!(
+                        q.speaker,
+                        if n == number {
+                            "Ada".to_string()
+                        } else {
+                            format!("Test {n}")
+                        }
+                    );
+                    changed += 1;
+                }
+            }
+        }
+        let saved = crate::store::load_turns(dir.path(), &c.transcript()).unwrap();
+        assert_eq!(saved, named);
+        assert!(crate::store::dialogue(&c.transcript(), &saved).contains("Ada · "));
+        println!(
+            "Before Stop: {} split turns, {} voices and {changed} parts named retrospectively",
+            split_at.len(),
+            voices.len()
+        );
     }
     worker.finish(&feed, dir.path()).await;
+    let dest = dir.path();
+    std::fs::copy(&path, dest.join("audio.flac")).unwrap();
+    let meeting = crate::store::read(&root).unwrap();
+    crate::store::save(dest, &meeting).unwrap();
+    crate::quality::capture(dest, &feed.lock().unwrap(), "audio.flac", &config()).unwrap();
+    let doc = crate::store::document(dest).unwrap();
+    let mut archive =
+        crate::quality::Archive::load(dest, &doc.transcript, ms, &meeting.language).unwrap();
+    let before = archive.clone();
+    archive
+        .analyze_speakers(dest, true, |_, _| {})
+        .await
+        .unwrap();
+    archive.commit(dest, &before, &doc.transcript).unwrap();
+    crate::store::export(dest).unwrap();
+    let after = crate::store::document(dest).unwrap();
+    assert_eq!(doc.turns.len(), after.turns.len());
+    for (old, new) in doc.turns.iter().zip(&after.turns) {
+        assert_eq!(old.turn_id, new.turn_id);
+        assert_eq!(old.visible(), new.visible());
+        if old
+            .dialogue
+            .iter()
+            .any(|p| !crate::speakers::automatic_label(&p.speaker))
+        {
+            assert_eq!(old.dialogue, new.dialogue);
+        }
+    }
+    assert!(
+        std::fs::read_to_string(dest.join("Minuta.md"))
+            .unwrap()
+            .contains("Ada · ")
+    );
+    assert!(
+        crate::store::final_material(dest, &after, &[])
+            .unwrap()
+            .contains("Ada · ")
+    );
+    println!("Verified named splits after Stop, in export and final-note input");
+}
+
+#[test]
+fn delayed_splits_check_revision_and_respect_per_turn_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut c = Captions::default();
+    c.spans.insert((0, 1), (2000, 0));
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    let text = "One two. Three four.";
+    c.insert(0, 1, text);
+    let id = c.turns()[0].turn_id;
+    let parts = || {
+        crate::quality::dialogue::speaker_parts(
+            text,
+            vec![(0, 1), (250, 1), (1000, 2), (1400, 2)],
+            0,
+        )
+    };
+    assert!(!c.apply_split(path, 0, 2000, id + 1, text, parts()));
+    assert!(!c.apply_split(path, 0, 2000, id, "Old", parts()));
+    assert!(!c.apply_split(path, 0, 1900, id, text, parts()));
+    assert!(c.apply_split(path, 0, 2000, id, text, parts()));
+    let previous = c.transcript();
+    c.name_voice(path, 2, "Bob").unwrap();
+    let mut edit = c.turns()[0].clone();
+    assert_eq!(edit.dialogue[1].speaker, "Bob");
+    edit.display_text = "One two. Three five.".into();
+    c.correct_words(path, &[edit]).unwrap();
+    c.name_voice(path, 2, "Robert").unwrap();
+    let updated = c.turns();
+    assert_eq!(updated[0].dialogue[1].speaker, "Robert");
+    assert_eq!(updated[0].dialogue[1].text, "Three five.");
+    assert!(c.correct(path, 0, &previous, "Ada").is_err());
+    let line = c.transcript();
+    c.correct(path, 0, &line, "Ada").unwrap();
+    assert!(c.turns()[0].dialogue.is_empty());
+    assert!(c.transcript().contains("Ada · One two."));
+    assert!(!c.apply_split(path, 0, 2000, id, text, parts()));
+}
+
+#[test]
+fn late_teams_name_updates_earlier_and_future_turns_until_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut c = Captions::default();
+    c.voices.extend(6000, vec![(0, 6000, 1)]).unwrap();
+    let add = |c: &mut Captions, ms, text| {
+        c.spans.insert((ms, 1), (ms + 1000, 0));
+        c.insert(ms, 1, text);
+        c.checkpoint(path);
+    };
+    add(&mut c, 0, "Earlier.");
+    add(&mut c, 1000, "Wednesday project update");
+    let entry = |name: &str, text: &str| crate::teams::Entry {
+        name: name.into(),
+        text: text.into(),
+        time: String::new(),
+    };
+    assert!(c.panel_update(vec![entry("Ada", "Wednesday project update")], 3000));
+    c.checkpoint(path);
+    assert!(c.transcript().contains("Ada · Earlier."));
+    add(&mut c, 3000, "Later.");
+    assert!(c.transcript().contains("Ada · Later."));
+    add(&mut c, 4000, "Report sent yesterday");
+    assert!(c.panel_update(vec![entry("Jan", "Report sent yesterday")], 5000));
+    c.checkpoint(path);
+    assert!(c.transcript().contains(" 1 (?) · Earlier."));
+    c.name_voice(path, 1, "Anna").unwrap();
+    assert!(c.transcript().contains("Anna · Earlier."));
+    add(&mut c, 5000, "After.");
+    assert!(c.transcript().contains("Anna · After."));
+    assert!(c.name_voice(path, 2, "Unknown").is_err());
+    assert!(c.name_voice(path, 1, "Ja").is_err());
 }
 
 #[test]

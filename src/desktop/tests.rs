@@ -2087,6 +2087,28 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn live_voice_menu_separates_voice_assignment_from_whole_turn(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            v.list.set_follow_mode(super::FollowMode::Tail);
+            v.meter = serde_json::json!({"voiceChoices":[[1,"Ada"],[2,null]],"ms":8000});
+            v.captions("[00:02] Speaker 2 (?) · Hello".into(), cx);
+        });
+        w.render_frame(cx);
+        w.click(("speaker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("NameVoice(1)").label(), Some("Name Speaker 1 · Ada"));
+        assert_eq!(w.find("NameVoice(2)").label(), Some("Name Speaker 2"));
+        assert_eq!(w.find("Speaker").label(), Some("Save whole turn"));
+        assert!(entity.read(cx).get("speaker", cx).is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn speaker_menu_and_update_guard(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

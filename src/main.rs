@@ -171,6 +171,16 @@ fn save_topics(app: &App, id: String, memory: store::MeetingTopics) -> Result<()
     store::save_topics(&dir, &memory)
 }
 
+fn name_voice(app: &App, id: &str, number: u64, name: &str) -> Result<()> {
+    let dir = store::folder(&app.root, id)?;
+    let slot = app.recording.lock().unwrap();
+    let session = slot
+        .as_ref()
+        .filter(|s| s.meeting.id == id)
+        .ok_or(crate::i18n::tr("Recording ended.", "Nagranie zakończone."))?;
+    session.feed.lock().unwrap().name_voice(&dir, number, name)
+}
+
 fn correct_speaker(
     app: &App,
     id: String,
@@ -661,6 +671,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
+        "voiceChoices":c.voice_choices(),
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),

@@ -41,14 +41,15 @@ pub fn by_text<'a>(rows: &'a [Entry], text: &str) -> Option<&'a str> {
 }
 
 pub fn automatic_label(name: &str) -> bool {
-    name == "Rozmówcy"
-        || name
-            .strip_suffix(" (?)")
-            .and_then(|s| {
-                s.strip_prefix("Speaker ")
-                    .or_else(|| s.strip_prefix("Mówca "))
-            })
-            .is_some_and(|s| s.parse::<u32>().is_ok())
+    name == "Rozmówcy" || number(name).is_some()
+}
+
+pub fn number(name: &str) -> Option<u64> {
+    let s = name.strip_suffix(" (?)")?;
+    s.strip_prefix("Speaker ")
+        .or_else(|| s.strip_prefix("Mówca "))?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

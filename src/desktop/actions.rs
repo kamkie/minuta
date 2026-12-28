@@ -49,6 +49,7 @@ pub(super) enum UiAction {
     TurnActions(bool),
     CloseTurn,
     Speaker,
+    NameVoice(u64),
     MicLabel(&'static str),
     UseTurn(talk::UseTurn),
     Merge(String, String),
@@ -835,6 +836,7 @@ impl Desktop {
     }
     pub(super) fn begin_session(&mut self) {
         self.meter["currentVoice"] = Value::Null;
+        self.meter["voiceChoices"] = Value::Null;
         self.meter["voiceRevision"] = Value::Null;
         self.ui.start_notes();
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
@@ -1784,7 +1786,16 @@ impl Desktop {
                     return Ok(());
                 };
                 let (_, speaker, text) = split_line(line);
-                self.set("speaker", speaker_input(speaker), w, cx);
+                self.set(
+                    "speaker",
+                    if self.recording && crate::speakers::automatic_label(speaker) {
+                        ""
+                    } else {
+                        speaker_input(speaker)
+                    },
+                    w,
+                    cx,
+                );
                 self.set("edit", text, w, cx);
                 self.editing = Some(index);
                 self.speaker_target = Some((index, line.clone()));
@@ -1821,6 +1832,12 @@ impl Desktop {
             A::MicLabel(label) if self.busy.is_none() => {
                 self.set("speaker", label, w, cx);
                 self.save_speaker(false, id, w, cx)?
+            }
+            A::NameVoice(number) if self.recording && self.busy.is_none() => {
+                let name = self.get("speaker", cx);
+                crate::name_voice(&self.backend, &id, number, name.trim())?;
+                self.close_turn_menu();
+                self.editing = None;
             }
             A::Speaker | A::Channel if self.busy.is_none() => {
                 self.save_speaker(action == A::Channel, id, w, cx)?

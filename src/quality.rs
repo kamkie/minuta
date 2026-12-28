@@ -1134,7 +1134,7 @@ pub enum Action {
     },
 }
 
-mod dialogue;
+pub(crate) mod dialogue;
 
 impl Archive {
     pub async fn improve_speakers(

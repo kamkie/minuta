@@ -16,6 +16,7 @@ use tokio::{
 };
 
 mod nemotron;
+mod turns;
 pub use nemotron::{WordLabels, align, enhanced};
 
 fn legacy() -> Option<PathBuf> {
@@ -151,7 +152,7 @@ impl Timeline {
         })
     }
 
-    pub fn label(&self, start: u64, end: u64) -> Option<String> {
+    pub fn number(&self, start: u64, end: u64) -> Option<u64> {
         let totals = self.durations(start, end)?;
         let voiced = totals.iter().sum::<u64>();
         let (id, &best) = totals.iter().enumerate().skip(1).max_by_key(|(_, n)| *n)?;
@@ -162,7 +163,16 @@ impl Timeline {
         {
             return None;
         }
-        Some(self.name(id))
+        Some(self.offset + id as u64)
+    }
+
+    pub fn label(&self, start: u64, end: u64) -> Option<String> {
+        self.number(start, end)
+            .map(|id| self.name((id - self.offset) as usize))
+    }
+
+    pub fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        (1..=self.count as u64).map(|n| n + self.offset)
     }
 
     pub(crate) fn extend(&mut self, through: u64, spans: Vec<Span>) -> io::Result<()> {
@@ -287,7 +297,8 @@ fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<
             && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
                 end > prior
                     && end <= through
-                    && c.remote_name(ms).is_none()
+                    && c.assigned.is_none()
+                    && !c.corrections.contains_key(&ms)
                     && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
             })
     }) {
@@ -300,13 +311,19 @@ fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<
 pub struct Worker {
     tx: mpsc::Sender<(u64, Vec<i16>)>,
     task: JoinSet<io::Result<()>>,
+    turns: Option<turns::Aligner>,
 }
 
 impl Worker {
-    pub fn start(feed: &Feed, dir: &Path) -> Self {
+    pub fn start(feed: &Feed, dir: &Path, timed: bool) -> Self {
         let (tx, rx) = mpsc::channel(160);
         let mut task = JoinSet::new();
         feed.lock().unwrap().voices.status = Some("starting");
+        let turns = if timed {
+            nemotron::runtime().map(|root| turns::Aligner::start(root, feed, dir))
+        } else {
+            None
+        };
         let (feed, dir) = (feed.clone(), dir.to_owned());
         task.spawn(async move {
             let result = run(nemotron::runtime().or_else(legacy), rx, &feed, &dir).await;
@@ -315,19 +332,26 @@ impl Worker {
             }
             result
         });
-        Self { tx, task }
+        Self { tx, task, turns }
     }
 
     pub fn offer(&self, p: &Packet) {
         if p.source == 1 && !self.tx.is_closed() {
             // If inference falls behind, skip these frames only in the worker.
             // Absolute timestamps reset its window at the next discontinuity.
-            let _ = self.tx.try_send((p.ms, p.pcm.clone()));
+            if self.tx.try_send((p.ms, p.pcm.clone())).is_ok()
+                && let Some(worker) = &self.turns
+            {
+                worker.offer(p);
+            }
         }
     }
 
     pub async fn finish(mut self, feed: &Feed, dir: &Path) {
         drop(self.tx);
+        if let Some(worker) = self.turns.take() {
+            worker.finish().await;
+        }
         // Drain concurrently with transcription. Include the eight seconds
         // of queued audio and allow extra time for the final model pass.
         match timeout(Duration::from_secs(12), self.task.join_next()).await {

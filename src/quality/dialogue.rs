@@ -18,10 +18,12 @@ impl Turn {
         self.can_attribute()
             && self.start < self.end
             && !self.text().trim().is_empty()
-            && self
-                .layer
-                .as_ref()
-                .is_some_and(|r| r.visible() == self.text())
+            && self.layer.as_ref().is_some_and(|r| {
+                r.visible() == self.text()
+                    && r.dialogue
+                        .iter()
+                        .all(|p| crate::speakers::automatic_label(&p.speaker))
+            })
     }
 
     fn alignment_text(&self) -> &str {
@@ -40,37 +42,7 @@ impl Turn {
     }
     fn attribute(&mut self, labels: WordLabels, offset: u64) -> bool {
         let text = self.text();
-        let mut parts: Vec<SpeakerPart> = Vec::new();
-        // Keep the exact punctuation and intervening whitespace of the saved text.
-        let mut space = true;
-        let mut starts = text
-            .char_indices()
-            .filter_map(|(i, c)| {
-                let start = space && !c.is_whitespace();
-                space = c.is_whitespace();
-                start.then_some(i)
-            })
-            .skip(1);
-        let mut from = 0;
-        let count = labels.len();
-        for (i, (start, id)) in labels.into_iter().enumerate() {
-            let end = if i + 1 == count {
-                text.len()
-            } else {
-                starts.next().unwrap()
-            };
-            let speaker = label(id, offset);
-            if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
-                part.text.push_str(&text[from..end]);
-            } else {
-                parts.push(SpeakerPart {
-                    start,
-                    speaker,
-                    text: text[from..end].to_owned(),
-                });
-            }
-            from = end;
-        }
+        let mut parts = speaker_parts(text, labels, offset);
         let name = if parts.len() == 1 {
             parts.pop().unwrap().speaker
         } else {
@@ -83,6 +55,41 @@ impl Turn {
         self.line = line;
         changed
     }
+}
+
+pub(crate) fn speaker_parts(text: &str, labels: WordLabels, offset: u64) -> Vec<SpeakerPart> {
+    let mut parts: Vec<SpeakerPart> = Vec::new();
+    // Keep the exact punctuation and intervening whitespace of the saved text.
+    let mut space = true;
+    let mut starts = text
+        .char_indices()
+        .filter_map(|(i, c)| {
+            let start = space && !c.is_whitespace();
+            space = c.is_whitespace();
+            start.then_some(i)
+        })
+        .skip(1);
+    let mut from = 0;
+    let count = labels.len();
+    for (i, (start, id)) in labels.into_iter().enumerate() {
+        let end = if i + 1 == count {
+            text.len()
+        } else {
+            starts.next().unwrap()
+        };
+        let speaker = label(id, offset);
+        if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
+            part.text.push_str(&text[from..end]);
+        } else {
+            parts.push(SpeakerPart {
+                start,
+                speaker,
+                text: text[from..end].to_owned(),
+            });
+        }
+        from = end;
+    }
+    parts
 }
 
 impl Archive {
@@ -183,6 +190,11 @@ mod tests {
                 .is_empty()
         );
         let mut edited = r.clone();
+        let mut protected = t.clone();
+        let named = protected.layer.as_mut().unwrap();
+        named.dialogue[1].speaker = "Ada".into();
+        assert_eq!(named.parts(&t.line)[1].speaker, "Ada");
+        assert!(!protected.assignable());
         let corrected = text.replace("Tak", "Oczywiście");
         let changed_line = t.line.replace(text, &corrected);
         edited.manual_edit = Some(corrected.clone());
