@@ -157,8 +157,38 @@ impl Captions {
         }
     }
 
-    pub(super) fn resolve_voice<'a>(&'a self, label: &'a str) -> &'a str {
-        self.known_voice(label).unwrap_or(label)
+    pub(super) fn resolve_part(&self, turn: u64, index: usize, part: &mut SpeakerPart) {
+        let Some(id) = speakers::number(&part.speaker) else {
+            return;
+        };
+        let evidence = self
+            .identities
+            .parts
+            .get(&(turn, index))
+            .filter(|(voice, name)| {
+                *voice == id
+                    && !self
+                        .matches
+                        .iter()
+                        .any(|(&(_, src), n)| src == 0 && n == name)
+            })
+            .map(|(_, name)| name);
+        if let Some(name) = self
+            .identities
+            .manual
+            .get(&id)
+            .or(evidence)
+            .or_else(|| self.identities.known.get(&id))
+        {
+            part.speaker.clone_from(name);
+        }
+    }
+
+    pub(super) fn manual_voice(&self, label: &str) -> Option<&str> {
+        self.identities
+            .manual
+            .get(&speakers::number(label)?)
+            .map(String::as_str)
     }
 
     pub(super) fn known_voice(&self, label: &str) -> Option<&str> {
@@ -166,6 +196,11 @@ impl Captions {
             .known
             .get(&speakers::number(label)?)
             .map(String::as_str)
+    }
+
+    pub(super) fn manual_turn_voice(&self, ms: u64) -> Option<&String> {
+        let &(end, _) = self.spans.get(&(ms, 1))?;
+        self.identities.manual.get(&self.voices.number(ms, end)?)
     }
 
     pub(super) fn bound_name(&self, ms: u64) -> Option<&String> {

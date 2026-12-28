@@ -556,8 +556,8 @@ impl Captions {
                 if self.assigned.is_some() || self.corrections.contains_key(&start) {
                     row.dialogue.clear();
                 } else {
-                    for part in &mut row.dialogue {
-                        part.speaker = self.resolve_voice(&part.speaker).to_owned();
+                    for (i, part) in row.dialogue.iter_mut().enumerate() {
+                        self.resolve_part(row.turn_id, i, part);
                     }
                 }
                 row.span =
@@ -1013,8 +1013,9 @@ impl Captions {
         if self.split(ms) {
             return None;
         }
-        self.bound_name(ms)
+        self.manual_turn_voice(ms)
             .or_else(|| self.matches.get(&(ms, 1)))
+            .or_else(|| self.bound_name(ms))
             .or_else(|| self.tentative.get(&ms))
     }
 
@@ -1079,7 +1080,7 @@ impl Captions {
         if let Some(name) = &self.assigned {
             return Some(name.clone());
         }
-        if let Some(name) = self.known_voice(&voice) {
+        if let Some(name) = self.manual_voice(&voice) {
             return Some(name.to_owned());
         }
         for ((source, id), line) in &self.partial {
@@ -1091,6 +1092,9 @@ impl Captions {
             {
                 return Some(name.to_owned());
             }
+        }
+        if let Some(name) = self.known_voice(&voice) {
+            return Some(name.to_owned());
         }
         Some(
             self.candidate(at)
@@ -1176,8 +1180,9 @@ impl Captions {
                     if let Some(name) = self
                         .assigned
                         .as_deref()
-                        .or_else(|| voice.as_deref().and_then(|v| self.known_voice(v)))
+                        .or_else(|| voice.as_deref().and_then(|v| self.manual_voice(v)))
                         .or_else(|| self.teams_draft(line))
+                        .or_else(|| voice.as_deref().and_then(|v| self.known_voice(v)))
                     {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {

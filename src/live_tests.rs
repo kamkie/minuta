@@ -146,7 +146,7 @@ async fn nemotron_before_stop() {
         };
         assert!(c.panel_update(vec![entry], ms));
         c.checkpoint(dir.path());
-        assert_eq!(c.resolve_voice(&example.speaker), "Ada");
+        assert_eq!(c.known_voice(&example.speaker), Some("Ada"));
         for &n in &voices {
             if n != number {
                 c.name_voice(dir.path(), n, &format!("Test {n}")).unwrap();
@@ -360,6 +360,55 @@ fn voice_binding_needs_corroboration_and_tolerates_an_outlier() {
         }
     }
     assert!(c.bound_name(5000).is_none());
+    assert!(c.transcript().contains("Bob · Final draft"));
+}
+
+#[test]
+fn short_teams_match_identifies_only_its_part_until_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Captions::default();
+    let text = "First. Release plan approved. Next. Later.";
+    c.voices
+        .extend(
+            4000,
+            vec![
+                (0, 1000, 1),
+                (1000, 2000, 2),
+                (2000, 3000, 1),
+                (3000, 4000, 2),
+            ],
+        )
+        .unwrap();
+    c.spans.insert((0, 1), (4000, 0));
+    c.insert(0, 1, text);
+    let id = c.turns()[0].turn_id;
+    let parts = crate::quality::dialogue::speaker_parts(
+        text,
+        vec![
+            (0, 1),
+            (1000, 2),
+            (1200, 2),
+            (1500, 2),
+            (2000, 1),
+            (3000, 2),
+        ],
+        0,
+    );
+    assert!(c.apply_split(dir.path(), 0, 4000, id, text, parts));
+    assert!(c.panel_update(
+        vec![crate::teams::Entry {
+            name: "Bob".into(),
+            time: String::new(),
+            text: "Release plan approved.".into()
+        }],
+        4200
+    ));
+    c.checkpoint(dir.path());
+    let rows = c.turns();
+    assert_eq!(rows[0].dialogue[1].speaker, "Bob");
+    assert!(rows[0].dialogue[3].speaker.ends_with(" 2 (?)"));
+    c.name_voice(dir.path(), 2, "Robert").unwrap();
+    assert_eq!(c.turns()[0].dialogue[1].speaker, "Robert");
 }
 
 #[test]
