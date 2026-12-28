@@ -92,7 +92,7 @@ fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
                 && old["needs_review"] == true
                 && prior.is_some_and(|quote| old["quote"] == quote)
         });
-        if let Some(index) = matching.or(pending) {
+        if let Some(index) = pending.or(matching) {
             notes[index] = json!(note);
         } else {
             notes.push(json!(note));
@@ -1705,6 +1705,23 @@ mod tests {
             assert_eq!(legacy[0].visible(), likely);
             assert!(!legacy[0].correction.as_ref().unwrap().vocabulary);
         }
+    }
+
+    #[test]
+    fn pending_notes_can_share_a_corrected_quote() {
+        let mut memory = json!({"spoken_notes":[
+            {"turn_id":1,"quote":"15 volts","text":"15 V","needs_review":true},
+            {"turn_id":1,"quote":"AAA","text":"AAA","needs_review":true}
+        ]});
+        let turns = [json!({"turn_id":1,"speaker":"Ja","text":"5 volts and AA"})];
+        let data = json!({"spoken_notes":[
+            {"turn_id":1,"quote":"5 volts and AA","text":"5 V","replaces_quote":"15 volts"},
+            {"turn_id":1,"quote":"5 volts and AA","text":"AA","replaces_quote":"AAA"}
+        ]});
+        merge_notes(&mut memory, &turns, &data);
+        let notes = verified_notes(&memory);
+        assert_eq!(notes[0]["text"], "5 V");
+        assert_eq!(notes[1]["text"], "AA");
     }
 
     #[test]
