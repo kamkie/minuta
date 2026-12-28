@@ -81,6 +81,8 @@ pub struct Task {
     calls: u64,
     #[serde(default)]
     plan_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_equivalent: Option<PlanEstimate>,
     input: u64,
     cached: u64,
     output: u64,
@@ -90,6 +92,76 @@ pub struct Task {
     missing: u64,
     #[serde(default)]
     timing: Timing,
+}
+
+/// What the plan responses alone would have cost at API rates.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PlanEstimate {
+    pub usd: f64,
+    pub missing: u64,
+}
+
+impl Task {
+    fn estimate(&self) -> PlanEstimate {
+        if let Some(saved) = self.plan_equivalent {
+            return saved;
+        }
+        // Old reports retain aggregate tokens only. Estimate the pricing tier
+        // from the average request, never from the entire meeting's context.
+        // A mixed task has no way to attribute historical tokens to the plan.
+        let unknown = PlanEstimate {
+            usd: 0.,
+            missing: self.plan_calls,
+        };
+        if self.plan_calls == 0
+            || self.plan_calls != self.calls
+            || self.input == 0
+            || self.output == 0
+        {
+            return unknown;
+        }
+        let Some(ordinary) = self.input.checked_sub(self.cached) else {
+            return unknown;
+        };
+        let Some((input, read, output)) =
+            crate::catalog::rates(&self.model, self.input.div_ceil(self.calls))
+        else {
+            return unknown;
+        };
+        if self.cached > 0 && read.is_none() {
+            return unknown;
+        }
+        PlanEstimate {
+            usd: (ordinary as f64 * input
+                + self.cached as f64 * read.unwrap_or_default()
+                + self.output as f64 * output)
+                / 1_000_000.,
+            missing: 0,
+        }
+    }
+}
+
+impl PlanEstimate {
+    pub fn from_task(task: &serde_json::Value) -> Self {
+        let calls = task["plan_calls"].as_u64().unwrap_or_default();
+        if calls == 0 {
+            return Self::default();
+        }
+        if let Some(usd) = task["plan_equivalent"]["usd"].as_f64() {
+            return Self {
+                usd,
+                missing: task["plan_equivalent"]["missing"]
+                    .as_u64()
+                    .unwrap_or_default(),
+            };
+        }
+        Task::deserialize(task)
+            .map(|task| task.estimate())
+            .unwrap_or(Self {
+                usd: 0.,
+                missing: calls,
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -117,6 +189,7 @@ pub(crate) struct Subtotal {
     pub present: bool,
     pub plan_calls: u64,
     pub calls: u64,
+    pub plan: PlanEstimate,
 }
 
 impl Subtotal {
@@ -142,11 +215,11 @@ pub(crate) struct ModelCosts {
 impl ModelCosts {
     pub fn from_tasks<'a>(
         total: f64,
-        tasks: impl Iterator<Item = (&'a str, f64, u64, u64, u64)>,
+        tasks: impl Iterator<Item = (&'a str, f64, u64, u64, u64, PlanEstimate)>,
     ) -> Self {
         let mut costs = Self::default();
         let mut accounted = 0.;
-        for (mode, usd, missing, calls, plan_calls) in tasks {
+        for (mode, usd, missing, calls, plan_calls, plan) in tasks {
             let group = match mode {
                 "memory" | "hint" | "ask" | "summary" => &mut costs.live,
                 "final" | "digest" => &mut costs.final_note,
@@ -158,6 +231,8 @@ impl ModelCosts {
             group.missing += missing;
             group.calls += calls;
             group.plan_calls += plan_calls;
+            group.plan.usd += plan.usd;
+            group.plan.missing += plan.missing;
             accounted += usd;
         }
         // Older totals may include charges with no per-task breakdown.
@@ -256,6 +331,10 @@ impl Report {
                 self.tasks.len() - 1
             });
         let task = &mut self.tasks[index];
+        // Snapshot legacy plan-only usage before a paid request can mix in.
+        if task.plan_equivalent.is_none() && task.plan_calls > 0 {
+            task.plan_equivalent = Some(task.estimate());
+        }
         task.calls += 1;
         task.input += charge.input;
         task.cached += charge.cached;
@@ -263,6 +342,12 @@ impl Report {
         task.reasoning += charge.reasoning;
         if plan {
             task.plan_calls += 1;
+            let estimate = task.plan_equivalent.get_or_insert_default();
+            if let Some(price) = charge.usd {
+                estimate.usd += price;
+            } else {
+                estimate.missing += 1;
+            }
         } else if let Some(price) = charge.usd {
             task.usd += price;
             self.llm_usd += price;
@@ -381,9 +466,16 @@ impl Report {
         );
         let costs = ModelCosts::from_tasks(
             self.llm_usd,
-            self.tasks
-                .iter()
-                .map(|t| (t.mode.as_str(), t.usd, t.missing, t.calls, t.plan_calls)),
+            self.tasks.iter().map(|t| {
+                (
+                    t.mode.as_str(),
+                    t.usd,
+                    t.missing,
+                    t.calls,
+                    t.plan_calls,
+                    t.estimate(),
+                )
+            }),
         );
         let mut llm = String::new();
         for (name, group) in [

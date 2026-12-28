@@ -2529,6 +2529,34 @@ fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [760., 1600.] {
+        cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.sidebar = false;
+                v.prefs.metrics = true;
+                v.begin_session();
+                v.meter["costs"] = serde_json::json!({"audio_usd":0.0538,"tasks":[
+                    {"mode":"memory","calls":34,"plan_calls":34,"input":1000,"cached":958,
+                    "plan_equivalent":{"usd":0.12,"missing":0}}
+                ]});
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let bar = w.find("Bill").bounds();
+            for index in 0..7usize {
+                let metric = w.find(("bill-metric", index)).bounds();
+                assert!(metric.left() >= bar.left() && metric.right() <= bar.right());
+                assert!(metric.top() >= bar.top() && metric.bottom() <= bar.bottom());
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn docked_bill_falls_back_to_global_spending(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

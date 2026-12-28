@@ -214,6 +214,7 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
                 task["missing"].as_u64().unwrap_or_default(),
                 task["calls"].as_u64().unwrap_or_default(),
                 task["plan_calls"].as_u64().unwrap_or_default(),
+                crate::costs::PlanEstimate::from_task(task),
             )
         }),
     );
@@ -233,30 +234,45 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
     if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
         rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
     }
+    let mut plan = crate::costs::PlanEstimate::default();
+    let mut plan_calls = 0;
     for (name, group) in [
-        (t("Live LLM"), costs.live),
-        (t("Final note"), costs.final_note),
-        (t("Post-meeting questions"), costs.followup),
-        (t("Other LLM"), costs.other),
+        (t("Live LLM"), &costs.live),
+        (t("Final note"), &costs.final_note),
+        (t("Post-meeting questions"), &costs.followup),
+        (t("Other LLM"), &costs.other),
     ] {
         if group.present {
+            plan_calls += group.plan_calls;
+            plan.usd += group.plan.usd;
+            plan.missing += group.plan.missing;
+            let label = group.display(
+                if group.usd == 0. && group.missing > 0 {
+                    t("unpriced").into()
+                } else {
+                    amount(group.usd)
+                },
+                t("ChatGPT plan"),
+            );
             rows.push((
                 name,
-                group.display(
-                    if group.usd == 0. && group.missing > 0 {
-                        t("unpriced").into()
-                    } else {
-                        amount(group.usd)
-                    },
-                    t("ChatGPT plan"),
-                ),
+                super::billing::with_equivalent(label, group.plan, group.plan_calls),
             ));
         }
     }
+    let rate = |value: f64, incomplete: bool| {
+        if ms == 0 || incomplete && value == 0. {
+            "—".into()
+        } else {
+            format!("{:.3} USD/h", value * 3600000. / ms as f64)
+        }
+    };
     rows.extend([
         (
             t(if partial {
                 "Partial total"
+            } else if plan_calls > 0 {
+                "API charges ≈"
             } else {
                 "Total ≈"
             }),
@@ -272,13 +288,35 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
             } else {
                 "Live rate"
             }),
-            if ms == 0 || partial_live && live == 0. {
-                "—".into()
-            } else {
-                format!("{:.3} USD/h", live * 3600000. / ms as f64)
-            },
+            rate(live, partial_live),
         ),
     ]);
+    if plan_calls > 0 {
+        let incomplete = partial || plan.missing > 0;
+        rows.push((
+            t(if incomplete {
+                "Partial API equivalent"
+            } else {
+                "API equivalent ≈"
+            }),
+            if incomplete && total + plan.usd == 0. {
+                t("unpriced").into()
+            } else {
+                amount(total + plan.usd)
+            },
+        ));
+        if costs.live.plan_calls > 0 {
+            let incomplete = partial_live || costs.live.plan.missing > 0;
+            rows.push((
+                t(if incomplete {
+                    "Partial equivalent rate"
+                } else {
+                    "Equivalent live rate"
+                }),
+                rate(live + costs.live.plan.usd, incomplete),
+            ));
+        }
+    }
     if let Some(tasks) = cost["tasks"].as_array() {
         for (mode, label) in [
             ("hint", t("Hint cache")),
@@ -316,9 +354,16 @@ impl Desktop {
             .border_color(c.border)
             .text_xs();
         let mut items = row().flex_wrap().justify_between().gap_2().flex_1();
-        for (name, value) in values(&self.meter["costs"], self.ms()) {
+        for (index, (name, value)) in values(&self.meter["costs"], self.ms())
+            .into_iter()
+            .enumerate()
+        {
             items = items.child(
                 row()
+                    .id(("bill-metric", index))
+                    .test_support()
+                    .flex_wrap()
+                    .min_w_0()
                     .gap_1p5()
                     .child(
                         div()
