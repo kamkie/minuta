@@ -9,6 +9,113 @@ use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
 
+/// Exact, per-session snapshots of live recognition results to check at stop.
+pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
+
+pub struct AudioCheck {
+    pub raw: String,
+    quotes: std::collections::BTreeSet<String>,
+}
+
+impl AudioCheck {
+    // Keep an independent spelling repair if the audio pass repeated the
+    // original mistake. A changed or ambiguous span belongs to the audio.
+    fn independent_span(
+        &self,
+        replacement: &str,
+        edit: &store::Correction,
+    ) -> Option<std::ops::Range<usize>> {
+        if edit.source != "memory"
+            || edit.heard.is_empty()
+            || replacement.matches(&edit.heard).count() != 1
+            || self.raw.matches(&edit.heard).count() != 1
+        {
+            return None;
+        }
+        let start = self.raw.find(&edit.heard).unwrap();
+        if self.quotes.iter().any(|quote| {
+            self.raw
+                .match_indices(quote)
+                .any(|(i, _)| start < i + quote.len() && i < start + edit.heard.len())
+        }) {
+            return None;
+        }
+        let (left, right) = replacement.split_once(&edit.heard).unwrap();
+        (!left.ends_with(char::is_alphanumeric) && !right.starts_with(char::is_alphanumeric))
+            .then_some(left.len()..left.len() + edit.heard.len())
+    }
+
+    fn preserve_wording(&self, replacement: &mut String, edits: &[store::Correction]) {
+        let mut changes = edits
+            .iter()
+            .filter_map(|edit| {
+                self.independent_span(replacement, edit)
+                    .map(|range| (range, &edit.likely))
+            })
+            .collect::<Vec<_>>();
+        changes.sort_by_key(|(r, _)| r.start);
+        let mut limit = replacement.len();
+        for (range, likely) in changes.into_iter().rev() {
+            if range.end <= limit {
+                limit = range.start;
+                replacement.replace_range(range, likely);
+            }
+        }
+    }
+}
+
+pub fn merge_audio_checks(
+    checks: &mut AudioChecks,
+    incoming: impl IntoIterator<Item = (u64, AudioCheck)>,
+) {
+    for (id, mut check) in incoming {
+        if let Some(current) = checks.get_mut(&id)
+            && current.raw == check.raw
+        {
+            current.quotes.append(&mut check.quotes);
+        } else {
+            checks.insert(id, check);
+        }
+    }
+}
+
+pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> AudioChecks {
+    let mut checks = AudioChecks::new();
+    let flags = data["audio_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|check| {
+            let id = check["turn_id"].as_u64()?;
+            let quote = check["quote"].as_str()?.trim();
+            if quote.is_empty()
+                || !matches!(
+                    check["issue"].as_str()?,
+                    "missing_value" | "conflict" | "ambiguous_unit"
+                )
+            {
+                return None;
+            }
+            let turn = turns.iter().find(|t| {
+                t["turn_id"] == id
+                    && t["muted"] != true
+                    && (t["display_text"].is_null() || t["memory_edit"] == true)
+            })?;
+            let text = turn["text"].as_str()?;
+            text.contains(quote).then(|| {
+                (
+                    id,
+                    AudioCheck {
+                        raw: text.to_owned(),
+                        quotes: [quote.to_owned()].into(),
+                    },
+                )
+            })
+        });
+    merge_audio_checks(&mut checks, flags);
+    checks
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Turn {
     pub start: u64,
@@ -65,6 +172,21 @@ impl Turn {
             self.manual = true;
         }
     }
+    fn needs_audio_check(&self, checks: &AudioChecks) -> bool {
+        !self.repaired
+            && !self.estimated
+            && !live::muted_line(&self.line)
+            && self.end.saturating_sub(self.start) <= 30_000
+            && self.layer.as_ref().is_some_and(|r| {
+                r.manual_edit.is_none()
+                    && r.correction.as_ref().is_none_or(|c| c.source == "memory")
+                    && checks
+                        .get(&r.turn_id)
+                        .is_some_and(|check| check.raw == r.raw_text)
+                    && self.text() == r.visible()
+            })
+    }
+
     fn issue(&self, languages: &[String]) -> Option<&'static str> {
         if self.repaired {
             return None;
@@ -469,6 +591,18 @@ impl Archive {
             serde_json::to_vec(self).map_err(|e| e.to_string())?,
         )
     }
+    #[cfg(test)]
+    pub fn replay_document(&self) -> (String, Vec<store::TranscriptTurn>) {
+        (
+            self.sheet.render(),
+            self.sheet
+                .turns
+                .iter()
+                .filter_map(|t| t.layer.clone())
+                .collect(),
+        )
+    }
+
     pub fn view(&self) -> serde_json::Value {
         let mut line_index = 0usize;
         let mut unknown = 0;
@@ -659,6 +793,8 @@ pub enum Action {
     Repair {
         settings: Settings,
         latest: bool,
+        #[serde(skip)]
+        checks: AudioChecks,
         id: Option<usize>,
     },
     Edit {
@@ -802,11 +938,12 @@ impl Archive {
         &mut self,
         dir: &Path,
         mut settings: Settings,
-        latest: bool,
+        automatic: Option<&AudioChecks>,
         id: Option<usize>,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        let latest = automatic.is_some();
         if latest && !(self.model.starts_with("gpt-") && crate::live::speech_model(&self.model)) {
             return Ok(());
         }
@@ -827,7 +964,13 @@ impl Archive {
                                 .as_ref()
                                 .is_none_or(|c| c.source != "reinterpret"))
                 }) && (!latest || t.file == self.latest)
-                    && id.map_or_else(|| t.issue(&self.languages).is_some(), |n| n == *i)
+                    && id.map_or_else(
+                        || {
+                            t.issue(&self.languages).is_some()
+                                || automatic.is_some_and(|checks| t.needs_audio_check(checks))
+                        },
+                        |n| n == *i,
+                    )
             })
             .map(|(i, _)| i)
             .collect();
@@ -870,7 +1013,19 @@ impl Archive {
             if sent > 0 {
                 bill(sent)?
             }
-            let replacement = result?;
+            let mut replacement = result?;
+            if let Some(checks) = automatic
+                && turn.needs_audio_check(checks)
+                && let Some(row) = &turn.layer
+                && let Some(edit) = &row.correction
+            {
+                let edits = if row.memory_edits.is_empty() {
+                    std::slice::from_ref(edit)
+                } else {
+                    &row.memory_edits
+                };
+                checks[&row.turn_id].preserve_wording(&mut replacement, edits);
+            }
             if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
             }
@@ -878,6 +1033,7 @@ impl Archive {
             let repaired = clean(&replacement)?;
             if let Some(row) = &mut t.layer {
                 row.display_text = repaired.clone();
+                row.memory_edits.clear();
                 row.correction = Some(store::Correction {
                     vocabulary: false,
                     heard: row.raw_text.clone(),
@@ -1074,6 +1230,122 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String], keywords: &[String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_checks_require_current_quoted_unedited_speech() {
+        use serde_json::json;
+        let turns = [
+            json!({"turn_id":7,"text":"volts"}),
+            json!({"turn_id":8,"text":"volts","muted":true}),
+            json!({"turn_id":9,"text":"volts","display_text":"six volts"}),
+            json!({"turn_id":10,"text":"watts"}),
+        ];
+        let flags = [7, 7, 8, 9, 10, 11]
+            .map(|id| json!({"turn_id":id,"quote":"volts","issue":"missing_value"}));
+        let checks = audio_checks(&json!({"audio_checks":flags}), &turns);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[&7].raw, "volts");
+        let earlier =
+            json!({"turn_id":7,"text":"volts","display_text":"Volts.","memory_edit":true});
+        assert!(audio_checks(&json!({"audio_checks":flags}), &[earlier]).contains_key(&7));
+        let mut t = Turn {
+            line: "[00:01] Ada · volts".into(),
+            layer: Some(store::TranscriptTurn::new(7, "volts")),
+            end: 1000,
+            ..Default::default()
+        };
+        assert!(t.needs_audio_check(&checks));
+        let row = t.layer.as_mut().unwrap();
+        row.display_text = "Volts.".into();
+        row.correction = Some(store::Correction {
+            vocabulary: false,
+            heard: "volts".into(),
+            likely: "Volts.".into(),
+            reason: "context".into(),
+            confidence: 1.,
+            source: "memory".into(),
+        });
+        t.line = "[00:01] Ada · Volts.".into();
+        assert!(t.needs_audio_check(&checks));
+        t.layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .source = "reinterpret".into();
+        assert!(!t.needs_audio_check(&checks));
+        t.layer = Some(store::TranscriptTurn::new(7, "volts"));
+        t.line = "[00:01] Ja (muted) · volts".into();
+        assert!(!t.needs_audio_check(&checks));
+        t.line = "[00:01] Ada · volts".into();
+        t.layer.as_mut().unwrap().manual_edit = Some("volts".into());
+        assert!(!t.needs_audio_check(&checks));
+        t.layer = Some(store::TranscriptTurn::new(7, "watts"));
+        t.line = "[00:01] Ada · watts".into();
+        assert!(!t.needs_audio_check(&checks));
+    }
+
+    #[test]
+    fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
+        let check = AudioCheck {
+            raw: "Meter reed 15 volts todai".into(),
+            quotes: ["15 volts".into()].into(),
+        };
+        let mut edit = store::Correction {
+            vocabulary: false,
+            heard: "reed".into(),
+            likely: "read".into(),
+            reason: "context".into(),
+            confidence: 0.99,
+            source: "memory".into(),
+        };
+        let mut replacement = "Meter reed 5 volts todai".to_owned();
+        let mut second = edit.clone();
+        second.heard = "todai".into();
+        second.likely = "today".into();
+        check.preserve_wording(&mut replacement, &[edit.clone(), second]);
+        assert_eq!(replacement, "Meter read 5 volts today");
+        edit.heard = "15".into();
+        edit.likely = "9".into();
+        let mut unchanged = check.raw.clone();
+        check.preserve_wording(&mut unchanged, &[edit]);
+        assert_eq!(unchanged, check.raw);
+    }
+
+    #[test]
+    fn audio_checks_protect_each_flagged_span_across_batches() {
+        use serde_json::json;
+        let flags = |text: &str, quotes: &[&str]| {
+            let items = quotes
+                .iter()
+                .map(|q| json!({"turn_id":1,"issue":"conflict","quote":q}))
+                .collect::<Vec<_>>();
+            audio_checks(
+                &json!({"audio_checks":items}),
+                &[json!({"turn_id":1,"text":text})],
+            )
+        };
+        let raw = "15 volts for two AAA cells";
+        let mut checks = flags(raw, &["15 volts", "AAA"]);
+        merge_audio_checks(&mut checks, flags(raw, &["AAA", "two"]));
+        assert_eq!(checks[&1].quotes.len(), 3);
+        let mut replacement = "15 volts for two AA cells".to_owned();
+        checks[&1].preserve_wording(
+            &mut replacement,
+            &[store::Correction {
+                vocabulary: false,
+                heard: "15".into(),
+                likely: "1.5".into(),
+                reason: "context".into(),
+                confidence: 0.99,
+                source: "memory".into(),
+            }],
+        );
+        assert_eq!(replacement, "15 volts for two AA cells");
+        merge_audio_checks(&mut checks, flags("15 watts", &["watts"]));
+        assert_eq!(checks[&1].quotes, ["watts".to_owned()].into());
+    }
+
     #[test]
     fn attribution_preserves_manual_teams_and_microphone() {
         let mut t = Turn {

@@ -252,6 +252,7 @@ impl Desktop {
             row.manual_edit = Some(edited.clone());
         }
         row.display_text = edited;
+        row.memory_edits.clear();
         row.correction = Some(store::Correction {
             heard: row.raw_text.clone(),
             likely: row.display_text.clone(),

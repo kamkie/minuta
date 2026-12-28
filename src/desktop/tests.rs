@@ -2435,9 +2435,74 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             v.begin_session();
             v.session.finishing = true;
+            v.session.pending_repair = true;
             v.captions("[00:02] Ja · Test the changes".into(), cx);
             v.automate(std::time::Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"));
+            assert!(v.session.pending_repair);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn repaired_measurements_are_checked_before_final_notes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.begin_session();
+            let mut row = crate::store::TranscriptTurn::new(47, "volts");
+            row.display_text = "Three volts".into();
+            row.correction = Some(crate::store::Correction {
+                vocabulary: false,
+                heard: "volts".into(),
+                likely: "Three volts".into(),
+                reason: "repair".into(),
+                confidence: 1.,
+                source: "repair".into(),
+            });
+            assert_eq!(row.evidence_text(), "Three volts");
+            let mut old = row.clone();
+            old.turn_id = 48;
+            v.update_captions(
+                "[00:02] Ja · volts\n[00:04] Ada · Three volts".into(),
+                vec![crate::store::TranscriptTurn::new(47, "volts"), old.clone()],
+                cx,
+            );
+            assert!(v.session.audio_checks.is_empty());
+            v.topics.memory["spoken_notes"] = serde_json::json!([{"turn_id":47,"quote":"volts","text":"volts"}]);
+            v.last_analysis = v.transcript.clone();
+            let rows = vec![row, old];
+            v.queue_repairs(&rows);
+            let pending = v.topics.memory["spoken_notes"].clone();
+            assert_eq!(pending[0]["text"], "volts");
+            assert_eq!(pending[0]["needs_review"], true);
+            assert_eq!(
+                v.session
+                    .repair_rechecks
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [47]
+            );
+            v.update_captions("[00:02] Ja · Three volts\n[00:04] Ada · Three volts".into(), rows, cx);
+            assert_eq!(v.last_analysis, v.transcript);
+            let evidence = serde_json::json!({"turn_id":47,"speaker":"Ja","text":"Three volts"});
+            for reply in [serde_json::json!({}),serde_json::json!({"spoken_notes":false}),
+                serde_json::json!({"spoken_notes":[{"turn_id":47,"quote":"Five volts","text":"Five volts","replaces_quote":"volts"}]})] {
+                super::conversation::merge(&mut v.topics,&[],std::slice::from_ref(&evidence),0..1,&reply,Some(""));
+                assert_eq!(v.topics.memory["spoken_notes"], pending);
+                assert_eq!(super::conversation::verified_notes(&v.topics.memory),serde_json::json!([]));
+            }
+            let corrected = serde_json::json!({"spoken_notes":[{"turn_id":47,"quote":"Three volts","text":"Three volts","replaces_quote":"volts"}]});
+            super::conversation::merge(&mut v.topics, &[], &[evidence], 0..1, &corrected, Some("")).unwrap();
+            assert_eq!(super::conversation::verified_notes(&v.topics.memory),serde_json::json!([{"turn_id":47,"quote":"Three volts","text":"Three volts"}]));
+            assert_eq!(v.topics.memory["spoken_notes"].as_array().unwrap().len(),1);
+            v.session.finishing = true;
+            v.end_after = true;
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.session.recheck, Some(47));
+            assert!(v.streams.contains_key("memory"));
+            assert!(v.end_after);
         })
     });
 }

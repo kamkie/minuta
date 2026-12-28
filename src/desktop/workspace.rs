@@ -92,6 +92,8 @@ pub(super) struct MeetingSession {
     pub quality_filter: String,
     pub gap: Option<usize>,
     pub pending_repair: bool,
+    pub audio_checks: crate::quality::AudioChecks,
+    pub repair_rechecks: std::collections::VecDeque<u64>,
     pub finishing: bool,
     pub stopping: bool,
     pub dismissed_meter_error: Option<String>,

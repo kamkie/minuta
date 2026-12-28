@@ -604,6 +604,9 @@ pub struct TranscriptTurn {
     pub raw_text: String,
     pub display_text: String,
     pub correction: Option<Correction>,
+    // Disjoint edits underlying one reversible correction, for audio repair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_edits: Vec<Correction>,
     // Individual vocabulary candidates travel with a combined live update
     // until the UI accepts it. Only the reversible text edit is archived.
     #[serde(skip)]
@@ -619,6 +622,7 @@ impl TranscriptTurn {
             raw_text: text.into(),
             display_text: text.into(),
             correction: None,
+            memory_edits: Vec::new(),
             correction_terms: Vec::new(),
             manual_edit: None,
         }
@@ -636,7 +640,7 @@ impl TranscriptTurn {
         if self
             .correction
             .as_ref()
-            .is_some_and(|c| c.source == "reinterpret")
+            .is_some_and(|c| c.source == "reinterpret" || c.source == "repair")
         {
             &self.display_text
         } else {
