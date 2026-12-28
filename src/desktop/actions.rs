@@ -1400,9 +1400,30 @@ impl Desktop {
         }
     }
 
+    pub(super) fn queue_repairs(&mut self, rows: &[store::TranscriptTurn]) {
+        // New rows advance the normal cursor. Only existing rows whose
+        // wording changed in the audio pass need a targeted recheck.
+        let before = self
+            .turns
+            .iter()
+            .map(|r| (r.turn_id, r.visible()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        self.session.repair_rechecks = rows
+            .iter()
+            .filter(|r| {
+                r.correction.as_ref().is_some_and(|c| c.source == "repair")
+                    && before
+                        .get(&r.turn_id)
+                        .is_some_and(|old| *old != r.visible())
+            })
+            .map(|r| r.turn_id)
+            .collect();
+    }
+
     pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
+        let automatic = matches!(&action, Edit::Repair { latest: true, .. });
         let (tx, rx) = mpsc::channel();
         self.progress = Some(rx);
         self.ui.progress_count = None;
@@ -1432,7 +1453,7 @@ impl Desktop {
                     saved.document.costs,
                 ))
             },
-            |v, r, _, cx| {
+            move |v, r, _, cx| {
                 v.busy = None;
                 v.progress = None;
                 v.ui.progress_count = None;
@@ -1460,6 +1481,14 @@ impl Desktop {
                     v.editing = None;
                     v.speaker_target = None;
                     let changed = text != v.transcript;
+                    if automatic
+                        && changed
+                        && v.session.finishing
+                        && v.prefs.analysis
+                        && (v.prefs.automatic || v.prefs.auto_notes)
+                    {
+                        v.queue_repairs(&rows);
+                    }
                     v.update_captions(text, rows, cx);
                     if changed
                         && !v.topics.topics.is_empty()

@@ -757,17 +757,6 @@ impl Desktop {
                 mode = Some("memory");
             } else if std::mem::take(&mut self.session.pending_repair) {
                 let checks = std::mem::take(&mut self.session.audio_checks);
-                self.session.repair_rechecks = self
-                    .turns
-                    .iter()
-                    .filter(|r| {
-                        checks
-                            .get(&r.turn_id)
-                            .is_some_and(|check| check.raw == r.raw_text)
-                            && r.correction.as_ref().is_none_or(|c| c.source == "memory")
-                    })
-                    .map(|r| r.turn_id)
-                    .collect();
                 self.review(
                     crate::quality::Action::Repair {
                         settings: self.config(cx),

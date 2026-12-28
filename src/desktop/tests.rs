@@ -2461,10 +2461,26 @@ fn repaired_measurements_are_checked_before_final_notes(cx: &mut TestAppContext)
                 source: "repair".into(),
             });
             assert_eq!(row.evidence_text(), "Three volts");
+            let mut old = row.clone();
+            old.turn_id = 48;
+            v.update_captions(
+                "[00:02] Ada · volts\n[00:04] Ada · Three volts".into(),
+                vec![crate::store::TranscriptTurn::new(47, "volts"), old.clone()],
+                cx,
+            );
+            assert!(v.session.audio_checks.is_empty());
+            v.queue_repairs(&[row.clone(), old]);
+            assert_eq!(
+                v.session
+                    .repair_rechecks
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [47]
+            );
             v.update_captions("[00:02] Ada · Three volts".into(), vec![row], cx);
             v.last_analysis = v.transcript.clone();
             v.session.finishing = true;
-            v.session.repair_rechecks.extend([99, 47]);
             v.end_after = true;
             v.automate(std::time::Duration::ZERO, w, cx);
             assert_eq!(v.session.recheck, Some(47));
