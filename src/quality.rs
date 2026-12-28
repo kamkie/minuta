@@ -333,13 +333,23 @@ impl Turn {
             return None;
         }
         let spelling = Self::edge_spelling(first);
-        let verified = row
+        let right_edited = row
             .raw_text
             .split_whitespace()
             .next()
             .is_some_and(|w| Self::edge_spelling(w) != spelling);
-        let kept = if verified {
-            token.replacen(Self::edge_spelling(token), spelling, 1)
+        let prior = Self::edge_spelling(edge);
+        let left_edited = self
+            .layer
+            .as_ref()?
+            .raw_text
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|w| Self::edge_spelling(w) != prior);
+        // A capital at the start of an isolated clip may just be sentence case.
+        // Trust that edit if both copies agree, or keep a left-only edit.
+        let kept = if (right_edited && prior == spelling) || (!right_edited && left_edited) {
+            token.replacen(Self::edge_spelling(token), prior, 1)
         } else {
             token.to_string()
         };
@@ -1480,6 +1490,21 @@ mod tests {
             Some(("We use GitHub,".into(), "who sent the notes.".into()))
         );
         let mut named = row(2, 1500, "jira holds the notes.");
+        let mut earlier = row(1, 0, "We use jira");
+        earlier.apply_repair("We use Jira".into());
+        assert_eq!(
+            earlier
+                .joined_wording(&named, "We use jira holds the notes.")
+                .unwrap()
+                .1,
+            "Jira holds the notes."
+        );
+        let mut isolated = row(2, 1500, "Hu sent the notes?");
+        isolated.apply_repair("Who sent the notes?".into());
+        assert_eq!(
+            left.joined_wording(&isolated, joined).unwrap().1,
+            "who sent the notes."
+        );
         named.apply_repair("Jira holds the notes.".into());
         let project = row(1, 0, "We use Jira");
         assert_eq!(
