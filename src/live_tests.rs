@@ -98,6 +98,25 @@ async fn nemotron_before_stop() {
 }
 
 #[test]
+fn current_voice_matches_the_remote_interval_and_respects_names() {
+    let mut c = Captions::default();
+    c.voices.status = Some("ready");
+    c.voices.extend(1500, vec![(0, 1500, 1)]).unwrap();
+    c.spans.insert((0, 1), (1600, 0));
+    c.spans.insert((500, 0), (1600, 0));
+    c.matches.insert((0, 1), "Ada".into());
+    c.matches.insert((500, 0), "Ewa".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Ada"));
+    c.assigned = Some("Jan".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Jan"));
+    c.corrections.insert(0, "Ola".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Ola"));
+    c.assigned = None;
+    c.voices.extend(2600, vec![(1600, 2600, 2)]).unwrap();
+    assert!(c.current_voice(3000).unwrap().ends_with(" 2 (?)"));
+}
+
+#[test]
 fn muted_fast_decode_waits_for_the_covering_sample() {
     for confirmed in [true, false] {
         let mut c = Captions::default();

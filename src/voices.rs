@@ -96,7 +96,7 @@ impl Timeline {
 
     /// The latest stable voice, independent of the transcriber's turn boundaries.
     /// A pause, stale inference, silence or overlap must not pin the last speaker.
-    pub fn current(&self, now: u64) -> Option<String> {
+    pub fn current(&self, now: u64) -> Option<(u64, String)> {
         let &(_, end, id) = self.spans.last()?;
         if self.status != Some("ready")
             || id == 0
@@ -112,7 +112,7 @@ impl Timeline {
             }
             from = a;
             if end - from >= 320 {
-                return Some(self.name(id));
+                return Some((end - 1, self.name(id)));
             }
         }
         None
@@ -158,7 +158,7 @@ impl Timeline {
         Some(self.name(id))
     }
 
-    fn extend(&mut self, through: u64, spans: Vec<Span>) -> io::Result<()> {
+    pub(crate) fn extend(&mut self, through: u64, spans: Vec<Span>) -> io::Result<()> {
         let mut last = self.through;
         if through <= last {
             return Err(io::ErrorKind::InvalidData.into());

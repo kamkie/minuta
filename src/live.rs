@@ -1043,8 +1043,36 @@ impl Captions {
         text
     }
     pub fn current_voice(&self, elapsed: u64) -> Option<String> {
-        let voice = self.voices.current(elapsed)?;
-        Some(self.assigned.clone().unwrap_or(voice))
+        let (at, voice) = self.voices.current(elapsed)?;
+        // Match against the audio that produced this result, not the last
+        // person listed by Teams (who may be speaking into the microphone).
+        if let Some((&(start, _), &(end, _))) = self
+            .spans
+            .range(..=(at, 1))
+            .rev()
+            .find(|&(&(_, source), _)| source == 1)
+            && at < end
+            && let Some(name) = self.remote_name(start)
+        {
+            return Some(name.clone());
+        }
+        if let Some(name) = &self.assigned {
+            return Some(name.clone());
+        }
+        for ((source, id), line) in &self.partial {
+            if *source == 1
+                && self
+                    .draft_span(id)
+                    .is_some_and(|(a, b)| (a..b).contains(&at))
+                && let Some(name) = self.teams_draft(line)
+            {
+                return Some(name.to_owned());
+            }
+        }
+        Some(
+            self.candidate(at)
+                .map_or(voice, |name| format!("{name} (?)")),
+        )
     }
 
     pub fn mixed_voices(&self) -> BTreeMap<u64, String> {
@@ -1060,9 +1088,18 @@ impl Captions {
             .collect()
     }
 
-    fn draft_voice(&self, id: &str) -> Option<String> {
-        let (start, end) = if id.is_empty() {
-            self.gemini_preview[1]?
+    fn teams_draft(&self, line: &str) -> Option<&str> {
+        crate::speakers::by_text(&self.panel, line).filter(|name| {
+            !self
+                .matches
+                .iter()
+                .any(|(&(_, src), n)| src == 0 && n == *name)
+        })
+    }
+
+    fn draft_span(&self, id: &str) -> Option<(u64, u64)> {
+        if id.is_empty() {
+            self.gemini_preview[1]
         } else {
             let start = *self.draft_starts.get(id)?;
             let end = self.spans.get(&(start, 1)).map(|span| span.0).or_else(|| {
@@ -1070,9 +1107,8 @@ impl Captions {
                     .filter(|&(ms, _)| ms == start)
                     .map(|(_, end)| end)
             })?;
-            (start, end)
-        };
-        self.voices.draft(start, end)
+            Some((start, end))
+        }
     }
 
     pub fn preview(&self) -> String {
@@ -1111,18 +1147,14 @@ impl Captions {
                     return None;
                 }
                 let name = if *src == 1 {
-                    if let Some(name) = self.assigned.as_deref().or_else(|| {
-                        crate::speakers::by_text(&self.panel, line).filter(|name| {
-                            !self
-                                .matches
-                                .iter()
-                                .any(|(&(_, src), n)| src == 0 && n == *name)
-                        })
-                    }) {
+                    if let Some(name) = self.assigned.as_deref().or_else(|| self.teams_draft(line))
+                    {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
                         return Some(format!("{} (?) · {}", name, line.trim()));
-                    } else if let Some(name) = self.draft_voice(id) {
+                    } else if let Some((a, b)) = self.draft_span(id)
+                        && let Some(name) = self.voices.draft(a, b)
+                    {
                         return Some(format!("{name} · {}", line.trim()));
                     } else {
                         LABELS[*src]
