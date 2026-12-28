@@ -60,6 +60,22 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
         .collect()
 }
 
+fn corrected_guidance(guidance: &mut Value, row: &TranscriptTurn, topics: &[store::Topic]) {
+    guidance["corrected_turn"] = json!(row.turn_id);
+    guidance["original_asr"] = json!(row.raw_text);
+    guidance["affected_topics"] = json!(
+        topics
+            .iter()
+            .filter(|t| t.related.iter().any(|h| h.turn_id == row.turn_id)
+                || t.fields
+                    .get("timeline")
+                    .and_then(Value::as_array)
+                    .is_some_and(|events| events.iter().any(|e| e["turn_id"] == row.turn_id)))
+            .map(board::topic_key)
+            .collect::<Vec<_>>()
+    );
+}
+
 // Include the complete turn straddling the normal HTTP byte boundary.
 fn history_start(text: &str, budget: usize) -> usize {
     let start = text.len().saturating_sub(budget);
@@ -741,6 +757,15 @@ impl Desktop {
                 mode = Some("memory");
             } else if std::mem::take(&mut self.session.pending_repair) {
                 let checks = std::mem::take(&mut self.session.audio_checks);
+                self.session.repair_rechecks = self
+                    .turns
+                    .iter()
+                    .filter(|r| {
+                        checks.get(&r.turn_id) == Some(&r.raw_text)
+                            && r.correction.as_ref().is_none_or(|c| c.source == "memory")
+                    })
+                    .map(|r| r.turn_id)
+                    .collect();
                 self.review(
                     crate::quality::Action::Repair {
                         settings: self.config(cx),
@@ -752,6 +777,13 @@ impl Desktop {
                     cx,
                 );
                 return;
+            } else if self.prefs.analysis
+                && !self.session.failed.contains(&"memory")
+                && let Some(id) = self.next_repaired_turn()
+            {
+                self.session.recheck = Some(id);
+                self.session.recheck_retried = false;
+                mode = Some("memory");
             } else if std::mem::take(&mut self.end_after)
                 && self.has_meeting_speech()
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
@@ -851,6 +883,25 @@ impl Desktop {
         if let Some(mode) = mode {
             self.automatic_request(mode, suggest, w, cx);
         }
+    }
+
+    // The quality pass can skip a clip or reject an unusable result. Revisit
+    // only accepted changes, in transcript order, without rewinding the cursor.
+    fn next_repaired_turn(&mut self) -> Option<u64> {
+        while let Some(id) = self.session.repair_rechecks.pop_front() {
+            if self.turns.iter().zip(self.lines.iter()).any(|(row, line)| {
+                row.turn_id == id
+                    && row.manual_edit.is_none()
+                    && !live::muted_line(line)
+                    && row
+                        .correction
+                        .as_ref()
+                        .is_some_and(|c| c.source == "repair")
+            }) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn automatic_request(
@@ -965,7 +1016,7 @@ impl Desktop {
                 .take(end)
                 .map(|(line, row)| turn_hash(line, &row.raw_text))
                 .collect();
-            self.session.update_highlights = true;
+            self.session.update_highlights = !self.session.finishing || self.prefs.auto_notes;
             (
                 turns(&snapshot, &self.turns[..end], i.saturating_sub(12)),
                 i,
@@ -1033,23 +1084,7 @@ impl Desktop {
                 self.session.retry_analysis_at = None;
             }
             if let Some(i) = replay {
-                let row = &self.turns[i];
-                guidance["corrected_turn"] = json!(row.turn_id);
-                guidance["original_asr"] = json!(row.raw_text);
-                guidance["affected_topics"] = json!(
-                    self.topics
-                        .topics
-                        .iter()
-                        .filter(|t| t.related.iter().any(|h| h.turn_id == row.turn_id)
-                            || t.fields
-                                .get("timeline")
-                                .and_then(Value::as_array)
-                                .is_some_and(|events| events
-                                    .iter()
-                                    .any(|e| e["turn_id"] == row.turn_id)))
-                        .map(board::topic_key)
-                        .collect::<Vec<_>>()
-                );
+                corrected_guidance(&mut guidance, &self.turns[i], &self.topics.topics);
             }
             if !more
                 && (self.session.goal_requested
@@ -2826,7 +2861,7 @@ mod tests {
     #[ignore = "Replays the December 28 battery test with personal OpenAI analysis and paid clip repair"]
     async fn battery_replay() {
         let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_BATTERY_DIR").unwrap());
-        let (board, rows, checks) = replay_monologue(
+        let (mut board, rows, checks) = replay_monologue(
             &dir,
             146,
             &[
@@ -2860,22 +2895,65 @@ mod tests {
             )
             .await
             .unwrap();
-        let view = archive.view();
+        let (text, rows) = archive.replay_document();
         let line = |id: u64| {
-            let index = rows.iter().position(|r| r.turn_id == id).unwrap();
-            view["rows"]
-                .as_array()
+            rows.iter()
+                .find(|r| r.turn_id == id)
                 .unwrap()
-                .iter()
-                .find(|r| r["line_index"] == index)
-                .unwrap()["text"]
-                .as_str()
-                .unwrap()
+                .visible()
                 .to_lowercase()
         };
         println!("audio_ms {billed}");
         for id in [29, 32, 35, 115] {
             println!("turn {id}: {}", line(id));
+        }
+        let account = crate::notes::Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        for (i, row) in rows.iter().enumerate().filter(|(_, r)| {
+            checks.contains_key(&r.turn_id)
+                && r.correction.as_ref().is_some_and(|c| c.source == "repair")
+        }) {
+            let mut guidance = json!({"hint_mode":"off","live_hints":false});
+            super::corrected_guidance(&mut guidance, row, &board.topics);
+            let extra = crate::notes::Extra {
+                first_new: i,
+                topics: board.topics.clone(),
+                guidance,
+                turns: super::turns(&text, &rows[..=i], i.saturating_sub(12)),
+                ..Default::default()
+            };
+            let raw = crate::notes::ask(
+                &account,
+                "gpt-6.1-terra",
+                "memory",
+                super::prompt("summary_prompt"),
+                "",
+                "",
+                "",
+                &extra,
+                |_| {},
+            )
+            .await
+            .unwrap()
+            .text
+            .unwrap();
+            println!("recheck {} {raw}", row.turn_id);
+            merge_memory(
+                &mut board,
+                &text,
+                &rows,
+                &raw,
+                i..i + 1,
+                super::MemoryContext {
+                    live: None,
+                    active: &[],
+                    before: &extra.topics,
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
         }
         // A later correction can replace an earlier card. Its original
         // evidence stays in the timeline under the same topic.
@@ -2911,8 +2989,16 @@ mod tests {
             .join(" ");
         assert!(board_text.contains("9215") && board_text.contains("9205"));
         assert!(board_text.to_lowercase().contains("standby"));
+        assert!(
+            !board_text.contains("1.15") && !board_text.contains("AAA"),
+            "{board_text}"
+        );
         // Exercise the archived overlap even if this replay proposes a different span.
-        let original = store::load_turns(&dir, &text).unwrap();
+        let original = store::load_turns(
+            &dir,
+            &std::fs::read_to_string(dir.join("transcript.txt")).unwrap(),
+        )
+        .unwrap();
         let r = original.iter().find(|r| r.turn_id == 115).unwrap();
         let mut raw = r.clone();
         let mut proposal = json!(raw.correction.take().unwrap());
@@ -2929,6 +3015,27 @@ mod tests {
             line(35).contains("1.1") && !line(35).contains("1.15")
                 || line(35).contains("one point one")
         );
+        let extra = crate::notes::Extra {
+            topics: board.topics,
+            ..Default::default()
+        };
+        let note = crate::notes::ask(
+            &account,
+            "gpt-6.3-astra",
+            "final",
+            super::prompt("final_prompt"),
+            "",
+            &text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+        assert!(!note.contains("1.15") && !note.contains("AAA"));
+        assert!(note.contains("9215") && note.contains("9205"));
     }
 
     #[tokio::test]

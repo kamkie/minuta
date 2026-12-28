@@ -2445,6 +2445,36 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn repaired_measurements_are_checked_before_final_notes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.begin_session();
+            let mut row = crate::store::TranscriptTurn::new(47, "volts");
+            row.display_text = "Three volts".into();
+            row.correction = Some(crate::store::Correction {
+                vocabulary: false,
+                heard: "volts".into(),
+                likely: "Three volts".into(),
+                reason: "repair".into(),
+                confidence: 1.,
+                source: "repair".into(),
+            });
+            assert_eq!(row.evidence_text(), "Three volts");
+            v.update_captions("[00:02] Ada · Three volts".into(), vec![row], cx);
+            v.last_analysis = v.transcript.clone();
+            v.session.finishing = true;
+            v.session.repair_rechecks.extend([99, 47]);
+            v.end_after = true;
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.session.recheck, Some(47));
+            assert!(v.streams.contains_key("memory"));
+            assert!(v.end_after);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx,|entity,w,cx|entity.update(cx,|v,cx|{

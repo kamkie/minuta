@@ -510,6 +510,18 @@ impl Archive {
             serde_json::to_vec(self).map_err(|e| e.to_string())?,
         )
     }
+    #[cfg(test)]
+    pub fn replay_document(&self) -> (String, Vec<store::TranscriptTurn>) {
+        (
+            self.sheet.render(),
+            self.sheet
+                .turns
+                .iter()
+                .filter_map(|t| t.layer.clone())
+                .collect(),
+        )
+    }
+
     pub fn view(&self) -> serde_json::Value {
         let mut line_index = 0usize;
         let mut unknown = 0;

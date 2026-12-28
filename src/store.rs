@@ -636,7 +636,7 @@ impl TranscriptTurn {
         if self
             .correction
             .as_ref()
-            .is_some_and(|c| c.source == "reinterpret")
+            .is_some_and(|c| c.source == "reinterpret" || c.source == "repair")
         {
             &self.display_text
         } else {
