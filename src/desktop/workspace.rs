@@ -92,6 +92,7 @@ pub(super) struct MeetingSession {
     pub quality_filter: String,
     pub gap: Option<usize>,
     pub pending_repair: bool,
+    pub pending_speakers: bool,
     pub audio_checks: crate::quality::AudioChecks,
     pub verification: crate::quality::Background,
     pub verification_due: u64,

@@ -1,0 +1,218 @@
+use super::*;
+use crate::{store::SpeakerPart, voices::WordLabels};
+
+fn label(id: u8, offset: u64) -> String {
+    if id == 0 {
+        "Rozmówcy".into()
+    } else {
+        format!(
+            "{} {} (?)",
+            crate::i18n::tr("Speaker", "Mówca"),
+            offset + u64::from(id)
+        )
+    }
+}
+
+impl Turn {
+    fn assignable(&self) -> bool {
+        self.can_attribute()
+            && self.start < self.end
+            && !self.text().trim().is_empty()
+            && self
+                .layer
+                .as_ref()
+                .is_some_and(|r| r.visible() == self.text())
+    }
+
+    fn alignment_text(&self) -> &str {
+        // Approximate spans can still support one label. Re-align a previously
+        // split turn after a local edit, keeping the edited words verbatim.
+        if self.estimated
+            || self
+                .layer
+                .as_ref()
+                .is_some_and(|r| r.manual_edit.is_some() && r.parts(&self.line).is_empty())
+        {
+            ""
+        } else {
+            self.text()
+        }
+    }
+    fn attribute(&mut self, labels: WordLabels, offset: u64) -> bool {
+        let text = self.text();
+        let mut parts: Vec<SpeakerPart> = Vec::new();
+        // Keep the exact punctuation and intervening whitespace of the saved text.
+        let mut space = true;
+        let mut starts = text
+            .char_indices()
+            .filter_map(|(i, c)| {
+                let start = space && !c.is_whitespace();
+                space = c.is_whitespace();
+                start.then_some(i)
+            })
+            .skip(1);
+        let mut from = 0;
+        let count = labels.len();
+        for (i, (start, id)) in labels.into_iter().enumerate() {
+            let end = if i + 1 == count {
+                text.len()
+            } else {
+                starts.next().unwrap()
+            };
+            let speaker = label(id, offset);
+            if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
+                part.text.push_str(&text[from..end]);
+            } else {
+                parts.push(SpeakerPart {
+                    start,
+                    speaker,
+                    text: text[from..end].to_owned(),
+                });
+            }
+            from = end;
+        }
+        let name = if parts.len() == 1 {
+            parts.pop().unwrap().speaker
+        } else {
+            label(0, offset)
+        };
+        let line = self.format_line(&name, text);
+        let row = self.layer.as_mut().unwrap();
+        let changed = self.line != line || row.dialogue != parts;
+        row.dialogue = parts;
+        self.line = line;
+        changed
+    }
+}
+
+impl Archive {
+    pub(super) async fn split_speakers(
+        &mut self,
+        files: &[(u64, std::path::PathBuf)],
+        latest: bool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
+        let mut retained = String::new();
+        let mut indices = Vec::new();
+        let mut rows = Vec::new();
+        for (i, t) in self.sheet.turns.iter().enumerate() {
+            if t.assignable() && (!latest || self.latest == t.file) {
+                indices.push(i);
+                rows.push((t.offset, t.start, t.end, t.alignment_text()));
+            } else {
+                retained.push_str(&t.line);
+                retained.push('\n');
+                if let Some(r) = &t.layer
+                    && let Some(s) = r.dialogue_text(&t.line, "\n")
+                {
+                    retained.push_str(&s);
+                    retained.push('\n');
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let offset = crate::voices::Timeline::resume(&retained).last_number();
+        let result = crate::voices::align(files, &rows, &self.languages, progress).await?;
+        let mut changed = 0;
+        for (i, labels) in indices.into_iter().zip(result) {
+            changed += usize::from(self.sheet.turns[i].attribute(labels, offset));
+        }
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn speaker_parts_drop_ambiguous_word_edits_at_turn_boundaries() {
+        for (first, second, edit) in [
+            ("Right. ", "yes I agree", "Right. yeah yes I agree"),
+            ("tak ", "tak nie", "tak nie"),
+            ("Tak. ", "Dobrze.", "Tak. Świetnie! Dobrze."),
+        ] {
+            let mut row = store::TranscriptTurn::new(1, &format!("{first}{second}"));
+            row.dialogue = [first, second]
+                .into_iter()
+                .enumerate()
+                .map(|(i, words)| SpeakerPart {
+                    speaker: label(i as u8 + 1, 0),
+                    text: words.to_owned(),
+                    start: i as u64 * 1000,
+                })
+                .collect();
+            row.manual_edit = Some(edit.into());
+            row.reconcile_dialogue(&format!("[00:00] Rozmówcy · {edit}"));
+            assert!(row.dialogue.is_empty());
+            assert_eq!(row.visible(), edit);
+        }
+    }
+
+    #[test]
+    fn speaker_parts_preserve_unicode_turn_identity_and_manual_priority() {
+        let text = "Czy to działa?  Tak.\tŚwietnie!";
+        let mut row = store::TranscriptTurn::new(19, text);
+        row.raw_text = "Czy to działa? Tak. Świetni!".into();
+        let mut t = Turn {
+            start: 1000,
+            end: 4100,
+            source: 1,
+            line: format!("[00:01] Rozmówcy · {text}"),
+            layer: Some(row.clone()),
+            ..Default::default()
+        };
+        assert!(t.assignable());
+        let labels = vec![(1000, 1), (1300, 1), (1550, 1), (2320, 2), (3200, 1)];
+        assert!(t.attribute(labels.clone(), 3));
+        assert!(!t.attribute(labels, 3));
+        let r = t.layer.as_ref().unwrap();
+        assert_eq!(r.turn_id, row.turn_id);
+        assert_eq!(r.raw_text, row.raw_text);
+        assert_eq!(r.visible(), text);
+        let parts = r.parts(&t.line);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1].text, "Tak.\t");
+        assert!(parts[1].speaker.ends_with(" 5 (?)"));
+        let rendered = store::dialogue(&format!("{}\r\n", t.line), std::slice::from_ref(r));
+        assert_eq!(rendered.matches("\r\n").count(), 3);
+        assert!(rendered.contains("[00:02] "));
+        assert!(
+            r.parts("[00:01] Ada · Czy to działa?  Tak.\tŚwietnie!")
+                .is_empty()
+        );
+        let mut edited = r.clone();
+        let corrected = text.replace("Tak", "Oczywiście");
+        let changed_line = t.line.replace(text, &corrected);
+        edited.manual_edit = Some(corrected.clone());
+        edited.reconcile_dialogue(&changed_line);
+        assert_eq!(edited.parts(&changed_line)[1].text, "Oczywiście.\t");
+        assert_eq!(edited.dialogue[1].start, 2320);
+        assert_eq!(edited.dialogue[1].speaker, parts[1].speaker);
+        edited.manual_edit = Some("Inne zdanie.".into());
+        edited.reconcile_dialogue(&t.line.replace(text, "Inne zdanie."));
+        assert!(edited.dialogue.is_empty());
+        edited.manual_edit = Some(text.into());
+        t.layer = Some(edited);
+        assert!(t.assignable());
+        assert_eq!(t.alignment_text(), "");
+        assert!(t.attribute(vec![(1000, 2)], 0));
+        assert!(t.speaker().ends_with(" 2 (?)"));
+        assert_eq!(t.text(), text);
+        t.layer = Some(row);
+        t.estimated = true;
+        assert!(t.assignable());
+        assert_eq!(t.alignment_text(), "");
+        t.estimated = false;
+        assert_eq!(t.alignment_text(), text);
+        t.remote = Some("Ada".into());
+        assert!(!t.assignable());
+        t.remote = None;
+        t.manual = true;
+        assert!(!t.assignable());
+        t.manual = false;
+        t.source = 0;
+        assert!(!t.assignable());
+    }
+}

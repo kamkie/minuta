@@ -483,7 +483,7 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn turn_menu(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let Some((_, line)) = &self.speaker_target else {
+        let Some((index, line)) = &self.speaker_target else {
             return div();
         };
         let (stamp, speaker, _) = actions::split_line(line);
@@ -504,6 +504,16 @@ impl Desktop {
             bar.child(div().flex_1())
                 .child(self.small(stamp.to_owned())),
         );
+        if self
+            .turns
+            .get(*index)
+            .is_some_and(|r| !r.parts(line).is_empty())
+        {
+            menu = menu.child(self.small(tr(
+                "A name replaces every speaker in this turn. Editing across speakers can remove the split.",
+                "Nowa nazwa zastąpi wszystkich mówców tej wypowiedzi. Edycja na granicy głosów może usunąć podział.",
+            )));
+        }
         if actions {
             menu = menu.child(self.turn_actions(cx));
         } else if live::local(speaker) {

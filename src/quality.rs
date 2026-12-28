@@ -237,6 +237,9 @@ impl Turn {
     }
     fn rename(&mut self, name: &str) {
         if !self.manual && self.source == 1 && self.parts().is_some() {
+            if let Some(row) = &mut self.layer {
+                row.dialogue.clear()
+            }
             self.line = self.format_line(name, self.text());
             self.manual = true;
         }
@@ -889,7 +892,10 @@ impl Archive {
                     .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
             {
                 t.line = t.format_line(t.speaker(), update.visible());
-                t.layer = Some(update.clone());
+                let mut next = update.clone();
+                next.dialogue.clone_from(&row.dialogue);
+                next.reconcile_dialogue(&t.line);
+                t.layer = Some(next);
             }
         }
     }
@@ -1102,6 +1108,7 @@ fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
 pub enum Action {
     Inspect,
     ImproveSpeakers,
+    FinishSpeakers,
     Channel {
         name: String,
     },
@@ -1127,14 +1134,30 @@ pub enum Action {
     },
 }
 
+mod dialogue;
+
 impl Archive {
     pub async fn improve_speakers(
         &mut self,
         dir: &Path,
         progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
+        self.analyze_speakers(dir, false, progress).await
+    }
+
+    pub async fn analyze_speakers(
+        &mut self,
+        dir: &Path,
+        latest: bool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
         let mut files = std::collections::BTreeMap::new();
-        for t in self.sheet.turns.iter().filter(|t| t.source == 1) {
+        for t in self
+            .sheet
+            .turns
+            .iter()
+            .filter(|t| t.source == 1 && (!latest || t.file == self.latest))
+        {
             let stem = recording::stem(&t.file).unwrap_or_default();
             if stem != "audio"
                 && !stem
@@ -1147,9 +1170,25 @@ impl Archive {
                 )
                 .into());
             }
-            files.insert(t.offset, dir.join(&t.file));
+            let path = dir.join(&t.file);
+            if files
+                .insert(t.offset, path.clone())
+                .is_some_and(|p| p != path)
+            {
+                return Err(crate::i18n::tr(
+                    "Invalid audio segment.",
+                    "Nieprawidłowy fragment nagrania.",
+                )
+                .into());
+            }
         }
         let files = files.into_iter().collect::<Vec<_>>();
+        if crate::voices::enhanced() {
+            return self.split_speakers(&files, latest, progress).await;
+        }
+        if latest {
+            return Ok(0);
+        }
         let mut timeline = crate::voices::full_track(&files, progress).await?;
         // Reserve only labels that will survive the pass. Including replaced
         // labels would renumber the same clusters again on every rerun.
@@ -1188,6 +1227,9 @@ impl Archive {
                         t.remote = Some(name.trim().to_owned());
                     }
                     if t.source == 1 && t.parts().is_some() && !t.manual {
+                        if let Some(row) = &mut t.layer {
+                            row.dialogue.clear();
+                        }
                         t.line = t.format_line(name.trim(), t.text());
                     }
                 }
@@ -1505,6 +1547,9 @@ impl Archive {
                 }
                 t.layer = Some(row);
             }
+            if let Some(row) = &mut t.layer {
+                row.reconcile_dialogue(&t.line);
+            }
             layers.push(t.layer.clone().unwrap());
         }
         let new = self.sheet.render();
@@ -1512,7 +1557,8 @@ impl Archive {
             return Ok(());
         }
         let path = store::transcript_path(dir)?;
-        if store::document(dir)?.transcript != old {
+        let current = store::document(dir)?;
+        if current.transcript != old {
             return Err(crate::i18n::tr(
                 "The transcript has changed. Reopen the meeting.",
                 "Transkrypcja zmieniła się. Otwórz spotkanie ponownie.",
@@ -1551,7 +1597,9 @@ impl Archive {
         if !spelling_only && (self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet)) {
             self.undo = Some(before.sheet.clone());
         }
-        if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
+        let prior_view = store::dialogue(old, &current.turns);
+        let new_view = store::dialogue(&new, &layers);
+        if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") && prior_view == new_view {
             store::save_turns(dir, &layers)?;
             return self.save(dir);
         }
@@ -1575,7 +1623,7 @@ impl Archive {
                     );
                     let section = section.ok_or(conflict)?;
                     let lang = section.language;
-                    let previous = lang.transcript(old).replace("\r\n", "\n");
+                    let previous = lang.transcript(&prior_view).replace("\r\n", "\n");
                     if md[section.body..].replace("\r\n", "\n") != format!("{previous}\n") {
                         return Err(conflict.into());
                     }
@@ -1589,7 +1637,7 @@ impl Archive {
                 if !new.is_empty() {
                     updated.push_str(
                         &lang
-                            .transcript(&new)
+                            .transcript(&new_view)
                             .replace("\r\n", "\n")
                             .replace('\n', lf),
                     );

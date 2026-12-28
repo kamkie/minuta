@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 pub(super) const SCHEMA: &str = r#"
 Minuta v1 input. Each batch updates the same meeting. Keep unchanged state across batches. Apply events in order, then give one sparse board response using the output schema.
-T[turn_id,index,speaker,text,time,display_text?,muted?] adds or corrects a transcript turn. J means Ja, R means Rozmówcy. Text is evidence, display_text is the corrected rendering. The latest three audible turns supply recent_evidence.
+T[turn_id,index,speaker,text,time,display_text?,muted?,dialogue?] adds or corrects a transcript turn. J means Ja, R means Rozmówcy. Text is evidence, display_text is the corrected rendering. Dialogue lists the successive speakers within that turn with start in milliseconds, speaker and text. Use each part's speaker for its words and the original turn_id for evidence. The latest three audible turns supply recent_evidence.
 H[id,text,metadata] defines a hint. An integer instead of text copies the text at that zero-based position in your immediately preceding hints response. Metadata holds the app's accepted intent, kind and topic. M[id,patch] updates its metadata.
 S[list,ids] replaces an ordered list of H ids. active = active_hints, shown = guidance.current, recent = recent_hints. Use the zero-based position in active for addressed and in shown for update. H ids identify records across list changes.
 O[history,details] updates an opportunity by history index. Its hint field is the H id. R[id,details] records resolved evidence. D[direction] sets private_direction. A null direction clears it.
@@ -324,10 +324,13 @@ pub(super) fn batch(snapshot: &Value, previous: Option<(&Value, &State)>) -> (St
             _ => t["speaker"].clone(),
         };
         let mut row = json!([t["turn_id"], t["index"], speaker, t["text"], t["time"]]);
-        if t.get("display_text").is_some() || t["muted"] == true {
+        if t.get("display_text").is_some() || t["muted"] == true || t["dialogue"].is_array() {
             row.as_array_mut()
                 .unwrap()
                 .extend([t["display_text"].clone(), t["muted"].clone()]);
+        }
+        if let Some(parts) = t["dialogue"].as_array().filter(|_| t["muted"] != true) {
+            row.as_array_mut().unwrap().push(json!(parts));
         }
         messages.push(user(format!("T{row}")));
     }
@@ -346,6 +349,23 @@ mod tests {
             .map(|m| m["content"].as_str().unwrap())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn speaker_parts_update_the_compact_board_without_changing_text() {
+        let start = json!({"first_new":0,"transcript":[{"turn_id":7,"index":0,"speaker":"Rozmówcy","text":"Now? Yes."}]});
+        let (state, _) = batch(&start, None);
+        let mut current = start.clone();
+        let parts = json!([{"start":30,"speaker":"Speaker 1 (?)","text":"Now? "},{"start":780,"speaker":"Speaker 2 (?)","text":"Yes."}]);
+        current["transcript"][0]["dialogue"] = parts.clone();
+        let (_, events) = batch(&current, Some((&start, &state)));
+        assert_eq!(
+            events[0],
+            user(format!(
+                "T{}",
+                json!([7, 0, "R", "Now? Yes.", null, null, null, parts])
+            ))
+        );
     }
 
     #[test]

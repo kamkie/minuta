@@ -2917,6 +2917,156 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
 fn portable_speech_runtimes() {
     crate::whisper::check().unwrap();
     assert!(crate::voices::installed());
+    if std::env::var_os("MINUTA_EXPECT_NEMOTRON").is_some() {
+        assert!(crate::voices::enhanced());
+    }
+}
+
+#[tokio::test]
+#[ignore = "Local Nemotron and WhisperX replay on disposable copies of MINUTA_SPEAKER_MEETINGS"]
+async fn nemotron_meetings() {
+    use crate::{ReplyStream, quality::Action, store};
+    use std::{fs, time::Instant};
+    assert!(crate::voices::enhanced());
+    let paths = std::env::var_os("MINUTA_SPEAKER_MEETINGS").unwrap();
+    let mut count = 0;
+    for src in std::env::split_paths(&paths) {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = backend(tmp.path().to_owned()).unwrap();
+        let meeting = store::read(&src).unwrap();
+        let dir = store::folder(tmp.path(), &meeting.id).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for entry in fs::read_dir(&src).unwrap() {
+            let item = entry.unwrap();
+            if item.file_type().unwrap().is_file() {
+                fs::copy(item.path(), dir.join(item.file_name())).unwrap();
+            }
+        }
+        let doc = store::document(&dir).unwrap();
+        let start = Instant::now();
+        let stream = || ReplyStream::new(std::sync::mpsc::channel().0);
+        let info = crate::quality_check(
+            &app,
+            meeting.id.clone(),
+            doc.transcript.clone(),
+            Action::FinishSpeakers,
+            None,
+            true,
+            stream(),
+        )
+        .await
+        .unwrap();
+        assert!(info["warning"].is_null(), "{:?}", info["warning"]);
+        let saved = store::document(&dir).unwrap();
+        assert_eq!(doc.turns.len(), saved.turns.len());
+        let mut splits = 0;
+        for (old, new) in doc.turns.iter().zip(&saved.turns) {
+            let mut plain = new.clone();
+            plain.dialogue = old.dialogue.clone();
+            assert_eq!(old, &plain);
+            if !new.dialogue.is_empty() {
+                splits += 1;
+                assert_eq!(
+                    new.dialogue
+                        .iter()
+                        .map(|p| p.text.as_str())
+                        .collect::<String>(),
+                    old.visible()
+                );
+            }
+        }
+        let expanded = store::dialogue(&saved.transcript, &saved.turns);
+        let labels = expanded
+            .lines()
+            .map(|l| split_line(l).1)
+            .filter(|s| s.ends_with(" (?)"))
+            .collect::<std::collections::BTreeSet<_>>();
+        let material = store::final_material(&dir, &saved, &[]).unwrap();
+        assert!(material.contains(crate::live::meeting_speech(&expanded).as_ref()));
+        println!(
+            "{} {:.2}s {} turns -> {} lines, {} split, {} voices",
+            meeting.id,
+            start.elapsed().as_secs_f64(),
+            saved.turns.len(),
+            expanded.lines().count(),
+            splits,
+            labels.len()
+        );
+        if meeting.id == "20261228195809649" {
+            assert_eq!(labels.len(), 3);
+            let parts = &saved.turns[16].dialogue;
+            let speaker = |word: &str| {
+                parts
+                    .iter()
+                    .find(|p| p.text.contains(word))
+                    .unwrap()
+                    .speaker
+                    .clone()
+            };
+            let x = speaker("Should I");
+            let y = speaker("Yes,");
+            let z = speaker("gonna do it too");
+            assert!(x != y && y != z && x != z);
+            assert_eq!(speaker("Okay,"), x);
+            assert_eq!(speaker("skim thing"), y);
+            assert_eq!(speaker("But then"), x);
+            let md = fs::read_to_string(dir.join("Minuta.md")).unwrap();
+            assert!(md.contains(&format!("{y} · Yes,")));
+            assert!(md.contains(&format!("{z} · I'm gonna do it too.")));
+        }
+        if meeting.id == "20261221013522000" {
+            let parts = saved
+                .turns
+                .iter()
+                .map(|r| &r.dialogue)
+                .find(|parts| parts.iter().any(|p| p.text.contains("tysięcy lat temu")))
+                .unwrap();
+            let in_part = |quote: &str| {
+                parts
+                    .iter()
+                    .find(|p| p.text.contains(quote))
+                    .unwrap()
+                    .speaker
+                    .clone()
+            };
+            assert_ne!(in_part("tysięcy lat temu"), in_part("Można powiedzieć"));
+            assert_eq!(in_part("tysięcy lat temu"), in_part("Czy"));
+        }
+        if meeting.id == "20261221155436219" {
+            assert_eq!(labels.len(), 2);
+            assert!(splits > 0);
+            assert!(saved.turns.iter().any(|r| {
+                r.dialogue
+                    .iter()
+                    .any(|p| p.text.trim().starts_with("Dokładnie"))
+            }));
+        }
+        if matches!(
+            meeting.id.as_str(),
+            "20261228175158615" | "20261227174614532"
+        ) {
+            assert_eq!(labels.len(), 1);
+            assert_eq!(splits, 0);
+        }
+        if saved.turns != doc.turns || saved.transcript != doc.transcript {
+            crate::quality_check(
+                &app,
+                meeting.id.clone(),
+                saved.transcript,
+                Action::Undo,
+                None,
+                false,
+                stream(),
+            )
+            .await
+            .unwrap();
+            let undo = store::document(&dir).unwrap();
+            assert_eq!(undo.transcript, doc.transcript);
+            assert_eq!(undo.turns, doc.turns);
+        }
+        count += 1;
+    }
+    assert!(count > 0);
 }
 
 fn device_list(mics: &[&str], outputs: &[&str]) -> crate::audio::Inventory {

@@ -50,6 +50,7 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
+            if !row.parts(line).is_empty(){turn["dialogue"]=json!(row.parts(line));}
             if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="memory") {
                 turn["memory_edit"]=json!(true);
             }
@@ -918,6 +919,9 @@ impl Desktop {
                     cx,
                 );
                 return;
+            } else if std::mem::take(&mut self.session.pending_speakers) {
+                self.review(crate::quality::Action::FinishSpeakers, w, cx);
+                return;
             } else if self.prefs.analysis
                 && !self.session.failed.contains(&"memory")
                 && let Some(id) = self.next_repaired_turn()
@@ -1436,7 +1440,7 @@ impl Desktop {
             ));
         }
         let request = crate::Request {
-            snapshot: sent.snapshot.clone(),
+            snapshot: crate::store::dialogue(&sent.snapshot, &sent.rows),
             request_id: submitted.as_ref().and_then(|q| q.request_id.clone()),
             glossary: actions::entries(&self.get("words", cx)),
             account: self.prefs.account.clone(),
