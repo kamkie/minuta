@@ -845,6 +845,12 @@ async fn assist(
         let mut measured = serde_json::to_value(report).map_err(|e| e.to_string())?;
         if let Some(tasks) = measured["tasks"].as_array_mut() {
             for task in tasks {
+                if task["plan_calls"].as_u64().unwrap_or_default() > 0
+                    && task["plan_equivalent"].is_null()
+                {
+                    task["plan_equivalent"] =
+                        serde_json::json!(costs::PlanEstimate::from_task(task));
+                }
                 if let Some(input) = task["input"].as_u64().filter(|n| *n > 0)
                     && let Some(hit) = task["cached"].as_u64()
                 {
