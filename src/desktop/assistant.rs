@@ -730,7 +730,16 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
-            if std::mem::take(&mut self.session.pending_repair) {
+            // The final batch may flag measurements even on a short recording.
+            if self.prefs.analysis
+                && self.transcript != self.session.initial_text
+                && (self.prefs.automatic || self.prefs.auto_notes)
+                && self.has_meeting_speech()
+                && self.last_analysis != self.transcript
+                && !self.session.failed.contains(&"memory")
+            {
+                mode = Some("memory");
+            } else if std::mem::take(&mut self.session.pending_repair) {
                 let checks = std::mem::take(&mut self.session.audio_checks);
                 self.review(
                     crate::quality::Action::Repair {
@@ -743,15 +752,6 @@ impl Desktop {
                     cx,
                 );
                 return;
-            }
-            if self.prefs.analysis
-                && self.transcript != self.session.initial_text
-                && (self.prefs.automatic || self.prefs.auto_notes)
-                && self.has_meeting_speech()
-                && self.last_analysis != self.transcript
-                && !self.session.failed.contains(&"memory")
-            {
-                mode = Some("memory");
             } else if std::mem::take(&mut self.end_after)
                 && self.has_meeting_speech()
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
@@ -2265,7 +2265,9 @@ impl Desktop {
             self.message = e;
             return;
         }
-        self.session.audio_checks.extend(audio_checks);
+        if self.prefs.auto_repair && (self.recording || self.session.pending_repair) {
+            self.session.audio_checks.extend(audio_checks);
+        }
         if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
             self.meeting_event(
                 json!({"kind":"follow_up_queue","request_id":sent.tag.request_id,

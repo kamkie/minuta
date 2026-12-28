@@ -2435,9 +2435,11 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
         entity.update(cx, |v, cx| {
             v.begin_session();
             v.session.finishing = true;
+            v.session.pending_repair = true;
             v.captions("[00:02] Ja · Test the changes".into(), cx);
             v.automate(std::time::Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"));
+            assert!(v.session.pending_repair);
         })
     });
 }
