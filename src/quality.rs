@@ -1389,7 +1389,30 @@ impl Archive {
             )
             .into());
         }
-        if self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet) {
+        // The spelling review finishes the same automatic repair. An undo
+        // should restore all of its clips, including the original name.
+        let spelling_only = self.undo.is_some()
+            && self.sheet.turns.len() == before.sheet.turns.len()
+            && self
+                .sheet
+                .turns
+                .iter()
+                .zip(&before.sheet.turns)
+                .all(|(new, old)| {
+                    new == old
+                        || old.layer.as_ref().is_some_and(|prior| {
+                            prior.short_reference()
+                                && new.layer.as_ref().is_some_and(|row| {
+                                    row.turn_id == prior.turn_id
+                                        && row.manual_edit.is_none()
+                                        && row.correction.as_ref().is_some_and(|edit| {
+                                            edit.source == "reference_spelling"
+                                                && edit.heard == prior.display_text
+                                        })
+                                })
+                        })
+                });
+        if !spelling_only && (self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet)) {
             self.undo = Some(before.sheet.clone());
         }
         if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") {
@@ -2039,6 +2062,40 @@ mod tests {
         let md = fs::read_to_string(dir.join("Minuta.md")).unwrap();
         assert!(md.contains("## Transkrypcja\r\n\r\n[00:02] Ja · OK"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spelling_recheck_preserves_batch_undo() {
+        let dir = fixture();
+        let original = "[00:01] Ada · A name\n[00:02] Ada · More speech";
+        fs::write(dir.join("transcript.txt"), original).unwrap();
+        let mut archive = Archive::load(&dir, original, 4500, "en").unwrap();
+        let before = archive.clone();
+        archive.sheet.turns[0].apply_repair("Jon".into());
+        archive.sheet.turns[0]
+            .layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .reason = "short_reference".into();
+        archive.sheet.turns[1].apply_repair("More speech.".into());
+        archive.commit(&dir, &before, original).unwrap();
+        let before = archive.clone();
+        let mut row = archive.sheet.turns[0].layer.clone().unwrap();
+        row.display_text = "John".into();
+        let edit = row.correction.as_mut().unwrap();
+        edit.heard = "Jon".into();
+        edit.likely = "John".into();
+        edit.source = "reference_spelling".into();
+        archive.correct_words(&[row]);
+        archive
+            .commit(&dir, &before, &before.sheet.render())
+            .unwrap();
+        let mut saved = Archive::load(&dir, &archive.sheet.render(), 4500, "en").unwrap();
+        saved.edit(Action::Undo).unwrap();
+        assert_eq!(saved.sheet.render(), original);
     }
 
     #[test]
