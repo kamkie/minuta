@@ -353,8 +353,8 @@ impl Desktop {
             }
             d = d.child(self.button(A::Prices, tr("Update prices", "Odśwież ceny"), cx));
         }
-        d.child(self.small(t("The API equivalent adds the estimated API value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates.")))
-            .child(self.small(t("Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
+        d.child(self.small(t("The API equivalent adds the estimated value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates. Missing cache-write surcharges may make these estimates too low.")))
+            .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
     }
 }
 

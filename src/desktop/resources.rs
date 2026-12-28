@@ -329,11 +329,11 @@ pub(super) fn t(key: &str) -> &str {
         "Remove image" => "Usuń zdjęcie",
         "Ask" => "Zapytaj",
         "Period" => "Okres",
-        "The API equivalent adds the estimated API value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates." => {
-            "Odpowiednik API to suma opłat API i szacunkowej wartości wywołań z planu ChatGPT. Dla starszych zadań wykonanych tylko w planie używamy zapisanych sum tokenów i obecnych stawek."
+        "The API equivalent adds the estimated value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates. Missing cache-write surcharges may make these estimates too low." => {
+            "Odpowiednik API to suma opłat API i szacunkowej wartości wywołań z planu ChatGPT. Dla starszych zadań wykonanych tylko w planie używamy zapisanych sum tokenów i obecnych stawek. Brak danych o dopłatach za zapis w pamięci podręcznej może zaniżać te szacunki."
         }
-        "Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate." => {
-            "Szacunki wykorzystują stawki dostępne w chwili każdego wywołania. Nie uwzględniają rabatów, podatków ani darmowych limitów. Mikrofon i dźwięk komputera są rozliczane osobno. Transkrypcja Gemini korzysta ze stawki uśrednionej."
+        "New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate." => {
+            "Nowe szacunki wykorzystują stawki dostępne w chwili każdego wywołania. Nie uwzględniają rabatów, podatków ani darmowych limitów. Mikrofon i dźwięk komputera są rozliczane osobno. Transkrypcja Gemini korzysta ze stawki uśrednionej."
         }
         "Microphones · Me" => "Mikrofony · Ja",
         "Computer audio · Others" => "Dźwięk komputera · Rozmówcy",
