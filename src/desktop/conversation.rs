@@ -1037,6 +1037,14 @@ fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
                     .eq(keys[i..].iter().rev().copied())
         })
         .unwrap_or(words.len());
+    if prefix == 0 && end == words.len() {
+        return likely.to_owned();
+    }
+    // At equal length a repetition can be intentional. Leave the ambiguous
+    // span as heard instead of shortening what the speaker said.
+    if end - prefix < heard.split_whitespace().count() {
+        return heard.to_owned();
+    }
     words[prefix..end].join(" ")
 }
 
@@ -1526,8 +1534,10 @@ mod tests {
                 "Jen eat need those",
                 "Jen eat",
                 "you need",
-                "you need those",
+                "Jen eat need those",
             ),
+            ("no, mo problem","mo problem","no problem","no, mo problem"),
+            ("very, fery good","fery good","very good","very, fery good"),
             ("Gen need, those", "Gen", "you need", "you need, those"),
             ("go go nw", "go nw", "go now", "go go now"),
             ("we can reed", "reed", "can read", "we can read"),
