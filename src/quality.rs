@@ -248,6 +248,12 @@ impl Turn {
         self.repaired = true;
     }
 
+    fn edge_word(token: &str) -> String {
+        token
+            .trim_matches(['.', ',', '?', '!', ':', ';', '…'])
+            .to_lowercase()
+    }
+
     // A word can be decoded on both sides of a single cut. Equality only
     // selects the recording to check, never authorizes deleting a word.
     fn repeated_edge(&self, next: &Self) -> Option<&str> {
@@ -275,24 +281,21 @@ impl Turn {
         }
         let (prefix, last) = self.text().rsplit_once(char::is_whitespace)?;
         let (first, rest) = next.text().split_once(char::is_whitespace)?;
+        let word = Self::edge_word(last);
         (!prefix.trim().is_empty()
             && !rest.trim().is_empty()
-            && !last.is_empty()
-            && last.chars().all(char::is_alphanumeric)
-            && last.to_lowercase() == first.to_lowercase())
+            && word.chars().any(char::is_alphanumeric)
+            && word == Self::edge_word(first))
         .then_some(last)
     }
 
     fn joined_wording(&self, next: &Self, joined: &str) -> Option<(String, String)> {
         let edge = self.repeated_edge(next)?;
         let left = self.text().strip_suffix(edge)?.trim_end();
-        let (first, rest) = next.text().split_once(char::is_whitespace)?;
+        let (_, rest) = next.text().split_once(char::is_whitespace)?;
         let words = joined.split_whitespace().collect::<Vec<_>>();
         let split = left.split_whitespace().count();
-        let key = |w: &str| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        };
+        let key = Self::edge_word;
         // Keep both original spellings and timings. Require the same word
         // positions, a single occurrence and matching context after the cut.
         if words.len() != split + next.text().split_whitespace().count()
@@ -306,11 +309,7 @@ impl Turn {
         {
             return None;
         }
-        let mut right = if words[split].to_lowercase() == first.to_lowercase() {
-            format!("{} {}", words[split], rest)
-        } else {
-            next.text().to_owned()
-        };
+        let mut right = format!("{} {}", words[split], rest);
         if right.ends_with('?')
             && joined.ends_with('.')
             && key(words.last()?) == key(right.split_whitespace().next_back()?)
@@ -1424,6 +1423,14 @@ mod tests {
         let left = row(1, 0, "We met Jo, who");
         let right = row(2, 1500, "Who sent the notes?");
         let joined = "We met Jo, who sent the notes.";
+        for punctuated in ["We met Jo, who.", "We met Jo, who…", "We met Jo, who,"] {
+            let a = row(1, 0, punctuated);
+            let b = row(2, 1500, "Who, sent the notes?");
+            assert_eq!(
+                a.joined_wording(&b, joined),
+                Some(("We met Jo,".into(), "who sent the notes.".into()))
+            );
+        }
         let mut edited = left.clone();
         edited.apply_repair("We met Joe, who".into());
         edited.repaired = false;
