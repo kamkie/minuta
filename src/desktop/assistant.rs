@@ -1094,6 +1094,12 @@ impl Desktop {
             }
             if let Some(i) = replay {
                 corrected_guidance(&mut guidance, &self.turns[i], &self.topics.topics);
+                if let Some(notes) = self.session.repair_notes.remove(&self.turns[i].turn_id) {
+                    guidance["prior_spoken_notes"] = json!(notes);
+                    guidance["review_notes"] = json!(
+                        "Recreate all dictated notes from this turn in spoken_notes using corrected_text for the values and exact quotes. The prior_spoken_notes are superseded."
+                    );
+                }
             }
             if !more
                 && (self.session.goal_requested

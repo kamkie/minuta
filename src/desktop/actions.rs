@@ -1418,6 +1418,29 @@ impl Desktop {
             })
             .map(|r| r.turn_id)
             .collect();
+        // A short quote can still match after the value in its note changed.
+        // Keep the prior notes as recheck context, outside final-note evidence.
+        self.session.repair_notes.clear();
+        if let Some(notes) = self
+            .topics
+            .memory
+            .get_mut("spoken_notes")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            notes.retain(|note| {
+                if let Some(id) = note["turn_id"].as_u64()
+                    && self.session.repair_rechecks.contains(&id)
+                {
+                    self.session
+                        .repair_notes
+                        .entry(id)
+                        .or_default()
+                        .push(note.clone());
+                    return false;
+                }
+                true
+            });
+        }
     }
 
     pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
@@ -1491,7 +1514,8 @@ impl Desktop {
                     }
                     v.update_captions(text, rows, cx);
                     if changed
-                        && !v.topics.topics.is_empty()
+                        && (!v.topics.topics.is_empty()
+                            || v.topics.memory["spoken_notes"].is_array())
                         && let Err(e) = v.save_topics(cx)
                     {
                         v.message = e;
