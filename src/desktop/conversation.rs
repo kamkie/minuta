@@ -1034,30 +1034,35 @@ pub(super) fn reconcile_turns(
 // A replacement may include words already outside its quoted span. Trim the
 // overlap from the replacement only, leaving the original speech untouched.
 fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
-    fn tokens(s: &str) -> impl DoubleEndedIterator<Item = &str> {
+    fn tokens(s: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
         s.split_whitespace()
             .map(|w| w.trim_matches(['.', ',', '?', '!', ':', ';']))
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
     }
     let words = likely.split_whitespace().collect::<Vec<_>>();
     let keys = tokens(likely).collect::<Vec<_>>();
+    if keys.len() != words.len() {
+        return heard.to_owned();
+    }
     let prefix = (1..words.len())
         .rev()
         .find(|&n| {
             tokens(left)
                 .rev()
                 .take(n)
-                .eq(keys[..n].iter().rev().copied())
-                && !tokens(heard).take(n).eq(keys[..n].iter().copied())
+                .eq(keys[..n].iter().rev().cloned())
+                && !tokens(heard).take(n).eq(keys[..n].iter().cloned())
         })
         .unwrap_or(0);
-    let end = (prefix + 1..words.len())
+    let end = (1..words.len())
         .find(|&i| {
             let n = words.len() - i;
-            tokens(right).take(n).eq(keys[i..].iter().copied())
+            tokens(right).take(n).eq(keys[i..].iter().cloned())
                 && !tokens(heard)
                     .rev()
                     .take(n)
-                    .eq(keys[i..].iter().rev().copied())
+                    .eq(keys[i..].iter().rev().cloned())
         })
         .unwrap_or(words.len());
     if prefix == 0 && end == words.len() {
@@ -1065,7 +1070,7 @@ fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
     }
     // At equal length a repetition can be intentional. Leave the ambiguous
     // span as heard instead of shortening what the speaker said.
-    if end - prefix < heard.split_whitespace().count() {
+    if end.saturating_sub(prefix) < heard.split_whitespace().count() {
         return heard.to_owned();
     }
     words[prefix..end].join(" ")
@@ -1598,6 +1603,20 @@ mod tests {
                 "very, fery good",
             ),
             ("Gen need, those", "Gen", "you need", "you need, those"),
+            ("Gen, need those", "Gen", "you need", "you, need those"),
+            (
+                "We reed the manual",
+                "reed",
+                "we read",
+                "We read the manual",
+            ),
+            (
+                "very, fery good day",
+                "fery",
+                "very good",
+                "very, fery good day",
+            ),
+            ("I need nee to go", "nee", "need to", "I need nee to go"),
             ("go go nw", "go nw", "go now", "go go now"),
             ("we can reed", "reed", "can read", "we can read"),
             (
