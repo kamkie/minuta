@@ -644,11 +644,13 @@ impl Desktop {
                 r.turn_id == update.turn_id
                     && r.raw_text == update.raw_text
                     && r.manual_edit.is_none()
-                    && (r.correction.is_none()
-                        || update
-                            .correction
-                            .as_ref()
-                            .is_some_and(|c| c.source == "reinterpret"))
+                    && match update.correction.as_ref() {
+                        Some(c) if c.source == "reference_spelling" => {
+                            r.short_reference() && c.heard == r.display_text
+                        }
+                        Some(c) if c.source == "reinterpret" => true,
+                        _ => r.correction.is_none(),
+                    }
             }) else {
                 continue;
             };

@@ -14,6 +14,8 @@ For the December 28 recording, set `MINUTA_BATTERY_DIR` to the saved meeting fol
 
 For the December 28 talk about Byzantine Christmas, set `MINUTA_CEREMONIES_DIR` to the saved meeting folder and run `cargo test --locked --release ceremonies_replay -- --ignored --nocapture`. The test uses the recorded live request boundaries, personal OpenAI analysis and paid clip repair. It checks the transcript, topic titles, factual claims, generated notes and the cost block upgrade in memory. It prints excerpts locally and leaves the recording and saved files unchanged.
 
+Use the same folder with `cargo test --locked --release ceremonies_clips -- --ignored --nocapture` to check paid clip repair directly against the archived recognition errors and live text edits.
+
 ## Build on Windows
 
 Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.

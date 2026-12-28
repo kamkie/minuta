@@ -259,6 +259,36 @@ impl Turn {
         Self::edge_spelling(token).to_lowercase()
     }
 
+    fn reference_lead_in(&self, previous: &Self) -> bool {
+        previous.end == self.start
+            && previous.start < previous.end
+            && self.end.saturating_sub(self.start) <= 2500
+            && self.end.saturating_sub(previous.start) <= 6500
+            && previous.source == self.source
+            && previous.file == self.file
+            && previous.offset == self.offset
+            && previous.speaker() == self.speaker()
+            && !previous.estimated
+            && !live::muted_line(&previous.line)
+            && previous
+                .layer
+                .as_ref()
+                .is_some_and(|row| row.manual_edit.is_none())
+            && previous.text().split_whitespace().count() >= 2
+    }
+
+    fn after_lead_in(&self, transcript: &str) -> Option<String> {
+        let mut words = transcript.split_whitespace();
+        for expected in self.text().split_whitespace() {
+            let key = |s: &str| Self::edge_word(s).replace('’', "'");
+            if key(words.next()?) != key(expected) {
+                return None;
+            }
+        }
+        let rest = words.collect::<Vec<_>>().join(" ");
+        (!rest.is_empty()).then_some(rest)
+    }
+
     // A word can be decoded on both sides of a single cut. Equality only
     // selects the recording to check, never authorizes deleting a word.
     fn repeated_edge(&self, next: &Self) -> Option<&str> {
@@ -1195,17 +1225,22 @@ impl Archive {
             }
             let mut s = settings.clone();
             s.context.push_str("\nTranscribe only audible speech. Keywords guide spelling only. Return an empty transcript for silence or background playback.");
-            if let Some(previous) = before.filter(|t| !live::muted_line(&t.line)) {
-                s.context.push_str("\nPoprzednia wypowiedź: ");
+            let reference = automatic.is_some_and(|checks| {
+                turn.needs_audio_check(checks)
+                    && turn
+                        .layer
+                        .as_ref()
+                        .is_some_and(|r| checks[&r.turn_id].reference)
+            });
+            let lead = before.filter(|prev| reference && turn.reference_lead_in(prev));
+            if lead.is_none()
+                && let Some(previous) = before.filter(|t| !live::muted_line(&t.line))
+            {
+                s.context.push_str("\nPrevious speech: ");
                 s.context.extend(previous.text().chars().take(350));
             }
-            if let Some(checks) = automatic
-                && turn.needs_audio_check(checks)
-                && turn
-                    .layer
-                    .as_ref()
-                    .is_some_and(|r| checks[&r.turn_id].reference)
-            {
+            if reference {
+                s.polish_context = false;
                 let context = turns[i + 1..]
                     .iter()
                     .take_while(|t| t.start <= turn.end.saturating_add(20_000))
@@ -1223,12 +1258,30 @@ impl Archive {
                 s.context.push_str("\nListen for the boundary between a title and a name and use standard spellings for audible names. The following text is later context for spelling only, outside the audio clip: ");
                 s.context.extend(context.chars().take(450));
             }
-            let mut sent = 0;
-            let result = live::replay(&s, &clip.pcm, &mut sent).await;
-            if sent > 0 {
-                bill(sent)?
+            // Short isolated names can lose their first syllable. Keep the
+            // lead-in only as acoustic context and verify every prefix word.
+            let mut contextual = None;
+            if let Some(previous) = lead {
+                let mut longer = range.clone();
+                longer.start = previous.start;
+                let audio = longer.read_clip(dir, true)?;
+                let mut sent = 0;
+                let result = live::replay(&s, &audio.pcm, &mut sent).await;
+                if sent > 0 {
+                    bill(sent)?
+                }
+                contextual = previous.after_lead_in(&result?);
             }
-            let mut replacement = result?;
+            let mut replacement = if let Some(text) = contextual {
+                text
+            } else {
+                let mut sent = 0;
+                let result = live::replay(&s, &clip.pcm, &mut sent).await;
+                if sent > 0 {
+                    bill(sent)?
+                }
+                result?
+            };
             if let Some(checks) = automatic
                 && turn.needs_audio_check(checks)
                 && let Some(row) = &turn.layer
@@ -1244,7 +1297,16 @@ impl Archive {
             if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
             }
+            let short_reference = reference && turn.end.saturating_sub(turn.start) <= 2500;
             self.sheet.turns[i].apply_repair(clean(&replacement)?);
+            if short_reference
+                && let Some(edit) = self.sheet.turns[i]
+                    .layer
+                    .as_mut()
+                    .and_then(|row| row.correction.as_mut())
+            {
+                edit.reason = "short_reference".into();
+            }
         }
         for (n, i) in edges.into_iter().enumerate() {
             progress(targets.len() + n + 1, total);
@@ -1453,6 +1515,39 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String], keywords: &[String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_stays_out_of_short_reference_repairs() {
+        let mut previous = Turn {
+            start: 0,
+            end: 1200,
+            source: 1,
+            line: "[00:00] Ada · Here's our guest,".into(),
+            layer: Some(store::TranscriptTurn::new(1, "Here's our guest,")),
+            ..Default::default()
+        };
+        let current = Turn {
+            start: 1200,
+            end: 2800,
+            source: 1,
+            line: "[00:01] Ada · Docket".into(),
+            ..Default::default()
+        };
+        assert!(current.reference_lead_in(&previous));
+        assert_eq!(
+            previous
+                .after_lead_in("Here’s our guest, Dr. Wang.")
+                .as_deref(),
+            Some("Dr. Wang.")
+        );
+        assert!(
+            previous
+                .after_lead_in("Here is a guest, Dr. Wang.")
+                .is_none()
+        );
+        assert!(previous.after_lead_in("Here's our guest.").is_none());
+        previous.layer.as_mut().unwrap().manual_edit = Some("Private".into());
+        assert!(!current.reference_lead_in(&previous));
+    }
     #[test]
     fn adjacent_repetition_requires_continuous_audio_and_the_same_speaker() {
         let row = |id, start, text: &str| Turn {

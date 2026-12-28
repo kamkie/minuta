@@ -1217,9 +1217,86 @@ pub(super) fn corrections(
     updates
 }
 
+// A clip can recover a name phonetically. Keep this final spelling edit
+// separate from the audio reading used to validate quoted evidence.
+pub(super) fn reference_spelling(
+    data: &Value,
+    row: &crate::store::TranscriptTurn,
+) -> Option<crate::store::TranscriptTurn> {
+    use crate::store::TranscriptTurn;
+    if !row.short_reference() {
+        return None;
+    }
+    let audio = TranscriptTurn::new(row.turn_id, row.visible());
+    let proposal = corrections(data, &[audio]).pop()?;
+    let mut edit = proposal.correction?;
+    // Bound the edit distance on the changed fragment, not on surrounding
+    // context. A name spelling must not substitute a different number.
+    let letters = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect::<Vec<_>>()
+    };
+    let a = letters(&edit.heard);
+    let b = letters(&edit.likely);
+    if a.is_empty()
+        || b.is_empty()
+        || edit
+            .heard
+            .chars()
+            .chain(edit.likely.chars())
+            .any(char::is_numeric)
+    {
+        return None;
+    }
+    let mut distance = (0..=b.len()).collect::<Vec<_>>();
+    for (i, c) in a.iter().enumerate() {
+        let mut previous = distance[0];
+        distance[0] = i + 1;
+        for (j, d) in b.iter().enumerate() {
+            let cost = (previous + usize::from(c != d)).min(1 + distance[j].min(distance[j + 1]));
+            previous = std::mem::replace(&mut distance[j + 1], cost);
+        }
+    }
+    if distance[b.len()] * 2 > a.len().max(b.len()) {
+        return None;
+    }
+    let mut next = row.clone();
+    edit.heard = row.display_text.clone();
+    edit.likely = proposal.display_text.clone();
+    edit.vocabulary = false;
+    edit.source = "reference_spelling".into();
+    next.correction = Some(edit);
+    next.display_text = proposal.display_text;
+    Some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spelling_after_audio_preserves_both_readings_and_excludes_manual_edits() {
+        let mut row = crate::store::TranscriptTurn::new(1, "Mister");
+        row.display_text = "Mr. Jon Smythe".into();
+        row.correction = Some(crate::store::Correction {
+            heard: "Mister".into(),
+            likely: row.display_text.clone(),
+            reason: "short_reference".into(),
+            source: "repair".into(),
+            confidence: 1.,
+            vocabulary: false,
+        });
+        let data = |word: &str| json!({"corrections":[{"turn_id":1,"heard":"Jon","likely":word,"confidence":0.99,"vocabulary":false,"reason":"spelling"}]});
+        let fixed = reference_spelling(&data("John"), &row).unwrap();
+        assert_eq!(fixed.visible(), "Mr. John Smythe");
+        assert_eq!(fixed.evidence_text(), "Mr. Jon Smythe");
+        assert_eq!(fixed.raw_text, "Mister");
+        assert!(reference_spelling(&data("Elizabeth"), &row).is_none());
+        assert!(reference_spelling(&data("Jon2"), &row).is_none());
+        row.manual_edit = Some("Jon".into());
+        assert!(reference_spelling(&data("John"), &row).is_none());
+    }
     #[test]
     fn followup_connects_to_prior_quoted_evidence_in_time_order() {
         let turns = [

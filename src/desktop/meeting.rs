@@ -114,7 +114,7 @@ fn correction_marker(
 ) -> gpui_kit::component::popover::Popover {
     let (label, glyph, change, reason) = match turn.correction.as_ref() {
         _ if turn.manual_edit.is_some() => (t("Manual edit"), Glyph::Pencil, None, None),
-        Some(c) if c.source == "memory" => (
+        Some(c) if c.source == "memory" || c.source == "reference_spelling" => (
             t("Automatic correction"),
             Glyph::SpellCheck,
             Some(format!("{} → {}", c.heard, c.likely)),
