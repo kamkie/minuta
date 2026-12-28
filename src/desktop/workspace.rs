@@ -96,6 +96,7 @@ pub(super) struct MeetingSession {
     pub verification: crate::quality::Background,
     pub verification_due: u64,
     pub recheck_batch: Vec<u64>,
+    pub recheck_fallback: std::collections::VecDeque<Vec<u64>>,
     pub repair_rechecks: std::collections::VecDeque<u64>,
     pub finishing: bool,
     pub stopping: bool,

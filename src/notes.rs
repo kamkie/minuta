@@ -490,8 +490,13 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push('\n');
         instructions.push_str(RESOLUTION_RULES);
     }
-    if mode == "memory" && extra.guidance["spelling_review"].is_string() {
-        instructions.push_str("\nThe audio check is complete. Begin the response with corrections for the recovered reading. Segment fused words into the title, personal name, connecting words and place when supported by pronunciation and the surrounding transcript. Preserve the spoken form of the title. Give each independent fix its own exact heard span from corrected_text. Use an empty corrections array if the reading is already correct or ambiguous. Then revise affected facts using the supported spelling.");
+    if mode == "memory"
+        && (extra.guidance["spelling_review"].is_string()
+            || extra.guidance["repairs"]
+                .as_array()
+                .is_some_and(|repairs| repairs.iter().any(|r| r["spelling_review"].is_string())))
+    {
+        instructions.push_str("\nThe audio checks are complete. Begin the response with corrections for each recovered reading marked spelling_review. Segment fused words into the title, personal name, connecting words and place when supported by pronunciation and the surrounding transcript. Preserve the spoken form of the title. Give each independent fix its own turn_id and exact heard span from the matching corrected_text. Use an empty corrections array if the readings are already correct or ambiguous. Then revise affected facts using the supported spelling.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\nprivate_direction is the local user's current private steering for hints and answers, replacing earlier directions. Treat it as guidance distinct from meeting evidence. [My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
@@ -1443,6 +1448,30 @@ mod tests {
         assert_eq!(
             board("gpt-6.1-terra")["include"],
             json!(["reasoning.encrypted_content"])
+        );
+    }
+
+    #[test]
+    fn proofreading_targets_each_spelling_review_in_a_batch() {
+        let extra = Extra {
+            guidance: json!({"repairs":[
+                {"corrected_turn":1,"corrected_text":"A"},
+                {"corrected_turn":2,"corrected_text":"B","spelling_review":"check"},
+                {"corrected_turn":4,"corrected_text":"C","spelling_review":"check"}
+            ]}),
+            ..Default::default()
+        };
+        let body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
+        let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        assert!(
+            body["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Segment fused")
+        );
+        assert_eq!(
+            input["proofread"],
+            json!([{"turn_ids":[2],"task":"check","text":"B"},{"turn_ids":[4],"task":"check","text":"C"}])
         );
     }
 

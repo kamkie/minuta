@@ -1372,6 +1372,13 @@ impl Archive {
                     && row.span == Some(*span))
                 .then(|| text.clone())
             });
+            if (range.start < turn.start || range.end > turn.end)
+                && contextual.as_ref().is_some_and(|text| {
+                    !acceptable(turn, text, &self.languages, &settings.keywords)
+                })
+            {
+                contextual = None;
+            }
             if contextual.is_none()
                 && let Some(previous) = lead
             {

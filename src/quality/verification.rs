@@ -93,11 +93,15 @@ impl Background {
                 return Ok(None);
             }
             let mut sent = 0;
-            let result = live::replay(&settings, &audio.pcm, &mut sent).await;
+            let result = live::try_replay(&settings, &audio.pcm, &mut sent).await;
             if sent > 0 {
                 bill(sent)?
             }
-            result.map(Some)
+            match result {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.retryable() => Ok(None),
+                Err(e) => Err(e.message),
+            }
         });
         slot.insert(Job {
             raw: row.raw_text.clone(),
@@ -117,7 +121,9 @@ impl Background {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    checks.remove(&id);
+                    if checks.get(&id).is_some_and(|c| c.raw == job.raw) {
+                        checks.remove(&id);
+                    }
                     failure.get_or_insert(error);
                 }
             }
@@ -202,9 +208,9 @@ impl Edit {
         if !(0.0..=1.).contains(&self.confidence)
             || self.check == "text" && self.confidence < 0.95
             || self.heard.trim().is_empty()
-            || self.likely.trim().is_empty()
+            || self.likely.trim().is_empty() && self.check != "boundary"
             || self.likely.contains(['\n', '\r'])
-            || (self.heard == self.likely && self.check != "audio")
+            || (self.heard == self.likely && self.check == "text")
             || self.likely.split_whitespace().count() > 12
             || !matches!(self.check.as_str(), "text" | "audio" | "boundary")
             || text.matches(&self.heard).count() != 1
@@ -236,7 +242,8 @@ fn eligible(t: &Turn) -> bool {
 }
 
 fn normalized(s: &str) -> Vec<String> {
-    s.split_whitespace()
+    spoken_tokens(s)
+        .into_iter()
         .map(Turn::edge_word)
         .filter(|s| !s.is_empty())
         .collect()
@@ -253,57 +260,124 @@ impl Edit {
             || normalized(&self.heard).len() != normalized(&self.likely).len()
     }
 
-    // The language model can locate a problem while guessing the wrong
-    // replacement. Use the actual audio between unchanged surrounding words.
+    // A prior reading can restore a local omission even when the new audio
+    // fixed a different value. Require independent, high-confidence support.
+    fn restores_prior(&self, turn: &Turn, item: &serde_json::Value) -> bool {
+        turn.repaired
+            && self.confidence >= 0.95
+            && self.check != "boundary"
+            && digits(&self.heard) == digits(&self.likely)
+            && [item["raw"].as_str(), item["prior"].as_str()]
+                .into_iter()
+                .flatten()
+                .any(|prior| {
+                    self.verified(turn.text(), prior, None).as_deref() == Some(self.likely.as_str())
+                })
+    }
+
     fn verified(&self, text: &str, audio: &str, following: Option<&Turn>) -> Option<String> {
         let (left, right) = text.split_once(&self.heard)?;
-        let mut spoken = audio.split_whitespace().collect::<Vec<_>>();
-        let mut words = normalized(audio);
-        if spoken.len() != words.len() {
-            return None;
-        }
-        if let Some(next) = following {
-            let tail = normalized(next.text());
-            if tail.is_empty() || !words.ends_with(&tail) {
-                return None;
-            }
-            words.truncate(words.len() - tail.len());
-            spoken.truncate(words.len());
-        }
+        let spoken = spoken_tokens(audio);
         let prefix = normalized(left);
-        let suffix = normalized(right);
-        if self.check == "boundary" {
-            let proposed = normalized(&self.likely);
-            if following.is_none() || proposed.is_empty() || !suffix.is_empty() {
-                return None;
-            }
-            let mut end = prefix[prefix.len().saturating_sub(2)..].to_vec();
-            end.extend(proposed);
-            return words.ends_with(&end).then(|| self.likely.clone());
+        let mut suffix = normalized(right);
+        if let Some(next) = following {
+            suffix.extend(normalized(next.text()));
         }
-        if !words.starts_with(&prefix)
-            || !words.ends_with(&suffix)
-            || words.len() <= prefix.len() + suffix.len()
+        let proposed = normalized(&self.likely);
+        if self.check == "boundary"
+            && (following.is_none() || proposed.is_empty() || !right.is_empty())
         {
             return None;
         }
-        let middle = prefix.len()..words.len() - suffix.len();
-        let actual = &words[middle.clone()];
-        if actual == normalized(&self.likely) {
+        let old = normalized(&self.heard);
+        let middle = anchored(&spoken, &prefix, &suffix, old.len().max(proposed.len()) + 2)?;
+        let actual = spoken[middle.clone()]
+            .iter()
+            .map(|w| Turn::edge_word(w))
+            .collect::<Vec<_>>();
+        if actual == proposed {
             return Some(self.likely.clone());
         }
-        let old = normalized(&self.heard);
+        // A tentative model guess may be wrong. Use only a small, locally
+        // corroborated change from the reading and leave nearby edits intact.
+        let replacement = spoken[middle].join(" ");
         if self.check != "audio"
             || actual == old
             || actual.len().abs_diff(old.len()) > 2
-            || words.len() < 3
-            || digits(text) != digits(audio)
+            || spoken.len() < 3
+            || digits(&self.heard) != digits(&replacement)
             || !old.iter().any(|w| actual.contains(w))
         {
             return None;
         }
-        Some(spoken[middle].join(" "))
+        Some(replacement)
     }
+}
+
+fn spoken_tokens(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+// The two nearest words on each side locate the patch. At a clip edge
+// the edge itself is the anchor. Repeated matches are ambiguous.
+fn anchored(
+    spoken: &[&str],
+    prefix: &[String],
+    suffix: &[String],
+    max: usize,
+) -> Option<std::ops::Range<usize>> {
+    let words = spoken
+        .iter()
+        .map(|w| Turn::edge_word(w))
+        .collect::<Vec<_>>();
+    let left = &prefix[prefix.len().saturating_sub(2)..];
+    let right = &suffix[..suffix.len().min(2)];
+    let mut found = None;
+    for start in 0..words.len() {
+        if (left.is_empty() && start != 0) || !words[..start].ends_with(left) {
+            continue;
+        }
+        for end in start + 1..=(start + max).min(words.len()) {
+            if (right.is_empty() && end != words.len()) || !words[end..].starts_with(right) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(start..end);
+        }
+    }
+    found
+}
+
+// A clipped syllable may belong to the first word of the next turn. Keep
+// that word on the right, and only accept the join heard on continuous audio.
+fn joined_fragments(left: &str, right: &str, audio: &str) -> Option<(String, String)> {
+    let (before, last) = left.rsplit_once(char::is_whitespace)?;
+    let first = right.split_whitespace().next()?;
+    let rest = right.strip_prefix(first)?;
+    let spoken = spoken_tokens(audio);
+    let at = anchored(&spoken, &normalized(before), &normalized(rest), 1)?.start;
+    let (a, b, whole) = (
+        Turn::edge_word(last),
+        Turn::edge_word(first),
+        Turn::edge_word(spoken[at]),
+    );
+    if !a.chars().all(char::is_alphabetic)
+        || a.is_empty()
+        || b.is_empty()
+        || !(whole == format!("{a}{b}") || (whole == b && b.starts_with(&a)))
+    {
+        return None;
+    }
+    let token = if whole == b && first.chars().skip(1).any(char::is_uppercase) {
+        first
+    } else {
+        spoken[at]
+    };
+    Some((before.trim_end().to_owned(), format!("{token}{rest}")))
 }
 
 async fn read_proof(dir: &Path, turn: Turn, settings: Settings) -> (Result<String>, u64) {
@@ -427,6 +501,9 @@ impl Archive {
                     let Some(span) = edit.span(t.text()) else {
                         continue;
                     };
+                    if edit.restores_prior(t, item) {
+                        continue;
+                    }
                     if edit.check == "boundary" {
                         let Some(next) = self.neighbor(*i).filter(|_| span.end == t.text().len())
                         else {
@@ -437,12 +514,7 @@ impl Archive {
                     }
                     verify = true;
                 }
-                // A fresh reading of this same clip is already the current
-                // text. Only a wider boundary check brings new audio evidence.
-                if verify
-                    && (boundary || !t.repaired)
-                    && range.end.saturating_sub(range.start) <= 30_000
-                {
+                if verify && range.end.saturating_sub(range.start) <= 30_000 {
                     clips.push((*i, range, boundary));
                 }
             }
@@ -468,13 +540,35 @@ impl Archive {
             }
             for (i, item) in &rows[start..end] {
                 let i = *i;
+                if self.sheet.turns[i].text() != item["text"] {
+                    continue;
+                }
+                if let Some((audio, true)) = readings.get(&i)
+                    && let Some(next) = self.neighbor(i)
+                    && let Some((left, right)) =
+                        joined_fragments(self.sheet.turns[i].text(), next.text(), audio)
+                    && acceptable(
+                        &self.sheet.turns[i],
+                        &left,
+                        &self.languages,
+                        &settings.keywords,
+                    )
+                    && (right == next.text()
+                        || acceptable(next, &right, &self.languages, &settings.keywords))
+                {
+                    self.sheet.turns[i].apply_repair(left);
+                    if right != self.sheet.turns[i + 1].text() {
+                        self.sheet.turns[i + 1].apply_repair(right)
+                    }
+                    continue;
+                }
                 let t = &self.sheet.turns[i];
                 let mut patches = Vec::new();
                 for edit in review.edits.iter().filter(|e| item["turn_id"] == e.turn_id) {
                     let Some(span) = edit.span(t.text()) else {
                         continue;
                     };
-                    let replacement = if edit.needs_audio() {
+                    let replacement = if edit.needs_audio() && !edit.restores_prior(t, item) {
                         let Some((reading, boundary)) = readings.get(&i) else {
                             continue;
                         };
@@ -617,6 +711,55 @@ mod tests {
     }
 
     #[test]
+    fn proof_edits_localize_the_reading_and_restore_prior_omissions() {
+        let mut e = Edit {
+            turn_id: 1,
+            heard: "very like fast".into(),
+            likely: "very fast".into(),
+            check: "audio".into(),
+            confidence: 0.98,
+        };
+        assert_eq!(
+            e.verified(
+                "Our two words very like fast car today elsewhere",
+                "Other two words very – fast car today beyond",
+                None
+            )
+            .as_deref(),
+            Some("very fast")
+        );
+        assert!(
+            e.verified(
+                "two words very like fast car today",
+                "two words very fast car today two words very fast car today",
+                None
+            )
+            .is_none()
+        );
+        e.heard = "It very".into();
+        e.likely = "It was very".into();
+        let mut t = row(1, "It very big in 1911");
+        t.repaired = true;
+        let item = json!({"raw":"It was very big in 1991"});
+        assert!(e.restores_prior(&t, &item));
+        assert!(!e.restores_prior(&t, &json!({"raw":"It was very small in 1991"})));
+        e.confidence = 0.7;
+        assert!(!e.restores_prior(&t, &item));
+    }
+
+    #[test]
+    fn proof_edits_join_both_halves_only_on_continuous_evidence() {
+        for right in ["ery big indeed.", "Very big indeed."] {
+            assert_eq!(
+                joined_fragments("It was v.", right, "It was very big indeed."),
+                Some(("It was".into(), "very big indeed.".into()))
+            );
+            assert!(joined_fragments("It was v.", right, "It was really big indeed.").is_none());
+            assert!(joined_fragments("It was v.", right, "It was v. Very big indeed.").is_none());
+        }
+    }
+
+    #[test]
     fn proof_edits_use_exact_quotes_and_audio_for_omissions_and_cuts() {
         let mut e = Edit {
             turn_id: 1,
@@ -712,6 +855,20 @@ mod tests {
         );
         bg.finish(&mut checks).await.unwrap();
         assert!(checks[&1].cached.is_none());
+        for (raw, result) in [("We agreed", Ok(None)), ("Stale", Err("failed".into()))] {
+            let mut bg = Background::default();
+            let failed = result.is_err();
+            bg.jobs.insert(
+                1,
+                Job {
+                    raw: raw.into(),
+                    span: r.span.unwrap(),
+                    handle: tokio::spawn(async move { result }),
+                },
+            );
+            assert_eq!(bg.finish(&mut checks).await.is_err(), failed);
+            assert!(checks[&1].cached.is_none());
+        }
     }
 
     #[tokio::test]

@@ -923,7 +923,6 @@ impl Desktop {
                 && let Some(id) = self.next_repaired_turn()
             {
                 self.session.recheck = Some(id);
-                self.session.recheck_retried = false;
                 mode = Some("memory");
             } else if std::mem::take(&mut self.end_after)
                 && self.has_meeting_speech()
@@ -1080,6 +1079,16 @@ impl Desktop {
     // The quality pass can skip a clip or reject an unusable result. Revisit
     // only accepted changes, in transcript order, without rewinding the cursor.
     fn next_repaired_turn(&mut self) -> Option<u64> {
+        while let Some(ids) = self.session.recheck_fallback.pop_front() {
+            let mut queue = ids.into();
+            let batch = repair_batch(&mut queue, &self.turns, &self.lines);
+            if let Some(&first) = batch.first() {
+                self.session.recheck_batch = batch;
+                self.session.recheck_retried = true;
+                return Some(first);
+            }
+        }
+        self.session.recheck_retried = false;
         self.session.recheck_batch =
             repair_batch(&mut self.session.repair_rechecks, &self.turns, &self.lines);
         self.session.recheck_batch.first().copied()
@@ -2270,7 +2279,8 @@ impl Desktop {
             }
         }
     }
-    // Retry a corrected turn once, including in an archived meeting without a live timer.
+    // At Stop the timer drains retries before starting the final note. A
+    // second transient batch failure isolates its members for one last try.
     fn finish_recheck(&mut self, sent: &Sent, retry: bool) -> bool {
         if self.session.recheck_request != Some(sent.tag.request_id) {
             return false;
@@ -2283,6 +2293,24 @@ impl Desktop {
             .is_some_and(|id| sent.rows.get(sent.first).is_none_or(|r| r.turn_id != id))
         {
             return false;
+        }
+        if retry
+            && self.session.finishing
+            && !self.session.recheck_batch.is_empty()
+            && !self.session.failed.contains(&"memory")
+        {
+            let ids = std::mem::take(&mut self.session.recheck_batch);
+            self.session.recheck = None;
+            if !self.session.recheck_retried {
+                self.session.recheck_fallback.push_back(ids);
+                return true;
+            }
+            if ids.len() > 1 {
+                self.session
+                    .recheck_fallback
+                    .extend(ids.into_iter().map(|id| vec![id]));
+                return true;
+            }
         }
         if retry
             && self.busy.is_none()
@@ -3436,7 +3464,7 @@ mod tests {
         let line = |i: usize| rows[i - 1].visible().to_lowercase();
         assert!(line(2).contains("bardzo luksusowy"));
         assert!(line(14).contains("1911") && line(14).contains("na każdym modelu"));
-        assert!(line(29).contains("brytyjskie przedsiębiorstwo"));
+        assert!(line(29).contains("została") && line(29).contains("brytyjskie przedsiębiorstwo"));
         assert!(!line(38).ends_with('?'));
         assert!(
             line(50).trim_end_matches(['.', ',']).ends_with("jest") && line(51).contains("wielka")
@@ -4789,6 +4817,17 @@ mod tests {
             assert!(v.message.contains("offline"));
             assert!(v.session.recheck.is_none() && !v.session.recheck_retried);
             assert!(!v.session.queued.contains_key("memory"));
+            v.session.failed.clear();
+            v.session.finishing=true;
+            for retried in [false,true] {
+                v.session.recheck=Some(1);
+                v.session.recheck_batch=vec![1,2];
+                v.session.recheck_request=Some(11);
+                v.session.recheck_retried=retried;
+                assert!(v.finish_recheck(&make_sent(v,11),true));
+                let expected=if retried {vec![vec![1],vec![2]]} else {vec![vec![1,2]]};
+                assert_eq!(v.session.recheck_fallback.drain(..).collect::<Vec<_>>(),expected);
+            }
         }));
     }
     #[test]
