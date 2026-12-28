@@ -85,13 +85,18 @@ impl VoiceTrack {
                 return BTreeMap::new();
             }
             last = b;
+            // Multiple live clusters may have been named as the same person.
+            let Some(label) = self.labels.get(id - 1) else {
+                return BTreeMap::new();
+            };
+            let group = 1 + self.labels[..id].iter().position(|v| v == label).unwrap();
             let a = base + a.min(length);
             let b = base + b.min(length);
             for i in a / 80..b.div_ceil(80) {
                 if let Some(&v @ 1..=8) = frames.get(i as usize) {
                     let ms = b.min(i * 80 + 80) - a.max(i * 80);
-                    weights[id][v as usize] += ms;
-                    weights[id][0] += ms;
+                    weights[group][v as usize] += ms;
+                    weights[group][0] += ms;
                     weights[0][v as usize] += ms;
                 }
             }
@@ -253,5 +258,11 @@ mod tests {
         assert!(track.match_frames(&[1; 20], 0, 1600).is_empty());
         assert!(track.match_frames(&[0; 20], 0, 1600).is_empty());
         assert_eq!(track.last_number(), 5);
+        let same = VoiceTrack {
+            labels: vec!["Ada".into(), "Ada".into()],
+            ..track
+        };
+        assert_eq!(same.match_frames(&[1; 20], 0, 1600)[&1], "Ada");
+        assert!(same.match_frames(&frames, 800, 1600).is_empty());
     }
 }
