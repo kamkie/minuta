@@ -38,6 +38,14 @@ impl Turn {
             self.text()
         }
     }
+    fn keep_split(&self, fallback: bool) -> bool {
+        fallback
+            && self
+                .layer
+                .as_ref()
+                .is_some_and(|r| !r.parts(&self.line).is_empty())
+    }
+
     fn attribute(
         &mut self,
         labels: WordLabels,
@@ -145,8 +153,11 @@ impl Archive {
             crate::voices::align(files, &rows, &self.languages, &self.voice_tracks, progress)
                 .await?;
         let mut changed = 0;
-        for (i, labels) in indices.into_iter().zip(result.turns) {
+        for (position, (i, labels)) in indices.into_iter().zip(result.turns).enumerate() {
             let turn = &mut self.sheet.turns[i];
+            if turn.keep_split(result.fallback.contains(&position)) {
+                continue;
+            }
             changed += usize::from(turn.attribute(labels, offset, result.names.get(&turn.offset)));
         }
         Ok(changed)
@@ -194,8 +205,11 @@ mod tests {
             ..Default::default()
         };
         assert!(t.assignable());
+        assert!(!t.keep_split(true));
         let labels = vec![(1000, 1), (1300, 1), (1550, 1), (2320, 2), (3200, 1)];
         assert!(t.attribute(labels.clone(), 3, None));
+        assert!(t.keep_split(true));
+        assert!(!t.keep_split(false));
         assert!(!t.attribute(labels, 3, None));
         let r = t.layer.as_ref().unwrap();
         assert_eq!(r.turn_id, row.turn_id);

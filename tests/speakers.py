@@ -11,6 +11,8 @@ class SpeakerRules(unittest.TestCase):
         class Fake:
             @staticmethod
             def align(*args):
+                if args[0][0]["text"] == "Bad segment":
+                    raise RuntimeError("invalid input")
                 return {"word_segments": [{"word": "One", "start": 0., "end": .1},
                                           {"word": "Two", "start": .16, "end": .24}]}
 
@@ -27,9 +29,10 @@ class SpeakerRules(unittest.TestCase):
 
         offline = worker["offline_labels"]
         models = {}
-        self.assertEqual(offline(models, "pl", "Jeden", None, 0, 1040, [1]*12+[2], load),
-                         [[0, 1]])
+        self.assertIsNone(offline(models, "pl", "Jeden", None, 0, 1040, [1]*12+[2], load))
         self.assertIsNone(models["pl"])
+        self.assertIsNone(offline(models, "en", "Bad segment", None, 0, 240, [1, 1, 2], load))
+        self.assertIsNotNone(models["en"])
         self.assertEqual(offline(models, "en", "One Two", None, 0, 240, [1, 1, 2], load),
                          [[0, 1], [160, 2]])
 

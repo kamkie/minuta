@@ -306,16 +306,19 @@ def turns():
 
 
 def offline_labels(aligners, lang, text, audio, start, end, ids, loader=load_aligner):
-    try:
-        if lang not in aligners:
+    if lang not in aligners:
+        try:
             aligners[lang] = loader(lang)
-        if aligners[lang] is not None:
+        except (RuntimeError, ValueError, OSError, LookupError):
+            aligners[lang] = None
+    if aligners[lang] is not None:
+        try:
             labels = align_words(aligners[lang], text, audio, start, end, ids)
             if any(v for _, v in labels):
                 return labels
-    except (RuntimeError, ValueError, OSError, LookupError):
-        aligners[lang] = None
-    return [[start, dominant(ids, start, end)]]
+        except (RuntimeError, ValueError, OSError, LookupError):
+            pass
+    return None
 
 
 def offline():
@@ -333,6 +336,7 @@ def offline():
     aligners = {}
     choose = None
     results = []
+    fallback = []
     for i, (start, end, text) in enumerate(rows):
         if not text:
             results.append([[start, dominant(ids, start, end)]])
@@ -350,8 +354,12 @@ def offline():
         if not lang:
             results.append([[start, dominant(ids, start, end)]])
             continue
-        results.append(offline_labels(aligners, lang, text, audio, start, end, ids))
-    return {"language":list(aligners), "turns":results,
+        labels = offline_labels(aligners, lang, text, audio, start, end, ids)
+        if labels is None:
+            fallback.append(i)
+            labels = [[start, dominant(ids, start, end)]]
+        results.append(labels)
+    return {"language":list(aligners), "turns":results, "fallback":fallback,
             "frames":ids.tolist() if request.get("frames") else []}
 
 

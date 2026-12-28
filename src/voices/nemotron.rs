@@ -33,6 +33,7 @@ pub type WordLabels = Vec<(u64, u8)>;
 #[derive(serde::Deserialize)]
 struct Reply {
     turns: Vec<WordLabels>,
+    fallback: std::collections::BTreeSet<usize>,
     frames: Vec<i8>,
 }
 
@@ -125,6 +126,7 @@ impl VoiceTrack {
 
 pub struct Alignment {
     pub turns: Vec<WordLabels>,
+    pub fallback: std::collections::BTreeSet<usize>,
     pub names: BTreeMap<u64, BTreeMap<u8, String>>,
 }
 
@@ -238,6 +240,7 @@ pub async fn align(
             .collect();
         Ok(Alignment {
             turns: reply.turns,
+            fallback: reply.fallback,
             names,
         })
     };
