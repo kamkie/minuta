@@ -490,7 +490,7 @@ pub(super) fn merge(
             let item = &state.topics[i];
             matches!(item.status, TopicStatus::Covered)
                 && item.fields.get("manual") == Some(&Value::Bool(false))
-                && change["kind"] == "observation"
+                && (change["kind"].is_null() || change["kind"] == "observation")
                 && !text.is_empty()
         });
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
@@ -1439,6 +1439,11 @@ mod tests {
         assert_eq!(item.fields["summary"], "A sensor drawing 6 µA");
         assert_eq!(item.related[0].turn_id, 3);
         assert_eq!(item.fields["timeline"][0]["quote"], "six microamps");
+        let mut implicit = data.clone();
+        implicit["changes"][0].as_object_mut().unwrap().remove("kind");
+        let mut other = board.clone();
+        merge(&mut other,&board.topics,&turns,2..3,&implicit,Some("")).unwrap();
+        assert_eq!(json!(other.topics),json!(current.topics));
         let mut pending = MeetingTopics::default();
         merge(&mut pending,&[],&turns,0..1,&json!({"changes":[
             {"kind":"question","title":"Meter","turn_id":1,"intent":"inside","quote":"What's inside?","text":"What's inside?"}
