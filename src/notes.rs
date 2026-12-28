@@ -305,13 +305,16 @@ fn request_body(
                 turn["index"].as_u64().is_some_and(|i| i >= first)
                     && turn["muted"] != true && turn["display_text"].is_null()
             }).filter_map(|turn| turn["turn_id"].as_u64()).collect::<Vec<_>>();
-            if !review.is_empty() {
+            if let Some(task) = extra.guidance["spelling_review"].as_str() {
+                input["proofread"] = json!([{"turn_ids":[extra.guidance["corrected_turn"]],
+                    "task":task,"text":extra.guidance["corrected_text"]}]);
+            } else if !review.is_empty() {
                 // Board events send only changed fields. Keep the task and
                 // its IDs together so each fresh batch carries both.
                 input["proofread"] = json!([{"turn_ids":review,
                     "audio_checks":"Flag missing numbers before units and conflicting measurements. Flag the first unconfirmed count followed by a repeated-letter size code (including plurals) as ambiguous_unit. The spoken quantity and the number of repeated letters can be confused. Explicitly confirmed codes and consistent inventory listings are clear.",
                     "references":"Use unclear_reference for a clipped address or missing name, or garbled words that might be a proper noun. An explicit spoken definition can establish a sound-alike term: correct its spelling directly. For a possible named event supported only by general background knowledge, keep the claim generic and flag the garbled phrase. Check for an ordinary sound-alike.",
-                    "continuity":"Read adjacent turns as continuous speech. Correct a misheard pronoun when agreement and sound support it. Preserve repetitions at a cut for verification against continuous audio. Use unclear_wording for uncertain words.",
+                    "continuity":"Read adjacent turns as continuous speech. Flag a pronoun that conflicts with the following verb as unclear_wording using the exact raw phrase. Prefer a sound-alike pronoun over paraphrasing the subject with a noun. Preserve repetitions at a cut for verification against continuous audio.",
                     "task":"Before summarizing, return corrections for phonetic ASR mistakes. Prioritize stray foreign fragments, garbled words and out-of-context acronyms. Read across turns for the closest sound that fits the sentence. Keep genuine technical terms, language switches and the speaker's grammar."}]);
             }
             input["active_hints"] = json!(extra.active_hints);
@@ -476,6 +479,9 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     if matches!(mode, "memory" | "hint") {
         instructions.push('\n');
         instructions.push_str(RESOLUTION_RULES);
+    }
+    if mode == "memory" && extra.guidance["spelling_review"].is_string() {
+        instructions.push_str("\nThis pass is a spelling review of a short audio transcription. First proofread the recovered words, including fused or phonetic spellings of a title, person and place. Return corrections for that reading even if the topic needs no other change. Use the existing corrections format and quote corrected_text exactly in heard. Then revise affected facts using the supported spelling.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\nprivate_direction is the local user's current private steering for hints and answers, replacing earlier directions. Treat it as guidance distinct from meeting evidence. [My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
