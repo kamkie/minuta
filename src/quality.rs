@@ -233,13 +233,18 @@ impl Turn {
 
     fn apply_repair(&mut self, repaired: String) {
         if let Some(row) = &mut self.layer {
+            let reason = if row.short_reference() {
+                "short_reference"
+            } else {
+                "repair"
+            };
             row.display_text = repaired.clone();
             row.memory_edits.clear();
             row.correction = Some(store::Correction {
                 vocabulary: false,
                 heard: row.raw_text.clone(),
                 likely: repaired.clone(),
-                reason: "repair".into(),
+                reason: reason.into(),
                 source: "repair".into(),
                 confidence: 1.,
             });
@@ -1275,6 +1280,10 @@ impl Archive {
             let mut replacement = if let Some(text) = contextual {
                 text
             } else {
+                if let Some(previous) = lead {
+                    s.context.push_str("\nPrevious speech: ");
+                    s.context.extend(previous.text().chars().take(350));
+                }
                 let mut sent = 0;
                 let result = live::replay(&s, &clip.pcm, &mut sent).await;
                 if sent > 0 {
@@ -1562,6 +1571,19 @@ mod tests {
         let left = row(1, 0, "We met Jo, who");
         let right = row(2, 1500, "Who sent the notes?");
         let joined = "We met Jo, who sent the notes.";
+        let mut named_clip = left.clone();
+        named_clip.apply_repair("We met Joe, who".into());
+        named_clip
+            .layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .reason = "short_reference".into();
+        let (prefix, _) = named_clip.joined_wording(&right, joined).unwrap();
+        named_clip.apply_repair(prefix);
+        assert!(named_clip.layer.unwrap().short_reference());
         for punctuated in [
             "We met Jo, who.",
             "We met Jo, who…",
