@@ -254,12 +254,16 @@ impl Turn {
             || self.speaker() != next.speaker()
             || next.end.saturating_sub(self.start) > 30_000
             || [self, next].iter().any(|t| {
-                t.repaired
-                    || t.estimated
+                t.estimated
                     || t.start >= t.end
                     || live::muted_line(&t.line)
                     || t.layer.as_ref().is_none_or(|r| {
-                        r.manual_edit.is_some() || r.correction.is_some() || r.raw_text != t.text()
+                        r.manual_edit.is_some()
+                            || r.visible() != t.text()
+                            || match &r.correction {
+                                Some(c) => c.source != "memory" && c.source != "repair",
+                                None => t.repaired,
+                            }
                     })
             })
         {
@@ -1416,6 +1420,32 @@ mod tests {
         let left = row(1, 0, "We met Jo, who");
         let right = row(2, 1500, "Who sent the notes?");
         let joined = "We met Jo, who sent the notes.";
+        let mut edited = left.clone();
+        edited.apply_repair("We met Joe, who".into());
+        edited.repaired = false;
+        edited
+            .layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .source = "memory".into();
+        let mut checked = right.clone();
+        checked.apply_repair("who sent the notes?".into());
+        assert_eq!(
+            edited.joined_wording(&checked, joined),
+            Some(("We met Joe,".into(), "who sent the notes.".into()))
+        );
+        checked
+            .layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .source = "reinterpret".into();
+        assert!(edited.repeated_edge(&checked).is_none());
         assert_eq!(
             left.joined_wording(&right, joined),
             Some(("We met Jo,".into(), "who sent the notes.".into()))
