@@ -2087,6 +2087,65 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn preload_only_for_timed_computer_speech(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.accounts = serde_json::json!({"nemotron":true,"voices":true});
+            v.prefs.voices = true;
+            v.prefs.audio[1].enabled = true;
+            v.set("speech", "gemini-transcribe-live-1", w, cx);
+            v.set("languages", "pl, en", w, cx);
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.set("speech", "whisper", w, cx);
+            v.prefs.audio[1].enabled = false;
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.prefs.audio[1].enabled = true;
+            v.prefs.voices = false;
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.prefs.voices = true;
+            let start = std::time::Instant::now();
+            v.preload_speakers(cx);
+            println!("UI scheduled worker in {:?}", start.elapsed());
+            assert!(v.backend.preload.lock().unwrap().take().is_some());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn live_voice_menu_separates_voice_assignment_from_whole_turn(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            v.list.set_follow_mode(super::FollowMode::Tail);
+            v.meter = serde_json::json!({"voiceChoices":[[1,"Ada"],[2,null]],"ms":8000});
+            v.captions("[00:02] Speaker 2 (?) · Hello".into(), cx);
+        });
+        w.render_frame(cx);
+        w.click(("speaker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("NameVoice(1)").label(), Some("Name Speaker 1 · Ada"));
+        assert_eq!(w.find("NameVoice(2)").label(), Some("Name Speaker 2"));
+        assert_eq!(w.find("Speaker").label(), Some("Save whole turn"));
+        assert!(entity.read(cx).get("speaker", cx).is_empty());
+        for language in ["en", "pl"] {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language(language);
+                v.click(A::Unknown, w, cx);
+                assert_eq!(v.speaker_name(cx), "Rozmówcy");
+            });
+        }
+        crate::i18n::set_ui_language("en");
+    });
+}
+
+#[gpui_kit::test]
 fn speaker_menu_and_update_guard(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

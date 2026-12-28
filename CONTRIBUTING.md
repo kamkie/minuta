@@ -90,7 +90,11 @@ For a short Windows output recording, set `MINUTA_TEST_HOME` to a directory cont
 
 ### Optional checks
 
-For the local Nemotron and WhisperX checks, run `./speakers.ps1` then set `MINUTA_TEST_HOME` to the absolute path of `dist`. Set `MINUTA_SPEAKER_AUDIO` to the December 28 three-speaker recording's stereo `audio.flac`. Set `MINUTA_SPEAKER_MEETINGS` to a semicolon-separated list of saved meeting directories. Run `cargo test --locked --release --bin minuta nemotron_ -- --ignored --nocapture`. The two tests replay the local packet stream and run the post-stop pass on disposable copies, including export and undo checks. The original source turns stay aligned by ID, with within-turn changes stored in `turns.json`.
+For the local Nemotron and WhisperX checks, run `./speakers.ps1` then set `MINUTA_TEST_HOME` to the absolute path of `dist`. Set `MINUTA_SPEAKER_AUDIO` to the December 28 three-speaker recording's stereo `audio.flac`. Set `MINUTA_SPEAKER_MEETINGS` to a semicolon-separated list of saved meeting directories. Set `MINUTA_LIVE_MEETING` to the directory of the two- or three-speaker December 28 recording. Run `cargo test --locked --release --bin minuta nemotron_ -- --ignored --nocapture --test-threads=1`. The tests cover local packet streaming, live splits, late identities, export and undo. The original source turns stay aligned by ID, with within-turn changes stored in `turns.json`.
+
+To check the other recording, change `MINUTA_LIVE_MEETING` and run `cargo test --locked --release --bin minuta nemotron_before_stop -- --ignored --nocapture`. This replays computer audio at wall-clock speed using saved raw transcription events. It supplies test names through a delayed Teams entry and manual voice assignments, then verifies the saved splits and final-note input on a disposable copy.
+
+Set `MINUTA_PRELOAD=1` for the same replay with the startup worker ready before the first packet. Compare scheduling time, background load time and the first split delay with a cold run.
 
 | Command | What it exercises |
 | --- | --- |

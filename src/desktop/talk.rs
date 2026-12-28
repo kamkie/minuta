@@ -510,8 +510,8 @@ impl Desktop {
             .is_some_and(|r| !r.parts(line).is_empty())
         {
             menu = menu.child(self.small(tr(
-                "A name replaces every speaker in this turn. Editing across speakers can remove the split.",
-                "Nowa nazwa zastąpi wszystkich mówców tej wypowiedzi. Edycja na granicy głosów może usunąć podział.",
+                "Saving the whole turn replaces every speaker. Editing across speakers can remove the split.",
+                "Zapis całej wypowiedzi zastąpi wszystkich mówców. Edycja na granicy głosów może usunąć podział.",
             )));
         }
         if actions {
@@ -558,29 +558,54 @@ impl Desktop {
             )));
         } else {
             menu = menu
-                .child(self.field("speaker", tr("Name for this turn", "Mówca tej wypowiedzi")))
+                .child(self.field("speaker", tr("Speaker name", "Imię mówcy")))
                 .child(
                     row()
                         .gap_1p5()
                         .child(self.button(A::Unknown, t("Others"), cx))
                         .child(div().flex_1())
-                        .child(self.button(A::Speaker, t("Save"), cx).primary()),
-                )
-                .child(
-                    column()
-                        .border_t_1()
-                        .border_color(c.border)
-                        .pt_1p5()
-                        .child(self.button(
-                            A::Channel,
-                            tr(
-                                "Name all remote turns (1:1)",
-                                "Przypisz do całego kanału (1:1)",
-                            ),
-                            cx,
-                        ))
-                        .child(self.small(tr("Keeps manual edits.", "Zachowuje ręczne zmiany."))),
+                        .child(
+                            self.button(
+                                A::Speaker,
+                                tr("Save whole turn", "Zapisz całą wypowiedź"),
+                                cx,
+                            )
+                            .primary(),
+                        ),
                 );
+            if self.recording
+                && let Some(choices) = self.meter["voiceChoices"].as_array()
+                && !choices.is_empty()
+            {
+                menu = menu.child(self.small(tr(
+                    "Apply this name to earlier and future speech in this recording",
+                    "Przypisz imię do wcześniejszych i kolejnych wypowiedzi w tym nagraniu",
+                )));
+                for choice in choices {
+                    if let Some(number) = choice[0].as_u64() {
+                        let mut label = format!("{} {number}", tr("Name Speaker", "Nazwij mówcę"));
+                        if let Some(name) = choice[1].as_str() {
+                            label.push_str(&format!(" · {name}"));
+                        }
+                        menu = menu.child(self.button(A::NameVoice(number), label, cx).w_full());
+                    }
+                }
+            }
+            menu = menu.child(
+                column()
+                    .border_t_1()
+                    .border_color(c.border)
+                    .pt_1p5()
+                    .child(self.button(
+                        A::Channel,
+                        tr(
+                            "Name all remote turns (1:1)",
+                            "Przypisz do całego kanału (1:1)",
+                        ),
+                        cx,
+                    ))
+                    .child(self.small(tr("Keeps manual edits.", "Zachowuje ręczne zmiany."))),
+            );
         }
         column().child(
             column()

@@ -774,7 +774,10 @@ impl TranscriptTurn {
         }
         let mut rest = words;
         for part in &self.dialogue {
-            if !crate::speakers::automatic_label(&part.speaker) || part.text.trim().is_empty() {
+            if (!crate::speakers::automatic_label(&part.speaker)
+                && validate_speaker(&part.speaker).is_err())
+                || part.text.trim().is_empty()
+            {
                 return &[];
             }
             let Some(tail) = rest.strip_prefix(&part.text) else {

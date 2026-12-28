@@ -228,8 +228,17 @@ impl Turn {
             self.start / 1000 % 60
         )
     }
+    fn named_split(&self) -> bool {
+        self.layer.as_ref().is_some_and(|r| {
+            r.dialogue
+                .iter()
+                .any(|p| !crate::speakers::automatic_label(&p.speaker))
+        })
+    }
+
     fn can_attribute(&self) -> bool {
         !self.manual
+            && !self.named_split()
             && self.source == 1
             && !self.line.is_empty()
             && self.remote.is_none()
@@ -725,6 +734,8 @@ fn parse_time(line: &str) -> Option<u64> {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Archive {
     sheet: Sheet,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    voice_tracks: std::collections::BTreeMap<u64, crate::voices::VoiceTrack>,
     undo: Option<Sheet>,
     languages: Vec<String>,
     latest: String,
@@ -934,6 +945,7 @@ impl Archive {
             let issue = t.issue(&self.languages);
             let unnamed = t.source == 1
                 && !t.line.is_empty()
+                && !t.named_split()
                 && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"));
             if issue.is_none() && t.line.is_empty() {
                 continue;
@@ -1018,6 +1030,9 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
         .into());
     }
     archive.latest = file.into();
+    if let Some(track) = c.voice_track() {
+        archive.voice_tracks.insert(c.offset_ms, track);
+    }
     archive.languages = settings.languages.clone();
     archive.model = settings.model.clone();
     archive.undo = None;
@@ -1134,7 +1149,7 @@ pub enum Action {
     },
 }
 
-mod dialogue;
+pub(crate) mod dialogue;
 
 impl Archive {
     pub async fn improve_speakers(
@@ -1242,7 +1257,9 @@ impl Archive {
                         .turns
                         .get_mut(id)
                         .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
-                    if t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)") {
+                    if !t.named_split()
+                        && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"))
+                    {
                         t.rename(name.trim());
                     }
                 }

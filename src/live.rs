@@ -457,15 +457,19 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
     });
 }
 
+mod attribution;
+
 #[derive(Default)]
 pub struct Captions {
+    pub preload: Option<crate::voices::Preload>,
+    identities: attribution::Identities,
     private: bool,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
-    turns: BTreeMap<(u64, usize), TranscriptTurn>,
+    pub(crate) turns: BTreeMap<(u64, usize), TranscriptTurn>,
     next_id: u64,
     pub voices: crate::voices::Timeline,
     pub filtered: BTreeMap<(u64, usize), String>,
@@ -550,6 +554,13 @@ impl Captions {
             .cloned()
             .chain(self.turns.iter().map(|(&(start, source), row)| {
                 let mut row = row.clone();
+                if self.assigned.is_some() || self.corrections.contains_key(&start) {
+                    row.dialogue.clear();
+                } else {
+                    for (i, part) in row.dialogue.iter_mut().enumerate() {
+                        self.resolve_part(row.turn_id, i, part);
+                    }
+                }
                 row.span =
                     self.spans
                         .get(&(start, source))
@@ -695,7 +706,12 @@ impl Captions {
                 .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
                 && row.manual_edit.is_none()
             {
-                *row = new.clone();
+                let mut next = new.clone();
+                next.dialogue.clone_from(&row.dialogue);
+                if !next.dialogue.is_empty() {
+                    next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {}", next.visible()));
+                }
+                *row = next;
             }
         }
         self.revision += 1;
@@ -736,7 +752,7 @@ impl Captions {
         if self.panel.is_empty() {
             return false;
         }
-        let changed = self.align(now_ms);
+        let changed = self.align(now_ms) | self.learn_parts();
         if changed {
             self.revision += 1;
         }
@@ -943,6 +959,7 @@ impl Captions {
     // Keep recognizing while e.g. an editor temporarily locks the export.
     // Every snapshot contains all committed turns, including earlier failed writes.
     pub(crate) fn checkpoint(&mut self, dir: &std::path::Path) {
+        self.refresh_identities();
         if self.private {
             return;
         }
@@ -991,10 +1008,15 @@ impl Captions {
     }
 
     pub(crate) fn remote_name(&self, ms: u64) -> Option<&String> {
-        self.corrections
-            .get(&ms)
-            .or(self.assigned.as_ref())
+        if let Some(name) = self.corrections.get(&ms).or(self.assigned.as_ref()) {
+            return Some(name);
+        }
+        if self.split(ms) {
+            return None;
+        }
+        self.manual_turn_voice(ms)
             .or_else(|| self.matches.get(&(ms, 1)))
+            .or_else(|| self.bound_name(ms))
             .or_else(|| self.tentative.get(&ms))
     }
 
@@ -1059,6 +1081,9 @@ impl Captions {
         if let Some(name) = &self.assigned {
             return Some(name.clone());
         }
+        if let Some(name) = self.manual_voice(&voice) {
+            return Some(name.to_owned());
+        }
         for ((source, id), line) in &self.partial {
             if *source == 1
                 && self
@@ -1068,6 +1093,9 @@ impl Captions {
             {
                 return Some(name.to_owned());
             }
+        }
+        if let Some(name) = self.known_voice(&voice) {
+            return Some(name.to_owned());
         }
         Some(
             self.candidate(at)
@@ -1147,14 +1175,20 @@ impl Captions {
                     return None;
                 }
                 let name = if *src == 1 {
-                    if let Some(name) = self.assigned.as_deref().or_else(|| self.teams_draft(line))
+                    let voice = self
+                        .draft_span(id)
+                        .and_then(|(a, b)| self.voices.draft(a, b));
+                    if let Some(name) = self
+                        .assigned
+                        .as_deref()
+                        .or_else(|| voice.as_deref().and_then(|v| self.manual_voice(v)))
+                        .or_else(|| self.teams_draft(line))
+                        .or_else(|| voice.as_deref().and_then(|v| self.known_voice(v)))
                     {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
                         return Some(format!("{} (?) · {}", name, line.trim()));
-                    } else if let Some((a, b)) = self.draft_span(id)
-                        && let Some(name) = self.voices.draft(a, b)
-                    {
+                    } else if let Some(name) = voice {
                         return Some(format!("{name} · {}", line.trim()));
                     } else {
                         LABELS[*src]
@@ -1807,7 +1841,13 @@ pub async fn run(
                     }
                     if voices_enabled && p.source == 1 {
                         voices
-                            .get_or_insert_with(|| crate::voices::Worker::start(&feed, &dir))
+                            .get_or_insert_with(|| {
+                                crate::voices::Worker::start(
+                                    &feed,
+                                    &dir,
+                                    !settings.borrow().model.starts_with("gemini"),
+                                )
+                            })
                             .offer(&p);
                     }
                     if let Some(tx) = &senders[p.source]

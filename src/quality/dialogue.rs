@@ -38,39 +38,27 @@ impl Turn {
             self.text()
         }
     }
-    fn attribute(&mut self, labels: WordLabels, offset: u64) -> bool {
+    fn keep_split(&self, fallback: bool) -> bool {
+        fallback
+            && self
+                .layer
+                .as_ref()
+                .is_some_and(|r| !r.parts(&self.line).is_empty())
+    }
+
+    fn attribute(
+        &mut self,
+        labels: WordLabels,
+        offset: u64,
+        names: Option<&std::collections::BTreeMap<u8, String>>,
+    ) -> bool {
         let text = self.text();
-        let mut parts: Vec<SpeakerPart> = Vec::new();
-        // Keep the exact punctuation and intervening whitespace of the saved text.
-        let mut space = true;
-        let mut starts = text
-            .char_indices()
-            .filter_map(|(i, c)| {
-                let start = space && !c.is_whitespace();
-                space = c.is_whitespace();
-                start.then_some(i)
-            })
-            .skip(1);
-        let mut from = 0;
-        let count = labels.len();
-        for (i, (start, id)) in labels.into_iter().enumerate() {
-            let end = if i + 1 == count {
-                text.len()
-            } else {
-                starts.next().unwrap()
-            };
-            let speaker = label(id, offset);
-            if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
-                part.text.push_str(&text[from..end]);
-            } else {
-                parts.push(SpeakerPart {
-                    start,
-                    speaker,
-                    text: text[from..end].to_owned(),
-                });
-            }
-            from = end;
-        }
+        let mut parts = parts_with(text, labels, |id| {
+            names
+                .and_then(|m| m.get(&id))
+                .cloned()
+                .unwrap_or_else(|| label(id, offset))
+        });
         let name = if parts.len() == 1 {
             parts.pop().unwrap().speaker
         } else {
@@ -83,6 +71,45 @@ impl Turn {
         self.line = line;
         changed
     }
+}
+
+pub(crate) fn speaker_parts(text: &str, labels: WordLabels, offset: u64) -> Vec<SpeakerPart> {
+    parts_with(text, labels, |id| label(id, offset))
+}
+
+fn parts_with(text: &str, labels: WordLabels, name: impl Fn(u8) -> String) -> Vec<SpeakerPart> {
+    let mut parts: Vec<SpeakerPart> = Vec::new();
+    // Keep the exact punctuation and intervening whitespace of the saved text.
+    let mut space = true;
+    let mut starts = text
+        .char_indices()
+        .filter_map(|(i, c)| {
+            let start = space && !c.is_whitespace();
+            space = c.is_whitespace();
+            start.then_some(i)
+        })
+        .skip(1);
+    let mut from = 0;
+    let count = labels.len();
+    for (i, (start, id)) in labels.into_iter().enumerate() {
+        let end = if i + 1 == count {
+            text.len()
+        } else {
+            starts.next().unwrap()
+        };
+        let speaker = name(id);
+        if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
+            part.text.push_str(&text[from..end]);
+        } else {
+            parts.push(SpeakerPart {
+                start,
+                speaker,
+                text: text[from..end].to_owned(),
+            });
+        }
+        from = end;
+    }
+    parts
 }
 
 impl Archive {
@@ -113,11 +140,25 @@ impl Archive {
         if rows.is_empty() {
             return Ok(0);
         }
-        let offset = crate::voices::Timeline::resume(&retained).last_number();
-        let result = crate::voices::align(files, &rows, &self.languages, progress).await?;
+        let offset = crate::voices::Timeline::resume(&retained)
+            .last_number()
+            .max(
+                self.voice_tracks
+                    .values()
+                    .map(|t| t.last_number())
+                    .max()
+                    .unwrap_or_default(),
+            );
+        let result =
+            crate::voices::align(files, &rows, &self.languages, &self.voice_tracks, progress)
+                .await?;
         let mut changed = 0;
-        for (i, labels) in indices.into_iter().zip(result) {
-            changed += usize::from(self.sheet.turns[i].attribute(labels, offset));
+        for (position, (i, labels)) in indices.into_iter().zip(result.turns).enumerate() {
+            let turn = &mut self.sheet.turns[i];
+            if turn.keep_split(result.fallback.contains(&position)) {
+                continue;
+            }
+            changed += usize::from(turn.attribute(labels, offset, result.names.get(&turn.offset)));
         }
         Ok(changed)
     }
@@ -164,9 +205,12 @@ mod tests {
             ..Default::default()
         };
         assert!(t.assignable());
+        assert!(!t.keep_split(true));
         let labels = vec![(1000, 1), (1300, 1), (1550, 1), (2320, 2), (3200, 1)];
-        assert!(t.attribute(labels.clone(), 3));
-        assert!(!t.attribute(labels, 3));
+        assert!(t.attribute(labels.clone(), 3, None));
+        assert!(t.keep_split(true));
+        assert!(!t.keep_split(false));
+        assert!(!t.attribute(labels, 3, None));
         let r = t.layer.as_ref().unwrap();
         assert_eq!(r.turn_id, row.turn_id);
         assert_eq!(r.raw_text, row.raw_text);
@@ -183,6 +227,20 @@ mod tests {
                 .is_empty()
         );
         let mut edited = r.clone();
+        let mut protected = t.clone();
+        let named = protected.layer.as_mut().unwrap();
+        named.dialogue[1].speaker = "Ada".into();
+        assert_eq!(named.parts(&t.line)[1].speaker, "Ada");
+        assert!(!protected.assignable());
+        let mut archive = Archive::default();
+        archive.sheet.turns.push(protected.clone());
+        assert_eq!(archive.view()["rows"][0]["unknown"], false);
+        archive
+            .edit(Action::Speakers {
+                matches: vec![(0, "Someone".into())],
+            })
+            .unwrap();
+        assert!(archive.sheet.turns[0] == protected);
         let corrected = text.replace("Tak", "Oczywiście");
         let changed_line = t.line.replace(text, &corrected);
         edited.manual_edit = Some(corrected.clone());
@@ -197,7 +255,7 @@ mod tests {
         t.layer = Some(edited);
         assert!(t.assignable());
         assert_eq!(t.alignment_text(), "");
-        assert!(t.attribute(vec![(1000, 2)], 0));
+        assert!(t.attribute(vec![(1000, 2)], 0, None));
         assert!(t.speaker().ends_with(" 2 (?)"));
         assert_eq!(t.text(), text);
         t.layer = Some(row);

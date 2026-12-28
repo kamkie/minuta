@@ -10,7 +10,7 @@ from pathlib import Path
 import struct
 import sys
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "--turns" not in sys.argv:
     stage = "imports"
     sys.excepthook = lambda *_: print(stage, flush=True)
     import numpy as np
@@ -243,6 +243,84 @@ def load_aligner(lang):
     return wx, model, meta
 
 
+def align_words(aligner, text, audio, start, end, ids, origin=0):
+    """Time the exact saved words. A live clip starts at origin on the frame clock."""
+    wx, net, meta = aligner
+    words = text.split()
+    segment = {"text": " ".join(words), "start": (start-origin)/1000, "end": (end-origin)/1000}
+    aligned = wx.align([segment], net, meta, audio, "cpu")["word_segments"]
+    if [w["word"] for w in aligned] != words:
+        return []
+    labels = []
+    for word in aligned:
+        last = labels[-1][0] if labels else start
+        if "start" not in word or "end" not in word:
+            labels.append([last, 0])
+            continue
+        a = origin + round(1000 * word["start"])
+        b = origin + round(1000 * word["end"])
+        labels.append([max(last, min(end - 1, a)), word_voice(ids, a, b, start, end)])
+    return labels
+
+
+def turn_labels(aligners, lang, req, audio, loader=load_aligner):
+    # One missing language pack or malformed segment must not end the stream.
+    try:
+        if lang not in aligners:
+            aligners[lang] = loader(lang)
+        shift = req["shift"]
+        labels = align_words(aligners[lang], req["text"], audio, shift, shift + req["duration"],
+                             req["frames"], shift)
+        return [[ms - shift, voice] for ms, voice in labels]
+    except (RuntimeError, ValueError, IndexError, KeyError, OSError, LookupError):
+        return None
+
+
+def turns():
+    # Separate process so loading and running WhisperX cannot block Nemotron.
+    global np
+    import numpy as np
+    source, output = sys.stdin.buffer, sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        languages = json.loads(source.readline())
+        first = next((lang for lang in languages if lang in ("pl", "en")), "en")
+        aligners = {}
+        try:
+            aligners[first] = load_aligner(first)
+        except (RuntimeError, ValueError, OSError, LookupError):
+            pass
+        print("ready", file=output, flush=True)
+        for line in source:
+            req = json.loads(line)
+            size = req["duration"]
+            audio = resample(source.read(48 * size))
+            text = req["text"]
+            rows = [(0, 0, req["previous"]), (0, 0, text)]
+            lang = language_selector(rows, req["languages"])(1)
+            labels = []
+            if lang:
+                if lang not in aligners:
+                    print("loading", file=output, flush=True)
+                labels = turn_labels(aligners, lang, req, audio)
+            print(json.dumps(labels), file=output, flush=True)
+
+
+def offline_labels(aligners, lang, text, audio, start, end, ids, loader=load_aligner):
+    if lang not in aligners:
+        try:
+            aligners[lang] = loader(lang)
+        except (RuntimeError, ValueError, OSError, LookupError):
+            aligners[lang] = None
+    if aligners[lang] is not None:
+        try:
+            labels = align_words(aligners[lang], text, audio, start, end, ids)
+            if any(v for _, v in labels):
+                return labels
+        except (RuntimeError, ValueError, OSError, LookupError):
+            pass
+    return None
+
+
 def offline():
     request = json.loads(sys.stdin.buffer.readline())
     rows = request["rows"]
@@ -258,6 +336,7 @@ def offline():
     aligners = {}
     choose = None
     results = []
+    fallback = []
     for i, (start, end, text) in enumerate(rows):
         if not text:
             results.append([[start, dominant(ids, start, end)]])
@@ -275,31 +354,20 @@ def offline():
         if not lang:
             results.append([[start, dominant(ids, start, end)]])
             continue
-        if lang not in aligners:
-            aligners[lang] = load_aligner(lang)
-        wx, net, meta = aligners[lang]
-        words = text.split()
-        segment = {"text": " ".join(words), "start": start/1000, "end": end/1000}
-        aligned = wx.align([segment], net, meta, audio, "cpu")["word_segments"]
-        if [w["word"] for w in aligned] != words:
-            results.append([[start, dominant(ids, start, end)]])
-            continue
-        labels = []
-        for word in aligned:
-            if "start" not in word or "end" not in word:
-                labels.append([labels[-1][0] if labels else start, 0])
-                continue
-            a, b = round(1000 * word["start"]), round(1000 * word["end"])
-            at = max(start, min(end - 1, a))
-            speaker = word_voice(ids, a, b, start, end)
-            labels.append([max(at, labels[-1][0] if labels else start), speaker])
-        results.append(labels if any(v for _, v in labels) else [[start, dominant(ids, start, end)]])
-    return {"language":list(aligners), "turns":results}
+        labels = offline_labels(aligners, lang, text, audio, start, end, ids)
+        if labels is None:
+            fallback.append(i)
+            labels = [[start, dominant(ids, start, end)]]
+        results.append(labels)
+    return {"language":list(aligners), "turns":results, "fallback":fallback,
+            "frames":ids.tolist() if request.get("frames") else []}
 
 
 if __name__ == "__main__":
     stage = "inference"
-    if "--full" in sys.argv:
+    if "--turns" in sys.argv:
+        turns()
+    elif "--full" in sys.argv:
         with contextlib.redirect_stdout(sys.stderr):
             reply = offline()
         print(json.dumps(reply), flush=True)
