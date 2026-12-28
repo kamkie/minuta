@@ -466,7 +466,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     }
     if matches!(mode, "summary" | "final" | "ask") {
         input["minuta_diagnostics"] = extra.diagnostics.clone();
-        instructions.push_str("\nIn measured tasks, plan_calls counts responses covered by the ChatGPT plan. Task usd and llm_usd estimate API charges. plan_equivalent.usd estimates what plan responses would cost at API rates. It is hypothetical and separate from charges. plan_equivalent.missing counts unpriced plan calls. A positive count makes the equivalent partial.");
+        instructions.push_str("\nIn measured tasks, plan_calls counts responses covered by the ChatGPT plan. Task usd and llm_usd estimate API charges. plan_equivalent.usd estimates what plan responses would cost at API rates. It is hypothetical and separate from charges. plan_equivalent.missing counts unpriced plan calls. A positive count makes the equivalent partial. Older plan estimates use saved token totals, average input size and current rates, and may be low because they omit cache-write surcharges.");
         instructions.push_str("\nUse minuta_diagnostics only when participants discuss Minuta itself. Prefer measured usage, cache rates, model IDs, prices and timings over spoken estimates or recognition errors. Distinguish current settings from measured history. Do not infer missing metrics.");
     }
     if matches!(mode, "memory" | "hint") {
@@ -1904,6 +1904,7 @@ mod tests {
                 .to_string();
             assert!(body.contains("plan_equivalent.usd") && body.contains("hypothetical"));
             assert!(body.contains("plan_equivalent.missing"));
+            assert!(body.contains("omit cache-write surcharges"));
         }
         for mode in ["summary", "digest", "final"] {
             let body = request_body("gpt-test", mode, "", "", "Azure 91%", "", &extra)
