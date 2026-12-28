@@ -379,6 +379,7 @@ fn short_teams_match_identifies_only_its_part_until_confirmed() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Captions::default();
     let text = "First. Release plan approved. Next. Later.";
+    c.voices.separate = true;
     c.voices
         .extend(
             4000,
@@ -418,6 +419,15 @@ fn short_teams_match_identifies_only_its_part_until_confirmed() {
     let rows = c.turns();
     assert_eq!(rows[0].dialogue[1].speaker, "Bob");
     assert!(rows[0].dialogue[3].speaker.ends_with(" 2 (?)"));
+    let mut settings = config();
+    settings.model = "whisper".into();
+    crate::quality::capture(dir.path(), &c, "audio.flac", &settings).unwrap();
+    let archive: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("quality.json")).unwrap()).unwrap();
+    assert_eq!(
+        archive["voice_tracks"]["0"]["labels"],
+        serde_json::json!([rows[0].dialogue[0].speaker, rows[0].dialogue[3].speaker])
+    );
     c.name_voice(dir.path(), 2, "Robert").unwrap();
     assert_eq!(c.turns()[0].dialogue[1].speaker, "Robert");
 }

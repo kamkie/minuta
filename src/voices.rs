@@ -41,7 +41,7 @@ pub struct Timeline {
     pub deferred: bool,
     pub revision: u64,
     pub count: usize,
-    separate: bool,
+    pub(crate) separate: bool,
     offset: u64,
     through: u64,
     active_since: u64,

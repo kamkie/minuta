@@ -47,7 +47,7 @@ pub struct VoiceTrack {
 
 impl VoiceTrack {
     pub fn capture(t: &super::Timeline, names: &BTreeMap<u64, String>) -> Option<Self> {
-        if names.is_empty() || !t.separate {
+        if !t.separate {
             return None;
         }
         let mut spans: Vec<(u64, u64, usize)> = Vec::new();

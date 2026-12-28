@@ -15,6 +15,12 @@ pub(super) struct Identities {
 
 impl Captions {
     pub fn voice_track(&self) -> Option<crate::voices::VoiceTrack> {
+        // A part can have its own Teams match before a voice is confirmed.
+        // Keep the remaining numbers stable if this split survives Stop.
+        if self.identities.known.is_empty() && !self.turns.values().any(|r| !r.dialogue.is_empty())
+        {
+            return None;
+        }
         crate::voices::VoiceTrack::capture(&self.voices, &self.identities.known)
     }
 
