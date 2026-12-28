@@ -54,7 +54,7 @@ During recording, the **Live transcript** header shows the latest clear voice on
 
 When a mixed turn ends, Minuta shows the text right away. For English and Polish turns with measured timestamps, WhisperX then aligns the words to the audio in the background. The same turn updates in place with a line for each speaker. The first split may take longer while the local model loads. Unresolved overlaps stay **Others**.
 
-During recording, select a speaker label or **Edit whole turn** and enter a name. Choose **Name Speaker 2**, for example, to apply it to earlier and later speech from that voice in this segment, including individual lines of split turns. **Save whole turn** assigns the entire selected turn to one person. Confirmed Teams matches can also name earlier speech. Conflicting matches leave the voice numbered. Manual assignments take priority.
+During recording, select a speaker label or **Edit whole turn** and enter a name. Choose **Name Speaker 2**, for example, to apply it to earlier and later speech from that voice in this segment, including individual lines of split turns. To remove your assignment, select **Others** and then choose the same voice. **Save whole turn** assigns the entire selected turn to one person. Confirmed Teams matches can also name earlier speech. Ambiguous matches leave the voice numbered. Manual assignments take priority.
 
 After Stop, Minuta analyzes the saved segment again before composing notes, preserving named splits. Voice numbers may change after the full pass. Resuming starts fresh numbers for the new segment.
 

@@ -324,6 +324,8 @@ fn late_teams_name_updates_earlier_and_future_turns_until_conflict() {
     assert!(c.transcript().contains("Anna · Earlier."));
     add(&mut c, 5000, "After.");
     assert!(c.transcript().contains("Anna · After."));
+    c.name_voice(path, 1, "Rozmówcy").unwrap();
+    assert!(c.bound_name(5000).is_none());
     assert!(c.name_voice(path, 2, "Unknown").is_err());
     assert!(c.name_voice(path, 1, "Ja").is_err());
 }

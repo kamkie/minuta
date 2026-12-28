@@ -2105,6 +2105,14 @@ fn live_voice_menu_separates_voice_assignment_from_whole_turn(cx: &mut TestAppCo
         assert_eq!(w.find("NameVoice(2)").label(), Some("Name Speaker 2"));
         assert_eq!(w.find("Speaker").label(), Some("Save whole turn"));
         assert!(entity.read(cx).get("speaker", cx).is_empty());
+        for language in ["en", "pl"] {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language(language);
+                v.click(A::Unknown, w, cx);
+                assert_eq!(v.speaker_name(cx), "Rozmówcy");
+            });
+        }
+        crate::i18n::set_ui_language("en");
     });
 }
 

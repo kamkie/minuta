@@ -187,7 +187,7 @@ impl Captions {
         validate_speaker(name)?;
         if self.assigned.is_some()
             || !self.voices.numbers().any(|n| n == number)
-            || speakers::automatic_label(name)
+            || speakers::number(name).is_some()
         {
             return Err(crate::i18n::tr(
                 "Choose a voice and enter a name.",
@@ -195,7 +195,11 @@ impl Captions {
             )
             .into());
         }
-        self.identities.manual.insert(number, name.into());
+        if name == "Rozmówcy" {
+            self.identities.manual.remove(&number);
+        } else {
+            self.identities.manual.insert(number, name.into());
+        }
         self.revision += 1;
         self.checkpoint(dir);
         self.flush(dir)

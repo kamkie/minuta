@@ -1834,8 +1834,8 @@ impl Desktop {
                 self.save_speaker(false, id, w, cx)?
             }
             A::NameVoice(number) if self.recording && self.busy.is_none() => {
-                let name = self.get("speaker", cx);
-                crate::name_voice(&self.backend, &id, number, name.trim())?;
+                let name = self.speaker_name(cx);
+                crate::name_voice(&self.backend, &id, number, &name)?;
                 self.close_turn_menu();
                 self.editing = None;
             }
@@ -2162,6 +2162,16 @@ impl Desktop {
         }
         Ok(())
     }
+    pub(super) fn speaker_name(&self, cx: &App) -> String {
+        let name = self.get("speaker", cx);
+        match name.trim() {
+            label if label == t("Others") => "Rozmówcy".to_owned(),
+            "Others (remote)" if !self.prefs.polish => "Others".into(),
+            "Me (remote)" if !self.prefs.polish => "Me".into(),
+            name => name.to_owned(),
+        }
+    }
+
     fn save_speaker(
         &mut self,
         channel: bool,
@@ -2169,13 +2179,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let name = self.get("speaker", cx);
-        let name = match name.trim() {
-            label if label == t("Others") => "Rozmówcy".to_owned(),
-            "Others (remote)" if !self.prefs.polish => "Others".into(),
-            "Me (remote)" if !self.prefs.polish => "Me".into(),
-            name => name.to_owned(),
-        };
+        let name = self.speaker_name(cx);
         if channel && !self.recording {
             self.review(Edit::Channel { name }, w, cx);
         } else {
