@@ -238,7 +238,7 @@ In **Transcript**, drag the scrollbar to move through a saved meeting or jump to
 
 Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
 
-- For OpenAI recordings, **Repair transcript before generating notes** is on by default. It reprocesses flagged clips from the latest segment, with up to two seconds of surrounding audio, the previous turn, and vocabulary. This incurs additional transcription charges. Automatic repair skips Whisper and Gemini recordings.
+- For OpenAI recordings, **Repair transcript before generating notes** is on by default. It reprocesses flagged clips from the latest segment, with up to two seconds of surrounding audio, the previous turn, and vocabulary. Live analysis can flag missing numbers, conflicting measurements and ambiguous unit or size codes for this audio check. Reprocessing incurs additional transcription charges. Automatic repair skips Whisper and Gemini recordings.
 - Use **Transcribe again** for one clip, **Edit text** for a local correction, or **Undo change** for the last quality edit. The original transcript is kept in `transcript-original.txt`. Select **Regenerate notes** to refresh the full notes.
 - **Compare with Teams** reads DOCX, VTT, or timestamped TXT locally. For TXT use lines like `[00:03:12] Alex · We approved the pilot.` Minuta estimates the time offset, suggests speaker matches and flags possible gaps. Review a proposed turn before adding it. Older mono recordings have approximate timing.
 

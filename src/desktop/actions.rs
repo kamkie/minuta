@@ -1759,6 +1759,7 @@ impl Desktop {
                     _ => Edit::Repair {
                         settings: self.config(cx),
                         latest: false,
+                        checks: Default::default(),
                         id: if matches!(action, A::RepairAll) {
                             None
                         } else {

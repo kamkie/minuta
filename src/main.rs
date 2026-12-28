@@ -1094,6 +1094,7 @@ async fn quality_check(
             quality::Action::Repair {
                 settings,
                 latest,
+                checks,
                 id: turn,
             } => {
                 costs::Report::load_for_update(&dir)?;
@@ -1101,7 +1102,7 @@ async fn quality_check(
                     .repair(
                         &dir,
                         settings,
-                        latest,
+                        latest.then_some(&checks),
                         turn,
                         |n, count| {
                             let _ = on_progress.send((n, count));

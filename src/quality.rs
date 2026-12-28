@@ -9,6 +9,34 @@ use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
 
+/// Exact, per-session snapshots of live recognition results to check at stop.
+pub type AudioChecks = std::collections::BTreeMap<u64, String>;
+
+pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> AudioChecks {
+    data["audio_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|check| {
+            let id = check["turn_id"].as_u64()?;
+            let quote = check["quote"].as_str()?.trim();
+            if quote.is_empty()
+                || !matches!(
+                    check["issue"].as_str()?,
+                    "missing_value" | "conflict" | "ambiguous_unit"
+                )
+            {
+                return None;
+            }
+            let turn = turns.iter().find(|t| {
+                t["turn_id"] == id && t["muted"] != true && t["display_text"].is_null()
+            })?;
+            let text = turn["text"].as_str()?;
+            text.contains(quote).then(|| (id, text.to_owned()))
+        })
+        .collect()
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Turn {
     pub start: u64,
@@ -65,6 +93,19 @@ impl Turn {
             self.manual = true;
         }
     }
+    fn needs_audio_check(&self, checks: &AudioChecks) -> bool {
+        !self.repaired
+            && !self.estimated
+            && !live::muted_line(&self.line)
+            && self.end.saturating_sub(self.start) <= 30_000
+            && self.layer.as_ref().is_some_and(|r| {
+                r.manual_edit.is_none()
+                    && r.correction.as_ref().is_none_or(|c| c.source == "memory")
+                    && checks.get(&r.turn_id) == Some(&r.raw_text)
+                    && self.text() == r.visible()
+            })
+    }
+
     fn issue(&self, languages: &[String]) -> Option<&'static str> {
         if self.repaired {
             return None;
@@ -659,6 +700,8 @@ pub enum Action {
     Repair {
         settings: Settings,
         latest: bool,
+        #[serde(skip)]
+        checks: AudioChecks,
         id: Option<usize>,
     },
     Edit {
@@ -802,11 +845,12 @@ impl Archive {
         &mut self,
         dir: &Path,
         mut settings: Settings,
-        latest: bool,
+        automatic: Option<&AudioChecks>,
         id: Option<usize>,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        let latest = automatic.is_some();
         if latest && !(self.model.starts_with("gpt-") && crate::live::speech_model(&self.model)) {
             return Ok(());
         }
@@ -827,7 +871,13 @@ impl Archive {
                                 .as_ref()
                                 .is_none_or(|c| c.source != "reinterpret"))
                 }) && (!latest || t.file == self.latest)
-                    && id.map_or_else(|| t.issue(&self.languages).is_some(), |n| n == *i)
+                    && id.map_or_else(
+                        || {
+                            t.issue(&self.languages).is_some()
+                                || automatic.is_some_and(|checks| t.needs_audio_check(checks))
+                        },
+                        |n| n == *i,
+                    )
             })
             .map(|(i, _)| i)
             .collect();
@@ -1074,6 +1124,57 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String], keywords: &[String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_checks_require_current_quoted_unedited_speech() {
+        use serde_json::json;
+        let turns = [
+            json!({"turn_id":7,"text":"volts"}),
+            json!({"turn_id":8,"text":"volts","muted":true}),
+            json!({"turn_id":9,"text":"volts","display_text":"six volts"}),
+            json!({"turn_id":10,"text":"watts"}),
+        ];
+        let flags = [7, 7, 8, 9, 10, 11]
+            .map(|id| json!({"turn_id":id,"quote":"volts","issue":"missing_value"}));
+        let checks = audio_checks(&json!({"audio_checks":flags}), &turns);
+        assert_eq!(checks, AudioChecks::from([(7, "volts".into())]));
+        let mut t = Turn {
+            line: "[00:01] Ada · volts".into(),
+            layer: Some(store::TranscriptTurn::new(7, "volts")),
+            end: 1000,
+            ..Default::default()
+        };
+        assert!(t.needs_audio_check(&checks));
+        let row = t.layer.as_mut().unwrap();
+        row.display_text = "Volts.".into();
+        row.correction = Some(store::Correction {
+            vocabulary: false,
+            heard: "volts".into(),
+            likely: "Volts.".into(),
+            reason: "context".into(),
+            confidence: 1.,
+            source: "memory".into(),
+        });
+        t.line = "[00:01] Ada · Volts.".into();
+        assert!(t.needs_audio_check(&checks));
+        t.layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .source = "reinterpret".into();
+        assert!(!t.needs_audio_check(&checks));
+        t.layer = Some(store::TranscriptTurn::new(7, "volts"));
+        t.line = "[00:01] Ja (muted) · volts".into();
+        assert!(!t.needs_audio_check(&checks));
+        t.line = "[00:01] Ada · volts".into();
+        t.layer.as_mut().unwrap().manual_edit = Some("volts".into());
+        assert!(!t.needs_audio_check(&checks));
+        t.layer = Some(store::TranscriptTurn::new(7, "watts"));
+        t.line = "[00:01] Ada · watts".into();
+        assert!(!t.needs_audio_check(&checks));
+    }
+
     #[test]
     fn attribution_preserves_manual_teams_and_microphone() {
         let mut t = Turn {

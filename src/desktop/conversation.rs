@@ -434,7 +434,7 @@ pub(super) fn merge(
     memory.as_object_mut()?.remove("reviews");
     let mut proposals = vec![];
     let prior_len = state.topics.len();
-    let mut reopened = std::collections::BTreeSet::new();
+    let mut updated = std::collections::BTreeSet::new();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -486,30 +486,42 @@ pub(super) fn merge(
         };
         let old = before.iter().find(|t| matches(t));
         let current = state.topics.iter().position(matches);
+        let supplement = current.is_some_and(|i| {
+            let item = &state.topics[i];
+            matches!(item.status, TopicStatus::Covered)
+                && item.fields.get("manual") == Some(&Value::Bool(false))
+                && change["kind"] == "observation"
+                && !text.is_empty()
+        });
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
             let item = &state.topics[i];
-            let returning = change["kind"] == "question"
-                && item.fields.get("manual") != Some(&json!(true))
-                && (matches!(item.status, TopicStatus::Covered)
-                    || matches!(item.status, TopicStatus::Deferred)
-                        && item.fields.get("manual") == Some(&Value::Bool(false)));
+            let returning = supplement
+                || change["kind"] == "question"
+                    && item.fields.get("manual") != Some(&json!(true))
+                    && (matches!(item.status, TopicStatus::Covered)
+                        || matches!(item.status, TopicStatus::Deferred)
+                            && item.fields.get("manual") == Some(&Value::Bool(false)));
             if (!open(item) && !returning)
                 || (i < prior_len && old.is_none())
-                || old.is_some_and(|prior| {
-                    (!open(prior) && !returning && !reopened.contains(&i))
-                        || prior.title != item.title
-                        || prior.fields.get("id") != item.fields.get("id")
-                        || prior.fields.get("manual") != item.fields.get("manual")
-                })
+                || !updated.contains(&i)
+                    && old.is_some_and(|prior| {
+                        (!open(prior) && !returning)
+                            || prior.title != item.title
+                            || prior.fields.get("id") != item.fields.get("id")
+                            || prior.fields.get("manual") != item.fields.get("manual")
+                    })
             {
                 continue;
             }
         } else if old.is_some() || id.is_some() || key.is_empty() || removed(memory, &title) {
             continue;
         }
-        let status = field(change, "state", 16);
+        // A later observation may update the evidence and summary of an
+        // automatically covered topic without changing its settled question.
+        let resolution = if supplement { &Value::Null } else { change };
+        let status = field(resolution, "state", 16);
         let resolved = match status.as_str() {
             "answered" | "negative" | "deferred" => true,
             "open" | "partial" | "tentative" | "unknown" => false,
@@ -523,7 +535,7 @@ pub(super) fn merge(
         } else {
             kind.unwrap_or(Kind::Observation)
         };
-        let gaps = change["gaps"]
+        let gaps = resolution["gaps"]
             .as_array()
             .into_iter()
             .flatten()
@@ -531,7 +543,7 @@ pub(super) fn merge(
             .map(|s| s.trim().chars().take(240).collect::<String>())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
-        let known = field(change, "known", 600);
+        let known = field(resolution, "known", 600);
         let fact = valid_fact_kind
             && !hint_key(&text).is_empty()
             && notes.is_some_and(|manual| !duplicates_note(&text, manual))
@@ -559,8 +571,8 @@ pub(super) fn merge(
                 fields,
             }
         });
-        let readback = answers_earlier_question(&item, change, turn);
-        let later_in_turn = answers_later_in_turn(&item, change, turn, &quote);
+        let readback = answers_earlier_question(&item, resolution, turn);
+        let later_in_turn = answers_later_in_turn(&item, resolution, turn, &quote);
         if readback
             && item.questions.iter().any(|q| {
                 change["intent"] == q.intent
@@ -575,7 +587,7 @@ pub(super) fn merge(
         {
             continue;
         }
-        if let Some(t) = change["asked"]
+        if let Some(t) = resolution["asked"]
             .as_u64()
             .map(|n| n as usize)
             .filter(|&n| {
@@ -605,14 +617,14 @@ pub(super) fn merge(
         {
             continue;
         }
-        let intent = field(change, "intent", 600);
+        let intent = field(resolution, "intent", 600);
         if !intent.is_empty() {
             item.fields.insert("intent".into(), json!(intent));
         }
         let proof = evidence(turn, &quote);
         if !update_question(
             &mut item,
-            change,
+            resolution,
             &proof,
             &gaps,
             turns,
@@ -685,7 +697,7 @@ pub(super) fn merge(
                 item.fields.insert("summary".into(), json!(summary));
             }
         }
-        if !resolved && let Some(data) = change.get("opportunity") {
+        if !resolved && let Some(data) = resolution.get("opportunity") {
             let question = change["intent"]
                 .as_str()
                 .filter(|intent| item.questions.iter().any(|q| q.intent == *intent));
@@ -782,11 +794,9 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
-            // A question can reopen a closed topic before its answer arrives
-            // in this same update. The original snapshot still says closed.
-            if !open(&state.topics[i]) && open(&item) {
-                reopened.insert(i);
-            }
+            // The first accepted change checked the in-flight snapshot.
+            // Further changes see our own closure or reopening in this batch.
+            updated.insert(i);
             state.topics[i] = item;
         } else {
             state.topics.push(item);
@@ -978,6 +988,43 @@ pub(super) fn reconcile_turns(
     }
 }
 
+// A replacement may include words already outside its quoted span. Trim the
+// overlap from the replacement only, leaving the original speech untouched.
+fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
+    let words = likely.split_whitespace().collect::<Vec<_>>();
+    if words.len() <= heard.split_whitespace().count() {
+        return likely.to_owned();
+    }
+    let prefix = (1..words.len())
+        .rev()
+        .find(|&n| {
+            left.split_whitespace()
+                .rev()
+                .take(n)
+                .eq(words[..n].iter().rev().copied())
+                && !heard
+                    .split_whitespace()
+                    .take(n)
+                    .eq(words[..n].iter().copied())
+        })
+        .unwrap_or(0);
+    let end = (prefix + 1..words.len())
+        .find(|&i| {
+            let n = words.len() - i;
+            right
+                .split_whitespace()
+                .take(n)
+                .eq(words[i..].iter().copied())
+                && !heard
+                    .split_whitespace()
+                    .rev()
+                    .take(n)
+                    .eq(words[i..].iter().rev().copied())
+        })
+        .unwrap_or(words.len());
+    words[prefix..end].join(" ")
+}
+
 pub(super) fn corrections(
     data: &Value,
     sent: &[crate::store::TranscriptTurn],
@@ -1018,6 +1065,12 @@ pub(super) fn corrections(
         };
         let (left, right) = row.raw_text.split_once(&heard).unwrap();
         if left.ends_with(char::is_alphanumeric) || right.starts_with(char::is_alphanumeric) {
+            continue;
+        }
+        let replacement = trim_overlap(left, &heard, &likely, right);
+        let vocabulary = vocabulary && replacement == likely;
+        let likely = replacement;
+        if likely == heard || hint_key(&likely).is_empty() {
             continue;
         }
         let range = left.len()..left.len() + heard.len();
@@ -1361,6 +1414,84 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn observations_extend_automatic_coverage_without_changing_the_answer() {
+        let board: MeetingTopics = serde_json::from_value(json!({"topics":[{
+            "id":"meter","title":"Meter","status":"covered","manual":false,
+            "known":"A sensor","summary":"A sensor","intent":"inside",
+            "questions":[{"intent":"inside","text":"What's inside?","sources":[{"turn_id":1,"index":0}],
+            "state":"answered","known":"A sensor","answer":{"turn_id":2,"index":1,"quote":"sensor"}}]
+        }]})).unwrap();
+        let turns = [
+            json!({"turn_id":1,"index":0,"text":"What's inside?"}),
+            json!({"turn_id":2,"index":1,"text":"A sensor."}),
+            json!({"turn_id":3,"index":2,"text":"It draws six microamps.","speaker":"Speaker 1 (?)"}),
+        ];
+        let data = json!({"changes":[{"id":"meter","kind":"observation","turn_id":3,
+            "quote":"six microamps","text":"Idle current is 6 µA","summary":"A sensor drawing 6 µA",
+            "state":"partial","intent":"inside","known":"New","gaps":["Cost"]}]});
+        let mut current = board.clone();
+        merge(&mut current, &board.topics, &turns, 2..3, &data, Some("")).unwrap();
+        let item = &current.topics[0];
+        assert!(matches!(item.status, TopicStatus::Covered));
+        assert_eq!(json!(item.questions), json!(board.topics[0].questions));
+        assert_eq!(item.fields["known"], "A sensor");
+        assert_eq!(item.fields["summary"], "A sensor drawing 6 µA");
+        assert_eq!(item.related[0].turn_id, 3);
+        assert_eq!(item.fields["timeline"][0]["quote"], "six microamps");
+        let mut pending = MeetingTopics::default();
+        merge(&mut pending,&[],&turns,0..1,&json!({"changes":[
+            {"kind":"question","title":"Meter","turn_id":1,"intent":"inside","quote":"What's inside?","text":"What's inside?"}
+        ]}),Some("")).unwrap();
+        let before = pending.topics.clone();
+        let mut fact = data["changes"][0].clone();
+        fact["id"] = before[0].fields["id"].clone();
+        let batch = json!({"changes":[
+            {"id":fact["id"],"turn_id":2,"intent":"inside","quote":"A sensor.","known":"A sensor","state":"answered"},
+            fact
+        ]});
+        merge(&mut pending, &before, &turns, 1..3, &batch, Some("")).unwrap();
+        assert!(matches!(pending.topics[0].status, TopicStatus::Covered));
+        assert_eq!(pending.topics[0].related.last().unwrap().turn_id, 3);
+        for manual in [true, false] {
+            let mut closed = board.clone();
+            if manual {
+                closed.topics[0].fields.insert("manual".into(), json!(true));
+            } else {
+                closed.topics[0].status = TopicStatus::Deferred;
+            }
+            let before = closed.topics.clone();
+            merge(&mut closed, &before, &turns, 2..3, &data, Some("")).unwrap();
+            assert_eq!(json!(closed.topics), json!(before));
+        }
+    }
+
+    #[test]
+    fn corrections_trim_only_added_context_at_the_splice() {
+        for (raw, heard, likely, want) in [
+            ("Gen need those", "Gen", "you need", "you need those"),
+            ("we can reed", "reed", "can read", "we can read"),
+            (
+                "we saw blip in Paris",
+                "blip",
+                "we saw it in Paris",
+                "we saw it in Paris",
+            ),
+            ("very very bod", "bod", "bad", "very very bad"),
+            ("tak tak", "absent", "tak", "tak tak"),
+        ] {
+            let row = crate::store::TranscriptTurn::new(1, raw);
+            let data = json!({"corrections":[{"turn_id":1,"heard":heard,"likely":likely,"confidence":0.99,"reason":"context","vocabulary":false}]});
+            let updates = corrections(&data, std::slice::from_ref(&row));
+            let result = updates.first().unwrap_or(&row);
+            assert_eq!(result.visible(), want);
+            assert_eq!(result.raw_text, raw);
+            if let Some(c) = &result.correction {
+                assert_eq!(raw.replacen(&c.heard, &c.likely, 1), want);
+            }
+        }
+    }
+
     #[test]
     fn independent_repairs_use_original_offsets_and_keep_the_original_quote() {
         let row = crate::store::TranscriptTurn::new(73, "Zły  A przykład jest na końcu B.");

@@ -132,6 +132,7 @@ pub(super) struct MemoryContext<'a> {
     pub notes: Option<&'a str>,
 }
 pub(super) struct BoardUpdate {
+    audio_checks: crate::quality::AudioChecks,
     delta_fields: usize,
     addressed: Vec<Addressed>,
     corrections: Vec<TranscriptTurn>,
@@ -167,19 +168,20 @@ pub(super) fn merge_memory(
     if let Some(live) = context.live {
         live.resolve_before_drafting(topics, &addressed);
     }
+    let turns = turns(transcript, &rows[..new.end], 0);
     conversation::merge(
         topics,
         context.before,
-        &turns(transcript, &rows[..new.end], 0),
+        &turns,
         new.clone(),
         &data,
         context.notes,
     )
     .ok_or(bad)?;
-    let corrections = conversation::corrections(
-        &data,
-        &rows[crate::notes::correction_start(new.start)..new.end],
-    );
+    let recent = crate::notes::correction_start(new.start)..new.end;
+    let audio_checks =
+        crate::quality::audio_checks(&data, turns.get(recent.clone()).unwrap_or_default());
+    let corrections = conversation::corrections(&data, &rows[recent]);
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
         _ => (
@@ -190,6 +192,7 @@ pub(super) fn merge_memory(
         ),
     };
     Ok(BoardUpdate {
+        audio_checks,
         delta_fields: data.as_object().map_or(0, |fields| fields.len()),
         addressed,
         corrections,
@@ -728,10 +731,12 @@ impl Desktop {
         let mut suggest = false;
         if self.session.finishing {
             if std::mem::take(&mut self.session.pending_repair) {
+                let checks = std::mem::take(&mut self.session.audio_checks);
                 self.review(
                     crate::quality::Action::Repair {
                         settings: self.config(cx),
                         latest: true,
+                        checks,
                         id: None,
                     },
                     w,
@@ -2148,6 +2153,7 @@ impl Desktop {
         let mode = sent.mode;
         let mut topics = self.topics.clone();
         let BoardUpdate {
+            audio_checks,
             delta_fields,
             addressed,
             corrections,
@@ -2259,6 +2265,7 @@ impl Desktop {
             self.message = e;
             return;
         }
+        self.session.audio_checks.extend(audio_checks);
         if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
             self.meeting_event(
                 json!({"kind":"follow_up_queue","request_id":sent.tag.request_id,
@@ -2278,6 +2285,7 @@ impl Desktop {
                     .is_none_or(|old| {
                         old.fields.get("evidence") != t.fields.get("evidence")
                             || old.fields.get("summary") != t.fields.get("summary")
+                            || old.fields.get("timeline") != t.fields.get("timeline")
                             || old.title != t.title
                     })
             })
@@ -2729,14 +2737,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "Replays the December 27 monologue with the personal OpenAI profile"]
-    async fn monologue_replay() {
+    async fn replay_monologue(
+        dir: &std::path::Path,
+        count: usize,
+        boundaries: &[usize],
+    ) -> (
+        store::MeetingTopics,
+        Vec<TranscriptTurn>,
+        crate::quality::AudioChecks,
+    ) {
         use crate::notes::{Account, Extra, ask};
-        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_MONOLOGUE_DIR").unwrap());
         let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
-        let mut rows = store::load_turns(&dir, &text).unwrap();
-        assert_eq!(rows.len(), 125);
+        let mut rows = store::load_turns(dir, &text).unwrap();
+        assert_eq!(rows.len(), count);
         for row in &mut rows {
             row.correction = None;
             row.display_text = row.raw_text.clone();
@@ -2750,11 +2763,8 @@ mod tests {
         let session = crate::notes::Session::default();
         let mut state = store::MeetingTopics::default();
         let mut start = 0;
-        // Separate the question and answer. Batch the rest for a shorter replay.
-        let boundaries = [
-            5, 6, 7, 17, 26, 34, 43, 48, 57, 65, 75, 85, 95, 105, 115, 121,
-        ];
-        for end in boundaries.into_iter().chain([rows.len()]) {
+        let mut checks = crate::quality::AudioChecks::new();
+        for end in boundaries.iter().copied().chain([rows.len()]) {
             let turns = super::turns(&text, &rows[..end], 0);
             let extra = Extra {
                 first_new: start,
@@ -2794,10 +2804,12 @@ mod tests {
             )
             .unwrap();
             println!(
-                "through {end}, plan={}, corrections={}",
+                "through {end}, plan={}, corrections={}, audio checks={:?}",
                 reply.plan,
-                update.corrections.len()
+                update.corrections.len(),
+                update.audio_checks.keys()
             );
+            checks.extend(update.audio_checks);
             for row in update.corrections {
                 let i = rows.iter().position(|r| r.turn_id == row.turn_id).unwrap();
                 println!("{}: {} => {}", row.turn_id, row.raw_text, row.visible());
@@ -2805,6 +2817,131 @@ mod tests {
             }
             start = end;
         }
+        (state, rows, checks)
+    }
+
+    #[tokio::test]
+    #[ignore = "Replays the December 28 battery test with personal OpenAI analysis and paid clip repair"]
+    async fn battery_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_BATTERY_DIR").unwrap());
+        let (board, rows, checks) = replay_monologue(
+            &dir,
+            146,
+            &[
+                12, 24, 29, 32, 35, 47, 59, 65, 77, 82, 90, 99, 106, 115, 124, 134, 139,
+            ],
+        )
+        .await;
+        let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
+        let meeting = store::read(&dir).unwrap();
+        let mut archive =
+            crate::quality::Archive::load(&dir, &text, meeting.duration, &meeting.language)
+                .unwrap();
+        archive.correct_words(&rows);
+        let settings = serde_json::from_value(json!({
+            "model":"gpt-live-transcribe","account":"personal","languages":["pl","en"],
+            "context":"","keywords":[],"delay":"low"
+        }))
+        .unwrap();
+        let mut billed = 0;
+        archive
+            .repair(
+                &dir,
+                settings,
+                Some(&checks),
+                None,
+                |_, _| {},
+                |ms| {
+                    billed += ms;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let view = archive.view();
+        let line = |id: u64| {
+            let index = rows.iter().position(|r| r.turn_id == id).unwrap();
+            view["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["line_index"] == index)
+                .unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+        };
+        println!("audio_ms {billed}");
+        for id in [29, 32, 35, 115] {
+            println!("turn {id}: {}", line(id));
+        }
+        // A later correction can replace an earlier card. Its original
+        // evidence stays in the timeline under the same topic.
+        let ids = board
+            .topics
+            .iter()
+            .filter_map(|t| t.fields.get("timeline")?.as_array())
+            .flatten()
+            .filter_map(|s| s["turn_id"].as_u64())
+            .collect::<Vec<_>>();
+        for topic in &board.topics {
+            println!(
+                "{} {:?} {:?}",
+                topic.title,
+                topic.fields.get("summary"),
+                topic.related.iter().map(|h| h.turn_id).collect::<Vec<_>>()
+            );
+        }
+        assert!(ids.iter().any(|id| (100..=112).contains(id)));
+        assert!(ids.iter().any(|id| (119..=126).contains(id)));
+        assert!(ids.iter().any(|id| (136..=139).contains(id)));
+        let board_text = board
+            .topics
+            .iter()
+            .flat_map(|t| {
+                t.fields
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .into_iter()
+                    .chain(t.related.iter().map(|h| h.text.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(board_text.contains("9215") && board_text.contains("9205"));
+        assert!(board_text.to_lowercase().contains("standby"));
+        // Exercise the archived overlap even if this replay proposes a different span.
+        let original = store::load_turns(&dir, &text).unwrap();
+        let r = original.iter().find(|r| r.turn_id == 115).unwrap();
+        let mut raw = r.clone();
+        let mut proposal = json!(raw.correction.take().unwrap());
+        raw.display_text = raw.raw_text.clone();
+        proposal["turn_id"] = json!(raw.turn_id);
+        let fixed = conversation::corrections(&json!({"corrections":[proposal]}), &[raw]);
+        assert!(fixed[0].visible().starts_with("you need those"));
+        assert!(!line(115).contains("need need"));
+        assert!(
+            line(29).contains("double a") || (line(29).contains("aa") && !line(29).contains("aaa"))
+        );
+        assert!(line(32).contains("three") || line(32).contains('3'));
+        assert!(
+            line(35).contains("1.1") && !line(35).contains("1.15")
+                || line(35).contains("one point one")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Replays the December 27 monologue with the personal OpenAI profile"]
+    async fn monologue_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_MONOLOGUE_DIR").unwrap());
+        // Separate the question and answer. Batch the rest for a shorter replay.
+        let (state, rows, _) = replay_monologue(
+            &dir,
+            125,
+            &[
+                5, 6, 7, 17, 26, 34, 43, 48, 57, 65, 75, 85, 95, 105, 115, 121,
+            ],
+        )
+        .await;
         let question = state
             .topics
             .iter()
