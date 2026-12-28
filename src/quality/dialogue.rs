@@ -16,13 +16,27 @@ fn label(id: u8, offset: u64) -> String {
 impl Turn {
     fn assignable(&self) -> bool {
         self.can_attribute()
-            && !self.estimated
             && self.start < self.end
             && !self.text().trim().is_empty()
             && self
                 .layer
                 .as_ref()
-                .is_some_and(|r| r.manual_edit.is_none() && r.visible() == self.text())
+                .is_some_and(|r| r.visible() == self.text())
+    }
+
+    fn alignment_text(&self) -> &str {
+        // Approximate spans can still support one label. Re-align a previously
+        // split turn after a local edit, keeping the edited words verbatim.
+        if self.estimated
+            || self
+                .layer
+                .as_ref()
+                .is_some_and(|r| r.manual_edit.is_some() && r.parts(&self.line).is_empty())
+        {
+            ""
+        } else {
+            self.text()
+        }
     }
     fn attribute(&mut self, labels: WordLabels, offset: u64) -> bool {
         let text = self.text();
@@ -84,7 +98,7 @@ impl Archive {
         for (i, t) in self.sheet.turns.iter().enumerate() {
             if t.assignable() && (!latest || self.latest == t.file) {
                 indices.push(i);
-                rows.push((t.offset, t.start, t.end, t.text()));
+                rows.push((t.offset, t.start, t.end, t.alignment_text()));
             } else {
                 retained.push_str(&t.line);
                 retained.push('\n');
@@ -145,11 +159,20 @@ mod tests {
                 .is_empty()
         );
         let mut edited = r.clone();
+        edited.dialogue.clear();
         edited.manual_edit = Some(text.into());
-        assert!(edited.parts(&t.line).is_empty());
         t.layer = Some(edited);
-        assert!(!t.assignable());
+        assert!(t.assignable());
+        assert_eq!(t.alignment_text(), "");
+        assert!(t.attribute(vec![(1000, 2)], 0));
+        assert!(t.speaker().ends_with(" 2 (?)"));
+        assert_eq!(t.text(), text);
         t.layer = Some(row);
+        t.estimated = true;
+        assert!(t.assignable());
+        assert_eq!(t.alignment_text(), "");
+        t.estimated = false;
+        assert_eq!(t.alignment_text(), text);
         t.remote = Some("Ada".into());
         assert!(!t.assignable());
         t.remote = None;

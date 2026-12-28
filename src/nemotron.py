@@ -252,6 +252,9 @@ def offline():
     lang = None
     results = []
     for start, end, text in rows:
+        if not text:
+            results.append([[start, dominant(ids, start, end)]])
+            continue
         mask = active[start//80:(end+79)//80]
         voices = np.flatnonzero(mask.any(axis=0))
         # Word timing can only change the choice when there are competing voices.
