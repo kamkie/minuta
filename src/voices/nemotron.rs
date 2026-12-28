@@ -79,6 +79,15 @@ impl VoiceTrack {
     }
 
     fn match_frames(&self, frames: &[i8], base: u64, length: u64) -> BTreeMap<u8, String> {
+        // A name needs coverage of the entire offline voice, including speech
+        // missing from the live timeline. Clip boundary frames to this segment.
+        let mut exclusive = [0u64; 9];
+        let end = base + length;
+        for i in base / 80..end.div_ceil(80) {
+            if let Some(&v @ 1..=8) = frames.get(i as usize) {
+                exclusive[v as usize] += end.min(i * 80 + 80) - base.max(i * 80);
+            }
+        }
         let mut weights = [[0u64; 9]; 9];
         let mut last = 0;
         for &(a, b, id) in &self.spans {
@@ -108,13 +117,13 @@ impl VoiceTrack {
             if !numbered && crate::store::validate_speaker(name).is_err() {
                 continue;
             }
-            for j in 1..=8 {
+            for (j, &speech) in exclusive.iter().enumerate().skip(1) {
                 let ms = weights[i + 1][j];
                 // Several distinct offline clusters can belong to the same person.
                 // Only numbered labels require a one-to-one match.
                 if ms >= 550
                     && ms * 10 >= weights[0][j] * 7
-                    && (!numbered || ms * 10 >= weights[i + 1][0] * 7)
+                    && ms * 10 >= (if numbered { weights[i + 1][0] } else { speech }) * 7
                 {
                     map.insert(j as u8, name.clone());
                 }
@@ -278,5 +287,11 @@ mod tests {
             spans: vec![(0, 1600, 1)],
         };
         assert!(numbered.match_frames(&frames, 800, 1600).is_empty());
+        let partial = VoiceTrack {
+            labels: vec!["Ada".into()],
+            spans: vec![(0, 600, 1)],
+        };
+        assert!(partial.match_frames(&[2; 250], 35, 19000).is_empty());
+        assert_eq!(partial.match_frames(&[2; 250], 35, 850)[&2], "Ada");
     }
 }
