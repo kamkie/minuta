@@ -14,7 +14,7 @@ pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
 
 pub struct AudioCheck {
     pub raw: String,
-    quote: String,
+    quotes: std::collections::BTreeSet<String>,
 }
 
 impl AudioCheck {
@@ -33,11 +33,11 @@ impl AudioCheck {
             return None;
         }
         let start = self.raw.find(&edit.heard).unwrap();
-        if self
-            .raw
-            .match_indices(&self.quote)
-            .any(|(i, _)| start < i + self.quote.len() && i < start + edit.heard.len())
-        {
+        if self.quotes.iter().any(|quote| {
+            self.raw
+                .match_indices(quote)
+                .any(|(i, _)| start < i + quote.len() && i < start + edit.heard.len())
+        }) {
             return None;
         }
         let (left, right) = replacement.split_once(&edit.heard).unwrap();
@@ -64,8 +64,24 @@ impl AudioCheck {
     }
 }
 
+pub fn merge_audio_checks(
+    checks: &mut AudioChecks,
+    incoming: impl IntoIterator<Item = (u64, AudioCheck)>,
+) {
+    for (id, mut check) in incoming {
+        if let Some(current) = checks.get_mut(&id)
+            && current.raw == check.raw
+        {
+            current.quotes.append(&mut check.quotes);
+        } else {
+            checks.insert(id, check);
+        }
+    }
+}
+
 pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> AudioChecks {
-    data["audio_checks"]
+    let mut checks = AudioChecks::new();
+    let flags = data["audio_checks"]
         .as_array()
         .into_iter()
         .flatten()
@@ -81,7 +97,9 @@ pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> Au
                 return None;
             }
             let turn = turns.iter().find(|t| {
-                t["turn_id"] == id && t["muted"] != true && t["display_text"].is_null()
+                t["turn_id"] == id
+                    && t["muted"] != true
+                    && (t["display_text"].is_null() || t["memory_edit"] == true)
             })?;
             let text = turn["text"].as_str()?;
             text.contains(quote).then(|| {
@@ -89,12 +107,13 @@ pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> Au
                     id,
                     AudioCheck {
                         raw: text.to_owned(),
-                        quote: quote.to_owned(),
+                        quotes: [quote.to_owned()].into(),
                     },
                 )
             })
-        })
-        .collect()
+        });
+    merge_audio_checks(&mut checks, flags);
+    checks
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1225,6 +1244,9 @@ mod tests {
         let checks = audio_checks(&json!({"audio_checks":flags}), &turns);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[&7].raw, "volts");
+        let earlier =
+            json!({"turn_id":7,"text":"volts","display_text":"Volts.","memory_edit":true});
+        assert!(audio_checks(&json!({"audio_checks":flags}), &[earlier]).contains_key(&7));
         let mut t = Turn {
             line: "[00:01] Ada · volts".into(),
             layer: Some(store::TranscriptTurn::new(7, "volts")),
@@ -1267,7 +1289,7 @@ mod tests {
     fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
         let check = AudioCheck {
             raw: "Meter reed 15 volts todai".into(),
-            quote: "15 volts".into(),
+            quotes: ["15 volts".into()].into(),
         };
         let mut edit = store::Correction {
             vocabulary: false,
@@ -1288,6 +1310,40 @@ mod tests {
         let mut unchanged = check.raw.clone();
         check.preserve_wording(&mut unchanged, &[edit]);
         assert_eq!(unchanged, check.raw);
+    }
+
+    #[test]
+    fn audio_checks_protect_each_flagged_span_across_batches() {
+        use serde_json::json;
+        let flags = |text: &str, quotes: &[&str]| {
+            let items = quotes
+                .iter()
+                .map(|q| json!({"turn_id":1,"issue":"conflict","quote":q}))
+                .collect::<Vec<_>>();
+            audio_checks(
+                &json!({"audio_checks":items}),
+                &[json!({"turn_id":1,"text":text})],
+            )
+        };
+        let raw = "15 volts for two AAA cells";
+        let mut checks = flags(raw, &["15 volts", "AAA"]);
+        merge_audio_checks(&mut checks, flags(raw, &["AAA", "two"]));
+        assert_eq!(checks[&1].quotes.len(), 3);
+        let mut replacement = "15 volts for two AA cells".to_owned();
+        checks[&1].preserve_wording(
+            &mut replacement,
+            &[store::Correction {
+                vocabulary: false,
+                heard: "15".into(),
+                likely: "1.5".into(),
+                reason: "context".into(),
+                confidence: 0.99,
+                source: "memory".into(),
+            }],
+        );
+        assert_eq!(replacement, "15 volts for two AA cells");
+        merge_audio_checks(&mut checks, flags("15 watts", &["watts"]));
+        assert_eq!(checks[&1].quotes, ["watts".to_owned()].into());
     }
 
     #[test]

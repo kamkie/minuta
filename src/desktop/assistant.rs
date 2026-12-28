@@ -50,6 +50,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
+            if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="memory") {
+                turn["memory_edit"]=json!(true);
+            }
             if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="repair" || c.source=="reinterpret") {
                 turn["audio_verified"]=json!(true);
             }
@@ -2324,7 +2327,7 @@ impl Desktop {
             return;
         }
         if self.prefs.auto_repair && (self.recording || self.session.pending_repair) {
-            self.session.audio_checks.extend(audio_checks);
+            crate::quality::merge_audio_checks(&mut self.session.audio_checks, audio_checks);
         }
         if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
             self.meeting_event(
@@ -2869,7 +2872,7 @@ mod tests {
                 update.corrections.len(),
                 update.audio_checks.keys()
             );
-            checks.extend(update.audio_checks);
+            crate::quality::merge_audio_checks(&mut checks, update.audio_checks);
             for row in update.corrections {
                 let i = rows.iter().position(|r| r.turn_id == row.turn_id).unwrap();
                 println!("{}: {} => {}", row.turn_id, row.raw_text, row.visible());
