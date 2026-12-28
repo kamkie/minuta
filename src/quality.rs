@@ -22,6 +22,17 @@ pub struct AudioCheck {
 }
 
 impl AudioCheck {
+    fn cached_for(&self, turn: &Turn) -> Option<&(store::TurnSpan, String)> {
+        let cached = self.cached.as_ref()?;
+        // A later reference flag can require context the isolated job lacked.
+        if self.reference
+            && (turn.end.saturating_sub(turn.start) <= 2500 || cached.1.trim() == turn.text())
+        {
+            return None;
+        }
+        Some(cached)
+    }
+
     fn overlaps_quote(&self, start: usize, len: usize) -> bool {
         self.quotes.iter().any(|quote| {
             self.raw
@@ -1368,7 +1379,7 @@ impl Archive {
             // adjacent speech as context and verify both ends before trimming.
             let mut contextual = automatic.and_then(|checks| {
                 let row = turn.layer.as_ref()?;
-                let (span, text) = checks.get(&row.turn_id)?.cached.as_ref()?;
+                let (span, text) = checks.get(&row.turn_id)?.cached_for(turn)?;
                 (turn.needs_audio_check(checks)
                     && span.start == turn.start
                     && span.end == turn.end

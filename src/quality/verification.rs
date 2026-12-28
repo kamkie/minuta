@@ -931,6 +931,7 @@ mod tests {
             reference: false,
             cached: Some((t.layer.as_ref().unwrap().span.unwrap(), "We agreed ".into())),
         };
+        let mut checks: AudioChecks = [(1, check)].into();
         archive.sheet.turns.push(t);
         let settings:Settings=serde_json::from_value(json!({"model":"gpt-live-transcribe","account":"personal","languages":["en"],"context":"","keywords":[],"delay":"low"})).unwrap();
         let mut count = 0;
@@ -938,7 +939,7 @@ mod tests {
             .repair(
                 dir.path(),
                 settings,
-                Some(&[(1, check)].into()),
+                Some(&checks),
                 None,
                 |_, _| count += 1,
                 |_| panic!("re-billed confirmed audio"),
@@ -947,6 +948,23 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(!archive.sheet.turns[0].repaired);
+        let turn = &archive.sheet.turns[0];
+        assert!(checks[&1].cached_for(turn).is_some());
+        merge_audio_checks(
+            &mut checks,
+            [(
+                1,
+                AudioCheck {
+                    raw: turn.text().into(),
+                    quotes: ["We agreed".into()].into(),
+                    reference: true,
+                    cached: None,
+                },
+            )],
+        );
+        assert!(turn.reference_context(&row(0, "Here is our guest.")));
+        assert!(checks[&1].cached.is_some());
+        assert!(checks[&1].cached_for(turn).is_none());
     }
 
     #[tokio::test]
