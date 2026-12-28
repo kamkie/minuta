@@ -10,27 +10,28 @@ from pathlib import Path
 import struct
 import sys
 
-stage = "imports"
-sys.excepthook = lambda *_: print(stage, flush=True)
-import numpy as np
-import onnxruntime as ort
+if __name__ == "__main__":
+    stage = "imports"
+    sys.excepthook = lambda *_: print(stage, flush=True)
+    import numpy as np
+    import onnxruntime as ort
 
-# Load only the pinned streaming front end, without adding the working directory
-# to Python's module search path. The recording folder is never an import root.
-stage = "models"
-driver = Path("sortformer_stream.py").resolve()
-if hashlib.sha256(driver.read_bytes()).hexdigest() != "15a93a8d7c85ad0f8c6091d8550f087e2e1a3e995b762f1110a798d6e324f625":
-    raise ValueError("driver")
-spec = importlib.util.spec_from_file_location("sortformer_stream", driver)
-sf = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = sf
-spec.loader.exec_module(sf)
-options = ort.SessionOptions()
-options.intra_op_num_threads = min(8, os.cpu_count() or 1)
-options.inter_op_num_threads = 1
-model = ort.InferenceSession("sortformer.onnx", options, providers=["CPUExecutionProvider"])
-cfg = sf.SortformerConfig.from_meta(model.get_modelmeta().custom_metadata_map[sf.META_KEY])
-names = [x.name for x in model.get_inputs()]
+    # Load only the pinned streaming front end, without adding the working directory
+    # to Python's module search path. The recording folder is never an import root.
+    stage = "models"
+    driver = Path("sortformer_stream.py").resolve()
+    if hashlib.sha256(driver.read_bytes()).hexdigest() != "15a93a8d7c85ad0f8c6091d8550f087e2e1a3e995b762f1110a798d6e324f625":
+        raise ValueError("driver")
+    spec = importlib.util.spec_from_file_location("sortformer_stream", driver)
+    sf = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = sf
+    spec.loader.exec_module(sf)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = min(8, os.cpu_count() or 1)
+    options.inter_op_num_threads = 1
+    model = ort.InferenceSession("sortformer.onnx", options, providers=["CPUExecutionProvider"])
+    cfg = sf.SortformerConfig.from_meta(model.get_modelmeta().custom_metadata_map[sf.META_KEY])
+    names = [x.name for x in model.get_inputs()]
 FRAME = 1280  # one 80 ms output at 16 kHz
 
 
@@ -154,6 +155,36 @@ def offline_activity(audio):
     return active
 
 
+def word_voice(frames, a, b, start, end):
+    """Vote by milliseconds of exclusive speech. -1 is overlap, 0 is silence."""
+    a, b = max(a, start), min(b, end, len(frames) * 80)
+    if b <= a:
+        return 0
+    mid = (a + b) // 160
+    if frames[mid] < 0:
+        return 0
+    if frames[mid] == 0:
+        # Bridge short dropouts only within one speaker's uninterrupted turn.
+        def nearby(direction):
+            for step in range(1, 5):
+                i = mid + direction * step
+                if i < start // 80 or i * 80 >= end or i >= len(frames):
+                    break
+                if frames[i]:
+                    return int(frames[i])
+            return 0
+        left = nearby(-1)
+        return left if left > 0 and left == nearby(1) else 0
+    votes = {}
+    for i in range(a // 80, (b + 79) // 80):
+        voice = int(frames[i])
+        if voice > 0:
+            ms = min(b, (i + 1) * 80) - max(a, i * 80)
+            votes[voice] = votes.get(voice, 0) + ms
+    best = max(votes.values())
+    return max(votes, key=votes.get) if list(votes.values()).count(best) == 1 else 0
+
+
 def language(rows, languages):
     allowed = [lang for lang in languages if lang in ("pl", "en")]
     if languages and not allowed:
@@ -197,7 +228,8 @@ def offline():
     audio = np.concatenate(blocks)
     del blocks
     active = offline_activity(audio)
-    ids = np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1, 0)
+    ids = np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1,
+                   np.where(active.any(axis=1), -1, 0))
     aligner = None
     lang = None
     results = []
@@ -227,9 +259,9 @@ def offline():
             if "start" not in word or "end" not in word:
                 labels.append([labels[-1][0] if labels else start, 0])
                 continue
-            tick = int(500 * (word["start"] + word["end"]))
-            at = max(start, min(end - 1, round(1000 * word["start"])))
-            speaker = int(ids[tick//80]) if start <= tick < end and tick//80 < len(ids) else 0
+            a, b = round(1000 * word["start"]), round(1000 * word["end"])
+            at = max(start, min(end - 1, a))
+            speaker = word_voice(ids, a, b, start, end)
             labels.append([max(at, labels[-1][0] if labels else start), speaker])
         results.append(labels)
     return {"language":lang, "turns":results}

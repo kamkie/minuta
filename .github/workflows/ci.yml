@@ -29,6 +29,7 @@ jobs:
             throw "Expected tag v$version, got $env:GITHUB_REF_NAME"
           }
       - run: cargo fmt --all --check
+      - run: python -I -B tests/speakers.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
