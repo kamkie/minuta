@@ -720,25 +720,32 @@ impl TranscriptTurn {
         let old: String = self.dialogue.iter().map(|p| p.text.as_str()).collect();
         let new = self.visible();
         let prefix: usize = old
-            .chars()
-            .zip(new.chars())
+            .split_inclusive(char::is_whitespace)
+            .zip(new.split_inclusive(char::is_whitespace))
             .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
+            .map(|(token, _)| token.len())
             .sum();
-        let suffix: usize = old[prefix..]
-            .chars()
+        let suffix: usize = old
+            .split_inclusive(char::is_whitespace)
             .rev()
-            .zip(new[prefix..].chars().rev())
+            .zip(new.split_inclusive(char::is_whitespace).rev())
             .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
+            .map(|(token, _)| token.len())
             .sum();
-        let end = old.len() - suffix;
+        // Repeated tokens can put the same edit on either side of a boundary.
+        // Keep a split only if both possible placements have the same owner.
+        let overlap = (prefix + suffix).saturating_sub(old.len().min(new.len()));
+        let end = old.len() - suffix + overlap;
+        let prefix = prefix - overlap;
         let mut start = 0;
         for (i, part) in self.dialogue.iter().enumerate() {
             let stop = start + part.text.len();
             if start <= prefix && end <= stop {
                 // Insertion exactly between speakers has no unique owner.
-                if prefix == end && stop == end && stop < old.len() {
+                if end - prefix == overlap
+                    && new.len() > old.len()
+                    && ((stop == end && stop < old.len()) || (start == prefix && start > 0))
+                {
                     break;
                 }
                 let replacement = &new[start..new.len() - (old.len() - stop)];

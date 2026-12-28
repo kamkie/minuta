@@ -127,6 +127,30 @@ impl Archive {
 mod tests {
     use super::*;
     #[test]
+    fn speaker_parts_drop_ambiguous_word_edits_at_turn_boundaries() {
+        for (first, second, edit) in [
+            ("Right. ", "yes I agree", "Right. yeah yes I agree"),
+            ("tak ", "tak nie", "tak nie"),
+            ("Tak. ", "Dobrze.", "Tak. Świetnie! Dobrze."),
+        ] {
+            let mut row = store::TranscriptTurn::new(1, &format!("{first}{second}"));
+            row.dialogue = [first, second]
+                .into_iter()
+                .enumerate()
+                .map(|(i, words)| SpeakerPart {
+                    speaker: label(i as u8 + 1, 0),
+                    text: words.to_owned(),
+                    start: i as u64 * 1000,
+                })
+                .collect();
+            row.manual_edit = Some(edit.into());
+            row.reconcile_dialogue(&format!("[00:00] Rozmówcy · {edit}"));
+            assert!(row.dialogue.is_empty());
+            assert_eq!(row.visible(), edit);
+        }
+    }
+
+    #[test]
     fn speaker_parts_preserve_unicode_turn_identity_and_manual_priority() {
         let text = "Czy to działa?  Tak.\tŚwietnie!";
         let mut row = store::TranscriptTurn::new(19, text);
