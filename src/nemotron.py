@@ -203,16 +203,23 @@ def dominant(frames, start, end):
     return best if ms >= 550 and ms * 10 >= voiced * 7 else 0
 
 
-def language(rows, languages):
+def language_selector(rows, languages, detect=None):
     allowed = [lang for lang in languages if lang in ("pl", "en")]
-    if languages and not allowed:
-        return None
-    if len(allowed) == 1:
-        return allowed[0]
-    from lingua import Language, LanguageDetectorBuilder
-    detector = LanguageDetectorBuilder.from_languages(Language.POLISH, Language.ENGLISH).build()
-    sample = " ".join(text for _, _, text in rows)[:12000]
-    return "pl" if detector.detect_language_of(sample) == Language.POLISH else "en"
+    if languages and len(allowed) <= 1:
+        return lambda i: allowed[0] if allowed else None
+    if detect is None:
+        from lingua import Language, LanguageDetectorBuilder
+        detector = LanguageDetectorBuilder.from_languages(Language.POLISH, Language.ENGLISH).build()
+
+        def detect(text):
+            return "pl" if detector.detect_language_of(text) == Language.POLISH else "en"
+
+    def choose(i):
+        text = rows[i][2]
+        if len(text.split()) < 4:
+            text = " ".join(row[2] for row in rows[max(0, i-1):i+2])
+        return detect(text)
+    return choose
 
 
 def load_aligner(lang):
@@ -248,10 +255,10 @@ def offline():
     active = offline_activity(audio)
     ids = np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1,
                    np.where(active.any(axis=1), -1, 0))
-    aligner = None
-    lang = None
+    aligners = {}
+    choose = None
     results = []
-    for start, end, text in rows:
+    for i, (start, end, text) in enumerate(rows):
         if not text:
             results.append([[start, dominant(ids, start, end)]])
             continue
@@ -262,13 +269,15 @@ def offline():
             speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
             results.append([[start, speaker]])
             continue
-        if aligner is None:
-            lang = language(rows, request["languages"])
-            if not lang:
-                results.append([[start, dominant(ids, start, end)]])
-                continue
-            aligner = load_aligner(lang)
-        wx, net, meta = aligner
+        if choose is None:
+            choose = language_selector(rows, request["languages"])
+        lang = choose(i)
+        if not lang:
+            results.append([[start, dominant(ids, start, end)]])
+            continue
+        if lang not in aligners:
+            aligners[lang] = load_aligner(lang)
+        wx, net, meta = aligners[lang]
         words = text.split()
         segment = {"text": " ".join(words), "start": start/1000, "end": end/1000}
         aligned = wx.align([segment], net, meta, audio, "cpu")["word_segments"]
@@ -285,7 +294,7 @@ def offline():
             speaker = word_voice(ids, a, b, start, end)
             labels.append([max(at, labels[-1][0] if labels else start), speaker])
         results.append(labels if any(v for _, v in labels) else [[start, dominant(ids, start, end)]])
-    return {"language":lang, "turns":results}
+    return {"language":list(aligners), "turns":results}
 
 
 if __name__ == "__main__":

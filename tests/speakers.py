@@ -7,6 +7,15 @@ worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemot
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_language_switch_and_short_answer(self):
+        select = worker["language_selector"]
+        rows = [(0, 1, text) for text in
+                ("A co z tym?", "What would you say?", "OK", "Thank you very much.")]
+        choose = select(rows, ["pl", "en"], lambda t: "en" if "you" in t else "pl")
+        self.assertEqual(list(map(choose, range(4))), ["pl", "en", "en", "en"])
+        self.assertIsNone(select(rows, ["de"])(0))
+        self.assertEqual(select(rows, ["pl"])(1), "pl")
+
     def test_dominance_with_inexact_word_timing(self):
         label = worker["dominant"]
         self.assertEqual(label([2] * 24 + [-1], 0, 2000), 2)
