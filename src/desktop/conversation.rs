@@ -991,15 +991,19 @@ pub(super) fn reconcile_turns(
 // A replacement may include words already outside its quoted span. Trim the
 // overlap from the replacement only, leaving the original speech untouched.
 fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
-    fn tokens(s: &str) -> impl DoubleEndedIterator<Item=&str> {
-        s.split_whitespace().map(|w| w.trim_matches(['.',',','?','!',':',';']))
+    fn tokens(s: &str) -> impl DoubleEndedIterator<Item = &str> {
+        s.split_whitespace()
+            .map(|w| w.trim_matches(['.', ',', '?', '!', ':', ';']))
     }
     let words = likely.split_whitespace().collect::<Vec<_>>();
     let keys = tokens(likely).collect::<Vec<_>>();
     let prefix = (1..words.len())
         .rev()
         .find(|&n| {
-            tokens(left).rev().take(n).eq(keys[..n].iter().rev().copied())
+            tokens(left)
+                .rev()
+                .take(n)
+                .eq(keys[..n].iter().rev().copied())
                 && !tokens(heard).take(n).eq(keys[..n].iter().copied())
         })
         .unwrap_or(0);
@@ -1007,7 +1011,10 @@ fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
         .find(|&i| {
             let n = words.len() - i;
             tokens(right).take(n).eq(keys[i..].iter().copied())
-                && !tokens(heard).rev().take(n).eq(keys[i..].iter().rev().copied())
+                && !tokens(heard)
+                    .rev()
+                    .take(n)
+                    .eq(keys[i..].iter().rev().copied())
         })
         .unwrap_or(words.len());
     words[prefix..end].join(" ")
@@ -1428,10 +1435,13 @@ mod tests {
         assert_eq!(item.related[0].turn_id, 3);
         assert_eq!(item.fields["timeline"][0]["quote"], "six microamps");
         let mut implicit = data.clone();
-        implicit["changes"][0].as_object_mut().unwrap().remove("kind");
+        implicit["changes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("kind");
         let mut other = board.clone();
-        merge(&mut other,&board.topics,&turns,2..3,&implicit,Some("")).unwrap();
-        assert_eq!(json!(other.topics),json!(current.topics));
+        merge(&mut other, &board.topics, &turns, 2..3, &implicit, Some("")).unwrap();
+        assert_eq!(json!(other.topics), json!(current.topics));
         let mut pending = MeetingTopics::default();
         merge(&mut pending,&[],&turns,0..1,&json!({"changes":[
             {"kind":"question","title":"Meter","turn_id":1,"intent":"inside","quote":"What's inside?","text":"What's inside?"}
@@ -1463,7 +1473,12 @@ mod tests {
     fn corrections_trim_only_added_context_at_the_splice() {
         for (raw, heard, likely, want) in [
             ("Gen need those", "Gen", "you need", "you need those"),
-            ("Jen eat need those", "Jen eat", "you need", "you need those"),
+            (
+                "Jen eat need those",
+                "Jen eat",
+                "you need",
+                "you need those",
+            ),
             ("Gen need, those", "Gen", "you need", "you need, those"),
             ("go go nw", "go nw", "go now", "go go now"),
             ("we can reed", "reed", "can read", "we can read"),

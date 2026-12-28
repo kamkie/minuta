@@ -3041,6 +3041,53 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Checks clear quantity and size statements with personal OpenAI analysis"]
+    async fn clear_measurements_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_BATTERY_DIR").unwrap());
+        let text = "[00:01] Ada · I checked the labels against our inventory. We have two AA batteries and four AAA batteries.\n[00:05] Ben · Confirmed. The two double A cells and four triple A cells are all 1.5 volts.";
+        let rows = TranscriptTurn::legacy(text);
+        let extra = crate::notes::Extra {
+            turns: super::turns(text, &rows, 0),
+            guidance: json!({"live_hints":false,"hint_mode":"off"}),
+            ..Default::default()
+        };
+        let account = crate::notes::Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        let raw = crate::notes::ask(
+            &account,
+            "gpt-6.1-terra",
+            "memory",
+            super::prompt("summary_prompt"),
+            "",
+            text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+        let update = merge_memory(
+            &mut store::MeetingTopics::default(),
+            text,
+            &rows,
+            &raw,
+            0..2,
+            super::MemoryContext {
+                live: None,
+                active: &[],
+                before: &[],
+                notes: Some(""),
+            },
+        )
+        .unwrap();
+        assert!(update.audio_checks.is_empty(), "{raw}");
+    }
+
+    #[tokio::test]
     #[ignore = "Replays the December 27 monologue with the personal OpenAI profile"]
     async fn monologue_replay() {
         let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_MONOLOGUE_DIR").unwrap());
