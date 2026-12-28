@@ -330,8 +330,8 @@ pub(super) fn t(key: &str) -> &str {
         "Remove image" => "Usuń zdjęcie",
         "Ask" => "Zapytaj",
         "Period" => "Okres",
-        "The API equivalent adds the estimated value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates. Missing cache-write surcharges may make these estimates too low." => {
-            "Odpowiednik API to suma opłat API i szacunkowej wartości wywołań z planu ChatGPT. Dla starszych zadań wykonanych tylko w planie używamy zapisanych sum tokenów i obecnych stawek. Brak danych o dopłatach za zapis w pamięci podręcznej może zaniżać te szacunki."
+        "Estimates include ChatGPT plan calls at API prices. These calls do not add API charges. Older estimates use saved token totals and may omit cache-write fees." => {
+            "Szacunki obejmują wywołania z planu ChatGPT według cen API. Te wywołania nie zwiększają opłat API. Starsze szacunki bazują na zapisanych sumach tokenów i mogą pomijać opłaty za zapis w pamięci podręcznej."
         }
         "New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate." => {
             "Nowe szacunki wykorzystują stawki dostępne w chwili każdego wywołania. Nie uwzględniają rabatów, podatków ani darmowych limitów. Mikrofon i dźwięk komputera są rozliczane osobno. Transkrypcja Gemini korzysta ze stawki uśrednionej."
@@ -507,14 +507,13 @@ pub(super) fn t(key: &str) -> &str {
         "Partial total" => "Suma częściowa",
         "Total ≈" => "Razem ≈",
         "API charges ≈" => "Opłaty API ≈",
-        "API equiv." => "Odpowiednik API",
-        "Partial API equiv." => "Część wg API",
-        "API equivalent ≈" => "Łącznie wg stawek API ≈",
-        "incl. ChatGPT" => "w tym ChatGPT",
-        "incl. ChatGPT (partial)" => "w tym ChatGPT (częściowo)",
-        "Partial API equivalent" => "Suma częściowa wg stawek API",
-        "Equivalent live rate" => "Na żywo wg stawek API",
-        "Partial equivalent rate" => "Na żywo wg stawek API (częściowo)",
+        "Estimated total" => "Szacowana suma",
+        "Thinking" => "Myślenie",
+        "Cache hit" => "Trafienia w cache",
+        "Cumulative rate" => "Łącznie na godzinę",
+        "Partial estimated total" => "Szacowana suma częściowa",
+        "Estimated live rate" => "Szacowany koszt na żywo",
+        "Partial estimated live rate" => "Szacowany koszt na żywo (częściowo)",
         "Live LLM" => "LLM na żywo",
         "Other LLM" => "Pozostałe LLM",
         "Partial live rate" => "Koszt na żywo (częściowy)",

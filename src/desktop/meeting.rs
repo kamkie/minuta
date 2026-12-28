@@ -198,17 +198,6 @@ fn amount(value: f64) -> String {
     format!("{value:.4} USD")
 }
 pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
-    cost_rows(cost, ms, CostView::History)
-}
-
-#[derive(PartialEq)]
-pub(super) enum CostView {
-    Bar,
-    Panel,
-    History,
-}
-
-pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static str, String)> {
     let audio = crate::costs::AudioCharges::from_costs(cost);
     let speech = audio.transcription;
     let llm = cost["llm_usd"].as_f64().unwrap_or_default();
@@ -235,18 +224,16 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
         || costs.live.missing > 0
         || costs.other.present;
     let mut rows = Vec::new();
-    if view == CostView::History {
-        rows.push((
-            t(if cost["partial_audio"] == true {
-                "Transcript segment"
-            } else {
-                "Transcript"
-            }),
-            speech.map_or_else(|| t("rate unavailable").into(), amount),
-        ));
-        if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
-            rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
-        }
+    rows.push((
+        t(if cost["partial_audio"] == true {
+            "Transcript segment"
+        } else {
+            "Transcript"
+        }),
+        speech.map_or_else(|| t("rate unavailable").into(), amount),
+    ));
+    if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
+        rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
     }
     let mut plan = crate::costs::PlanEstimate::default();
     let mut plan_calls = 0;
@@ -260,9 +247,6 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             plan_calls += group.plan_calls;
             plan.usd += group.plan.usd;
             plan.missing += group.plan.missing;
-            if view != CostView::History {
-                continue;
-            }
             let label = group.display(
                 if group.usd == 0. && group.missing > 0 {
                     t("unpriced").into()
@@ -273,7 +257,7 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             );
             rows.push((
                 name,
-                super::billing::with_equivalent(label, group.plan, group.plan_calls),
+                super::billing::with_plan_price(label, group.plan, group.plan_calls),
             ));
         }
     }
@@ -291,63 +275,47 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             amount(value)
         }
     };
-    if view != CostView::Bar || plan_calls == 0 {
-        rows.push((
-            t(if partial {
-                "Partial total"
-            } else if plan_calls > 0 {
-                "API charges ≈"
-            } else {
-                "Total ≈"
-            }),
-            estimate(total, partial),
-        ));
-    }
+    rows.push((
+        t(if partial {
+            "Partial total"
+        } else if plan_calls > 0 {
+            "API charges ≈"
+        } else {
+            "Total ≈"
+        }),
+        estimate(total, partial),
+    ));
     if plan_calls > 0 {
         let incomplete = partial || plan.missing > 0;
         rows.push((
             t(if incomplete {
-                "Partial API equivalent"
+                "Partial estimated total"
             } else {
-                "API equivalent ≈"
+                "Estimated total"
             }),
             estimate(total + plan.usd, incomplete),
         ));
-        if view == CostView::Bar {
-            rows.push((
-                t(if plan.missing > 0 {
-                    "incl. ChatGPT (partial)"
-                } else {
-                    "incl. ChatGPT"
-                }),
-                estimate(plan.usd, plan.missing > 0),
-            ));
-        }
     }
-    if view != CostView::Bar || costs.live.plan_calls == 0 {
-        rows.push((
-            t(if partial_live {
-                "Partial live rate"
-            } else {
-                "Live rate"
-            }),
-            rate(live, partial_live),
-        ));
-    }
+    rows.push((
+        t(if partial_live {
+            "Partial live rate"
+        } else {
+            "Live rate"
+        }),
+        rate(live, partial_live),
+    ));
     if costs.live.plan_calls > 0 {
         let incomplete = partial_live || costs.live.plan.missing > 0;
         rows.push((
             t(if incomplete {
-                "Partial equivalent rate"
+                "Partial estimated live rate"
             } else {
-                "Equivalent live rate"
+                "Estimated live rate"
             }),
             rate(live + costs.live.plan.usd, incomplete),
         ));
     }
-    if view == CostView::History
-        && let Some(tasks) = cost["tasks"].as_array()
-    {
+    if let Some(tasks) = cost["tasks"].as_array() {
         for (mode, label) in [
             ("memory", t("Live analysis cache")),
             ("hint", t("Hint cache")),
@@ -382,7 +350,7 @@ impl Desktop {
             .border_1()
             .border_color(c.border)
             .text_xs();
-        let metrics = cost_rows(&self.meter["costs"], self.ms(), CostView::Bar);
+        let metrics = super::billing::meeting_metrics(&self.meter["costs"], self.ms());
         let mut items = row().min_w_0().flex_wrap().gap_1();
         for (i, (name, value)) in metrics.into_iter().enumerate() {
             items = items.child(

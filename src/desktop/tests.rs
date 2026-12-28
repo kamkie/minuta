@@ -2598,13 +2598,13 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
             });
             w.render_frame(cx);
             let bar = w.find("Bill").bounds();
-            assert!(w.find_all(("bill-metric",3usize)).is_empty());
+            assert!(w.find_all(("bill-metric",4usize)).is_empty());
             assert!(bar.size.width <= px(width));
             if width >= 1600. {
                 assert!(bar.size.width < px(1000.), "{bar:?}");
                 assert!(bar.size.height <= px(40.), "{bar:?}");
             }
-            for index in 0..3usize {
+            for index in 0..4usize {
                 let metric = w.find(("bill-metric", index)).bounds();
                 if width >= 1600. && index > 0 {
                     let previous = w.find(("bill-metric", index - 1)).bounds();
