@@ -7,6 +7,14 @@ worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemot
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_dominance_with_inexact_word_timing(self):
+        label = worker["dominant"]
+        self.assertEqual(label([2] * 24 + [-1], 0, 2000), 2)
+        self.assertEqual(label([2] * 24 + [1] * 4, 0, 2240), 0)
+        self.assertEqual(label([2] * 8 + [-1] * 4, 0, 960), 0)
+        self.assertEqual(label([2] * 8, 1, 550), 0)
+        self.assertEqual(label([2] * 8, 0, 550), 2)
+
     def test_silence_and_overlap(self):
         voice = worker["word_voice"]
         for frames, expected in [([1, 0, 1], 1), ([1, -1, 1], 0), ([1, 0, 2], 0)]:

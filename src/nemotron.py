@@ -185,6 +185,24 @@ def word_voice(frames, a, b, start, end):
     return max(votes, key=votes.get) if list(votes.values()).count(best) == 1 else 0
 
 
+def dominant(frames, start, end):
+    """Same confidence thresholds as the live Timeline for untimed words."""
+    totals = {}
+    voiced = 0
+    for i in range(start // 80, min(len(frames), (end + 79) // 80)):
+        voice = int(frames[i])
+        ms = min(end, (i + 1) * 80) - max(start, i * 80)
+        if voice:
+            voiced += ms
+        if voice > 0:
+            totals[voice] = totals.get(voice, 0) + ms
+    if not totals or sum(ms >= 320 for ms in totals.values()) > 1:
+        return 0
+    best = max(totals, key=totals.get)
+    ms = totals[best]
+    return best if ms >= 550 and ms * 10 >= voiced * 7 else 0
+
+
 def language(rows, languages):
     allowed = [lang for lang in languages if lang in ("pl", "en")]
     if languages and not allowed:
@@ -244,7 +262,7 @@ def offline():
         if aligner is None:
             lang = language(rows, request["languages"])
             if not lang:
-                results.append([[start, 0]])
+                results.append([[start, dominant(ids, start, end)]])
                 continue
             aligner = load_aligner(lang)
         wx, net, meta = aligner
@@ -252,7 +270,7 @@ def offline():
         segment = {"text": " ".join(words), "start": start/1000, "end": end/1000}
         aligned = wx.align([segment], net, meta, audio, "cpu")["word_segments"]
         if [w["word"] for w in aligned] != words:
-            results.append([[start, 0]])
+            results.append([[start, dominant(ids, start, end)]])
             continue
         labels = []
         for word in aligned:
@@ -263,7 +281,7 @@ def offline():
             at = max(start, min(end - 1, a))
             speaker = word_voice(ids, a, b, start, end)
             labels.append([max(at, labels[-1][0] if labels else start), speaker])
-        results.append(labels)
+        results.append(labels if any(v for _, v in labels) else [[start, dominant(ids, start, end)]])
     return {"language":lang, "turns":results}
 
 
