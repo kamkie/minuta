@@ -148,9 +148,9 @@ pub fn check_shortened_references(checks: &mut AudioChecks, edits: &[store::Tran
                         row.turn_id,
                         AudioCheck {
                             raw: row.raw_text.clone(),
-                            // Unlike a quoted model flag, a shorter spelling
-                            // alone doesn't discredit an otherwise valid edit.
-                            quotes: Default::default(),
+                            // If audio repeats the original words, the
+                            // shortening must not override that confirmation.
+                            quotes: [edit.heard.clone()].into(),
                             reference: true,
                         },
                     )],
@@ -1500,7 +1500,7 @@ mod tests {
             &mut replay,
             std::slice::from_ref(row.correction.as_ref().unwrap()),
         );
-        assert_eq!(replay, "Title");
+        assert_eq!(replay, row.raw_text);
         let mut fresh = "A different reading".to_string();
         checks[&1].preserve_wording(
             &mut fresh,
