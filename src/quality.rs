@@ -296,10 +296,24 @@ impl Turn {
             }
         }
         if let Some(next) = following {
-            for expected in next.text().split_whitespace().rev() {
-                if key(words.next_back()?) != key(expected) {
-                    return None;
-                }
+            let raw = next.layer.as_ref()?.raw_text.as_str();
+            let suffix = [next.text(), raw]
+                .into_iter()
+                .filter_map(|text| {
+                    let expected = text.split_whitespace();
+                    let count = expected.clone().count();
+                    (count >= 2
+                        && words
+                            .clone()
+                            .rev()
+                            .take(count)
+                            .map(key)
+                            .eq(expected.rev().map(key)))
+                    .then_some(count)
+                })
+                .max()?;
+            for _ in 0..suffix {
+                words.next_back()?;
             }
         }
         let rest = words.collect::<Vec<_>>().join(" ");
@@ -382,18 +396,30 @@ impl Turn {
         let spelling = Self::edge_spelling(first);
         let prior = Self::edge_spelling(edge);
         let earlier = self.layer.as_ref()?;
-        // A deletion can reveal an unchanged word at the cut.
-        let changed = |raw: &str, displayed: &str, left: bool| {
-            let mut words = raw.split_whitespace();
-            let edge = if left {
-                words.rfind(|w| key(w) == word)
-            } else {
-                words.find(|w| key(w) == word)
-            };
-            edge.is_none_or(|w| Self::edge_spelling(w) != displayed)
+        // Match surviving words from the outside toward the cut. An earlier
+        // occurrence consumed by the context cannot stand in for the edge.
+        let changed = |r: &store::TranscriptTurn, displayed: &str, left: bool| {
+            let mut raw = r.raw_text.split_whitespace().collect::<Vec<_>>();
+            let mut visible = r.visible().split_whitespace().collect::<Vec<_>>();
+            if !left {
+                raw.reverse();
+                visible.reverse();
+            }
+            visible.pop();
+            let mut remaining = raw.as_slice();
+            for token in visible {
+                let expected = key(token);
+                if let Some(i) = remaining.iter().position(|w| key(w) == expected) {
+                    remaining = &remaining[i + 1..];
+                }
+            }
+            remaining
+                .iter()
+                .find(|w| key(w) == word)
+                .is_none_or(|w| Self::edge_spelling(w) != displayed)
         };
-        let right_edited = changed(&row.raw_text, spelling, false);
-        let left_edited = changed(&earlier.raw_text, prior, true);
+        let right_edited = changed(row, spelling, false);
+        let left_edited = changed(earlier, prior, true);
         let vocabulary = |r: &store::TranscriptTurn, displayed: &str, left: bool| {
             r.correction.iter().chain(&r.memory_edits).any(|edit| {
                 let mut words = edit.likely.split_whitespace();
@@ -425,7 +451,7 @@ impl Turn {
         } else if internal(spelling, right_edited) && (right_edited || !left_edited) {
             spelling
         } else if left_edited
-            || (right_edited && prior == spelling)
+            || (prior == spelling && (right_edited || internal(prior, true)))
             || (internal(prior, left_edited) && (!right_edited || spelling != word))
         {
             prior
@@ -1320,18 +1346,24 @@ impl Archive {
             // adjacent speech as context and verify both ends before trimming.
             let mut contextual = None;
             if let Some(previous) = lead {
-                let mut longer = range.clone();
-                longer.start = previous.start;
-                if let Some(next) = following {
-                    longer.end = next.end;
+                // A mismatch in the following speech still leaves the lead-in available.
+                for tail in following.into_iter().map(Some).chain([None]) {
+                    let mut longer = range.clone();
+                    longer.start = previous.start;
+                    if let Some(next) = tail {
+                        longer.end = next.end;
+                    }
+                    let audio = longer.read_clip(dir, true)?;
+                    let mut sent = 0;
+                    let result = live::replay(&s, &audio.pcm, &mut sent).await;
+                    if sent > 0 {
+                        bill(sent)?
+                    }
+                    contextual = previous.after_lead_in(&result?, tail);
+                    if contextual.is_some() {
+                        break;
+                    }
                 }
-                let audio = longer.read_clip(dir, true)?;
-                let mut sent = 0;
-                let result = live::replay(&s, &audio.pcm, &mut sent).await;
-                if sent > 0 {
-                    bill(sent)?
-                }
-                contextual = previous.after_lead_in(&result?, following);
             }
             let mut replacement = if let Some(text) = contextual {
                 text
@@ -1646,6 +1678,17 @@ mod tests {
                 .after_lead_in("Here's our guest, Dr. Wang. Thank them!", Some(&next))
                 .is_none()
         );
+        next.apply_repair("Many thanks!".into());
+        assert_eq!(
+            previous
+                .after_lead_in("Here's our guest, Dr. Wang. Thank you!", Some(&next))
+                .as_deref(),
+            Some("Dr. Wang.")
+        );
+        let fallback = previous
+            .after_lead_in("Here's our guest, Dr. Wang. Thank them!", Some(&next))
+            .or_else(|| previous.after_lead_in("Here's our guest, Dr. Wang.", None));
+        assert_eq!(fallback.as_deref(), Some("Dr. Wang."));
         next.start += 1;
         assert!(!current.reference_context(&next));
         assert_eq!(
@@ -1713,6 +1756,16 @@ mod tests {
             Some(("We use GitHub,".into(), "who sent the notes.".into()))
         );
         let mut named = row(2, 1500, "jira holds the notes.");
+        assert_eq!(
+            row(1, 0, "We use SQL")
+                .joined_wording(
+                    &row(2, 1500, "SQL holds the notes."),
+                    "We use sql holds the notes."
+                )
+                .unwrap()
+                .1,
+            "SQL holds the notes."
+        );
         for (first, second) in [("We think it", "IT works."), ("We think IT", "it works.")] {
             assert_eq!(
                 row(1, 0, first)
@@ -1752,6 +1805,18 @@ mod tests {
             "Jira holds the notes."
         );
         let mut mixed = row(2, 1500, "github holds the notes.");
+        let mut repeated = row(1, 0, "We use github, not GitHub");
+        repeated.apply_repair("We use github".into());
+        assert_eq!(
+            repeated
+                .joined_wording(
+                    &row(2, 1500, "GitHub holds the notes."),
+                    "We use github holds the notes."
+                )
+                .unwrap()
+                .1,
+            "GitHub holds the notes."
+        );
         let mut trimmed = row(1, 0, "We use github um");
         trimmed.apply_repair("We use github".into());
         assert_eq!(
