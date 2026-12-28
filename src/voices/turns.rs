@@ -5,6 +5,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
+use tokio::{
+    process::{Child, ChildStdin, ChildStdout},
+    sync::oneshot,
+};
 
 #[derive(Default)]
 struct Audio(VecDeque<(u64, Vec<i16>)>);
@@ -42,6 +46,62 @@ impl Audio {
     }
 }
 
+struct Process {
+    child: Child,
+    input: ChildStdin,
+    output: tokio::io::Lines<BufReader<ChildStdout>>,
+}
+
+// The app owns one unused process. Dropping this handle also cancels a load
+// in progress. Once claimed, the recording owns it until Stop.
+pub struct Preload {
+    request: oneshot::Sender<()>,
+    task: JoinSet<Option<Process>>,
+    #[cfg(test)]
+    pub ready: oneshot::Receiver<()>,
+}
+
+impl Preload {
+    pub fn schedule(rt: &tokio::runtime::Handle, languages: Vec<String>) -> Self {
+        let (request, mut claimed) = oneshot::channel();
+        let mut task = JoinSet::new();
+        #[cfg(test)]
+        let (notify, ready) = oneshot::channel();
+        task.spawn_on(
+            async move {
+                // Starting a recording immediately skips the idle delay.
+                let early = tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+                    result = &mut claimed => { result.ok()?; true }
+                };
+                let root = nemotron::runtime()?;
+                let process = launch(&root, &languages).await.ok()?;
+                #[cfg(test)]
+                let _ = notify.send(());
+                if !early {
+                    timeout(Duration::from_secs(600), claimed)
+                        .await
+                        .ok()?
+                        .ok()?;
+                }
+                Some(process)
+            },
+            rt,
+        );
+        Self {
+            request,
+            task,
+            #[cfg(test)]
+            ready,
+        }
+    }
+
+    async fn claim(mut self) -> Option<Process> {
+        self.request.send(()).ok()?;
+        self.task.join_next().await?.ok()?
+    }
+}
+
 pub(super) struct Aligner {
     audio: Arc<Mutex<Audio>>,
     task: JoinSet<()>,
@@ -51,11 +111,16 @@ impl Aligner {
     pub fn start(root: PathBuf, feed: &Feed, dir: &Path) -> Self {
         let mut task = JoinSet::new();
         let audio = Arc::new(Mutex::new(Audio::default()));
+        let preload = feed.lock().unwrap().preload.take();
         let (buffer, feed, dir) = (audio.clone(), feed.clone(), dir.to_owned());
         task.spawn(async move {
+            let mut warm = match preload {
+                Some(p) => p.claim().await,
+                None => None,
+            };
             let mut tried = BTreeMap::new();
             for attempt in 0..3 {
-                if run_aligner(&root, &feed, &dir, &buffer, &mut tried)
+                if run_aligner(&root, &feed, &dir, &buffer, &mut tried, warm.take())
                     .await
                     .is_ok()
                 {
@@ -162,13 +227,7 @@ fn next_job(
     None
 }
 
-async fn run_aligner(
-    root: &Path,
-    feed: &Feed,
-    dir: &Path,
-    audio: &Mutex<Audio>,
-    tried: &mut BTreeMap<u64, (u64, u64, String)>,
-) -> io::Result<()> {
+async fn launch(root: &Path, languages: &[String]) -> io::Result<Process> {
     let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
     cmd.current_dir(root)
         .args([
@@ -188,7 +247,7 @@ async fn run_aligner(
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let languages = serde_json::to_string(&feed.lock().unwrap().languages)?;
+    let languages = serde_json::to_string(languages)?;
     input.write_all(format!("{languages}\n").as_bytes()).await?;
     if timeout(Duration::from_secs(90), output.next_line())
         .await??
@@ -197,6 +256,32 @@ async fn run_aligner(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(Process {
+        child,
+        input,
+        output,
+    })
+}
+
+async fn run_aligner(
+    root: &Path,
+    feed: &Feed,
+    dir: &Path,
+    audio: &Mutex<Audio>,
+    tried: &mut BTreeMap<u64, (u64, u64, String)>,
+    warm: Option<Process>,
+) -> io::Result<()> {
+    let Process {
+        mut child,
+        mut input,
+        mut output,
+    } = match warm {
+        Some(process) => process,
+        None => {
+            let languages = feed.lock().unwrap().languages.clone();
+            launch(root, &languages).await?
+        }
+    };
     feed.lock().unwrap().voices.deferred = false;
     loop {
         if child.try_wait()?.is_some() {

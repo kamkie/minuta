@@ -2087,6 +2087,35 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn preload_only_for_timed_computer_speech(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.accounts = serde_json::json!({"nemotron":true,"voices":true});
+            v.prefs.voices = true;
+            v.prefs.audio[1].enabled = true;
+            v.set("speech", "gemini-transcribe-live-1", w, cx);
+            v.set("languages", "pl, en", w, cx);
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.set("speech", "whisper", w, cx);
+            v.prefs.audio[1].enabled = false;
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.prefs.audio[1].enabled = true;
+            v.prefs.voices = false;
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            v.prefs.voices = true;
+            let start = std::time::Instant::now();
+            v.preload_speakers(cx);
+            println!("UI scheduled worker in {:?}", start.elapsed());
+            assert!(v.backend.preload.lock().unwrap().take().is_some());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn live_voice_menu_separates_voice_assignment_from_whole_turn(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

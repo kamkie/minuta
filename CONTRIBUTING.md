@@ -94,6 +94,8 @@ For the local Nemotron and WhisperX checks, run `./speakers.ps1` then set `MINUT
 
 To check the other recording, change `MINUTA_LIVE_MEETING` and run `cargo test --locked --release --bin minuta nemotron_before_stop -- --ignored --nocapture`. This replays computer audio at wall-clock speed using saved raw transcription events. It supplies test names through a delayed Teams entry and manual voice assignments, then verifies the saved splits and final-note input on a disposable copy.
 
+Set `MINUTA_PRELOAD=1` for the same replay with the startup worker ready before the first packet. Compare scheduling time, background load time and the first split delay with a cold run.
+
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |

@@ -20,6 +20,17 @@ async fn nemotron_before_stop() {
     let dir = tempfile::tempdir().unwrap();
     let feed = Feed::default();
     feed.lock().unwrap().languages = config().languages;
+    if std::env::var_os("MINUTA_PRELOAD").is_some() {
+        let start = Instant::now();
+        let mut preload = crate::voices::Preload::schedule(
+            &tokio::runtime::Handle::current(),
+            config().languages,
+        );
+        println!("Scheduled preload in {:?}", start.elapsed());
+        (&mut preload.ready).await.unwrap();
+        println!("Aligner ready in {:?} before recording", start.elapsed());
+        feed.lock().unwrap().preload = Some(preload);
+    }
     let worker = crate::voices::Worker::start(&feed, dir.path(), true);
     let clock = Instant::now();
     let mut seen = BTreeSet::new();

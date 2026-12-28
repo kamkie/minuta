@@ -55,6 +55,7 @@ fn runtime_dir(name: &str) -> Option<PathBuf> {
 }
 
 struct App {
+    preload: Mutex<Option<voices::Preload>>,
     root: PathBuf,
     launched: Instant,
     echo: audio::EchoControl,
@@ -630,6 +631,10 @@ async fn start(
                 path.file_name().unwrap().to_string_lossy().into_owned(),
             )
         };
+        let preload = app.preload.lock().unwrap().take();
+        if settings.voices && system && !settings.model.starts_with("gemini") {
+            feed.lock().unwrap().preload = preload;
+        }
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         feed.lock().unwrap().connected = [mic, system];

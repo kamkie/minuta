@@ -318,6 +318,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     crate::catalog::load(&root);
     crate::diagnostics::timing(&root, "startup_setup", launched, None);
     Ok(Arc::new(Backend {
+        preload: Default::default(),
         root,
         launched,
         echo: crate::audio::echo_control(true),
@@ -675,6 +676,23 @@ impl Desktop {
         .detach();
     }
 
+    fn preload_speakers(&self, cx: &App) {
+        if self.recording
+            || self.busy.is_some()
+            || !self.prefs.audio[1].enabled
+            || !self.prefs.voices
+            || self.accounts["nemotron"] != true
+            || self.get("speech", cx).trim().starts_with("gemini")
+        {
+            return;
+        }
+        let languages = actions::entries(&self.get("languages", cx).to_lowercase());
+        if languages.is_empty() || languages.iter().any(|s| matches!(s.as_str(), "en" | "pl")) {
+            *self.backend.preload.lock().unwrap() =
+                Some(crate::voices::Preload::schedule(&self.runtime, languages));
+        }
+    }
+
     fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.task(
             w,
@@ -712,6 +730,10 @@ impl Desktop {
                             v.message = error;
                         }
                         v.cached_models(cx);
+                        let view = cx.entity().downgrade();
+                        w.on_next_frame(move |_, cx| {
+                            let _ = view.update(cx, |v, cx| v.preload_speakers(cx));
+                        });
                     }
                     if !cfg!(test) && v.ui.catalog_checked.is_none() {
                         v.sync_models(w, cx);

@@ -52,7 +52,9 @@ Turn on **Local speakers · Nemotron 3 + WhisperX** in **Models and account**. S
 
 During recording, the **Live transcript** header shows the latest clear voice on the computer channel, even before the first words arrive. Nemotron uses 1.04 seconds of input buffering plus processing time. The number disappears during silence or overlap. Drafts use the voice from their own audio interval. A live label such as **Speakers 1 + 2 (?)** means both voices were heard in that turn. Short or uncertain turns may show **Others**.
 
-When a mixed turn ends, Minuta shows the text right away. For English and Polish turns with measured timestamps, WhisperX then aligns the words to the audio in the background. The same turn updates in place with a line for each speaker. The first split may take longer while the local model loads. Unresolved overlaps stay **Others**.
+When a mixed turn ends, Minuta shows the text right away. For English and Polish turns with measured timestamps, WhisperX then aligns the words to the audio in the background. The same turn updates in place with a line for each speaker. Unresolved overlaps stay **Others**.
+
+With computer audio and speaker detection enabled, Minuta starts loading the first supported alignment model in the background a second after startup. This only loads local model files. It does not record audio. The model stays available for the first recording for up to ten idle minutes. Starting sooner reuses the load in progress. Later recordings load the model on demand.
 
 During recording, select a speaker label or **Edit whole turn** and enter a name. Choose **Name Speaker 2**, for example, to apply it to earlier and later speech from that voice in this segment, including individual lines of split turns. To remove your assignment, select **Others** and then choose the same voice. **Save whole turn** assigns the entire selected turn to one person. Confirmed Teams matches can also name earlier speech. Ambiguous matches leave the voice numbered. Manual assignments take priority.
 

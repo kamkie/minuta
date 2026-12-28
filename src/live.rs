@@ -461,6 +461,7 @@ mod attribution;
 
 #[derive(Default)]
 pub struct Captions {
+    pub preload: Option<crate::voices::Preload>,
     identities: attribution::Identities,
     private: bool,
     pub mute: MuteHistory,
