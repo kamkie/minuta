@@ -284,20 +284,25 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             format!("{:.3} USD/h", value * 3600000. / ms as f64)
         }
     };
-    rows.push((
-        t(if partial {
-            "Partial total"
-        } else if plan_calls > 0 {
-            "API charges ≈"
-        } else {
-            "Total ≈"
-        }),
-        if partial && total == 0. {
+    let estimate = |value, incomplete: bool| {
+        if incomplete && value == 0. {
             t("unpriced").into()
         } else {
-            amount(total)
-        },
-    ));
+            amount(value)
+        }
+    };
+    if view != CostView::Bar || plan_calls == 0 {
+        rows.push((
+            t(if partial {
+                "Partial total"
+            } else if plan_calls > 0 {
+                "API charges ≈"
+            } else {
+                "Total ≈"
+            }),
+            estimate(total, partial),
+        ));
+    }
     if plan_calls > 0 {
         let incomplete = partial || plan.missing > 0;
         rows.push((
@@ -306,22 +311,30 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             } else {
                 "API equivalent ≈"
             }),
-            if incomplete && total + plan.usd == 0. {
-                t("unpriced").into()
+            estimate(total + plan.usd, incomplete),
+        ));
+        if view == CostView::Bar {
+            rows.push((
+                t(if plan.missing > 0 {
+                    "incl. ChatGPT (partial)"
+                } else {
+                    "incl. ChatGPT"
+                }),
+                estimate(plan.usd, plan.missing > 0),
+            ));
+        }
+    }
+    if view != CostView::Bar || costs.live.plan_calls == 0 {
+        rows.push((
+            t(if partial_live {
+                "Partial live rate"
             } else {
-                amount(total + plan.usd)
-            },
+                "Live rate"
+            }),
+            rate(live, partial_live),
         ));
     }
-    rows.push((
-        t(if partial_live {
-            "Partial live rate"
-        } else {
-            "Live rate"
-        }),
-        rate(live, partial_live),
-    ));
-    if view != CostView::Bar && costs.live.plan_calls > 0 {
+    if costs.live.plan_calls > 0 {
         let incomplete = partial_live || costs.live.plan.missing > 0;
         rows.push((
             t(if incomplete {
@@ -332,7 +345,7 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
             rate(live + costs.live.plan.usd, incomplete),
         ));
     }
-    if view != CostView::Panel
+    if view == CostView::History
         && let Some(tasks) = cost["tasks"].as_array()
     {
         for (mode, label) in [
@@ -341,9 +354,6 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
         ] {
             if let Some(rate) = super::billing::cache_rate(tasks, mode) {
                 rows.push((label, rate));
-                if view == CostView::Bar {
-                    break;
-                }
             }
         }
     }
@@ -351,7 +361,7 @@ pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static 
 }
 
 impl Desktop {
-    fn bill(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn bill(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         if !self.meter["costs"].is_object() {
             return div();
@@ -364,48 +374,41 @@ impl Desktop {
                 true,
                 cx,
             )
-            .justify_between()
-            .w_full()
+            .max_w(relative(1.))
             .h_auto()
-            .min_h(px(36.))
-            .py_1p5()
+            .min_h(px(30.))
+            .py_1()
             .bg(c.popover)
             .border_1()
             .border_color(c.border)
             .text_xs();
         let metrics = cost_rows(&self.meter["costs"], self.ms(), CostView::Bar);
-        let cols = if width < 670. { 2 } else { 4 };
-        let mut items = column().flex_1().min_w_0().gap_2();
-        for (line, chunk) in metrics.chunks(cols).enumerate() {
-            let mut cells = row().w_full();
-            for (i, (name, value)) in chunk.iter().enumerate() {
-                cells = cells.child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .px_2()
-                        .when(i > 0, |cell| cell.border_l_1().border_color(c.border))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(c.muted_foreground)
-                                .child(*name),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(value.clone()),
-                        )
-                        .id(("bill-metric", line * cols + i))
-                        .test_support(),
-                );
-            }
-            items = items.child(cells);
+        let mut items = row().min_w_0().flex_wrap().gap_1();
+        for (i, (name, value)) in metrics.into_iter().enumerate() {
+            items = items.child(
+                row()
+                    .gap_1p5()
+                    .px_2()
+                    .when(i > 0, |cell| cell.border_l_1().border_color(c.border))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(c.muted_foreground)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value),
+                    )
+                    .id(("bill-metric", i))
+                    .test_support(),
+            );
         }
-        div()
-            .my_1p5()
+        row()
+            .my_1()
             .flex_shrink_0()
             .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)))
     }
@@ -1319,7 +1322,7 @@ impl Desktop {
                         d.child(self.small(tr("No signal", "Brak sygnału")))
                     });
             }
-            head = head.child(meters).child(self.bill(width, cx));
+            head = head.child(meters).child(self.bill(cx));
         } else {
             head = head.mb_1();
         }
@@ -1528,7 +1531,7 @@ impl Desktop {
                             .child(t("Resume")),
                     ),
             )
-            .child(self.bill(width, cx));
+            .child(self.bill(cx));
         use gpui_kit::component::tab::{Tab as PageTab, TabBar};
         let pages = [
             (Tab::Brief, tr("Note", "Notatka")),

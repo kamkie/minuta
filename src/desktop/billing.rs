@@ -376,7 +376,7 @@ impl Desktop {
 mod tests {
     #[test]
     fn plan_equivalent_uses_request_prices_and_separates_live_from_final() {
-        use super::super::meeting::values;
+        use super::super::meeting::{CostView, cost_rows, values};
         use crate::{costs::Report, pricing::Charge};
         use serde_json::json;
         let charge = |usd| Charge {
@@ -408,6 +408,14 @@ mod tests {
         assert!(rows.contains(&("API equivalent ≈", "0.1000 USD".into())));
         assert!(rows.contains(&("Live rate", "0.060 USD/h".into())));
         assert!(rows.contains(&("Equivalent live rate", "0.100 USD/h".into())));
+        assert_eq!(
+            cost_rows(&meeting["costs"], 1_800_000, CostView::Bar),
+            [
+                ("API equivalent ≈", "0.1000 USD".into()),
+                ("incl. ChatGPT", "0.0700 USD".into()),
+                ("Equivalent live rate", "0.100 USD/h".into()),
+            ]
+        );
         let (period, ms, _) = super::aggregate(&[&meeting, &meeting]);
         let period = values(&period, ms);
         assert!(period.contains(&("API equivalent ≈", "0.2000 USD".into())));
@@ -418,6 +426,41 @@ mod tests {
         let rows = values(&json!(saved), 0);
         assert!(rows.contains(&("Partial API equivalent", "0.1000 USD".into())));
         assert!(rows.contains(&("Partial equivalent rate", "—".into())));
+        assert_eq!(
+            cost_rows(&json!(saved), 0, CostView::Bar),
+            [
+                ("Partial API equivalent", "0.1000 USD".into()),
+                ("incl. ChatGPT (partial)", "0.0700 USD".into()),
+                ("Partial equivalent rate", "—".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn compact_costs_keep_cache_and_paid_rates_in_details() {
+        use super::super::meeting::{CostView, cost_rows};
+        let mut cost = serde_json::json!({"audio_usd":0.05,"tasks":[
+            {"mode":"memory","calls":1,"input":1000,"cached":960}
+        ]});
+        assert_eq!(
+            cost_rows(&cost, 60_000, CostView::Bar),
+            [
+                ("Total ≈", "0.0500 USD".into()),
+                ("Live rate", "3.000 USD/h".into())
+            ]
+        );
+        cost["tasks"][0]["plan_calls"] = serde_json::json!(1);
+        let bar = cost_rows(&cost, 60_000, CostView::Bar);
+        assert_eq!(bar[1], ("incl. ChatGPT (partial)", "unpriced".into()));
+        assert_eq!(bar[2], ("Partial equivalent rate", "3.000 USD/h".into()));
+        assert!(
+            cost_rows(&cost, 60_000, CostView::Panel)
+                .contains(&("Live rate", "3.000 USD/h".into()))
+        );
+        assert!(
+            cost_rows(&cost, 60_000, CostView::History)
+                .contains(&("Live analysis cache", "96.0%".into()))
+        );
     }
 
     #[test]
@@ -472,7 +515,9 @@ mod tests {
             super::super::meeting::CostView::Bar,
         );
         println!("Bar {bar:?}");
-        assert!(bar.len() <= 4 && bar.iter().all(|(_, value)| !value.contains('×')));
+        assert_eq!(bar.len(), 3);
+        assert_eq!(bar[1].0, "incl. ChatGPT");
+        assert!(rows.contains(&bar[0]) && rows.contains(&bar[2]));
         assert!(
             rows.iter()
                 .any(|(key, value)| *key == "Live LLM" && value.contains("API equiv. ≈"))

@@ -498,6 +498,8 @@ pub(super) fn t(key: &str) -> &str {
         "API equiv." => "Odpowiednik API",
         "Partial API equiv." => "Część wg API",
         "API equivalent ≈" => "Łącznie wg stawek API ≈",
+        "incl. ChatGPT" => "w tym ChatGPT",
+        "incl. ChatGPT (partial)" => "w tym ChatGPT (częściowo)",
         "Partial API equivalent" => "Suma częściowa wg stawek API",
         "Equivalent live rate" => "Na żywo wg stawek API",
         "Partial equivalent rate" => "Na żywo wg stawek API (częściowo)",

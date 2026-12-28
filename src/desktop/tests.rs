@@ -2531,7 +2531,7 @@ fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
-    for width in [560., 760., 1600.] {
+    for width in [560., 760., 1600., 3673.] {
         cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
@@ -2539,6 +2539,7 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
                 v.sidebar = false;
                 v.prefs.metrics = true;
                 v.begin_session();
+                v.meter["ms"] = serde_json::json!(60_000);
                 v.meter["costs"] = serde_json::json!({"audio_usd":0.05,"tasks":[
                     {"mode":"memory","calls":48,"plan_calls":48,"input":1000,"cached":960,
                     "plan_equivalent":{"usd":0.10,"missing":0}},
@@ -2548,17 +2549,31 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
             });
             w.render_frame(cx);
             let bar = w.find("Bill").bounds();
-            assert!(w.find_all(("bill-metric",4usize)).is_empty());
-            for index in 0..4usize {
+            assert!(w.find_all(("bill-metric",3usize)).is_empty());
+            assert!(bar.size.width <= px(width));
+            if width >= 1600. {
+                assert!(bar.size.width < px(1000.), "{bar:?}");
+                assert!(bar.size.height <= px(40.), "{bar:?}");
+            }
+            for index in 0..3usize {
                 let metric = w.find(("bill-metric", index)).bounds();
-                if width >= 760. {
-                    assert_eq!(metric.top(), w.find(("bill-metric",0usize)).bounds().top());
+                if width >= 1600. && index > 0 {
+                    let previous = w.find(("bill-metric", index - 1)).bounds();
+                    assert_eq!(metric.top(), previous.top());
+                    assert!(metric.left() >= previous.right());
+                    assert!(metric.left() - previous.right() < px(20.));
                 }
+                assert!(metric.size.width > px(0.));
                 assert!(metric.left() >= bar.left() && metric.right() <= bar.right());
                 assert!(metric.top() >= bar.top() && metric.bottom() <= bar.bottom());
             }
         });
     }
+    f.run(cx, |entity, w, cx| {
+        w.click("Bill", cx);
+        assert!(entity.read(cx).ui.bill);
+        assert!(entity.read(cx).ui.visible(Page::Costs));
+    });
 }
 
 #[gpui_kit::test]
