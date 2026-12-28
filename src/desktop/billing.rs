@@ -74,6 +74,7 @@ fn task_label(mode: &str) -> &str {
         "memory" => "Live analysis · Topics and Hints",
         "hint" => "Hints",
         "summary" => "Live notes",
+        "proofread" => "Transcript proofreading",
         "final" | "digest" => "Final note",
         "ask" => "Live questions",
         "followup" => "Post-meeting questions",

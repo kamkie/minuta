@@ -124,6 +124,63 @@ fn corrected_guidance(
     );
 }
 
+// The intervening transcript is context, not another batch of new speech.
+fn repair_batch(
+    queue: &mut std::collections::VecDeque<u64>,
+    rows: &[TranscriptTurn],
+    lines: &[String],
+) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut bytes = 0;
+    queue.retain(|id| rows.iter().any(|r| r.turn_id == *id));
+    for (row, line) in rows.iter().zip(lines) {
+        if !ids.is_empty() {
+            bytes += line.len();
+        }
+        if queue.front() != Some(&row.turn_id) {
+            continue;
+        }
+        if ids.len() >= 16 || bytes > 16_000 {
+            break;
+        }
+        queue.pop_front();
+        if row.manual_edit.is_none() && !live::muted_line(line) && row.automatically_repaired() {
+            if ids.is_empty() {
+                bytes = line.len();
+            }
+            ids.push(row.turn_id);
+        }
+    }
+    ids
+}
+
+fn repair_guidance(
+    guidance: &mut Value,
+    ids: &[u64],
+    first: usize,
+    text: &str,
+    rows: &[TranscriptTurn],
+    topics: &[store::Topic],
+) {
+    if ids.len() < 2 {
+        corrected_guidance(guidance, first, text, rows, topics);
+        return;
+    }
+    let mut entries = Vec::new();
+    for (i, row) in rows.iter().enumerate().skip(first) {
+        if ids.contains(&row.turn_id) {
+            let mut item = json!({});
+            corrected_guidance(&mut item, i, text, rows, topics);
+            item.as_object_mut().unwrap().remove("review");
+            entries.push(item);
+        }
+    }
+    guidance["repairs"] = json!(entries);
+    guidance["review"] = json!(
+        "Recheck the listed repairs as one batch. The turns between them supply context. Compare each affected entry and answer with its corrected_text. For changed facts use the existing topic id, replaces_id, corrected_turn as turn_id and an exact quote from corrected_text. Replace unsupported claims with the supported observation and update cumulative summaries. Return spelling corrections for any spelling_review."
+    );
+}
+
 // Include the complete turn straddling the normal HTTP byte boundary.
 fn history_start(text: &str, budget: usize) -> usize {
     let start = text.len().saturating_sub(budget);
@@ -222,11 +279,43 @@ pub(super) fn merge_memory(
     new: std::ops::Range<usize>,
     context: MemoryContext<'_>,
 ) -> Result<BoardUpdate> {
+    let targets = context
+        .live
+        .filter(|v| v.session.recheck_request.is_some())
+        .map(|v| v.session.recheck_batch.as_slice())
+        .unwrap_or_default();
+    merge_targeted(topics, transcript, rows, raw, new, context, targets)
+}
+
+fn merge_targeted(
+    topics: &mut store::MeetingTopics,
+    transcript: &str,
+    rows: &[TranscriptTurn],
+    raw: &str,
+    new: std::ops::Range<usize>,
+    context: MemoryContext<'_>,
+    targets: &[u64],
+) -> Result<BoardUpdate> {
     let bad = tr(
         "Invalid conversation analysis.",
         "Nieprawidłowa analiza rozmowy.",
     );
-    let data = analysis_body(raw).ok_or(bad)?;
+    let mut data = analysis_body(raw).ok_or(bad)?;
+    if !targets.is_empty() {
+        let mut restrict_to_batch = |field: &str| {
+            if let Some(items) = data.get_mut(field).and_then(Value::as_array_mut) {
+                items.retain(|v| {
+                    v["turn_id"]
+                        .as_u64()
+                        .is_some_and(|id| targets.contains(&id))
+                });
+            }
+        };
+        restrict_to_batch("changes");
+        restrict_to_batch("spoken_notes");
+        restrict_to_batch("corrections");
+        restrict_to_batch("discoveries");
+    }
     let addressed = addressed_hints(&data, context.active, rows, new.clone());
     // Resolve the original cue on the staged board before merging its successor.
     if let Some(live) = context.live {
@@ -246,13 +335,17 @@ pub(super) fn merge_memory(
     let mut audio_checks =
         crate::quality::audio_checks(&data, turns.get(recent.clone()).unwrap_or_default());
     let mut corrections = conversation::corrections(&data, &rows[recent]);
-    if new.len() == 1
-        && let Some(row) = rows.get(new.start)
-        && row.short_reference()
-        && turns.get(new.start).is_some_and(|t| t["muted"] != true)
-        && let Some(update) = conversation::reference_spelling(&data, row)
-    {
-        corrections.push(update);
+    if new.len() == 1 || !targets.is_empty() {
+        for i in new {
+            if let Some(row) = rows.get(i)
+                && row.short_reference()
+                && (targets.is_empty() || targets.contains(&row.turn_id))
+                && turns.get(i).is_some_and(|t| t["muted"] != true)
+                && let Some(update) = conversation::reference_spelling(&data, row)
+            {
+                corrections.push(update);
+            }
+        }
     }
     crate::quality::check_shortened_references(&mut audio_checks, &corrections);
     let (hints, hint_skip) = match data["hints"].as_array() {
@@ -830,7 +923,6 @@ impl Desktop {
                 && let Some(id) = self.next_repaired_turn()
             {
                 self.session.recheck = Some(id);
-                self.session.recheck_retried = false;
                 mode = Some("memory");
             } else if std::mem::take(&mut self.end_after)
                 && self.has_meeting_speech()
@@ -876,6 +968,14 @@ impl Desktop {
             }
         } else if self.recording && !self.paused && self.prefs.analysis {
             let ms = self.ms();
+            if self.prefs.auto_repair
+                && !self.session.stopping
+                && !self.session.audio_checks.is_empty()
+                && ms >= self.session.verification_due
+            {
+                self.session.verification_due = ms + 1000;
+                self.verify_while_recording(ms);
+            }
             let preview = self.meter["preview"].as_str().unwrap_or_default();
             if !preview.is_empty()
                 && !self.prefs.account.is_empty()
@@ -933,23 +1033,65 @@ impl Desktop {
         }
     }
 
+    fn verify_while_recording(&mut self, now: u64) {
+        let Some(id) = self.id.clone() else { return };
+        let (file, offset, settings) = {
+            let slot = self.backend.recording.lock().unwrap();
+            let Some(session) = slot.as_ref().filter(|s| s.meeting.id == id) else {
+                return;
+            };
+            let settings = session.settings.borrow().clone();
+            (
+                session.audio_file.clone(),
+                session.meeting.duration,
+                settings,
+            )
+        };
+        if !settings.model.starts_with("gpt-") || !live::speech_model(&settings.model) {
+            return;
+        }
+        let Some(row) = self.session.verification.candidate(
+            &self.session.audio_checks,
+            &self.turns,
+            &self.lines,
+            now,
+            offset,
+        ) else {
+            return;
+        };
+        let app = self.backend.clone();
+        let dir = app.root.join(&id);
+        self.session.verification.start(
+            &self.runtime,
+            row,
+            dir.join(file),
+            offset,
+            settings,
+            move |ms| {
+                crate::update_bill(&app, &dir, &id, |report| {
+                    report.repair(ms);
+                    Ok(())
+                })
+            },
+        );
+    }
+
     // The quality pass can skip a clip or reject an unusable result. Revisit
     // only accepted changes, in transcript order, without rewinding the cursor.
     fn next_repaired_turn(&mut self) -> Option<u64> {
-        while let Some(id) = self.session.repair_rechecks.pop_front() {
-            if self.turns.iter().zip(self.lines.iter()).any(|(row, line)| {
-                row.turn_id == id
-                    && row.manual_edit.is_none()
-                    && !live::muted_line(line)
-                    && row
-                        .correction
-                        .as_ref()
-                        .is_some_and(|c| c.source == "repair")
-            }) {
-                return Some(id);
+        while let Some(ids) = self.session.recheck_fallback.pop_front() {
+            let mut queue = ids.into();
+            let batch = repair_batch(&mut queue, &self.turns, &self.lines);
+            if let Some(&first) = batch.first() {
+                self.session.recheck_batch = batch;
+                self.session.recheck_retried = true;
+                return Some(first);
             }
         }
-        None
+        self.session.recheck_retried = false;
+        self.session.recheck_batch =
+            repair_batch(&mut self.session.repair_rechecks, &self.turns, &self.lines);
+        self.session.recheck_batch.first().copied()
     }
 
     fn automatic_request(
@@ -1057,7 +1199,14 @@ impl Desktop {
             .filter(|_| mode == "memory")
             .and_then(|id| self.turns.iter().position(|row| row.turn_id == id));
         let (batch, first, cursor, more) = if let Some(i) = replay {
-            let end = i + 1;
+            let end = self
+                .session
+                .recheck_batch
+                .last()
+                .and_then(|last| self.turns.iter().rposition(|r| r.turn_id == *last))
+                .unwrap_or(i)
+                .max(i)
+                + 1;
             let cursor = snapshot
                 .lines()
                 .zip(self.turns.iter())
@@ -1132,8 +1281,9 @@ impl Desktop {
                 self.session.retry_analysis_at = None;
             }
             if let Some(i) = replay {
-                corrected_guidance(
+                repair_guidance(
                     &mut guidance,
+                    &self.session.recheck_batch,
                     i,
                     &self.transcript,
                     &self.turns,
@@ -1144,7 +1294,11 @@ impl Desktop {
                     .into_iter()
                     .flatten()
                     .filter(|note| {
-                        note["needs_review"] == true && note["turn_id"] == self.turns[i].turn_id
+                        note["needs_review"] == true
+                            && (note["turn_id"] == self.turns[i].turn_id
+                                || note["turn_id"]
+                                    .as_u64()
+                                    .is_some_and(|id| self.session.recheck_batch.contains(&id)))
                     })
                     .collect::<Vec<_>>();
                 if !notes.is_empty() {
@@ -2125,7 +2279,8 @@ impl Desktop {
             }
         }
     }
-    // Retry a corrected turn once, including in an archived meeting without a live timer.
+    // At Stop the timer drains retries before starting the final note. A
+    // second transient batch failure isolates its members for one last try.
     fn finish_recheck(&mut self, sent: &Sent, retry: bool) -> bool {
         if self.session.recheck_request != Some(sent.tag.request_id) {
             return false;
@@ -2140,6 +2295,24 @@ impl Desktop {
             return false;
         }
         if retry
+            && self.session.finishing
+            && !self.session.recheck_batch.is_empty()
+            && !self.session.failed.contains(&"memory")
+        {
+            let ids = std::mem::take(&mut self.session.recheck_batch);
+            self.session.recheck = None;
+            if !self.session.recheck_retried {
+                self.session.recheck_fallback.push_back(ids);
+                return true;
+            }
+            if ids.len() > 1 {
+                self.session
+                    .recheck_fallback
+                    .extend(ids.into_iter().map(|id| vec![id]));
+                return true;
+            }
+        }
+        if retry
             && self.busy.is_none()
             && !self.session.failed.contains(&"memory")
             && !self.session.recheck_retried
@@ -2152,6 +2325,7 @@ impl Desktop {
             return true;
         }
         self.session.recheck = None;
+        self.session.recheck_batch.clear();
         self.session.recheck_retried = false;
         false
     }
@@ -2457,6 +2631,64 @@ mod hint_replay;
 #[cfg(test)]
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
+
+    #[test]
+    fn repair_batch_skips_missing_and_protected_turns_and_bounds_context() {
+        let mut rows = (1..=22)
+            .map(|id| {
+                let mut r = TranscriptTurn::new(id, "old");
+                r.display_text = "new".into();
+                r.correction = Some(store::Correction {
+                    heard: "old".into(),
+                    likely: "new".into(),
+                    reason: "proofread".into(),
+                    source: "proofread".into(),
+                    confidence: 0.99,
+                    vocabulary: false,
+                });
+                r
+            })
+            .collect::<Vec<_>>();
+        let mut lines = vec!["[00:00] Ada · new".to_owned(); rows.len()];
+        let mut queue = (0..=22).collect();
+        rows[0].manual_edit = Some("confirmed".into());
+        lines[1] = "[00:00] Ja (muted) · new".into();
+        lines[19] = "x".repeat(16_001);
+        assert_eq!(
+            super::repair_batch(&mut queue, &rows, &lines),
+            (3..=18).collect::<Vec<_>>()
+        );
+        assert_eq!(super::repair_batch(&mut queue, &rows, &lines), [19]);
+        assert_eq!(super::repair_batch(&mut queue, &rows, &lines), [20]);
+        assert_eq!(super::repair_batch(&mut queue, &rows, &lines), [21, 22]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn recheck_batch_ignores_model_edits_to_context() {
+        let text = "[00:00] Ada · One\n[00:01] Ada · Two\n[00:02] Ada · Three";
+        let rows = TranscriptTurn::legacy(text);
+        let data = json!({"corrections":[{"turn_id":rows[1].turn_id,"heard":"Two","likely":"Too","confidence":1.0,"reason":"spelling"}],
+            "changes":[{"title":"Unexpected","kind":"observation","turn_id":rows[1].turn_id,"quote":"Two","text":"Another fact."}]});
+        let mut topics = store::MeetingTopics::default();
+        let update = super::merge_targeted(
+            &mut topics,
+            text,
+            &rows,
+            &data.to_string(),
+            0..3,
+            super::MemoryContext {
+                live: None,
+                active: &[],
+                before: &[],
+                notes: Some(""),
+            },
+            &[rows[0].turn_id, rows[2].turn_id],
+        )
+        .unwrap();
+        assert!(update.corrections.is_empty());
+        assert!(topics.topics.is_empty());
+    }
 
     #[gpui_kit::test]
     fn coaching_follows_role_changes_and_keeps_an_accepted_goal(cx: &mut gpui_kit::TestAppContext) {
@@ -2851,6 +3083,20 @@ mod tests {
         Vec<TranscriptTurn>,
         crate::quality::AudioChecks,
     ) {
+        replay_live(dir, dir.parent().unwrap(), count, boundaries, |_, _| {}).await
+    }
+
+    async fn replay_live(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        count: usize,
+        boundaries: &[usize],
+        mut verify: impl FnMut(&crate::quality::AudioChecks, &[TranscriptTurn]),
+    ) -> (
+        store::MeetingTopics,
+        Vec<TranscriptTurn>,
+        crate::quality::AudioChecks,
+    ) {
         use crate::notes::{Account, Extra, ask};
         let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
         let mut rows = store::load_turns(dir, &text).unwrap();
@@ -2861,7 +3107,7 @@ mod tests {
             row.display_text = row.raw_text.clone();
         }
         let account = Account {
-            root: dir.parent().unwrap(),
+            root,
             profile: "personal",
         };
         std::fs::create_dir_all("_scratch").unwrap();
@@ -2921,6 +3167,7 @@ mod tests {
                 println!("{}: {} => {}", row.turn_id, row.raw_text, row.visible());
                 rows[i] = row;
             }
+            verify(&checks, &rows[..end]);
             start = end;
         }
         (state, rows, checks)
@@ -3000,35 +3247,54 @@ mod tests {
 
     async fn recheck_repairs(
         dir: &std::path::Path,
-        mut board: store::MeetingTopics,
+        board: store::MeetingTopics,
         prior: Vec<TranscriptTurn>,
         checks: crate::quality::AudioChecks,
     ) -> (store::MeetingTopics, String, Vec<TranscriptTurn>) {
-        let (mut text, mut rows) = replay_repairs(dir, &prior, &checks).await;
+        let (text, rows) = replay_repairs(dir, &prior, &checks).await;
+        replay_batches(dir.parent().unwrap(), board, &prior, text, rows).await
+    }
+
+    async fn replay_batches(
+        root: &std::path::Path,
+        mut board: store::MeetingTopics,
+        prior: &[TranscriptTurn],
+        mut text: String,
+        mut rows: Vec<TranscriptTurn>,
+    ) -> (store::MeetingTopics, String, Vec<TranscriptTurn>) {
         let account = crate::notes::Account {
-            root: dir.parent().unwrap(),
+            root,
             profile: "personal",
         };
-        let indices = rows
+        let mut queue = rows
             .iter()
-            .enumerate()
-            .filter(|(_, r)| {
+            .filter(|r| {
                 prior
                     .iter()
                     .any(|old| r.turn_id == old.turn_id && r.visible() != old.visible())
-                    && r.correction.as_ref().is_some_and(|c| c.source == "repair")
+                    && r.automatically_repaired()
             })
-            .map(|(i, _)| i)
-            .collect::<Vec<_>>();
-        for i in indices {
-            let row = &rows[i];
+            .map(|r| r.turn_id)
+            .collect::<std::collections::VecDeque<_>>();
+        let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        while !queue.is_empty() {
+            let ids = super::repair_batch(&mut queue, &rows, &lines);
+            if ids.is_empty() {
+                break;
+            }
+            let i = rows.iter().position(|r| r.turn_id == ids[0]).unwrap();
+            let end = rows
+                .iter()
+                .position(|r| r.turn_id == *ids.last().unwrap())
+                .unwrap()
+                + 1;
             let mut guidance = json!({"hint_mode":"off","live_hints":false});
-            super::corrected_guidance(&mut guidance, i, &text, &rows, &board.topics);
+            super::repair_guidance(&mut guidance, &ids, i, &text, &rows, &board.topics);
             let extra = crate::notes::Extra {
                 first_new: i,
                 topics: board.topics.clone(),
                 guidance,
-                turns: super::turns(&text, &rows[..=i], i.saturating_sub(12)),
+                turns: super::turns(&text, &rows[..end], i.saturating_sub(12)),
                 ..Default::default()
             };
             let raw = crate::notes::ask(
@@ -3046,19 +3312,20 @@ mod tests {
             .unwrap()
             .text
             .unwrap();
-            println!("recheck {} {raw}", row.turn_id);
-            let update = merge_memory(
+            println!("batch {ids:?} {raw}");
+            let update = super::merge_targeted(
                 &mut board,
                 &text,
                 &rows,
                 &raw,
-                i..i + 1,
+                i..end,
                 super::MemoryContext {
                     live: None,
                     active: &[],
                     before: &extra.topics,
                     notes: Some(""),
                 },
+                &ids,
             )
             .unwrap();
             for change in update.corrections {
@@ -3072,6 +3339,154 @@ mod tests {
             }
         }
         (board, text, rows)
+    }
+
+    #[tokio::test]
+    #[ignore = "Replays a Polish review with personal OpenAI analysis, paid clip checks and final notes"]
+    async fn polish_live_review() {
+        use crate::quality::{Archive, Background, ProofUsage};
+        use std::{
+            path::PathBuf,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+            },
+            time::Instant,
+        };
+        let dir = PathBuf::from(std::env::var_os("MINUTA_REVIEW_DIR").unwrap());
+        let root = PathBuf::from(std::env::var_os("MINUTA_PROFILE_ROOT").unwrap());
+        let boundaries = std::fs::read_to_string(dir.join("app.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|v| v["event"].clone())
+            .filter(|v| v["kind"] == "analysis_started")
+            .filter_map(|v| v["turns"].as_u64().map(|n| n as usize))
+            .take_while(|n| *n < 88)
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries.len(), 61);
+        let mut archive = Archive::replay_before_repairs(&dir);
+        let settings:crate::live::Settings=serde_json::from_value(json!({"model":"gpt-live-transcribe","account":"personal","languages":["pl","en"],"context":"","keywords":[],"delay":"low"})).unwrap();
+        let mut background = Background::default();
+        let sent = Arc::new(AtomicU64::default());
+        let (board, prior, mut checks) =
+            replay_live(&dir, &root, 88, &boundaries, |checks, rows| {
+                if rows.len() == 88 {
+                    return;
+                }
+                let now = rows.last().unwrap().span.unwrap().end;
+                let lines = rows
+                    .iter()
+                    .map(|r| format!("[00:00] Speaker 1 (?) · {}", r.visible()))
+                    .collect::<Vec<_>>();
+                while let Some(row) = background.candidate(checks, rows, &lines, now, 0) {
+                    let billed = sent.clone();
+                    background.start(
+                        &tokio::runtime::Handle::current(),
+                        row,
+                        dir.join("audio.flac"),
+                        0,
+                        settings.clone(),
+                        move |ms| {
+                            billed.fetch_add(ms, Ordering::Relaxed);
+                            Ok(())
+                        },
+                    );
+                }
+            })
+            .await;
+        archive.correct_words(&prior);
+        let before = archive.clone();
+        let start = Instant::now();
+        background.finish(&mut checks).await.unwrap();
+        let mut billed = sent.load(Ordering::Relaxed);
+        println!("background_ms {billed}");
+        archive
+            .repair(
+                &dir,
+                settings.clone(),
+                Some(&checks),
+                None,
+                |_, _| {},
+                |ms| {
+                    billed += ms;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        archive
+            .proofread(
+                (&before, &checks),
+                &dir,
+                &root,
+                &settings,
+                "gpt-6.1-terra",
+                |u| {
+                    if let ProofUsage::Audio(ms) = u {
+                        billed += ms
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let (text, rows) = archive.replay_document();
+        println!(
+            "repair_elapsed {:?} total_audio_ms {billed}",
+            start.elapsed()
+        );
+        let (board, text, rows) = replay_batches(&root, board, &prior, text, rows).await;
+        println!("full before note {:?}", start.elapsed());
+        for id in [2, 7, 14, 29, 38, 50, 51, 53, 57] {
+            println!("{} {}", id, rows[id - 1].visible());
+        }
+        let extra = crate::notes::Extra {
+            topics: board.topics.clone(),
+            ..Default::default()
+        };
+        let note = crate::notes::ask(
+            &crate::notes::Account {
+                root: &root,
+                profile: "personal",
+            },
+            "gpt-6.3-astra",
+            "final",
+            super::prompt("final_prompt"),
+            "",
+            &text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+        println!(
+            "full elapsed {:?} final bytes {}",
+            start.elapsed(),
+            note.len()
+        );
+        let line = |i: usize| rows[i - 1].visible().to_lowercase();
+        assert!(line(2).contains("bardzo luksusowy"));
+        assert!(line(14).contains("1911") && line(14).contains("na każdym modelu"));
+        assert!(line(29).contains("została") && line(29).contains("brytyjskie przedsiębiorstwo"));
+        assert!(!line(38).ends_with('?'));
+        assert!(
+            line(50).trim_end_matches(['.', ',']).ends_with("jest") && line(51).contains("wielka")
+        );
+        assert!(line(57).contains("cullinan") && line(57).contains("na zwykłym"));
+        assert!(line(53).contains("621"));
+        assert!(note.contains("Cullinan") && note.contains("621"));
+        for t in board.topics {
+            for h in t.related.iter().filter(|h| h.turn_id == 2) {
+                println!("first fact {:?} {} [{}]", h.kind, h.text, h.quote);
+                assert_eq!(h.kind, store::Kind::Observation);
+                assert!(!h.quote.trim().is_empty() && line(2).contains(&h.quote.to_lowercase()));
+                assert!(!h.text.trim().is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -4411,6 +4826,17 @@ mod tests {
             assert!(v.message.contains("offline"));
             assert!(v.session.recheck.is_none() && !v.session.recheck_retried);
             assert!(!v.session.queued.contains_key("memory"));
+            v.session.failed.clear();
+            v.session.finishing=true;
+            for retried in [false,true] {
+                v.session.recheck=Some(1);
+                v.session.recheck_batch=vec![1,2];
+                v.session.recheck_request=Some(11);
+                v.session.recheck_retried=retried;
+                assert!(v.finish_recheck(&make_sent(v,11),true));
+                let expected=if retried {vec![vec![1],vec![2]]} else {vec![vec![1,2]]};
+                assert_eq!(v.session.recheck_fallback.drain(..).collect::<Vec<_>>(),expected);
+            }
         }));
     }
     #[test]

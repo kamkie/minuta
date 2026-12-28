@@ -636,6 +636,11 @@ impl TranscriptTurn {
     pub fn supports(&self, quote: &str) -> bool {
         self.raw_text.contains(quote) || self.evidence_text().contains(quote)
     }
+    pub fn automatically_repaired(&self) -> bool {
+        self.correction
+            .as_ref()
+            .is_some_and(|c| matches!(c.source.as_str(), "repair" | "proofread"))
+    }
     pub fn short_reference(&self) -> bool {
         self.manual_edit.is_none()
             && self
@@ -652,7 +657,7 @@ impl TranscriptTurn {
         if self
             .correction
             .as_ref()
-            .is_some_and(|c| c.source == "reinterpret" || c.source == "repair")
+            .is_some_and(|c| matches!(c.source.as_str(), "reinterpret" | "repair" | "proofread"))
         {
             &self.display_text
         } else {

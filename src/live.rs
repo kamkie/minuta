@@ -272,6 +272,10 @@ pub struct LaneError {
 pub type LaneResult<T> = std::result::Result<T, LaneError>;
 
 impl LaneError {
+    pub fn retryable(&self) -> bool {
+        self.retry
+    }
+
     pub fn transient(message: &str) -> Self {
         Self {
             message: message.into(),
@@ -1809,17 +1813,19 @@ pub async fn dictate(
 }
 
 pub async fn replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> Result<String> {
-    let mut ws = connect(settings, 1).await.map_err(|e| e.message)?;
+    try_replay(settings, pcm, sent).await.map_err(|e| e.message)
+}
+
+pub async fn try_replay(settings: &Settings, pcm: &[i16], sent: &mut u64) -> LaneResult<String> {
+    let mut ws = connect(settings, 1).await?;
     timeout(Duration::from_secs(30), replay_clip(&mut ws, pcm, sent))
         .await
         .map_err(|_| {
-            crate::i18n::tr(
+            LaneError::transient(crate::i18n::tr(
                 "Transcript repair timed out.",
                 "Upłynął czas oczekiwania na korektę.",
-            )
-            .to_owned()
+            ))
         })?
-        .map_err(|e| e.message)
 }
 
 async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult<String> {
@@ -1847,9 +1853,8 @@ async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult
             }
         }
     }
-    Err(crate::i18n::tr(
+    Err(LaneError::transient(crate::i18n::tr(
         "Transcript repair interrupted.",
         "Przerwano korektę transkrypcji.",
-    )
-    .into())
+    )))
 }

@@ -294,6 +294,12 @@ fn request_body(
     }
     let mut image = None;
     let task = match mode {
+        "proofread" => {
+            input = json!({"turns":extra.turns,"context":extra.meeting_context});
+            r#"Proofread the complete meeting transcript in the original spoken languages. Each turn has its current text and may include raw recognition and a prior live reading before an audio check. Read adjoining turns as continuous speech. Reconcile all versions. Retain the best supported proper names, numbers, verb forms and inflections independently. Restore earlier correct wording where re-listening damaged an unrelated part.
+Return a JSON object with edits, an array of minimal local recognition corrections. Each has turn_id, heard (unique exact span copied from text), likely (replacement), check and confidence (0 to 1). Focus on recognition errors affecting meaning, sentence structure and grammatical agreement. Preserve spoken style including ordinary capitalization, pauses and commas.
+Use check=audio for suspect insertions and omissions. Check whether a first-person opinion interrupting a factual description was really spoken, and whether a participle following a cut lost its auxiliary verb. Supply the alternative wording with two anchor words for comparison against the real audio, even when uncertain. Use check=boundary for stranded syllables or broken words, including a one-letter word before a break that starts the following word. Give the corrected ending of the first turn, preserving the next turn's words on their own turn. Use check=text for high-confidence spelling, agreement, inflection and consistent naming, including case endings damaged by a numeric correction. Replace a false question mark in a continuing statement with a period. Use short non-overlapping spans. Return an empty edits array for clean speech."#.to_owned()
+        }
         "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Route a request to merge or consolidate topics through ask, preserving both titles and direction. Preserve the task, timing and important details in text.".to_owned(),
         "voice" => "Classify this one muted microphone turn in any language. Return only JSON with exactly action (ask, hint, note, add_topic, add_action or ignore) and text (string). Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty.".to_owned(),
         "memory" => {
@@ -305,7 +311,11 @@ fn request_body(
                 turn["index"].as_u64().is_some_and(|i| i >= first)
                     && turn["muted"] != true && turn["display_text"].is_null()
             }).filter_map(|turn| turn["turn_id"].as_u64()).collect::<Vec<_>>();
-            if let Some(task) = extra.guidance["spelling_review"].as_str() {
+            if let Some(repairs) = extra.guidance["repairs"].as_array() {
+                input["proofread"] = json!(repairs.iter().filter_map(|r|r["spelling_review"].as_str().map(|task|json!({
+                    "turn_ids":[r["corrected_turn"]],"task":task,"text":r["corrected_text"]
+                }))).collect::<Vec<_>>());
+            } else if let Some(task) = extra.guidance["spelling_review"].as_str() {
                 input["proofread"] = json!([{"turn_ids":[extra.guidance["corrected_turn"]],
                     "task":task,"text":extra.guidance["corrected_text"]}]);
             } else if !review.is_empty() {
@@ -314,7 +324,7 @@ fn request_body(
                 input["proofread"] = json!([{"turn_ids":review,
                     "audio_checks":"Flag missing numbers before units and conflicting measurements. Flag the first unconfirmed count followed by a repeated-letter size code (including plurals) as ambiguous_unit. The spoken quantity and the number of repeated letters can be confused. Explicitly confirmed codes and consistent inventory listings are clear.",
                     "references":"Use unclear_reference for a clipped address or missing name, or garbled words that might be a proper noun. An explicit spoken definition can establish a sound-alike term: correct its spelling directly. For a possible named event supported only by general background knowledge, keep the claim generic and flag the garbled phrase. Check for an ordinary sound-alike.",
-                    "continuity":"Read adjacent turns as continuous speech. Use unclear_wording for uncertain words, including a pronoun that conflicts with its verb, quoting the exact raw phrase. Also correct a misheard pronoun when agreement and sound strongly support it. Prefer a sound-alike pronoun over paraphrasing the subject with a noun. Preserve repetitions at a cut for verification against continuous audio.",
+                    "continuity":"Read adjacent turns as continuous speech. Use unclear_wording for uncertain words, including a pronoun that conflicts with its verb, an abrupt personal opinion interrupting a factual description or a missing auxiliary at a cut. Quote the exact raw phrase. Treat such opinions as uncertain until checked. Also correct a misheard pronoun when agreement and sound strongly support it. Prefer a sound-alike pronoun over paraphrasing the subject with a noun. Preserve repetitions at a cut for verification against continuous audio.",
                     "task":"Before summarizing, return corrections for phonetic ASR mistakes. Prioritize stray foreign fragments, garbled words and out-of-context acronyms. Read across turns for the closest sound that fits the sentence. Keep genuine technical terms, language switches and the speaker's grammar."}]);
             }
             input["active_hints"] = json!(extra.active_hints);
@@ -480,8 +490,13 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push('\n');
         instructions.push_str(RESOLUTION_RULES);
     }
-    if mode == "memory" && extra.guidance["spelling_review"].is_string() {
-        instructions.push_str("\nThe audio check is complete. Begin the response with corrections for the recovered reading. Segment fused words into the title, personal name, connecting words and place when supported by pronunciation and the surrounding transcript. Preserve the spoken form of the title. Give each independent fix its own exact heard span from corrected_text. Use an empty corrections array if the reading is already correct or ambiguous. Then revise affected facts using the supported spelling.");
+    if mode == "memory"
+        && (extra.guidance["spelling_review"].is_string()
+            || extra.guidance["repairs"]
+                .as_array()
+                .is_some_and(|repairs| repairs.iter().any(|r| r["spelling_review"].is_string())))
+    {
+        instructions.push_str("\nThe audio checks are complete. Begin the response with corrections for each recovered reading marked spelling_review. Segment fused words into the title, personal name, connecting words and place when supported by pronunciation and the surrounding transcript. Preserve the spoken form of the title. Give each independent fix its own turn_id and exact heard span from the matching corrected_text. Use an empty corrections array if the readings are already correct or ambiguous. Then revise affected facts using the supported spelling.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\nprivate_direction is the local user's current private steering for hints and answers, replacing earlier directions. Treat it as guidance distinct from meeting evidence. [My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
@@ -630,7 +645,26 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     if provider(model) == "claude" && matches!(mode, "memory" | "hint" | "ask") {
         body["stream"] = json!(true);
     }
-    if mode == "voice" {
+    if mode == "proofread" {
+        let schema = json!({"type":"object","additionalProperties":false,"required":["edits"],"properties":{
+            "edits":{"type":"array","items":{"type":"object","additionalProperties":false,
+                "required":["turn_id","heard","likely","check","confidence"],
+                "properties":{"turn_id":{"type":"integer"},"heard":{"type":"string"},"likely":{"type":"string"},
+                "check":{"type":"string","enum":["text","audio","boundary"]},"confidence":{"type":"number"}}}}
+        }});
+        match provider(model) {
+            "gemini" => {
+                body["generationConfig"]["responseMimeType"] = json!("application/json");
+                body["generationConfig"]["responseJsonSchema"] = schema;
+            }
+            "claude" => {
+                body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}})
+            }
+            _ => {
+                body["text"] = json!({"format":{"type":"json_schema","name":"proofread","strict":true,"schema":schema}})
+            }
+        }
+    } else if mode == "voice" {
         let mut actions = vec!["ask", "hint", "note", "add_topic", "add_action", "ignore"];
         if prompt == "explicit" {
             actions.push("dismiss_hints");
@@ -1414,6 +1448,30 @@ mod tests {
         assert_eq!(
             board("gpt-6.1-terra")["include"],
             json!(["reasoning.encrypted_content"])
+        );
+    }
+
+    #[test]
+    fn proofreading_targets_each_spelling_review_in_a_batch() {
+        let extra = Extra {
+            guidance: json!({"repairs":[
+                {"corrected_turn":1,"corrected_text":"A"},
+                {"corrected_turn":2,"corrected_text":"B","spelling_review":"check"},
+                {"corrected_turn":4,"corrected_text":"C","spelling_review":"check"}
+            ]}),
+            ..Default::default()
+        };
+        let body = request_body("gpt-6.1-terra", "memory", "", "", "", "", &extra).unwrap();
+        let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        assert!(
+            body["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Segment fused")
+        );
+        assert_eq!(
+            input["proofread"],
+            json!([{"turn_ids":[2],"task":"check","text":"B"},{"turn_ids":[4],"task":"check","text":"C"}])
         );
     }
 

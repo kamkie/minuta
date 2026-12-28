@@ -1413,7 +1413,7 @@ impl Desktop {
         self.session.repair_rechecks = rows
             .iter()
             .filter(|r| {
-                r.correction.as_ref().is_some_and(|c| c.source == "repair")
+                r.automatically_repaired()
                     && before
                         .get(&r.turn_id)
                         .is_some_and(|old| *old != r.visible())
@@ -1438,10 +1438,16 @@ impl Desktop {
         }
     }
 
-    pub(super) fn review(&mut self, action: Edit, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn review(&mut self, mut action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
         let automatic = matches!(&action, Edit::Repair { latest: true, .. });
+        let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
+        let proofreader = (automatic
+            && self.prefs.analysis
+            && (self.prefs.automatic || self.prefs.auto_notes)
+            && !self.session.failed.contains(&"memory"))
+        .then(|| self.get("memory_model", cx));
         let (tx, rx) = mpsc::channel();
         self.progress = Some(rx);
         self.ui.progress_count = None;
@@ -1460,9 +1466,28 @@ impl Desktop {
             w,
             cx,
             |b| async move {
-                let data =
-                    crate::quality_check(&b, id.clone(), text, action, crate::ReplyStream::new(tx))
-                        .await?;
+                let mut background_error = None;
+                if let Some(background) = verification
+                    && let Edit::Repair { checks, .. } = &mut action
+                {
+                    background_error = background.finish(checks).await.err();
+                }
+                let mut data = crate::quality_check(
+                    &b,
+                    id.clone(),
+                    text,
+                    action,
+                    proofreader,
+                    crate::ReplyStream::new(tx),
+                )
+                .await?;
+                if let Some(error) = background_error {
+                    data["warning"] = json!(format!(
+                        "{} {}",
+                        error,
+                        data["warning"].as_str().unwrap_or_default()
+                    ));
+                }
                 let saved = crate::open_meeting(&b, id)?;
                 Ok((
                     data,
