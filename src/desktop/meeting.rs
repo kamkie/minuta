@@ -548,6 +548,23 @@ impl Desktop {
             if !self.session.resume_tail && !self.list.is_following_tail() {
                 bar = bar.child(self.button(A::Follow, t("↓ Live"), cx).primary().h(px(22.)));
             }
+            if !self.paused
+                && !self.session.stopping
+                && let Some(name) = self.meter["currentVoice"].as_str()
+            {
+                bar = bar.child(
+                    div()
+                        .id("current-voice")
+                        .aria_label(name.to_owned())
+                        .test_support()
+                        .max_w(relative(0.35))
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.primary)
+                        .child(name.to_owned()),
+                );
+            }
             let mut status = vec![];
             if self.prefs.voice_commands {
                 status.push(
@@ -590,6 +607,7 @@ impl Desktop {
                 bar.child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .truncate()
                         .text_right()
                         .text_xs()
@@ -600,6 +618,7 @@ impl Desktop {
         }
         let lines = self.lines.clone();
         let turns = self.turns.clone();
+        let mixed_voices = self.session.mixed_voices.clone();
         let overlaps = self.overlaps.clone();
         let lang = crate::i18n::current();
         let local_name = tasks::local_owner(&self.topics).to_owned();
@@ -815,6 +834,11 @@ impl Desktop {
                     t("Edit whole turn").to_owned()
                 } else if speaker == "Ja" {
                     local_name.clone()
+                } else if live
+                    && speaker == "Rozmówcy"
+                    && let Some(voices) = turns.get(i).and_then(|r| mixed_voices.get(&r.turn_id))
+                {
+                    voices.clone()
                 } else {
                     lang.speaker(speaker).to_owned()
                 };

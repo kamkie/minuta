@@ -653,22 +653,29 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
     if c.recognition.commits != [0, 0] {
         report.recognition = Some(c.recognition.clone());
     }
+    let elapsed = s.recorder.elapsed_ms();
+    let changed = revision != c.revision || voice_revision != c.voices.revision;
     Some(serde_json::json!({
         "costs":report, "muted":c.mute.state,
         "speaker":c.panel.last().map(|row|&row.name),
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
+        "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),
-        "ms":s.meeting.duration.saturating_add(s.recorder.elapsed_ms()),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
-        "turns":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.turns()),
-        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":(revision!=c.revision||voice_revision!=c.voices.revision).then(||c.transcript())
+        "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
+        "turns":changed.then(||c.turns()),
+        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
     }))
 }
 
 fn pause(app: &App, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
-        s.recorder.pause(paused)
+        s.recorder.pause(paused);
+        if !paused {
+            let elapsed = s.recorder.elapsed_ms();
+            s.feed.lock().unwrap().voices.resumed(elapsed);
+        }
     }
 }
 

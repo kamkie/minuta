@@ -834,6 +834,8 @@ impl Desktop {
         );
     }
     pub(super) fn begin_session(&mut self) {
+        self.meter["currentVoice"] = Value::Null;
+        self.meter["voiceRevision"] = Value::Null;
         self.ui.start_notes();
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
         self.generation += 1;
@@ -1130,6 +1132,7 @@ impl Desktop {
             let generation = self.generation;
             let revision = self.meter["revision"].as_u64().unwrap_or(u64::MAX);
             let voices = self.meter["voiceRevision"].as_u64().unwrap_or(u64::MAX);
+            let pause_revision = self.session.pause_revision;
             self.task(
                 w,
                 cx,
@@ -1143,9 +1146,20 @@ impl Desktop {
                         return;
                     }
                     if let Ok(Some(mut data)) = r {
+                        if v.paused || pause_revision != v.session.pause_revision {
+                            data["currentVoice"] = Value::Null;
+                        }
                         if let Some(text) = data["text"].take().as_str() {
                             v.meter["ms"] = data["ms"].clone();
                             if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
+                                let mixed = serde_json::from_value::<BTreeMap<u64, String>>(
+                                    data["mixedVoices"].take(),
+                                )
+                                .unwrap_or_default();
+                                if mixed != *v.session.mixed_voices {
+                                    v.session.mixed_voices = std::rc::Rc::new(mixed);
+                                    v.list.remeasure_items(0..v.lines.len());
+                                }
                                 v.update_captions(text.into(), rows, cx);
                             }
                         }
@@ -1707,6 +1721,8 @@ impl Desktop {
             A::Pause if self.recording && self.busy.is_none() => {
                 self.end_talk(true, cx);
                 self.paused = !self.paused;
+                self.meter["currentVoice"] = Value::Null;
+                self.session.pause_revision += 1;
                 crate::pause(&self.backend, self.paused);
                 self.log(if self.paused { "pause" } else { "continue" });
             }

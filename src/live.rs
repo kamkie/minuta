@@ -486,6 +486,9 @@ pub struct Captions {
     pub panel: Vec<crate::teams::Entry>,
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
+    // Computer-channel commit IDs can arrive before or after their first delta.
+    draft_starts: HashMap<String, u64>,
+    open_remote: Option<(u64, u64)>,
     gemini_preview: [Option<(u64, u64)>; 2],
     pub revision: u64,
     write_error: Option<String>,
@@ -1039,6 +1042,75 @@ impl Captions {
         text.push_str(&current);
         text
     }
+    pub fn current_voice(&self, elapsed: u64) -> Option<String> {
+        let (at, voice) = self.voices.current(elapsed)?;
+        // Match against the audio that produced this result, not the last
+        // person listed by Teams (who may be speaking into the microphone).
+        if let Some((&(start, _), &(end, _))) = self
+            .spans
+            .range(..=(at, 1))
+            .rev()
+            .find(|&(&(_, source), _)| source == 1)
+            && at < end
+            && let Some(name) = self.remote_name(start)
+        {
+            return Some(name.clone());
+        }
+        if let Some(name) = &self.assigned {
+            return Some(name.clone());
+        }
+        for ((source, id), line) in &self.partial {
+            if *source == 1
+                && self
+                    .draft_span(id)
+                    .is_some_and(|(a, b)| (a..b).contains(&at))
+                && let Some(name) = self.teams_draft(line)
+            {
+                return Some(name.to_owned());
+            }
+        }
+        Some(
+            self.candidate(at)
+                .map_or(voice, |name| format!("{name} (?)")),
+        )
+    }
+
+    pub fn mixed_voices(&self) -> BTreeMap<u64, String> {
+        self.turns
+            .iter()
+            .filter_map(|(&(ms, source), row)| {
+                if source != 1 || self.remote_name(ms).is_some() {
+                    return None;
+                }
+                let &(end, _) = self.spans.get(&(ms, source))?;
+                Some((row.turn_id, self.voices.mixed(ms, end)?))
+            })
+            .collect()
+    }
+
+    fn teams_draft(&self, line: &str) -> Option<&str> {
+        crate::speakers::by_text(&self.panel, line).filter(|name| {
+            !self
+                .matches
+                .iter()
+                .any(|(&(_, src), n)| src == 0 && n == *name)
+        })
+    }
+
+    fn draft_span(&self, id: &str) -> Option<(u64, u64)> {
+        if id.is_empty() {
+            self.gemini_preview[1]
+        } else {
+            let start = *self.draft_starts.get(id)?;
+            let end = self.spans.get(&(start, 1)).map(|span| span.0).or_else(|| {
+                self.open_remote
+                    .filter(|&(ms, _)| ms == start)
+                    .map(|(_, end)| end)
+            })?;
+            Some((start, end))
+        }
+    }
+
     pub fn preview(&self) -> String {
         let mut drafts: Vec<_> = self.partial.iter().collect();
         drafts.sort_by_key(|(key, _)| *key);
@@ -1067,7 +1139,7 @@ impl Captions {
                         .iter()
                         .any(|other| other.windows(mic.len()).any(|part| part == mic))
             })
-            .filter_map(|((src, _), line)| {
+            .filter_map(|((src, id), line)| {
                 let mut row = TranscriptTurn::new(0, line.trim());
                 script_guard(&mut row, &self.languages);
                 let line = row.visible();
@@ -1075,17 +1147,15 @@ impl Captions {
                     return None;
                 }
                 let name = if *src == 1 {
-                    if let Some(name) = self.assigned.as_deref().or_else(|| {
-                        crate::speakers::by_text(&self.panel, line).filter(|name| {
-                            !self
-                                .matches
-                                .iter()
-                                .any(|(&(_, src), n)| src == 0 && n == *name)
-                        })
-                    }) {
+                    if let Some(name) = self.assigned.as_deref().or_else(|| self.teams_draft(line))
+                    {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
                         return Some(format!("{} (?) · {}", name, line.trim()));
+                    } else if let Some((a, b)) = self.draft_span(id)
+                        && let Some(name) = self.voices.draft(a, b)
+                    {
+                        return Some(format!("{name} · {}", line.trim()));
                     } else {
                         LABELS[*src]
                     }
@@ -1215,12 +1285,24 @@ impl Turns {
             Some("input_audio_buffer.committed") => {
                 if let Some(ms) = self.commits.pop_front() {
                     self.items.insert(id.clone(), ms);
+                    if src == 1 {
+                        c.draft_starts.insert(id.clone(), ms);
+                    }
                     if let Some(done) = self.early.remove(&id) {
                         return self.event(src, &done, c);
                     }
                 }
             }
             Some("conversation.item.input_audio_transcription.delta") => {
+                // Before commit, bind a new item once. An outstanding commit
+                // makes the item ambiguous until the server supplies its ID.
+                if src == 1
+                    && self.commits.is_empty()
+                    && !c.partial.contains_key(&k)
+                    && let Some((start, _)) = c.open_remote
+                {
+                    c.draft_starts.entry(id).or_insert(start);
+                }
                 c.partial
                     .entry(k)
                     .or_default()
@@ -1234,6 +1316,9 @@ impl Turns {
                     }
                     return Ok(false);
                 };
+                if src == 1 {
+                    c.draft_starts.remove(&id);
+                }
                 let draft = c.partial.remove(&k);
                 let text = v["transcript"].as_str().unwrap_or_default().trim();
                 if text.is_empty() {
@@ -1414,10 +1499,13 @@ impl Gate {
                 feed.lock().unwrap().sent_ms[source] += 150;
             }
             turns.commits.push_back(start);
-            feed.lock()
-                .unwrap()
-                .spans
-                .insert((start, source), (self.end, self.voiced));
+            {
+                let mut c = feed.lock().unwrap();
+                c.spans.insert((start, source), (self.end, self.voiced));
+                if source == 1 {
+                    c.open_remote = None;
+                }
+            }
             send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
             feed.lock().unwrap().recognition.commits[source] += 1;
         }
@@ -1481,7 +1569,11 @@ async fn stream(
                     let mic_boost=settings.borrow().mic_boost;
                     if let Some((event,ms))=gate.push(p,mic_boost){
                         send(&mut ws,event).await?;
-                        feed.lock().unwrap().sent_ms[source]+=ms;
+                        let mut c = feed.lock().unwrap();
+                        c.sent_ms[source]+=ms;
+                        if source == 1 {
+                            c.open_remote = gate.start.map(|start| (start, gate.end));
+                        }
                     }
                     // In minimal-delay mode a remote pause can close a clause.
                     // The desktop coalesces subsequent clauses for 900 ms.
@@ -1632,6 +1724,10 @@ pub async fn run(
                             {
                                 let mut c = f.lock().unwrap();
                                 c.partial.retain(|(source, _), _| *source != i);
+                                if i == 1 {
+                                    c.draft_starts.clear();
+                                    c.open_remote = None;
+                                }
                                 c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
                             if !e.retry

@@ -37,6 +37,8 @@ pub(super) enum Split {
 }
 #[derive(Default)]
 pub(super) struct MeetingSession {
+    pub mixed_voices: std::rc::Rc<BTreeMap<u64, String>>,
+    pub pause_revision: u64,
     pub direction: String,
     pub direction_pending: bool,
     pub talk: Option<talk::Talk>,

@@ -1,5 +1,121 @@
 use super::*;
 
+// Replay the saved computer track at wall-clock speed. Simulate ASR events from
+// the saved spans so the worker and the input queue remain open for every check.
+#[tokio::test]
+#[ignore = "Local mixed-speaker FLAC and turns.json in MINUTA_LIVE_MEETING"]
+async fn nemotron_before_stop() {
+    let root = PathBuf::from(std::env::var_os("MINUTA_LIVE_MEETING").unwrap());
+    let path = root.join("audio.flac");
+    let ms = crate::recording::duration_ms(&path).unwrap();
+    let rows = crate::store::document(&root).unwrap().turns;
+    let mut spans = rows
+        .iter()
+        .filter_map(|r| r.span.filter(|s| s.source == 1))
+        .peekable();
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::default();
+    let worker = crate::voices::Worker::start(&feed, dir.path());
+    let clock = Instant::now();
+    let mut seen = BTreeSet::new();
+    let mut drafts = BTreeSet::new();
+    let mut turns = Turns::default();
+    let mut next = 0;
+    for base in (0..ms).step_by(30000) {
+        let clip = crate::recording::computer_clip(&path, base, (ms - base).min(30000)).unwrap();
+        for (i, chunk) in clip.chunks(1200).enumerate() {
+            let at = base + i as u64 * 50;
+            tokio::time::sleep_until(clock + Duration::from_millis(at)).await;
+            let mut pcm = chunk.to_vec();
+            pcm.resize(1200, 0);
+            worker.offer(&Packet {
+                source: 1,
+                ms: at,
+                pcm,
+            });
+            let mut c = feed.lock().unwrap();
+            if let Some(voice) = c.current_voice(at)
+                && seen.insert(voice.clone())
+            {
+                println!("Live at {at} ms: {voice}");
+            }
+            let Some(&span) = spans.peek().filter(|s| s.start <= at) else {
+                continue;
+            };
+            let id = (next + 1).to_string();
+            if at < span.end {
+                let first = c.open_remote.is_none();
+                c.open_remote = Some((span.start, (at + 50).min(span.end)));
+                if first {
+                    let delta = json!({"type":"conversation.item.input_audio_transcription.delta",
+                                       "item_id":id,"delta":"Draft"});
+                    turns.event(1, &delta, &mut c).unwrap();
+                }
+                if c.preview().contains(" (?) · Draft") && drafts.insert(next) && drafts.len() == 1
+                {
+                    println!(
+                        "First named draft at {at} ms, before commit at {} ms",
+                        span.end
+                    );
+                }
+            } else {
+                spans.next();
+                c.open_remote = None;
+                c.spans.insert((span.start, 1), (span.end, 0));
+                turns.commits.push_back(span.start);
+                next += 1;
+                turns
+                    .event(
+                        1,
+                        &json!({"type":"input_audio_buffer.committed","item_id":id}),
+                        &mut c,
+                    )
+                    .unwrap();
+                let done = json!({"type":"conversation.item.input_audio_transcription.completed",
+                                  "item_id":id,"transcript":format!("Turn {next}")});
+                turns.event(1, &done, &mut c).unwrap();
+                assert!(c.draft_starts.is_empty());
+            }
+        }
+    }
+    {
+        let c = feed.lock().unwrap();
+        let labeled = c
+            .transcript()
+            .lines()
+            .filter(|l| l.contains(" (?) · "))
+            .count();
+        let mixed = c.mixed_voices().len();
+        println!(
+            "Before Stop: {} voices, {} named drafts before commit, {labeled} single and {mixed} mixed of {next} completed turns",
+            seen.len(),
+            drafts.len()
+        );
+        assert_eq!(c.voices.status, Some("ready"));
+        assert!(seen.len() >= 2 && !drafts.is_empty() && labeled > 0 && mixed > 0);
+    }
+    worker.finish(&feed, dir.path()).await;
+}
+
+#[test]
+fn current_voice_matches_the_remote_interval_and_respects_names() {
+    let mut c = Captions::default();
+    c.voices.status = Some("ready");
+    c.voices.extend(1500, vec![(0, 1500, 1)]).unwrap();
+    c.spans.insert((0, 1), (1600, 0));
+    c.spans.insert((500, 0), (1600, 0));
+    c.matches.insert((0, 1), "Ada".into());
+    c.matches.insert((500, 0), "Ewa".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Ada"));
+    c.assigned = Some("Jan".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Jan"));
+    c.corrections.insert(0, "Ola".into());
+    assert_eq!(c.current_voice(1700).as_deref(), Some("Ola"));
+    c.assigned = None;
+    c.voices.extend(2600, vec![(1600, 2600, 2)]).unwrap();
+    assert!(c.current_voice(3000).unwrap().ends_with(" 2 (?)"));
+}
+
 #[test]
 fn muted_fast_decode_waits_for_the_covering_sample() {
     for confirmed in [true, false] {
@@ -691,6 +807,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     })
     .await
     .unwrap();
+    assert_eq!(feed.lock().unwrap().open_remote, Some((4000, 4050)));
     drop(tx);
     timeout(Duration::from_secs(3), worker)
         .await
@@ -699,6 +816,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         .unwrap();
     server.await.unwrap();
     assert_eq!(feed.lock().unwrap().sent_ms, [0, 200]); // 50 ms audio + 150 ms padding
+    assert!(feed.lock().unwrap().open_remote.is_none());
     assert_eq!(
         std::fs::read_to_string(dir.join("transcript.txt")).unwrap(),
         "[00:04] Rozmówcy · Mamy green light."
