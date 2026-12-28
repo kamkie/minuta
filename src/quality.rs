@@ -228,8 +228,17 @@ impl Turn {
             self.start / 1000 % 60
         )
     }
+    fn named_split(&self) -> bool {
+        self.layer.as_ref().is_some_and(|r| {
+            r.dialogue
+                .iter()
+                .any(|p| !crate::speakers::automatic_label(&p.speaker))
+        })
+    }
+
     fn can_attribute(&self) -> bool {
         !self.manual
+            && !self.named_split()
             && self.source == 1
             && !self.line.is_empty()
             && self.remote.is_none()
@@ -936,6 +945,7 @@ impl Archive {
             let issue = t.issue(&self.languages);
             let unnamed = t.source == 1
                 && !t.line.is_empty()
+                && !t.named_split()
                 && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"));
             if issue.is_none() && t.line.is_empty() {
                 continue;
@@ -1247,7 +1257,9 @@ impl Archive {
                         .turns
                         .get_mut(id)
                         .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
-                    if t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)") {
+                    if !t.named_split()
+                        && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"))
+                    {
                         t.rename(name.trim());
                     }
                 }

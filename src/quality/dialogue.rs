@@ -18,12 +18,10 @@ impl Turn {
         self.can_attribute()
             && self.start < self.end
             && !self.text().trim().is_empty()
-            && self.layer.as_ref().is_some_and(|r| {
-                r.visible() == self.text()
-                    && r.dialogue
-                        .iter()
-                        .all(|p| crate::speakers::automatic_label(&p.speaker))
-            })
+            && self
+                .layer
+                .as_ref()
+                .is_some_and(|r| r.visible() == self.text())
     }
 
     fn alignment_text(&self) -> &str {
@@ -220,6 +218,15 @@ mod tests {
         named.dialogue[1].speaker = "Ada".into();
         assert_eq!(named.parts(&t.line)[1].speaker, "Ada");
         assert!(!protected.assignable());
+        let mut archive = Archive::default();
+        archive.sheet.turns.push(protected.clone());
+        assert_eq!(archive.view()["rows"][0]["unknown"], false);
+        archive
+            .edit(Action::Speakers {
+                matches: vec![(0, "Someone".into())],
+            })
+            .unwrap();
+        assert!(archive.sheet.turns[0] == protected);
         let corrected = text.replace("Tak", "Oczywiście");
         let changed_line = t.line.replace(text, &corrected);
         edited.manual_edit = Some(corrected.clone());
