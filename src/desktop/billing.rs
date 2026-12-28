@@ -37,7 +37,6 @@ fn cache_hit<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<String> {
 /// One meeting clock and the same two cost buckets during and after recording.
 pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String); 4] {
     let audio = crate::costs::AudioCharges::from_costs(cost);
-    let partial_audio = audio.transcription.is_none() || cost["partial_audio"] == true;
     let tasks = cost["tasks"]
         .as_array()
         .map(Vec::as_slice)
@@ -45,12 +44,19 @@ pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String);
     // llm_usd already includes all paid tasks. Only plan estimates are separate.
     let mut thinking = cost["llm_usd"].as_f64().unwrap_or_default();
     let mut partial_thinking = false;
+    // Report::resume counts unpriced audio segments alongside missing paid calls.
+    // A later repair can give such a segment a nonzero price.
+    let mut missing_audio = count(&cost["missing"]);
     for task in tasks {
         let plan = crate::costs::PlanEstimate::from_task(task);
         thinking += plan.usd;
-        partial_thinking |= plan.missing > 0 || count(&task["missing"]) > 0;
+        let missing = count(&task["missing"]);
+        missing_audio = missing_audio.saturating_sub(missing);
+        partial_thinking |= plan.missing > 0 || missing > 0;
     }
-    let partial = partial_audio || partial_thinking || count(&cost["missing"]) > 0;
+    let partial_audio =
+        audio.transcription.is_none() || cost["partial_audio"] == true || missing_audio > 0;
+    let partial = partial_audio || partial_thinking;
     let money = |usd: f64, incomplete: bool, hourly: bool| {
         if (incomplete && usd == 0.) || (hourly && ms == 0) {
             return "—".into();
@@ -497,6 +503,30 @@ mod tests {
                 ("Cumulative rate", "3.300 USD/h".into()),
             ]
         );
+    }
+
+    #[test]
+    fn meeting_metrics_mark_missing_segments_separately_from_missing_calls() {
+        use super::meeting_metrics;
+        use crate::costs::Report;
+        use serde_json::json;
+        for (model, expected) in [("gpt-transcribe", "≥ 0.0045 USD"), ("whisper", "—")] {
+            let mut report = Report::new("unknown");
+            report.resume(model);
+            report.audio([60_000, 0]);
+            let bar = meeting_metrics(&json!(report), 60_000);
+            assert_eq!(bar[0].1, expected);
+            assert_eq!(bar[1].1, "0.0000 USD");
+        }
+        let mut report = Report::new("whisper");
+        report.resume("unknown");
+        report.repair(60_000);
+        assert_eq!(meeting_metrics(&json!(report), 60_000)[0].1, "≥ 0.0045 USD");
+        let cost = json!({"audio_usd":0.01,"missing":1,"tasks":[{"calls":1,"missing":1}]});
+        let bar = meeting_metrics(&cost, 60_000);
+        assert_eq!(bar[0].1, "0.0100 USD");
+        assert_eq!(bar[1].1, "—");
+        assert_eq!(bar[3].1, "≥ 0.600 USD/h");
     }
 
     #[test]
