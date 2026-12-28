@@ -103,14 +103,18 @@ impl VoiceTrack {
         }
         let mut map = BTreeMap::new();
         for (i, name) in self.labels.iter().take(8).enumerate() {
-            if !crate::speakers::automatic_label(name)
-                && crate::store::validate_speaker(name).is_err()
-            {
+            let numbered = crate::speakers::automatic_label(name);
+            if !numbered && crate::store::validate_speaker(name).is_err() {
                 continue;
             }
             for j in 1..=8 {
                 let ms = weights[i + 1][j];
-                if ms >= 550 && ms * 10 >= weights[0][j] * 7 && ms * 10 >= weights[i + 1][0] * 7 {
+                // Several distinct offline clusters can belong to the same person.
+                // Only numbered labels require a one-to-one match.
+                if ms >= 550
+                    && ms * 10 >= weights[0][j] * 7
+                    && (!numbered || ms * 10 >= weights[i + 1][0] * 7)
+                {
                     map.insert(j as u8, name.clone());
                 }
             }
@@ -263,6 +267,13 @@ mod tests {
             ..track
         };
         assert_eq!(same.match_frames(&[1; 20], 0, 1600)[&1], "Ada");
-        assert!(same.match_frames(&frames, 800, 1600).is_empty());
+        let split = same.match_frames(&frames, 800, 1600);
+        assert_eq!(split[&1], "Ada");
+        assert_eq!(split[&2], "Ada");
+        let numbered = VoiceTrack {
+            labels: vec!["Speaker 1 (?)".into()],
+            spans: vec![(0, 1600, 1)],
+        };
+        assert!(numbered.match_frames(&frames, 800, 1600).is_empty());
     }
 }
