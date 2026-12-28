@@ -304,13 +304,14 @@ fn late_teams_name_updates_earlier_and_future_turns_until_conflict() {
         c.checkpoint(path);
     };
     add(&mut c, 0, "Earlier.");
-    add(&mut c, 1000, "Wednesday project update");
+    let update = "Wednesday project update with the new schedule";
+    add(&mut c, 1000, update);
     let entry = |name: &str, text: &str| crate::teams::Entry {
         name: name.into(),
         text: text.into(),
         time: String::new(),
     };
-    assert!(c.panel_update(vec![entry("Ada", "Wednesday project update")], 3000));
+    assert!(c.panel_update(vec![entry("Ada", update)], 3000));
     c.checkpoint(path);
     assert!(c.transcript().contains("Ada · Earlier."));
     add(&mut c, 3000, "Later.");
@@ -325,6 +326,38 @@ fn late_teams_name_updates_earlier_and_future_turns_until_conflict() {
     assert!(c.transcript().contains("Anna · After."));
     assert!(c.name_voice(path, 2, "Unknown").is_err());
     assert!(c.name_voice(path, 1, "Ja").is_err());
+}
+
+#[test]
+fn voice_binding_needs_corroboration_and_tolerates_an_outlier() {
+    let mut c = Captions::default();
+    c.voices
+        .extend(7000, vec![(0, 5000, 1), (5000, 7000, 2)])
+        .unwrap();
+    for (i, text) in [
+        "Thank you",
+        "Thank you",
+        "Release plan",
+        "Final review",
+        "Final draft",
+        "Extra notes",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ms = i as u64 * 1000;
+        c.spans.insert((ms, 1), (ms + 1000, 0));
+        c.insert(ms, 1, text);
+        c.matches
+            .insert((ms, 1), if i == 4 { "Bob" } else { "Ada" }.into());
+        c.refresh_identities();
+        if i < 2 {
+            assert!(c.bound_name(0).is_none());
+        } else {
+            assert_eq!(c.bound_name(0).map(String::as_str), Some("Ada"));
+        }
+    }
+    assert!(c.bound_name(5000).is_none());
 }
 
 #[test]

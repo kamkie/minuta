@@ -90,7 +90,9 @@ impl Captions {
     }
 
     pub(super) fn refresh_identities(&mut self) {
-        let mut votes = BTreeMap::<u64, BTreeSet<&str>>::new();
+        // A short Teams match can identify its own line without being strong
+        // enough to rename a voice everywhere. Count distinct excerpts once.
+        let mut votes = BTreeMap::<(u64, &str), BTreeSet<&str>>::new();
         let local: BTreeSet<_> = self
             .matches
             .iter()
@@ -105,8 +107,12 @@ impl Captions {
                 && !speakers::automatic_label(name)
                 && let Some(&(end, _)) = self.spans.get(&(ms, src))
                 && let Some(id) = self.voices.number(ms, end)
+                && let Some(row) = self.turns.get(&(ms, src))
             {
-                votes.entry(id).or_default().insert(name);
+                votes
+                    .entry((id, name))
+                    .or_default()
+                    .insert(row.raw_text.trim());
             }
         }
         for (&(ms, source), row) in &self.turns {
@@ -118,17 +124,28 @@ impl Captions {
                     && speakers::number(&part.speaker) == Some(*id)
                     && !local.contains(name.as_str())
                 {
-                    votes.entry(*id).or_default().insert(name);
+                    votes
+                        .entry((*id, name))
+                        .or_default()
+                        .insert(part.text.trim());
                 }
             }
         }
         let mut names = self.identities.manual.clone();
-        for (&id, choices) in &votes {
-            if choices.len() == 1
-                && let Some(&name) = choices.first()
-                && !votes
+        let mut by_number = BTreeMap::<u64, usize>::new();
+        let mut by_name = BTreeMap::<&str, usize>::new();
+        for (&(id, name), examples) in &votes {
+            *by_number.entry(id).or_default() += examples.len();
+            *by_name.entry(name).or_default() += examples.len();
+        }
+        for (&(id, name), examples) in &votes {
+            let n = examples.len();
+            if (n >= 2
+                || examples
                     .iter()
-                    .any(|(other, set)| *other != id && set.contains(name))
+                    .any(|s| s.split_whitespace().collect::<BTreeSet<_>>().len() >= 6))
+                && n * 4 >= by_number[&id] * 3
+                && n * 4 >= by_name[name] * 3
                 && !names.values().any(|n| n == name)
             {
                 names.entry(id).or_insert_with(|| name.into());
