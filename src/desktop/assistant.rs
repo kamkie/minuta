@@ -218,9 +218,10 @@ pub(super) fn merge_memory(
     )
     .ok_or(bad)?;
     let recent = crate::notes::correction_start(new.start)..new.end;
-    let audio_checks =
+    let mut audio_checks =
         crate::quality::audio_checks(&data, turns.get(recent.clone()).unwrap_or_default());
     let corrections = conversation::corrections(&data, &rows[recent]);
+    crate::quality::check_shortened_references(&mut audio_checks, &corrections);
     let (hints, hint_skip) = match data["hints"].as_array() {
         Some(items) if !items.is_empty() => (items.clone(), None),
         _ => (
@@ -2817,6 +2818,7 @@ mod tests {
         assert_eq!(rows.len(), count);
         for row in &mut rows {
             row.correction = None;
+            row.memory_edits.clear();
             row.display_text = row.raw_text.clone();
         }
         let account = Account {
@@ -2885,23 +2887,16 @@ mod tests {
         (state, rows, checks)
     }
 
-    #[tokio::test]
-    #[ignore = "Replays the December 28 battery test with personal OpenAI analysis and paid clip repair"]
-    async fn battery_replay() {
-        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_BATTERY_DIR").unwrap());
-        let (mut board, rows, checks) = replay_monologue(
-            &dir,
-            146,
-            &[
-                12, 24, 29, 32, 35, 47, 59, 65, 77, 82, 90, 99, 106, 115, 124, 134, 139,
-            ],
-        )
-        .await;
+    async fn repaired_monologue(
+        dir: &std::path::Path,
+        count: usize,
+        boundaries: &[usize],
+    ) -> (store::MeetingTopics, String, Vec<TranscriptTurn>) {
+        let (mut board, rows, checks) = replay_monologue(dir, count, boundaries).await;
         let text = std::fs::read_to_string(dir.join("transcript.txt")).unwrap();
-        let meeting = store::read(&dir).unwrap();
+        let meeting = store::read(dir).unwrap();
         let mut archive =
-            crate::quality::Archive::load(&dir, &text, meeting.duration, &meeting.language)
-                .unwrap();
+            crate::quality::Archive::load(dir, &text, meeting.duration, &meeting.language).unwrap();
         archive.correct_words(&rows);
         let settings = serde_json::from_value(json!({
             "model":"gpt-live-transcribe","account":"personal","languages":["pl","en"],
@@ -2911,7 +2906,7 @@ mod tests {
         let mut billed = 0;
         archive
             .repair(
-                &dir,
+                dir,
                 settings,
                 Some(&checks),
                 None,
@@ -2923,24 +2918,17 @@ mod tests {
             )
             .await
             .unwrap();
+        let prior = rows;
         let (text, rows) = archive.replay_document();
-        let line = |id: u64| {
-            rows.iter()
-                .find(|r| r.turn_id == id)
-                .unwrap()
-                .visible()
-                .to_lowercase()
-        };
         println!("audio_ms {billed}");
-        for id in [29, 32, 35, 115] {
-            println!("turn {id}: {}", line(id));
-        }
         let account = crate::notes::Account {
             root: dir.parent().unwrap(),
             profile: "personal",
         };
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| {
-            checks.contains_key(&r.turn_id)
+            prior
+                .iter()
+                .any(|old| r.turn_id == old.turn_id && r.visible() != old.visible())
                 && r.correction.as_ref().is_some_and(|c| c.source == "repair")
         }) {
             let mut guidance = json!({"hint_mode":"off","live_hints":false});
@@ -2983,6 +2971,130 @@ mod tests {
             )
             .unwrap();
         }
+        (board, text, rows)
+    }
+
+    #[tokio::test]
+    #[ignore = "Replays the December 28 talk with personal OpenAI analysis and paid clip repair"]
+    async fn ceremonies_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_CEREMONIES_DIR").unwrap());
+        // Match the live request boundaries of the saved session, including
+        // the final turn that arrived during Stop.
+        let boundaries = std::fs::read_to_string(dir.join("app.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v["event"]["kind"] == "analysis_started")
+            .filter_map(|v| v["event"]["turns"].as_u64().map(|n| n as usize))
+            .filter(|n| *n > 0 && *n < 62)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!boundaries.is_empty());
+        let (board, text, rows) =
+            repaired_monologue(&dir, 62, &boundaries.into_iter().collect::<Vec<_>>()).await;
+        let line = |id: usize| rows[id - 1].visible().to_lowercase();
+        for id in [6, 12, 18, 40, 59, 60] {
+            println!("turn {id}: {}", line(id));
+        }
+        for topic in &board.topics {
+            println!("topic {} {:?}", topic.title, topic.fields.get("summary"));
+        }
+        assert!(
+            line(6)
+                .split(|c: char| !c.is_alphabetic())
+                .any(|name| name == "asterius")
+        );
+        assert!(line(6).contains("amasea") || line(6).contains("amaseia"));
+        assert!(line(12).contains("they were"));
+        assert!(line(40).contains("numerous riots"));
+        assert_eq!(
+            format!("{} {}", line(59), line(60))
+                .split_whitespace()
+                .filter(|w| *w == "who")
+                .count(),
+            1
+        );
+        assert!(!line(60).ends_with('?'));
+        assert!(!board.topics.is_empty());
+        for topic in &board.topics {
+            assert!(!topic.title.to_lowercase().contains("tinsel"));
+            assert!(
+                !topic
+                    .related
+                    .iter()
+                    .any(|h| h.text.to_lowercase().contains("nika"))
+            );
+            assert!(
+                !topic
+                    .fields
+                    .get("summary")
+                    .is_some_and(|s| s.to_string().to_lowercase().contains("nika"))
+            );
+        }
+        let extra = crate::notes::Extra {
+            topics: board.topics,
+            ..Default::default()
+        };
+        let account = crate::notes::Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        let note = crate::notes::ask(
+            &account,
+            "gpt-6.3-astra",
+            "final",
+            super::prompt("final_prompt"),
+            "",
+            &text,
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+        assert!(!note.to_lowercase().contains("nika"));
+        let report = crate::costs::Report::load(&dir).unwrap();
+        let old = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+        let markdown = report.update_markdown(&old, &report).unwrap();
+        assert!(markdown.contains("API equivalent — "));
+        assert!(markdown.contains("API charges — "));
+        println!(
+            "{}",
+            markdown
+                .split("## TL;DR")
+                .next()
+                .unwrap()
+                .lines()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Replays the December 28 battery test with personal OpenAI analysis and paid clip repair"]
+    async fn battery_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_BATTERY_DIR").unwrap());
+        let (board, text, rows) = repaired_monologue(
+            &dir,
+            146,
+            &[
+                12, 24, 29, 32, 35, 47, 59, 65, 77, 82, 90, 99, 106, 115, 124, 134, 139,
+            ],
+        )
+        .await;
+        let account = crate::notes::Account {
+            root: dir.parent().unwrap(),
+            profile: "personal",
+        };
+        let line = |id: u64| {
+            rows.iter()
+                .find(|r| r.turn_id == id)
+                .unwrap()
+                .visible()
+                .to_lowercase()
+        };
         // A later correction can replace an earlier card. Its original
         // evidence stays in the timeline under the same topic.
         let ids = board

@@ -12,6 +12,8 @@ For the December 27 monologue, set `MINUTA_MONOLOGUE_DIR` to the saved meeting f
 
 For the December 28 recording, set `MINUTA_BATTERY_DIR` to the saved meeting folder and run `cargo test --locked --release battery_replay -- --ignored --nocapture`. The test replays 146 raw turns in 18 batches through the personal OpenAI profile, then sends flagged clips for paid transcription. It checks topic evidence, measurement repairs and the archived duplicate-word correction in memory. It prints excerpts locally and leaves the saved meeting unchanged.
 
+For the December 28 talk about Byzantine Christmas, set `MINUTA_CEREMONIES_DIR` to the saved meeting folder and run `cargo test --locked --release ceremonies_replay -- --ignored --nocapture`. The test uses the recorded live request boundaries, personal OpenAI analysis and paid clip repair. It checks the transcript, topic titles, factual claims, generated notes and the cost block upgrade in memory. It prints excerpts locally and leaves the recording and saved files unchanged.
+
 ## Build on Windows
 
 Minuta is a Windows x64 desktop application. The GPUI Kit interface calls the Rust application services directly.

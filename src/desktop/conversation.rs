@@ -597,6 +597,7 @@ pub(super) fn merge(
         let mut item = current.map(|i| state.topics[i].clone()).unwrap_or_else(|| {
             let mut fields = serde_json::Map::new();
             fields.insert("id".into(), json!(new_id(&state.topics, memory)));
+            fields.insert("automatic_title".into(), json!(true));
             Topic {
                 title,
                 status: TopicStatus::Open,
@@ -838,6 +839,25 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
+            let revised = field(change, "revised_title", 180);
+            let revised_key = hint_key(&revised);
+            if !revised_key.is_empty()
+                && explicit.is_some_and(|id| {
+                    item.fields.get("id").is_some_and(|v| *v == id)
+                        && !super::merge::reserved(memory, id)
+                })
+                && old.is_some_and(|prior| prior.title == item.title)
+                && item.fields.get("automatic_title") == Some(&Value::Bool(true))
+                && item.fields.get("manual") != Some(&Value::Bool(true))
+                && !removed(memory, &revised)
+                && super::merge::alias(memory, &revised_key).is_none()
+                && !state
+                    .topics
+                    .iter()
+                    .any(|t| hint_key(&t.title) == revised_key)
+            {
+                item.title = revised;
+            }
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.
             updated.insert(i);
@@ -1516,6 +1536,36 @@ mod tests {
                 assert_eq!(item.questions[0].known, want);
                 assert!(!open(item));
             }
+        }
+    }
+
+    #[test]
+    fn later_evidence_can_retitle_an_automatic_topic_in_place() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"text":"Blue wrapping"}),
+            json!({"turn_id":2,"index":1,"text":"The packaging policy changed."}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"changes":[{"title":"Blue wrapping","turn_id":1,"quote":"Blue wrapping","text":"Blue wrapping"}]}),Some("")).unwrap();
+        let id = board.topics[0].fields["id"].clone();
+        let delta = json!({"changes":[{"id":id,"turn_id":2,"quote":"packaging policy","text":"The policy changed","revised_title":"Packaging policy"}]});
+        for protected in [true, false] {
+            let mut state = board.clone();
+            if protected {
+                state.topics[0].fields.remove("automatic_title");
+            }
+            let before = state.topics.clone();
+            merge(&mut state, &before, &turns, 1..2, &delta, Some("")).unwrap();
+            assert_eq!(state.topics.len(), 1);
+            assert_eq!(state.topics[0].fields["id"], id);
+            assert_eq!(
+                state.topics[0].title,
+                if protected {
+                    "Blue wrapping"
+                } else {
+                    "Packaging policy"
+                }
+            );
         }
     }
 

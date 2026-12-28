@@ -184,8 +184,16 @@ impl Desktop {
                 ),
                 c.muted_foreground,
             ));
-            for (k, v) in super::meeting::values(data, self.ms()) {
-                d = d.child(row().flex_wrap().justify_between().child(k).child(v));
+            for (k, v) in
+                super::meeting::cost_rows(data, self.ms(), super::meeting::CostView::Panel)
+            {
+                d = d.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(div().text_color(c.muted_foreground).child(k))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(v)),
+                );
             }
             if data["missing"].as_u64().unwrap_or_default() > 0 {
                 d = d.child(self.small(format!(
@@ -208,9 +216,15 @@ impl Desktop {
                             .gap_1p5()
                             .justify_between()
                             .child(format!("{label} × {}", count(&task["calls"])))
-                            .child(task_price(task)),
+                            .child(
+                                self.small(task["model"].as_str().unwrap_or_default().to_owned()),
+                            ),
                     )
-                    .child(self.small(task["model"].as_str().unwrap_or_default().to_owned()));
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(task_price(task)),
+                    );
                 let plan = count(&task["plan_calls"]);
                 if plan > 0 && plan < count(&task["calls"]) {
                     d = d.child(self.small(with_equivalent(
@@ -451,6 +465,14 @@ mod tests {
         let report = crate::costs::Report::load(&dir).unwrap();
         let rows = super::super::meeting::values(&serde_json::json!(report), 0);
         println!("{rows:?}");
+        let duration = crate::store::read(&dir).unwrap().duration;
+        let bar = super::super::meeting::cost_rows(
+            &serde_json::json!(report),
+            duration,
+            super::super::meeting::CostView::Bar,
+        );
+        println!("Bar {bar:?}");
+        assert!(bar.len() <= 4 && bar.iter().all(|(_, value)| !value.contains('×')));
         assert!(
             rows.iter()
                 .any(|(key, value)| *key == "Live LLM" && value.contains("API equiv. ≈"))

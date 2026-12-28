@@ -211,7 +211,7 @@ fn memory_schema() -> Value {
             "question_turn_ids":{"type":"array","items":id},"question_text":text,"intent":text,
             "speaker_independent":{"type":"boolean"},
             "state":{"enum":["open","partial","tentative","unknown","answered","negative","deferred"]},
-            "turn_id":id,"quote":text,"text":text,"summary":{"type":"string"},"id":text,"title":text,
+            "turn_id":id,"quote":text,"text":text,"summary":{"type":"string"},"id":text,"title":text,"revised_title":text,
             "known":text,"gaps":{"type":"array","items":text},"asked":{"type":"integer","minimum":0},
             "owner":text,"deadline":text,"replaces":text,"replaces_id":text,
             "opportunity":{"type":"object","properties":{"experiment":{"type":"string"},"kind":cue,"text":text,"intent":text,"why":text},"required":["kind","text","intent"]}
@@ -232,7 +232,7 @@ fn memory_schema() -> Value {
             "turn_id":id,"quote":text,"text":text,"replaces_quote":text
         },"required":["turn_id","quote","text"]}},
         "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","attempted","tested_passed","tested_failed","rejected","superseded"]}})),
-        "audio_checks":array(json!({"turn_id":id,"quote":text,"issue":{"enum":["missing_value","conflict","ambiguous_unit"]}})),
+        "audio_checks":array(json!({"turn_id":id,"quote":text,"issue":{"enum":["missing_value","conflict","ambiguous_unit","unclear_reference","unclear_wording"]}})),
         "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),
         "discoveries":array(json!({"turn_id":id,"kind":{"enum":["term","language"]},"value":text,"quote":text}))
     }})
@@ -310,6 +310,8 @@ fn request_body(
                 // its IDs together so each fresh batch carries both.
                 input["proofread"] = json!([{"turn_ids":review,
                     "audio_checks":"Flag missing numbers before units and conflicting measurements. Flag the first unconfirmed count followed by a repeated-letter size code (including plurals) as ambiguous_unit. The spoken quantity and the number of repeated letters can be confused. Explicitly confirmed codes and consistent inventory listings are clear.",
+                    "references":"Use unclear_reference for a clipped address or missing name, or garbled words that might be a proper noun. An explicit spoken definition can establish a sound-alike term: correct its spelling directly. For a possible named event supported only by general background knowledge, keep the claim generic and flag the garbled phrase. Check for an ordinary sound-alike.",
+                    "continuity":"Read adjacent turns as continuous speech. Correct a misheard pronoun when agreement and sound support it. Preserve repetitions at a cut for verification against continuous audio. Use unclear_wording for uncertain words.",
                     "task":"Before summarizing, return corrections for phonetic ASR mistakes. Prioritize stray foreign fragments, garbled words and out-of-context acronyms. Read across turns for the closest sound that fits the sentence. Keep genuine technical terms, language switches and the speaker's grammar."}]);
             }
             input["active_hints"] = json!(extra.active_hints);
@@ -366,6 +368,8 @@ For spoken_notes, capture explicit microphone requests by the local participant 
 When the participants refer back to an earlier turn, include support with earlier turn_id and exact quote pairs on the new change to recover relevant evidence in its timeline. When a participant refers to an on-screen label or message, use guidance.minuta.ui_labels and recent_status as spelling context, including across languages. For several nearby mistaken labels in one utterance, return a single correction spanning them, up to six words. Use the corrected meaning consistently in the board and hints, quoting the raw words for evidence. For corrections, propose minimal high-confidence recognition repairs supported by context. heard must be a unique exact raw substring. Set vocabulary true only for reusable canonical proper names, acronyms or technical terms. Set it false for inflected phrases, general prose and contextual rewrites. A useful correction is not necessarily a reusable term.
 Proofread the requested turns independently of topic changes. Put corrections immediately after hints, before changes. Reconstruct the spoken sentence across turn boundaries in its original language. An isolated foreign word, acronym or garbled syllables can be a sound-alike for ordinary speech. When sound, grammar and meaning strongly agree, make the repair explicit even if the gist is clear. Preserve genuine language switches, loanwords and relevant technical terms. Example for Polish "Eye teraz wracamy do domu" in a travel narrative: {"corrections":[{"turn_id":17,"heard":"Eye","likely":"I","reason":"Polish conjunction fits the sound and sentence","confidence":0.98,"vocabulary":false}]}. Copy heard from text including repeated spaces. Supply separate, non-overlapping repairs for distinct errors in a turn (up to six words per repair).
 For audio_checks, quote the suspect raw fragment in a proofread turn for verification against the recording. Flag a unit missing its number across a turn boundary (missing_value), a restated measurement with an unexplained change in digits or scale (conflict), or a size or unit whose repeated letters could be confused with the preceding quantity (ambiguous_unit). Check against earlier measurements and arithmetic. Reserve these checks for plausible recognition errors. Leave the uncertain wording for audio verification. For text corrections, read the result in place to catch words already supplied by either neighbor.
+When later evidence reveals the actual subject behind a fragmentary opening title, include revised_title on a quoted change with the existing id. Name the cumulative subject. Avoid a separate topic for the opening fragment.
+For audio_checks also use unclear_reference when recognizing a person, place or event would require guessing or a fragment appears to have lost a name. Use unclear_wording for uncertain sentence boundaries or sound-alike grammar errors. A familiar event associated with the subject is not evidence that it was named. Apply this to facts, summaries, corrections and vocabulary alike. During an audio recheck replace earlier guesses using corrected_text.
 For discoveries, give only high-confidence reusable technical terms or spoken language codes supported by a verbatim quote from each new turn. Use a canonical spelling for a term or an ISO language code for a language. Exclude ordinary names, inflected prose, and corrections already handled above. Do not infer language from a product name. Use stable turn_id throughout."#.to_owned()
         }
         "hint" => {

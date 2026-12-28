@@ -15,6 +15,7 @@ pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
 pub struct AudioCheck {
     pub raw: String,
     quotes: std::collections::BTreeSet<String>,
+    reference: bool,
 }
 
 impl AudioCheck {
@@ -73,6 +74,7 @@ pub fn merge_audio_checks(
             && current.raw == check.raw
         {
             current.quotes.append(&mut check.quotes);
+            current.reference |= check.reference;
         } else {
             checks.insert(id, check);
         }
@@ -91,7 +93,11 @@ pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> Au
             if quote.is_empty()
                 || !matches!(
                     check["issue"].as_str()?,
-                    "missing_value" | "conflict" | "ambiguous_unit"
+                    "missing_value"
+                        | "conflict"
+                        | "ambiguous_unit"
+                        | "unclear_reference"
+                        | "unclear_wording"
                 )
             {
                 return None;
@@ -108,12 +114,46 @@ pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> Au
                     AudioCheck {
                         raw: text.to_owned(),
                         quotes: [quote.to_owned()].into(),
+                        reference: check["issue"] == "unclear_reference",
                     },
                 )
             })
         });
     merge_audio_checks(&mut checks, flags);
     checks
+}
+
+// A compressed term or isolated fragment can hide more than a spelling
+// change. Check the original audio even if the same reply omitted its flag.
+pub fn check_shortened_references(checks: &mut AudioChecks, edits: &[store::TranscriptTurn]) {
+    for row in edits {
+        let Some(combined) = &row.correction else {
+            continue;
+        };
+        let changes = if row.memory_edits.is_empty() {
+            std::slice::from_ref(combined)
+        } else {
+            &row.memory_edits
+        };
+        for edit in changes {
+            if edit.likely.split_whitespace().count() < edit.heard.split_whitespace().count()
+                && (edit.vocabulary
+                    || (edit.heard == row.raw_text && edit.likely.split_whitespace().count() == 1))
+            {
+                merge_audio_checks(
+                    checks,
+                    [(
+                        row.turn_id,
+                        AudioCheck {
+                            raw: row.raw_text.clone(),
+                            quotes: [edit.heard.clone()].into(),
+                            reference: true,
+                        },
+                    )],
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -185,6 +225,92 @@ impl Turn {
                         .is_some_and(|check| check.raw == r.raw_text)
                     && self.text() == r.visible()
             })
+    }
+
+    fn apply_repair(&mut self, repaired: String) {
+        if let Some(row) = &mut self.layer {
+            row.display_text = repaired.clone();
+            row.memory_edits.clear();
+            row.correction = Some(store::Correction {
+                vocabulary: false,
+                heard: row.raw_text.clone(),
+                likely: repaired.clone(),
+                reason: "repair".into(),
+                source: "repair".into(),
+                confidence: 1.,
+            });
+        }
+        self.line = self.format_line(self.speaker(), &repaired);
+        self.repaired = true;
+    }
+
+    // A word can be decoded on both sides of a single cut. Equality only
+    // selects the recording to check, never authorizes deleting a word.
+    fn repeated_edge(&self, next: &Self) -> Option<&str> {
+        if self.end != next.start
+            || self.file != next.file
+            || self.offset != next.offset
+            || self.source != next.source
+            || self.speaker() != next.speaker()
+            || next.end.saturating_sub(self.start) > 30_000
+            || [self, next].iter().any(|t| {
+                t.repaired
+                    || t.estimated
+                    || t.start >= t.end
+                    || live::muted_line(&t.line)
+                    || t.layer.as_ref().is_none_or(|r| {
+                        r.manual_edit.is_some() || r.correction.is_some() || r.raw_text != t.text()
+                    })
+            })
+        {
+            return None;
+        }
+        let (prefix, last) = self.text().rsplit_once(char::is_whitespace)?;
+        let (first, rest) = next.text().split_once(char::is_whitespace)?;
+        (!prefix.trim().is_empty()
+            && !rest.trim().is_empty()
+            && !last.is_empty()
+            && last.chars().all(char::is_alphanumeric)
+            && last.to_lowercase() == first.to_lowercase())
+        .then_some(last)
+    }
+
+    fn joined_wording(&self, next: &Self, joined: &str) -> Option<(String, String)> {
+        let edge = self.repeated_edge(next)?;
+        let left = self.text().strip_suffix(edge)?.trim_end();
+        let (first, rest) = next.text().split_once(char::is_whitespace)?;
+        let words = joined.split_whitespace().collect::<Vec<_>>();
+        let split = left.split_whitespace().count();
+        let key = |w: &str| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        };
+        // Keep both original spellings and timings. Require the same word
+        // positions, a single occurrence and matching context after the cut.
+        if words.len() != split + next.text().split_whitespace().count()
+            || key(words[split]) != key(edge)
+            || words.iter().filter(|w| key(w) == key(edge)).count() != 1
+            || !words[split + 1..]
+                .iter()
+                .take(2)
+                .map(|w| key(w))
+                .eq(rest.split_whitespace().take(2).map(key))
+        {
+            return None;
+        }
+        let mut right = if words[split].to_lowercase() == first.to_lowercase() {
+            format!("{} {}", words[split], rest)
+        } else {
+            next.text().to_owned()
+        };
+        if right.ends_with('?')
+            && joined.ends_with('.')
+            && key(words.last()?) == key(right.split_whitespace().next_back()?)
+        {
+            right.pop();
+            right.push('.');
+        }
+        Some((left.to_owned(), right))
     }
 
     fn issue(&self, languages: &[String]) -> Option<&'static str> {
@@ -974,8 +1100,22 @@ impl Archive {
             })
             .map(|(i, _)| i)
             .collect();
+        let edges = self
+            .sheet
+            .turns
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| {
+                latest
+                    && id.is_none()
+                    && pair[0].file == self.latest
+                    && pair[0].repeated_edge(&pair[1]).is_some()
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let total = targets.len() + edges.len();
         for (n, &i) in targets.iter().enumerate() {
-            progress(n + 1, targets.len());
+            progress(n + 1, total);
             let turns = &self.sheet.turns;
             let turn = &turns[i];
             let mut range = turn.clone();
@@ -1004,9 +1144,33 @@ impl Archive {
             }
             let mut s = settings.clone();
             s.context.push_str("\nTranscribe only audible speech. Keywords guide spelling only. Return an empty transcript for silence or background playback.");
-            if let Some(previous) = before {
+            if let Some(previous) = before.filter(|t| !live::muted_line(&t.line)) {
                 s.context.push_str("\nPoprzednia wypowiedź: ");
                 s.context.extend(previous.text().chars().take(350));
+            }
+            if let Some(checks) = automatic
+                && turn.needs_audio_check(checks)
+                && turn
+                    .layer
+                    .as_ref()
+                    .is_some_and(|r| checks[&r.turn_id].reference)
+            {
+                let context = turns[i + 1..]
+                    .iter()
+                    .take_while(|t| t.start <= turn.end.saturating_add(20_000))
+                    .filter(same)
+                    .filter(|t| !live::muted_line(&t.line))
+                    .filter_map(|t| {
+                        t.layer
+                            .as_ref()
+                            .filter(|r| r.manual_edit.is_none())
+                            .map(|r| r.raw_text.as_str())
+                    })
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                s.context.push_str("\nListen for the boundary between a title and a name and use standard spellings for audible names. The following text is later context for spelling only, outside the audio clip: ");
+                s.context.extend(context.chars().take(450));
             }
             let mut sent = 0;
             let result = live::replay(&s, &clip.pcm, &mut sent).await;
@@ -1029,22 +1193,30 @@ impl Archive {
             if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
             }
-            let t = &mut self.sheet.turns[i];
-            let repaired = clean(&replacement)?;
-            if let Some(row) = &mut t.layer {
-                row.display_text = repaired.clone();
-                row.memory_edits.clear();
-                row.correction = Some(store::Correction {
-                    vocabulary: false,
-                    heard: row.raw_text.clone(),
-                    likely: repaired.clone(),
-                    reason: "repair".into(),
-                    source: "repair".into(),
-                    confidence: 1.,
-                });
+            self.sheet.turns[i].apply_repair(clean(&replacement)?);
+        }
+        for (n, i) in edges.into_iter().enumerate() {
+            progress(targets.len() + n + 1, total);
+            let pair = &mut self.sheet.turns[i..=i + 1];
+            if pair[0].repeated_edge(&pair[1]).is_none() {
+                continue;
             }
-            t.line = t.format_line(t.speaker(), &repaired);
-            t.repaired = true;
+            let mut range = pair[0].clone();
+            range.end = pair[1].end;
+            let clip = range.read_clip(dir, true)?;
+            let mut s = settings.clone();
+            s.context.push_str("\nTranscribe this continuous clip verbatim, preserving intentional repetitions and sentence punctuation.");
+            let mut sent = 0;
+            let result = live::replay(&s, &clip.pcm, &mut sent).await;
+            if sent > 0 {
+                bill(sent)?
+            }
+            if let Some((left, right)) = pair[0].joined_wording(&pair[1], &result?) {
+                pair[0].apply_repair(left);
+                if right != pair[1].text() {
+                    pair[1].apply_repair(right);
+                }
+            }
         }
         Ok(())
     }
@@ -1231,6 +1403,68 @@ fn acceptable(turn: &Turn, value: &str, languages: &[String], keywords: &[String
 mod tests {
     use super::*;
     #[test]
+    fn adjacent_repetition_requires_continuous_audio_and_the_same_speaker() {
+        let row = |id, start, text: &str| Turn {
+            start,
+            end: start + 1500,
+            file: "audio.flac".into(),
+            source: 1,
+            line: format!("[00:00] Ada · {text}"),
+            layer: Some(store::TranscriptTurn::new(id, text)),
+            ..Default::default()
+        };
+        let left = row(1, 0, "We met Jo, who");
+        let right = row(2, 1500, "Who sent the notes?");
+        let joined = "We met Jo, who sent the notes.";
+        assert_eq!(
+            left.joined_wording(&right, joined),
+            Some(("We met Jo,".into(), "who sent the notes.".into()))
+        );
+        for ambiguous in [
+            "We met Jo, who who sent the notes.",
+            "We met Jo, who sent more files.",
+            "We met Jo.",
+        ] {
+            assert!(left.joined_wording(&right, ambiguous).is_none());
+        }
+        for case in 0..5 {
+            let mut r = right.clone();
+            match case {
+                0 => r.start += 1,
+                1 => r.source = 0,
+                2 => r.file = "audio-2.flac".into(),
+                3 => r.line = r.format_line("Ben", r.text()),
+                _ => r.layer.as_mut().unwrap().manual_edit = Some(r.text().into()),
+            }
+            assert!(left.repeated_edge(&r).is_none());
+        }
+    }
+
+    #[test]
+    fn shorter_reference_edits_are_checked_even_without_a_separate_model_flag() {
+        let mut row = store::TranscriptTurn::new(1, "Two syllables");
+        row.correction = Some(store::Correction {
+            heard: row.raw_text.clone(),
+            likely: "Title".into(),
+            source: "memory".into(),
+            confidence: 0.99,
+            vocabulary: false,
+            reason: "context".into(),
+        });
+        let mut checks = AudioChecks::new();
+        check_shortened_references(&mut checks, std::slice::from_ref(&row));
+        assert!(checks[&1].reference);
+        assert!(checks[&1].quotes.contains(&row.raw_text));
+        row.raw_text.push_str(" in a sentence.");
+        checks.clear();
+        check_shortened_references(&mut checks, std::slice::from_ref(&row));
+        assert!(checks.is_empty());
+        row.correction.as_mut().unwrap().vocabulary = true;
+        check_shortened_references(&mut checks, &[row]);
+        assert!(checks[&1].reference);
+    }
+
+    #[test]
     fn audio_checks_require_current_quoted_unedited_speech() {
         use serde_json::json;
         let turns = [
@@ -1288,6 +1522,7 @@ mod tests {
     #[test]
     fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
         let check = AudioCheck {
+            reference: false,
             raw: "Meter reed 15 volts todai".into(),
             quotes: ["15 volts".into()].into(),
         };
