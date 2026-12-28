@@ -1899,7 +1899,7 @@ mod tests {
             ..Default::default()
         };
         for mode in ["summary", "final", "ask"] {
-            let body = request_body("gpt-test", mode, "", "", "Cost?", "", &extra)
+            let body = request_body("gpt-test", mode, "", "", "Meeting", "Cost?", &extra)
                 .unwrap()
                 .to_string();
             assert!(body.contains("plan_equivalent.usd") && body.contains("hypothetical"));
