@@ -506,9 +506,9 @@ mod tests {
     fn saved_plan_costs() {
         let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COST_DIR").unwrap());
         let report = crate::costs::Report::load(&dir).unwrap();
-        let rows = super::super::meeting::values(&serde_json::json!(report), 0);
-        println!("{rows:?}");
         let duration = crate::store::read(&dir).unwrap().duration;
+        let rows = super::super::meeting::values(&serde_json::json!(report), duration);
+        println!("{rows:?}");
         let bar = super::super::meeting::cost_rows(
             &serde_json::json!(report),
             duration,

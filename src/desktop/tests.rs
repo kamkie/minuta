@@ -2531,7 +2531,14 @@ fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
-    for width in [560., 760., 1600., 3673.] {
+    for (width, language) in [
+        (400., "pl"),
+        (560., "en"),
+        (760., "en"),
+        (760., "pl"),
+        (1600., "pl"),
+        (3673., "en"),
+    ] {
         cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
@@ -2539,6 +2546,7 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
                 v.sidebar = false;
                 v.prefs.metrics = true;
                 v.begin_session();
+                crate::i18n::set_ui_language(language);
                 v.meter["ms"] = serde_json::json!(60_000);
                 v.meter["costs"] = serde_json::json!({"audio_usd":0.05,"tasks":[
                     {"mode":"memory","calls":48,"plan_calls":48,"input":1000,"cached":960,
