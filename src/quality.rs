@@ -725,6 +725,8 @@ fn parse_time(line: &str) -> Option<u64> {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Archive {
     sheet: Sheet,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    voice_tracks: std::collections::BTreeMap<u64, crate::voices::VoiceTrack>,
     undo: Option<Sheet>,
     languages: Vec<String>,
     latest: String,
@@ -1018,6 +1020,9 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
         .into());
     }
     archive.latest = file.into();
+    if let Some(track) = c.voice_track() {
+        archive.voice_tracks.insert(c.offset_ms, track);
+    }
     archive.languages = settings.languages.clone();
     archive.model = settings.model.clone();
     archive.undo = None;

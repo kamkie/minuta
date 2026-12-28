@@ -40,9 +40,19 @@ impl Turn {
             self.text()
         }
     }
-    fn attribute(&mut self, labels: WordLabels, offset: u64) -> bool {
+    fn attribute(
+        &mut self,
+        labels: WordLabels,
+        offset: u64,
+        names: Option<&std::collections::BTreeMap<u8, String>>,
+    ) -> bool {
         let text = self.text();
-        let mut parts = speaker_parts(text, labels, offset);
+        let mut parts = parts_with(text, labels, |id| {
+            names
+                .and_then(|m| m.get(&id))
+                .cloned()
+                .unwrap_or_else(|| label(id, offset))
+        });
         let name = if parts.len() == 1 {
             parts.pop().unwrap().speaker
         } else {
@@ -58,6 +68,10 @@ impl Turn {
 }
 
 pub(crate) fn speaker_parts(text: &str, labels: WordLabels, offset: u64) -> Vec<SpeakerPart> {
+    parts_with(text, labels, |id| label(id, offset))
+}
+
+fn parts_with(text: &str, labels: WordLabels, name: impl Fn(u8) -> String) -> Vec<SpeakerPart> {
     let mut parts: Vec<SpeakerPart> = Vec::new();
     // Keep the exact punctuation and intervening whitespace of the saved text.
     let mut space = true;
@@ -77,7 +91,7 @@ pub(crate) fn speaker_parts(text: &str, labels: WordLabels, offset: u64) -> Vec<
         } else {
             starts.next().unwrap()
         };
-        let speaker = label(id, offset);
+        let speaker = name(id);
         if let Some(part) = parts.last_mut().filter(|p| p.speaker == speaker) {
             part.text.push_str(&text[from..end]);
         } else {
@@ -120,11 +134,22 @@ impl Archive {
         if rows.is_empty() {
             return Ok(0);
         }
-        let offset = crate::voices::Timeline::resume(&retained).last_number();
-        let result = crate::voices::align(files, &rows, &self.languages, progress).await?;
+        let offset = crate::voices::Timeline::resume(&retained)
+            .last_number()
+            .max(
+                self.voice_tracks
+                    .values()
+                    .map(|t| t.last_number())
+                    .max()
+                    .unwrap_or_default(),
+            );
+        let result =
+            crate::voices::align(files, &rows, &self.languages, &self.voice_tracks, progress)
+                .await?;
         let mut changed = 0;
-        for (i, labels) in indices.into_iter().zip(result) {
-            changed += usize::from(self.sheet.turns[i].attribute(labels, offset));
+        for (i, labels) in indices.into_iter().zip(result.turns) {
+            let turn = &mut self.sheet.turns[i];
+            changed += usize::from(turn.attribute(labels, offset, result.names.get(&turn.offset)));
         }
         Ok(changed)
     }
@@ -172,8 +197,8 @@ mod tests {
         };
         assert!(t.assignable());
         let labels = vec![(1000, 1), (1300, 1), (1550, 1), (2320, 2), (3200, 1)];
-        assert!(t.attribute(labels.clone(), 3));
-        assert!(!t.attribute(labels, 3));
+        assert!(t.attribute(labels.clone(), 3, None));
+        assert!(!t.attribute(labels, 3, None));
         let r = t.layer.as_ref().unwrap();
         assert_eq!(r.turn_id, row.turn_id);
         assert_eq!(r.raw_text, row.raw_text);
@@ -209,7 +234,7 @@ mod tests {
         t.layer = Some(edited);
         assert!(t.assignable());
         assert_eq!(t.alignment_text(), "");
-        assert!(t.attribute(vec![(1000, 2)], 0));
+        assert!(t.attribute(vec![(1000, 2)], 0, None));
         assert!(t.speaker().ends_with(" 2 (?)"));
         assert_eq!(t.text(), text);
         t.layer = Some(row);

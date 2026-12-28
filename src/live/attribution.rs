@@ -14,6 +14,10 @@ pub(super) struct Identities {
 }
 
 impl Captions {
+    pub fn voice_track(&self) -> Option<crate::voices::VoiceTrack> {
+        crate::voices::VoiceTrack::capture(&self.voices, &self.identities.known)
+    }
+
     pub(crate) fn apply_split(
         &mut self,
         dir: &std::path::Path,

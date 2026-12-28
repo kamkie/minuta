@@ -330,7 +330,8 @@ def offline():
             aligners[lang] = load_aligner(lang)
         labels = align_words(aligners[lang], text, audio, start, end, ids)
         results.append(labels if any(v for _, v in labels) else [[start, dominant(ids, start, end)]])
-    return {"language":list(aligners), "turns":results}
+    return {"language":list(aligners), "turns":results,
+            "frames":ids.tolist() if request.get("frames") else []}
 
 
 if __name__ == "__main__":

@@ -187,6 +187,20 @@ async fn nemotron_before_stop() {
     let meeting = crate::store::read(&root).unwrap();
     crate::store::save(dest, &meeting).unwrap();
     crate::quality::capture(dest, &feed.lock().unwrap(), "audio.flac", &config()).unwrap();
+    // Simulate one turn awaiting alignment when Stop cancelled the worker.
+    // Its identity must come from the live timeline, not a stored split.
+    let pending = match meeting.id.as_str() {
+        "20261228221713101" => Some(9),
+        "20261228195809649" => Some(17),
+        _ => None,
+    };
+    if let Some(id) = pending {
+        let mut rows = crate::store::document(dest).unwrap().turns;
+        let turn = rows.iter_mut().find(|r| r.turn_id == id).unwrap();
+        assert!(turn.dialogue.len() >= 2);
+        turn.dialogue.clear();
+        crate::store::save_turns(dest, &rows).unwrap();
+    }
     let doc = crate::store::document(dest).unwrap();
     let mut archive =
         crate::quality::Archive::load(dest, &doc.transcript, ms, &meeting.language).unwrap();
@@ -198,6 +212,20 @@ async fn nemotron_before_stop() {
     archive.commit(dest, &before, &doc.transcript).unwrap();
     crate::store::export(dest).unwrap();
     let after = crate::store::document(dest).unwrap();
+    if let Some(id) = pending {
+        let turn = after.turns.iter().find(|r| r.turn_id == id).unwrap();
+        let names = turn
+            .dialogue
+            .iter()
+            .map(|p| &p.speaker)
+            .filter(|s| !crate::speakers::automatic_label(s))
+            .collect::<BTreeSet<_>>();
+        assert!(
+            names.len() >= 2,
+            "missing retrospective names for pending turn {id}"
+        );
+        println!("Recovered {} names in pending turn {id}", names.len());
+    }
     assert_eq!(doc.turns.len(), after.turns.len());
     for (old, new) in doc.turns.iter().zip(&after.turns) {
         assert_eq!(old.turn_id, new.turn_id);

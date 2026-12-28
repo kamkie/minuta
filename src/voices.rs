@@ -17,7 +17,7 @@ use tokio::{
 
 mod nemotron;
 mod turns;
-pub use nemotron::{WordLabels, align, enhanced};
+pub use nemotron::{VoiceTrack, WordLabels, align, enhanced};
 
 fn legacy() -> Option<PathBuf> {
     let path = crate::runtime_dir("pyannote")?;
