@@ -533,6 +533,33 @@ pub(super) fn merge(
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
+            // A quoted revision can stand alone, even when the accompanying
+            // fact duplicates a personal note. Keep the stable topic ID.
+            let item = &state.topics[i];
+            let revised = field(change, "revised_title", 180);
+            let revised_key = hint_key(&revised);
+            if !revised_key.is_empty()
+                && explicit.is_some_and(|id| {
+                    item.fields.get("id").is_some_and(|v| *v == id)
+                        && !super::merge::reserved(memory, id)
+                })
+                && old.is_some_and(|prior| {
+                    prior.title == item.title
+                        && prior.fields.get("manual") == item.fields.get("manual")
+                        && prior.fields.get("automatic_title") == Some(&Value::Bool(true))
+                })
+                && item.fields.get("automatic_title") == Some(&Value::Bool(true))
+                && item.fields.get("manual") != Some(&Value::Bool(true))
+                && !removed(memory, &revised)
+                && super::merge::alias(memory, &revised_key).is_none()
+                && !state
+                    .topics
+                    .iter()
+                    .any(|t| hint_key(&t.title) == revised_key)
+            {
+                state.topics[i].title = revised;
+                updated.insert(i);
+            }
             let item = &state.topics[i];
             let returning = supplement
                 || revised_answer
@@ -839,25 +866,6 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
-            let revised = field(change, "revised_title", 180);
-            let revised_key = hint_key(&revised);
-            if !revised_key.is_empty()
-                && explicit.is_some_and(|id| {
-                    item.fields.get("id").is_some_and(|v| *v == id)
-                        && !super::merge::reserved(memory, id)
-                })
-                && old.is_some_and(|prior| prior.title == item.title)
-                && item.fields.get("automatic_title") == Some(&Value::Bool(true))
-                && item.fields.get("manual") != Some(&Value::Bool(true))
-                && !removed(memory, &revised)
-                && super::merge::alias(memory, &revised_key).is_none()
-                && !state
-                    .topics
-                    .iter()
-                    .any(|t| hint_key(&t.title) == revised_key)
-            {
-                item.title = revised;
-            }
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.
             updated.insert(i);
@@ -1549,6 +1557,34 @@ mod tests {
         merge(&mut board,&[],&turns,0..1,&json!({"changes":[{"title":"Blue wrapping","turn_id":1,"quote":"Blue wrapping","text":"Blue wrapping"}]}),Some("")).unwrap();
         let id = board.topics[0].fields["id"].clone();
         let delta = json!({"changes":[{"id":id,"turn_id":2,"quote":"packaging policy","text":"The policy changed","revised_title":"Packaging policy"}]});
+        let title_only = json!({"changes":[{"id":id,"turn_id":2,"quote":"packaging policy","revised_title":"Packaging policy"}]});
+        let mut renamed = board.clone();
+        merge(
+            &mut renamed,
+            &board.topics,
+            &turns,
+            1..2,
+            &title_only,
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(renamed.topics[0].title, "Packaging policy");
+        assert_eq!(
+            renamed.topics[0].related.len(),
+            board.topics[0].related.len()
+        );
+        let mut stale = board.clone();
+        stale.topics[0].title = "Edited".into();
+        merge(
+            &mut stale,
+            &board.topics,
+            &turns,
+            1..2,
+            &title_only,
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(stale.topics[0].title, "Edited");
         for protected in [true, false] {
             let mut state = board.clone();
             if protected {
