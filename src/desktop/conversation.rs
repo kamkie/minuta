@@ -1035,18 +1035,20 @@ pub(super) fn reconcile_turns(
 // A replacement may include words already outside its quoted span. Trim the
 // overlap from the replacement only, leaving the original speech untouched.
 fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
+    fn key(word: &str) -> Option<String> {
+        let word = word.trim_matches(['.', ',', '?', '!', ':', ';']);
+        (!word.is_empty()).then(|| word.to_lowercase())
+    }
     fn tokens(s: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
-        s.split_whitespace()
-            .map(|w| w.trim_matches(['.', ',', '?', '!', ':', ';']))
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
+        s.split_whitespace().filter_map(key)
     }
     let words = likely.split_whitespace().collect::<Vec<_>>();
-    let keys = tokens(likely).collect::<Vec<_>>();
-    if keys.len() != words.len() {
-        return heard.to_owned();
-    }
-    let prefix = (1..words.len())
+    let (indices, keys): (Vec<_>, Vec<_>) = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, word)| key(word).map(|k| (i, k)))
+        .unzip();
+    let prefix = (1..keys.len())
         .rev()
         .find(|&n| {
             tokens(left)
@@ -1056,25 +1058,31 @@ fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
                 && !tokens(heard).take(n).eq(keys[..n].iter().cloned())
         })
         .unwrap_or(0);
-    let end = (1..words.len())
+    let end = (1..keys.len())
         .find(|&i| {
-            let n = words.len() - i;
+            let n = keys.len() - i;
             tokens(right).take(n).eq(keys[i..].iter().cloned())
                 && !tokens(heard)
                     .rev()
                     .take(n)
                     .eq(keys[i..].iter().rev().cloned())
         })
-        .unwrap_or(words.len());
-    if prefix == 0 && end == words.len() {
+        .unwrap_or(keys.len());
+    if prefix == 0 && end == keys.len() {
         return likely.to_owned();
     }
     // At equal length a repetition can be intentional. Leave the ambiguous
     // span as heard instead of shortening what the speaker said.
-    if end.saturating_sub(prefix) < heard.split_whitespace().count() {
+    if end <= prefix || end - prefix < tokens(heard).count() {
         return heard.to_owned();
     }
-    words[prefix..end].join(" ")
+    let start_word = if prefix == 0 { 0 } else { indices[prefix] };
+    let end_word = if end == keys.len() {
+        words.len()
+    } else {
+        indices[end - 1] + 1
+    };
+    words[start_word..end_word].join(" ")
 }
 
 pub(super) fn corrections(
@@ -1585,6 +1593,9 @@ mod tests {
     fn corrections_trim_only_added_context_at_the_splice() {
         for (raw, heard, likely, want) in [
             ("Gen need those", "Gen", "you need", "you need those"),
+            ("Vous vené ?", "vené ?", "venez ?", "Vous venez ?"),
+            ("Vous vené ?", "vené ?", "vous venez ?", "Vous venez ?"),
+            ("Gen need those", "Gen", "you , need", "you need those"),
             (
                 "Jen eat need those",
                 "Jen eat",
