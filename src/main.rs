@@ -296,7 +296,7 @@ fn account_status() -> serde_json::Value {
             }
         })
     };
-    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"voices":voices::installed()})
+    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
 }
 
 async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
@@ -382,7 +382,9 @@ fn previous(dir: &std::path::Path, id: &str) -> Result<(Meeting, live::Feed)> {
     }
     let doc = store::document(dir)?;
     costs::Report::load_for_update(dir)?;
+    let expanded = store::dialogue(&doc.transcript, &doc.turns);
     let feed = live::Captions::resume(doc.transcript, meeting.duration);
+    feed.lock().unwrap().voices.reserve_labels(&expanded);
     feed.lock().unwrap().prefix_turns = doc.turns;
     Ok((meeting, feed))
 }
@@ -723,6 +725,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
                 ).to_string()),
             }
         }
+        let use_speakers=settings.voices && voices::enhanced();
         let folder=dir.clone();
         let (c,quality)=tokio::task::spawn_blocking(move||{
             let result=quality::capture(&folder,&c,&file,&settings);
@@ -753,7 +756,8 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         errors.extend(quality.err());
         errors.extend(store::export(&dir).err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready}))
+        let speakers=ready && use_speakers && c.spans.keys().any(|&(_,src)|src==1);
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers}))
     }
     .await;
     *app.processing.lock().unwrap() = false;
@@ -1044,6 +1048,7 @@ async fn quality_check(
     expected: String,
     action: quality::Action,
     proofreader: Option<String>,
+    speakers: bool,
     on_progress: ReplyStream<(usize, usize)>,
 ) -> Result<serde_json::Value> {
     let _guard = app.question.try_lock().map_err(|_| {
@@ -1081,7 +1086,7 @@ async fn quality_check(
         let old_cost = costs::Report::load(&dir);
         let mut warning = None;
         match action {
-            quality::Action::Inspect => {}
+            quality::Action::Inspect | quality::Action::FinishSpeakers => {}
             quality::Action::ImproveSpeakers => {
                 let changed = archive
                     .improve_speakers(&dir, |n, count| {
@@ -1151,6 +1156,16 @@ async fn quality_check(
                 }
             }
             other => archive.edit(other)?,
+        }
+        if speakers
+            && let Err(error) = archive
+                .analyze_speakers(&dir, true, |n, count| {
+                    let _ = on_progress.send((n, count));
+                })
+                .await
+        {
+            warning =
+                Some(warning.map_or_else(|| error.clone(), |prior| format!("{prior} {error}")));
         }
         let _billing = app.billing.lock().unwrap();
         archive.commit(&dir, &before, &expected)?;

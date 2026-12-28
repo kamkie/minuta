@@ -90,6 +90,8 @@ For a short Windows output recording, set `MINUTA_TEST_HOME` to a directory cont
 
 ### Optional checks
 
+For the local Nemotron and WhisperX checks, run `./speakers.ps1` then set `MINUTA_TEST_HOME` to the absolute path of `dist`. Set `MINUTA_SPEAKER_AUDIO` to the December 28 three-speaker recording's stereo `audio.flac`. Set `MINUTA_SPEAKER_MEETINGS` to a semicolon-separated list of saved meeting directories. Run `cargo test --locked --release --bin minuta nemotron_ -- --ignored --nocapture`. The two tests replay the local packet stream and run the post-stop pass on disposable copies, including export and undo checks. The original source turns stay aligned by ID, with within-turn changes stored in `turns.json`.
+
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |

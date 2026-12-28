@@ -464,7 +464,8 @@ impl Desktop {
         let same = lines
             .iter()
             .zip(self.lines.iter())
-            .take_while(|(a, b)| a == b)
+            .zip(rows.iter().zip(self.turns.iter()))
+            .take_while(|((a, b), (r, s))| a == b && r.dialogue == s.dialogue)
             .count();
         let ids = self
             .turns
@@ -999,6 +1000,7 @@ impl Desktop {
                 v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
+                    v.session.pending_speakers = status["speakers"] == true;
                     v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
                         && v.get("speech", cx).starts_with("gpt-");
@@ -1442,6 +1444,8 @@ impl Desktop {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
         let automatic = matches!(&action, Edit::Repair { latest: true, .. });
+        let speakers = matches!(&action, Edit::FinishSpeakers)
+            || (automatic && std::mem::take(&mut self.session.pending_speakers));
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
         let proofreader = (automatic
             && self.prefs.analysis
@@ -1453,7 +1457,7 @@ impl Desktop {
         self.ui.progress_count = None;
         self.busy = Some(match &action {
             Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
-            Edit::ImproveSpeakers => {
+            Edit::ImproveSpeakers | Edit::FinishSpeakers => {
                 tr("Analyzing the full recording…", "Analizuję całe nagranie…")
             }
             Edit::Inspect => tr("Checking the transcript…", "Sprawdzam transkrypcję…"),
@@ -1478,6 +1482,7 @@ impl Desktop {
                     text,
                     action,
                     proofreader,
+                    speakers,
                     crate::ReplyStream::new(tx),
                 )
                 .await?;
@@ -1523,7 +1528,7 @@ impl Desktop {
                     v.review = data;
                     v.editing = None;
                     v.speaker_target = None;
-                    let changed = text != v.transcript;
+                    let changed = text != v.transcript || *v.turns != rows;
                     if automatic
                         && changed
                         && v.session.finishing
@@ -2155,7 +2160,11 @@ impl Desktop {
                 Some(channel),
             )?;
             if let Some(updated) = result {
-                self.update_captions(updated, (*self.turns).clone(), cx);
+                let mut rows = (*self.turns).clone();
+                if let Some(row) = rows.get_mut(n) {
+                    row.dialogue.clear();
+                }
+                self.update_captions(updated, rows, cx);
                 if !self.topics.topics.is_empty() {
                     self.save_topics(cx)?;
                 }

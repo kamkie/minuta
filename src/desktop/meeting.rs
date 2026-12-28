@@ -600,9 +600,17 @@ impl Desktop {
             }
             if let Some(state) = self.meter["voices"].as_str() {
                 status.push(match state {
-                    "failed" => t("pyannote unavailable").to_string(),
-                    "starting" => t("Starting pyannote…").into(),
-                    _ => format!("pyannote · {}", self.meter["voiceCount"]),
+                    "failed" => t("Speaker detection unavailable").to_string(),
+                    "starting" => t("Starting speaker detection…").into(),
+                    _ => format!(
+                        "{} · {}",
+                        if self.accounts["nemotron"] == true {
+                            "Nemotron 3"
+                        } else {
+                            "pyannote"
+                        },
+                        self.meter["voiceCount"]
+                    ),
                 });
             }
             if let Some(name) = self.meter["speaker"].as_str() {
@@ -833,8 +841,11 @@ impl Desktop {
                     cx,
                 ));
             }
-            if !speaker.is_empty() {
-                let name = if speaker == "Ja" {
+            let dialogue = turns.get(i).and_then(|row| row.dialogue_text(line, "\n"));
+            if !speaker.is_empty() && (dialogue.is_none() || editable) {
+                let name = if dialogue.is_some() {
+                    t("Edit whole turn").to_owned()
+                } else if speaker == "Ja" {
                     local_name.clone()
                 } else {
                     lang.speaker(speaker).to_owned()
@@ -906,15 +917,14 @@ impl Desktop {
                     r = r.child(person.max_w(relative(0.35)));
                 }
             }
+            let body = dialogue
+                .map(|s| lang.transcript(&s))
+                .unwrap_or_else(|| lang.caption(text).into_owned());
             slot.child(
                 r.child(
                     div().min_w_0().flex_1().child(
-                        SelectableText::with_handle(
-                            ("caption", i),
-                            selection.clone(),
-                            lang.caption(text).into_owned(),
-                        )
-                        .document_order(i as u64),
+                        SelectableText::with_handle(("caption", i), selection.clone(), body)
+                            .document_order(i as u64),
                     ),
                 ),
             )

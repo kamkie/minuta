@@ -15,7 +15,10 @@ use tokio::{
     time::timeout,
 };
 
-fn runtime() -> Option<PathBuf> {
+mod nemotron;
+pub use nemotron::{WordLabels, align, enhanced};
+
+fn legacy() -> Option<PathBuf> {
     let path = crate::runtime_dir("pyannote")?;
     ["env/Scripts/python.exe", "model.onnx", "embedding.onnx"]
         .iter()
@@ -24,7 +27,7 @@ fn runtime() -> Option<PathBuf> {
 }
 
 pub fn installed() -> bool {
-    runtime().is_some()
+    enhanced() || legacy().is_some()
 }
 
 // Ordered non-overlapping intervals. ID zero represents overlap or uncertainty.
@@ -35,6 +38,7 @@ pub struct Timeline {
     pub status: Option<&'static str>,
     pub revision: u64,
     pub count: usize,
+    separate: bool,
     offset: u64,
     through: u64,
     spans: Vec<Span>,
@@ -82,7 +86,10 @@ impl Timeline {
         let voiced = totals.iter().sum::<u64>();
         let (id, &best) = totals.iter().enumerate().skip(1).max_by_key(|(_, n)| *n)?;
         // One label per transcription turn. Keep mixed or short turns generic.
-        if best < 550 || best * 10 < voiced * 7 {
+        if best < 550
+            || best * 10 < voiced * 7
+            || self.separate && totals.iter().skip(1).filter(|&&ms| ms >= 320).count() > 1
+        {
             return None;
         }
         Some(format!(
@@ -117,7 +124,7 @@ pub async fn full_track(
     mut progress: impl FnMut(usize, usize),
 ) -> crate::store::Result<Timeline> {
     use crate::i18n::tr;
-    let root = runtime().ok_or(tr(
+    let root = legacy().ok_or(tr(
         "Speaker detection is unavailable.",
         "Wykrywanie mówców jest niedostępne.",
     ))?;
@@ -236,7 +243,7 @@ impl Worker {
         feed.lock().unwrap().voices.status = Some("starting");
         let (feed, dir) = (feed.clone(), dir.to_owned());
         task.spawn(async move {
-            let result = run(runtime(), rx, &feed, &dir).await;
+            let result = run(nemotron::runtime().or_else(legacy), rx, &feed, &dir).await;
             if let Err(error) = &result {
                 failed(&feed, &dir, error.kind());
             }
@@ -296,8 +303,13 @@ async fn run(
 ) -> io::Result<()> {
     let root = root.ok_or(io::ErrorKind::NotFound)?;
     let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
+    let worker = if root.join("sortformer.onnx").is_file() {
+        include_str!("nemotron.py")
+    } else {
+        include_str!("voices.py")
+    };
     cmd.current_dir(&root)
-        .args(["-I", "-B", "-u", "-c", include_str!("voices.py")])
+        .args(["-I", "-B", "-u", "-c", worker])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -314,7 +326,11 @@ async fn run(
         Some("models") => return Err(io::ErrorKind::InvalidInput.into()),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     }
-    feed.lock().unwrap().voices.status = Some("ready");
+    {
+        let mut captions = feed.lock().unwrap();
+        captions.voices.status = Some("ready");
+        captions.voices.separate = root.join("sortformer.onnx").is_file();
+    }
     crate::diagnostics::speech(dir, "voices_ready", 1, 0, false);
     let writer = async move {
         let mut active = false;
@@ -415,6 +431,43 @@ mod tests {
         live::complete(&feed, path, 1, 3000, "Third").unwrap();
         apply(&feed, path, 4500, vec![(3000, 4500, 2)]).unwrap();
         assert_eq!(feed.lock().unwrap().voices.revision, before);
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses a local Nemotron installation and the mixed English fixture"]
+    async fn nemotron_live_packets() {
+        let path = PathBuf::from(std::env::var_os("MINUTA_SPEAKER_AUDIO").unwrap());
+        let duration = crate::recording::duration_ms(&path).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        let (tx, rx) = mpsc::channel(160);
+        let send = async {
+            for start in (0..duration).step_by(30000) {
+                let clip =
+                    crate::recording::computer_clip(&path, start, (duration - start).min(30000))
+                        .unwrap();
+                for (n, chunk) in clip.chunks(1200).enumerate() {
+                    let mut packet = chunk.to_vec();
+                    packet.resize(1200, 0);
+                    tx.send((start + n as u64 * 50, packet)).await.unwrap();
+                }
+            }
+            drop(tx)
+        };
+        let (result, ()) = tokio::join!(run(nemotron::runtime(), rx, &feed, dir.path()), send);
+        result.unwrap();
+        let c = feed.lock().unwrap();
+        let v = &c.voices;
+        println!(
+            "{} voices through {}ms, {} segments",
+            v.count,
+            v.through,
+            v.spans.len()
+        );
+        assert_eq!(v.count, 3);
+        assert_eq!(v.through, duration.div_ceil(50) * 50);
+        assert!(v.label(81050, 96500).is_none());
+        assert!(v.label(82000, 84400).is_some());
     }
 
     #[tokio::test]

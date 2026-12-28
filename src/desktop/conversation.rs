@@ -902,9 +902,17 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     }) else {
         return false;
     };
+    let mut matched = rows[i]
+        .parts(lines[i])
+        .iter()
+        .filter(|p| p.text.contains(quote));
+    let speaker = match (matched.next(), matched.next()) {
+        (Some(part), None) => part.speaker.as_str(),
+        _ => actions::split_line(lines[i]).1,
+    };
     v["turn_id"] = json!(rows[i].turn_id);
     v["index"] = json!(i);
-    v["speaker"] = json!(actions::split_line(lines[i]).1);
+    v["speaker"] = json!(speaker);
     true
 }
 

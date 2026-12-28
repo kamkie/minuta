@@ -393,11 +393,19 @@ pub(super) fn t(key: &str) -> &str {
         "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority." => {
             "Po kilku sekundach nadaje numery mówcom w dźwięku z komputera. Nazwy z Teams i ręczne poprawki mają pierwszeństwo."
         }
-        "Run pyannote.ps1 to install speaker detection, then restart Minuta." => {
-            "Uruchom pyannote.ps1, aby zainstalować rozpoznawanie mówców, a następnie uruchom Minutę ponownie."
+        "Local speakers · Nemotron 3 + WhisperX" => {
+            "Lokalne rozpoznawanie mówców · Nemotron 3 + WhisperX"
         }
-        "Starting pyannote…" => "Uruchamiam pyannote…",
-        "pyannote unavailable" => "pyannote niedostępne",
+        "Local speaker detection" => "Lokalne rozpoznawanie mówców",
+        "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority." => {
+            "Rozpoznaje głosy z komputera na żywo. Po zatrzymaniu rozdziela wypowiedzi mówców. Nazwy z Teams i ręczne poprawki mają pierwszeństwo."
+        }
+        "Run speakers.ps1 to install local speaker detection, then restart Minuta." => {
+            "Uruchom speakers.ps1, aby zainstalować rozpoznawanie mówców, a następnie uruchom Minutę ponownie."
+        }
+        "Starting speaker detection…" => "Uruchamiam rozpoznawanie mówców…",
+        "Speaker detection unavailable" => "Rozpoznawanie mówców niedostępne",
+        "Edit whole turn" => "Edytuj całą wypowiedź",
         "One-on-one" => "Rozmowa 1:1",
         "Remote speaker" => "Rozmówca z komputera",
         "Detect from Teams" => "Wykryj z Teams",

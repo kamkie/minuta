@@ -288,6 +288,13 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
     let old = fs::read_to_string(&path).map_err(message)?;
     let mut new = old.clone();
     relabel(&mut new, index, expected, name)?;
+    let rows = load_turns(dir, &old)?;
+    let mut next = rows.clone();
+    let clear = next.get_mut(index).is_some_and(|row| {
+        let changed = !row.dialogue.is_empty();
+        row.dialogue.clear();
+        changed
+    });
     let export = dir.join("Minuta.md");
     let markdown = match fs::read_to_string(&export) {
         Ok(mut md) => {
@@ -300,14 +307,33 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
                 "The turn in Minuta.md differs from the transcript. Both files are unchanged.",
                 "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.",
             );
-            replace_label(
-                &mut turns,
-                index,
-                &section.language.transcript(expected),
-                section.language.speaker(name),
-                false,
-            )
-            .map_err(|_| conflict)?;
+            let expanded = dialogue(&old, &rows);
+            if expanded != old {
+                if turns.replace("\r\n", "\n")
+                    != format!(
+                        "{}\n",
+                        section.language.transcript(&expanded).replace("\r\n", "\n")
+                    )
+                {
+                    return Err(conflict.into());
+                }
+                let updated = dialogue(&new, &next);
+                turns = section
+                    .language
+                    .transcript(&updated)
+                    .replace("\r\n", "\n")
+                    .replace('\n', section.eol);
+                turns.push_str(section.eol);
+            } else {
+                replace_label(
+                    &mut turns,
+                    index,
+                    &section.language.transcript(expected),
+                    section.language.speaker(name),
+                    false,
+                )
+                .map_err(|_| conflict)?;
+            }
             md.replace_range(section.body.., &turns);
             Some(md)
         }
@@ -315,10 +341,17 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
         Err(e) => return Err(message(e)),
     };
     replace(&path, &new)?;
+    if clear && let Err(e) = save_turns(dir, &next) {
+        replace(&path, old)?;
+        return Err(e);
+    }
     if let Some(md) = markdown
         && let Err(e) = replace(&export, md)
     {
         replace(&path, old)?;
+        if clear {
+            save_turns(dir, &rows)?;
+        }
         return Err(e);
     }
     Ok(new)
@@ -597,6 +630,13 @@ pub struct TurnSpan {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerPart {
+    pub start: u64,
+    pub speaker: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<TurnSpan>,
@@ -612,6 +652,9 @@ pub struct TranscriptTurn {
     #[serde(skip)]
     pub correction_terms: Vec<String>,
     pub manual_edit: Option<String>,
+    // The parent stays addressable by its original ID, audio span and raw quote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogue: Vec<SpeakerPart>,
 }
 
 impl TranscriptTurn {
@@ -625,6 +668,7 @@ impl TranscriptTurn {
             memory_edits: Vec::new(),
             correction_terms: Vec::new(),
             manual_edit: None,
+            dialogue: Vec::new(),
         }
     }
     // A user edit supersedes an outcome, while the original quote remains in history.
@@ -667,6 +711,47 @@ impl TranscriptTurn {
     pub fn visible(&self) -> &str {
         self.manual_edit.as_deref().unwrap_or(&self.display_text)
     }
+    pub fn parts(&self, line: &str) -> &[SpeakerPart] {
+        let Some(("Rozmówcy", words)) = line
+            .split_once("] ")
+            .and_then(|(_, tail)| tail.split_once(" · "))
+        else {
+            return &[];
+        };
+        if self.dialogue.len() < 2 || self.manual_edit.is_some() || self.visible() != words {
+            return &[];
+        }
+        let mut rest = words;
+        for part in &self.dialogue {
+            if !crate::speakers::automatic_label(&part.speaker) || part.text.trim().is_empty() {
+                return &[];
+            }
+            let Some(tail) = rest.strip_prefix(&part.text) else {
+                return &[];
+            };
+            rest = tail;
+        }
+        if rest.is_empty() { &self.dialogue } else { &[] }
+    }
+
+    pub fn dialogue_text(&self, line: &str, separator: &str) -> Option<String> {
+        let parts = self.parts(line);
+        (!parts.is_empty()).then(|| {
+            parts
+                .iter()
+                .map(|p| {
+                    format!(
+                        "[{:02}:{:02}] {} · {}",
+                        p.start / 60000,
+                        p.start / 1000 % 60,
+                        p.speaker,
+                        p.text.trim()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(separator)
+        })
+    }
     pub fn words(line: &str) -> &str {
         line.split_once(" · ").map_or(line, |(_, s)| s)
     }
@@ -676,6 +761,25 @@ impl TranscriptTurn {
             .map(|(i, l)| Self::new(i as u64 + 1, Self::words(l)))
             .collect()
     }
+}
+
+/// Expand dialogue for readers, keeping the on-disk alignment key one line per ASR turn.
+pub fn dialogue(text: &str, rows: &[TranscriptTurn]) -> String {
+    if !rows.iter().any(|r| !r.dialogue.is_empty()) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let sep = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+        if let Some(expanded) = rows.get(i).and_then(|r| r.dialogue_text(body, sep)) {
+            out.push_str(&expanded);
+            out.push_str(&line[body.len()..]);
+        } else {
+            out.push_str(line)
+        }
+    }
+    out
 }
 
 pub fn save_turns(dir: &Path, turns: &[TranscriptTurn]) -> Result<()> {
@@ -797,7 +901,10 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
         }
     }
     material.push_str("\nTranskrypcja spotkania:\n");
-    material.push_str(&crate::live::meeting_speech(&doc.transcript));
+    material.push_str(&crate::live::meeting_speech(&dialogue(
+        &doc.transcript,
+        &doc.turns,
+    )));
     Ok(material)
 }
 
@@ -1016,7 +1123,7 @@ fn render_export(dir: &Path, doc: &Document, answers: &str) -> Result<String> {
         text.push_str(&format!(
             "{}\n\n{}\n",
             lang.heading(),
-            lang.transcript(&doc.transcript)
+            lang.transcript(&dialogue(&doc.transcript, &doc.turns))
         ));
     }
     Ok(text)

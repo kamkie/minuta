@@ -1,0 +1,245 @@
+"""Local speaker worker. Live input uses the same packets as voices.py.
+The offline pass receives measured turn times and continuous computer audio.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+
+stage = "imports"
+sys.excepthook = lambda *_: print(stage, flush=True)
+import numpy as np
+import onnxruntime as ort
+
+# Load only the pinned streaming front end, without adding the working directory
+# to Python's module search path. The recording folder is never an import root.
+stage = "models"
+driver = Path("sortformer_stream.py").resolve()
+if hashlib.sha256(driver.read_bytes()).hexdigest() != "15a93a8d7c85ad0f8c6091d8550f087e2e1a3e995b762f1110a798d6e324f625":
+    raise ValueError("driver")
+spec = importlib.util.spec_from_file_location("sortformer_stream", driver)
+sf = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = sf
+spec.loader.exec_module(sf)
+options = ort.SessionOptions()
+options.intra_op_num_threads = min(8, os.cpu_count() or 1)
+options.inter_op_num_threads = 1
+model = ort.InferenceSession("sortformer.onnx", options, providers=["CPUExecutionProvider"])
+cfg = sf.SortformerConfig.from_meta(model.get_modelmeta().custom_metadata_map[sf.META_KEY])
+names = [x.name for x in model.get_inputs()]
+FRAME = 1280  # one 80 ms output at 16 kHz
+
+
+def step(*args):
+    return model.run(None, dict(zip(names, args)))
+
+
+def resample(raw):
+    x = np.frombuffer(raw, dtype="<i2").astype(np.float32).reshape(-1, 3)
+    return ((2 * x[:, ::2] + x[:, 1:2]) / (3 * 32768)).ravel()
+
+
+def decisions(prob):
+    # A five-frame median per voice. Keep a distinct overlap mask for alignment.
+    padded = np.pad(prob > 0.5, ((2, 2), (0, 0)))
+    active = np.lib.stride_tricks.sliding_window_view(padded, 5, axis=0).sum(axis=2) >= 3
+    return np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1, 0), active
+
+
+class Stream:
+    """Hold only the current chunk, STFT margins and the bounded speaker cache."""
+    def __init__(self, base, state):
+        self.base = self.sent = base
+        self.end = base
+        self.history = np.empty(0, dtype=np.float32)
+        self.samples = np.empty(0, dtype=np.float32)
+        self.prob = np.empty((0, cfg.n_spk), dtype=np.float32)
+        self.index = 0
+        self.runner = sf.SortformerStreamer(step, cfg)
+        empty = np.zeros((0, cfg.emb_dim), dtype=np.float32)
+        self.state = state or sf.StreamState(empty, None, empty, None)
+
+    def advance(self, final=False):
+        while self.samples.size:
+            # 9 frames + 4 frames of right context = 1.04 s, plus STFT padding.
+            take = (cfg.chunk_len + cfg.chunk_right_context) * FRAME
+            if not final and len(self.samples) < take + 256:
+                return
+            x = np.concatenate((self.history, self.samples[:take + 256]))
+            features = sf.log_mel(x, cfg)[len(self.history)//160:][:take//160]
+            if not len(features):
+                break
+            st = self.state
+            size = lambda x: np.array([len(x)], dtype=np.int64)
+            pred, emb, _ = step(features[None], size(features), st.spkcache[None],
+                                size(st.spkcache), st.fifo[None], size(st.fifo))
+            frames = (len(features) + 7) // 8
+            used = min(frames, cfg.chunk_len)
+            self.state, part = self.runner._update(st, emb[0], pred[0], 0, frames - used)
+            self.prob = np.concatenate((self.prob, part))
+            self.index += used
+            n = used * FRAME
+            self.history = self.samples[max(0, n - 320):n].copy()
+            self.samples = self.samples[n:]
+            self.emit(False)
+        if final:
+            self.emit(True)
+
+    def emit(self, final):
+        count = self.index if final else max(0, self.index - 2)
+        until = self.end if final else min(self.end, self.base + 80 * count)
+        if until <= self.sent:
+            return
+        ids, active = decisions(self.prob)
+        first = self.index - len(ids)
+        spans = []
+        for j in range((self.sent - self.base)//80, count):
+            i = j - first
+            if not active[i].any():
+                continue
+            start = self.base + 80 * j
+            end = min(start + 80, until)
+            voice = int(ids[i])
+            if spans and spans[-1][1] == start and spans[-1][2] == voice:
+                spans[-1][1] = end
+            elif start < end:
+                spans.append([start, end, voice])
+        print(json.dumps([until, spans]), flush=True)
+        self.sent = until
+        self.prob = self.prob[-4:]
+
+
+def live():
+    cfg.chunk_len, cfg.chunk_right_context = 9, 4
+    cfg.fifo_len, cfg.spkcache_update_period = 264, 222
+    print("ready", flush=True)
+    stream = None
+    state = None
+    while packet := sys.stdin.buffer.read(2408):
+        ms, = struct.unpack_from("<Q", packet)
+        if stream is not None and ms != stream.end:
+            stream.advance(True)
+            # Retain voice identities, but start a new audio clock after a gap.
+            state = stream.state
+            stream = None
+        if ms == 2**64 - 1:
+            continue
+        if stream is None:
+            stream = Stream(ms, state)
+        stream.samples = np.concatenate((stream.samples, resample(packet[8:])))
+        stream.end = ms + 50
+        stream.advance()
+    if stream is not None:
+        stream.advance(True)
+
+
+def offline_activity(audio):
+    # Same offline-style chunking and postprocessing as the Nemotron ONNX replay.
+    runner = sf.SortformerStreamer(step, cfg)
+    probs = runner.run(audio)
+    _, active = decisions(probs)
+    for col in active.T:
+        last = None
+        for a, b in np.flatnonzero(np.diff(np.r_[0, col, 0])).reshape(-1, 2):
+            if b - a < 4:
+                col[a:b] = False
+                continue
+            if last is not None and a - last <= 3:
+                col[last:a] = True
+            last = b
+    return active
+
+
+def language(rows, languages):
+    allowed = [lang for lang in languages if lang in ("pl", "en")]
+    if languages and not allowed:
+        return None
+    if len(allowed) == 1:
+        return allowed[0]
+    from lingua import Language, LanguageDetectorBuilder
+    detector = LanguageDetectorBuilder.from_languages(Language.POLISH, Language.ENGLISH).build()
+    sample = " ".join(text for _, _, text in rows)[:12000]
+    return "pl" if detector.detect_language_of(sample) == Language.POLISH else "en"
+
+
+def load_aligner(lang):
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["NLTK_DATA"] = str(Path("nltk").resolve())
+    import torch
+    import nltk
+    import whisperx.alignment as wx
+    torch.set_num_threads(min(8, os.cpu_count() or 1))
+    nltk.data.path[:] = [os.environ["NLTK_DATA"]]
+    nltk.data.load("tokenizers/punkt_tab/" + wx.PUNKT_LANGUAGES[lang] + ".pickle")
+    if lang == "en":
+        weights = "wav2vec2_fairseq_base_ls960_asr_ls960.pth"
+        if not Path(weights).is_file():
+            raise FileNotFoundError(weights)
+        model, meta = wx.load_align_model(lang, "cpu", model_dir=str(Path.cwd()))
+    else:
+        model, meta = wx.load_align_model(lang, "cpu", model_name=str(Path("pl").resolve()),
+                                          model_cache_only=True)
+    return wx, model, meta
+
+
+def offline():
+    request = json.loads(sys.stdin.buffer.readline())
+    rows = request["rows"]
+    # Read the active computer channel in blocks. Keep no audio files.
+    blocks = []
+    while chunk := sys.stdin.buffer.read(24 * 2 * 30000):
+        blocks.append(resample(chunk))
+    audio = np.concatenate(blocks)
+    del blocks
+    active = offline_activity(audio)
+    ids = np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1, 0)
+    aligner = None
+    lang = None
+    results = []
+    for start, end, text in rows:
+        mask = active[start//80:(end+79)//80]
+        voices = np.flatnonzero(mask.any(axis=0))
+        # Word timing can only change the choice when there are competing voices.
+        if len(voices) < 2:
+            speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
+            results.append([[start, speaker]])
+            continue
+        if aligner is None:
+            lang = language(rows, request["languages"])
+            if not lang:
+                results.append([[start, 0]])
+                continue
+            aligner = load_aligner(lang)
+        wx, net, meta = aligner
+        words = text.split()
+        segment = {"text": " ".join(words), "start": start/1000, "end": end/1000}
+        aligned = wx.align([segment], net, meta, audio, "cpu")["word_segments"]
+        if [w["word"] for w in aligned] != words:
+            results.append([[start, 0]])
+            continue
+        labels = []
+        for word in aligned:
+            if "start" not in word or "end" not in word:
+                labels.append([labels[-1][0] if labels else start, 0])
+                continue
+            tick = int(500 * (word["start"] + word["end"]))
+            at = max(start, min(end - 1, round(1000 * word["start"])))
+            speaker = int(ids[tick//80]) if start <= tick < end and tick//80 < len(ids) else 0
+            labels.append([max(at, labels[-1][0] if labels else start), speaker])
+        results.append(labels)
+    return {"language":lang, "turns":results}
+
+
+if __name__ == "__main__":
+    stage = "inference"
+    if "--full" in sys.argv:
+        with contextlib.redirect_stdout(sys.stderr):
+            reply = offline()
+        print(json.dumps(reply), flush=True)
+    else:
+        live()

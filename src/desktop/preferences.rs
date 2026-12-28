@@ -423,15 +423,17 @@ impl Desktop {
             .child(self.small(t("Open the transcript in Teams to match names to speech.")))
             .child(self.check(
                 A::Toggle(Flag::Voices),
-                t("Local speaker detection · pyannote").into(),
+                t(if self.accounts["nemotron"]==true {"Local speakers · Nemotron 3 + WhisperX"} else if installed {"Local speaker detection · pyannote"} else {"Local speaker detection"}).into(),
                 p.voices && installed,
                 !self.recording && installed,
                 cx,
             ))
-            .child(self.small(t(if installed {
+            .child(self.small(t(if self.accounts["nemotron"]==true {
+                "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority."
+            } else if installed {
                 "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."
             } else {
-                "Run pyannote.ps1 to install speaker detection, then restart Minuta."
+                "Run speakers.ps1 to install local speaker detection, then restart Minuta."
             })))
             .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
         if self.ui.pair {
