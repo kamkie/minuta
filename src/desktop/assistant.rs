@@ -66,6 +66,21 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
 fn corrected_guidance(guidance: &mut Value, row: &TranscriptTurn, topics: &[store::Topic]) {
     guidance["corrected_turn"] = json!(row.turn_id);
     guidance["original_asr"] = json!(row.raw_text);
+    guidance["corrected_text"] = json!(row.visible());
+    // Older entries may have fallen outside the compact live topic window.
+    guidance["affected_entries"] = json!(
+        topics
+            .iter()
+            .flat_map(
+                |t| t.related.iter().filter(|h| h.turn_id == row.turn_id).map(
+                    move |h| json!({"id":board::topic_key(t),"entry_id":h.entry_id,"text":h.text})
+                )
+            )
+            .collect::<Vec<_>>()
+    );
+    guidance["review"] = json!(
+        "Compare affected_entries and answers with corrected_text. For each changed fact use the same topic id, replaces_id, and an exact quote from corrected_text. Update the cumulative summary and the matching answer by intent."
+    );
     guidance["affected_topics"] = json!(
         topics
             .iter()

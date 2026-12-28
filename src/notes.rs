@@ -307,7 +307,7 @@ fn request_body(
                 // Board events send only changed fields. Keep the task and
                 // its IDs together so each fresh batch carries both.
                 input["proofread"] = json!([{"turn_ids":review,
-                    "audio_checks":"Flag missing values before units and conflicting readings of the same quantity. For a count followed by a repeated-letter size code, check whether ASR may have mistaken the item count for the letter count. Flag that ambiguity as ambiguous_unit when the code is unconfirmed in context. Treat explicitly confirmed sizes and consistent inventory listings as clear.",
+                    "audio_checks":"Flag missing numbers before units and conflicting measurements. Flag the first unconfirmed count followed by a repeated-letter size code (including plurals) as ambiguous_unit. The spoken quantity and the number of repeated letters can be confused. Explicitly confirmed codes and consistent inventory listings are clear.",
                     "task":"Before summarizing, return corrections for phonetic ASR mistakes. Prioritize stray foreign fragments, garbled words and out-of-context acronyms. Read across turns for the closest sound that fits the sentence. Keep genuine technical terms, language switches and the speaker's grammar."}]);
             }
             input["active_hints"] = json!(extra.active_hints);
