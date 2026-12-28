@@ -991,35 +991,23 @@ pub(super) fn reconcile_turns(
 // A replacement may include words already outside its quoted span. Trim the
 // overlap from the replacement only, leaving the original speech untouched.
 fn trim_overlap(left: &str, heard: &str, likely: &str, right: &str) -> String {
-    let words = likely.split_whitespace().collect::<Vec<_>>();
-    if words.len() <= heard.split_whitespace().count() {
-        return likely.to_owned();
+    fn tokens(s: &str) -> impl DoubleEndedIterator<Item=&str> {
+        s.split_whitespace().map(|w| w.trim_matches(['.',',','?','!',':',';']))
     }
+    let words = likely.split_whitespace().collect::<Vec<_>>();
+    let keys = tokens(likely).collect::<Vec<_>>();
     let prefix = (1..words.len())
         .rev()
         .find(|&n| {
-            left.split_whitespace()
-                .rev()
-                .take(n)
-                .eq(words[..n].iter().rev().copied())
-                && !heard
-                    .split_whitespace()
-                    .take(n)
-                    .eq(words[..n].iter().copied())
+            tokens(left).rev().take(n).eq(keys[..n].iter().rev().copied())
+                && !tokens(heard).take(n).eq(keys[..n].iter().copied())
         })
         .unwrap_or(0);
     let end = (prefix + 1..words.len())
         .find(|&i| {
             let n = words.len() - i;
-            right
-                .split_whitespace()
-                .take(n)
-                .eq(words[i..].iter().copied())
-                && !heard
-                    .split_whitespace()
-                    .rev()
-                    .take(n)
-                    .eq(words[i..].iter().rev().copied())
+            tokens(right).take(n).eq(keys[i..].iter().copied())
+                && !tokens(heard).rev().take(n).eq(keys[i..].iter().rev().copied())
         })
         .unwrap_or(words.len());
     words[prefix..end].join(" ")
@@ -1475,6 +1463,9 @@ mod tests {
     fn corrections_trim_only_added_context_at_the_splice() {
         for (raw, heard, likely, want) in [
             ("Gen need those", "Gen", "you need", "you need those"),
+            ("Jen eat need those", "Jen eat", "you need", "you need those"),
+            ("Gen need, those", "Gen", "you need", "you need, those"),
+            ("go go nw", "go nw", "go now", "go go now"),
             ("we can reed", "reed", "can read", "we can read"),
             (
                 "we saw blip in Paris",
