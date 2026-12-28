@@ -74,7 +74,7 @@ impl Timeline {
         self.offset = Self::resume(retained).offset;
     }
 
-    pub fn label(&self, start: u64, end: u64) -> Option<String> {
+    fn durations(&self, start: u64, end: u64) -> Option<[u64; 65]> {
         if end > self.through || end <= start {
             return None;
         }
@@ -83,6 +83,69 @@ impl Timeline {
         for &(a, b, id) in self.spans[first..].iter().take_while(|&&(a, _, _)| a < end) {
             totals[id] += b.min(end) - a.max(start);
         }
+        Some(totals)
+    }
+
+    fn name(&self, id: usize) -> String {
+        format!(
+            "{} {} (?)",
+            crate::i18n::tr("Speaker", "Mówca"),
+            self.offset + id as u64
+        )
+    }
+
+    /// The latest stable voice, independent of the transcriber's turn boundaries.
+    /// A pause, stale inference, silence or overlap must not pin the last speaker.
+    pub fn current(&self, now: u64) -> Option<String> {
+        let &(_, end, id) = self.spans.last()?;
+        if self.status != Some("ready")
+            || id == 0
+            || self.through - end > 240
+            || now.saturating_sub(end) > 2000
+        {
+            return None;
+        }
+        let mut from = end;
+        for &(a, b, voice) in self.spans.iter().rev() {
+            if b != from || voice != id {
+                break;
+            }
+            from = a;
+            if end - from >= 320 {
+                return Some(self.name(id));
+            }
+        }
+        None
+    }
+
+    pub fn draft(&self, start: u64, end: u64) -> Option<String> {
+        self.label(start, end.min(self.through))
+    }
+
+    // Display only. The final pass attributes individual words after Stop.
+    pub fn mixed(&self, start: u64, end: u64) -> Option<String> {
+        if !self.separate {
+            return None;
+        }
+        let totals = self.durations(start, end)?;
+        let ids: Vec<_> = totals
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|&(_, &ms)| ms >= 320)
+            .map(|(id, _)| (self.offset + id as u64).to_string())
+            .collect();
+        (ids.len() > 1).then(|| {
+            format!(
+                "{} {} (?)",
+                crate::i18n::tr("Speakers", "Mówcy"),
+                ids.join(" + ")
+            )
+        })
+    }
+
+    pub fn label(&self, start: u64, end: u64) -> Option<String> {
+        let totals = self.durations(start, end)?;
         let voiced = totals.iter().sum::<u64>();
         let (id, &best) = totals.iter().enumerate().skip(1).max_by_key(|(_, n)| *n)?;
         // One label per transcription turn. Keep mixed or short turns generic.
@@ -92,11 +155,7 @@ impl Timeline {
         {
             return None;
         }
-        Some(format!(
-            "{} {} (?)",
-            crate::i18n::tr("Speaker", "Mówca"),
-            self.offset + id as u64
-        ))
+        Some(self.name(id))
     }
 
     fn extend(&mut self, through: u64, spans: Vec<Span>) -> io::Result<()> {
@@ -222,7 +281,7 @@ fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<
                 end > prior
                     && end <= through
                     && c.remote_name(ms).is_none()
-                    && c.voices.label(ms, end).is_some()
+                    && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
             })
     }) {
         c.voices.revision += 1;
@@ -375,6 +434,62 @@ async fn run(
 mod tests {
     use super::*;
     use crate::live::{self, Captions};
+
+    #[test]
+    fn live_voice_expires_and_mixed_turns_stay_display_only() {
+        let feed = Captions::resume("[00:00] Speaker 3 (?) · Earlier".into(), 9000);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut c = feed.lock().unwrap();
+            c.voices.separate = true;
+            c.voices.status = Some("ready");
+            c.spans.insert((0, 1), (2000, 0));
+        }
+        live::gemini_partial(&feed, 1, "First", 0, 1200);
+        apply(&feed, dir.path(), 800, vec![(0, 560, 1), (560, 800, 1)]).unwrap();
+        {
+            let c = feed.lock().unwrap();
+            assert!(c.current_voice(1400).unwrap().ends_with(" 4 (?)"));
+            assert!(c.current_voice(3000).is_none());
+            assert!(c.preview().ends_with(" 4 (?) · First"));
+        }
+        live::complete(&feed, dir.path(), 1, 0, "First. Second.").unwrap();
+        apply(
+            &feed,
+            dir.path(),
+            2000,
+            vec![(800, 1200, 0), (1200, 2000, 2)],
+        )
+        .unwrap();
+        {
+            let c = feed.lock().unwrap();
+            assert!(c.current_voice(2500).unwrap().ends_with(" 5 (?)"));
+            assert_eq!(c.voices.revision, 1);
+            assert!(
+                c.mixed_voices()
+                    .values()
+                    .next()
+                    .unwrap()
+                    .ends_with(" 4 + 5 (?)")
+            );
+            assert!(c.transcript().ends_with("Rozmówcy · First. Second."));
+        }
+        apply(&feed, dir.path(), 2400, vec![]).unwrap();
+        assert!(feed.lock().unwrap().current_voice(2500).is_none());
+        apply(
+            &feed,
+            dir.path(),
+            3200,
+            vec![(2400, 3100, 2), (3100, 3200, 0)],
+        )
+        .unwrap();
+        assert!(feed.lock().unwrap().current_voice(3300).is_none());
+        apply(&feed, dir.path(), 4000, vec![(3200, 4000, 2)]).unwrap();
+        let mut c = feed.lock().unwrap();
+        c.assign_channel(dir.path(), "Ewa").unwrap();
+        assert_eq!(c.current_voice(4100).as_deref(), Some("Ewa"));
+        assert!(c.mixed_voices().is_empty());
+    }
 
     #[test]
     fn short_mixed_or_overlapping_turns_stay_generic() {

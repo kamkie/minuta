@@ -1,5 +1,86 @@
 use super::*;
 
+// Replay the saved computer track at wall-clock speed. Simulate ASR events from
+// the saved spans so the worker and the input queue remain open for every check.
+#[tokio::test]
+#[ignore = "Local mixed-speaker FLAC and turns.json in MINUTA_LIVE_MEETING"]
+async fn nemotron_before_stop() {
+    let root = PathBuf::from(std::env::var_os("MINUTA_LIVE_MEETING").unwrap());
+    let path = root.join("audio.flac");
+    let ms = crate::recording::duration_ms(&path).unwrap();
+    let rows = crate::store::document(&root).unwrap().turns;
+    let mut spans = rows
+        .iter()
+        .filter_map(|r| r.span.filter(|s| s.source == 1))
+        .peekable();
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::default();
+    let worker = crate::voices::Worker::start(&feed, dir.path());
+    let clock = Instant::now();
+    let mut seen = BTreeSet::new();
+    let mut drafts = 0;
+    let mut turns = Turns::default();
+    let mut next = 0;
+    for base in (0..ms).step_by(30000) {
+        let clip = crate::recording::computer_clip(&path, base, (ms - base).min(30000)).unwrap();
+        for (i, chunk) in clip.chunks(1200).enumerate() {
+            let at = base + i as u64 * 50;
+            tokio::time::sleep_until(clock + Duration::from_millis(at)).await;
+            let mut pcm = chunk.to_vec();
+            pcm.resize(1200, 0);
+            worker.offer(&Packet {
+                source: 1,
+                ms: at,
+                pcm,
+            });
+            let mut c = feed.lock().unwrap();
+            if let Some(voice) = c.current_voice(at)
+                && seen.insert(voice.clone())
+            {
+                println!("Live at {at} ms: {voice}");
+            }
+            while let Some(&span) = spans.peek()
+                && span.end <= at
+            {
+                spans.next();
+                c.spans.insert((span.start, 1), (span.end, 0));
+                turns.commits.push_back(span.start);
+                next += 1;
+                let id = next.to_string();
+                turns
+                    .event(
+                        1,
+                        &json!({"type":"input_audio_buffer.committed","item_id":id}),
+                        &mut c,
+                    )
+                    .unwrap();
+                turns.event(1,&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":id,"delta":"Draft"}),&mut c).unwrap();
+                if c.preview().contains(" (?) · Draft") {
+                    drafts += 1;
+                }
+                turns.event(1,&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":format!("Turn {next}")}),&mut c).unwrap();
+            }
+        }
+    }
+    {
+        let c = feed.lock().unwrap();
+        let labeled = c
+            .transcript()
+            .lines()
+            .filter(|l| l.contains(" (?) · "))
+            .count();
+        let mixed = c.mixed_voices().len();
+        println!(
+            "Before Stop: {} voices, {drafts} drafts with names, {labeled} single and {mixed} mixed of {next} completed turns",
+            seen.len()
+        );
+        assert_eq!(c.voices.status, Some("ready"));
+        assert!(seen.len() >= 2 && drafts > 0 && labeled > 0 && mixed > 0);
+        assert!(c.draft_starts.is_empty());
+    }
+    worker.finish(&feed, dir.path()).await;
+}
+
 #[test]
 fn muted_fast_decode_waits_for_the_covering_sample() {
     for confirmed in [true, false] {

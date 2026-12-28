@@ -486,6 +486,8 @@ pub struct Captions {
     pub panel: Vec<crate::teams::Entry>,
     pub discovery: crate::discovery::Discovery,
     partial: HashMap<(usize, String), String>,
+    // Computer-channel commit IDs can arrive before or after their first delta.
+    draft_starts: HashMap<String, u64>,
     gemini_preview: [Option<(u64, u64)>; 2],
     pub revision: u64,
     write_error: Option<String>,
@@ -1039,6 +1041,34 @@ impl Captions {
         text.push_str(&current);
         text
     }
+    pub fn current_voice(&self, elapsed: u64) -> Option<String> {
+        let voice = self.voices.current(elapsed)?;
+        Some(self.assigned.clone().unwrap_or(voice))
+    }
+
+    pub fn mixed_voices(&self) -> BTreeMap<u64, String> {
+        self.turns
+            .iter()
+            .filter_map(|(&(ms, source), row)| {
+                if source != 1 || self.remote_name(ms).is_some() {
+                    return None;
+                }
+                let &(end, _) = self.spans.get(&(ms, source))?;
+                Some((row.turn_id, self.voices.mixed(ms, end)?))
+            })
+            .collect()
+    }
+
+    fn draft_voice(&self, id: &str) -> Option<String> {
+        let (start, end) = if id.is_empty() {
+            self.gemini_preview[1]?
+        } else {
+            let start = *self.draft_starts.get(id)?;
+            (start, self.spans.get(&(start, 1))?.0)
+        };
+        self.voices.draft(start, end)
+    }
+
     pub fn preview(&self) -> String {
         let mut drafts: Vec<_> = self.partial.iter().collect();
         drafts.sort_by_key(|(key, _)| *key);
@@ -1067,7 +1097,7 @@ impl Captions {
                         .iter()
                         .any(|other| other.windows(mic.len()).any(|part| part == mic))
             })
-            .filter_map(|((src, _), line)| {
+            .filter_map(|((src, id), line)| {
                 let mut row = TranscriptTurn::new(0, line.trim());
                 script_guard(&mut row, &self.languages);
                 let line = row.visible();
@@ -1086,6 +1116,8 @@ impl Captions {
                         name
                     } else if let Some(name) = self.candidate(self.panel_ms) {
                         return Some(format!("{} (?) · {}", name, line.trim()));
+                    } else if let Some(name) = self.draft_voice(id) {
+                        return Some(format!("{name} · {}", line.trim()));
                     } else {
                         LABELS[*src]
                     }
@@ -1215,6 +1247,9 @@ impl Turns {
             Some("input_audio_buffer.committed") => {
                 if let Some(ms) = self.commits.pop_front() {
                     self.items.insert(id.clone(), ms);
+                    if src == 1 {
+                        c.draft_starts.insert(id.clone(), ms);
+                    }
                     if let Some(done) = self.early.remove(&id) {
                         return self.event(src, &done, c);
                     }
@@ -1234,6 +1269,9 @@ impl Turns {
                     }
                     return Ok(false);
                 };
+                if src == 1 {
+                    c.draft_starts.remove(&id);
+                }
                 let draft = c.partial.remove(&k);
                 let text = v["transcript"].as_str().unwrap_or_default().trim();
                 if text.is_empty() {
@@ -1632,6 +1670,9 @@ pub async fn run(
                             {
                                 let mut c = f.lock().unwrap();
                                 c.partial.retain(|(source, _), _| *source != i);
+                                if i == 1 {
+                                    c.draft_starts.clear();
+                                }
                                 c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
                             if !e.retry

@@ -50,7 +50,9 @@ Whisper returns text after each phrase. Mixed-language speech can be harder to r
 
 Turn on **Local speakers · Nemotron 3 + WhisperX** in **Models and account**. Select a computer output in **Audio**. The microphone stays **Me**. Manual names, one-on-one assignments and Teams matches take priority.
 
-Nemotron assigns tentative numbers to voices on the computer channel during recording. It uses 1.04 seconds of input buffering plus processing time. Short or mixed turns may show **Others**. After Stop, Minuta analyzes the saved segment again before composing notes. Where several voices occur within a turn, WhisperX aligns the saved words to the audio in English or Polish. Unresolved overlaps stay **Others**. Voice numbers may change after the full pass. Resuming starts fresh numbers for the new segment.
+During recording, the **Live transcript** header shows the latest clear voice on the computer channel, even before the first words arrive. Nemotron uses 1.04 seconds of input buffering plus processing time. The number disappears during silence or overlap. Drafts use the voice from their own audio interval. A live label such as **Speakers 1 + 2 (?)** means both voices were heard in that turn. Short or uncertain turns may show **Others**.
+
+After Stop, Minuta analyzes the saved segment again before composing notes. Where several voices occur within a turn, WhisperX aligns the saved words to the audio in English or Polish. Unresolved overlaps stay **Others**. Voice numbers may change after the full pass. Resuming starts fresh numbers for the new segment.
 
 The transcript pane, Markdown export and material for the final note show speaker changes on separate lines. **Edit whole turn** operates on the original turn. Naming it replaces every speaker in that turn. A wording correction inside one speaker’s text keeps the split. Edits across speakers can remove it. Minuta keeps the turn ID, original words, corrections and recording range. The raw transcript file stays aligned with those turns. Use **Quality → Improve speaker attribution** for an older recording. Approximate timestamps support one label per turn.
 

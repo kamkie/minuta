@@ -1256,6 +1256,43 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn live_speaker_is_visible_before_final_text_and_clears_on_pause(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.meter =
+                serde_json::json!({"voices":"ready","currentVoice":"Speaker 1 (?)","voiceCount":1});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("current-voice").label(), Some("Speaker 1 (?)"));
+        entity.update(cx, |v, cx| {
+            v.meter["currentVoice"] = serde_json::json!("Speaker 2 (?)");
+            v.meter["preview"] = serde_json::json!("Speaker 2 (?) · More");
+            v.captions("[00:01] Rozmówcy · A. B.".into(), cx);
+            v.session.mixed_voices =
+                std::rc::Rc::new([(v.turns[0].turn_id, "Speakers 1 + 2 (?)".into())].into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("current-voice").label(), Some("Speaker 2 (?)"));
+        assert_eq!(w.find(("draft", 0usize)).label(), Some("Speaker 2 (?)"));
+        assert_eq!(
+            w.find(("speaker", 0usize)).label(),
+            Some("Speakers 1 + 2 (?)")
+        );
+        entity.update(cx, |v, cx| {
+            v.paused = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("current-voice").is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

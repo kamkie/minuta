@@ -834,6 +834,8 @@ impl Desktop {
         );
     }
     pub(super) fn begin_session(&mut self) {
+        self.meter["currentVoice"] = Value::Null;
+        self.meter["voiceRevision"] = Value::Null;
         self.ui.start_notes();
         self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
         self.generation += 1;
@@ -1146,6 +1148,14 @@ impl Desktop {
                         if let Some(text) = data["text"].take().as_str() {
                             v.meter["ms"] = data["ms"].clone();
                             if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
+                                let mixed = serde_json::from_value::<BTreeMap<u64, String>>(
+                                    data["mixedVoices"].take(),
+                                )
+                                .unwrap_or_default();
+                                if mixed != *v.session.mixed_voices {
+                                    v.session.mixed_voices = std::rc::Rc::new(mixed);
+                                    v.list.remeasure_items(0..v.lines.len());
+                                }
                                 v.update_captions(text.into(), rows, cx);
                             }
                         }
