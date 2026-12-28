@@ -1144,6 +1144,7 @@ pub(super) fn corrections(
                 combined.reason.push(' ');
                 combined.reason.push_str(&edit.reason);
             }
+            next.memory_edits = edits.into_iter().map(|(_, edit)| edit).collect();
         }
         next.correction = Some(combined);
         updates.push(next);
@@ -1536,8 +1537,18 @@ mod tests {
                 "you need",
                 "Jen eat need those",
             ),
-            ("no, mo problem","mo problem","no problem","no, mo problem"),
-            ("very, fery good","fery good","very good","very, fery good"),
+            (
+                "no, mo problem",
+                "mo problem",
+                "no problem",
+                "no, mo problem",
+            ),
+            (
+                "very, fery good",
+                "fery good",
+                "very good",
+                "very, fery good",
+            ),
             ("Gen need, those", "Gen", "you need", "you need, those"),
             ("go go nw", "go nw", "go now", "go go now"),
             ("we can reed", "reed", "can read", "we can read"),
@@ -1577,6 +1588,7 @@ mod tests {
             "Zły  krótki przykład jest na końcu zdania."
         );
         assert_eq!(corrected[0].raw_text, row.raw_text);
+        assert_eq!(corrected[0].memory_edits.len(), 2);
         let c = corrected[0].correction.as_ref().unwrap();
         assert_eq!(
             row.raw_text.replace(&c.heard, &c.likely),

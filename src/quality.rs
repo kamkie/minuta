@@ -20,13 +20,17 @@ pub struct AudioCheck {
 impl AudioCheck {
     // Keep an independent spelling repair if the audio pass repeated the
     // original mistake. A changed or ambiguous span belongs to the audio.
-    fn preserve_wording(&self, replacement: &mut String, edit: &store::Correction) {
+    fn independent_span(
+        &self,
+        replacement: &str,
+        edit: &store::Correction,
+    ) -> Option<std::ops::Range<usize>> {
         if edit.source != "memory"
             || edit.heard.is_empty()
             || replacement.matches(&edit.heard).count() != 1
             || self.raw.matches(&edit.heard).count() != 1
         {
-            return;
+            return None;
         }
         let start = self.raw.find(&edit.heard).unwrap();
         if self
@@ -34,11 +38,28 @@ impl AudioCheck {
             .match_indices(&self.quote)
             .any(|(i, _)| start < i + self.quote.len() && i < start + edit.heard.len())
         {
-            return;
+            return None;
         }
         let (left, right) = replacement.split_once(&edit.heard).unwrap();
-        if !left.ends_with(char::is_alphanumeric) && !right.starts_with(char::is_alphanumeric) {
-            *replacement = format!("{left}{}{right}", edit.likely);
+        (!left.ends_with(char::is_alphanumeric) && !right.starts_with(char::is_alphanumeric))
+            .then_some(left.len()..left.len() + edit.heard.len())
+    }
+
+    fn preserve_wording(&self, replacement: &mut String, edits: &[store::Correction]) {
+        let mut changes = edits
+            .iter()
+            .filter_map(|edit| {
+                self.independent_span(replacement, edit)
+                    .map(|range| (range, &edit.likely))
+            })
+            .collect::<Vec<_>>();
+        changes.sort_by_key(|(r, _)| r.start);
+        let mut limit = replacement.len();
+        for (range, likely) in changes.into_iter().rev() {
+            if range.end <= limit {
+                limit = range.start;
+                replacement.replace_range(range, likely);
+            }
         }
     }
 }
@@ -979,7 +1000,12 @@ impl Archive {
                 && let Some(row) = &turn.layer
                 && let Some(edit) = &row.correction
             {
-                checks[&row.turn_id].preserve_wording(&mut replacement, edit);
+                let edits = if row.memory_edits.is_empty() {
+                    std::slice::from_ref(edit)
+                } else {
+                    &row.memory_edits
+                };
+                checks[&row.turn_id].preserve_wording(&mut replacement, edits);
             }
             if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
@@ -988,6 +1014,7 @@ impl Archive {
             let repaired = clean(&replacement)?;
             if let Some(row) = &mut t.layer {
                 row.display_text = repaired.clone();
+                row.memory_edits.clear();
                 row.correction = Some(store::Correction {
                     vocabulary: false,
                     heard: row.raw_text.clone(),
@@ -1239,7 +1266,7 @@ mod tests {
     #[test]
     fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
         let check = AudioCheck {
-            raw: "Meter reed 15 volts".into(),
+            raw: "Meter reed 15 volts todai".into(),
             quote: "15 volts".into(),
         };
         let mut edit = store::Correction {
@@ -1250,13 +1277,16 @@ mod tests {
             confidence: 0.99,
             source: "memory".into(),
         };
-        let mut replacement = "Meter reed 5 volts".to_owned();
-        check.preserve_wording(&mut replacement, &edit);
-        assert_eq!(replacement, "Meter read 5 volts");
+        let mut replacement = "Meter reed 5 volts todai".to_owned();
+        let mut second = edit.clone();
+        second.heard = "todai".into();
+        second.likely = "today".into();
+        check.preserve_wording(&mut replacement, &[edit.clone(), second]);
+        assert_eq!(replacement, "Meter read 5 volts today");
         edit.heard = "15".into();
         edit.likely = "9".into();
         let mut unchanged = check.raw.clone();
-        check.preserve_wording(&mut unchanged, &edit);
+        check.preserve_wording(&mut unchanged, &[edit]);
         assert_eq!(unchanged, check.raw);
     }
 
