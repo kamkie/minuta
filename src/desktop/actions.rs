@@ -1002,6 +1002,7 @@ impl Desktop {
                 v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
+                    v.meter["ms"] = status["ms"].clone();
                     v.session.pending_speakers = status["speakers"] == true;
                     v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair

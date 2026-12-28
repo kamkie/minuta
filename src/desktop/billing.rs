@@ -17,8 +17,12 @@ pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
     if !matches!(mode, "hint" | "memory") {
         return None;
     }
+    cache_hit(tasks.iter().filter(|task| task["mode"] == mode))
+}
+
+fn cache_hit<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<String> {
     let (mut input, mut cached) = (0_u128, 0_u128);
-    for task in tasks.iter().filter(|task| task["mode"] == mode) {
+    for task in tasks {
         let (Some(tokens), Some(hits)) = (task["input"].as_u64(), task["cached"].as_u64()) else {
             continue;
         };
@@ -30,7 +34,49 @@ pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
     (input > 0).then(|| format!("{:.1}%", 100. * cached as f64 / input as f64))
 }
 
-pub(super) fn with_equivalent(
+/// One meeting clock and the same two cost buckets during and after recording.
+pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String); 4] {
+    let audio = crate::costs::AudioCharges::from_costs(cost);
+    let partial_audio = audio.transcription.is_none() || cost["partial_audio"] == true;
+    let tasks = cost["tasks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // llm_usd already includes all paid tasks. Only plan estimates are separate.
+    let mut thinking = cost["llm_usd"].as_f64().unwrap_or_default();
+    let mut partial_thinking = false;
+    for task in tasks {
+        let plan = crate::costs::PlanEstimate::from_task(task);
+        thinking += plan.usd;
+        partial_thinking |= plan.missing > 0 || count(&task["missing"]) > 0;
+    }
+    let partial = partial_audio || partial_thinking || count(&cost["missing"]) > 0;
+    let money = |usd: f64, incomplete: bool, hourly: bool| {
+        if (incomplete && usd == 0.) || (hourly && ms == 0) {
+            return "—".into();
+        }
+        let prefix = if incomplete { "≥ " } else { "" };
+        if hourly {
+            format!("{prefix}{:.3} USD/h", usd * 3_600_000. / ms as f64)
+        } else {
+            format!("{prefix}{usd:.4} USD")
+        }
+    };
+    [
+        (t("Audio"), money(audio.total, partial_audio, false)),
+        (t("Thinking"), money(thinking, partial_thinking, false)),
+        (
+            t("Cache hit"),
+            cache_hit(tasks.iter()).unwrap_or_else(|| "—".into()),
+        ),
+        (
+            t("Cumulative rate"),
+            money(audio.total + thinking, partial, true),
+        ),
+    ]
+}
+
+pub(super) fn with_plan_price(
     label: String,
     plan: crate::costs::PlanEstimate,
     calls: u64,
@@ -40,21 +86,18 @@ pub(super) fn with_equivalent(
     }
     let value = if plan.missing >= calls {
         t("unpriced").to_owned()
+    } else if plan.missing > 0 {
+        format!("≥ {:.4} USD", plan.usd)
     } else {
         format!("≈ {:.4} USD", plan.usd)
     };
-    let kind = if plan.missing > 0 && plan.missing < calls {
-        t("Partial API equiv.")
-    } else {
-        t("API equiv.")
-    };
-    format!("{label} · {kind} {value}")
+    format!("{label} · {value}")
 }
 
 fn task_price(task: &Value) -> String {
     let plan = count(&task["plan_calls"]);
     let price = if plan > 0 && plan == count(&task["calls"]) {
-        with_equivalent(
+        with_plan_price(
             t("ChatGPT plan").into(),
             crate::costs::PlanEstimate::from_task(task),
             plan,
@@ -185,9 +228,7 @@ impl Desktop {
                 ),
                 c.muted_foreground,
             ));
-            for (k, v) in
-                super::meeting::cost_rows(data, self.ms(), super::meeting::CostView::Panel)
-            {
+            for (k, v) in meeting_metrics(data, self.ms()) {
                 d = d.child(
                     row()
                         .flex_wrap()
@@ -228,7 +269,7 @@ impl Desktop {
                     );
                 let plan = count(&task["plan_calls"]);
                 if plan > 0 && plan < count(&task["calls"]) {
-                    d = d.child(self.small(with_equivalent(
+                    d = d.child(self.small(with_plan_price(
                         format!("{} × {plan}", t("ChatGPT plan")),
                         crate::costs::PlanEstimate::from_task(task),
                         plan,
@@ -368,7 +409,7 @@ impl Desktop {
             }
             d = d.child(self.button(A::Prices, tr("Update prices", "Odśwież ceny"), cx));
         }
-        d.child(self.small(t("The API equivalent adds the estimated value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates. Missing cache-write surcharges may make these estimates too low.")))
+        d.child(self.small(t("Estimates include ChatGPT plan calls at API prices. These calls do not add API charges. Older estimates use saved token totals and may omit cache-write fees.")))
             .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
     }
 }
@@ -377,7 +418,7 @@ impl Desktop {
 mod tests {
     #[test]
     fn plan_equivalent_uses_request_prices_and_separates_live_from_final() {
-        use super::super::meeting::{CostView, cost_rows, values};
+        use super::super::meeting::values;
         use crate::{costs::Report, pricing::Charge};
         use serde_json::json;
         let charge = |usd| Charge {
@@ -399,69 +440,91 @@ mod tests {
         let rows = values(&meeting["costs"], 1_800_000);
         assert!(rows.contains(&(
             "Live LLM",
-            "0.0300 USD · ChatGPT plan × 1 · API equiv. ≈ 0.0200 USD".into()
+            "0.0300 USD · ChatGPT plan × 1 · ≈ 0.0200 USD".into()
         )));
-        assert!(rows.contains(&(
-            "Final note",
-            "ChatGPT plan × 1 · API equiv. ≈ 0.0500 USD".into()
-        )));
+        assert!(rows.contains(&("Final note", "ChatGPT plan × 1 · ≈ 0.0500 USD".into())));
         assert!(rows.contains(&("API charges ≈", "0.0300 USD".into())));
-        assert!(rows.contains(&("API equivalent ≈", "0.1000 USD".into())));
+        assert!(rows.contains(&("Estimated total", "0.1000 USD".into())));
         assert!(rows.contains(&("Live rate", "0.060 USD/h".into())));
-        assert!(rows.contains(&("Equivalent live rate", "0.100 USD/h".into())));
+        assert!(rows.contains(&("Estimated live rate", "0.100 USD/h".into())));
         assert_eq!(
-            cost_rows(&meeting["costs"], 1_800_000, CostView::Bar),
+            super::meeting_metrics(&meeting["costs"], 1_800_000),
             [
-                ("API equivalent ≈", "0.1000 USD".into()),
-                ("incl. ChatGPT", "0.0700 USD".into()),
-                ("Equivalent live rate", "0.100 USD/h".into()),
+                ("Audio", "0.0000 USD".into()),
+                ("Thinking", "0.1000 USD".into()),
+                ("Cache hit", "80.0%".into()),
+                ("Cumulative rate", "0.200 USD/h".into()),
             ]
         );
         let (period, ms, _) = super::aggregate(&[&meeting, &meeting]);
         let period = values(&period, ms);
-        assert!(period.contains(&("API equivalent ≈", "0.2000 USD".into())));
-        assert!(period.contains(&("Equivalent live rate", "0.100 USD/h".into())));
+        assert!(period.contains(&("Estimated total", "0.2000 USD".into())));
+        assert!(period.contains(&("Estimated live rate", "0.100 USD/h".into())));
         saved.record("memory", "model", charge(None), true);
         assert_eq!(saved.missing, 0);
         assert_eq!(saved.llm_usd, 0.03);
         let rows = values(&json!(saved), 0);
-        assert!(rows.contains(&("Partial API equivalent", "0.1000 USD".into())));
-        assert!(rows.contains(&("Partial equivalent rate", "—".into())));
+        assert!(rows.contains(&("Partial estimated total", "0.1000 USD".into())));
+        assert!(rows.contains(&("Partial estimated live rate", "—".into())));
         assert_eq!(
-            cost_rows(&json!(saved), 0, CostView::Bar),
+            super::meeting_metrics(&json!(saved), 0),
             [
-                ("Partial API equivalent", "0.1000 USD".into()),
-                ("incl. ChatGPT (partial)", "0.0700 USD".into()),
-                ("Partial equivalent rate", "—".into()),
+                ("Audio", "0.0000 USD".into()),
+                ("Thinking", "≥ 0.1000 USD".into()),
+                ("Cache hit", "80.0%".into()),
+                ("Cumulative rate", "—".into()),
             ]
         );
     }
 
     #[test]
-    fn compact_costs_keep_cache_and_paid_rates_in_details() {
-        use super::super::meeting::{CostView, cost_rows};
-        let mut cost = serde_json::json!({"audio_usd":0.05,"tasks":[
-            {"mode":"memory","calls":1,"input":1000,"cached":960}
+    fn meeting_metrics_include_repairs_and_weight_cache_across_tasks() {
+        use super::meeting_metrics;
+        let cost = serde_json::json!({"audio_usd":0.05, "repair_usd":0.01, "repair_ms":1000,
+        "llm_usd":0.04, "tasks":[
+            {"mode":"memory","input":900,"cached":800,"calls":1,"plan_calls":1,
+             "plan_equivalent":{"usd":0.02,"missing":0}},
+            {"mode":"proofread","input":60,"cached":0,"usd":0.01},
+            {"mode":"final","input":30,"cached":10,"usd":0.02},
+            {"mode":"followup","input":10,"cached":0,"usd":0.01}
         ]});
         assert_eq!(
-            cost_rows(&cost, 60_000, CostView::Bar),
+            meeting_metrics(&cost, 120_000),
             [
-                ("Total ≈", "0.0500 USD".into()),
-                ("Live rate", "3.000 USD/h".into())
+                ("Audio", "0.0500 USD".into()),
+                ("Thinking", "0.0600 USD".into()),
+                ("Cache hit", "81.0%".into()),
+                ("Cumulative rate", "3.300 USD/h".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn meeting_metrics_distinguish_zero_from_missing_usage() {
+        use super::meeting_metrics;
+        let mut cost = serde_json::json!({"audio_usd":0.05,"tasks":[
+            {"mode":"memory","calls":1,"input":1000,"cached":0}
+        ]});
+        assert_eq!(
+            meeting_metrics(&cost, 60_000),
+            [
+                ("Audio", "0.0500 USD".into()),
+                ("Thinking", "0.0000 USD".into()),
+                ("Cache hit", "0.0%".into()),
+                ("Cumulative rate", "3.000 USD/h".into())
             ]
         );
         cost["tasks"][0]["plan_calls"] = serde_json::json!(1);
-        let bar = cost_rows(&cost, 60_000, CostView::Bar);
-        assert_eq!(bar[1], ("incl. ChatGPT (partial)", "unpriced".into()));
-        assert_eq!(bar[2], ("Partial equivalent rate", "3.000 USD/h".into()));
-        assert!(
-            cost_rows(&cost, 60_000, CostView::Panel)
-                .contains(&("Live rate", "3.000 USD/h".into()))
+        let bar = meeting_metrics(&cost, 60_000);
+        assert_eq!(bar[1], ("Thinking", "—".into()));
+        assert_eq!(bar[3], ("Cumulative rate", "≥ 3.000 USD/h".into()));
+        let bar = meeting_metrics(
+            &serde_json::json!({"audio_usd":null,"llm_usd":0.04}),
+            60_000,
         );
-        assert!(
-            cost_rows(&cost, 60_000, CostView::History)
-                .contains(&("Live analysis cache", "96.0%".into()))
-        );
+        assert_eq!(bar[0].1, "—");
+        assert_eq!(bar[2].1, "—");
+        assert_eq!(bar[3].1, "≥ 2.400 USD/h");
     }
 
     #[test]
@@ -475,7 +538,7 @@ mod tests {
             "input":400000,"cached":380000,"output":2000,"usd":0,"missing":0}]);
         assert_eq!(
             super::task_price(&cost["tasks"][0]),
-            "ChatGPT plan · API equiv. ≈ 0.0490 USD · 95.0% cached"
+            "ChatGPT plan · ≈ 0.0490 USD · 95.0% cached"
         );
         report = serde_json::from_value(cost.clone()).unwrap();
         report.record(
@@ -490,16 +553,11 @@ mod tests {
             },
             false,
         );
-        assert!(
-            values(&json!(report), 60_000).contains(&("API equivalent ≈", "0.0590 USD".into()))
-        );
+        assert!(values(&json!(report), 60_000).contains(&("Estimated total", "0.0590 USD".into())));
         cost["tasks"][0]["plan_calls"] = json!(33);
-        assert!(values(&cost, 60_000).contains(&("Partial API equivalent", "unpriced".into())));
+        assert!(values(&cost, 60_000).contains(&("Partial estimated total", "unpriced".into())));
         crate::i18n::set_ui_language("pl");
-        assert!(
-            values(&json!(report), 60_000)
-                .contains(&("Łącznie wg stawek API ≈", "0.0590 USD".into()))
-        );
+        assert!(values(&json!(report), 60_000).contains(&("Szacowana suma", "0.0590 USD".into())));
     }
 
     #[test]
@@ -510,20 +568,17 @@ mod tests {
         let duration = crate::store::read(&dir).unwrap().duration;
         let rows = super::super::meeting::values(&serde_json::json!(report), duration);
         println!("{rows:?}");
-        let bar = super::super::meeting::cost_rows(
-            &serde_json::json!(report),
-            duration,
-            super::super::meeting::CostView::Bar,
-        );
+        let bar = super::meeting_metrics(&serde_json::json!(report), duration);
         println!("Bar {bar:?}");
-        assert_eq!(bar.len(), 3);
-        assert_eq!(bar[1].0, "incl. ChatGPT");
-        assert!(rows.contains(&bar[0]) && rows.contains(&bar[2]));
+        assert_eq!(
+            bar.each_ref().map(|(key, _)| *key),
+            ["Audio", "Thinking", "Cache hit", "Cumulative rate"]
+        );
         assert!(
             rows.iter()
-                .any(|(key, value)| *key == "Live LLM" && value.contains("API equiv. ≈"))
+                .any(|(key, value)| *key == "Live LLM" && value.contains(" · ≈"))
         );
-        assert!(rows.iter().any(|(key, _)| *key == "API equivalent ≈"));
+        assert!(rows.iter().any(|(key, _)| *key == "Estimated total"));
     }
 
     #[test]
@@ -536,16 +591,13 @@ mod tests {
             {"mode":"final","calls":1,"plan_calls":1,"usd":0}
         ]});
         let rows = values(&cost, 300_000);
-        assert!(rows.contains(&("Live LLM", "ChatGPT plan × 46 · API equiv. unpriced".into())));
-        assert!(rows.contains(&(
-            "Final note",
-            "ChatGPT plan × 1 · API equiv. unpriced".into()
-        )));
-        assert!(rows.contains(&("Partial API equivalent", "0.0500 USD".into())));
+        assert!(rows.contains(&("Live LLM", "ChatGPT plan × 46 · unpriced".into())));
+        assert!(rows.contains(&("Final note", "ChatGPT plan × 1 · unpriced".into())));
+        assert!(rows.contains(&("Partial estimated total", "0.0500 USD".into())));
         assert!(rows.contains(&("Live rate", "0.600 USD/h".into())));
         assert_eq!(
             super::task_price(&cost["tasks"][0]),
-            "ChatGPT plan · API equiv. unpriced · 95.0% cached"
+            "ChatGPT plan · unpriced · 95.0% cached"
         );
         cost["tasks"][1]["plan_calls"] = json!(1);
         cost["tasks"][1]["usd"] = json!(0.02);
@@ -553,7 +605,7 @@ mod tests {
         let rows = values(&cost, 300_000);
         assert!(rows.contains(&(
             "Live LLM",
-            "0.0200 USD · ChatGPT plan × 45 · API equiv. unpriced".into()
+            "0.0200 USD · ChatGPT plan × 45 · unpriced".into()
         )));
         assert!(rows.contains(&("API charges ≈", "0.0700 USD".into())));
     }

@@ -757,7 +757,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         errors.extend(store::export(&dir).err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
         let speakers=ready && use_speakers && c.spans.keys().any(|&(_,src)|src==1);
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers}))
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"ms":meeting.duration}))
     }
     .await;
     *app.processing.lock().unwrap() = false;
