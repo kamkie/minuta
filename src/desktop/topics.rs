@@ -595,7 +595,12 @@ impl Desktop {
             d = d.child(heading(t("Spoken notes").to_owned(), c.muted_foreground));
             for note in notes {
                 if let Some(text) = note["text"].as_str() {
-                    d = d.child(self.small(text.to_owned()));
+                    let label = if note["needs_review"] == true {
+                        format!("{} · {text}", t("Needs review"))
+                    } else {
+                        text.to_owned()
+                    };
+                    d = d.child(self.small(label));
                 }
             }
         }

@@ -54,6 +54,14 @@ struct SpokenNote {
     text: String,
 }
 
+pub(super) fn verified_notes(memory: &Value) -> Value {
+    let mut notes = memory["spoken_notes"].clone();
+    if let Some(rows) = notes.as_array_mut() {
+        rows.retain(|n| n["needs_review"] != true);
+    }
+    notes
+}
+
 fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
     for item in data["spoken_notes"].as_array().into_iter().flatten() {
         let Ok(note) = serde_json::from_value::<SpokenNote>(item.clone()) else {
@@ -75,11 +83,17 @@ fn merge_notes(memory: &mut Value, turns: &[Value], data: &Value) {
             memory["spoken_notes"] = json!([]);
         }
         let notes = memory["spoken_notes"].as_array_mut().unwrap();
-        if let Some(old) = notes
-            .iter_mut()
-            .find(|old| old["turn_id"] == note.turn_id && old["quote"] == note.quote)
-        {
-            *old = json!(note);
+        let prior = item["replaces_quote"].as_str();
+        let matching = notes
+            .iter()
+            .position(|old| old["turn_id"] == note.turn_id && old["quote"] == note.quote);
+        let pending = notes.iter().position(|old| {
+            old["turn_id"] == note.turn_id
+                && old["needs_review"] == true
+                && prior.is_some_and(|quote| old["quote"] == quote)
+        });
+        if let Some(index) = matching.or(pending) {
+            notes[index] = json!(note);
         } else {
             notes.push(json!(note));
         }

@@ -228,7 +228,9 @@ fn memory_schema() -> Value {
         "merge_topics":array(json!({"from":text,"to":text})),
         "action_results":array(json!({"id":text,"turn_id":id,"quote":text,"outcome":{"enum":["completed","tested_passed","tested_failed","tested_unknown","deferred"]}})),
         "changes":{"type":"array","items":{"type":"object","properties":change,"required":["turn_id","quote"]}},
-        "spoken_notes":array(json!({"turn_id":id,"quote":text,"text":text})),
+        "spoken_notes":{"type":"array","items":{"type":"object","properties":{
+            "turn_id":id,"quote":text,"text":text,"replaces_quote":text
+        },"required":["turn_id","quote","text"]}},
         "addressed":array(json!({"turn_id":id,"index":{"type":"integer","minimum":0},"quote":text,"intent":{"type":"string"},"reason":text,"resolution":{"enum":["answered","completed","attempted","tested_passed","tested_failed","rejected","superseded"]}})),
         "audio_checks":array(json!({"turn_id":id,"quote":text,"issue":{"enum":["missing_value","conflict","ambiguous_unit"]}})),
         "corrections":array(json!({"turn_id":id,"heard":text,"likely":text,"reason":text,"confidence":{"type":"number","minimum":0.95,"maximum":1},"vocabulary":{"type":"boolean"}})),

@@ -1094,10 +1094,18 @@ impl Desktop {
             }
             if let Some(i) = replay {
                 corrected_guidance(&mut guidance, &self.turns[i], &self.topics.topics);
-                if let Some(notes) = self.session.repair_notes.remove(&self.turns[i].turn_id) {
+                let notes = self.topics.memory["spoken_notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|note| {
+                        note["needs_review"] == true && note["turn_id"] == self.turns[i].turn_id
+                    })
+                    .collect::<Vec<_>>();
+                if !notes.is_empty() {
                     guidance["prior_spoken_notes"] = json!(notes);
                     guidance["review_notes"] = json!(
-                        "Recreate all dictated notes from this turn in spoken_notes using corrected_text for the values and exact quotes. The prior_spoken_notes are superseded."
+                        "Recreate each entry in prior_spoken_notes from corrected_text in spoken_notes, using the corrected values and exact new quotes. Copy its prior quote into replaces_quote."
                     );
                 }
             }
@@ -1628,7 +1636,7 @@ impl Desktop {
             } else {
                 String::new()
             },
-            spoken_notes: memory["spoken_notes"].clone(),
+            spoken_notes: conversation::verified_notes(memory),
             goal: sent.goal.clone(),
             context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"],
                 "self_name":memory["self_name"],"actions":tasks::context(&self.topics)}),
