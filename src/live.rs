@@ -488,6 +488,7 @@ pub struct Captions {
     partial: HashMap<(usize, String), String>,
     // Computer-channel commit IDs can arrive before or after their first delta.
     draft_starts: HashMap<String, u64>,
+    open_remote: Option<(u64, u64)>,
     gemini_preview: [Option<(u64, u64)>; 2],
     pub revision: u64,
     write_error: Option<String>,
@@ -1064,7 +1065,12 @@ impl Captions {
             self.gemini_preview[1]?
         } else {
             let start = *self.draft_starts.get(id)?;
-            (start, self.spans.get(&(start, 1))?.0)
+            let end = self.spans.get(&(start, 1)).map(|span| span.0).or_else(|| {
+                self.open_remote
+                    .filter(|&(ms, _)| ms == start)
+                    .map(|(_, end)| end)
+            })?;
+            (start, end)
         };
         self.voices.draft(start, end)
     }
@@ -1256,6 +1262,15 @@ impl Turns {
                 }
             }
             Some("conversation.item.input_audio_transcription.delta") => {
+                // Before commit, bind a new item once. An outstanding commit
+                // makes the item ambiguous until the server supplies its ID.
+                if src == 1
+                    && self.commits.is_empty()
+                    && !c.partial.contains_key(&k)
+                    && let Some((start, _)) = c.open_remote
+                {
+                    c.draft_starts.entry(id).or_insert(start);
+                }
                 c.partial
                     .entry(k)
                     .or_default()
@@ -1452,10 +1467,13 @@ impl Gate {
                 feed.lock().unwrap().sent_ms[source] += 150;
             }
             turns.commits.push_back(start);
-            feed.lock()
-                .unwrap()
-                .spans
-                .insert((start, source), (self.end, self.voiced));
+            {
+                let mut c = feed.lock().unwrap();
+                c.spans.insert((start, source), (self.end, self.voiced));
+                if source == 1 {
+                    c.open_remote = None;
+                }
+            }
             send(ws, json!({"type":"input_audio_buffer.commit"})).await?;
             feed.lock().unwrap().recognition.commits[source] += 1;
         }
@@ -1519,7 +1537,11 @@ async fn stream(
                     let mic_boost=settings.borrow().mic_boost;
                     if let Some((event,ms))=gate.push(p,mic_boost){
                         send(&mut ws,event).await?;
-                        feed.lock().unwrap().sent_ms[source]+=ms;
+                        let mut c = feed.lock().unwrap();
+                        c.sent_ms[source]+=ms;
+                        if source == 1 {
+                            c.open_remote = gate.start.map(|start| (start, gate.end));
+                        }
                     }
                     // In minimal-delay mode a remote pause can close a clause.
                     // The desktop coalesces subsequent clauses for 900 ms.
@@ -1672,6 +1694,7 @@ pub async fn run(
                                 c.partial.retain(|(source, _), _| *source != i);
                                 if i == 1 {
                                     c.draft_starts.clear();
+                                    c.open_remote = None;
                                 }
                                 c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }

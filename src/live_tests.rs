@@ -18,7 +18,7 @@ async fn nemotron_before_stop() {
     let worker = crate::voices::Worker::start(&feed, dir.path());
     let clock = Instant::now();
     let mut seen = BTreeSet::new();
-    let mut drafts = 0;
+    let mut drafts = BTreeSet::new();
     let mut turns = Turns::default();
     let mut next = 0;
     for base in (0..ms).step_by(30000) {
@@ -39,14 +39,31 @@ async fn nemotron_before_stop() {
             {
                 println!("Live at {at} ms: {voice}");
             }
-            while let Some(&span) = spans.peek()
-                && span.end <= at
-            {
+            let Some(&span) = spans.peek().filter(|s| s.start <= at) else {
+                continue;
+            };
+            let id = (next + 1).to_string();
+            if at < span.end {
+                let first = c.open_remote.is_none();
+                c.open_remote = Some((span.start, (at + 50).min(span.end)));
+                if first {
+                    let delta = json!({"type":"conversation.item.input_audio_transcription.delta",
+                                       "item_id":id,"delta":"Draft"});
+                    turns.event(1, &delta, &mut c).unwrap();
+                }
+                if c.preview().contains(" (?) · Draft") && drafts.insert(next) && drafts.len() == 1
+                {
+                    println!(
+                        "First named draft at {at} ms, before commit at {} ms",
+                        span.end
+                    );
+                }
+            } else {
                 spans.next();
+                c.open_remote = None;
                 c.spans.insert((span.start, 1), (span.end, 0));
                 turns.commits.push_back(span.start);
                 next += 1;
-                let id = next.to_string();
                 turns
                     .event(
                         1,
@@ -54,11 +71,10 @@ async fn nemotron_before_stop() {
                         &mut c,
                     )
                     .unwrap();
-                turns.event(1,&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":id,"delta":"Draft"}),&mut c).unwrap();
-                if c.preview().contains(" (?) · Draft") {
-                    drafts += 1;
-                }
-                turns.event(1,&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":format!("Turn {next}")}),&mut c).unwrap();
+                let done = json!({"type":"conversation.item.input_audio_transcription.completed",
+                                  "item_id":id,"transcript":format!("Turn {next}")});
+                turns.event(1, &done, &mut c).unwrap();
+                assert!(c.draft_starts.is_empty());
             }
         }
     }
@@ -71,12 +87,12 @@ async fn nemotron_before_stop() {
             .count();
         let mixed = c.mixed_voices().len();
         println!(
-            "Before Stop: {} voices, {drafts} drafts with names, {labeled} single and {mixed} mixed of {next} completed turns",
-            seen.len()
+            "Before Stop: {} voices, {} named drafts before commit, {labeled} single and {mixed} mixed of {next} completed turns",
+            seen.len(),
+            drafts.len()
         );
         assert_eq!(c.voices.status, Some("ready"));
-        assert!(seen.len() >= 2 && drafts > 0 && labeled > 0 && mixed > 0);
-        assert!(c.draft_starts.is_empty());
+        assert!(seen.len() >= 2 && !drafts.is_empty() && labeled > 0 && mixed > 0);
     }
     worker.finish(&feed, dir.path()).await;
 }
@@ -772,6 +788,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     })
     .await
     .unwrap();
+    assert_eq!(feed.lock().unwrap().open_remote, Some((4000, 4050)));
     drop(tx);
     timeout(Duration::from_secs(3), worker)
         .await
@@ -780,6 +797,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         .unwrap();
     server.await.unwrap();
     assert_eq!(feed.lock().unwrap().sent_ms, [0, 200]); // 50 ms audio + 150 ms padding
+    assert!(feed.lock().unwrap().open_remote.is_none());
     assert_eq!(
         std::fs::read_to_string(dir.join("transcript.txt")).unwrap(),
         "[00:04] Rozmówcy · Mamy green light."
