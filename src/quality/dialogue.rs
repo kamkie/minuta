@@ -159,7 +159,16 @@ mod tests {
                 .is_empty()
         );
         let mut edited = r.clone();
-        edited.dialogue.clear();
+        let corrected = text.replace("Tak", "Oczywiście");
+        let changed_line = t.line.replace(text, &corrected);
+        edited.manual_edit = Some(corrected.clone());
+        edited.reconcile_dialogue(&changed_line);
+        assert_eq!(edited.parts(&changed_line)[1].text, "Oczywiście.\t");
+        assert_eq!(edited.dialogue[1].start, 2320);
+        assert_eq!(edited.dialogue[1].speaker, parts[1].speaker);
+        edited.manual_edit = Some("Inne zdanie.".into());
+        edited.reconcile_dialogue(&t.line.replace(text, "Inne zdanie."));
+        assert!(edited.dialogue.is_empty());
         edited.manual_edit = Some(text.into());
         t.layer = Some(edited);
         assert!(t.assignable());

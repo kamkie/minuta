@@ -892,7 +892,10 @@ impl Archive {
                     .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
             {
                 t.line = t.format_line(t.speaker(), update.visible());
-                t.layer = Some(update.clone());
+                let mut next = update.clone();
+                next.dialogue.clone_from(&row.dialogue);
+                next.reconcile_dialogue(&t.line);
+                t.layer = Some(next);
             }
         }
     }
@@ -1224,6 +1227,9 @@ impl Archive {
                         t.remote = Some(name.trim().to_owned());
                     }
                     if t.source == 1 && t.parts().is_some() && !t.manual {
+                        if let Some(row) = &mut t.layer {
+                            row.dialogue.clear();
+                        }
                         t.line = t.format_line(name.trim(), t.text());
                     }
                 }
@@ -1541,10 +1547,8 @@ impl Archive {
                 }
                 t.layer = Some(row);
             }
-            if let Some(row) = &mut t.layer
-                && row.parts(&t.line).is_empty()
-            {
-                row.dialogue.clear();
+            if let Some(row) = &mut t.layer {
+                row.reconcile_dialogue(&t.line);
             }
             layers.push(t.layer.clone().unwrap());
         }

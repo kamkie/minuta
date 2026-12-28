@@ -665,6 +665,8 @@ impl Desktop {
             {
                 terms.push(c.likely.clone());
             }
+            update.dialogue.clone_from(&rows[i].dialogue);
+            update.reconcile_dialogue(&lines[i]);
             rows[i] = update.clone();
             accepted.push(update);
         }

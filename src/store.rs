@@ -711,6 +711,50 @@ impl TranscriptTurn {
     pub fn visible(&self) -> &str {
         self.manual_edit.as_deref().unwrap_or(&self.display_text)
     }
+
+    /// Keep word ownership across a correction confined to one speaker.
+    pub fn reconcile_dialogue(&mut self, line: &str) {
+        if self.dialogue.is_empty() || !self.parts(line).is_empty() {
+            return;
+        }
+        let old: String = self.dialogue.iter().map(|p| p.text.as_str()).collect();
+        let new = self.visible();
+        let prefix: usize = old
+            .chars()
+            .zip(new.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let suffix: usize = old[prefix..]
+            .chars()
+            .rev()
+            .zip(new[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let end = old.len() - suffix;
+        let mut start = 0;
+        for (i, part) in self.dialogue.iter().enumerate() {
+            let stop = start + part.text.len();
+            if start <= prefix && end <= stop {
+                // Insertion exactly between speakers has no unique owner.
+                if prefix == end && stop == end && stop < old.len() {
+                    break;
+                }
+                let replacement = &new[start..new.len() - (old.len() - stop)];
+                if stop < old.len() && !replacement.ends_with(char::is_whitespace) {
+                    break;
+                }
+                self.dialogue[i].text = replacement.to_owned();
+                break;
+            }
+            start = stop;
+        }
+        if self.parts(line).is_empty() {
+            self.dialogue.clear();
+        }
+    }
+
     pub fn parts(&self, line: &str) -> &[SpeakerPart] {
         let Some(("Rozmówcy", words)) = line
             .split_once("] ")
@@ -718,7 +762,7 @@ impl TranscriptTurn {
         else {
             return &[];
         };
-        if self.dialogue.len() < 2 || self.manual_edit.is_some() || self.visible() != words {
+        if self.dialogue.len() < 2 || self.visible() != words {
             return &[];
         }
         let mut rest = words;
@@ -804,6 +848,7 @@ pub fn load_turns(dir: &Path, text: &str) -> Result<Vec<TranscriptTurn>> {
         if row.visible() != words {
             row.manual_edit = Some(words.to_owned());
         }
+        row.reconcile_dialogue(line);
     }
     Ok(turns)
 }
