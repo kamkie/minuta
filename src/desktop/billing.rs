@@ -30,10 +30,35 @@ pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
     (input > 0).then(|| format!("{:.1}%", 100. * cached as f64 / input as f64))
 }
 
+pub(super) fn with_equivalent(
+    label: String,
+    plan: crate::costs::PlanEstimate,
+    calls: u64,
+) -> String {
+    if calls == 0 {
+        return label;
+    }
+    let value = if plan.missing >= calls {
+        t("unpriced").to_owned()
+    } else {
+        format!("≈ {:.4} USD", plan.usd)
+    };
+    let kind = if plan.missing > 0 && plan.missing < calls {
+        t("Partial API equiv.")
+    } else {
+        t("API equiv.")
+    };
+    format!("{label} · {kind} {value}")
+}
+
 fn task_price(task: &Value) -> String {
     let plan = count(&task["plan_calls"]);
     let price = if plan > 0 && plan == count(&task["calls"]) {
-        t("ChatGPT plan").into()
+        with_equivalent(
+            t("ChatGPT plan").into(),
+            crate::costs::PlanEstimate::from_task(task),
+            plan,
+        )
     } else {
         price(task)
     };
@@ -160,7 +185,7 @@ impl Desktop {
                 c.muted_foreground,
             ));
             for (k, v) in super::meeting::values(data, self.ms()) {
-                d = d.child(row().justify_between().child(k).child(v));
+                d = d.child(row().flex_wrap().justify_between().child(k).child(v));
             }
             if data["missing"].as_u64().unwrap_or_default() > 0 {
                 d = d.child(self.small(format!(
@@ -188,7 +213,11 @@ impl Desktop {
                     .child(self.small(task["model"].as_str().unwrap_or_default().to_owned()));
                 let plan = count(&task["plan_calls"]);
                 if plan > 0 && plan < count(&task["calls"]) {
-                    d = d.child(self.small(format!("{} × {plan}", t("ChatGPT plan"))));
+                    d = d.child(self.small(with_equivalent(
+                        format!("{} × {plan}", t("ChatGPT plan")),
+                        crate::costs::PlanEstimate::from_task(task),
+                        plan,
+                    )));
                 }
                 let timing = &task["timing"];
                 if let Some(n) = timing["count"].as_f64().filter(|n| *n > 0.) {
@@ -284,7 +313,7 @@ impl Desktop {
             let (total, ms, count) = aggregate(&rows);
             if count > 0 {
                 for (name, value) in super::meeting::values(&total, ms) {
-                    d = d.child(row().justify_between().child(name).child(value));
+                    d = d.child(row().flex_wrap().justify_between().child(name).child(value));
                 }
             }
             d = d.child(self.small(format!(
@@ -315,6 +344,7 @@ impl Desktop {
                 {
                     d = d.child(
                         row()
+                            .flex_wrap()
                             .justify_between()
                             .child(self.small(name))
                             .child(self.small(value)),
@@ -323,12 +353,111 @@ impl Desktop {
             }
             d = d.child(self.button(A::Prices, tr("Update prices", "Odśwież ceny"), cx));
         }
-        d.child(self.small(t("Estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
+        d.child(self.small(t("The API equivalent adds the estimated value of ChatGPT plan calls to API charges. Older plan-only tasks use saved token totals and current rates. Missing cache-write surcharges may make these estimates too low.")))
+            .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_equivalent_uses_request_prices_and_separates_live_from_final() {
+        use super::super::meeting::values;
+        use crate::{costs::Report, pricing::Charge};
+        use serde_json::json;
+        let charge = |usd| Charge {
+            input: 100,
+            cached: 80,
+            output: 10,
+            reasoning: 4,
+            usd,
+        };
+        let mut report = Report::new("whisper");
+        report.record("memory", "model", charge(Some(0.02)), true);
+        report.record("memory", "model", charge(Some(0.03)), false);
+        report.record("final", "model", charge(Some(0.05)), true);
+        let dir = tempfile::tempdir().unwrap();
+        report.save(dir.path()).unwrap();
+        let mut saved = Report::load_for_update(dir.path()).unwrap();
+        assert_eq!(saved.llm_usd, 0.03);
+        let meeting = json!({"duration":1_800_000,"costs":saved});
+        let rows = values(&meeting["costs"], 1_800_000);
+        assert!(rows.contains(&(
+            "Live LLM",
+            "0.0300 USD · ChatGPT plan × 1 · API equiv. ≈ 0.0200 USD".into()
+        )));
+        assert!(rows.contains(&(
+            "Final note",
+            "ChatGPT plan × 1 · API equiv. ≈ 0.0500 USD".into()
+        )));
+        assert!(rows.contains(&("API charges ≈", "0.0300 USD".into())));
+        assert!(rows.contains(&("API equivalent ≈", "0.1000 USD".into())));
+        assert!(rows.contains(&("Live rate", "0.060 USD/h".into())));
+        assert!(rows.contains(&("Equivalent live rate", "0.100 USD/h".into())));
+        let (period, ms, _) = super::aggregate(&[&meeting, &meeting]);
+        let period = values(&period, ms);
+        assert!(period.contains(&("API equivalent ≈", "0.2000 USD".into())));
+        assert!(period.contains(&("Equivalent live rate", "0.100 USD/h".into())));
+        saved.record("memory", "model", charge(None), true);
+        assert_eq!(saved.missing, 0);
+        assert_eq!(saved.llm_usd, 0.03);
+        let rows = values(&json!(saved), 0);
+        assert!(rows.contains(&("Partial API equivalent", "0.1000 USD".into())));
+        assert!(rows.contains(&("Partial equivalent rate", "—".into())));
+    }
+
+    #[test]
+    fn old_plan_tokens_use_per_request_tiers_before_switching_to_api() {
+        use super::super::meeting::values;
+        use crate::{costs::Report, pricing::Charge};
+        use serde_json::json;
+        let mut report = Report::new("whisper");
+        let mut cost = json!(report);
+        cost["tasks"] = json!([{"mode":"memory","model":"gpt-6.1-terra","calls":34,"plan_calls":34,
+            "input":400000,"cached":380000,"output":2000,"usd":0,"missing":0}]);
+        assert_eq!(
+            super::task_price(&cost["tasks"][0]),
+            "ChatGPT plan · API equiv. ≈ 0.0490 USD · 95.0% cached"
+        );
+        report = serde_json::from_value(cost.clone()).unwrap();
+        report.record(
+            "memory",
+            "gpt-6.1-terra",
+            Charge {
+                input: 20,
+                cached: 0,
+                output: 2,
+                reasoning: 0,
+                usd: Some(0.01),
+            },
+            false,
+        );
+        assert!(
+            values(&json!(report), 60_000).contains(&("API equivalent ≈", "0.0590 USD".into()))
+        );
+        cost["tasks"][0]["plan_calls"] = json!(33);
+        assert!(values(&cost, 60_000).contains(&("Partial API equivalent", "unpriced".into())));
+        crate::i18n::set_ui_language("pl");
+        assert!(
+            values(&json!(report), 60_000)
+                .contains(&("Łącznie wg stawek API ≈", "0.0590 USD".into()))
+        );
+    }
+
+    #[test]
+    #[ignore = "Read a local meeting with plan usage from MINUTA_COST_DIR"]
+    fn saved_plan_costs() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COST_DIR").unwrap());
+        let report = crate::costs::Report::load(&dir).unwrap();
+        let rows = super::super::meeting::values(&serde_json::json!(report), 0);
+        println!("{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|(key, value)| *key == "Live LLM" && value.contains("API equiv. ≈"))
+        );
+        assert!(rows.iter().any(|(key, _)| *key == "API equivalent ≈"));
+    }
+
     #[test]
     fn plan_calls_show_usage_separately_from_api_charges() {
         use super::super::meeting::values;
@@ -339,19 +468,26 @@ mod tests {
             {"mode":"final","calls":1,"plan_calls":1,"usd":0}
         ]});
         let rows = values(&cost, 300_000);
-        assert!(rows.contains(&("Live LLM", "ChatGPT plan × 46".into())));
-        assert!(rows.contains(&("Final note", "ChatGPT plan × 1".into())));
+        assert!(rows.contains(&("Live LLM", "ChatGPT plan × 46 · API equiv. unpriced".into())));
+        assert!(rows.contains(&(
+            "Final note",
+            "ChatGPT plan × 1 · API equiv. unpriced".into()
+        )));
+        assert!(rows.contains(&("Partial API equivalent", "0.0500 USD".into())));
         assert!(rows.contains(&("Live rate", "0.600 USD/h".into())));
         assert_eq!(
             super::task_price(&cost["tasks"][0]),
-            "ChatGPT plan · 95.0% cached"
+            "ChatGPT plan · API equiv. unpriced · 95.0% cached"
         );
         cost["tasks"][1]["plan_calls"] = json!(1);
         cost["tasks"][1]["usd"] = json!(0.02);
         cost["llm_usd"] = json!(0.02);
         let rows = values(&cost, 300_000);
-        assert!(rows.contains(&("Live LLM", "0.0200 USD · ChatGPT plan × 45".into())));
-        assert!(rows.contains(&("Total ≈", "0.0700 USD".into())));
+        assert!(rows.contains(&(
+            "Live LLM",
+            "0.0200 USD · ChatGPT plan × 45 · API equiv. unpriced".into()
+        )));
+        assert!(rows.contains(&("API charges ≈", "0.0700 USD".into())));
     }
 
     #[test]
