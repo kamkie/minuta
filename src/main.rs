@@ -1043,6 +1043,7 @@ async fn quality_check(
     id: String,
     expected: String,
     action: quality::Action,
+    proofreader: Option<String>,
     on_progress: ReplyStream<(usize, usize)>,
 ) -> Result<serde_json::Value> {
     let _guard = app.question.try_lock().map_err(|_| {
@@ -1107,7 +1108,7 @@ async fn quality_check(
                 warning = archive
                     .repair(
                         &dir,
-                        settings,
+                        settings.clone(),
                         latest.then_some(&checks),
                         turn,
                         |n, count| {
@@ -1122,13 +1123,32 @@ async fn quality_check(
                     )
                     .await
                     .err();
+                if latest
+                    && warning.is_none()
+                    && let Some(model) = proofreader.as_deref()
+                {
+                    warning = archive
+                        .proofread(&before, &dir, &app.root, &settings, model, |usage| {
+                            update_bill(app, &dir, &id, |report| {
+                                match usage {
+                                    quality::ProofUsage::Audio(ms) => report.repair(ms),
+                                    quality::ProofUsage::Model(charge, plan) => {
+                                        report.record("proofread", model.trim(), charge, plan)
+                                    }
+                                }
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .err();
+                }
             }
             other => archive.edit(other)?,
         }
         let _billing = app.billing.lock().unwrap();
         archive.commit(&dir, &before, &expected)?;
         if let (Some(prior), Some(current)) = (old_cost, costs::Report::load(&dir))
-            && prior.repair_ms != current.repair_ms
+            && (prior.repair_ms != current.repair_ms || proofreader.is_some())
         {
             let path = dir.join("Minuta.md");
             if let Ok(md) = fs::read_to_string(&path)

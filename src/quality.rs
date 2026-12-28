@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
+mod verification;
+pub use verification::{Background, ProofUsage};
 
 /// Exact, per-session snapshots of live recognition results to check at stop.
 pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
@@ -16,6 +18,7 @@ pub struct AudioCheck {
     pub raw: String,
     quotes: std::collections::BTreeSet<String>,
     reference: bool,
+    cached: Option<(store::TurnSpan, String)>,
 }
 
 impl AudioCheck {
@@ -28,7 +31,6 @@ impl AudioCheck {
     ) -> Option<std::ops::Range<usize>> {
         if edit.source != "memory"
             || edit.heard.is_empty()
-            || replacement.matches(&edit.heard).count() != 1
             || self.raw.matches(&edit.heard).count() != 1
         {
             return None;
@@ -41,7 +43,13 @@ impl AudioCheck {
         }) {
             return None;
         }
-        let (left, right) = replacement.split_once(&edit.heard).unwrap();
+        if !replacement.contains(&edit.heard) {
+            return self.aligned_spelling(replacement, edit, start);
+        }
+        if replacement.matches(&edit.heard).count() != 1 {
+            return None;
+        }
+        let (left, right) = replacement.split_once(&edit.heard)?;
         (!left.ends_with(char::is_alphanumeric) && !right.starts_with(char::is_alphanumeric))
             .then_some(left.len()..left.len() + edit.heard.len())
     }
@@ -112,6 +120,7 @@ pub fn audio_checks(data: &serde_json::Value, turns: &[serde_json::Value]) -> Au
                 (
                     id,
                     AudioCheck {
+                        cached: None,
                         raw: text.to_owned(),
                         quotes: [quote.to_owned()].into(),
                         reference: check["issue"] == "unclear_reference",
@@ -147,6 +156,7 @@ pub fn check_shortened_references(checks: &mut AudioChecks, edits: &[store::Tran
                     [(
                         row.turn_id,
                         AudioCheck {
+                            cached: None,
                             raw: row.raw_text.clone(),
                             // If audio repeats the original words, the
                             // shortening must not override that confirmation.
@@ -875,6 +885,14 @@ impl Archive {
         )
     }
     #[cfg(test)]
+    pub fn replay_before_repairs(dir: &Path) -> Self {
+        let mut archive: Self =
+            serde_json::from_slice(&fs::read(dir.join("quality.json")).unwrap()).unwrap();
+        archive.sheet = archive.undo.take().unwrap();
+        archive
+    }
+
+    #[cfg(test)]
     pub fn replay_document(&self) -> (String, Vec<store::TranscriptTurn>) {
         (
             self.sheet.render(),
@@ -1344,8 +1362,19 @@ impl Archive {
             }
             // Short isolated names can lose their first syllable. Keep the
             // adjacent speech as context and verify both ends before trimming.
-            let mut contextual = None;
-            if let Some(previous) = lead {
+            let mut contextual = automatic.and_then(|checks| {
+                let row = turn.layer.as_ref()?;
+                let (span, text) = checks.get(&row.turn_id)?.cached.as_ref()?;
+                (turn.needs_audio_check(checks)
+                    && span.start == turn.start
+                    && span.end == turn.end
+                    && span.source == turn.source
+                    && row.span == Some(*span))
+                .then(|| text.clone())
+            });
+            if contextual.is_none()
+                && let Some(previous) = lead
+            {
                 // A mismatch in the following speech still leaves the lead-in available.
                 for tail in following.into_iter().map(Some).chain([None]) {
                     let mut longer = range.clone();
@@ -2028,6 +2057,7 @@ mod tests {
     #[test]
     fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
         let check = AudioCheck {
+            cached: None,
             reference: false,
             raw: "Meter reed 15 volts todai".into(),
             quotes: ["15 volts".into()].into(),

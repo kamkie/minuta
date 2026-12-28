@@ -440,10 +440,10 @@ impl Desktop {
         if speech.starts_with("gpt-") {
             d = d.child(self.toggle(
                 Flag::AutoRepair,
-                t("Repair transcript before generating notes"),
+                t("Check and repair the transcript"),
                 p.auto_repair,
                 cx,
-            ));
+            )).child(self.small(t("Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies.")));
         }
         d = d
             .child(heading(t("Meeting analysis"), c.muted_foreground).mt_3())

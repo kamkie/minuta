@@ -23,6 +23,10 @@ pub struct Report {
     pub repair_ms: u64,
     #[serde(default)]
     pub repair_usd: Option<f64>,
+    // meter() repeatedly reprices the current recording from its clock.
+    // Keep repairs already paid for in this segment across those updates.
+    #[serde(skip)]
+    active_repairs: f64,
     #[serde(default)]
     pub partial_audio: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -222,7 +226,7 @@ impl ModelCosts {
         for (mode, usd, missing, calls, plan_calls, plan) in tasks {
             let group = match mode {
                 "memory" | "hint" | "ask" | "summary" => &mut costs.live,
-                "final" | "digest" => &mut costs.final_note,
+                "final" | "digest" | "proofread" => &mut costs.final_note,
                 "followup" => &mut costs.followup,
                 _ => &mut costs.other,
             };
@@ -254,6 +258,7 @@ impl Report {
         bill
     }
     pub fn resume(&mut self, model: &str) {
+        self.active_repairs = 0.;
         self.recognition = None;
         if self.audio_segments.is_empty() {
             // Import the original price verbatim, including older rates.
@@ -285,7 +290,11 @@ impl Report {
             .as_ref()
             .map_or(self.speech.as_str(), |s| s.model.as_str());
         let rate = crate::catalog::audio_rate(model);
-        let usd = rate.map(|per_minute| ms.iter().sum::<u64>() as f64 / 60_000.0 * per_minute);
+        let usd = rate
+            .map(|per_minute| {
+                ms.iter().sum::<u64>() as f64 / 60_000.0 * per_minute + self.active_repairs
+            })
+            .or_else(|| (self.active_repairs > 0.).then_some(self.active_repairs));
         if let Some(segment) = current {
             segment.ms = ms;
             segment.usd = usd;
@@ -300,6 +309,7 @@ impl Report {
         let previous = self.repair_total();
         self.repair_ms += ms;
         let price = ms as f64 / 60000.0 * crate::catalog::repair_rate();
+        self.active_repairs += price;
         self.repair_usd = Some(previous + price);
         if let Some(segment) = self.audio_segments.last_mut() {
             segment.usd = Some(segment.usd.unwrap_or_default() + price);
@@ -755,6 +765,26 @@ mod tests {
         assert_eq!(r.tasks[0].calls, 1);
         assert_eq!(r.llm_usd, 0.01);
         assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn live_meter_keeps_repairs_once_across_refreshes_and_resume() {
+        let mut r = Report::new("gpt-live-transcribe");
+        r.audio([0, 60_000]);
+        let speech = r.audio_usd.unwrap();
+        r.repair(2500);
+        r.audio([0, 60_000]);
+        r.audio([0, 60_000]);
+        assert!((r.audio_usd.unwrap() - speech - r.repair_total()).abs() < 1e-10);
+        r.resume("gpt-live-transcribe");
+        r.repair(1000);
+        r.audio([30_000, 30_000]);
+        assert!((r.audio_usd.unwrap() - 2. * speech - r.repair_total()).abs() < 1e-10);
+        let mut saved: Report = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+        saved.resume("gpt-live-transcribe");
+        saved.audio([0, 60_000]);
+        assert!((saved.audio_usd.unwrap() - 3. * speech - saved.repair_total()).abs() < 1e-10);
+        assert_eq!(saved.repair_ms, 3500);
     }
 
     #[test]

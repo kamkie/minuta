@@ -274,6 +274,7 @@ pub(super) fn t(key: &str) -> &str {
             "Brak notatki końcowej. Otwórz notatki szczegółowe."
         }
         "Transcript" => "Transkrypcja",
+        "Transcript proofreading" => "Korekta transkrypcji",
         "Quality" => "Jakość",
         "No saved questions yet. Ask about this meeting." => {
             "Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania."
@@ -400,7 +401,10 @@ pub(super) fn t(key: &str) -> &str {
         "One-on-one" => "Rozmowa 1:1",
         "Remote speaker" => "Rozmówca z komputera",
         "Detect from Teams" => "Wykryj z Teams",
-        "Repair transcript before generating notes" => "Popraw transkrypcję przed notatką",
+        "Check and repair the transcript" => "Sprawdzaj i poprawiaj transkrypcję",
+        "Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies." => {
+            "Wybrane fragmenty audio trafiają do gpt-transcribe w trakcie nagrania i po nim. Automatyczna analiza obejmuje też korektę tekstu. Powoduje to dodatkowe zużycie."
+        }
         "Built-in rates" => "Stawki wbudowane",
         "USD/min per channel" => "USD/min na kanał",
         "Listed by provider" => "Na liście dostawcy",

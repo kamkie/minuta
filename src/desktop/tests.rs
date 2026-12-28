@@ -2445,6 +2445,47 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn repaired_turns_share_a_request_before_the_final_note(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.begin_session();
+            let text = "[00:01] Ada · One\n[00:02] Ada · Two\n[00:03] Ada · Three";
+            let mut rows = crate::store::TranscriptTurn::legacy(text);
+            v.update_captions(text.into(), rows.clone(), cx);
+            let mut ids = Vec::new();
+            for (i, new, source) in [(0, "Won", "repair"), (2, "Tree", "proofread")] {
+                let r = &mut rows[i];
+                ids.push(r.turn_id);
+                r.display_text = new.into();
+                r.correction = Some(crate::store::Correction {
+                    heard: r.raw_text.clone(),
+                    likely: new.into(),
+                    source: source.into(),
+                    reason: source.into(),
+                    confidence: 1.,
+                    vocabulary: false,
+                });
+            }
+            v.queue_repairs(&rows);
+            v.update_captions(
+                text.replace("One", "Won").replace("Three", "Tree"),
+                rows,
+                cx,
+            );
+            v.session.finishing = true;
+            v.last_analysis = v.transcript.clone();
+            v.end_after = true;
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert_eq!(v.session.recheck_batch, ids);
+            assert!(v.session.repair_rechecks.is_empty());
+            assert!(v.streams.contains_key("memory") && !v.streams.contains_key("final"));
+            assert!(v.end_after);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn repaired_measurements_are_checked_before_final_notes(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
