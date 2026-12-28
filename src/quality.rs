@@ -248,10 +248,15 @@ impl Turn {
         self.repaired = true;
     }
 
+    fn edge_spelling(token: &str) -> &str {
+        token.trim_matches([
+            '.', ',', '?', '!', ':', ';', '…', '—', '–', '‑', '“', '”', '„', '‘', '’', '"', '\'',
+            '(', ')', '[', ']', '{', '}', '«', '»',
+        ])
+    }
+
     fn edge_word(token: &str) -> String {
-        token
-            .trim_matches(['.', ',', '?', '!', ':', ';', '…'])
-            .to_lowercase()
+        Self::edge_spelling(token).to_lowercase()
     }
 
     // A word can be decoded on both sides of a single cut. Equality only
@@ -292,24 +297,53 @@ impl Turn {
     fn joined_wording(&self, next: &Self, joined: &str) -> Option<(String, String)> {
         let edge = self.repeated_edge(next)?;
         let left = self.text().strip_suffix(edge)?.trim_end();
-        let (_, rest) = next.text().split_once(char::is_whitespace)?;
+        let (first, rest) = next.text().split_once(char::is_whitespace)?;
         let words = joined.split_whitespace().collect::<Vec<_>>();
-        let split = left.split_whitespace().count();
         let key = Self::edge_word;
-        // Keep both original spellings and timings. Require the same word
-        // positions, a single occurrence and matching context after the cut.
-        if words.len() != split + next.text().split_whitespace().count()
-            || key(words[split]) != key(edge)
-            || words.iter().filter(|w| key(w) == key(edge)).count() != 1
-            || !words[split + 1..]
+        let word = key(edge);
+        let mut positions = words
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| key(token) == word);
+        let (split, token) = positions.next()?;
+        // A spelling edit on either side can change token counts. Match each
+        // side against its raw or displayed words, edit only the displayed cut.
+        let after = &words[split + 1..];
+        let row = next.layer.as_ref()?;
+        if positions.next().is_some()
+            || ![self.text(), &self.layer.as_ref()?.raw_text]
                 .iter()
-                .take(2)
-                .map(|w| key(w))
-                .eq(rest.split_whitespace().take(2).map(key))
+                .any(|text| {
+                    text.split_whitespace().count() == split + 1
+                        && text
+                            .split_whitespace()
+                            .next_back()
+                            .is_some_and(|s| key(s) == word)
+                })
+            || ![next.text(), &row.raw_text].iter().any(|text| {
+                let mut tokens = text.split_whitespace();
+                tokens.next().is_some_and(|s| key(s) == word)
+                    && tokens.clone().count() == after.len()
+                    && tokens
+                        .take(2)
+                        .map(key)
+                        .eq(after.iter().take(2).map(|w| key(w)))
+            })
         {
             return None;
         }
-        let mut right = format!("{} {}", words[split], rest);
+        let spelling = Self::edge_spelling(first);
+        let verified = row
+            .raw_text
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| Self::edge_spelling(w) != spelling);
+        let kept = if verified {
+            token.replacen(Self::edge_spelling(token), spelling, 1)
+        } else {
+            token.to_string()
+        };
+        let mut right = format!("{kept} {rest}");
         if right.ends_with('?')
             && joined.ends_with('.')
             && key(words.last()?) == key(right.split_whitespace().next_back()?)
@@ -1423,7 +1457,13 @@ mod tests {
         let left = row(1, 0, "We met Jo, who");
         let right = row(2, 1500, "Who sent the notes?");
         let joined = "We met Jo, who sent the notes.";
-        for punctuated in ["We met Jo, who.", "We met Jo, who…", "We met Jo, who,"] {
+        for punctuated in [
+            "We met Jo, who.",
+            "We met Jo, who…",
+            "We met Jo, who,",
+            "We met Jo, who—",
+            "We met Jo, „who”",
+        ] {
             let a = row(1, 0, punctuated);
             let b = row(2, 1500, "Who, sent the notes?");
             assert_eq!(
@@ -1431,6 +1471,26 @@ mod tests {
                 Some(("We met Jo,".into(), "who sent the notes.".into()))
             );
         }
+        let mut a = row(1, 0, "We use Git Hub, who");
+        a.apply_repair("We use GitHub, who".into());
+        let mut b = row(2, 1500, "Who cent the notes?");
+        b.apply_repair("Who sent the notes?".into());
+        assert_eq!(
+            a.joined_wording(&b, "We use Git Hub, who cent the notes."),
+            Some(("We use GitHub,".into(), "who sent the notes.".into()))
+        );
+        let mut named = row(2, 1500, "jira holds the notes.");
+        named.apply_repair("Jira holds the notes.".into());
+        let project = row(1, 0, "We use Jira");
+        assert_eq!(
+            project
+                .joined_wording(&named, "We use jira holds the notes.")
+                .unwrap()
+                .1,
+            "Jira holds the notes."
+        );
+        assert_ne!(Turn::edge_word("C++"), Turn::edge_word("C"));
+        assert_ne!(Turn::edge_word("$5"), Turn::edge_word("5"));
         let mut edited = left.clone();
         edited.apply_repair("We met Joe, who".into());
         edited.repaired = false;
