@@ -98,10 +98,12 @@ impl Timeline {
     /// A pause, stale inference, silence or overlap must not pin the last speaker.
     pub fn current(&self, now: u64) -> Option<(u64, String)> {
         let &(_, end, id) = self.spans.last()?;
+        // pyannote emits every two seconds with one second of right context.
+        let expiry = if self.separate { 2000 } else { 4000 };
         if self.status != Some("ready")
             || id == 0
             || self.through - end > 240
-            || now.saturating_sub(end) > 2000
+            || now.saturating_sub(end) > expiry
         {
             return None;
         }
@@ -434,6 +436,17 @@ async fn run(
 mod tests {
     use super::*;
     use crate::live::{self, Captions};
+
+    #[test]
+    fn current_voice_survives_the_pyannote_update_interval() {
+        let mut t = Timeline {
+            status: Some("ready"),
+            ..Default::default()
+        };
+        t.extend(2000, vec![(0, 2000, 1)]).unwrap();
+        assert!(t.current(5300).is_some());
+        assert!(t.current(6100).is_none());
+    }
 
     #[test]
     fn live_voice_expires_and_mixed_turns_stay_display_only() {
