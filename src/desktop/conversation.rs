@@ -486,20 +486,31 @@ pub(super) fn merge(
         };
         let old = before.iter().find(|t| matches(t));
         let current = state.topics.iter().position(matches);
+        let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
+        let valid_fact_kind = change["kind"].is_null() || kind.is_some();
         let covered_fact = current.is_some_and(|i| {
             let item = &state.topics[i];
             matches!(item.status, TopicStatus::Covered)
                 && item.fields.get("manual") == Some(&Value::Bool(false))
-                && (change["kind"].is_null() || change["kind"] == "observation")
+                && valid_fact_kind
+                && !matches!(kind, Some(Kind::Question | Kind::Deferred))
+                && change["state"] != "deferred"
         });
         let revised_answer = covered_fact
-            && turn["audio_verified"] == true
             && matches!(change["state"].as_str(), Some("answered" | "negative"))
             && current.is_some_and(|i| {
                 state.topics[i].questions.iter().any(|q| {
                     change["intent"] == q.intent
                         && q.answer.as_ref().is_some_and(|a| {
-                            a["turn_id"] == turn["turn_id"] && turn["turn_id"].is_u64()
+                            // Compare transcript positions. Turn IDs survive edits and
+                            // need not be chronological after inserting a missed turn.
+                            a["index"]
+                                .as_u64()
+                                .zip(turn["index"].as_u64())
+                                .is_some_and(|(previous, next)| next > previous)
+                                || (turn["audio_verified"] == true
+                                    && turn["turn_id"].is_u64()
+                                    && a["turn_id"] == turn["turn_id"])
                         })
                 })
             });
@@ -530,7 +541,7 @@ pub(super) fn merge(
         } else if old.is_some() || id.is_some() || key.is_empty() || removed(memory, &title) {
             continue;
         }
-        // A later observation may update the evidence and summary of an
+        // A later fact may update the evidence and summary of an
         // automatically covered topic without changing its settled question.
         let resolution = if supplement { &Value::Null } else { change };
         let status = field(resolution, "state", 16);
@@ -540,8 +551,6 @@ pub(super) fn merge(
             "" if !text.is_empty() => false,
             _ => continue,
         };
-        let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
-        let valid_fact_kind = change["kind"].is_null() || kind.is_some();
         let kind = if status == "deferred" {
             Kind::Deferred
         } else {
@@ -1439,31 +1448,46 @@ mod tests {
         );
     }
     #[test]
-    fn verified_audio_can_revise_only_the_answer_from_that_turn() {
+    fn covered_answers_require_later_evidence_or_verified_audio_from_the_same_turn() {
         let board: MeetingTopics = serde_json::from_value(json!({"topics":[{
             "id":"meter","title":"Limit","status":"covered","manual":false,"known":"15",
             "questions":[{"intent":"limit","text":"Limit?","sources":[{"turn_id":1,"index":0}],
             "state":"answered","known":"15","answer":{"turn_id":2,"index":1,"quote":"15"}}]
         }]}))
         .unwrap();
-        for (verified, id, intent, want) in [
-            (true, 2, "limit", "5"),
-            (false, 2, "limit", "15"),
-            (true, 3, "limit", "15"),
-            (true, 2, "other", "15"),
+        for (verified, id, index, intent, want) in [
+            (true, 2, 1, "limit", "5"),
+            (false, 2, 1, "limit", "15"),
+            (true, 3, 1, "limit", "15"),
+            (true, 2, 1, "other", "15"),
+            (false, 3, 2, "limit", "5"),
+            (false, 3, 2, "other", "15"),
         ] {
-            let turns = [
-                json!({"index":0,"turn_id":1,"text":"Limit?"}),
-                json!({"index":1,"turn_id":id,"text":"5 volts","audio_verified":verified}),
-            ];
-            let mut current = board.clone();
-            let data = json!({"changes":[{"id":"meter","kind":"observation","turn_id":id,
-                "quote":"5 volts","state":"answered","known":"5","intent":intent}]});
-            merge(&mut current, &board.topics, &turns, 1..2, &data, Some("")).unwrap();
-            let item = &current.topics[0];
-            assert_eq!(item.fields["known"], want);
-            assert_eq!(item.questions[0].known, want);
-            assert!(!open(item));
+            let mut turns = vec![json!({"index":0,"turn_id":1,"text":"Limit?"})];
+            if index == 2 {
+                turns.push(json!({"index":1,"turn_id":2,"text":"15"}));
+            }
+            turns.push(
+                json!({"index":index,"turn_id":id,"text":"5 volts","audio_verified":verified}),
+            );
+            for text in ["", "Revised limit"] {
+                let mut current = board.clone();
+                let data = json!({"changes":[{"id":"meter","kind":"observation","turn_id":id,
+                "quote":"5 volts","text":text,"state":"answered","known":"5","intent":intent}]});
+                merge(
+                    &mut current,
+                    &board.topics,
+                    &turns,
+                    index..index + 1,
+                    &data,
+                    Some(""),
+                )
+                .unwrap();
+                let item = &current.topics[0];
+                assert_eq!(item.fields["known"], want);
+                assert_eq!(item.questions[0].known, want);
+                assert!(!open(item));
+            }
         }
     }
 
@@ -1500,6 +1524,16 @@ mod tests {
         let mut other = board.clone();
         merge(&mut other, &board.topics, &turns, 2..3, &implicit, Some("")).unwrap();
         assert_eq!(json!(other.topics), json!(current.topics));
+        for kind in ["decision", "action", "issue", "proposal"] {
+            let mut other = board.clone();
+            let mut fact = data.clone();
+            fact["changes"][0]["kind"] = json!(kind);
+            merge(&mut other, &board.topics, &turns, 2..3, &fact, Some("")).unwrap();
+            let item = &other.topics[0];
+            assert_eq!(json!(item.related[0].kind), kind);
+            assert_eq!(json!(item.questions), json!(board.topics[0].questions));
+            assert!(matches!(item.status, TopicStatus::Covered));
+        }
         let mut pending = MeetingTopics::default();
         merge(&mut pending,&[],&turns,0..1,&json!({"changes":[
             {"kind":"question","title":"Meter","turn_id":1,"intent":"inside","quote":"What's inside?","text":"What's inside?"}
