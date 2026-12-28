@@ -136,7 +136,9 @@ pub fn check_shortened_references(checks: &mut AudioChecks, edits: &[store::Tran
             &row.memory_edits
         };
         for edit in changes {
+            let joined = |text: &str| text.split_whitespace().collect::<String>().to_lowercase();
             if edit.likely.split_whitespace().count() < edit.heard.split_whitespace().count()
+                && joined(&edit.likely) != joined(&edit.heard)
                 && (edit.vocabulary
                     || (edit.heard == row.raw_text && edit.likely.split_whitespace().count() == 1))
             {
@@ -146,7 +148,9 @@ pub fn check_shortened_references(checks: &mut AudioChecks, edits: &[store::Tran
                         row.turn_id,
                         AudioCheck {
                             raw: row.raw_text.clone(),
-                            quotes: [edit.heard.clone()].into(),
+                            // Unlike a quoted model flag, a shorter spelling
+                            // alone doesn't discredit an otherwise valid edit.
+                            quotes: Default::default(),
                             reference: true,
                         },
                     )],
@@ -1484,14 +1488,29 @@ mod tests {
         let mut checks = AudioChecks::new();
         check_shortened_references(&mut checks, std::slice::from_ref(&row));
         assert!(checks[&1].reference);
-        assert!(checks[&1].quotes.contains(&row.raw_text));
+        let mut replay = row.raw_text.clone();
+        checks[&1].preserve_wording(
+            &mut replay,
+            std::slice::from_ref(row.correction.as_ref().unwrap()),
+        );
+        assert_eq!(replay, "Title");
+        let mut fresh = "A different reading".to_string();
+        checks[&1].preserve_wording(
+            &mut fresh,
+            std::slice::from_ref(row.correction.as_ref().unwrap()),
+        );
+        assert_eq!(fresh, "A different reading");
         row.raw_text.push_str(" in a sentence.");
         checks.clear();
         check_shortened_references(&mut checks, std::slice::from_ref(&row));
         assert!(checks.is_empty());
         row.correction.as_mut().unwrap().vocabulary = true;
-        check_shortened_references(&mut checks, &[row]);
+        check_shortened_references(&mut checks, std::slice::from_ref(&row));
         assert!(checks[&1].reference);
+        checks.clear();
+        row.correction.as_mut().unwrap().likely = "TwoSyllables".into();
+        check_shortened_references(&mut checks, &[row]);
+        assert!(checks.is_empty());
     }
 
     #[test]
