@@ -320,15 +320,18 @@ impl Edit {
         if actual == proposed {
             return Some(self.likely.clone());
         }
-        // A tentative model guess may be wrong. Use only a small, locally
-        // corroborated change from the reading and leave nearby edits intact.
+        // If the proposed wording was wrong, a shorter reading can still
+        // confirm a deletion. Matching context alone cannot justify new words.
         let replacement = spoken[middle].join(" ");
+        let mut original = old.iter();
         if self.check != "audio"
-            || actual == old
-            || actual.len().abs_diff(old.len()) > 2
+            || actual.len() >= old.len()
+            || old.len() - actual.len() > 2
             || spoken.len() < 3
             || digits(&self.heard) != digits(&replacement)
-            || !old.iter().any(|w| actual.contains(w))
+            || !actual
+                .iter()
+                .all(|w| original.any(|candidate| candidate == w))
         {
             return None;
         }
@@ -835,6 +838,16 @@ mod tests {
         };
         assert!(e.span("very like faster").is_none());
         assert!(e.span("very like fast, very like fast").is_none());
+        for reading in [
+            "Other very fast car today.",
+            "Fast very car today.",
+            "Very added like fast car today.",
+        ] {
+            assert!(
+                e.verified("very like fast car today", reading, None)
+                    .is_none()
+            );
+        }
         assert_eq!(
             e.verified("very like fast car today", "Very fast car today.", None)
                 .as_deref(),

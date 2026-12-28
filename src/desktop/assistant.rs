@@ -3481,8 +3481,10 @@ mod tests {
         assert!(note.contains("Cullinan") && note.contains("621"));
         for t in board.topics {
             for h in t.related.iter().filter(|h| h.turn_id == 2) {
-                println!("first fact {}", h.text);
-                assert!(!h.text.to_lowercase().contains("preference"));
+                println!("first fact {:?} {} [{}]", h.kind, h.text, h.quote);
+                assert_eq!(h.kind, store::Kind::Observation);
+                assert!(!h.quote.trim().is_empty() && line(2).contains(&h.quote.to_lowercase()));
+                assert!(h.text.to_lowercase().contains("luxur"));
             }
         }
     }
