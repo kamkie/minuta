@@ -22,6 +22,14 @@ pub struct AudioCheck {
 }
 
 impl AudioCheck {
+    fn overlaps_quote(&self, start: usize, len: usize) -> bool {
+        self.quotes.iter().any(|quote| {
+            self.raw
+                .match_indices(quote)
+                .any(|(i, _)| start < i + quote.len() && i < start + len)
+        })
+    }
+
     // Keep an independent spelling repair if the audio pass repeated the
     // original mistake. A changed or ambiguous span belongs to the audio.
     fn independent_span(
@@ -36,11 +44,7 @@ impl AudioCheck {
             return None;
         }
         let start = self.raw.find(&edit.heard).unwrap();
-        if self.quotes.iter().any(|quote| {
-            self.raw
-                .match_indices(quote)
-                .any(|(i, _)| start < i + quote.len() && i < start + edit.heard.len())
-        }) {
+        if self.overlaps_quote(start, edit.heard.len()) {
             return None;
         }
         if !replacement.contains(&edit.heard) {
@@ -1372,6 +1376,12 @@ impl Archive {
                     && row.span == Some(*span))
                 .then(|| text.clone())
             });
+            if contextual
+                .as_ref()
+                .is_some_and(|text| text.trim() == turn.text())
+            {
+                continue;
+            }
             if (range.start < turn.start || range.end > turn.end)
                 && contextual.as_ref().is_some_and(|text| {
                     !acceptable(turn, text, &self.languages, &settings.keywords)

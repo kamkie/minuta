@@ -3416,12 +3416,19 @@ mod tests {
             .await
             .unwrap();
         archive
-            .proofread(&before, &dir, &root, &settings, "gpt-6.1-terra", |u| {
-                if let ProofUsage::Audio(ms) = u {
-                    billed += ms
-                }
-                Ok(())
-            })
+            .proofread(
+                (&before, &checks),
+                &dir,
+                &root,
+                &settings,
+                "gpt-6.1-terra",
+                |u| {
+                    if let ProofUsage::Audio(ms) = u {
+                        billed += ms
+                    }
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         let (text, rows) = archive.replay_document();

@@ -818,6 +818,32 @@ fn pair_names_the_channel_without_echoes_and_reverts_on_third_participant() {
 }
 
 #[tokio::test]
+async fn repair_replays_after_disconnect_at_commit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for expected in ["input_audio_buffer.append", "input_audio_buffer.commit"] {
+            let value: Value =
+                serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(value["type"], expected);
+        }
+        ws.close(None).await.unwrap();
+    });
+    let (mut socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    let mut sent = 0;
+    assert!(
+        replay_clip(&mut socket, &vec![12; 24000], &mut sent)
+            .await
+            .unwrap_err()
+            .retryable()
+    );
+    assert_eq!(sent, 1000);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn repair_replays_one_clip_and_accounts_for_audio() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

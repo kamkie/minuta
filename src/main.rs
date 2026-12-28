@@ -1128,17 +1128,24 @@ async fn quality_check(
                     && let Some(model) = proofreader.as_deref()
                 {
                     warning = archive
-                        .proofread(&before, &dir, &app.root, &settings, model, |usage| {
-                            update_bill(app, &dir, &id, |report| {
-                                match usage {
-                                    quality::ProofUsage::Audio(ms) => report.repair(ms),
-                                    quality::ProofUsage::Model(charge, plan) => {
-                                        report.record("proofread", model.trim(), charge, plan)
+                        .proofread(
+                            (&before, &checks),
+                            &dir,
+                            &app.root,
+                            &settings,
+                            model,
+                            |usage| {
+                                update_bill(app, &dir, &id, |report| {
+                                    match usage {
+                                        quality::ProofUsage::Audio(ms) => report.repair(ms),
+                                        quality::ProofUsage::Model(charge, plan) => {
+                                            report.record("proofread", model.trim(), charge, plan)
+                                        }
                                     }
-                                }
-                                Ok(())
-                            })
-                        })
+                                    Ok(())
+                                })
+                            },
+                        )
                         .await
                         .err();
                 }

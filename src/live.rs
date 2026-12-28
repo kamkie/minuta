@@ -1853,9 +1853,8 @@ async fn replay_clip(ws: &mut Socket, pcm: &[i16], sent: &mut u64) -> LaneResult
             }
         }
     }
-    Err(crate::i18n::tr(
+    Err(LaneError::transient(crate::i18n::tr(
         "Transcript repair interrupted.",
         "Przerwano korektę transkrypcji.",
-    )
-    .into())
+    )))
 }

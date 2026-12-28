@@ -262,17 +262,39 @@ impl Edit {
 
     // A prior reading can restore a local omission even when the new audio
     // fixed a different value. Require independent, high-confidence support.
-    fn restores_prior(&self, turn: &Turn, item: &serde_json::Value) -> bool {
+    fn restores_prior(&self, turn: &Turn, item: &serde_json::Value, checks: &AudioChecks) -> bool {
+        // The live model's prior wording alone cannot overrule audio.
+        let Some(raw) = item["raw"].as_str() else {
+            return false;
+        };
+        let Some(start) = raw.find(&self.likely) else {
+            return false;
+        };
         turn.repaired
             && self.confidence >= 0.95
             && self.check != "boundary"
             && digits(&self.heard) == digits(&self.likely)
-            && [item["raw"].as_str(), item["prior"].as_str()]
-                .into_iter()
-                .flatten()
-                .any(|prior| {
-                    self.verified(turn.text(), prior, None).as_deref() == Some(self.likely.as_str())
-                })
+            && raw.matches(&self.likely).count() == 1
+            && !checks.get(&self.turn_id).is_some_and(|check| {
+                check.raw == raw && check.overlaps_quote(start, self.likely.len())
+            })
+            && self.verified(turn.text(), raw, None).as_deref() == Some(self.likely.as_str())
+    }
+
+    fn remaining_span(&self, original: &str, current: &str) -> Option<std::ops::Range<usize>> {
+        let old = self.span(original)?;
+        if original == current {
+            return Some(old);
+        }
+        // Joins only remove a trailing fragment or rewrite the leading word.
+        // Resolve unique quotes again, keeping independent changes on both sides.
+        let span = self.span(current)?;
+        if original.split_whitespace().next() != current.split_whitespace().next()
+            && span.start < current.split_whitespace().next()?.len()
+        {
+            return None;
+        }
+        Some(span)
     }
 
     fn verified(&self, text: &str, audio: &str, following: Option<&Turn>) -> Option<String> {
@@ -433,7 +455,7 @@ impl Archive {
 
     pub async fn proofread(
         &mut self,
-        before: &Self,
+        (before, checks): (&Self, &AudioChecks),
         dir: &Path,
         root: &Path,
         settings: &Settings,
@@ -501,7 +523,7 @@ impl Archive {
                     let Some(span) = edit.span(t.text()) else {
                         continue;
                     };
-                    if edit.restores_prior(t, item) {
+                    if edit.restores_prior(t, item, checks) {
                         continue;
                     }
                     if edit.check == "boundary" {
@@ -540,9 +562,6 @@ impl Archive {
             }
             for (i, item) in &rows[start..end] {
                 let i = *i;
-                if self.sheet.turns[i].text() != item["text"] {
-                    continue;
-                }
                 if let Some((audio, true)) = readings.get(&i)
                     && let Some(next) = self.neighbor(i)
                     && let Some((left, right)) =
@@ -560,15 +579,17 @@ impl Archive {
                     if right != self.sheet.turns[i + 1].text() {
                         self.sheet.turns[i + 1].apply_repair(right)
                     }
-                    continue;
                 }
                 let t = &self.sheet.turns[i];
                 let mut patches = Vec::new();
                 for edit in review.edits.iter().filter(|e| item["turn_id"] == e.turn_id) {
-                    let Some(span) = edit.span(t.text()) else {
+                    let Some(span) =
+                        edit.remaining_span(item["text"].as_str().unwrap_or_default(), t.text())
+                    else {
                         continue;
                     };
-                    let replacement = if edit.needs_audio() && !edit.restores_prior(t, item) {
+                    let replacement = if edit.needs_audio() && !edit.restores_prior(t, item, checks)
+                    {
                         let Some((reading, boundary)) = readings.get(&i) else {
                             continue;
                         };
@@ -741,10 +762,54 @@ mod tests {
         let mut t = row(1, "It very big in 1911");
         t.repaired = true;
         let item = json!({"raw":"It was very big in 1991"});
-        assert!(e.restores_prior(&t, &item));
-        assert!(!e.restores_prior(&t, &json!({"raw":"It was very small in 1991"})));
+        let mut checks = AudioChecks::new();
+        assert!(e.restores_prior(&t, &item, &checks));
+        assert!(!e.restores_prior(
+            &t,
+            &json!({"prior":"It was very big in 1991","raw":"It was very small in 1991"}),
+            &checks
+        ));
+        checks.insert(
+            1,
+            AudioCheck {
+                raw: "It was very big in 1991".into(),
+                quotes: ["1991".into()].into(),
+                reference: false,
+                cached: None,
+            },
+        );
+        assert!(e.restores_prior(&t, &item, &checks));
+        checks.get_mut(&1).unwrap().quotes.insert("was".into());
+        assert!(!e.restores_prior(&t, &item, &checks));
+        checks.clear();
         e.confidence = 0.7;
-        assert!(!e.restores_prior(&t, &item));
+        assert!(!e.restores_prior(&t, &item, &checks));
+    }
+
+    #[test]
+    fn proof_edits_preserve_unrelated_changes_on_both_sides_of_a_join() {
+        let a = "They was talking about v.";
+        let b = "ery big diamonds?";
+        let (mut left, mut right) =
+            joined_fragments(a, b, "They were talking about very big diamonds.").unwrap();
+        let mut edit = Edit {
+            turn_id: 1,
+            heard: "was".into(),
+            likely: "were".into(),
+            confidence: 0.99,
+            check: "text".into(),
+        };
+        let span = edit.remaining_span(a, &left).unwrap();
+        left.replace_range(span, &edit.likely);
+        edit.heard = "v.".into();
+        assert!(edit.remaining_span(a, &left).is_none());
+        edit.heard = "diamonds?".into();
+        let span = edit.remaining_span(b, &right).unwrap();
+        right.replace_range(span, "diamonds.");
+        assert_eq!(
+            format!("{left} {right}"),
+            "They were talking about very big diamonds."
+        );
     }
 
     #[test]
@@ -824,6 +889,51 @@ mod tests {
         archive.sheet.turns[3].file = "audio-0002.wav".into();
         assert_eq!(archive.proof_rows(&archive).len(), 1);
         assert!(archive.neighbor(0).is_none());
+    }
+
+    #[tokio::test]
+    async fn provisional_audio_confirmation_skips_padded_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("meeting.json"),
+            json!({"id":"1","title":"","language":"en","duration":5000,"manual":""}).to_string(),
+        )
+        .unwrap();
+        let mut writer =
+            hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
+        for _ in 0..240_000 {
+            writer.write_sample(777_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut archive = Archive {
+            latest: "audio.wav".into(),
+            model: "gpt-live-transcribe".into(),
+            languages: vec!["en".into()],
+            ..Default::default()
+        };
+        let t = row(1, "We agreed");
+        let check = AudioCheck {
+            raw: t.text().into(),
+            quotes: ["agreed".into()].into(),
+            reference: false,
+            cached: Some((t.layer.as_ref().unwrap().span.unwrap(), "We agreed ".into())),
+        };
+        archive.sheet.turns.push(t);
+        let settings:Settings=serde_json::from_value(json!({"model":"gpt-live-transcribe","account":"personal","languages":["en"],"context":"","keywords":[],"delay":"low"})).unwrap();
+        let mut count = 0;
+        archive
+            .repair(
+                dir.path(),
+                settings,
+                Some(&[(1, check)].into()),
+                None,
+                |_, _| count += 1,
+                |_| panic!("re-billed confirmed audio"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!archive.sheet.turns[0].repaired);
     }
 
     #[tokio::test]
@@ -953,12 +1063,19 @@ mod tests {
             .await
             .unwrap();
         archive
-            .proofread(&before, &dir, &root, &settings, "gpt-6.1-terra", |u| {
-                if let ProofUsage::Audio(ms) = u {
-                    billed += ms
-                }
-                Ok(())
-            })
+            .proofread(
+                (&before, &checks),
+                &dir,
+                &root,
+                &settings,
+                "gpt-6.1-terra",
+                |u| {
+                    if let ProofUsage::Audio(ms) = u {
+                        billed += ms
+                    }
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         println!(
