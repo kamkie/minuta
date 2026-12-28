@@ -761,7 +761,9 @@ impl Desktop {
                     .turns
                     .iter()
                     .filter(|r| {
-                        checks.get(&r.turn_id) == Some(&r.raw_text)
+                        checks
+                            .get(&r.turn_id)
+                            .is_some_and(|check| check.raw == r.raw_text)
                             && r.correction.as_ref().is_none_or(|c| c.source == "memory")
                     })
                     .map(|r| r.turn_id)
