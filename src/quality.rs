@@ -264,30 +264,42 @@ impl Turn {
         Self::edge_spelling(token).to_lowercase()
     }
 
-    fn reference_lead_in(&self, previous: &Self) -> bool {
-        previous.end == self.start
-            && previous.start < previous.end
+    fn reference_context(&self, adjacent: &Self) -> bool {
+        (adjacent.end == self.start || adjacent.start == self.end)
+            && adjacent.start < adjacent.end
             && self.end.saturating_sub(self.start) <= 2500
-            && self.end.saturating_sub(previous.start) <= 6500
-            && previous.source == self.source
-            && previous.file == self.file
-            && previous.offset == self.offset
-            && previous.speaker() == self.speaker()
-            && !previous.estimated
-            && !live::muted_line(&previous.line)
-            && previous
+            && self
+                .end
+                .max(adjacent.end)
+                .saturating_sub(self.start.min(adjacent.start))
+                <= 6500
+            && adjacent.source == self.source
+            && adjacent.file == self.file
+            && adjacent.offset == self.offset
+            && adjacent.speaker() == self.speaker()
+            && !self.estimated
+            && !adjacent.estimated
+            && !live::muted_line(&adjacent.line)
+            && adjacent
                 .layer
                 .as_ref()
                 .is_some_and(|row| row.manual_edit.is_none())
-            && previous.text().split_whitespace().count() >= 2
+            && adjacent.text().split_whitespace().count() >= 2
     }
 
-    fn after_lead_in(&self, transcript: &str) -> Option<String> {
+    fn after_lead_in(&self, transcript: &str, following: Option<&Self>) -> Option<String> {
         let mut words = transcript.split_whitespace();
+        let key = |s: &str| Self::edge_word(s).replace('’', "'");
         for expected in self.text().split_whitespace() {
-            let key = |s: &str| Self::edge_word(s).replace('’', "'");
             if key(words.next()?) != key(expected) {
                 return None;
+            }
+        }
+        if let Some(next) = following {
+            for expected in next.text().split_whitespace().rev() {
+                if key(words.next_back()?) != key(expected) {
+                    return None;
+                }
             }
         }
         let rest = words.collect::<Vec<_>>().join(" ");
@@ -370,16 +382,18 @@ impl Turn {
         let spelling = Self::edge_spelling(first);
         let prior = Self::edge_spelling(edge);
         let earlier = self.layer.as_ref()?;
-        let right_edited = row
-            .raw_text
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| Self::edge_spelling(w) != spelling);
-        let left_edited = earlier
-            .raw_text
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|w| Self::edge_spelling(w) != prior);
+        // A deletion can reveal an unchanged word at the cut.
+        let changed = |raw: &str, displayed: &str, left: bool| {
+            let mut words = raw.split_whitespace();
+            let edge = if left {
+                words.rfind(|w| key(w) == word)
+            } else {
+                words.find(|w| key(w) == word)
+            };
+            edge.is_none_or(|w| Self::edge_spelling(w) != displayed)
+        };
+        let right_edited = changed(&row.raw_text, spelling, false);
+        let left_edited = changed(&earlier.raw_text, prior, true);
         let vocabulary = |r: &store::TranscriptTurn, displayed: &str, left: bool| {
             r.correction.iter().chain(&r.memory_edits).any(|edit| {
                 let mut words = edit.likely.split_whitespace();
@@ -388,21 +402,31 @@ impl Turn {
                 } else {
                     words.next()
                 };
-                edit.vocabulary && boundary.is_some_and(|v| Self::edge_spelling(v) == displayed)
+                edit.vocabulary
+                    && boundary.is_some_and(|v| Self::edge_spelling(v) == displayed)
+                    && r.raw_text
+                        .split_once(&edit.heard)
+                        .is_some_and(|(before, after)| {
+                            let outside = if left { after } else { before };
+                            Self::edge_spelling(outside.trim()).trim().is_empty()
+                        })
             })
         };
         // A capital at the start of an isolated clip may just be sentence case.
         // Dictionary spellings and internal capitals carry independent evidence.
-        let internal = |s: &str| s.chars().skip(1).any(char::is_uppercase);
+        let internal = |s: &str, edited: bool| {
+            s.chars().skip(1).any(char::is_uppercase)
+                && (edited || s.chars().any(char::is_lowercase))
+        };
         let preferred = if vocabulary(row, spelling, false) {
             spelling
         } else if vocabulary(earlier, prior, true) {
             prior
-        } else if internal(spelling) && (right_edited || !left_edited) {
+        } else if internal(spelling, right_edited) && (right_edited || !left_edited) {
             spelling
         } else if left_edited
             || (right_edited && prior == spelling)
-            || (internal(prior) && (!right_edited || spelling != word))
+            || (internal(prior, left_edited) && (!right_edited || spelling != word))
         {
             prior
         } else {
@@ -1258,7 +1282,11 @@ impl Archive {
                         .as_ref()
                         .is_some_and(|r| checks[&r.turn_id].reference)
             });
-            let lead = before.filter(|prev| reference && turn.reference_lead_in(prev));
+            let lead = before.filter(|prev| reference && turn.reference_context(prev));
+            let following = after.filter(|next| {
+                lead.is_some_and(|prev| next.end.saturating_sub(prev.start) <= 6500)
+                    && turn.reference_context(next)
+            });
             let add_previous = |context: &mut String, previous: &Turn| {
                 let text = previous.text();
                 context.push_str("\nPrevious speech: ");
@@ -1285,22 +1313,25 @@ impl Archive {
                     .take(8)
                     .collect::<Vec<_>>()
                     .join(" ");
-                s.context.push_str("\nListen for the boundary between a title and a name and use standard spellings for audible names. The following text is later context for spelling only, outside the audio clip: ");
+                s.context.push_str("\nTranscribe the complete clip in conventional written form. Separate titles, personal names, connecting words and place names with spaces. Use the spelling supported by the surrounding discussion. Later context for spelling: ");
                 s.context.extend(context.chars().take(450));
             }
             // Short isolated names can lose their first syllable. Keep the
-            // lead-in only as acoustic context and verify every prefix word.
+            // adjacent speech as context and verify both ends before trimming.
             let mut contextual = None;
             if let Some(previous) = lead {
                 let mut longer = range.clone();
                 longer.start = previous.start;
+                if let Some(next) = following {
+                    longer.end = next.end;
+                }
                 let audio = longer.read_clip(dir, true)?;
                 let mut sent = 0;
                 let result = live::replay(&s, &audio.pcm, &mut sent).await;
                 if sent > 0 {
                     bill(sent)?
                 }
-                contextual = previous.after_lead_in(&result?);
+                contextual = previous.after_lead_in(&result?, following);
             }
             let mut replacement = if let Some(text) = contextual {
                 text
@@ -1401,23 +1432,23 @@ impl Archive {
         }
         // The spelling review finishes the same automatic repair. An undo
         // should restore all of its clips, including the original name.
-        let spelling_only = self.sheet.turns != before.sheet.turns
-            && self.sheet.turns.len() == before.sheet.turns.len()
-            && self
-                .sheet
-                .turns
-                .iter()
-                .zip(&before.sheet.turns)
-                .enumerate()
-                .all(|(index, (new, old))| {
-                    new == old
-                        || self
-                            .undo
-                            .as_ref()
-                            .and_then(|u| u.turns.get(index))
-                            .is_some_and(|snapshot| snapshot != old)
-                            && old.layer.as_ref().is_some_and(|prior| {
+        let spelling_only =
+            self.sheet.turns != before.sheet.turns
+                && self.sheet.turns.len() == before.sheet.turns.len()
+                && self
+                    .sheet
+                    .turns
+                    .iter()
+                    .zip(&before.sheet.turns)
+                    .all(|(new, old)| {
+                        new == old
+                            || old.layer.as_ref().is_some_and(|prior| {
                                 prior.short_reference()
+                                    && self.undo.as_ref().is_some_and(|snapshot| {
+                                        snapshot.turns.iter().filter_map(|t| t.layer.as_ref()).any(
+                                            |r| r.turn_id == prior.turn_id && !r.short_reference(),
+                                        )
+                                    })
                                     && new.layer.as_ref().is_some_and(|row| {
                                         row.turn_id == prior.turn_id
                                             && row.manual_edit.is_none()
@@ -1427,7 +1458,7 @@ impl Archive {
                                             })
                                     })
                             })
-                });
+                    });
         if !spelling_only && (self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet)) {
             self.undo = Some(before.sheet.clone());
         }
@@ -1594,21 +1625,43 @@ mod tests {
             line: "[00:01] Ada · Docket".into(),
             ..Default::default()
         };
-        assert!(current.reference_lead_in(&previous));
+        assert!(current.reference_context(&previous));
+        let mut next = Turn {
+            start: 2800,
+            end: 3750,
+            source: 1,
+            line: "[00:02] Ada · Thank you.".into(),
+            layer: Some(store::TranscriptTurn::new(3, "Thank you.")),
+            ..Default::default()
+        };
+        assert!(current.reference_context(&next));
         assert_eq!(
             previous
-                .after_lead_in("Here’s our guest, Dr. Wang.")
+                .after_lead_in("Here's our guest, Dr. Wang. Thank you!", Some(&next))
                 .as_deref(),
             Some("Dr. Wang.")
         );
         assert!(
             previous
-                .after_lead_in("Here is a guest, Dr. Wang.")
+                .after_lead_in("Here's our guest, Dr. Wang. Thank them!", Some(&next))
                 .is_none()
         );
-        assert!(previous.after_lead_in("Here's our guest.").is_none());
+        next.start += 1;
+        assert!(!current.reference_context(&next));
+        assert_eq!(
+            previous
+                .after_lead_in("Here’s our guest, Dr. Wang.", None)
+                .as_deref(),
+            Some("Dr. Wang.")
+        );
+        assert!(
+            previous
+                .after_lead_in("Here is a guest, Dr. Wang.", None)
+                .is_none()
+        );
+        assert!(previous.after_lead_in("Here's our guest.", None).is_none());
         previous.layer.as_mut().unwrap().manual_edit = Some("Private".into());
-        assert!(!current.reference_lead_in(&previous));
+        assert!(!current.reference_context(&previous));
     }
     #[test]
     fn adjacent_repetition_requires_continuous_audio_and_the_same_speaker() {
@@ -1660,6 +1713,28 @@ mod tests {
             Some(("We use GitHub,".into(), "who sent the notes.".into()))
         );
         let mut named = row(2, 1500, "jira holds the notes.");
+        for (first, second) in [("We think it", "IT works."), ("We think IT", "it works.")] {
+            assert_eq!(
+                row(1, 0, first)
+                    .joined_wording(&row(2, 1500, second), "We think it works.")
+                    .unwrap()
+                    .1,
+                "it works."
+            );
+        }
+        let mut later = row(2, 1500, "The notes mention da Hague.");
+        later.apply_repair("The notes mention The Hague.".into());
+        let edit = later.layer.as_mut().unwrap().correction.as_mut().unwrap();
+        edit.vocabulary = true;
+        edit.heard = "da Hague".into();
+        edit.likely = "The Hague".into();
+        assert_eq!(
+            row(1, 0, "We read the")
+                .joined_wording(&later, "We read the notes mention da Hague.")
+                .unwrap()
+                .1,
+            "the notes mention The Hague."
+        );
         let mut term = named.clone();
         term.apply_repair("Jira holds the notes.".into());
         term.layer
@@ -1677,6 +1752,18 @@ mod tests {
             "Jira holds the notes."
         );
         let mut mixed = row(2, 1500, "github holds the notes.");
+        let mut trimmed = row(1, 0, "We use github um");
+        trimmed.apply_repair("We use github".into());
+        assert_eq!(
+            trimmed
+                .joined_wording(
+                    &row(2, 1500, "GitHub holds the notes."),
+                    "We use github holds the notes."
+                )
+                .unwrap()
+                .1,
+            "GitHub holds the notes."
+        );
         mixed.apply_repair("GitHub holds the notes.".into());
         assert_eq!(
             row(1, 0, "We use github")
@@ -2101,7 +2188,7 @@ mod tests {
     #[test]
     fn spelling_recheck_preserves_batch_undo() {
         let dir = fixture();
-        let original = "[00:01] Ada · A name\n[00:02] Ada · More speech";
+        let original = "[00:01] Rozmówcy · A name\n[00:02] Rozmówcy · More speech";
         fs::write(dir.join("transcript.txt"), original).unwrap();
         let mut archive = Archive::load(&dir, original, 4500, "en").unwrap();
         let before = archive.clone();
@@ -2123,25 +2210,35 @@ mod tests {
         edit.heard = "Jon".into();
         edit.likely = "John".into();
         edit.source = "reference_spelling".into();
-        let manual_dir = fixture();
-        fs::write(manual_dir.join("transcript.txt"), before.sheet.render()).unwrap();
-        let mut intervening = archive.clone();
-        intervening
-            .edit(Action::Edit {
+        for action in [
+            Action::Edit {
                 id: 1,
                 text: "User edit".into(),
-            })
-            .unwrap();
-        intervening
-            .commit(&manual_dir, &before, &before.sheet.render())
-            .unwrap();
-        let manual = intervening.clone();
-        intervening.correct_words(std::slice::from_ref(&row));
-        intervening
-            .commit(&manual_dir, &manual, &manual.sheet.render())
-            .unwrap();
-        intervening.edit(Action::Undo).unwrap();
-        assert_eq!(intervening.sheet.render(), manual.sheet.render());
+            },
+            Action::Channel { name: "Jan".into() },
+            Action::Insert {
+                start: 0,
+                name: "Ada".into(),
+                text: "Opening".into(),
+            },
+        ] {
+            let manual_dir = fixture();
+            fs::write(manual_dir.join("transcript.txt"), before.sheet.render()).unwrap();
+            let mut intervening = archive.clone();
+            intervening.edit(action).unwrap();
+            assert_ne!(intervening.sheet.render(), before.sheet.render());
+            intervening
+                .commit(&manual_dir, &before, &before.sheet.render())
+                .unwrap();
+            let manual = intervening.clone();
+            intervening.correct_words(std::slice::from_ref(&row));
+            intervening
+                .commit(&manual_dir, &manual, &manual.sheet.render())
+                .unwrap();
+            intervening.edit(Action::Undo).unwrap();
+            assert_eq!(intervening.sheet.render(), manual.sheet.render());
+            fs::remove_dir_all(manual_dir).unwrap();
+        }
         archive.correct_words(&[row]);
         archive
             .commit(&dir, &before, &before.sheet.render())
@@ -2149,6 +2246,7 @@ mod tests {
         let mut saved = Archive::load(&dir, &archive.sheet.render(), 4500, "en").unwrap();
         saved.edit(Action::Undo).unwrap();
         assert_eq!(saved.sheet.render(), original);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

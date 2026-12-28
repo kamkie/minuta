@@ -1264,79 +1264,106 @@ fn close_spelling(heard: &str, likely: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if a.len() == b.len() {
-        return a
-            .iter()
-            .zip(b)
-            .all(|(s, t)| s == t || close_letters(&[s], &[t]));
+    let (fused, split) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    // Match each input token to a nonempty group. An adjacent word cannot
+    // lend letters to the spelling of a name across an existing space.
+    let mut matched = vec![false; split.len() + 1];
+    matched[0] = true;
+    for (i, token) in fused.iter().enumerate() {
+        let mut next = vec![false; matched.len()];
+        let limit = split.len() - (fused.len() - i - 1);
+        for start in i..limit {
+            if matched[start] {
+                for end in start + 1..=limit {
+                    if !next[end] && close_letters(token, &split[start..end]) {
+                        next[end] = true;
+                    }
+                }
+            }
+        }
+        matched = next;
     }
-    if a.len() < b.len() {
-        close_letters(a, b)
-    } else {
-        close_letters(b, a)
-    }
+    matched[split.len()]
 }
 
-// Align a fused reading to the more finely split one. Score each word
-// separately so a long matching title cannot pay for a different name.
-fn close_letters(fused: &[&str], split: &[&str]) -> bool {
-    let numeric = |s: &&&str| s.chars().any(char::is_numeric);
-    if !fused
-        .iter()
-        .filter(numeric)
-        .eq(split.iter().filter(numeric))
+fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
+    let mut costs = (0..=text.len()).collect::<Vec<_>>();
+    for (i, c) in word.iter().enumerate() {
+        let mut diagonal = costs[0];
+        costs[0] = i + 1;
+        for (j, d) in text.iter().enumerate() {
+            let cost = (diagonal + usize::from(c != d)).min(1 + costs[j].min(costs[j + 1]));
+            diagonal = std::mem::replace(&mut costs[j + 1], cost);
+        }
+    }
+    costs
+}
+
+fn close_letters(fused: &str, split: &[&str]) -> bool {
+    if split == [fused] {
+        return true;
+    }
+    if fused
+        .chars()
+        .chain(split.iter().flat_map(|s| s.chars()))
+        .any(char::is_numeric)
     {
         return false;
     }
     let letters = |s: &str| {
         s.to_lowercase()
             .chars()
-            .filter(|c| c.is_alphanumeric())
+            .filter(|c| c.is_alphabetic())
             .collect::<Vec<_>>()
     };
-    let a = letters(&fused.concat());
-    let mut costs = (0..=a.len()).collect::<Vec<_>>();
-    let mut boundaries = Vec::new();
-    for word in split {
-        let b = letters(word);
-        if b.is_empty() {
+    let a = letters(fused);
+    if split.len() > a.len() {
+        return false;
+    }
+    let words = split.iter().map(|s| letters(s)).collect::<Vec<_>>();
+    if words.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let cost = |s: &[char]| prefix_distances(s, &a)[a.len()];
+    let total = cost(&words.concat());
+    if words.len() == 1 {
+        return total * 2 <= a.len().max(words[0].len());
+    }
+    if total == 0 {
+        return true;
+    }
+    // A proposed extra word must contribute evidence of its own.
+    let mut offset = 0;
+    for word in &words {
+        let mut omitted = words.concat();
+        omitted.drain(offset..offset + word.len());
+        if cost(&omitted) <= total {
             return false;
         }
-        let mut starts = if boundaries.is_empty() {
-            vec![0; a.len() + 1]
-        } else {
-            (0..=a.len()).collect::<Vec<_>>()
-        };
-        let before = costs.clone();
-        for c in &b {
-            let mut diagonal = (costs[0], starts[0]);
-            costs[0] += 1;
-            for (i, d) in a.iter().enumerate() {
-                let above = (costs[i + 1], starts[i + 1]);
-                let mut best = (diagonal.0 + usize::from(c != d), diagonal.1);
-                if above.0 + 1 < best.0 {
-                    best = (above.0 + 1, above.1);
+        offset += word.len();
+    }
+    // Among equally close alignments, accept one only if every word is
+    // supported independently by the letters assigned to it.
+    let mut best = vec![usize::MAX; a.len() + 1];
+    best[0] = 0;
+    for word in &words {
+        let mut next = vec![usize::MAX; best.len()];
+        for (start, &prior) in best.iter().enumerate().take(a.len()) {
+            if prior <= total {
+                for (width, d) in prefix_distances(word, &a[start..])
+                    .into_iter()
+                    .enumerate()
+                    .skip(1)
+                {
+                    if d * 2 <= word.len().max(width) {
+                        next[start + width] = next[start + width].min(prior + d);
+                    }
                 }
-                if costs[i] + 1 < best.0 {
-                    best = (costs[i] + 1, starts[i]);
-                }
-                (costs[i + 1], starts[i + 1]) = best;
-                diagonal = above;
             }
         }
-        boundaries.push((b.len(), before, starts));
+        best = next;
     }
-    let mut end = a.len();
-    let mut cost = costs[end];
-    for (width, before, starts) in boundaries.iter().rev() {
-        let start = starts[end];
-        if (cost - before[start]) * 2 > (end - start).max(*width) {
-            return false;
-        }
-        end = start;
-        cost = before[start];
-    }
-    end == 0
+    best[a.len()] == total
 }
 
 #[cfg(test)]
@@ -1387,6 +1414,23 @@ mod tests {
         assert!(!close_spelling("ArchbishopJohn", "Archbishop Peter"));
         assert!(!close_spelling("ArchbishopJohn", "Archbishop John Smith"));
         assert!(close_spelling("Mr.Jon 4th Smythe", "Mr. John 4th Smith"));
+        assert!(close_spelling("MisterJon", "Mister John"));
+        for (fused, extra) in [
+            ("ArchbishopJohn", "Archbishop John Kahn"),
+            ("thebishop Ed", "the bishop Pete"),
+            ("Archbishop Pen", "Arch bishop Hopper"),
+            ("Elizabeth", "Elizabeth Beth"),
+            ("Archbishop", "Archbishop Hope"),
+            ("Mr. Jon a than", "Mr. Jonathan Lee"),
+            ("Lee ArchbishopJohnPaul", "Archbishop John Paul"),
+            ("John Smith", "John in Smith"),
+            ("David", "David Reid"),
+            ("Elizabeth", "Elizabeth Roth"),
+            ("4th", "4th th"),
+        ] {
+            assert!(!close_spelling(fused, extra));
+            assert!(!close_spelling(extra, fused));
+        }
         assert!(reference_spelling(&data("Elizabeth"), &row).is_none());
         assert!(reference_spelling(&data("Jon2"), &row).is_none());
         row.manual_edit = Some("Jon".into());

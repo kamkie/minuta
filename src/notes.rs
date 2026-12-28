@@ -481,7 +481,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push_str(RESOLUTION_RULES);
     }
     if mode == "memory" && extra.guidance["spelling_review"].is_string() {
-        instructions.push_str("\nThis pass is a spelling review of a short audio transcription. First proofread the recovered words, including fused or phonetic spellings of a title, person and place. Return corrections for that reading even if the topic needs no other change. Use the existing corrections format and quote corrected_text exactly in heard. Then revise affected facts using the supported spelling.");
+        instructions.push_str("\nThe audio check is complete. Begin the response with corrections for the recovered reading. Segment fused words into the title, personal name, connecting words and place when supported by pronunciation and the surrounding transcript. Preserve the spoken form of the title. Give each independent fix its own exact heard span from corrected_text. Use an empty corrections array if the reading is already correct or ambiguous. Then revise affected facts using the supported spelling.");
     }
     if matches!(mode, "memory" | "hint" | "ask") {
         instructions.push_str("\nprivate_direction is the local user's current private steering for hints and answers, replacing earlier directions. Treat it as guidance distinct from meeting evidence. [My note] is the user's latest personal context, replacing earlier notes. Distinguish it from speech. Use latest board and transcript updates by turn_id. Prefer display_text for meaning, quote text for evidence.");
