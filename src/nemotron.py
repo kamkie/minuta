@@ -305,6 +305,19 @@ def turns():
             print(json.dumps(labels), file=output, flush=True)
 
 
+def offline_labels(aligners, lang, text, audio, start, end, ids, loader=load_aligner):
+    try:
+        if lang not in aligners:
+            aligners[lang] = loader(lang)
+        if aligners[lang] is not None:
+            labels = align_words(aligners[lang], text, audio, start, end, ids)
+            if any(v for _, v in labels):
+                return labels
+    except (RuntimeError, ValueError, OSError, LookupError):
+        aligners[lang] = None
+    return [[start, dominant(ids, start, end)]]
+
+
 def offline():
     request = json.loads(sys.stdin.buffer.readline())
     rows = request["rows"]
@@ -337,10 +350,7 @@ def offline():
         if not lang:
             results.append([[start, dominant(ids, start, end)]])
             continue
-        if lang not in aligners:
-            aligners[lang] = load_aligner(lang)
-        labels = align_words(aligners[lang], text, audio, start, end, ids)
-        results.append(labels if any(v for _, v in labels) else [[start, dominant(ids, start, end)]])
+        results.append(offline_labels(aligners, lang, text, audio, start, end, ids))
     return {"language":list(aligners), "turns":results,
             "frames":ids.tolist() if request.get("frames") else []}
 

@@ -25,6 +25,14 @@ class SpeakerRules(unittest.TestCase):
         self.assertIsNone(labels(models, "pl", req, None, load))
         self.assertEqual(labels(models, "en", req, None, load), [[0, 1], [160, 2]])
 
+        offline = worker["offline_labels"]
+        models = {}
+        self.assertEqual(offline(models, "pl", "Jeden", None, 0, 1040, [1]*12+[2], load),
+                         [[0, 1]])
+        self.assertIsNone(models["pl"])
+        self.assertEqual(offline(models, "en", "One Two", None, 0, 240, [1, 1, 2], load),
+                         [[0, 1], [160, 2]])
+
     def test_language_switch_and_short_answer(self):
         select = worker["language_selector"]
         rows = [(0, 1, text) for text in
