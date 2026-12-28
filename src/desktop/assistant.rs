@@ -50,6 +50,9 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
             if speaker=="Ja" {turn["role"]=json!("self");}
+            if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="repair" || c.source=="reinterpret") {
+                turn["audio_verified"]=json!(true);
+            }
             // Accepted reinterpretations and edits restoring the original
             // wording also count as reviewed, even if both strings match.
             if row.manual_edit.is_some() || row.correction.is_some() || row.visible() != row.evidence_text() {
@@ -2974,6 +2977,8 @@ mod tests {
                     .get("summary")
                     .and_then(|v| v.as_str())
                     .into_iter()
+                    .chain(t.fields.get("known").and_then(|v| v.as_str()))
+                    .chain(t.questions.iter().map(|q| q.known.as_str()))
                     .chain(t.related.iter().map(|h| h.text.as_str()))
             })
             .collect::<Vec<_>>()
