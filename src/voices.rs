@@ -41,6 +41,7 @@ pub struct Timeline {
     separate: bool,
     offset: u64,
     through: u64,
+    active_since: u64,
     spans: Vec<Span>,
 }
 
@@ -113,11 +114,15 @@ impl Timeline {
                 break;
             }
             from = a;
-            if end - from >= 320 {
+            if end.saturating_sub(from.max(self.active_since)) >= 320 {
                 return Some((end - 1, self.name(id)));
             }
         }
         None
+    }
+
+    pub fn resumed(&mut self, elapsed: u64) {
+        self.active_since = elapsed.max(self.through);
     }
 
     pub fn draft(&self, start: u64, end: u64) -> Option<String> {
@@ -436,6 +441,22 @@ async fn run(
 mod tests {
     use super::*;
     use crate::live::{self, Captions};
+
+    #[test]
+    fn resume_requires_fresh_voice_activity_without_erasing_history() {
+        let mut t = Timeline {
+            status: Some("ready"),
+            ..Default::default()
+        };
+        t.extend(1000, vec![(0, 1000, 1)]).unwrap();
+        t.resumed(1500);
+        assert!(t.current(1500).is_none());
+        t.extend(1600, vec![(1000, 1600, 1)]).unwrap();
+        assert!(t.current(1650).is_none());
+        t.extend(2100, vec![(1600, 2100, 2)]).unwrap();
+        assert!(t.current(2400).unwrap().1.ends_with(" 2 (?)"));
+        assert!(t.label(0, 1000).unwrap().ends_with(" 1 (?)"));
+    }
 
     #[test]
     fn current_voice_survives_the_pyannote_update_interval() {

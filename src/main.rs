@@ -671,7 +671,11 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
 
 fn pause(app: &App, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
-        s.recorder.pause(paused)
+        s.recorder.pause(paused);
+        if !paused {
+            let elapsed = s.recorder.elapsed_ms();
+            s.feed.lock().unwrap().voices.resumed(elapsed);
+        }
     }
 }
 
