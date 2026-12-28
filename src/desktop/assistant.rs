@@ -55,6 +55,8 @@ fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
             }
             if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="repair" || c.source=="reinterpret") {
                 turn["audio_verified"]=json!(true);
+            } else if row.manual_edit.as_deref() == Some(row.evidence_text()) && row.correction.as_ref().is_some_and(|c| c.source=="reinterpret") {
+                turn["user_verified"]=json!(true);
             }
             // Accepted reinterpretations and edits restoring the original
             // wording also count as reviewed, even if both strings match.
@@ -4156,6 +4158,11 @@ mod tests {
             let mut row=crate::store::TranscriptTurn::new(1,"Unclear");
             row.display_text="Clarified".into();
             row.correction=Some(crate::store::Correction{heard:"Unclear".into(),likely:"Clarified".into(),reason:"repair".into(),confidence:1.,vocabulary:false,source:"reinterpret".into()});
+            let mut edited = row.clone();
+            edited.manual_edit = Some(edited.display_text.clone());
+            let evidence = super::turns("[00:02] Ja · Clarified", &[edited], 0);
+            assert_eq!(evidence[0]["user_verified"], true);
+            assert!(evidence[0]["audio_verified"].is_null());
             v.topics=serde_json::from_value(json!({"topics":[
                 {"id":"a","title":"Old","status":"open","related":[{"kind":"action","text":"Check","turn_id":1,"quote":"Unclear"}]},
                 {"id":"b","title":"New","status":"open"}],"memory":{"phase":"waiting","cursor":[44,55],"spoken_notes":[{"turn_id":1,"quote":"Unclear","text":"Check"}]}})).unwrap();

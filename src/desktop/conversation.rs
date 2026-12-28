@@ -522,7 +522,8 @@ pub(super) fn merge(
                                 .as_u64()
                                 .zip(turn["index"].as_u64())
                                 .is_some_and(|(previous, next)| next > previous)
-                                || (turn["audio_verified"] == true
+                                || ((turn["audio_verified"] == true
+                                    || turn["user_verified"] == true)
                                     && turn["turn_id"].is_u64()
                                     && a["turn_id"] == turn["turn_id"])
                         })
