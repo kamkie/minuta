@@ -533,6 +533,33 @@ pub(super) fn merge(
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
+            // A quoted revision can stand alone, even when the accompanying
+            // fact duplicates a personal note. Keep the stable topic ID.
+            let item = &state.topics[i];
+            let revised = field(change, "revised_title", 180);
+            let revised_key = hint_key(&revised);
+            if !revised_key.is_empty()
+                && explicit.is_some_and(|id| {
+                    item.fields.get("id").is_some_and(|v| *v == id)
+                        && !super::merge::reserved(memory, id)
+                })
+                && old.is_some_and(|prior| {
+                    prior.title == item.title
+                        && prior.fields.get("manual") == item.fields.get("manual")
+                        && prior.fields.get("automatic_title") == Some(&Value::Bool(true))
+                })
+                && item.fields.get("automatic_title") == Some(&Value::Bool(true))
+                && item.fields.get("manual") != Some(&Value::Bool(true))
+                && !removed(memory, &revised)
+                && super::merge::alias(memory, &revised_key).is_none()
+                && !state
+                    .topics
+                    .iter()
+                    .any(|t| hint_key(&t.title) == revised_key)
+            {
+                state.topics[i].title = revised;
+                updated.insert(i);
+            }
             let item = &state.topics[i];
             let returning = supplement
                 || revised_answer
@@ -597,6 +624,7 @@ pub(super) fn merge(
         let mut item = current.map(|i| state.topics[i].clone()).unwrap_or_else(|| {
             let mut fields = serde_json::Map::new();
             fields.insert("id".into(), json!(new_id(&state.topics, memory)));
+            fields.insert("automatic_title".into(), json!(true));
             Topic {
                 title,
                 status: TopicStatus::Open,
@@ -1189,9 +1217,225 @@ pub(super) fn corrections(
     updates
 }
 
+// A clip can recover a name phonetically. Keep this final spelling edit
+// separate from the audio reading used to validate quoted evidence.
+pub(super) fn reference_spelling(
+    data: &Value,
+    row: &crate::store::TranscriptTurn,
+) -> Option<crate::store::TranscriptTurn> {
+    use crate::store::TranscriptTurn;
+    if !row.short_reference() {
+        return None;
+    }
+    let audio = TranscriptTurn::new(row.turn_id, row.visible());
+    let proposal = corrections(data, &[audio]).pop()?;
+    let mut edit = proposal.correction?;
+    let edits = if proposal.memory_edits.is_empty() {
+        std::slice::from_ref(&edit)
+    } else {
+        &proposal.memory_edits
+    };
+    if !edits
+        .iter()
+        .all(|change| close_spelling(&change.heard, &change.likely))
+    {
+        return None;
+    }
+    let mut next = row.clone();
+    edit.heard = row.display_text.clone();
+    edit.likely = proposal.display_text.clone();
+    edit.vocabulary = false;
+    edit.source = "reference_spelling".into();
+    next.correction = Some(edit);
+    next.display_text = proposal.display_text;
+    Some(next)
+}
+
+fn close_spelling(heard: &str, likely: &str) -> bool {
+    let mut old = heard.split_whitespace().collect::<Vec<_>>();
+    let mut new = likely.split_whitespace().collect::<Vec<_>>();
+    // Unchanged context must not increase the distance allowed for a name.
+    while !old.is_empty() && old.last() == new.last() {
+        old.pop();
+        new.pop();
+    }
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[start..], &new[start..]);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (fused, split) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    // Match each input token to a nonempty group. An adjacent word cannot
+    // lend letters to the spelling of a name across an existing space.
+    let mut matched = vec![false; split.len() + 1];
+    matched[0] = true;
+    for (i, token) in fused.iter().enumerate() {
+        let mut next = vec![false; matched.len()];
+        let limit = split.len() - (fused.len() - i - 1);
+        for start in i..limit {
+            if matched[start] {
+                for end in start + 1..=limit {
+                    if !next[end] && close_letters(token, &split[start..end]) {
+                        next[end] = true;
+                    }
+                }
+            }
+        }
+        matched = next;
+    }
+    matched[split.len()]
+}
+
+fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
+    let mut costs = (0..=text.len()).collect::<Vec<_>>();
+    for (i, c) in word.iter().enumerate() {
+        let mut diagonal = costs[0];
+        costs[0] = i + 1;
+        for (j, d) in text.iter().enumerate() {
+            let cost = (diagonal + usize::from(c != d)).min(1 + costs[j].min(costs[j + 1]));
+            diagonal = std::mem::replace(&mut costs[j + 1], cost);
+        }
+    }
+    costs
+}
+
+fn close_letters(fused: &str, split: &[&str]) -> bool {
+    if split == [fused] {
+        return true;
+    }
+    if fused
+        .chars()
+        .chain(split.iter().flat_map(|s| s.chars()))
+        .any(char::is_numeric)
+    {
+        return false;
+    }
+    let letters = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect::<Vec<_>>()
+    };
+    let a = letters(fused);
+    if split.len() > a.len() {
+        return false;
+    }
+    let words = split.iter().map(|s| letters(s)).collect::<Vec<_>>();
+    if words.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let cost = |s: &[char]| prefix_distances(s, &a)[a.len()];
+    let total = cost(&words.concat());
+    if words.len() == 1 {
+        return total * 2 <= a.len().max(words[0].len());
+    }
+    if total == 0 {
+        return true;
+    }
+    // A proposed extra word must contribute evidence of its own.
+    let mut offset = 0;
+    for word in &words {
+        let mut omitted = words.concat();
+        omitted.drain(offset..offset + word.len());
+        if cost(&omitted) <= total {
+            return false;
+        }
+        offset += word.len();
+    }
+    // Among equally close alignments, accept one only if every word is
+    // supported independently by the letters assigned to it.
+    let mut best = vec![usize::MAX; a.len() + 1];
+    best[0] = 0;
+    for word in &words {
+        let mut next = vec![usize::MAX; best.len()];
+        for (start, &prior) in best.iter().enumerate().take(a.len()) {
+            if prior <= total {
+                for (width, d) in prefix_distances(word, &a[start..])
+                    .into_iter()
+                    .enumerate()
+                    .skip(1)
+                {
+                    if d * 2 <= word.len().max(width) {
+                        next[start + width] = next[start + width].min(prior + d);
+                    }
+                }
+            }
+        }
+        best = next;
+    }
+    best[a.len()] == total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spelling_after_audio_preserves_both_readings_and_excludes_manual_edits() {
+        let mut row = crate::store::TranscriptTurn::new(1, "Mister");
+        row.display_text = "Mr. Jon Smythe".into();
+        row.correction = Some(crate::store::Correction {
+            heard: "Mister".into(),
+            likely: row.display_text.clone(),
+            reason: "short_reference".into(),
+            source: "repair".into(),
+            confidence: 1.,
+            vocabulary: false,
+        });
+        let data = |word: &str| json!({"corrections":[{"turn_id":1,"heard":"Jon","likely":word,"confidence":0.99,"vocabulary":false,"reason":"spelling"}]});
+        let fixed = reference_spelling(&data("John"), &row).unwrap();
+        assert_eq!(fixed.visible(), "Mr. John Smythe");
+        assert_eq!(fixed.evidence_text(), "Mr. Jon Smythe");
+        assert_eq!(fixed.raw_text, "Mister");
+        let mut manual = fixed.clone();
+        manual.manual_edit = Some("Dr. Lee".into());
+        assert_eq!(manual.visible(), "Dr. Lee");
+        assert!(manual.supports_result("Dr. Lee"));
+        assert!(!manual.supports_result("Jon"));
+        assert_eq!(manual.evidence_text(), "Mr. Jon Smythe");
+        assert!(!close_spelling(
+            "Here is the bishop Paul",
+            "Here is the bishop Peter"
+        ));
+        assert!(!close_spelling("Mr. Jon Smythe", "Mr. Charles Smythe"));
+        assert!(close_spelling(
+            "4th century Jon Smythe",
+            "4th century John Smythe"
+        ));
+        assert!(!close_spelling("Jon 4th", "John 5th"));
+        assert!(!close_spelling("Jon Smythe Paul", "John Smythe Peter"));
+        assert!(close_spelling("thebishop Jon", "the bishop John"));
+        assert!(close_spelling("Rusterious", "Asterius"));
+        assert!(!close_spelling("thebishop Paul", "the bishop Peter"));
+        assert!(!close_spelling("the bishop Paul", "The bishop of Rome"));
+        assert!(!close_spelling(
+            "Mr.Jon Smythe Paul",
+            "Mr. John Smythe Peter"
+        ));
+        assert!(!close_spelling("ArchbishopJohn", "Archbishop Peter"));
+        assert!(!close_spelling("ArchbishopJohn", "Archbishop John Smith"));
+        assert!(close_spelling("Mr.Jon 4th Smythe", "Mr. John 4th Smith"));
+        assert!(close_spelling("MisterJon", "Mister John"));
+        for (fused, extra) in [
+            ("ArchbishopJohn", "Archbishop John Kahn"),
+            ("thebishop Ed", "the bishop Pete"),
+            ("Archbishop Pen", "Arch bishop Hopper"),
+            ("Elizabeth", "Elizabeth Beth"),
+            ("Archbishop", "Archbishop Hope"),
+            ("Mr. Jon a than", "Mr. Jonathan Lee"),
+            ("Lee ArchbishopJohnPaul", "Archbishop John Paul"),
+            ("John Smith", "John in Smith"),
+            ("David", "David Reid"),
+            ("Elizabeth", "Elizabeth Roth"),
+            ("4th", "4th th"),
+        ] {
+            assert!(!close_spelling(fused, extra));
+            assert!(!close_spelling(extra, fused));
+        }
+        assert!(reference_spelling(&data("Elizabeth"), &row).is_none());
+        assert!(reference_spelling(&data("Jon2"), &row).is_none());
+        row.manual_edit = Some("Jon".into());
+        assert!(reference_spelling(&data("John"), &row).is_none());
+    }
     #[test]
     fn followup_connects_to_prior_quoted_evidence_in_time_order() {
         let turns = [
@@ -1516,6 +1760,64 @@ mod tests {
                 assert_eq!(item.questions[0].known, want);
                 assert!(!open(item));
             }
+        }
+    }
+
+    #[test]
+    fn later_evidence_can_retitle_an_automatic_topic_in_place() {
+        let turns = [
+            json!({"turn_id":1,"index":0,"text":"Blue wrapping"}),
+            json!({"turn_id":2,"index":1,"text":"The packaging policy changed."}),
+        ];
+        let mut board = MeetingTopics::default();
+        merge(&mut board,&[],&turns,0..1,&json!({"changes":[{"title":"Blue wrapping","turn_id":1,"quote":"Blue wrapping","text":"Blue wrapping"}]}),Some("")).unwrap();
+        let id = board.topics[0].fields["id"].clone();
+        let delta = json!({"changes":[{"id":id,"turn_id":2,"quote":"packaging policy","text":"The policy changed","revised_title":"Packaging policy"}]});
+        let title_only = json!({"changes":[{"id":id,"turn_id":2,"quote":"packaging policy","revised_title":"Packaging policy"}]});
+        let mut renamed = board.clone();
+        merge(
+            &mut renamed,
+            &board.topics,
+            &turns,
+            1..2,
+            &title_only,
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(renamed.topics[0].title, "Packaging policy");
+        assert_eq!(
+            renamed.topics[0].related.len(),
+            board.topics[0].related.len()
+        );
+        let mut stale = board.clone();
+        stale.topics[0].title = "Edited".into();
+        merge(
+            &mut stale,
+            &board.topics,
+            &turns,
+            1..2,
+            &title_only,
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(stale.topics[0].title, "Edited");
+        for protected in [true, false] {
+            let mut state = board.clone();
+            if protected {
+                state.topics[0].fields.remove("automatic_title");
+            }
+            let before = state.topics.clone();
+            merge(&mut state, &before, &turns, 1..2, &delta, Some("")).unwrap();
+            assert_eq!(state.topics.len(), 1);
+            assert_eq!(state.topics[0].fields["id"], id);
+            assert_eq!(
+                state.topics[0].title,
+                if protected {
+                    "Blue wrapping"
+                } else {
+                    "Packaging policy"
+                }
+            );
         }
     }
 

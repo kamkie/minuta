@@ -636,7 +636,19 @@ impl TranscriptTurn {
     pub fn supports(&self, quote: &str) -> bool {
         self.raw_text.contains(quote) || self.evidence_text().contains(quote)
     }
+    pub fn short_reference(&self) -> bool {
+        self.manual_edit.is_none()
+            && self
+                .correction
+                .as_ref()
+                .is_some_and(|c| c.source == "repair" && c.reason == "short_reference")
+    }
     pub fn evidence_text(&self) -> &str {
+        if let Some(c) = &self.correction
+            && c.source == "reference_spelling"
+        {
+            return &c.heard;
+        }
         if self
             .correction
             .as_ref()

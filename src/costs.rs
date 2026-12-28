@@ -410,15 +410,20 @@ impl Report {
         }
     }
     pub fn markdown(&self, lang: crate::i18n::Language) -> String {
-        self.cost_block(lang, false, true)
+        self.cost_block(lang, false, true, true)
     }
 
     pub fn update_markdown(&self, md: &str, current: &Self) -> Option<String> {
         use crate::i18n::Language;
         for lang in [Language::English, Language::Polish] {
             // Before plan labels, both repair layouts displayed only dollar amounts.
-            for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
-                let prior = self.cost_block(lang, legacy, show_plan);
+            for (legacy, show_plan, equivalent) in [
+                (false, true, true),
+                (false, true, false),
+                (false, false, false),
+                (true, false, false),
+            ] {
+                let prior = self.cost_block(lang, legacy, show_plan, equivalent);
                 for crlf in [false, true] {
                     let lines = |s: &str| {
                         if crlf {
@@ -437,7 +442,13 @@ impl Report {
         None
     }
 
-    fn cost_block(&self, lang: crate::i18n::Language, legacy: bool, show_plan: bool) -> String {
+    fn cost_block(
+        &self,
+        lang: crate::i18n::Language,
+        legacy: bool,
+        show_plan: bool,
+        equivalent: bool,
+    ) -> String {
         let charges = AudioCharges::new(
             self.audio_usd,
             self.partial_audio,
@@ -478,6 +489,8 @@ impl Report {
             }),
         );
         let mut llm = String::new();
+        let mut plan = PlanEstimate::default();
+        let mut plan_calls = 0;
         for (name, group) in [
             (lang.text("Live LLM", "LLM na żywo"), costs.live),
             (lang.text("Final note", "Notatka końcowa"), costs.final_note),
@@ -492,6 +505,22 @@ impl Report {
                 if show_plan {
                     amount = group.display(amount, lang.text("ChatGPT plan", "Plan ChatGPT"));
                 }
+                if equivalent && group.plan_calls > 0 {
+                    plan_calls += group.plan_calls;
+                    plan.usd += group.plan.usd;
+                    plan.missing += group.plan.missing;
+                    let value = if group.plan.missing >= group.plan_calls {
+                        lang.text("unpriced", "brak wyceny").to_owned()
+                    } else {
+                        format!("{:.6} USD", group.plan.usd)
+                    };
+                    let unit = if group.plan.missing > 0 {
+                        lang.text("partial API equivalent", "częściowo wg stawek API")
+                    } else {
+                        lang.text("at API rates", "wg stawek API")
+                    };
+                    amount.push_str(&format!(" ({value} {unit})"));
+                }
                 llm.push_str(&format!("- {name} — {amount}\n"));
             }
         }
@@ -504,7 +533,12 @@ impl Report {
             ));
         }
         let total = charges.total + self.llm_usd;
-        let label = if self.partial_audio || self.audio_usd.is_none() || self.missing > 0 {
+        let partial = self.partial_audio || self.audio_usd.is_none() || self.missing > 0;
+        let label = if plan_calls > 0 && partial {
+            lang.text("Partial API charges", "Opłaty API (częściowe)")
+        } else if plan_calls > 0 {
+            lang.text("API charges", "Opłaty API")
+        } else if partial {
             lang.text("Partial total", "Suma częściowa")
         } else {
             lang.text("Total", "Razem")
@@ -535,10 +569,27 @@ impl Report {
                 self.repair_total()
             )
         };
+        let equivalent_line = if plan_calls > 0 {
+            let incomplete = partial || plan.missing > 0;
+            let title = if incomplete {
+                lang.text("Partial API equivalent", "Suma częściowa wg stawek API")
+            } else {
+                lang.text("API equivalent", "Łącznie wg stawek API")
+            };
+            let value = total + plan.usd;
+            let amount = if incomplete && value == 0. {
+                lang.text("unpriced", "brak wyceny").to_owned()
+            } else {
+                format!("{value:.6} USD")
+            };
+            format!("- {title} — {amount}\n")
+        } else {
+            String::new()
+        };
         localized_format!(
             lang,
-            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n\n",
-            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n\n",
+            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
+            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
             speech
         )
     }
@@ -575,6 +626,57 @@ mod tests {
         let pl = report.markdown(Language::Polish);
         assert!(pl.contains("Notatka końcowa — 0.400000 USD"));
         assert!(pl.contains("LLM na żywo — 0.300000 USD"));
+    }
+
+    #[test]
+    fn plan_exports_upgrade_the_generated_block_only() {
+        use crate::i18n::Language;
+        let mut report = Report::new("whisper");
+        let charge = |usd| Charge {
+            input: 100,
+            cached: 10,
+            output: 20,
+            reasoning: 0,
+            usd,
+        };
+        report.record("memory", "model", charge(Some(0.20)), true);
+        report.record("final", "model", charge(Some(0.10)), true);
+        report.record("memory", "model", charge(Some(0.03)), false);
+        for (lang, paid, equivalent, partial) in [
+            (
+                Language::English,
+                "API charges",
+                "API equivalent",
+                "Partial API equivalent",
+            ),
+            (
+                Language::Polish,
+                "Opłaty API",
+                "Łącznie wg stawek API",
+                "Suma częściowa wg stawek API",
+            ),
+        ] {
+            let block = report.markdown(lang);
+            assert!(block.contains(&format!("{paid} — 0.030000 USD")));
+            assert!(block.contains(&format!("{equivalent} — 0.330000 USD")));
+            let prior = report.cost_block(lang, false, true, false);
+            let original = format!("Before\n{prior}After");
+            let expected = format!("Before\n{block}After");
+            assert_eq!(report.update_markdown(&original, &report), Some(expected));
+            assert!(
+                report
+                    .update_markdown(&original.replace("USD", "edited"), &report)
+                    .is_none()
+            );
+            let mut more = report.clone();
+            more.record("ask", "model", charge(None), true);
+            assert!(
+                report
+                    .update_markdown(&block, &more)
+                    .unwrap()
+                    .contains(&format!("{partial} — 0.330000 USD"))
+            );
+        }
     }
 
     #[test]
@@ -676,7 +778,7 @@ mod tests {
             assert!(fresh.contains("0.026000 USD"));
             assert!(fresh.contains("× 4"));
             for (legacy, show_plan) in [(false, true), (false, false), (true, false)] {
-                let prior = old.cost_block(lang, legacy, show_plan);
+                let prior = old.cost_block(lang, legacy, show_plan, false);
                 assert_eq!(prior.contains("× 4"), show_plan);
                 let mut doc = format!("User notes\n{prior}Transcript");
                 let mut expected = format!("User notes\n{fresh}Transcript");

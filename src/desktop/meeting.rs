@@ -114,7 +114,7 @@ fn correction_marker(
 ) -> gpui_kit::component::popover::Popover {
     let (label, glyph, change, reason) = match turn.correction.as_ref() {
         _ if turn.manual_edit.is_some() => (t("Manual edit"), Glyph::Pencil, None, None),
-        Some(c) if c.source == "memory" => (
+        Some(c) if c.source == "memory" || c.source == "reference_spelling" => (
             t("Automatic correction"),
             Glyph::SpellCheck,
             Some(format!("{} → {}", c.heard, c.likely)),
@@ -198,6 +198,17 @@ fn amount(value: f64) -> String {
     format!("{value:.4} USD")
 }
 pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
+    cost_rows(cost, ms, CostView::History)
+}
+
+#[derive(PartialEq)]
+pub(super) enum CostView {
+    Bar,
+    Panel,
+    History,
+}
+
+pub(super) fn cost_rows(cost: &Value, ms: u64, view: CostView) -> Vec<(&'static str, String)> {
     let audio = crate::costs::AudioCharges::from_costs(cost);
     let speech = audio.transcription;
     let llm = cost["llm_usd"].as_f64().unwrap_or_default();
@@ -223,16 +234,19 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         || cost["partial_audio"] == true
         || costs.live.missing > 0
         || costs.other.present;
-    let mut rows = vec![(
-        t(if cost["partial_audio"] == true {
-            "Transcript segment"
-        } else {
-            "Transcript"
-        }),
-        speech.map_or_else(|| t("rate unavailable").into(), amount),
-    )];
-    if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
-        rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
+    let mut rows = Vec::new();
+    if view == CostView::History {
+        rows.push((
+            t(if cost["partial_audio"] == true {
+                "Transcript segment"
+            } else {
+                "Transcript"
+            }),
+            speech.map_or_else(|| t("rate unavailable").into(), amount),
+        ));
+        if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
+            rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
+        }
     }
     let mut plan = crate::costs::PlanEstimate::default();
     let mut plan_calls = 0;
@@ -246,6 +260,9 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
             plan_calls += group.plan_calls;
             plan.usd += group.plan.usd;
             plan.missing += group.plan.missing;
+            if view != CostView::History {
+                continue;
+            }
             let label = group.display(
                 if group.usd == 0. && group.missing > 0 {
                     t("unpriced").into()
@@ -267,30 +284,20 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
             format!("{:.3} USD/h", value * 3600000. / ms as f64)
         }
     };
-    rows.extend([
-        (
-            t(if partial {
-                "Partial total"
-            } else if plan_calls > 0 {
-                "API charges ≈"
-            } else {
-                "Total ≈"
-            }),
-            if partial && total == 0. {
-                t("unpriced").into()
-            } else {
-                amount(total)
-            },
-        ),
-        (
-            t(if partial_live {
-                "Partial live rate"
-            } else {
-                "Live rate"
-            }),
-            rate(live, partial_live),
-        ),
-    ]);
+    rows.push((
+        t(if partial {
+            "Partial total"
+        } else if plan_calls > 0 {
+            "API charges ≈"
+        } else {
+            "Total ≈"
+        }),
+        if partial && total == 0. {
+            t("unpriced").into()
+        } else {
+            amount(total)
+        },
+    ));
     if plan_calls > 0 {
         let incomplete = partial || plan.missing > 0;
         rows.push((
@@ -305,25 +312,38 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
                 amount(total + plan.usd)
             },
         ));
-        if costs.live.plan_calls > 0 {
-            let incomplete = partial_live || costs.live.plan.missing > 0;
-            rows.push((
-                t(if incomplete {
-                    "Partial equivalent rate"
-                } else {
-                    "Equivalent live rate"
-                }),
-                rate(live + costs.live.plan.usd, incomplete),
-            ));
-        }
     }
-    if let Some(tasks) = cost["tasks"].as_array() {
+    rows.push((
+        t(if partial_live {
+            "Partial live rate"
+        } else {
+            "Live rate"
+        }),
+        rate(live, partial_live),
+    ));
+    if view != CostView::Bar && costs.live.plan_calls > 0 {
+        let incomplete = partial_live || costs.live.plan.missing > 0;
+        rows.push((
+            t(if incomplete {
+                "Partial equivalent rate"
+            } else {
+                "Equivalent live rate"
+            }),
+            rate(live + costs.live.plan.usd, incomplete),
+        ));
+    }
+    if view != CostView::Panel
+        && let Some(tasks) = cost["tasks"].as_array()
+    {
         for (mode, label) in [
-            ("hint", t("Hint cache")),
             ("memory", t("Live analysis cache")),
+            ("hint", t("Hint cache")),
         ] {
             if let Some(rate) = super::billing::cache_rate(tasks, mode) {
                 rows.push((label, rate));
+                if view == CostView::Bar {
+                    break;
+                }
             }
         }
     }
@@ -331,7 +351,7 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
 }
 
 impl Desktop {
-    fn bill(&self, cx: &Context<Self>) -> Div {
+    fn bill(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         if !self.meter["costs"].is_object() {
             return div();
@@ -353,28 +373,41 @@ impl Desktop {
             .border_1()
             .border_color(c.border)
             .text_xs();
-        let mut items = row().flex_wrap().justify_between().gap_2().flex_1();
-        for (index, (name, value)) in values(&self.meter["costs"], self.ms())
-            .into_iter()
-            .enumerate()
-        {
-            items = items.child(
-                row()
-                    .id(("bill-metric", index))
-                    .test_support()
-                    .flex_wrap()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_color(c.muted_foreground)
-                            .font_weight(FontWeight::NORMAL)
-                            .child(name),
-                    )
-                    .child(value),
-            );
+        let metrics = cost_rows(&self.meter["costs"], self.ms(), CostView::Bar);
+        let cols = if width < 670. { 2 } else { 4 };
+        let mut items = column().flex_1().min_w_0().gap_2();
+        for (line, chunk) in metrics.chunks(cols).enumerate() {
+            let mut cells = row().w_full();
+            for (i, (name, value)) in chunk.iter().enumerate() {
+                cells = cells.child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .when(i > 0, |cell| cell.border_l_1().border_color(c.border))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(c.muted_foreground)
+                                .child(*name),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(value.clone()),
+                        )
+                        .id(("bill-metric", line * cols + i))
+                        .test_support(),
+                );
+            }
+            items = items.child(cells);
         }
-        div().my_1p5().flex_shrink_0().child(bar.child(items))
+        div()
+            .my_1p5()
+            .flex_shrink_0()
+            .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)))
     }
     fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
@@ -1286,7 +1319,7 @@ impl Desktop {
                         d.child(self.small(tr("No signal", "Brak sygnału")))
                     });
             }
-            head = head.child(meters).child(self.bill(cx));
+            head = head.child(meters).child(self.bill(width, cx));
         } else {
             head = head.mb_1();
         }
@@ -1495,7 +1528,7 @@ impl Desktop {
                             .child(t("Resume")),
                     ),
             )
-            .child(self.bill(cx));
+            .child(self.bill(width, cx));
         use gpui_kit::component::tab::{Tab as PageTab, TabBar};
         let pages = [
             (Tab::Brief, tr("Note", "Notatka")),
