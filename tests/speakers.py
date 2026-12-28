@@ -7,6 +7,24 @@ worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemot
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_alignment_continues_after_language_failure(self):
+        class Fake:
+            @staticmethod
+            def align(*args):
+                return {"word_segments": [{"word": "One", "start": 0., "end": .1},
+                                          {"word": "Two", "start": .16, "end": .24}]}
+
+        def load(lang):
+            if lang == "pl":
+                raise OSError("missing weights")
+            return Fake, None, None
+
+        req = dict(text="One Two", duration=240, shift=0, frames=[1, 1, 2])
+        labels = worker["turn_labels"]
+        models = {}
+        self.assertIsNone(labels(models, "pl", req, None, load))
+        self.assertEqual(labels(models, "en", req, None, load), [[0, 1], [160, 2]])
+
     def test_language_switch_and_short_answer(self):
         select = worker["language_selector"]
         rows = [(0, 1, text) for text in

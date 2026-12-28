@@ -53,8 +53,19 @@ impl Aligner {
         let audio = Arc::new(Mutex::new(Audio::default()));
         let (buffer, feed, dir) = (audio.clone(), feed.clone(), dir.to_owned());
         task.spawn(async move {
-            if run_aligner(root, &feed, &dir, buffer).await.is_err() {
+            let mut tried = BTreeMap::new();
+            for attempt in 0..3 {
+                if run_aligner(&root, &feed, &dir, &buffer, &mut tried)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                feed.lock().unwrap().voices.deferred = true;
                 crate::diagnostics::speech(&dir, "live_alignment_failed", 1, 0, false);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         });
         Self { audio, task }
@@ -152,13 +163,14 @@ fn next_job(
 }
 
 async fn run_aligner(
-    root: PathBuf,
+    root: &Path,
     feed: &Feed,
     dir: &Path,
-    audio: Arc<Mutex<Audio>>,
+    audio: &Mutex<Audio>,
+    tried: &mut BTreeMap<u64, (u64, u64, String)>,
 ) -> io::Result<()> {
     let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
-    cmd.current_dir(&root)
+    cmd.current_dir(root)
         .args([
             "-I",
             "-B",
@@ -185,10 +197,13 @@ async fn run_aligner(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut tried = BTreeMap::new();
+    feed.lock().unwrap().voices.deferred = false;
     loop {
+        if child.try_wait()?.is_some() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         let recent = audio.lock().unwrap().0.front().map_or(0, |p| p.0);
-        let next = next_job(&feed.lock().unwrap(), recent, &mut tried);
+        let next = next_job(&feed.lock().unwrap(), recent, tried);
         let Some(job) = next else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -204,7 +219,19 @@ async fn run_aligner(
         })
         .await??
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-        let mut words: WordLabels = serde_json::from_str(&reply)?;
+        let reply = if reply == "loading" {
+            timeout(Duration::from_secs(90), output.next_line())
+                .await??
+                .ok_or(io::ErrorKind::UnexpectedEof)?
+        } else {
+            reply
+        };
+        let Some(mut words) = serde_json::from_str::<Option<WordLabels>>(&reply)? else {
+            feed.lock().unwrap().voices.deferred = true;
+            crate::diagnostics::speech(dir, "live_alignment_deferred", 1, job.start, false);
+            continue;
+        };
+        feed.lock().unwrap().voices.deferred = false;
         if words.is_empty() {
             continue;
         }

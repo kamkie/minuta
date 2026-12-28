@@ -566,6 +566,9 @@ impl Desktop {
                 );
             }
             let mut status = vec![];
+            if self.meter["splitDeferred"] == true {
+                status.push(tr("Split deferred until Stop", "Podział po zatrzymaniu").to_owned());
+            }
             if self.prefs.voice_commands {
                 status.push(
                     match self.meter["muted"].as_bool() {

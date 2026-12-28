@@ -37,6 +37,7 @@ type Span = (u64, u64, usize);
 #[derive(Default)]
 pub struct Timeline {
     pub status: Option<&'static str>,
+    pub deferred: bool,
     pub revision: u64,
     pub count: usize,
     separate: bool,

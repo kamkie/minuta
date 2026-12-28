@@ -263,6 +263,19 @@ def align_words(aligner, text, audio, start, end, ids, origin=0):
     return labels
 
 
+def turn_labels(aligners, lang, req, audio, loader=load_aligner):
+    # One missing language pack or malformed segment must not end the stream.
+    try:
+        if lang not in aligners:
+            aligners[lang] = loader(lang)
+        shift = req["shift"]
+        labels = align_words(aligners[lang], req["text"], audio, shift, shift + req["duration"],
+                             req["frames"], shift)
+        return [[ms - shift, voice] for ms, voice in labels]
+    except (RuntimeError, ValueError, IndexError, KeyError, OSError, LookupError):
+        return None
+
+
 def turns():
     # Separate process so loading and running WhisperX cannot block Nemotron.
     global np
@@ -271,7 +284,11 @@ def turns():
     with contextlib.redirect_stdout(sys.stderr):
         languages = json.loads(source.readline())
         first = next((lang for lang in languages if lang in ("pl", "en")), "en")
-        aligners = {first: load_aligner(first)}
+        aligners = {}
+        try:
+            aligners[first] = load_aligner(first)
+        except (RuntimeError, ValueError, OSError, LookupError):
+            pass
         print("ready", file=output, flush=True)
         for line in source:
             req = json.loads(line)
@@ -282,15 +299,9 @@ def turns():
             lang = language_selector(rows, req["languages"])(1)
             labels = []
             if lang:
-                try:
-                    if lang not in aligners:
-                        aligners[lang] = load_aligner(lang)
-                    shift = req["shift"]
-                    labels = align_words(aligners[lang], text, audio, shift, shift + size,
-                                         req["frames"], shift)
-                    labels = [[ms - shift, voice] for ms, voice in labels]
-                except (RuntimeError, ValueError, IndexError, KeyError):
-                    labels = []
+                if lang not in aligners:
+                    print("loading", file=output, flush=True)
+                labels = turn_labels(aligners, lang, req, audio)
             print(json.dumps(labels), file=output, flush=True)
 
 

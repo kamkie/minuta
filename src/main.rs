@@ -671,7 +671,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
         "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
-        "voiceChoices":c.voice_choices(),
+        "voiceChoices":c.voice_choices(),"splitDeferred":c.voices.deferred,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
