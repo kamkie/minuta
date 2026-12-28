@@ -368,26 +368,40 @@ impl Turn {
             return None;
         }
         let spelling = Self::edge_spelling(first);
+        let prior = Self::edge_spelling(edge);
+        let aligned_edit =
+            |raw: &str, displayed: &str| key(raw) == word && Self::edge_spelling(raw) != displayed;
         let right_edited = row
             .raw_text
             .split_whitespace()
             .next()
-            .is_some_and(|w| Self::edge_spelling(w) != spelling);
-        let prior = Self::edge_spelling(edge);
+            .is_some_and(|w| aligned_edit(w, spelling));
         let left_edited = self
             .layer
             .as_ref()?
             .raw_text
             .split_whitespace()
             .next_back()
-            .is_some_and(|w| Self::edge_spelling(w) != prior);
+            .is_some_and(|w| aligned_edit(w, prior));
+        let vocabulary = row.correction.iter().chain(&row.memory_edits).any(|edit| {
+            edit.vocabulary
+                && edit
+                    .likely
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|v| Self::edge_spelling(v) == spelling)
+                && row.raw_text.starts_with(&edit.heard)
+        });
         // A capital at the start of an isolated clip may just be sentence case.
-        // Trust that edit if both copies agree, or keep a left-only edit.
-        let kept = if (right_edited && prior == spelling) || (!right_edited && left_edited) {
-            token.replacen(Self::edge_spelling(token), prior, 1)
-        } else {
-            token.to_string()
-        };
+        // Dictionary spellings and internal capitals carry independent evidence.
+        let kept =
+            if vocabulary || (right_edited && spelling.chars().skip(1).any(char::is_uppercase)) {
+                token.replacen(Self::edge_spelling(token), spelling, 1)
+            } else if left_edited || (right_edited && prior == spelling) {
+                token.replacen(Self::edge_spelling(token), prior, 1)
+            } else {
+                token.to_string()
+            };
         let mut right = format!("{kept} {rest}");
         if right.ends_with('?')
             && joined.ends_with('.')
@@ -1607,6 +1621,31 @@ mod tests {
             Some(("We use GitHub,".into(), "who sent the notes.".into()))
         );
         let mut named = row(2, 1500, "jira holds the notes.");
+        let mut term = named.clone();
+        term.apply_repair("Jira holds the notes.".into());
+        term.layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .vocabulary = true;
+        assert_eq!(
+            row(1, 0, "We use jira")
+                .joined_wording(&term, "We use jira holds the notes.")
+                .unwrap()
+                .1,
+            "Jira holds the notes."
+        );
+        let mut mixed = row(2, 1500, "github holds the notes.");
+        mixed.apply_repair("GitHub holds the notes.".into());
+        assert_eq!(
+            row(1, 0, "We use github")
+                .joined_wording(&mixed, "We use github holds the notes.")
+                .unwrap()
+                .1,
+            "GitHub holds the notes."
+        );
         let mut earlier = row(1, 0, "We use jira");
         earlier.apply_repair("We use Jira".into());
         assert_eq!(
