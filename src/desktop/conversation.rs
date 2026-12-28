@@ -1265,33 +1265,78 @@ fn close_spelling(heard: &str, likely: &str) -> bool {
         return false;
     }
     if a.len() == b.len() {
-        return a.iter().zip(b).all(|(s, t)| s == t || close_letters(s, t));
+        return a
+            .iter()
+            .zip(b)
+            .all(|(s, t)| s == t || close_letters(&[s], &[t]));
     }
-    close_letters(&a.join(" "), &b.join(" "))
+    if a.len() < b.len() {
+        close_letters(a, b)
+    } else {
+        close_letters(b, a)
+    }
 }
 
-fn close_letters(heard: &str, likely: &str) -> bool {
+// Align a fused reading to the more finely split one. Score each word
+// separately so a long matching title cannot pay for a different name.
+fn close_letters(fused: &[&str], split: &[&str]) -> bool {
+    let numeric = |s: &&&str| s.chars().any(char::is_numeric);
+    if !fused
+        .iter()
+        .filter(numeric)
+        .eq(split.iter().filter(numeric))
+    {
+        return false;
+    }
     let letters = |s: &str| {
         s.to_lowercase()
             .chars()
-            .filter(|c| c.is_alphabetic())
+            .filter(|c| c.is_alphanumeric())
             .collect::<Vec<_>>()
     };
-    let a = letters(heard);
-    let b = letters(likely);
-    if a.is_empty() || b.is_empty() || heard.chars().chain(likely.chars()).any(char::is_numeric) {
-        return false;
-    }
-    let mut distance = (0..=b.len()).collect::<Vec<_>>();
-    for (i, c) in a.iter().enumerate() {
-        let mut previous = distance[0];
-        distance[0] = i + 1;
-        for (j, d) in b.iter().enumerate() {
-            let cost = (previous + usize::from(c != d)).min(1 + distance[j].min(distance[j + 1]));
-            previous = std::mem::replace(&mut distance[j + 1], cost);
+    let a = letters(&fused.concat());
+    let mut costs = (0..=a.len()).collect::<Vec<_>>();
+    let mut boundaries = Vec::new();
+    for word in split {
+        let b = letters(word);
+        if b.is_empty() {
+            return false;
         }
+        let mut starts = if boundaries.is_empty() {
+            vec![0; a.len() + 1]
+        } else {
+            (0..=a.len()).collect::<Vec<_>>()
+        };
+        let before = costs.clone();
+        for c in &b {
+            let mut diagonal = (costs[0], starts[0]);
+            costs[0] += 1;
+            for (i, d) in a.iter().enumerate() {
+                let above = (costs[i + 1], starts[i + 1]);
+                let mut best = (diagonal.0 + usize::from(c != d), diagonal.1);
+                if above.0 + 1 < best.0 {
+                    best = (above.0 + 1, above.1);
+                }
+                if costs[i] + 1 < best.0 {
+                    best = (costs[i] + 1, starts[i]);
+                }
+                (costs[i + 1], starts[i + 1]) = best;
+                diagonal = above;
+            }
+        }
+        boundaries.push((b.len(), before, starts));
     }
-    distance[b.len()] * 2 <= a.len().max(b.len())
+    let mut end = a.len();
+    let mut cost = costs[end];
+    for (width, before, starts) in boundaries.iter().rev() {
+        let start = starts[end];
+        if (cost - before[start]) * 2 > (end - start).max(*width) {
+            return false;
+        }
+        end = start;
+        cost = before[start];
+    }
+    end == 0
 }
 
 #[cfg(test)]
@@ -1331,6 +1376,17 @@ mod tests {
         ));
         assert!(!close_spelling("Jon 4th", "John 5th"));
         assert!(!close_spelling("Jon Smythe Paul", "John Smythe Peter"));
+        assert!(close_spelling("thebishop Jon", "the bishop John"));
+        assert!(close_spelling("Rusterious", "Asterius"));
+        assert!(!close_spelling("thebishop Paul", "the bishop Peter"));
+        assert!(!close_spelling("the bishop Paul", "The bishop of Rome"));
+        assert!(!close_spelling(
+            "Mr.Jon Smythe Paul",
+            "Mr. John Smythe Peter"
+        ));
+        assert!(!close_spelling("ArchbishopJohn", "Archbishop Peter"));
+        assert!(!close_spelling("ArchbishopJohn", "Archbishop John Smith"));
+        assert!(close_spelling("Mr.Jon 4th Smythe", "Mr. John 4th Smith"));
         assert!(reference_spelling(&data("Elizabeth"), &row).is_none());
         assert!(reference_spelling(&data("Jon2"), &row).is_none());
         row.manual_edit = Some("Jon".into());

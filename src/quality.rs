@@ -369,39 +369,46 @@ impl Turn {
         }
         let spelling = Self::edge_spelling(first);
         let prior = Self::edge_spelling(edge);
-        let aligned_edit =
-            |raw: &str, displayed: &str| key(raw) == word && Self::edge_spelling(raw) != displayed;
+        let earlier = self.layer.as_ref()?;
         let right_edited = row
             .raw_text
             .split_whitespace()
             .next()
-            .is_some_and(|w| aligned_edit(w, spelling));
-        let left_edited = self
-            .layer
-            .as_ref()?
+            .is_some_and(|w| Self::edge_spelling(w) != spelling);
+        let left_edited = earlier
             .raw_text
             .split_whitespace()
             .next_back()
-            .is_some_and(|w| aligned_edit(w, prior));
-        let vocabulary = row.correction.iter().chain(&row.memory_edits).any(|edit| {
-            edit.vocabulary
-                && edit
-                    .likely
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|v| Self::edge_spelling(v) == spelling)
-                && row.raw_text.starts_with(&edit.heard)
-        });
+            .is_some_and(|w| Self::edge_spelling(w) != prior);
+        let vocabulary = |r: &store::TranscriptTurn, displayed: &str, left: bool| {
+            r.correction.iter().chain(&r.memory_edits).any(|edit| {
+                let mut words = edit.likely.split_whitespace();
+                let boundary = if left {
+                    words.next_back()
+                } else {
+                    words.next()
+                };
+                edit.vocabulary && boundary.is_some_and(|v| Self::edge_spelling(v) == displayed)
+            })
+        };
         // A capital at the start of an isolated clip may just be sentence case.
         // Dictionary spellings and internal capitals carry independent evidence.
-        let kept =
-            if vocabulary || (right_edited && spelling.chars().skip(1).any(char::is_uppercase)) {
-                token.replacen(Self::edge_spelling(token), spelling, 1)
-            } else if left_edited || (right_edited && prior == spelling) {
-                token.replacen(Self::edge_spelling(token), prior, 1)
-            } else {
-                token.to_string()
-            };
+        let internal = |s: &str| s.chars().skip(1).any(char::is_uppercase);
+        let preferred = if vocabulary(row, spelling, false) {
+            spelling
+        } else if vocabulary(earlier, prior, true) {
+            prior
+        } else if internal(spelling) && (right_edited || !left_edited) {
+            spelling
+        } else if left_edited
+            || (right_edited && prior == spelling)
+            || (internal(prior) && (!right_edited || spelling != word))
+        {
+            prior
+        } else {
+            Self::edge_spelling(token)
+        };
+        let kept = token.replacen(Self::edge_spelling(token), preferred, 1);
         let mut right = format!("{kept} {rest}");
         if right.ends_with('?')
             && joined.ends_with('.')
@@ -1252,11 +1259,15 @@ impl Archive {
                         .is_some_and(|r| checks[&r.turn_id].reference)
             });
             let lead = before.filter(|prev| reference && turn.reference_lead_in(prev));
+            let add_previous = |context: &mut String, previous: &Turn| {
+                let text = previous.text();
+                context.push_str("\nPrevious speech: ");
+                context.extend(text.chars().skip(text.chars().count().saturating_sub(350)));
+            };
             if lead.is_none()
                 && let Some(previous) = before.filter(|t| !live::muted_line(&t.line))
             {
-                s.context.push_str("\nPrevious speech: ");
-                s.context.extend(previous.text().chars().take(350));
+                add_previous(&mut s.context, previous);
             }
             if reference {
                 s.polish_context = false;
@@ -1295,8 +1306,7 @@ impl Archive {
                 text
             } else {
                 if let Some(previous) = lead {
-                    s.context.push_str("\nPrevious speech: ");
-                    s.context.extend(previous.text().chars().take(350));
+                    add_previous(&mut s.context, previous);
                 }
                 let mut sent = 0;
                 let result = live::replay(&s, &clip.pcm, &mut sent).await;
@@ -1391,26 +1401,32 @@ impl Archive {
         }
         // The spelling review finishes the same automatic repair. An undo
         // should restore all of its clips, including the original name.
-        let spelling_only = self.undo.is_some()
+        let spelling_only = self.sheet.turns != before.sheet.turns
             && self.sheet.turns.len() == before.sheet.turns.len()
             && self
                 .sheet
                 .turns
                 .iter()
                 .zip(&before.sheet.turns)
-                .all(|(new, old)| {
+                .enumerate()
+                .all(|(index, (new, old))| {
                     new == old
-                        || old.layer.as_ref().is_some_and(|prior| {
-                            prior.short_reference()
-                                && new.layer.as_ref().is_some_and(|row| {
-                                    row.turn_id == prior.turn_id
-                                        && row.manual_edit.is_none()
-                                        && row.correction.as_ref().is_some_and(|edit| {
-                                            edit.source == "reference_spelling"
-                                                && edit.heard == prior.display_text
-                                        })
-                                })
-                        })
+                        || self
+                            .undo
+                            .as_ref()
+                            .and_then(|u| u.turns.get(index))
+                            .is_some_and(|snapshot| snapshot != old)
+                            && old.layer.as_ref().is_some_and(|prior| {
+                                prior.short_reference()
+                                    && new.layer.as_ref().is_some_and(|row| {
+                                        row.turn_id == prior.turn_id
+                                            && row.manual_edit.is_none()
+                                            && row.correction.as_ref().is_some_and(|edit| {
+                                                edit.source == "reference_spelling"
+                                                    && edit.heard == prior.display_text
+                                            })
+                                    })
+                            })
                 });
         if !spelling_only && (self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet)) {
             self.undo = Some(before.sheet.clone());
@@ -1670,6 +1686,24 @@ mod tests {
             "GitHub holds the notes."
         );
         let mut earlier = row(1, 0, "We use jira");
+        for (raw, name) in [
+            ("git hub", "GitHub"),
+            ("jirra", "Jira"),
+            ("GitHub", "GitHub"),
+        ] {
+            let mut first = row(1, 0, &format!("We use {raw}"));
+            if raw != name {
+                first.apply_repair(format!("We use {name}"));
+            }
+            let rest = format!("{} holds the notes.", name.to_lowercase());
+            assert_eq!(
+                first
+                    .joined_wording(&row(2, 1500, &rest), &format!("We use {rest}"))
+                    .unwrap()
+                    .1,
+                format!("{name} holds the notes.")
+            );
+        }
         earlier.apply_repair("We use Jira".into());
         assert_eq!(
             earlier
@@ -2089,6 +2123,25 @@ mod tests {
         edit.heard = "Jon".into();
         edit.likely = "John".into();
         edit.source = "reference_spelling".into();
+        let manual_dir = fixture();
+        fs::write(manual_dir.join("transcript.txt"), before.sheet.render()).unwrap();
+        let mut intervening = archive.clone();
+        intervening
+            .edit(Action::Edit {
+                id: 1,
+                text: "User edit".into(),
+            })
+            .unwrap();
+        intervening
+            .commit(&manual_dir, &before, &before.sheet.render())
+            .unwrap();
+        let manual = intervening.clone();
+        intervening.correct_words(std::slice::from_ref(&row));
+        intervening
+            .commit(&manual_dir, &manual, &manual.sheet.render())
+            .unwrap();
+        intervening.edit(Action::Undo).unwrap();
+        assert_eq!(intervening.sheet.render(), manual.sheet.render());
         archive.correct_words(&[row]);
         archive
             .commit(&dir, &before, &before.sheet.render())
