@@ -15,7 +15,6 @@ pub(super) enum Flag {
     Metrics,
     UseQa,
     AutoRepair,
-    AstraAfterStop,
     Listen,
     Final,
 }
@@ -39,6 +38,7 @@ pub(super) enum UiAction {
     ForgetDevice(usize, String),
     NoiseReduction(live::NoiseReduction),
     Speech(String),
+    AstraAfterStop(String),
     Add(usize),
     Toggle(Flag),
     Teams,
@@ -1009,7 +1009,8 @@ impl Desktop {
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
                     v.session.pending_speakers = status["speakers"] == true;
-                    v.session.pending_astra = status["quality"] == true && v.astra_selected();
+                    v.session.pending_astra =
+                        v.astra_backend().filter(|_| status["quality"] == true);
                     v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
                         && v.get("speech", cx).starts_with("gpt-");
@@ -1787,6 +1788,23 @@ impl Desktop {
             {
                 self.edit_audio(action, w, cx)?
             }
+            A::AstraAfterStop(arg) if idle => {
+                self.ui.menu.clear();
+                let account = self.prefs.account.clone();
+                if account.is_empty() || (arg == "api" && !self.astra_key()) {
+                    return Ok(());
+                }
+                // Keep the original API switch readable by earlier versions.
+                self.prefs
+                    .astra_after_stop
+                    .insert(account.clone(), arg == "api");
+                if arg == "codex" {
+                    self.prefs.astra_codex.insert(account);
+                } else {
+                    self.prefs.astra_codex.remove(&account);
+                }
+                self.persist(cx)?;
+            }
             A::Speech(arg) if idle => {
                 self.ui.menu.clear();
                 self.set("speech", arg, w, cx);
@@ -2473,11 +2491,6 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
-            Flag::AstraAfterStop if idle && !self.prefs.account.is_empty() => self
-                .prefs
-                .astra_after_stop
-                .entry(self.prefs.account.clone())
-                .or_default(),
             Flag::Listen => &mut self.prefs.listen,
             Flag::Final => &mut self.prefs.final_notes,
             _ => return Ok(()),

@@ -906,8 +906,9 @@ impl Desktop {
                 && !self.session.failed.contains(&"memory")
             {
                 mode = Some("memory");
-            } else if std::mem::take(&mut self.session.pending_astra) {
+            } else if let Some(backend) = self.session.pending_astra.take() {
                 let action = crate::quality::Action::Astra {
+                    backend,
                     settings: self.config(cx),
                     checks: std::mem::take(&mut self.session.audio_checks),
                     fallback_repair: std::mem::take(&mut self.session.pending_repair),

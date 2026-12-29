@@ -54,8 +54,12 @@ pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String);
         missing_audio = missing_audio.saturating_sub(missing);
         partial_thinking |= plan.missing > 0 || missing > 0;
     }
-    let partial_audio =
-        audio.transcription.is_none() || cost["partial_audio"] == true || missing_audio > 0;
+    let plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
+    let audio_total = audio.total + plan.usd;
+    let partial_audio = audio.transcription.is_none()
+        || cost["partial_audio"] == true
+        || missing_audio > 0
+        || plan.missing > 0;
     let partial = partial_audio || partial_thinking;
     let money = |usd: f64, incomplete: bool, hourly: bool| {
         if (incomplete && usd == 0.) || (hourly && ms == 0) {
@@ -69,7 +73,7 @@ pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String);
         }
     };
     [
-        (t("Audio"), money(audio.total, partial_audio, false)),
+        (t("Audio"), money(audio_total, partial_audio, false)),
         (t("Thinking"), money(thinking, partial_thinking, false)),
         (
             t("Cache hit"),
@@ -77,7 +81,7 @@ pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String);
         ),
         (
             t("Cumulative rate"),
-            money(audio.total + thinking, partial, true),
+            money(audio_total + thinking, partial, true),
         ),
     ]
 }
@@ -191,6 +195,8 @@ fn audio_lines(data: &Value) -> Vec<String> {
 }
 
 fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
+    let mut plan = crate::costs::PlanEstimate::default();
+    let mut plan_calls = 0;
     let (mut audio, mut usage, mut missing, mut ms, mut count) = (0., 0., 0, 0, 0);
     let (mut repair_ms, mut repair_usd) = (0u64, 0.);
     let mut tasks = vec![];
@@ -204,6 +210,10 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
         ms += m["duration"].as_u64().unwrap_or_default();
         let charges = crate::costs::AudioCharges::from_costs(c);
         audio += charges.total;
+        let estimate = crate::costs::PlanEstimate::from_task(&c["astra_plan"]);
+        plan_calls += c["astra_plan"]["plan_calls"].as_u64().unwrap_or_default();
+        plan.usd += estimate.usd;
+        plan.missing += estimate.missing;
         repair_ms += c["repair_ms"].as_u64().unwrap_or_default();
         repair_usd += charges.repair;
         usage += c["llm_usd"].as_f64().unwrap_or_default();
@@ -212,7 +222,8 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
         tasks.extend(c["tasks"].as_array().into_iter().flatten());
     }
     (
-        json!({"audio_usd":audio,"repair_ms":repair_ms,"repair_usd":repair_usd,"llm_usd":usage,"missing":missing,"partial_audio":partial,"tasks":tasks}),
+        json!({"audio_usd":audio,"repair_ms":repair_ms,"repair_usd":repair_usd,"llm_usd":usage,"missing":missing,"partial_audio":partial,"tasks":tasks,
+            "astra_plan":{"plan_calls":plan_calls,"plan_equivalent":plan}}),
         ms,
         count,
     )
@@ -337,7 +348,10 @@ impl Desktop {
             for line in audio_lines(data) {
                 d = d.child(self.small(line));
             }
-            if let Some(astra) = data.get("astra").filter(|v| v.is_object()) {
+            for astra in [&data["astra"], &data["astra_plan"]]
+                .into_iter()
+                .filter(|v| v.is_object())
+            {
                 d = d
                     .child(self.small(format!(
                         "{} × {} · {}",
@@ -434,6 +448,38 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn astra_codex_counts_as_audio_and_keeps_api_charges_separate() {
+        use super::super::meeting::values;
+        use crate::{costs::Report, pricing::Charge};
+        let charge = Charge {
+            input: 100,
+            cached: 30,
+            output: 20,
+            reasoning: 1,
+            usd: Some(0.012),
+        };
+        let mut report = Report::new("whisper");
+        report.astra(charge.clone(), true);
+        assert_eq!(report.audio_usd, Some(0.));
+        report.resume("whisper");
+        report.astra(charge, false);
+        let md = report.markdown(crate::i18n::Language::English);
+        assert!(
+            md.contains("Codex × 1") && md.contains("0.024000 USD"),
+            "{md}"
+        );
+        let meeting = serde_json::json!({"duration":1_800_000,"costs":report});
+        let metrics = super::meeting_metrics(&meeting["costs"], 1_800_000);
+        assert_eq!(metrics[0].1, "0.0240 USD");
+        assert_eq!(metrics[1].1, "0.0000 USD");
+        assert_eq!(metrics[3].1, "0.048 USD/h");
+        let (period, ms, _) = super::aggregate(&[&meeting, &meeting]);
+        let rows = values(&period, ms);
+        assert!(rows.contains(&("API charges ≈", "0.0240 USD".into())));
+        assert!(rows.contains(&("Estimated total", "0.0480 USD".into())));
+    }
+
     #[test]
     fn plan_equivalent_uses_request_prices_and_separates_live_from_final() {
         use super::super::meeting::values;

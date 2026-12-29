@@ -428,6 +428,7 @@ impl Archive {
         &mut self,
         dir: &Path,
         account: &str,
+        backend: AstraBackend,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
@@ -442,7 +443,14 @@ impl Archive {
             )
             .into());
         }
-        let api = astra_api::Api::new(account)?;
+        enum Client {
+            Api(astra_api::Api),
+            Codex(Box<astra_codex::Server>),
+        }
+        let mut client = match backend {
+            AstraBackend::Api => Client::Api(astra_api::Api::new(account)?),
+            AstraBackend::Codex => Client::Codex(Box::new(astra_codex::Server::start().await?)),
+        };
         let mut next = crate::voices::Timeline::resume(&self.sheet.render())
             .last_number()
             .max(
@@ -470,16 +478,24 @@ impl Archive {
                 intervals,
                 examples,
             } = encode(dir, &audio, batch, &voices)?;
-            let response = api
-                .transcribe(
-                    wav,
-                    &intervals,
-                    &examples,
-                    &self.languages,
-                    &mut bill,
-                    cleanup_warning,
-                )
-                .await?;
+            let response = match &mut client {
+                Client::Api(api) => {
+                    api.transcribe(
+                        wav,
+                        &intervals,
+                        &examples,
+                        &self.languages,
+                        &mut bill,
+                        cleanup_warning,
+                    )
+                    .await?
+                }
+                Client::Codex(server) => {
+                    let (prompt, schema) =
+                        astra_api::instructions(&intervals, &examples, &self.languages);
+                    server.transcribe(wav, prompt, schema, &mut bill).await?
+                }
+            };
             let mut readings = decode(&response, &intervals)?;
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
@@ -801,6 +817,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "Uses a paid OpenAI file upload and Responses call on a disposable copy"]
     async fn astra_stop_replay() {
+        stop_replay(AstraBackend::Api, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses the Codex ChatGPT login on a disposable copy"]
+    async fn astra_codex_stop_replay() {
+        stop_replay(AstraBackend::Codex, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "Run on a disposable copy with Codex removed from the test process PATH"]
+    async fn astra_codex_unavailable_replay() {
+        stop_replay(AstraBackend::Codex, true).await
+    }
+
+    async fn stop_replay(backend: AstraBackend, unavailable: bool) {
         let source = PathBuf::from(std::env::var_os("MINUTA_COMMENTARY").unwrap());
         let root = tempfile::tempdir().unwrap();
         let meeting = store::read(&source).unwrap();
@@ -841,6 +873,7 @@ mod tests {
         let settings:Settings=serde_json::from_value(serde_json::json!({"model":archive.model,"account":"personal","languages":["pl","en"],"delay":"low","keywords":[],"context":""})).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let action = Action::Astra {
+            backend,
             settings,
             checks: Default::default(),
             fallback_repair: false,
@@ -851,7 +884,7 @@ mod tests {
             original.clone(),
             action,
             None,
-            true,
+            !unavailable,
             ReplyStream::new(tx),
         )
         .await
@@ -863,8 +896,28 @@ mod tests {
             bill["astra"],
             rx.try_iter().collect::<Vec<_>>()
         );
+        if unavailable {
+            assert!(result["warning"].as_str().unwrap().contains("Codex"));
+            assert_eq!(doc.transcript, original);
+            assert_eq!(doc.turns, rows);
+            assert!(bill["astra"].is_null());
+            assert!(bill["astra_plan"].is_null());
+            return;
+        }
         assert!(result["warning"].is_null(), "{}", result["warning"]);
-        assert!(bill["astra"]["usd"].as_f64().unwrap() > 0.);
+        if backend == AstraBackend::Codex {
+            println!("Codex plan usage {}", bill["astra_plan"]);
+            assert!(bill["astra"].is_null());
+            assert_eq!(bill["astra_plan"]["usd"], 0.);
+            assert!(
+                bill["astra_plan"]["plan_equivalent"]["usd"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.
+            );
+        } else {
+            assert!(bill["astra"]["usd"].as_f64().unwrap() > 0.);
+        }
         assert_eq!(bill["llm_usd"], 0.);
         assert!(doc.transcript != original);
         assert!(rows.iter().all(|r| {

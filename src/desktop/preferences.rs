@@ -13,6 +13,7 @@ impl Desktop {
         let key = format!("{:?}", choice(String::new()));
         let enabled = match choice(String::new()) {
             A::Delay(_) => self.delay_enabled(cx),
+            A::AstraAfterStop(_) => self.idle() && !self.prefs.account.is_empty(),
             A::Profile(_) | A::Speech(_) | A::KeyAccount(_) => self.idle(),
             _ => true,
         };
@@ -288,8 +289,15 @@ impl Desktop {
 
         d
     }
-    pub(super) fn astra_selected(&self) -> bool {
-        self.prefs.astra_after_stop.get(&self.prefs.account) == Some(&true)
+    pub(super) fn astra_backend(&self) -> Option<crate::quality::AstraBackend> {
+        use crate::quality::AstraBackend;
+        if self.prefs.astra_codex.contains(&self.prefs.account) {
+            Some(AstraBackend::Codex)
+        } else if self.prefs.astra_after_stop.get(&self.prefs.account) == Some(&true) {
+            Some(AstraBackend::Api)
+        } else {
+            None
+        }
     }
 
     pub(super) fn astra_key(&self) -> bool {
@@ -449,15 +457,28 @@ impl Desktop {
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));
         }
-        d=d.child(self.toggle(Flag::AstraAfterStop,tr("Transcribe with Astra after Stop","Transkrypcja z Astrą po zatrzymaniu"),self.astra_selected(),cx))
-            .child(self.small(tr("Sends recorded speech to OpenAI using this profile’s paid API key. Live captions stay unchanged.",
-                "Wysyła nagraną mowę do OpenAI przez płatne API tego profilu. Transkrypcja na żywo działa bez zmian.")));
-        if !self.astra_key() {
-            d = d.child(self.small(tr(
-                "Select a profile with an OpenAI API key to use Astra.",
-                "Aby użyć Astry, wybierz profil z kluczem API OpenAI.",
-            )));
+        use crate::quality::AstraBackend;
+        let current = match self.astra_backend() {
+            Some(AstraBackend::Codex) => "codex",
+            Some(AstraBackend::Api) => "api",
+            None => "off",
+        };
+        let mut sources = vec![
+            ("off", tr("Off", "Wyłączona").into()),
+            ("codex", "ChatGPT · Codex".into()),
+        ];
+        if self.astra_key() || current == "api" {
+            sources.push(("api", tr("OpenAI API key", "Klucz API OpenAI").into()));
         }
+        d=d.child(tr("Astra transcription after Stop","Transkrypcja Astrą po zatrzymaniu"))
+            .child(self.menu(A::AstraAfterStop,current,sources,cx))
+            .child(self.small(match current {
+                "codex"=>tr("Sends speech to OpenAI using the ChatGPT account signed in to Codex on this PC. If unavailable, standard processing continues.",
+                   "Wysyła mowę do OpenAI przez konto ChatGPT zalogowane w Codex na tym komputerze. Gdy Codex jest niedostępny, Minuta kontynuuje standardowe przetwarzanie."),
+                "api" if !self.astra_key()=>tr("Add an OpenAI API key to this profile.","Dodaj klucz API OpenAI do tego profilu."),
+                "api"=>tr("Sends recorded speech to OpenAI using this profile’s paid API key.","Wysyła nagraną mowę do OpenAI przez płatne API tego profilu."),
+                _=>tr("Optional second pass. Live captions stay unchanged.","Opcjonalna druga transkrypcja. Napisy na żywo działają bez zmian."),
+            }));
         if speech.starts_with("gpt-") {
             d = d.child(self.toggle(
                 Flag::AutoRepair,

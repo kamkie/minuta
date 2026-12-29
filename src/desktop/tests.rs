@@ -2844,6 +2844,7 @@ fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn astra_after_stop_is_profile_specific_and_preserves_live_settings(cx: &mut TestAppContext) {
+    use crate::quality::AstraBackend;
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
@@ -2851,29 +2852,34 @@ fn astra_after_stop_is_profile_specific_and_preserves_live_settings(cx: &mut Tes
             v.prefs.account = "personal".into();
             v.accounts["personal"] = serde_json::json!(["Windows", "", ""]);
             v.prefs.analysis = false;
-            assert!(!v.astra_selected());
+            assert_eq!(v.astra_backend(), None);
             let before = v.config(cx);
-            v.click(A::Toggle(super::Flag::AstraAfterStop), w, cx);
-            assert!(v.astra_selected());
+            v.click(A::AstraAfterStop("api".into()), w, cx);
+            assert_eq!(v.astra_backend(), Some(AstraBackend::Api));
+            v.click(A::AstraAfterStop("off".into()), w, cx);
+            v.accounts["personal"] = serde_json::json!(["", "", ""]);
+            v.click(A::AstraAfterStop("codex".into()), w, cx);
+            assert_eq!(v.astra_backend(), Some(AstraBackend::Codex));
+            assert!(!v.prefs.astra_after_stop["personal"]);
             assert_eq!(v.config(cx).model, before.model);
             v.prefs.account = "work".into();
-            assert!(!v.astra_selected());
+            assert_eq!(v.astra_backend(), None);
             v.prefs.account = "personal".into();
             v.recording = true;
             v.begin_session();
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("AstraAfterStop").disabled(), Some(true));
+        assert_eq!(w.find("choose-AstraAfterStop(\"\")").disabled(), Some(true));
         entity.update(cx, |v, cx| {
-            v.click(A::Toggle(super::Flag::AstraAfterStop), w, cx);
-            assert!(v.astra_selected());
-            assert!(!v.session.pending_astra);
+            v.click(A::AstraAfterStop("off".into()), w, cx);
+            assert_eq!(v.astra_backend(), Some(AstraBackend::Codex));
+            assert!(v.session.pending_astra.is_none());
             v.recording = false;
-            v.session.pending_astra = true;
+            v.session.pending_astra = v.astra_backend();
             v.session.finishing = true;
             v.automate(std::time::Duration::ZERO, w, cx);
-            assert!(!v.session.pending_astra);
+            assert!(v.session.pending_astra.is_none());
             assert_eq!(
                 v.busy,
                 Some(super::tr(

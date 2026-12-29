@@ -1113,6 +1113,7 @@ async fn quality_check(
         let mut run_speakers = speakers;
         let astra = matches!(&action, quality::Action::Astra { .. });
         let action = if let quality::Action::Astra {
+            backend,
             settings,
             checks,
             fallback_repair,
@@ -1123,12 +1124,13 @@ async fn quality_check(
                 .transcribe_astra(
                     &dir,
                     &settings.account,
+                    backend,
                     |n, count| {
                         let _ = on_progress.send((n, count));
                     },
                     |charge| {
                         update_bill(app, &dir, &id, |report| {
-                            report.astra(charge);
+                            report.astra(charge, backend == quality::AstraBackend::Codex);
                             Ok(())
                         })
                     },
