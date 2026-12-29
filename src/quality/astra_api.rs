@@ -53,21 +53,28 @@ fn failure(e: reqwest::Error) -> String {
     }
 }
 
-// A response timeout can happen after the model has run. Retry only explicit
-// transient failures, pre-connection errors and idempotent cleanup timeouts.
+fn retry_delay(status: u16, after: Option<&str>, deleting: bool) -> Option<u64> {
+    match status {
+        500..=599 if deleting => Some(1),
+        429 | 503 => after?.parse().ok().filter(|s: &u64| *s <= 10),
+        _ => None,
+    }
+}
+
+// A gateway timeout may come after a paid run. Only retry a rejected
+// submission on a bounded Retry-After. File deletion is idempotent.
 async fn send(
     build: impl Fn() -> Result<reqwest::RequestBuilder>,
     deleting: bool,
 ) -> Result<Value> {
     let response = build()?.send().await;
     let delay = match &response {
-        Ok(r) if r.status().is_server_error() => Some(1),
-        Ok(r) if r.status() == 429 => r
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-            .filter(|s| *s <= 10),
-        Err(e) if e.is_connect() || deleting && e.is_timeout() => Some(1),
+        Ok(r) => retry_delay(
+            r.status().as_u16(),
+            r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            deleting,
+        ),
+        Err(e) if deleting && (e.is_connect() || e.is_timeout()) => Some(1),
         _ => None,
     };
     let result = if let Some(seconds) = delay {
@@ -200,6 +207,17 @@ mod tests {
         fixture(false).await;
     }
 
+    #[test]
+    fn astra_paid_retry_needs_bounded_backoff() {
+        for code in [429, 503] {
+            assert_eq!(retry_delay(code, Some("2"), false), Some(2));
+            assert_eq!(retry_delay(code, None, false), None);
+            assert_eq!(retry_delay(code, Some("90"), false), None);
+        }
+        assert_eq!(retry_delay(504, Some("2"), false), None);
+        assert_eq!(retry_delay(504, None, true), Some(1));
+    }
+
     #[tokio::test]
     async fn astra_keeps_paid_result_when_cleanup_retry_fails() {
         fixture(true).await;
@@ -267,7 +285,7 @@ mod tests {
                 }
                 let json = response.to_string();
                 let reply = format!(
-                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{json}",
                     json.len()
                 );
                 stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
