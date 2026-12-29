@@ -1143,10 +1143,13 @@ async fn quality_check(
                 Err(reason) => {
                     astra_warning = Some(format!(
                         "{} {reason}",
-                        crate::i18n::tr(
+                        if archive.has_astra_results(){crate::i18n::tr(
+                            "Kept completed Astra results. Using standard processing for the rest.",
+                            "Zachowano gotowe wyniki Astry. Pozostałe wypowiedzi przetwarzam standardowo."
+                        )}else{crate::i18n::tr(
                             "Astra transcription unavailable. Using standard processing.",
                             "Transkrypcja Astry niedostępna. Użyto standardowego przetwarzania."
-                        )
+                        )}
                     ));
                     if fallback_repair {
                         quality::Action::Repair {

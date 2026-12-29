@@ -190,10 +190,14 @@ fn decode(text: &str, intervals: &[[u64; 3]]) -> Result<Vec<Reading>> {
             return Err(invalid());
         }
         let mut last = 0;
+        reading.parts.retain(|p| !p.text.trim().is_empty());
         for part in &mut reading.parts {
-            if part.offset_ms < last || part.offset_ms >= end - start {
+            if part.offset_ms.saturating_add(100) < last
+                || part.offset_ms > (end - start).saturating_add(100)
+            {
                 return Err(invalid());
             }
+            part.offset_ms = part.offset_ms.clamp(last, end - start - 1);
             last = part.offset_ms;
             part.text = clean(&part.text)?;
         }
@@ -259,6 +263,7 @@ fn apply(t: &mut Turn, reading: Reading, names: &BTreeMap<u32, String>, next_id:
     if reading.parts.is_empty() {
         return;
     }
+    t.astra_done = true;
     let fixed = t.source == 0
         || t.manual
         || t.remote.is_some()
@@ -317,6 +322,10 @@ fn apply(t: &mut Turn, reading: Reading, names: &BTreeMap<u32, String>, next_id:
 }
 
 impl Archive {
+    pub fn has_astra_results(&self) -> bool {
+        self.sheet.turns.iter().any(|t| t.astra_done)
+    }
+
     pub async fn transcribe_astra(
         &mut self,
         dir: &Path,
@@ -345,7 +354,9 @@ impl Archive {
                     .max()
                     .unwrap_or_default(),
             );
-        let mut sheet = self.sheet.clone();
+        // The archive is staged until commit. Keep completed windows if a
+        // later call fails, so standard processing can finish the remainder.
+        let sheet = &mut self.sheet;
         let mut next_id = sheet
             .turns
             .iter()
@@ -372,7 +383,6 @@ impl Archive {
         if !heard {
             return Err(invalid());
         }
-        self.sheet = sheet;
         progress(batches.len(), batches.len());
         Ok(())
     }
@@ -496,12 +506,18 @@ mod tests {
         let json = r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"First."},{"speaker":2,"offset_ms":660,"text":"Second."}]}]}"#;
         let intervals = [[1, 0, 1000]];
         for bad in [
-            json.replace("660", "1000"),
+            json.replace("660", "2000"),
             json.replace("\"id\":1", "\"id\":2"),
-            json.replace("First.", " "),
         ] {
             assert!(decode(&bad, &intervals).is_err());
         }
+        let adjusted = decode(
+            &json.replace("660", "1000").replace("First.", " "),
+            &intervals,
+        )
+        .unwrap();
+        assert_eq!(adjusted[0].parts.len(), 1);
+        assert_eq!(adjusted[0].parts[0].offset_ms, 999);
         let mut rows = decode(json, &intervals).unwrap();
         let names = labels(std::slice::from_ref(&t), &[0], &rows, &mut 1);
         apply(&mut t, rows.pop().unwrap(), &names, &mut 4);

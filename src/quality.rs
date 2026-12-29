@@ -201,6 +201,9 @@ pub struct Turn {
     filtered: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     private_audio: bool,
+    // Protect completed windows during this Stop's standard fallback only.
+    #[serde(skip)]
+    astra_done: bool,
     #[serde(default)]
     layer: Option<store::TranscriptTurn>,
     manual: bool,
@@ -242,7 +245,8 @@ impl Turn {
     }
 
     fn can_attribute(&self) -> bool {
-        !self.manual
+        !self.astra_done
+            && !self.manual
             && !self.named_split()
             && self.source == 1
             && !self.line.is_empty()
@@ -322,6 +326,7 @@ impl Turn {
             && !self.estimated
             && !adjacent.estimated
             && !adjacent.private_audio
+            && !adjacent.astra_done
             && !live::muted_line(&adjacent.line)
             && adjacent
                 .layer
@@ -375,6 +380,7 @@ impl Turn {
             || [self, next].iter().any(|t| {
                 t.estimated
                     || t.private_audio
+                    || t.astra_done
                     || t.start >= t.end
                     || live::muted_line(&t.line)
                     || t.layer.as_ref().is_none_or(|r| {
@@ -1362,6 +1368,7 @@ impl Archive {
             .enumerate()
             .filter(|(i, t)| {
                 !t.private_audio
+                    && !t.astra_done
                     && t.layer.as_ref().is_none_or(|r| {
                         r.manual_edit.is_none()
                             && (!latest
@@ -1581,6 +1588,9 @@ impl Archive {
         Ok(())
     }
     pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        for t in &mut self.sheet.turns {
+            t.astra_done = false;
+        }
         let mut next = before
             .sheet
             .turns
