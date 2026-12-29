@@ -2882,6 +2882,11 @@ fn rolling_astra_schedules_cited_repairs_without_paid_verification(cx: &mut Test
             assert_eq!(v.session.repair_rechecks,ids);
             assert!(v.session.hint_due.is_none());
             v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            assert!(!v.streams.contains_key("memory"));
+            v.recording=false;
+            v.session.finishing=true;
+            v.automate(std::time::Duration::ZERO,w,cx);
             assert_eq!(v.session.recheck_batch,ids);
             assert!(v.streams.contains_key("memory"));
             assert!(!v.session.pending_repair);

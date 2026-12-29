@@ -1039,14 +1039,6 @@ impl Desktop {
                 || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
             if suggest || analyze {
                 mode = Some("memory");
-            } else if !settling
-                && !self.session.stopping
-                && self.session.recheck.is_none()
-                && !self.session.repair_rechecks.is_empty()
-                && let Some(id) = self.next_repaired_turn()
-            {
-                self.session.recheck = Some(id);
-                mode = Some("memory");
             }
         }
         if let Some(mode) = mode {
