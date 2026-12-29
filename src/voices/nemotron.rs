@@ -130,7 +130,12 @@ impl VoiceTrack {
             .unwrap_or_default()
     }
 
-    fn match_frames(&self, frames: &[i8], base: u64, length: u64) -> BTreeMap<u8, String> {
+    #[cfg(test)]
+    fn match_frames(&self, frames: &[i8], base: u64, length: u64) -> Names {
+        self.correspondences(frames, base, length).0
+    }
+
+    fn correspondences(&self, frames: &[i8], base: u64, length: u64) -> (Names, [u8; 9]) {
         // A name needs coverage of the entire offline voice, including speech
         // missing from the live timeline. Clip boundary frames to this segment.
         let mut exclusive = [0u64; 9];
@@ -144,12 +149,12 @@ impl VoiceTrack {
         let mut last = 0;
         for &(a, b, id) in &self.spans {
             if a < last || b <= a || id == 0 || id > 8 {
-                return BTreeMap::new();
+                return Default::default();
             }
             last = b;
             // Multiple live clusters may have been named as the same person.
             let Some(label) = self.labels.get(id - 1) else {
-                return BTreeMap::new();
+                return Default::default();
             };
             let group = 1 + self.labels[..id].iter().position(|v| v == label).unwrap();
             let a = base + a.min(length);
@@ -164,6 +169,7 @@ impl VoiceTrack {
             }
         }
         let mut map = BTreeMap::new();
+        let mut primary = [0; 9];
         for (i, name) in self.labels.iter().take(8).enumerate() {
             let numbered = crate::speakers::automatic_label(name);
             if !numbered && crate::store::validate_speaker(name).is_err() {
@@ -171,6 +177,11 @@ impl VoiceTrack {
             }
             for (j, &speech) in exclusive.iter().enumerate().skip(1) {
                 let ms = weights[i + 1][j];
+                // Multiple live voices can have the same main offline cluster.
+                // This direction alone is evidence for comparisons, not a name.
+                if numbered && ms >= 550 && ms * 10 >= weights[i + 1][0] * 7 {
+                    primary[i + 1] = j as u8;
+                }
                 // Several distinct offline clusters can belong to the same person.
                 // Only numbered labels require a one-to-one match.
                 if ms >= 550
@@ -181,7 +192,7 @@ impl VoiceTrack {
                 }
             }
         }
-        map
+        (map, primary)
     }
 }
 
@@ -201,6 +212,7 @@ fn reconcile(
     rows: &[(u64, u64, u64, &str)],
     tracks: &BTreeMap<u64, &VoiceTrack>,
     names: &BTreeMap<u64, Names>,
+    primary: &BTreeMap<u64, [u8; 9]>,
 ) -> BTreeMap<usize, Names> {
     let mut overrides = BTreeMap::new();
     let mut groups = BTreeMap::<u64, Vec<(usize, Sample)>>::new();
@@ -230,24 +242,24 @@ fn reconcile(
             continue;
         };
         let mut ids = words.iter().map(|&(_, v)| v).filter(|&v| v != 0);
-        // A distinct offline cluster without a reliable live mapping is
-        // independent evidence. Keep it even if live merged both voices.
         let Some(first) = ids.next() else { continue };
-        let Some(name) = names.get(&offset).and_then(|m| m.get(&first)) else {
-            continue;
-        };
-        if ids.any(|v| v != first) || crate::speakers::number(name).is_none() {
+        let name = names.get(&offset).and_then(|m| m.get(&first));
+        if ids.any(|v| v != first) || name.is_some_and(|s| crate::speakers::number(s).is_none()) {
             continue;
         }
-        clusters[i] = first;
+        // A minority live voice inside an offline merge can still be a
+        // reliable reference. An independent secondary cluster cannot.
+        let consistent = primary[&offset][voice] == first;
+        if consistent || name.is_some() {
+            clusters[i] = first;
+        }
         groups.entry(offset).or_default().push((
             i,
             Sample {
                 start,
                 end,
                 voice,
-                reference: *name == track.labels[voice - 1]
-                    && words.iter().all(|&(_, v)| v == first),
+                reference: consistent && words.iter().all(|&(_, v)| v == first),
                 vector,
             },
         ));
@@ -257,6 +269,9 @@ fn reconcile(
         let (positions, samples): (Vec<_>, Vec<_>) = group.into_iter().unzip();
         let mut winners = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
+            if clusters[positions[i]] == 0 {
+                continue;
+            }
             let a = samples.partition_point(|p| p.start < s.start.saturating_sub(90_000));
             let b = samples.partition_point(|p| p.start <= s.start.saturating_add(90_000));
             let peers = &samples[a..b];
@@ -395,18 +410,16 @@ pub async fn align(
             }
         }
         progress(files.len() * 100 + 1, files.len() * 100 + 1);
-        let names = segments
-            .iter()
-            .filter_map(|(&offset, &(base, length))| {
-                Some((
-                    offset,
-                    tracks
-                        .get(&offset)?
-                        .match_frames(&reply.frames, base, length),
-                ))
-            })
-            .collect();
-        let overrides = reconcile(&mut reply, rows, &tracks, &names);
+        let mut names = BTreeMap::new();
+        let mut primary = BTreeMap::new();
+        for (&offset, &(base, length)) in &segments {
+            if let Some(track) = tracks.get(&offset) {
+                let (labels, clusters) = track.correspondences(&reply.frames, base, length);
+                names.insert(offset, labels);
+                primary.insert(offset, clusters);
+            }
+        }
+        let overrides = reconcile(&mut reply, rows, &tracks, &names, &primary);
         Ok(Alignment {
             overrides,
             turns: reply.turns,
@@ -447,10 +460,56 @@ mod tests {
             live: Default::default(),
         };
         let names = BTreeMap::from([(0, Names::from([(1, "Speaker 1 (?)".into())]))]);
-        let overrides = reconcile(&mut reply, &rows, &BTreeMap::from([(0, &track)]), &names);
-        for i in 5..8 {
+        let primary = BTreeMap::from([(0, [0, 1, 0, 0, 0, 0, 0, 0, 0])]);
+        let overrides = reconcile(
+            &mut reply,
+            &rows,
+            &BTreeMap::from([(0, &track)]),
+            &names,
+            &primary,
+        );
+        for (i, words) in reply.turns.iter().enumerate().skip(5) {
             assert!(!overrides.contains_key(&i));
-            assert_eq!(reply.turns[i][0].1, 2);
+            assert_eq!(words[0].1, 2);
+        }
+    }
+    #[test]
+    fn reconcile_recovers_live_voices_in_one_offline_cluster() {
+        for split in [6, 9] {
+            let track = VoiceTrack {
+                spans: vec![(0, split * 2000, 1), (split * 2000, 24000, 2)],
+                labels: vec!["Speaker 1 (?)".into(), "Speaker 2 (?)".into()],
+            };
+            let rows: Vec<_> = (0..12)
+                .map(|i| (0, 2000 * i, 2000 * i + 1500, "test"))
+                .collect();
+            let mut reply = Reply {
+                turns: (0..12).map(|i| vec![(2000 * i, 1)]).collect(),
+                vectors: (0..12)
+                    .map(|i| {
+                        let mut v = vec![0.; 256];
+                        v[usize::from(i >= split)] = 1.;
+                        Some(v)
+                    })
+                    .collect(),
+                fallback: Default::default(),
+                frames: vec![1; 300],
+                live: Default::default(),
+            };
+            let (names, primary) = track.correspondences(&reply.frames, 0, 24000);
+            let overrides = reconcile(
+                &mut reply,
+                &rows,
+                &BTreeMap::from([(0, &track)]),
+                &BTreeMap::from([(0, names)]),
+                &BTreeMap::from([(0, primary)]),
+            );
+            for (i, words) in reply.turns.iter().enumerate() {
+                assert_eq!(
+                    overrides[&i][&words[0].1],
+                    track.labels[usize::from(i as u64 >= split)]
+                );
+            }
         }
     }
     #[test]
