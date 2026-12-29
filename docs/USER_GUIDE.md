@@ -42,11 +42,11 @@ For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_K
 
 Select a profile with an OpenAI API key under **Models and account**, then enable **Transcribe with Astra after Stop**. The switch is off by default and saved separately for each profile. Keep the live transcriber you prefer. This option also works with Whisper, Gemini or meeting analysis turned off. It uses paid OpenAI API access, including when you use a ChatGPT plan for notes.
 
-After Stop, Minuta sends recorded speech from the latest segment to GPT-6.3 Astra. It uploads microphone and computer audio separately as binary WAV files with up to 10 minutes or 128 turns each. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded. Minuta requests deletion after every response and sets an hour-long expiry on each upload.
+After Stop, Minuta sends recorded speech from the latest segment to GPT-6.3 Astra. It uploads microphone and computer audio separately as binary WAV files in batches of up to 10 minutes or 128 turns. Later computer audio batches can start with up to eight short voice samples from that segment to help match speakers. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded. Minuta requests deletion after every response and sets an hour-long expiry on each upload.
 
 The new wording and speaker changes appear before the final note. The microphone stays **Me**. Confirmed names take priority. Minuta keeps the live timing and original recognition for comparison. Brief or overlapping voices and matches across separate uploads can be uncertain. Use **Undo** in transcript review to restore the previous version.
 
-A successful pass replaces the usual post-Stop audio repair and local speaker pass. If a request fails, Minuta displays a warning and uses your standard processing settings. Earlier live checks and any completed requests still count toward **Audio**. The cost details show how much of transcription came from Astra.
+A successful pass replaces the usual post-Stop audio repair and local speaker pass. If a later batch fails, Minuta displays a warning, keeps completed results and uses your standard settings for the remainder. Earlier live checks and any completed requests still count toward **Audio**. The cost details show how much of transcription came from Astra.
 
 ### Local transcription
 

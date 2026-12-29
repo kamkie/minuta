@@ -14,7 +14,7 @@ pub(super) struct Api {
     base: String,
 }
 
-fn request(file: &str, windows: &[[u64; 3]], languages: &[String]) -> Value {
+fn request(file: &str, windows: &[[u64; 3]], examples: &[[u64; 3]], languages: &[String]) -> Value {
     let task = "Produce a complete verbatim transcript in the languages actually spoken, including short replies, interruptions and code-switching. Listen across pauses to resolve words, names and sentence boundaries. Each input interval is [id, start_ms, end_ms] on this clip. Return one entry per interval in order with the matching id. Assign each spoken word once, to the interval in which it starts. Return empty parts for silence. Within an interval start a new part whenever the voice changes, including overlapping voices. Give each distinct voice one consistent positive integer speaker number throughout the clip, or 0 for an uncertain voice. Set offset_ms to the elapsed milliseconds from the start of that interval, starting the first part at 0. Put just the spoken words, with conventional punctuation, in text.";
     let part = json!({"type":"object","additionalProperties":false,
         "properties":{"speaker":{"type":"integer"},"offset_ms":{"type":"integer"},"text":{"type":"string"}},
@@ -22,7 +22,13 @@ fn request(file: &str, windows: &[[u64; 3]], languages: &[String]) -> Value {
     let turn = json!({"type":"object","additionalProperties":false,
         "properties":{"id":{"type":"integer"},"parts":{"type":"array","items":part}},
         "required":["id","parts"]});
-    let context = json!({"likely_languages":languages,"intervals":windows});
+    let mut context = json!({"likely_languages":languages,"intervals":windows});
+    if !examples.is_empty() {
+        context["voice_examples"] = json!(examples);
+        context["matching"] = json!(
+            "The prefix contains reference voices [speaker number, start_ms, end_ms]. Use these numbers for matching voices, 0 if uncertain. Transcribe the numbered intervals following the examples."
+        );
+    }
     json!({"model":MODEL,"store":false,"reasoning":{"effort":"medium"},"max_output_tokens":32000,
         "input":[{"role":"user","content":[{"type":"input_audio","file_id":file},
             {"type":"input_text","text":format!("{task}\n{context}")}]}],
@@ -152,6 +158,7 @@ impl Api {
         &self,
         wav: Vec<u8>,
         windows: &[[u64; 3]],
+        examples: &[[u64; 3]],
         languages: &[String],
         bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
@@ -164,7 +171,7 @@ impl Api {
                         .client
                         .post(format!("{}/responses", self.base))
                         .bearer_auth(self.key.trim())
-                        .json(&request(&id, windows, languages)))
+                        .json(&request(&id, windows, examples, languages)))
                 },
                 false,
             )
@@ -272,6 +279,7 @@ mod tests {
             .transcribe(
                 b"RIFF\x00\xff".to_vec(),
                 &[[1, 0, 1000]],
+                &[],
                 &[],
                 &mut |c| {
                     charges.push(c);

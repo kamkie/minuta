@@ -139,9 +139,44 @@ fn windows(turns: &[Turn], file: &str) -> Result<Vec<Vec<usize>>> {
     Ok(result)
 }
 
-// Build the window from approved ranges only. The opposite channel, excluded
+#[derive(Default)]
+struct Voices {
+    started: bool,
+    // Tags in the request refer to eligible turns in this segment only.
+    examples: BTreeMap<u32, (String, usize)>,
+}
+
+impl Voices {
+    fn remember(&mut self, turns: &[Turn], batch: &[usize]) {
+        for &i in batch {
+            let t = &turns[i];
+            if t.source != 1 || !t.astra_done || t.manual || t.remote.is_some() {
+                continue;
+            }
+            self.started = true;
+            if self.examples.len() < 8
+                && t.end - t.start >= 1500
+                && crate::speakers::number(t.speaker()).is_some()
+                && !self.examples.values().any(|(name, _)| name == t.speaker())
+            {
+                self.examples.insert(
+                    10001 + self.examples.len() as u32,
+                    (t.speaker().to_owned(), i),
+                );
+            }
+        }
+    }
+}
+
+struct AudioWindow {
+    wav: Vec<u8>,
+    intervals: Vec<[u64; 3]>,
+    examples: Vec<[u64; 3]>,
+}
+
+// Build the window from eligible ranges only. The opposite channel, excluded
 // turns and gaps between ranges are never mixed into the request.
-fn encode(dir: &Path, turns: &[Turn], batch: &[usize]) -> Result<(Vec<u8>, Vec<[u64; 3]>)> {
+fn encode(dir: &Path, turns: &[Turn], batch: &[usize], voices: &Voices) -> Result<AudioWindow> {
     let mut wav = std::io::Cursor::new(Vec::new());
     let spec = hound::WavSpec {
         channels: 1,
@@ -150,6 +185,26 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize]) -> Result<(Vec<u8>, Vec<[
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::new(&mut wav, spec).map_err(|e| e.to_string())?;
+    let mut examples = Vec::new();
+    let mut lead = 0;
+    for (&tag, (_, i)) in &voices.examples {
+        let mut t = turns[*i].clone();
+        if t.source != 1 || turns[batch[0]].source != 1 || !eligible(&t) {
+            return Err(invalid());
+        }
+        t.end = t.end.min(t.start.saturating_add(3000));
+        let pcm = t.clip(dir)?;
+        let end = lead + pcm.len() as u64 / 24;
+        examples.push([tag.into(), lead, end]);
+        for s in pcm
+            .into_iter()
+            .take(((end - lead) * 24) as usize)
+            .chain(std::iter::repeat_n(0, 6000))
+        {
+            writer.write_sample(s).map_err(|e| e.to_string())?;
+        }
+        lead = end + 250;
+    }
     let origin = turns[batch[0]].start;
     let mut intervals = Vec::new();
     let mut cursor = origin;
@@ -158,7 +213,11 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize]) -> Result<(Vec<u8>, Vec<[
         for _ in 0..(t.start - cursor) * 24 {
             writer.write_sample(0i16).map_err(|e| e.to_string())?;
         }
-        intervals.push([(n + 1) as u64, t.start - origin, t.end - origin]);
+        intervals.push([
+            (n + 1) as u64,
+            lead + t.start - origin,
+            lead + t.end - origin,
+        ]);
         let mut range = t.clone();
         while range.start < t.end {
             range.end = t.end.min(range.start.saturating_add(30_000));
@@ -177,7 +236,11 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize]) -> Result<(Vec<u8>, Vec<[
         cursor = t.end;
     }
     writer.finalize().map_err(|e| e.to_string())?;
-    Ok((wav.into_inner(), intervals))
+    Ok(AudioWindow {
+        wav: wav.into_inner(),
+        intervals,
+        examples,
+    })
 }
 
 fn decode(text: &str, intervals: &[[u64; 3]]) -> Result<Vec<Reading>> {
@@ -212,6 +275,7 @@ fn labels(
     batch: &[usize],
     readings: &[Reading],
     next: &mut u64,
+    voices: &Voices,
 ) -> BTreeMap<u32, String> {
     let mut weights = BTreeMap::<u32, (u64, BTreeMap<u64, u64>)>::new();
     for (&i, row) in batch.iter().zip(readings) {
@@ -234,7 +298,15 @@ fn labels(
     }
     let mut winners = BTreeMap::new();
     for (&voice, (total, scores)) in &weights {
+        if voices.examples.contains_key(&voice) {
+            continue;
+        }
         for (&id, &score) in scores {
+            if voices.examples.iter().any(|(tag, (name, _))| {
+                weights.contains_key(tag) && crate::speakers::number(name) == Some(id)
+            }) {
+                continue;
+            }
             if score >= 550 && score * 10 >= total * 7 {
                 let entry = winners.entry(id).or_insert((0, 0));
                 if score > entry.0 {
@@ -249,12 +321,18 @@ fn labels(
         .collect();
     weights
         .keys()
-        .map(|&voice| {
+        .filter_map(|&voice| {
+            if let Some((name, _)) = voices.examples.get(&voice) {
+                return Some((voice, name.clone()));
+            }
+            if voices.started && !reused.contains_key(&voice) {
+                return None;
+            }
             let number = reused.get(&voice).copied().unwrap_or_else(|| {
                 *next += 1;
                 *next
             });
-            (voice, format!("{} {number} (?)", tr("Speaker", "Mówca")))
+            Some((voice, format!("{} {number} (?)", tr("Speaker", "Mówca"))))
         })
         .collect()
 }
@@ -364,21 +442,34 @@ impl Archive {
             .max()
             .unwrap_or_default();
         let mut heard = false;
+        let mut voices = Voices::default();
         for (n, batch) in batches.iter().enumerate() {
             progress(n, batches.len());
-            let (wav, intervals) = encode(dir, &audio, batch)?;
+            let AudioWindow {
+                wav,
+                intervals,
+                examples,
+            } = encode(dir, &audio, batch, &voices)?;
             let response = api
-                .transcribe(wav, &intervals, &self.languages, &mut bill, cleanup_warning)
+                .transcribe(
+                    wav,
+                    &intervals,
+                    &examples,
+                    &self.languages,
+                    &mut bill,
+                    cleanup_warning,
+                )
                 .await?;
             let mut readings = decode(&response, &intervals)?;
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
             }
-            let names = labels(&sheet.turns, batch, &readings, &mut next);
+            let names = labels(&sheet.turns, batch, &readings, &mut next, &voices);
             for (&i, row) in batch.iter().zip(readings) {
                 heard |= !row.parts.is_empty();
                 apply(&mut sheet.turns[i], row, &names, &mut next_id);
             }
+            voices.remember(&sheet.turns, batch);
         }
         if !heard {
             return Err(invalid());
@@ -487,7 +578,11 @@ mod tests {
         }
         rows[1].line = rows[1].format_line(live::MUTED, "text");
         let batches = windows(&rows, "audio.wav").unwrap();
-        let (bytes, intervals) = encode(dir.path(), &rows, &batches[0]).unwrap();
+        let AudioWindow {
+            wav: bytes,
+            intervals,
+            ..
+        } = encode(dir.path(), &rows, &batches[0], &Voices::default()).unwrap();
         assert_eq!(intervals, [[1, 0, 1000], [2, 2000, 3000]]);
         let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(reader.spec().channels, 1);
@@ -498,6 +593,34 @@ mod tests {
                 if (24000..48000).contains(&i) { 0 } else { 800 }
             );
         }
+    }
+
+    #[test]
+    fn astra_links_speakers_by_reference_and_abstains_without_support() {
+        let mut rows = vec![turn(0, "sample"), turn(2000, "reply")];
+        rows[0].astra_done = true;
+        rows[0].end = 2000;
+        rows[1].line = rows[1].format_line("Rozmówcy", "reply");
+        let mut voices = Voices::default();
+        voices.remember(&rows, &[0]);
+        let readings = [Reading {
+            id: 1,
+            parts: vec![
+                Part {
+                    speaker: 10001,
+                    offset_ms: 0,
+                    text: "same".into(),
+                },
+                Part {
+                    speaker: 2,
+                    offset_ms: 500,
+                    text: "unknown".into(),
+                },
+            ],
+        }];
+        let names = labels(&rows, &[1], &readings, &mut 1, &voices);
+        assert_eq!(names[&10001], rows[0].speaker());
+        assert!(!names.contains_key(&2));
     }
 
     #[test]
@@ -519,7 +642,13 @@ mod tests {
         assert_eq!(adjusted[0].parts.len(), 1);
         assert_eq!(adjusted[0].parts[0].offset_ms, 999);
         let mut rows = decode(json, &intervals).unwrap();
-        let names = labels(std::slice::from_ref(&t), &[0], &rows, &mut 1);
+        let names = labels(
+            std::slice::from_ref(&t),
+            &[0],
+            &rows,
+            &mut 1,
+            &Voices::default(),
+        );
         apply(&mut t, rows.pop().unwrap(), &names, &mut 4);
         let row = t.layer.as_ref().unwrap();
         assert_eq!(row.turn_id, 4);
