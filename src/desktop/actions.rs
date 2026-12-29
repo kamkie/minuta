@@ -990,7 +990,7 @@ impl Desktop {
                     .unwrap_or_default();
                 Ok((id, devices, active))
             },
-            |v, r, w, cx| {
+            move |v, r, w, cx| {
                 v.busy = None;
                 if let Ok((id, devices, active)) = r {
                     let resume = v.id.is_some();
@@ -1955,11 +1955,7 @@ impl Desktop {
                 self.persist(cx)?;
                 self.session.mode = None;
             }
-            A::AstraNotes(arg)
-                if idle
-                    && self.astra_notes(cx)
-                    && ["live", "audio", "after"].contains(&arg.as_str()) =>
-            {
+            A::AstraNotes(arg) if idle && self.astra_notes(cx) => {
                 self.ui.menu.clear();
                 self.prefs
                     .profiles
