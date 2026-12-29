@@ -198,13 +198,8 @@ fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
             .is_none_or(|t| t["index"].as_u64().unwrap_or_default() > 0)
 }
 
-async fn recover(
-    mut attempt: impl AsyncFnMut() -> Result<String, notes::Failure>,
-) -> Result<String, notes::Failure> {
-    match attempt().await {
-        Err(notes::Failure::Transient(_)) => attempt().await,
-        result => result,
-    }
+fn retry_final(error: &notes::Failure, retried: bool) -> bool {
+    !retried && matches!(error, notes::Failure::Transient(_))
 }
 
 impl Listener {
@@ -231,26 +226,33 @@ impl Listener {
         let prompt = format!(
             "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions.\n{material}"
         );
-        let result = recover(async || {
-            state.connect().await?;
-            let (server, thread) = state.thread.as_mut().unwrap();
-            let reply = server
-                .update(
-                    thread,
-                    prompt.clone(),
-                    vec![],
-                    schema.clone(),
-                    &mut |charge| {
-                        crate::update_bill(app, dir, id, |report| {
-                            report.record("final", MODEL, charge, true);
-                            Ok(())
-                        })
-                    },
-                )
-                .await;
-            reply.map_err(|error| state.disconnected(error))
-        })
-        .await?;
+        let mut retried = false;
+        let result = loop {
+            let response = async {
+                state.connect().await?;
+                let (server, thread) = state.thread.as_mut().unwrap();
+                let reply = server
+                    .update(
+                        thread,
+                        prompt.clone(),
+                        vec![],
+                        schema.clone(),
+                        &mut |charge| {
+                            crate::update_bill(app, dir, id, |report| {
+                                report.record("final", MODEL, charge, true);
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await;
+                reply.map_err(|error| state.disconnected(error))
+            }
+            .await;
+            match response {
+                Err(e) if retry_final(&e, retried) => retried = true,
+                other => break other?,
+            }
+        };
         let data: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
         let note = data["note"]
             .as_str()
@@ -362,30 +364,16 @@ mod tests {
     }
     #[tokio::test]
     async fn reconciliation_retries_only_transient_faults() {
-        let mut count = 0;
-        let reply = recover(async || {
-            count += 1;
-            if count == 1 {
-                Err(transport(Fault::Transient("offline".into())))
-            } else {
-                Ok("ready".to_owned())
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!((reply.as_str(), count), ("ready", 2));
+        let transient = transport(Fault::Transient("offline".into()));
+        assert!(retry_final(&transient, false));
+        assert!(!retry_final(&transient, true));
         let listener = Listener::default();
-        let err = recover(async || {
-            count += 1;
-            Err(listener
-                .0
-                .lock()
-                .await
-                .disconnected(Fault::Permanent("login".into())))
-        })
-        .await;
-        assert!(err.is_err());
-        assert_eq!(count, 3);
+        let err = listener
+            .0
+            .lock()
+            .await
+            .disconnected(Fault::Permanent("login".into()));
+        assert!(!retry_final(&err, false));
         assert!(listener.0.lock().await.terminal.is_some());
         listener.retry_after_user_action();
         assert!(listener.0.lock().await.terminal.is_none());
