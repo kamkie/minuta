@@ -24,6 +24,20 @@ impl Captions {
         crate::voices::VoiceTrack::capture(&self.voices, &self.identities.known)
     }
 
+    pub(crate) fn can_revise_voice(&self, start: u64) -> bool {
+        if self.corrections.contains_key(&start) || self.manual_turn_voice(start).is_some() {
+            return false;
+        }
+        self.turns.get(&(start, 1)).is_none_or(|row| {
+            row.manual_edit.is_none()
+                && row.dialogue.iter().enumerate().all(|(i, part)| {
+                    speakers::automatic_label(&part.speaker)
+                        && self.known_voice(&part.speaker).is_none()
+                        && !self.identities.parts.contains_key(&(row.turn_id, i))
+                })
+        })
+    }
+
     pub(crate) fn apply_split(
         &mut self,
         dir: &std::path::Path,

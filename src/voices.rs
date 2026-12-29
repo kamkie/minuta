@@ -46,6 +46,7 @@ pub struct Timeline {
     through: u64,
     active_since: u64,
     spans: Vec<Span>,
+    previous: Option<Rescore>,
 }
 
 impl Timeline {
@@ -288,59 +289,78 @@ pub async fn full_track(
     Ok(mapped)
 }
 
+// The same model invocation scores recent audio again. Compare consecutive
+// windows over speech, not the pre-roll and trailing silence of an ASR turn.
+#[derive(serde::Deserialize)]
+struct Rescore(u64, Vec<i8>);
+
+impl Rescore {
+    fn voice(&self, spans: &[Span]) -> Option<usize> {
+        let start = spans.first()?.0.checked_sub(self.0)?;
+        let end = spans.last()?.1.checked_sub(self.0)?;
+        let frames = self
+            .1
+            .get((start / 80) as usize..end.div_ceil(80) as usize)?;
+        let voice = *frames.iter().find(|&&id| id > 0)?;
+        if voice > 8 || frames.iter().any(|&id| id > 0 && id != voice) {
+            return None;
+        }
+        // A breath inside a question contributes neither votes nor duration.
+        let (mut speech, mut exclusive) = (0, 0);
+        for &(a, b, _) in spans {
+            let (a, b) = (a - self.0, b - self.0);
+            speech += b - a;
+            for i in a / 80..b.div_ceil(80) {
+                if self.1[i as usize] == voice {
+                    exclusive += b.min(i * 80 + 80) - a.max(i * 80);
+                }
+            }
+        }
+        (exclusive >= 1600 && exclusive * 100 >= speech * 85 && speech - exclusive <= 640)
+            .then_some(voice as usize)
+    }
+}
+
 // Legacy pyannote emits only the through time and new spans.
 #[derive(serde::Deserialize)]
-struct Update(u64, Vec<Span>, #[serde(default)] Vec<Span>);
+struct Update(u64, Vec<Span>, #[serde(default)] Option<Rescore>);
 
-fn revise(c: &mut crate::live::Captions, (a, b, voice): Span) -> bool {
-    if !c.voices.separate
-        || c.assigned.is_some()
-        || !(1..=8).contains(&voice)
-        || b <= a
-        || b > c.voices.through
-    {
+fn revise(c: &mut crate::live::Captions, previous: &Rescore, current: &Rescore) -> bool {
+    if !c.voices.separate || c.assigned.is_some() {
         return false;
     }
-    // Match both ends of a closed phrase to one ASR turn, allowing VAD padding.
-    // A rescore of only the tail is not evidence about the rest of the turn.
-    let Some((&(start, _), &(end, _))) = c
-        .spans
-        .range((a.saturating_sub(480), 0)..=(a.saturating_add(480), 1))
-        .find(|&(&(_, source), &(end, _))| source == 1 && end.abs_diff(b) <= 480)
-    else {
-        return false;
-    };
-    if c.corrections.contains_key(&start)
-        || c.turns
-            .get(&(start, 1))
-            .is_some_and(|row| row.manual_edit.is_some() || !row.dialogue.is_empty())
-    {
-        return false;
-    }
-    let Some(old) = c.voices.number(start, end) else {
-        return false;
-    };
-    let old = (old - c.voices.offset) as usize;
-    if old == voice {
-        return false;
-    }
-    let spans = &mut c.voices.spans;
-    let from = spans.partition_point(|&(_, stop, _)| stop <= start);
-    let to = spans.partition_point(|&(begin, _, _)| begin < end);
-    let region = &mut spans[from..to];
-    if region
-        .iter()
-        .any(|&(s, e, id)| s < start || e > end || (id != 0 && id != old))
-    {
-        return false;
-    }
-    for (_, _, id) in region {
-        if *id == old {
-            *id = voice;
+    let mut changed = false;
+    let recent = current.0.saturating_sub(30_000);
+    for (&(start, source), &(end, _)) in c.spans.range((recent, 0)..) {
+        if source != 1 || end <= start || end > c.voices.through || end <= current.0 {
+            continue;
         }
+        let spans = &c.voices.spans;
+        let from = spans.partition_point(|&(_, stop, _)| stop <= start);
+        let to = spans.partition_point(|&(begin, _, _)| begin < end);
+        let region = &spans[from..to];
+        let Some(voice) = current.voice(region) else {
+            continue;
+        };
+        if !region.iter().any(|&(_, _, id)| id != 0 && id != voice)
+            || region.iter().any(|&(s, e, _)| s < start || e > end)
+            || previous.voice(region) != Some(voice)
+            || !c.can_revise_voice(start)
+        {
+            continue;
+        }
+        for (_, _, id) in &mut c.voices.spans[from..to] {
+            if *id != 0 {
+                *id = voice;
+            }
+        }
+        if let Some(row) = c.turns.get_mut(&(start, 1)) {
+            row.dialogue.clear();
+        }
+        c.voices.count = c.voices.count.max(voice);
+        changed = true;
     }
-    c.voices.count = c.voices.count.max(voice);
-    true
+    changed
 }
 
 fn apply_update(
@@ -351,10 +371,12 @@ fn apply_update(
     let mut c = feed.lock().unwrap();
     let prior = c.voices.through;
     c.voices.extend(through, spans)?;
-    let mut revised = false;
-    for phrase in revisions {
-        revised |= revise(&mut c, phrase);
-    }
+    let prior_scores = c.voices.previous.take();
+    let revised = prior_scores
+        .as_ref()
+        .zip(revisions.as_ref())
+        .is_some_and(|(previous, current)| revise(&mut c, previous, current));
+    c.voices.previous = revisions;
     // A provider can finish before or after diarization. Late captions look
     // up their own interval during normal rendering. Refresh earlier ones now.
     if revised
@@ -533,7 +555,7 @@ mod tests {
     use crate::live::{self, Captions};
 
     fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
-        apply_update(feed, dir, Update(through, spans, vec![]))
+        apply_update(feed, dir, Update(through, spans, None))
     }
 
     #[test]
@@ -553,8 +575,19 @@ mod tests {
         )
         .unwrap();
         apply_update(&feed, dir.path(), first).unwrap();
-        let late = serde_json::from_str("[9500,[],[[1200,4800,2],[5100,8000,2]]]").unwrap();
-        apply_update(&feed, dir.path(), late).unwrap();
+        let mut labels = vec![2; 100];
+        labels[64..80].fill(1);
+        for at in [9500, 10200] {
+            apply_update(
+                &feed,
+                dir.path(),
+                Update(at, vec![], Some(Rescore(0, labels.clone()))),
+            )
+            .unwrap();
+            if at == 9500 {
+                assert_eq!(feed.lock().unwrap().voices.number(1000, 5000), Some(1));
+            }
+        }
         let mut c = feed.lock().unwrap();
         assert_eq!(c.voices.number(1000, 5000), Some(2));
         assert!(c.voices.mixed(5000, 8000).is_some());
@@ -563,9 +596,54 @@ mod tests {
                 .unwrap()
                 .contains(" 2 (?) · A question")
         );
-        assert!(!revise(&mut c, (3500, 4800, 1)));
+        let tail = Rescore(3500, vec![1; 20]);
+        assert!(!revise(&mut c, &tail, &tail));
         c.corrections.insert(1000, "Ada".into());
-        assert!(!revise(&mut c, (1200, 4800, 1)));
+        let first = Rescore(0, vec![1; 60]);
+        assert!(!revise(&mut c, &first, &first));
+    }
+
+    #[test]
+    fn late_phrase_handles_pauses_and_padded_or_delayed_final() {
+        for (silence, padding) in [(1, 600), (2, 650), (5, 850), (5, 1800)] {
+            let mut c = Captions::default();
+            c.voices.separate = true;
+            let end = 4800 + padding;
+            c.spans.insert((0, 1), (end, 0));
+            c.voices
+                .extend(8000, vec![(160, 2240, 1), (2240 + silence * 80, 4800, 1)])
+                .unwrap();
+            let mut labels = vec![2; 60];
+            labels[28..28 + silence as usize].fill(0);
+            let result = Rescore(0, labels);
+            assert!(revise(&mut c, &result, &result));
+            assert_eq!(c.voices.number(0, end), Some(2));
+        }
+    }
+
+    #[test]
+    fn late_phrase_corrects_an_automatic_split_but_preserves_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        live::complete(&feed, dir.path(), 1, 0, "Two words").unwrap();
+        let mut c = feed.lock().unwrap();
+        c.voices.separate = true;
+        c.spans.insert((0, 1), (4000, 0));
+        c.voices
+            .extend(5000, vec![(0, 1000, 1), (1000, 4000, 2)])
+            .unwrap();
+        let id = c.turns()[0].turn_id;
+        let parts =
+            crate::quality::dialogue::speaker_parts("Two words", vec![(0, 1), (1000, 2)], 0);
+        assert!(c.apply_split(dir.path(), 0, 4000, id, "Two words", parts));
+        let result = Rescore(0, vec![2; 50]);
+        c.name_voice(dir.path(), 1, "Ada").unwrap();
+        assert!(!revise(&mut c, &result, &result));
+        assert_eq!(c.turns()[0].dialogue[0].speaker, "Ada");
+        c.name_voice(dir.path(), 1, "Rozmówcy").unwrap();
+        assert!(revise(&mut c, &result, &result));
+        assert!(c.turns()[0].dialogue.is_empty());
+        assert!(c.transcript().ends_with(" 2 (?) · Two words"));
     }
 
     #[test]
