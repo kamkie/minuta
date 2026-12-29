@@ -165,8 +165,15 @@ impl Pass<'_> {
             if !fresh {
                 continue;
             }
-            let (prompt, schema) =
-                astra_api::instructions(&window.intervals, &[], &self.settings.borrow().languages);
+            let (prompt, schema) = {
+                let settings = self.settings.borrow();
+                astra_api::instructions(
+                    &window.intervals,
+                    &[],
+                    &settings.languages,
+                    &settings.keywords,
+                )
+            };
             let answer = server.transcribe(window.wav, prompt, schema, bill).await?;
             let readings = decode(&answer, &window.intervals).map_err(Fault::Transient)?;
             merge(&mut self.feed.lock().unwrap(), self.dir, chunk, readings);
@@ -289,7 +296,16 @@ fn align_parts(t: &Turn, reading: &Reading, words: &str) -> Option<Vec<SpeakerPa
 // Wording can improve while the local timeline is still learning who spoke.
 // Keep its identities and any existing split, even if Astra numbers differently.
 pub(super) fn revise(t: &mut Turn, reading: Reading) -> Option<bool> {
-    if reading.parts.is_empty() {
+    // apply_repair replaces the correction layer, including its vocabulary
+    // provenance. Keep accepted vocabulary edits intact on both passes.
+    if reading.parts.is_empty()
+        || t.layer.as_ref().is_some_and(|r| {
+            r.correction
+                .iter()
+                .chain(&r.memory_edits)
+                .any(|e| e.vocabulary)
+        })
+    {
         return Some(false);
     }
     let words = reading
@@ -448,6 +464,27 @@ mod tests {
     }
 
     #[test]
+    fn rolling_astra_preserves_accepted_vocabulary_and_sends_spelling_hints() {
+        let (prompt, _) = astra_api::instructions(&[], &[], &[], &["Minuta".into()]);
+        assert!(prompt.contains(r#""spelling_hints":["Minuta"]"#));
+        let mut t = snapshot(&captions(), "audio.wav", 4000).unwrap().remove(0);
+        t.apply_repair("Minuta".into());
+        t.layer
+            .as_mut()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .vocabulary = true;
+        assert_eq!(revise(&mut t, reading("minute")), Some(false));
+        assert_eq!(t.text(), "Minuta");
+        let r = t.layer.as_mut().unwrap();
+        r.memory_edits.push(r.correction.take().unwrap());
+        assert_eq!(revise(&mut t, reading("minute")), Some(false));
+        assert_eq!(t.text(), "Minuta");
+    }
+
+    #[test]
     fn rolling_astra_preserves_local_speaker_boundaries() {
         let mut c = captions();
         let r = c.turns.get_mut(&(0, 1)).unwrap();
@@ -534,7 +571,11 @@ mod tests {
         archive
             .transcribe_astra(
                 Path::new("."),
-                "",
+                &serde_json::from_value(serde_json::json!({
+                    "model":"gpt-live-transcribe","account":"personal","languages":[],
+                    "delay":"low","keywords":[],"context":""
+                }))
+                .unwrap(),
                 AstraBackend::Rolling,
                 |_, _| panic!(),
                 |_| panic!(),

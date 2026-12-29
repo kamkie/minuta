@@ -432,7 +432,7 @@ impl Archive {
     pub async fn transcribe_astra(
         &mut self,
         dir: &Path,
-        account: &str,
+        settings: &live::Settings,
         backend: AstraBackend,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
@@ -463,7 +463,7 @@ impl Archive {
             Codex(Box<astra_codex::Server>),
         }
         let mut client = match backend {
-            AstraBackend::Api => Client::Api(astra_api::Api::new(account)?),
+            AstraBackend::Api => Client::Api(astra_api::Api::new(&settings.account)?),
             AstraBackend::Codex | AstraBackend::Rolling => {
                 Client::Codex(Box::new(astra_codex::Server::start().await?))
             }
@@ -508,8 +508,13 @@ impl Archive {
                     .await?
                 }
                 Client::Codex(server) => {
+                    let keywords = if rolling {
+                        settings.keywords.as_slice()
+                    } else {
+                        &[]
+                    };
                     let (prompt, schema) =
-                        astra_api::instructions(&intervals, &examples, &self.languages);
+                        astra_api::instructions(&intervals, &examples, &self.languages, keywords);
                     server.transcribe(wav, prompt, schema, &mut bill).await?
                 }
             };

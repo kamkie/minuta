@@ -1163,7 +1163,7 @@ async fn quality_check(
             match archive
                 .transcribe_astra(
                     &dir,
-                    &settings.account,
+                    &settings,
                     backend,
                     |n, count| {
                         let _ = on_progress.send((n, count));
