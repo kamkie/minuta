@@ -51,7 +51,15 @@ struct Worker {
     output: BufReader<ChildStdout>,
 }
 #[derive(Clone)]
-pub struct Engine(Arc<Mutex<Option<Worker>>>);
+pub struct Engine(Arc<Mutex<Slot>>);
+
+#[derive(Default)]
+struct Slot {
+    worker: Option<Worker>,
+    failures: u8,
+    #[cfg(test)]
+    failed_starts: usize,
+}
 
 #[derive(serde::Deserialize)]
 struct Reading {
@@ -68,22 +76,37 @@ pub(crate) fn failed() -> String {
 }
 impl Engine {
     pub async fn start() -> Result<Self> {
-        Ok(Self(Arc::new(Mutex::new(Some(Worker::start().await?)))))
+        Ok(Self(Arc::new(Mutex::new(Slot {
+            worker: Some(Worker::start().await?),
+            ..Default::default()
+        }))))
     }
 
     async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
         // Hold both channels behind the same lock through recovery. Taking the
         // worker also discards a half-read frame on cancellation.
         let mut slot = self.0.lock().await;
-        if let Some(mut worker) = slot.take()
+        if let Some(mut worker) = slot.worker.take()
             && let Ok(reply) = worker.decode(pcm, assess).await
         {
-            *slot = Some(worker);
+            slot.worker = Some(worker);
             return Ok(reply);
+        }
+        // A transient driver reset can outlast the first restart. Limit
+        // repeated loads across both lanes and reset the delay on success.
+        if slot.failures > 0 {
+            tokio::time::sleep(Duration::from_millis(250 << slot.failures.min(4))).await;
+        }
+        slot.failures = slot.failures.saturating_add(1);
+        #[cfg(test)]
+        if slot.failed_starts > 0 {
+            slot.failed_starts -= 1;
+            return Err(failed());
         }
         let mut worker = Worker::start().await?;
         let reply = worker.decode(pcm, assess).await?;
-        *slot = Some(worker);
+        slot.failures = 0;
+        slot.worker = Some(worker);
         Ok(reply)
     }
 }
@@ -120,7 +143,11 @@ impl Worker {
         data.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
         let mut line = String::new();
         timeout(Duration::from_secs(30), async {
-            let input = self.child.stdin.as_mut().unwrap();
+            let input = self
+                .child
+                .stdin
+                .as_mut()
+                .ok_or(std::io::ErrorKind::BrokenPipe)?;
             input.write_all(&data).await?;
             input.flush().await?;
             self.output.read_line(&mut line).await
@@ -192,7 +219,13 @@ impl Phrase {
             Ok(r) => r,
             Err(e) => {
                 live::recover_gemini_preview(feed, dir, source, start, end);
-                return Err(e);
+                *self = Self::default();
+                let mut captions = feed.lock().unwrap();
+                if captions.private {
+                    return Err(e);
+                }
+                captions.error = Some(e);
+                return Ok(());
             }
         };
         if finish {
@@ -328,6 +361,7 @@ mod tests {
             .0
             .lock()
             .await
+            .worker
             .as_mut()
             .unwrap()
             .child
@@ -338,7 +372,35 @@ mod tests {
             tokio::join!(engine.decode(&silence, true), other.decode(&silence, false));
         mic.unwrap();
         assert!(playback.unwrap().ended);
-        assert!(engine.0.lock().await.is_some());
+        assert!(engine.0.lock().await.worker.is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        let (tx, mut rx) = mpsc::channel(64);
+        {
+            let mut slot = engine.0.lock().await;
+            slot.worker = None;
+            slot.failed_starts = 2;
+        }
+        // Three phrases. The first two starts fail. The third should
+        // successfully reach the worker on this same input channel.
+        for n in 0..39 {
+            tx.send(Packet {
+                source: 0,
+                ms: n * 50,
+                pcm: vec![if n % 13 == 0 { 1000 } else { 0 }; 1200],
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        stream(0, &mut rx, &feed, dir.path(), engine.clone(), false)
+            .await
+            .unwrap();
+        assert!(feed.lock().unwrap().error.is_some());
+        let slot = engine.0.lock().await;
+        assert!(slot.worker.is_some());
+        assert_eq!(slot.failures, 0);
     }
 
     #[tokio::test]

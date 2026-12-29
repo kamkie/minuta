@@ -500,7 +500,7 @@ pub struct Captions {
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
     identities: attribution::Identities,
-    private: bool,
+    pub(crate) private: bool,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
