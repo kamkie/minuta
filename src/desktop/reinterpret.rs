@@ -108,22 +108,28 @@ impl Desktop {
         let mut settings = self.config(cx);
         settings.model = "gpt-transcribe".into();
         settings.polish_context = true;
-        settings.context.push_str("\nTranscribe this single utterance in the languages spoken. The adjacent conversation provides terminology for spelling.\n");
-        let nearby =
-            self.lines
-                .iter()
-                .zip(self.turns.iter())
-                .enumerate()
-                .filter(|(i, (line, _))| {
-                    *i != index && i.abs_diff(index) <= 5 && !live::muted_line(line)
-                });
-        for (i, (_, r)) in nearby {
-            settings
-                .context
-                .push_str(if i < index { "Before: " } else { "After: " });
-            settings.context.extend(r.visible().chars().take(180));
-            settings.context.push('\n');
+        settings
+            .context
+            .push_str("\nTranscribe this single utterance in the languages spoken.");
+        let active = self
+            .backend
+            .recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.meeting.id == id)
+            .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms))
+            .filter(|(_, offset)| row.span.is_some_and(|s| s.start >= *offset));
+        if let Some((_, offset)) = &active {
+            crate::quality::context::for_row(
+                &mut settings.context,
+                &row,
+                &self.turns,
+                &self.lines,
+                *offset,
+            );
         }
+        settings.context.push('\n');
         let mut subjects = self
             .topics
             .topics
@@ -153,6 +159,13 @@ impl Desktop {
             token: token.clone(),
         });
         let turn_id = row.turn_id;
+        let proofreader = (self.prefs.analysis
+            && self.prefs.auto_repair
+            && (self.prefs.automatic || self.prefs.auto_notes)
+            && !self.session.failed.contains(&"memory")
+            && !live::muted_line(line))
+        .then(|| self.get("memory_model", cx))
+        .filter(|m| !m.trim().is_empty());
         self.meeting_event(json!({"kind":"reinterpret_requested","turn_id":turn_id}));
         self.task(
             w,
@@ -160,14 +173,7 @@ impl Desktop {
             move |b| async move {
                 let result: Result<String> = async {
                     let dir = store::folder(&b.root, &id)?;
-                    let active = b
-                        .recording
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|s| s.meeting.id == id)
-                        .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms));
-                    let pcm = crate::quality::Archive::selected_audio(&dir, index, &row, active)?;
+                    let pcm = crate::quality::Archive::selected_audio(&dir, index, &row, active, &mut settings.context)?;
                     let mut sent = 0;
                     let response = live::replay(&settings, &pcm, &mut sent).await;
                     if sent > 0 {
@@ -183,6 +189,14 @@ impl Desktop {
                             "Nie znaleziono innej transkrypcji.",
                         )
                         .into());
+                    }
+                    if let Some(model)=proofreader {
+                        return crate::quality::review_reading(&b.root,&model,&settings,&row,&value,|charge,plan|{
+                            crate::update_bill(&b,&dir,&id,|report|{
+                                report.record("proofread",model.trim(),charge,plan);
+                                Ok(())
+                            })
+                        }).await;
                     }
                     Ok(value)
                 }

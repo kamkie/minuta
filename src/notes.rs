@@ -294,6 +294,10 @@ fn request_body(
     }
     let mut image = None;
     let task = match mode {
+        "proofread" if prompt=="selected" => {
+            input = json!({"turns":extra.turns,"context":extra.meeting_context});
+            r#"Review one selected transcription for a user preview. The text is a fresh audio reading, raw is the original recognition, and before and after provide surrounding speech. Read the sentence through the following turns, including across pauses. Use grammar, language switches and phonetic similarity to resolve misheard sounds, including a single spoken word recognized as several words. Return edits for this turn as minimal local replacements in the spoken language. For each edit give turn_id, heard (the unique exact substring from text), likely (its replacement), check=text and confidence from 0 to 1. Return an empty edits array for a good reading."#.to_owned()
+        }
         "proofread" => {
             input = json!({"turns":extra.turns,"context":extra.meeting_context});
             r#"Proofread the complete meeting transcript in the original spoken languages. Each turn has its current text and may include raw recognition and a prior live reading before an audio check. Read adjoining turns as continuous speech. Reconcile all versions. Retain the best supported proper names, numbers, verb forms and inflections independently. Restore earlier correct wording where re-listening damaged an unrelated part.

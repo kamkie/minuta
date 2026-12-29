@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
+pub mod context;
 mod verification;
-pub use verification::{Background, ProofUsage};
+pub use verification::{Background, ProofUsage, review_reading};
 
 /// Exact, per-session snapshots of live recognition results to check at stop.
 pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
@@ -841,6 +842,7 @@ impl Archive {
         index: usize,
         row: &store::TranscriptTurn,
         active: Option<(String, u64)>,
+        context: &mut String,
     ) -> Result<Vec<i16>> {
         let missing = crate::i18n::tr(
             "No aligned audio for this turn.",
@@ -862,10 +864,10 @@ impl Archive {
             let archive: Self =
                 serde_json::from_slice(&fs::read(dir.join("quality.json")).map_err(|_| missing)?)
                     .map_err(|_| missing)?;
-            archive
+            let selected = archive
                 .sheet
                 .turns
-                .into_iter()
+                .iter()
                 .filter(|t| !t.line.is_empty())
                 .nth(index)
                 .filter(|t| {
@@ -874,7 +876,9 @@ impl Archive {
                             .span
                             .is_none_or(|s| s.start == t.start && s.source == t.source)
                 })
-                .ok_or(missing)?
+                .ok_or(missing)?;
+            context::for_clip(context, selected, &archive.sheet.turns);
+            selected.clone()
         };
         let duration = turn.end.saturating_sub(turn.start);
         if duration > 30_000 {
@@ -1410,7 +1414,9 @@ impl Archive {
                 context.push_str("\nPrevious speech: ");
                 context.extend(text.chars().skip(text.chars().count().saturating_sub(350)));
             };
-            if lead.is_none()
+            if !reference {
+                context::for_clip(&mut s.context, &range, turns);
+            } else if lead.is_none()
                 && let Some(previous) = before.filter(|t| !live::muted_line(&t.line))
             {
                 add_previous(&mut s.context, previous);
@@ -1522,7 +1528,7 @@ impl Archive {
         }
         for (n, i) in edges.into_iter().enumerate() {
             progress(targets.len() + n + 1, total);
-            let pair = &mut self.sheet.turns[i..=i + 1];
+            let pair = &self.sheet.turns[i..=i + 1];
             if pair[0].repeated_edge(&pair[1]).is_none() {
                 continue;
             }
@@ -1531,12 +1537,14 @@ impl Archive {
             let clip = range.read_clip(dir, true)?;
             let mut s = settings.clone();
             s.context.push_str("\nTranscribe this continuous clip verbatim, preserving intentional repetitions and sentence punctuation.");
+            context::for_clip(&mut s.context, &range, &self.sheet.turns);
             let mut sent = 0;
             let result = live::replay(&s, &clip.pcm, &mut sent).await;
             if sent > 0 {
                 bill(sent)?
             }
             if let Some((left, right)) = pair[0].joined_wording(&pair[1], &result?) {
+                let pair = &mut self.sheet.turns[i..=i + 1];
                 pair[0].apply_repair(left);
                 if right != pair[1].text() {
                     pair[1].apply_repair(right);

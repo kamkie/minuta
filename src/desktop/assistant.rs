@@ -1039,7 +1039,7 @@ impl Desktop {
 
     fn verify_while_recording(&mut self, now: u64) {
         let Some(id) = self.id.clone() else { return };
-        let (file, offset, settings) = {
+        let (file, offset, mut settings) = {
             let slot = self.backend.recording.lock().unwrap();
             let Some(session) = slot.as_ref().filter(|s| s.meeting.id == id) else {
                 return;
@@ -1065,6 +1065,13 @@ impl Desktop {
         };
         let app = self.backend.clone();
         let dir = app.root.join(&id);
+        crate::quality::context::for_row(
+            &mut settings.context,
+            row,
+            &self.turns,
+            &self.lines,
+            offset,
+        );
         self.session.verification.start(
             &self.runtime,
             row,
