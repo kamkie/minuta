@@ -61,8 +61,8 @@ fn retry_delay(status: u16, after: Option<&str>, deleting: bool) -> Option<u64> 
     }
 }
 
-// A gateway timeout may come after a paid run. Only retry a rejected
-// submission on a bounded Retry-After. File deletion is idempotent.
+// Retry a failed connection or an explicit rejection with bounded backoff.
+// A gateway timeout may come after a paid run. File deletion is idempotent.
 async fn send(
     build: impl Fn() -> Result<reqwest::RequestBuilder>,
     deleting: bool,
@@ -74,7 +74,7 @@ async fn send(
             r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
             deleting,
         ),
-        Err(e) if deleting && (e.is_connect() || e.is_timeout()) => Some(1),
+        Err(e) if e.is_connect() || (deleting && e.is_timeout()) => Some(1),
         _ => None,
     };
     let result = if let Some(seconds) = delay {
@@ -216,6 +216,29 @@ mod tests {
         }
         assert_eq!(retry_delay(504, Some("2"), false), None);
         assert_eq!(retry_delay(504, None, true), Some(1));
+    }
+
+    #[tokio::test]
+    async fn astra_retries_a_failed_connection_once() {
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let calls = std::cell::Cell::new(0);
+        let result = send(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(client.post(format!("http://{addr}/responses")))
+            },
+            false,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
     }
 
     #[tokio::test]
