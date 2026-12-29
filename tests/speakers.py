@@ -7,6 +7,15 @@ worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemot
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_only_complete_unambiguous_phrases_get_reconsidered(self):
+        closed = worker["closed_phrases"]
+        speech = [2]*20 + [-1]*4 + [2]*16
+        self.assertEqual(closed([0, 0] + speech + [0, 0], 800), {(960, 4160, 2)})
+        self.assertFalse(closed(speech + [0, 0], 0))
+        self.assertFalse(closed([0, 0] + speech, 0))
+        self.assertFalse(closed([0, 0] + [1]*10 + speech + [0, 0], 0))
+        self.assertFalse(closed([0, 0] + [2]*10 + [-1]*8 + [2]*8 + [0, 0], 0))
+
     def test_alignment_continues_after_language_failure(self):
         class Fake:
             @staticmethod

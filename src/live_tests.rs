@@ -7,6 +7,20 @@ use super::*;
 async fn nemotron_before_stop() {
     let root = PathBuf::from(std::env::var_os("MINUTA_LIVE_MEETING").unwrap());
     let path = root.join("audio.flac");
+    let meeting = crate::store::read(&root).unwrap();
+    let question = meeting.id == "20261229011946725";
+    let mut previous_voice = None;
+    let check_question = |text: &str| {
+        let names = text
+            .lines()
+            .map(|line| {
+                let (_, rest) = line.split_once("] ").unwrap();
+                crate::speakers::number(rest.split_once(" · ").unwrap().0)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(&names[3..6], &[Some(1), Some(2), Some(1)]);
+        assert_eq!(names[4], names[10]);
+    };
     let ms = crate::recording::duration_ms(&path).unwrap();
     let rows = crate::store::document(&root).unwrap().turns;
     let remote = rows
@@ -51,6 +65,13 @@ async fn nemotron_before_stop() {
                 pcm,
             });
             let mut c = feed.lock().unwrap();
+            if question && at >= 28100 {
+                let voice = c.voices.number(21400, 28100);
+                if voice != previous_voice {
+                    println!("Question speaker at {at} ms: {voice:?}");
+                    previous_voice = voice;
+                }
+            }
             for (&(start, _), row) in &c.turns {
                 if !row.dialogue.is_empty() && split_at.insert(start) {
                     let end = c.spans[&(start, 1)].0;
@@ -106,7 +127,13 @@ async fn nemotron_before_stop() {
             }
         }
     }
-    {
+    if question {
+        let c = feed.lock().unwrap();
+        assert_eq!(c.voices.status, Some("ready"));
+        check_question(&c.transcript());
+        assert!(c.turns()[4].dialogue.is_empty());
+        println!("Question and both neighbors correct before Stop");
+    } else {
         let mut c = feed.lock().unwrap();
         let labeled = c
             .transcript()
@@ -195,7 +222,6 @@ async fn nemotron_before_stop() {
     worker.finish(&feed, dir.path()).await;
     let dest = dir.path();
     std::fs::copy(&path, dest.join("audio.flac")).unwrap();
-    let meeting = crate::store::read(&root).unwrap();
     crate::store::save(dest, &meeting).unwrap();
     crate::quality::capture(dest, &feed.lock().unwrap(), "audio.flac", &config()).unwrap();
     // Simulate one turn awaiting alignment when Stop cancelled the worker.
@@ -249,15 +275,31 @@ async fn nemotron_before_stop() {
             assert_eq!(old.dialogue, new.dialogue);
         }
     }
+    let expected = if question {
+        check_question(&after.transcript);
+        assert!(after.turns[4].dialogue.is_empty());
+        assert_eq!(after.turns[4].visible(), remote[4].raw_text);
+        after
+            .transcript
+            .lines()
+            .nth(4)
+            .unwrap()
+            .split_once("] ")
+            .unwrap()
+            .1
+            .to_owned()
+    } else {
+        "Ada · ".into()
+    };
     assert!(
         std::fs::read_to_string(dest.join("Minuta.md"))
             .unwrap()
-            .contains("Ada · ")
+            .contains(&expected)
     );
     assert!(
         crate::store::final_material(dest, &after, &[])
             .unwrap()
-            .contains("Ada · ")
+            .contains(&expected)
     );
     println!("Verified named splits after Stop, in export and final-note input");
 }

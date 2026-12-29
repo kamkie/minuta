@@ -288,22 +288,87 @@ pub async fn full_track(
     Ok(mapped)
 }
 
-fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
+// Legacy pyannote emits only the through time and new spans.
+#[derive(serde::Deserialize)]
+struct Update(u64, Vec<Span>, #[serde(default)] Vec<Span>);
+
+fn revise(c: &mut crate::live::Captions, (a, b, voice): Span) -> bool {
+    if !c.voices.separate
+        || c.assigned.is_some()
+        || !(1..=8).contains(&voice)
+        || b <= a
+        || b > c.voices.through
+    {
+        return false;
+    }
+    // Match both ends of a closed phrase to one ASR turn, allowing VAD padding.
+    // A rescore of only the tail is not evidence about the rest of the turn.
+    let Some((&(start, _), &(end, _))) = c
+        .spans
+        .range((a.saturating_sub(480), 0)..=(a.saturating_add(480), 1))
+        .find(|&(&(_, source), &(end, _))| source == 1 && end.abs_diff(b) <= 480)
+    else {
+        return false;
+    };
+    if c.corrections.contains_key(&start)
+        || c.turns
+            .get(&(start, 1))
+            .is_some_and(|row| row.manual_edit.is_some() || !row.dialogue.is_empty())
+    {
+        return false;
+    }
+    let Some(old) = c.voices.number(start, end) else {
+        return false;
+    };
+    let old = (old - c.voices.offset) as usize;
+    if old == voice {
+        return false;
+    }
+    let spans = &mut c.voices.spans;
+    let from = spans.partition_point(|&(_, stop, _)| stop <= start);
+    let to = spans.partition_point(|&(begin, _, _)| begin < end);
+    let region = &mut spans[from..to];
+    if region
+        .iter()
+        .any(|&(s, e, id)| s < start || e > end || (id != 0 && id != old))
+    {
+        return false;
+    }
+    for (_, _, id) in region {
+        if *id == old {
+            *id = voice;
+        }
+    }
+    c.voices.count = c.voices.count.max(voice);
+    true
+}
+
+fn apply_update(
+    feed: &Feed,
+    dir: &Path,
+    Update(through, spans, revisions): Update,
+) -> io::Result<()> {
     let mut c = feed.lock().unwrap();
     let prior = c.voices.through;
     c.voices.extend(through, spans)?;
+    let mut revised = false;
+    for phrase in revisions {
+        revised |= revise(&mut c, phrase);
+    }
     // A provider can finish before or after diarization. Late captions look
     // up their own interval during normal rendering. Refresh earlier ones now.
-    if c.lines.keys().any(|&(ms, src)| {
-        src == 1
-            && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
-                end > prior
-                    && end <= through
-                    && c.assigned.is_none()
-                    && !c.corrections.contains_key(&ms)
-                    && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
-            })
-    }) {
+    if revised
+        || c.lines.keys().any(|&(ms, src)| {
+            src == 1
+                && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
+                    end > prior
+                        && end <= through
+                        && c.assigned.is_none()
+                        && !c.corrections.contains_key(&ms)
+                        && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
+                })
+        })
+    {
         c.voices.revision += 1;
         c.checkpoint(dir);
     }
@@ -451,8 +516,7 @@ async fn run(
     };
     let reader = async {
         while let Some(line) = output.next_line().await? {
-            let (through, spans) = serde_json::from_str::<(u64, Vec<Span>)>(&line)?;
-            apply(feed, dir, through, spans)?;
+            apply_update(feed, dir, serde_json::from_str(&line)?)?;
         }
         if !child.wait().await?.success() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -467,6 +531,42 @@ async fn run(
 mod tests {
     use super::*;
     use crate::live::{self, Captions};
+
+    fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
+        apply_update(feed, dir, Update(through, spans, vec![]))
+    }
+
+    #[test]
+    fn late_phrase_replaces_one_whole_voice_and_refreshes_transcript() {
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut c = feed.lock().unwrap();
+            c.voices.separate = true;
+            c.spans.insert((1000, 1), (5000, 0));
+            c.spans.insert((5000, 1), (8000, 0));
+        }
+        live::complete(&feed, dir.path(), 1, 1000, "A question").unwrap();
+        live::complete(&feed, dir.path(), 1, 5000, "An answer").unwrap();
+        let first = serde_json::from_str(
+            "[8000,[[1200,3000,1],[3000,4800,1],[5100,6400,1],[6500,8000,2]]]",
+        )
+        .unwrap();
+        apply_update(&feed, dir.path(), first).unwrap();
+        let late = serde_json::from_str("[9500,[],[[1200,4800,2],[5100,8000,2]]]").unwrap();
+        apply_update(&feed, dir.path(), late).unwrap();
+        let mut c = feed.lock().unwrap();
+        assert_eq!(c.voices.number(1000, 5000), Some(2));
+        assert!(c.voices.mixed(5000, 8000).is_some());
+        assert!(
+            std::fs::read_to_string(dir.path().join("transcript.txt"))
+                .unwrap()
+                .contains(" 2 (?) · A question")
+        );
+        assert!(!revise(&mut c, (3500, 4800, 1)));
+        c.corrections.insert(1000, "Ada".into());
+        assert!(!revise(&mut c, (1200, 4800, 1)));
+    }
 
     #[test]
     fn resume_requires_fresh_voice_activity_without_erasing_history() {
