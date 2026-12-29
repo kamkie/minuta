@@ -53,17 +53,32 @@ fn eligible(t: &Turn) -> bool {
 fn align_estimates(turns: &mut [Turn], file: &str) -> Result<()> {
     for source in 0..2 {
         let mut last = 0;
-        let mut previous_eligible = false;
+        let mut protected = turns
+            .iter()
+            .filter(|t| t.file == file && t.source == source && !eligible(t))
+            .map(|t| t.start)
+            .collect::<std::collections::VecDeque<_>>();
+        let mut previous = 0;
         for t in turns
             .iter_mut()
             .filter(|t| t.file == file && t.source == source)
         {
-            let allowed = eligible(t);
-            if t.estimated && allowed {
-                if t.start < last && (!previous_eligible || last - t.start > 50) {
-                    return Err(invalid());
+            if t.start < previous || t.end < t.start || t.start < t.offset {
+                return Err(invalid());
+            }
+            previous = t.start;
+            if !eligible(t) {
+                protected.pop_front();
+                if t.estimated {
+                    // Coalesce overlapping excluded spans into the same barrier.
+                    t.start = t.start.max(last);
+                    t.end = t.end.max(t.start);
                 }
+            } else if t.estimated {
                 t.start = t.start.saturating_sub(2000).max(last).max(t.offset);
+                if let Some(&stop) = protected.front() {
+                    t.end = t.end.min(stop);
+                }
                 // Back-to-back buffered finals may leave only a millisecond.
                 // Keep the live words when there is no usable audio left.
                 if t.end.saturating_sub(t.start) < 150 {
@@ -71,8 +86,7 @@ fn align_estimates(turns: &mut [Turn], file: &str) -> Result<()> {
                     t.start = t.end;
                 }
             }
-            previous_eligible = allowed;
-            last = t.end;
+            last = last.max(t.end);
         }
     }
     Ok(())
@@ -496,6 +510,19 @@ mod tests {
         };
         t.line = t.format_line("Speaker 1 (?)", words);
         t
+    }
+
+    #[test]
+    fn astra_gemini_overlaps_never_include_protected_audio() {
+        let mut rows: Vec<_> = (0..4).map(|i| turn(950 * i, "text")).collect();
+        for t in &mut rows {
+            t.estimated = true;
+        }
+        rows[1].private_audio = true;
+        rows[2].private_audio = true;
+        align_estimates(&mut rows, "audio.flac").unwrap();
+        assert_eq!(windows(&rows, "audio.flac").unwrap(), [vec![0, 3]]);
+        assert_eq!((rows[0].end, rows[3].start), (950, 2900));
     }
 
     #[test]
