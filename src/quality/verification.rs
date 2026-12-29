@@ -541,6 +541,7 @@ impl Archive {
         let b = self.sheet.turns.get(i + 1)?;
         (eligible(a)
             && eligible(b)
+            && b.muted_ranges.is_empty()
             && a.end == b.start
             && a.file == b.file
             && a.offset == b.offset

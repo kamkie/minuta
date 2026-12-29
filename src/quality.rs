@@ -201,6 +201,8 @@ pub struct Turn {
     filtered: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     private_audio: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    muted_ranges: Vec<(u64, u64)>,
     // Protect completed windows during this Stop's standard fallback only.
     #[serde(skip)]
     astra_done: bool,
@@ -326,6 +328,7 @@ impl Turn {
             && !self.estimated
             && !adjacent.estimated
             && !adjacent.private_audio
+            && adjacent.muted_ranges.is_empty()
             && !adjacent.astra_done
             && !live::muted_line(&adjacent.line)
             && adjacent
@@ -380,6 +383,7 @@ impl Turn {
             || [self, next].iter().any(|t| {
                 t.estimated
                     || t.private_audio
+                    || !t.muted_ranges.is_empty()
                     || t.astra_done
                     || t.start >= t.end
                     || live::muted_line(&t.line)
@@ -564,7 +568,19 @@ impl Turn {
         let start = self.start - self.offset;
         let length = self.end - self.start;
         if automatic && self.source == 0 {
-            recording::repair_mic(&path, start, length)
+            let mut clip = recording::repair_mic(&path, start, length)?;
+            let frames = clip.pcm.len();
+            for &(a, b) in &self.muted_ranges {
+                let index = |ms: u64| {
+                    ms.saturating_sub(start)
+                        .saturating_mul(24)
+                        .min(frames as u64) as usize
+                };
+                if b > a {
+                    clip.pcm[index(a)..index(b)].fill(0);
+                }
+            }
+            Ok(clip)
         } else {
             Ok(recording::RepairClip {
                 pcm: recording::clip(&path, self.source, start, length)?,
@@ -1046,10 +1062,12 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     {
         let start = turn.start.saturating_sub(c.offset_ms);
         let lead = if turn.estimated { 2000 } else { 0 };
-        turn.private_audio = c.mute.intersects(
-            start.saturating_sub(lead),
-            turn.end.saturating_sub(c.offset_ms),
-        );
+        let end = turn.end.saturating_sub(c.offset_ms);
+        turn.muted_ranges = c.mute.exclusions(start, end);
+        turn.private_audio = turn.muted_ranges.iter().any(|&(a, b)| {
+            (a <= start && b >= end)
+                || (turn.line.is_empty() && a < end && b > start.saturating_sub(lead))
+        });
     }
     if archive.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
         return Err(crate::i18n::tr(
@@ -1354,6 +1372,16 @@ impl Archive {
         mut bill: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let latest = automatic.is_some();
+        if id
+            .and_then(|i| self.sheet.turns.get(i))
+            .is_some_and(|t| t.private_audio)
+        {
+            return Err(crate::i18n::tr(
+                "The selected recording interval is muted.",
+                "Wybrany fragment nagrania jest wyciszony.",
+            )
+            .into());
+        }
         if latest && !(self.model.starts_with("gpt-") && crate::live::speech_model(&self.model)) {
             return Ok(());
         }

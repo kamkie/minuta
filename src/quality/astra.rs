@@ -629,6 +629,16 @@ mod tests {
                 if (24000..48000).contains(&i) { 0 } else { 800 }
             );
         }
+        rows[0].source = 0;
+        rows[0].muted_ranges = vec![(500, 1500)];
+        let AudioWindow { wav, .. } = encode(dir.path(), &rows, &[0], &Voices::default()).unwrap();
+        let pcm = hound::WavReader::new(std::io::Cursor::new(wav))
+            .unwrap()
+            .into_samples::<i16>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(pcm[..12000].iter().any(|&v| v != 0));
+        assert!(pcm[12000..].iter().all(|&v| v == 0));
     }
 
     #[test]
