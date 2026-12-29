@@ -33,47 +33,6 @@ impl Drafts {
     }
 }
 
-#[test]
-fn draft_retry_is_bounded_and_distinguishes_terminal_failure() {
-    let mut d = Drafts::default();
-    for delay in [30_000, 60_000, 120_000, 240_000, 240_000] {
-        d.failed(400, &notes::Failure::Transient("offline".into()));
-        assert_eq!(d.next, delay + 400);
-    }
-    d.failed(400, &notes::Failure::Other("account".into()));
-    assert!(d.unavailable());
-}
-
-#[gpui_kit::test]
-fn correction_during_refinement_restarts_from_the_current_document(
-    cx: &mut gpui_kit::TestAppContext,
-) {
-    let f = super::tests::Fixture::new(cx, true);
-    f.run(cx, |entity, w, cx| {
-        entity.update(cx, |v, cx| {
-            v.session.drafts.refining = true;
-            v.session.drafts.prepared = Some(Refinement {
-                before: Archive::default(),
-                after: Archive::default(),
-                text: "Superseded transcript".into(),
-                turns: vec![],
-            });
-            let old = v.transcript.clone();
-            let pending = v.pending;
-            v.session.finishing = true;
-            v.publish_speakers(w, cx).unwrap();
-            assert_eq!(v.pending, pending);
-            assert!(v.session.drafts.prepared.is_some());
-            v.session.finishing = false;
-            v.publish_speakers(w, cx).unwrap();
-            assert!(v.session.drafts.prepared.is_none());
-            assert!(v.session.drafts.refining);
-            assert_eq!(v.pending, pending + 1);
-            assert_eq!(v.transcript, old);
-        })
-    });
-}
-
 struct Refinement {
     before: Archive,
     after: Archive,
@@ -322,5 +281,50 @@ impl Desktop {
         self.save_topics(cx)?;
         cx.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Archive, Drafts, Refinement, notes};
+    #[test]
+    fn draft_retry_is_bounded_and_distinguishes_terminal_failure() {
+        let mut d = Drafts::default();
+        for delay in [30_000, 60_000, 120_000, 240_000, 240_000] {
+            d.failed(400, &notes::Failure::Transient("offline".into()));
+            assert_eq!(d.next, delay + 400);
+        }
+        d.failed(400, &notes::Failure::Other("account".into()));
+        assert!(d.unavailable());
+    }
+
+    #[gpui_kit::test]
+    fn correction_during_refinement_restarts_from_the_current_document(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.session.drafts.refining = true;
+                v.session.drafts.prepared = Some(Refinement {
+                    before: Archive::default(),
+                    after: Archive::default(),
+                    text: "Superseded transcript".into(),
+                    turns: vec![],
+                });
+                let old = v.transcript.clone();
+                let pending = v.pending;
+                v.session.finishing = true;
+                v.publish_speakers(w, cx).unwrap();
+                assert_eq!(v.pending, pending);
+                assert!(v.session.drafts.prepared.is_some());
+                v.session.finishing = false;
+                v.publish_speakers(w, cx).unwrap();
+                assert!(v.session.drafts.prepared.is_none());
+                assert!(v.session.drafts.refining);
+                assert_eq!(v.pending, pending + 1);
+                assert_eq!(v.transcript, old);
+            })
+        });
     }
 }
