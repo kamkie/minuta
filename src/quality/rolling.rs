@@ -53,7 +53,7 @@ impl Rolling {
         feed: live::Feed,
         dir: PathBuf,
         file: String,
-        languages: Vec<String>,
+        settings: watch::Receiver<live::Settings>,
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()> + Send + 'static,
     ) -> Self {
         let (clock, mut rx) = watch::channel(0u64);
@@ -70,7 +70,7 @@ impl Rolling {
                     feed: &feed,
                     dir: &dir,
                     file: &file,
-                    languages: &languages,
+                    settings: &settings,
                     server: &mut server,
                 };
                 let result = pass.run(through, &rx, &mut bill).await;
@@ -120,7 +120,7 @@ struct Pass<'a> {
     feed: &'a live::Feed,
     dir: &'a Path,
     file: &'a str,
-    languages: &'a [String],
+    settings: &'a watch::Receiver<live::Settings>,
     server: &'a mut Option<astra_codex::Server>,
 }
 
@@ -165,7 +165,8 @@ impl Pass<'_> {
             if !fresh {
                 continue;
             }
-            let (prompt, schema) = astra_api::instructions(&window.intervals, &[], self.languages);
+            let (prompt, schema) =
+                astra_api::instructions(&window.intervals, &[], &self.settings.borrow().languages);
             let answer = server.transcribe(window.wav, prompt, schema, bill).await?;
             let readings = decode(&answer, &window.intervals).map_err(Fault::Transient)?;
             merge(&mut self.feed.lock().unwrap(), self.dir, chunk, readings);
@@ -562,11 +563,16 @@ mod tests {
         let saved = Arc::new(Mutex::new(report));
         let charges = saved.clone();
         let start = Instant::now();
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "model":original.model, "account":"personal", "languages":original.languages,
+            "delay":"low", "keywords":[], "context":""
+        }))
+        .unwrap();
         let worker = Rolling::start(
             feed.clone(),
             dir.clone(),
             file.into(),
-            original.languages.clone(),
+            watch::channel(settings.clone()).1,
             move |usage| {
                 println!(
                     "Codex response {:.1}s input {} output {}",
@@ -630,7 +636,6 @@ mod tests {
         writer.finalize().unwrap();
         worker.finish().await.unwrap();
         assert!(before_stop > 0);
-        let settings: Settings=serde_json::from_value(serde_json::json!({"model":original.model,"account":"personal","languages":original.languages,"delay":"low","keywords":[],"context":""})).unwrap();
         let (text, rows, checked) = {
             let mut c = feed.lock().unwrap();
             c.checkpoint(&dir);

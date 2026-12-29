@@ -672,7 +672,7 @@ fn start_rolling(app: &std::sync::Arc<App>, id: &str) {
         s.feed.clone(),
         dir.clone(),
         s.audio_file.clone(),
-        s.settings.borrow().languages.clone(),
+        s.settings.subscribe(),
         move |charge| {
             let Some(app) = weak.upgrade() else {
                 return Ok(());
