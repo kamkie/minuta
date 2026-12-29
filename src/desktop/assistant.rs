@@ -1064,7 +1064,7 @@ impl Desktop {
                 && ms.saturating_sub(self.session.latest_change_ms) >= 10_000
                 && ms >= self.session.next_live_recheck_ms
                 && !self.session.repair_rechecks.is_empty()
-                && self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+                && self.rolling_audio_active()
                 && let Some(id) = self.next_repaired_turn()
             {
                 // Use a single bounded batch during a pause. Leave the rest

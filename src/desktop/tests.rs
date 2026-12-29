@@ -3057,6 +3057,37 @@ fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn on_device_audio_rechecks_a_corrected_measurement(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.session.mode = Some(super::Mode::Device);
+            v.prefs.analysis = true;
+            v.prefs.auto_notes = true;
+            v.begin_session();
+            v.recording = true;
+            v.session.rolling_audio = true;
+            let text = "[00:01] Ada · Five volts";
+            let mut rows = crate::store::TranscriptTurn::legacy(text);
+            v.update_captions(text.into(), rows.clone(), cx);
+            let id = rows[0].turn_id;
+            v.topics.memory = serde_json::json!({"spoken_notes":[{"turn_id":id}]});
+            rows[0].display_text = "Nine volts".into();
+            rows[0].correction = Some(crate::store::Correction {
+                heard: "Five volts".into(),
+                likely: "Nine volts".into(),
+                source: "repair".into(),
+                reason: "astra".into(),
+                confidence: 1.,
+                vocabulary: false,
+            });
+            v.update_captions("[00:01] Ada · Nine volts".into(), rows, cx);
+            assert_eq!(v.session.repair_rechecks, [id]);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn rolling_astra_schedules_cited_repairs_without_paid_verification(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx,|entity,w,cx|{

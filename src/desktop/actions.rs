@@ -1007,6 +1007,7 @@ impl Desktop {
                     v.ui.remove(Page::Costs);
                     v.ui.picker.clear();
                     v.begin_session();
+                    v.session.rolling_audio = rolling;
                     if v.session.initial_words.is_none() {
                         v.session.initial_words = Some(
                             entries(&v.get("words", cx))
@@ -1510,12 +1511,17 @@ impl Desktop {
         self.queue_since(&self.turns.clone(), rows);
     }
 
+    pub(super) fn rolling_audio_active(&self) -> bool {
+        self.session.rolling_audio
+            || self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+    }
+
     pub(super) fn queue_live_repairs(
         &mut self,
         prior: &[store::TranscriptTurn],
         rows: &[store::TranscriptTurn],
     ) {
-        if self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+        if self.rolling_audio_active()
             && self.analysis_enabled()
             && (self.prefs.automatic || self.prefs.auto_notes)
             && rows
@@ -1569,7 +1575,7 @@ impl Desktop {
                 .map(str::to_lowercase)
                 .collect::<Vec<_>>()
         };
-        let rolling = self.astra_backend() == Some(crate::quality::AstraBackend::Rolling);
+        let rolling = self.rolling_audio_active();
         let pending = &self.session.repair_rechecks;
         self.session.repair_rechecks = rows
             .iter()
@@ -1952,7 +1958,7 @@ impl Desktop {
             A::AstraNotes(arg)
                 if idle
                     && self.astra_notes(cx)
-                    && matches!(arg.as_str(), "live" | "audio" | "after") =>
+                    && ["live", "audio", "after"].contains(&arg.as_str()) =>
             {
                 self.ui.menu.clear();
                 self.prefs
