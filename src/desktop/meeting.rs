@@ -1374,14 +1374,16 @@ impl Desktop {
             || (self.last_analysis != self.transcript && self.has_meeting_speech())
         {
             tr("Update pending", "Oczekuję na aktualizację").into()
-        } else if self.session.drafts.ready.is_some() {
-            let at = clock(self.session.drafts.updated_ms);
-            let updated = tr("Listening · Note updated", "Słucham · Aktualizacja notatki");
-            format!("{updated} {at}")
         } else {
             tr("Listening", "Słucham").into()
         };
-        format!("Astra Live · {state}")
+        if self.session.drafts.ready.is_some() {
+            let at = clock(self.session.drafts.updated_ms);
+            let updated = tr("Note updated", "Aktualizacja notatki");
+            format!("Astra Live · {state} · {updated} {at}")
+        } else {
+            format!("Astra Live · {state}")
+        }
     }
 
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {

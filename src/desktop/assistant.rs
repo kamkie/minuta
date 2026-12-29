@@ -2937,31 +2937,38 @@ mod tests {
                     .unwrap()
                     .starts_with("Astra Live · Updating note · ")
             );
-            entity.update(cx, |v, cx| {
-                v.streams.clear();
-                v.meter["ms"] = json!(559_900);
-                let sent = super::Sent {
-                    mode: "memory",
-                    tag: Default::default(),
-                    rows: v.turns.clone(),
-                    snapshot: v.transcript.clone(),
-                    goal: String::new(),
-                    before: vec![],
-                    active: vec![],
-                    first: 0,
-                    cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
-                    more: false,
-                };
-                let data = json!({"phase":"listening","changes":[],"hints":[],"note":"Done."});
-                v.complete_memory(sent, data.to_string(), None, cx);
-                v.meter["ms"] = json!(580_000);
-                cx.notify();
-            });
-            w.render_frame(cx);
-            assert_eq!(
-                w.find(BAR).label(),
-                Some("Astra Live · Listening · Note updated 00:09:19")
-            );
+            for (incoming, state) in [(true, "Update pending"), (false, "Listening")] {
+                entity.update(cx, |v, cx| {
+                    let sent = super::Sent {
+                        mode: "memory",
+                        tag: Default::default(),
+                        rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(),
+                        goal: String::new(),
+                        before: vec![],
+                        active: vec![],
+                        first: 0,
+                        cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                        more: false,
+                    };
+                    let data = json!({"phase":"listening","changes":[],"hints":[],"note":"Done."});
+                    if incoming {
+                        v.captions(
+                            format!("{}\n[09:17] Ada · Another point.", v.transcript),
+                            cx,
+                        );
+                    }
+                    v.streams.clear();
+                    v.meter["ms"] = json!(559_900);
+                    v.complete_memory(sent, data.to_string(), None, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(
+                    w.find(BAR).label(),
+                    Some(format!("Astra Live · {state} · Note updated 00:09:19").as_str())
+                );
+            }
         });
     }
 
