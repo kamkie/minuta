@@ -1305,6 +1305,7 @@ impl Desktop {
             if !more && replay.is_none() && !self.prefs.automatic {
                 self.session.hint_due = None;
                 self.session.urgent = false;
+                self.session.deferred_question = false;
             }
             if hints.is_none() && first == cursor.len() && self.session.note_due.is_none() {
                 self.last_analysis = snapshot;
@@ -1692,6 +1693,7 @@ impl Desktop {
 
         self.session.priority.clear();
         self.session.hint_requested = false;
+        self.session.urgent |= std::mem::take(&mut self.session.deferred_question);
         let direct = std::mem::take(&mut self.session.urgent) && commentary.is_none();
         self.session.hint_due = None;
         self.session.hinted = self.transcript.clone();
@@ -4236,6 +4238,30 @@ mod tests {
                 assert_eq!(g["minuta"]["local_turn_count"],1);
                 assert_eq!(g["minuta"]["models"].as_array().unwrap().len(),1);
                 assert_eq!(g["minuta"]["models"][0]["effort"], "none");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delayed_question_still_requests_a_direct_answer(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.prefs.listen = false;
+                v.topics.memory = json!({"phase":"listening"});
+                v.meter = json!({"ms":3600,"defer_turn":17});
+                v.update_captions(
+                    "[00:01] Ada · How soon?".into(),
+                    vec![TranscriptTurn::new(17, "How soon?")],
+                    cx,
+                );
+                assert!(!v.session.urgent);
+                v.meter["ms"] = json!(v.session.hint_due.unwrap());
+                let g = v.guidance(String::new(), false, cx).unwrap();
+                assert_eq!(g["hint_mode"], "direct");
+                assert!(!v.session.deferred_question);
             })
         });
     }

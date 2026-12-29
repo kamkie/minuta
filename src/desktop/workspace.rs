@@ -129,6 +129,7 @@ pub(super) struct MeetingSession {
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
     pub urgent: bool,
+    pub deferred_question: bool,
     pub hint_due: Option<u64>,
     pub commentary_sent: Option<u64>,
     pub latest_change_ms: u64,

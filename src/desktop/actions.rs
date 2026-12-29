@@ -540,9 +540,8 @@ impl Desktop {
                 }
                 // Coalesce nearby commits, including edits and local speech, in one board request.
                 let defer = self.meter["defer_turn"].as_u64() == Some(row.turn_id);
-                if defer {
-                    self.session.urgent = false;
-                }
+                self.session.deferred_question = defer && self.session.urgent;
+                self.session.urgent &= !defer;
                 self.session.hint_due =
                     Some(ms + self.prefs.turn_delay() + if defer { 500 } else { 0 });
             }
