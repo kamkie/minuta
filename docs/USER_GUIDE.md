@@ -203,7 +203,7 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-In **On device**, automatic updates during passive listening are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, direct questions, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
+In **On device**, automatic updates during passive listening are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, a question mark, two seconds of silence from the computer, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
 
 Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. Outside passive listening, **Fast** (the default) starts analysis immediately after a completed turn. **Balanced** groups turns for 900 ms and **Economy** for 1.8 seconds. A completed remote question can bypass this wait. Minuta includes unfinished captions as context when a turn is ready or when you request help. Caption changes alone do not start analysis. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
 

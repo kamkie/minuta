@@ -346,6 +346,9 @@ pub async fn stream(
         } else {
             live::rms(&p.pcm) > 115.
         };
+        if source == 1 && speech {
+            feed.lock().unwrap().remote_speech_end = next_ms;
+        }
         let finish = phrase.push(&p, speech, adaptive);
         // Coalesce stale previews under load. A final always reaches the worker.
         if finish

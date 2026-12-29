@@ -1075,6 +1075,9 @@ impl Desktop {
         self.mode() == Mode::Device
             && self.topics.memory["phase"] == "listening"
             && ms < self.session.listening_due
+            // Punctuation can be missing on requests. Flush on a pause,
+            // even while the previous reply still describes passive listening.
+            && self.meter["remote_speech_end"].as_u64().is_none_or(|end| ms.saturating_sub(end) < 2000)
             && !note_due
             && !self.session.urgent
             && !self.session.deferred_question
@@ -4279,6 +4282,11 @@ mod tests {
                 v.session.listening_due = 8000;
                 v.captions("[00:00] Ada · First point".into(), cx);
                 assert!(v.batch_listening(2000, false));
+                v.captions("[00:00] Ada · Please share your estimate".into(), cx);
+                v.meter["remote_speech_end"] = json!(2200);
+                assert!(v.batch_listening(4100, false));
+                assert!(!v.batch_listening(4200, false));
+                v.meter["remote_speech_end"] = Value::Null;
                 assert!(!v.batch_listening(8000, false));
                 assert!(!v.batch_listening(2000, true));
                 v.session.hint_requested = true;
