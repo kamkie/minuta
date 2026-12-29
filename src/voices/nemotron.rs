@@ -301,10 +301,12 @@ fn reconcile(
                 .get(&cluster)
                 .and_then(|label| tracks[&offset].labels.iter().position(|v| v == label))
                 .map(|n| n + 1);
-            if !distinct(id, cluster, samples[i].voice, owner) {
+            let evidence = distinct(id, cluster, samples[i].voice, owner);
+            if evidence != super::evidence::VoiceMatch::Distinct {
                 // Agreement on a different offline cluster can resolve an
                 // abstention or a wrong cluster without reviving a drifted ID.
-                if samples[i].cluster != Some(cluster)
+                if evidence == super::evidence::VoiceMatch::Owner
+                    && samples[i].cluster != Some(cluster)
                     && names[&offset]
                         .get(&cluster)
                         .is_some_and(|label| crate::speakers::number(label).is_some())
@@ -493,6 +495,49 @@ mod tests {
             assert_eq!(words[0].1, 2);
         }
     }
+    #[test]
+    fn reconcile_drift_needs_affirmative_owner_evidence() {
+        // A owns most of the offline cluster. B has two live IDs far apart.
+        // Neither the missing voice of A nor B matching itself confirms A.
+        for owner_present in [true, false] {
+            let track = VoiceTrack {
+                spans: vec![(0, 40000, 1), (40000, 46000, 2), (180000, 186000, 3)],
+                labels: (1..=3).map(|id| format!("Speaker {id} (?)")).collect(),
+            };
+            let rows: Vec<_> = [0, 40000, 42000, 44000, 180000, 182000, 184000]
+                .into_iter()
+                .map(|t| (0, t, t + 1500, "test"))
+                .collect();
+            let mut reply = Reply {
+                turns: rows.iter().map(|r| vec![(r.1, 1)]).collect(),
+                vectors: rows
+                    .iter()
+                    .map(|r| {
+                        let mut v = vec![0.; 256];
+                        v[usize::from(r.1 != 0)] = 1.;
+                        (owner_present || r.1 != 0).then_some(v)
+                    })
+                    .collect(),
+                fallback: Default::default(),
+                frames: vec![1; 2325],
+                live: Default::default(),
+            };
+            reply.turns[2][0].1 = 0;
+            let (names, primary) = track.correspondences(&reply.frames, 0, 186000);
+            assert_eq!(names[&1], "Speaker 1 (?)");
+            assert_eq!(primary[1], 1);
+            let overrides = reconcile(
+                &mut reply,
+                &rows,
+                &BTreeMap::from([(0, &track)]),
+                &BTreeMap::from([(0, names)]),
+                &BTreeMap::from([(0, primary)]),
+            );
+            assert!(!overrides.contains_key(&2));
+            assert_eq!(reply.turns[2], [(42000, 0)]);
+        }
+    }
+
     #[test]
     fn reconcile_does_not_restore_distant_live_drift() {
         let track = VoiceTrack {

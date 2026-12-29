@@ -57,12 +57,19 @@ impl Sample {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VoiceMatch {
+    Distinct,
+    Owner,
+    Unclear,
+}
+
 // Compare the mean embeddings across the whole segment. A late live ID
 // can otherwise win every local vote against a speaker last heard minutes ago.
 pub(super) fn distinct_voices(
     samples: &[Sample],
     primary: [u8; 9],
-) -> impl Fn(usize, u8, usize, Option<usize>) -> bool {
+) -> impl Fn(usize, u8, usize, Option<usize>) -> VoiceMatch {
     // Prefer clean references. A short reply with a partial word boundary
     // can still establish a center for its own cluster in their absence.
     let mut centers = std::collections::BTreeMap::<(u8, usize), Vec<f32>>::new();
@@ -98,17 +105,28 @@ pub(super) fn distinct_voices(
     });
     move |id, cluster, live, owner| {
         let Some(a) = centers.get(&(cluster, id)) else {
-            return false;
+            return VoiceMatch::Unclear;
         };
-        (1..=8).all(|other| {
+        let matches = |b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() >= 0.5;
+        if (1..=8).all(|other| {
             if other == id {
                 return true;
             }
             match centers.get(&(cluster, other)) {
-                Some(b) => a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() < 0.5,
+                Some(b) => !matches(b),
                 None => Some(other) != owner && (other != live || primary[other] != cluster),
             }
-        })
+        }) {
+            VoiceMatch::Distinct
+        } else if owner == Some(id)
+            || owner
+                .and_then(|n| centers.get(&(cluster, n)))
+                .is_some_and(|b| matches(b))
+        {
+            VoiceMatch::Owner
+        } else {
+            VoiceMatch::Unclear
+        }
     }
 }
 
@@ -232,11 +250,25 @@ mod tests {
         for id in [0, 1] {
             primary[5] = id;
             let distinct = distinct_voices(&turns, primary);
-            assert!(distinct(5, 1, 4, Some(4)));
-            assert!(!distinct(5, 1, 4, Some(3)));
+            assert_eq!(distinct(5, 1, 4, Some(4)), VoiceMatch::Distinct);
+            assert_eq!(distinct(5, 1, 4, Some(3)), VoiceMatch::Unclear);
         }
         turns[1].vector = vec![0., 1.];
-        assert!(!distinct_voices(&turns, primary)(5, 1, 4, Some(4)));
+        assert_eq!(
+            distinct_voices(&turns, primary)(5, 1, 4, Some(4)),
+            VoiceMatch::Owner
+        );
+    }
+
+    #[test]
+    fn voice_evidence_drift_between_nonowners_does_not_confirm_the_owner() {
+        let turns = [sample(0, 1, 0.), sample(3000, 2, 1.), sample(180000, 3, 1.)];
+        let primary = [0, 1, 1, 1, 0, 0, 0, 0, 0];
+        for rows in [&turns[..], &turns[1..]] {
+            let compare = distinct_voices(rows, primary);
+            assert_eq!(compare(2, 1, 2, Some(1)), VoiceMatch::Unclear);
+            assert_eq!(compare(2, 1, 2, Some(3)), VoiceMatch::Owner);
+        }
     }
 
     #[test]
