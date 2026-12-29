@@ -19,6 +19,7 @@ struct State {
 const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
 Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Aim for 100-180 words with the key facts, measurements, decisions, open issues and actions. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR then one paragraph and <!-- minuta:note --> on its own line followed by concise sections. Private Q&A and hints are coaching context separate from the meeting record.
 For the new turns (index >= first_new), report material changes with an exact quote from text, turn_id, a concise fact, and the existing topic id or a new title. For a new topic, set id to the empty string and give it a descriptive title. For an existing topic copy its exact id. Reuse existing topics when possible. Always capture the first substantive topic. For quote copy a short contiguous substring of the corresponding caption text verbatim before corrections. For corrections provide a short exact unique heard substring and likely replacement in the same spoken language. Check across neighboring captions. Use empty arrays for unchanged fields.
+Track each spoken question using a stable intent, question_text and question_turn_ids. When an answer arrives, use the same intent and topic id with state answered, known and the answer quote. Use speaker_independent for facts independent of identity. Use replaces_id for a revision. Report explicitly dictated notes in spoken_notes. Use empty strings and arrays for absent values, and state open for ordinary observations.
 When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
 
 fn schema(topics: &[Value]) -> Value {
@@ -39,8 +40,13 @@ fn schema(topics: &[Value]) -> Value {
     let n = json!({"type":"integer"});
     object(json!({
         "phase":{"type":"string","enum":["listening","discussion","waiting","return","tangent"]},
+        "role":s,"purpose":s,"suggested_goal":s,
+        "spoken_notes":list(json!({"turn_id":n,"quote":s,"text":s,"replaces_quote":s})),
+        "merge_topics":list(json!({"from":s,"to":s})),
+        "action_results":list(json!({"id":s,"turn_id":n,"quote":s,"outcome":{"type":"string","enum":["completed","tested_passed","tested_failed","tested_unknown","deferred"]}})),
         "corrections":list(json!({"turn_id":n,"heard":s,"likely":s,"reason":s,"confidence":{"type":"number"},"vocabulary":{"type":"boolean"}})),
-        "changes":list(json!({"turn_id":n,"quote":s,"id":{"type":"string","enum":ids},"title":s,"kind":{"type":"string","enum":["question","observation","action","decision","issue","proposal"]},"text":s,"summary":s})),
+        "changes":list(json!({"turn_id":n,"quote":s,"id":{"type":"string","enum":ids},"title":s,"kind":{"type":"string","enum":["question","observation","action","decision","issue","proposal"]},"text":s,"summary":s,
+            "state":{"type":"string","enum":["open","partial","tentative","unknown","answered","negative","deferred"]},"known":s,"gaps":{"type":"array","items":s},"intent":s,"question_text":s,"question_turn_ids":{"type":"array","items":n},"speaker_independent":{"type":"boolean"},"replaces_id":s})),
         "hints":list(json!({"text":s,"kind":{"type":"string","enum":["ask","reply","suggest","clarify","remind","challenge","revisit"]},"intent":s,"topic":{"type":"string","enum":ids},"subject":s,"why":s,"operation":{"type":"string","enum":["merge_topics","none"]},"targets":{"type":"array","items":s}})),
         "addressed":list(json!({"index":n,"turn_id":n,"intent":s,"quote":s,"reason":s,"resolution":{"type":"string","enum":["answered","completed","attempted"]}})),
         "title":s,"note":s
@@ -181,7 +187,7 @@ impl Listener {
         let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
             .await
             .map_err(|e| e.to_string())??;
-        let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary")})).collect::<Vec<_>>();
+        let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
         let prompt = json!({"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
             "goal":extra.goal,"context":extra.meeting_context,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
             "live_hints":extra.guidance["live_hints"],"requested":extra.guidance["requested"],"direction":extra.direction,
