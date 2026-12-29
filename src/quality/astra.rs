@@ -675,6 +675,18 @@ mod tests {
             .unwrap();
         assert!(pcm[..12000].iter().any(|&v| v != 0));
         assert!(pcm[12000..].iter().all(|&v| v == 0));
+        // Repair and Repair all share this manual clip path. Neighbouring
+        // turns may bound the clip or allow up to two seconds of padding.
+        for end in [1000, 3000] {
+            let mut range = rows[0].clone();
+            range.end = end;
+            let manual = range.read_clip(dir.path(), false).unwrap();
+            assert!(!manual.echo_reduced);
+            assert_eq!(manual.pcm.len(), end as usize * 24);
+            for (i, &v) in manual.pcm.iter().enumerate() {
+                assert_eq!(v, if (12000..36000).contains(&i) { 0 } else { 1500 });
+            }
+        }
     }
 
     #[test]

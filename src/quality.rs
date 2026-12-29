@@ -573,8 +573,15 @@ impl Turn {
         let path = dir.join(&self.file);
         let start = self.start - self.offset;
         let length = self.end - self.start;
-        if automatic && self.source == 0 {
-            let mut clip = recording::repair_mic(&path, start, length)?;
+        let mut clip = if automatic && self.source == 0 {
+            recording::repair_mic(&path, start, length)?
+        } else {
+            recording::RepairClip {
+                pcm: recording::clip(&path, self.source, start, length)?,
+                echo_reduced: false,
+            }
+        };
+        if self.source == 0 {
             let frames = clip.pcm.len();
             for &(a, b) in &self.muted_ranges {
                 let index = |ms: u64| {
@@ -586,13 +593,8 @@ impl Turn {
                     clip.pcm[index(a)..index(b)].fill(0);
                 }
             }
-            Ok(clip)
-        } else {
-            Ok(recording::RepairClip {
-                pcm: recording::clip(&path, self.source, start, length)?,
-                echo_reduced: false,
-            })
         }
+        Ok(clip)
     }
 }
 
