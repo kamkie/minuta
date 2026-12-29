@@ -68,6 +68,27 @@ fn failed() -> String {
 }
 impl Engine {
     pub async fn start() -> Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(Some(Worker::start().await?)))))
+    }
+
+    async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
+        // Hold both channels behind the same lock through recovery. Taking the
+        // worker also discards a half-read frame on cancellation.
+        let mut slot = self.0.lock().await;
+        if let Some(mut worker) = slot.take()
+            && let Ok(reply) = worker.decode(pcm, assess).await
+        {
+            *slot = Some(worker);
+            return Ok(reply);
+        }
+        let mut worker = Worker::start().await?;
+        let reply = worker.decode(pcm, assess).await?;
+        *slot = Some(worker);
+        Ok(reply)
+    }
+}
+impl Worker {
+    async fn start() -> Result<Self> {
         let root = check()?;
         let mut command = Command::new(root.join("env/Scripts/python.exe"));
         #[cfg(windows)]
@@ -90,30 +111,25 @@ impl Engine {
         if !matches!(ready.trim(), "vulkan" | "cpu") {
             return Err(failed());
         }
-        Ok(Self(Arc::new(Mutex::new(Some(Worker { child, output })))))
+        Ok(Self { child, output })
     }
-    async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
-        // Cancellation or a partial frame invalidates the wire protocol. Drop
-        // the child in that case instead of handing its next reply to another lane.
-        let mut slot = self.0.lock().await;
-        let mut worker = slot.take().ok_or_else(failed)?;
+    async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
         let mut data = Vec::with_capacity(5 + pcm.len() * 2);
         data.extend((pcm.len() as u32).to_le_bytes());
         data.push(u8::from(assess));
         data.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
         let mut line = String::new();
         timeout(Duration::from_secs(30), async {
-            let input = worker.child.stdin.as_mut().unwrap();
+            let input = self.child.stdin.as_mut().unwrap();
             input.write_all(&data).await?;
             input.flush().await?;
-            worker.output.read_line(&mut line).await
+            self.output.read_line(&mut line).await
         })
         .await
         .map_err(|_| failed())?
         .map_err(|_| failed())?;
         let mut reply: Reading = serde_json::from_str(&line).map_err(|_| failed())?;
         reply.text = reply.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        *slot = Some(worker);
         Ok(reply)
     }
 }
@@ -299,6 +315,30 @@ mod tests {
         drop(c);
         live::local_final(&feed, dir.path(), 0, 2500, 3200, "Hi", true);
         assert_eq!(feed.lock().unwrap().defer_turn, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires the local Cohere runtime"]
+    async fn cohere_worker_recovery() {
+        let engine = Engine::start().await.unwrap();
+        let other = engine.clone();
+        let silence = vec![0; SECOND];
+        engine.decode(&silence, false).await.unwrap();
+        engine
+            .0
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .child
+            .kill()
+            .await
+            .unwrap();
+        let (mic, playback) =
+            tokio::join!(engine.decode(&silence, true), other.decode(&silence, false));
+        mic.unwrap();
+        assert!(playback.unwrap().ended);
+        assert!(engine.0.lock().await.is_some());
     }
 
     #[tokio::test]
