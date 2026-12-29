@@ -164,6 +164,33 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     if !board.memory.is_object() {
         board.memory = json!({});
     }
+    // Only close a typed action when the last two distinct destinations
+    // of that suggestion are being joined. Other hints stay independent.
+    let mut completed = vec![];
+    for (i, h) in opportunities::history(board).iter().enumerate() {
+        if h["operation"] != "merge_topics"
+            || !matches!(
+                opportunities::stage(h),
+                Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
+            )
+        {
+            continue;
+        }
+        let targets = h["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| canonical(board, v.as_str().unwrap_or_default()))
+            .collect::<std::collections::BTreeSet<_>>();
+        if targets.len() == 2 && targets.contains(from) && targets.contains(to) {
+            completed.push(json!({"index":i,"state":h["state"]}));
+        }
+    }
+    for item in &completed {
+        let row = &mut board.memory["history"][item["index"].as_u64().unwrap() as usize];
+        row["state"] = json!(Stage::Addressed);
+        row["completed_merge"] = json!(true);
+    }
     let mut linked = Vec::new();
     let mut moved_pins = Vec::new();
     for (i, h) in board
@@ -196,7 +223,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
-        "evidence":evidence,"linked":linked,"pins":moved_pins,"reopened":reopened,"status":old_status,"progress":old_progress
+        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
     Ok(())
@@ -282,6 +309,16 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
     conversation::sync_questions(dest);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
+    for prior in entry["completed"].as_array().into_iter().flatten() {
+        if let Some(i) = prior["index"].as_u64()
+            && let Some(h) = board.memory["history"].get_mut(i as usize)
+            && h["completed_merge"] == true
+            && opportunities::stage(h) == Some(Stage::Addressed)
+        {
+            h["state"] = prior["state"].clone();
+            h.as_object_mut().unwrap().remove("completed_merge");
+        }
+    }
     let mut pinned = entry["pins"].as_array().cloned().unwrap_or_default();
     for n in entry["linked"]
         .as_array()
@@ -525,6 +562,17 @@ impl Desktop {
     ) -> Result<()> {
         let undoing = sources.is_empty();
         let mut next = self.topics.clone();
+        let fallback;
+        let title = if !undoing && title.trim().is_empty() {
+            fallback = std::iter::once(to)
+                .chain(sources.iter().map(String::as_str))
+                .filter_map(|id| index(&next, id).map(|i| next.topics[i].title.as_str()))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            fallback.as_str()
+        } else {
+            title
+        };
         let mut hints = self.hints.clone();
         let mut affected = Vec::new();
         if undoing {
@@ -580,6 +628,16 @@ impl Desktop {
             }
         }
         for h in &mut hints {
+            if let Some(i) = h.record
+                && let Some(row) = opportunities::history(&next).get(i)
+            {
+                if row["completed_merge"] == true {
+                    h.hidden = true;
+                    h.pinned = false;
+                } else if undoing && self.topics.memory["history"][i]["completed_merge"] == true {
+                    h.hidden = opportunities::stage(row) != Some(Stage::Live);
+                }
+            }
             if let Some(id) = h
                 .record
                 .and_then(|i| opportunities::history(&next).get(i))

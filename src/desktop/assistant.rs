@@ -14,6 +14,7 @@ pub(super) struct Hint {
     pub topic: String,
     pub intent: String,
     pub experiment: String,
+    pub merge_targets: Vec<String>,
     pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
@@ -418,6 +419,17 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .or_else(|| item["id"].as_str())
             .unwrap_or_default()
             .into(),
+        merge_targets: if item["operation"] == "merge_topics" {
+            item["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![]
+        },
         experiment: item["experiment"]
             .as_str()
             .unwrap_or_default()
@@ -434,6 +446,10 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
 }
 pub(super) fn snapshot(h: &Hint) -> Value {
     let mut row = json!({"kind":h.kind,"text":h.text,"id":h.topic,"why":h.why,"intent":h.intent,"ttl_s":h.lifetime.as_secs(),"remaining_s":h.remaining.as_secs()});
+    if !h.merge_targets.is_empty() {
+        row["operation"] = json!("merge_topics");
+        row["targets"] = json!(h.merge_targets);
+    }
     if h.covered_follow_up {
         row["covered_follow_up"] = json!(true);
     }
@@ -877,6 +893,9 @@ impl Desktop {
                         && let Some(history) = h.record
                     {
                         opportunities::change(&mut self.topics, h, Stage::Unaddressed);
+                        if let Some(row) = self.topics.memory["history"].get_mut(history) {
+                            row["expired"] = json!(true);
+                        }
                         expired.push((history, h.lifetime.as_secs(), h.covered_follow_up));
                     }
                 }
@@ -900,7 +919,9 @@ impl Desktop {
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
                 && self.transcript != self.session.initial_text
-                && (self.prefs.automatic || self.prefs.auto_notes)
+                && (self.prefs.automatic
+                    || self.prefs.auto_notes
+                    || self.session.drafts.listener.is_some())
                 && self.has_meeting_speech()
                 && self.last_analysis != self.transcript
                 && !self.session.failed.contains(&"memory")
@@ -928,7 +949,7 @@ impl Desktop {
                     cx,
                 );
                 return;
-            } else if self.session.pending_speakers && !(self.end_after && self.live_drafts(cx)) {
+            } else if self.session.pending_speakers && !(self.end_after && self.astra_notes(cx)) {
                 self.session.pending_speakers = false;
                 self.review(crate::quality::Action::FinishSpeakers, w, cx);
                 return;
@@ -952,6 +973,7 @@ impl Desktop {
                 return;
             } else {
                 self.session.finishing = false;
+                self.session.drafts.listener = None;
                 self.select_saved_notes(cx);
                 if self.summary.is_empty()
                     && !self.topics.topics.is_empty()
@@ -999,6 +1021,7 @@ impl Desktop {
             }
             let preview = self.meter["preview"].as_str().unwrap_or_default();
             if !preview.is_empty()
+                && self.session.drafts.listener.is_none()
                 && !self.prefs.account.is_empty()
                 && self.session.socket_account.is_empty()
                 && self.prefs.automatic
@@ -1044,7 +1067,8 @@ impl Desktop {
                     || self.session.hint_requested && !preview.trim().is_empty());
             let settling = self.session.hint_due.is_some_and(|at| ms < at);
             let analyze = self.session.retry_analysis_at.is_some()
-                || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
+                || (self.prefs.auto_notes || automatic || self.session.drafts.listener.is_some())
+                    && (changed && !settling || note_due);
             // Coalesce passive narration. Local speech and direct questions clear
             // this deadline at commit. A new caption never pushes it further out.
             if (suggest || analyze) && self.batch_listening(ms, note_due) {
@@ -1081,7 +1105,7 @@ impl Desktop {
 
     fn batch_listening(&self, ms: u64, note_due: bool) -> bool {
         self.mode() == Mode::Device
-            && self.topics.memory["phase"] == "listening"
+            && (self.topics.memory["phase"] == "listening" || self.session.remote_batch || self.session.drafts.listener.is_some())
             && ms < self.session.listening_due
             // Punctuation can be missing on requests. Flush on a pause,
             // even while the previous reply still describes passive listening.
@@ -1476,12 +1500,28 @@ impl Desktop {
             self.session.note_due = None;
         }
         let field = format!("{mode}_model");
-        let model = self.get(&field, cx);
+        let live_session = (self.recording || self.session.finishing)
+            && (mode == "memory" || mode == "final")
+            && self.session.drafts.listener.is_some();
+        let model = if live_session {
+            extra.listener = self.session.drafts.listener.clone();
+            extra.note_style = self.get("final_prompt", cx);
+            if mode == "final"
+                && let Some(draft) = &mut extra.draft
+                && let Some(title) = &self.session.drafts.title
+            {
+                draft.text = format!("TITLE: {title}\n{}", draft.text);
+            }
+            self.get("final_model", cx)
+        } else {
+            self.get(&field, cx)
+        };
         extra.effort = self.prefs.effort(&field, &model).to_owned();
         if mode == "memory" && crate::notes::provider(&model) == "gemini" {
             extra.gemini_cache = Some(self.session.gemini_cache.clone());
         }
-        if (self.recording || self.session.finishing)
+        if !live_session
+            && (self.recording || self.session.finishing)
             && matches!(mode, "memory" | "ask")
             && crate::notes::provider(&model) == "openai"
         {
@@ -1802,7 +1842,7 @@ impl Desktop {
         });
 
         let models = ["memory_model"].map(|field| {
-            let model = self.get(field, cx);
+            let model = if self.session.drafts.listener.is_some(){self.get("final_model",cx)}else{self.get(field, cx)};
             let mode = field.trim_end_matches("_model");
             let effort =
                 crate::notes::effort::resolve(&model, mode, self.prefs.effort(field, &model));
@@ -1910,6 +1950,11 @@ impl Desktop {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        if sent.mode == "memory" && guidance.is_object() {
+            guidance["hint_history"]=Value::Array(history.iter().rev().take(8).map(|h|{
+                json!({"topic":h["id"],"intent":h["intent"],"state":h["state"],"expired":h["expired"],"at":h["at"],"qa":h["qa"],"operation":h["operation"],"targets":h["targets"]})
+            }).collect());
+        }
         crate::notes::Extra {
             image,
             direction: if self.recording && matches!(sent.mode, "memory" | "ask") {
@@ -1990,6 +2035,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let mode = sent.mode;
+        let local_save = mode == "final" && request.extra.listener.is_some();
         let model = request.model.clone();
         let after = request.after && mode == "ask";
         let (tx, rx) = mpsc::channel();
@@ -1997,6 +2043,7 @@ impl Desktop {
         let first_delta = tx.first.clone();
         if mode == "memory" && self.recording && self.mode() == Mode::Device {
             self.session.listening_due = self.ms() + self.prefs.pace(16_000);
+            self.session.remote_batch = true;
         }
         self.session.active.insert(mode, sent.tag);
         self.streams.insert(mode, Reply::new(rx));
@@ -2066,6 +2113,7 @@ impl Desktop {
                     .get()
                     .map_or(elapsed, |t| t.duration_since(start).as_millis() as u64);
                 if reply.is_ok()
+                    && !local_save
                     && let Ok(sample) = serde_json::from_value(
                         json!({"wait_ms":wait_ms,"first_ms":first_ms,"total_ms":elapsed}),
                     )
@@ -2699,6 +2747,36 @@ impl Desktop {
         {
             let now = self.ms();
             self.session.hint_due.get_or_insert(now);
+        }
+        if self.session.drafts.listener.is_some()
+            && !sent.more
+            && !rechecking
+            && let Some(data) = analysis_body(&text)
+            && let Some(note) = data["note"].as_str().filter(|s| !s.trim().is_empty())
+        {
+            let end = sent.rows.len();
+            if end <= self.turns.len()
+                && sent.rows.iter().zip(self.turns.iter()).all(|(a, b)| {
+                    a.turn_id == b.turn_id
+                        && a.manual_edit == b.manual_edit
+                        && a.raw_text == b.raw_text
+                })
+            {
+                let prefix = self
+                    .transcript
+                    .lines()
+                    .take(end)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.session.drafts.title = data["title"]
+                    .as_str()
+                    .and_then(|s| s.lines().next())
+                    .map(String::from);
+                self.session.drafts.ready = Some(crate::notes::Draft {
+                    speech: crate::notes::speech(&prefix, &self.turns[..end]),
+                    text: note.to_owned(),
+                });
+            }
         }
         self.last_analysis = if sent
             .rows
@@ -4295,6 +4373,11 @@ mod tests {
                 v.session.listening_due = 8000;
                 v.captions("[00:00] Ada · First point".into(), cx);
                 assert!(v.batch_listening(2000, false));
+                v.topics.memory["phase"] = json!("discussion");
+                v.session.remote_batch = true;
+                assert!(v.batch_listening(2000, false));
+                assert!(!v.batch_listening(8000, false));
+                v.topics.memory["phase"] = json!("listening");
                 v.captions("[00:00] Ada · Please share your estimate".into(), cx);
                 v.meter["remote_speech_end"] = json!(2200);
                 v.meter["remote_processed"] = json!(2200);

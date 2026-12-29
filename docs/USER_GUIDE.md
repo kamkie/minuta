@@ -55,9 +55,12 @@ Local transcription has no provider charge. Cloud transcription, analysis and au
 
 With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes, open **Models and account → Astra meeting notes**. Each account remembers its choice.
 
-- **Live drafts · text** is the default with a ChatGPT plan. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **After Stop** is the default for every account. Astra starts the final note after Stop. Speaker labels can finish in parallel.
+- **Astra Live · one session** uses your local Codex ChatGPT login. Minuta sends batches of eligible speech clips, captions and meeting context to OpenAI. One ephemeral Astra thread checks wording, updates topics and hints, and maintains a readable note in Live notes. At Stop Minuta finishes any outstanding turns and saves the note. An edit that invalidates the note can require another update on that thread. The live option consumes extra plan usage. Questions and voice commands use their existing routes.
+- **Live drafts · text** is optional. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
 - **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
-- **After Stop** is the default for API key billing. This keeps the original workflow with one final synthesis after speaker refinement. Choosing either live mode can incur additional plan usage or API charges.
+
+A completed topic merge retires suggestions targeting the merged topics. Without a title, Minuta combines the titles of the source and destination. Undo restores the previous title. Expired hints are labeled separately from outstanding questions.
 
 At Stop, Minuta sends the last matching draft, the remaining speech and current meeting context to the final model. Changing text, speaker attribution or mute status in a covered turn invalidates the draft. If no matching draft is ready, Minuta sends the full transcript. Only the final note goes into the saved summary. Manual note regeneration always uses the complete transcript.
 
@@ -215,7 +218,7 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-In **On device**, automatic updates during passive listening are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, a question mark, two seconds of silence from the computer, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
+In **On device**, automatic updates during continuous remote speech, including when the last analysis labeled the meeting a discussion, are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, a question mark, two seconds of silence from the computer, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
 
 Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. Outside passive listening, **Fast** (the default) starts analysis immediately after a completed turn. **Balanced** groups turns for 900 ms and **Economy** for 1.8 seconds. A completed remote question can bypass this wait. Minuta includes unfinished captions as context when a turn is ready or when you request help. Caption changes alone do not start analysis. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
 

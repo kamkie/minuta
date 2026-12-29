@@ -987,6 +987,39 @@ async fn assist(
             &id,
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
+        if let Some(listener) = &request.extra.listener {
+            if !doc.transcript.is_empty() || seed.is_empty() {
+                let current = store::document(&dir)?;
+                let material = store::final_material(&dir, &current, &request.glossary)?;
+                seed = listener.reconcile(app, &dir, &id, material).await?;
+            }
+            let suggested_title = notes::take_title(&mut seed);
+            let meeting = store::read(&dir)?;
+            if !meeting.manual.trim().is_empty() {
+                seed.push_str(&format!(
+                    "\n\n### {}\n{}",
+                    crate::i18n::tr("My notes", "Moje notatki"),
+                    meeting.manual
+                ));
+            }
+            for q in store::questions(&dir)? {
+                if q.question_in_note {
+                    seed.push_str(&format!("\n\n{}", q.question));
+                }
+                if q.in_note
+                    && let Some(answer) = q.answer
+                {
+                    seed.push_str(&format!("\n\n{answer}"));
+                }
+            }
+            let _guard = app.billing.lock().unwrap();
+            store::replace(&dir.join("summary.md"), &seed)?;
+            store::export(&dir)?;
+            return Ok(AssistReply {
+                text: seed,
+                suggested_title,
+            });
+        }
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
             let previous = if previous.is_empty() {
@@ -1099,20 +1132,24 @@ async fn assist(
         None
     };
     let task = request.mode.as_str();
-    let mut reply = notes::ask(
-        &key,
-        &request.model,
-        task,
-        &request.prompt,
-        &request.previous,
-        text,
-        &request.question,
-        &request.extra,
-        |part| {
-            let _ = on_delta.send(part.to_owned());
-        },
-    )
-    .await?;
+    let mut reply = if let Some(listener) = &request.extra.listener {
+        listener.update(app, &dir, &id, &request.extra).await?
+    } else {
+        notes::ask(
+            &key,
+            &request.model,
+            task,
+            &request.prompt,
+            &request.previous,
+            text,
+            &request.question,
+            &request.extra,
+            |part| {
+                let _ = on_delta.send(part.to_owned());
+            },
+        )
+        .await?
+    };
     let save_answer = if let (Some(index), Ok(answer)) = (question_index, &mut reply.text) {
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();

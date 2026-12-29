@@ -411,9 +411,21 @@ impl Desktop {
                     format!("{} · {}", t("Pending"), h.label()),
                     Self::hint_accent(cx),
                 ),
+                Some(Stage::Unaddressed) if r["expired"] == true => (
+                    format!(
+                        "{} · {}",
+                        tr("Expired hint", "Wygasła podpowiedź"),
+                        h.label()
+                    ),
+                    cx.theme().colors.muted_foreground,
+                ),
                 Some(Stage::Live | Stage::Unaddressed) => (
                     format!("{} · {}", t("Unaddressed"), h.label()),
                     cx.theme().colors.warning,
+                ),
+                Some(Stage::Addressed) if r["completed_merge"] == true => (
+                    tr("Merged", "Połączono").to_owned(),
+                    cx.theme().colors.primary,
                 ),
                 Some(Stage::Addressed) if r["resolution"]["outcome"] == "tested_unknown" => (
                     tasks::Outcome::TestedUnknown.label().to_string(),
@@ -805,6 +817,9 @@ impl Desktop {
                         .rev()
                         .find(|(_, r)| r["id"] == key && r["intent"] == q.intent)
                     && let Some(label) = match opportunities::stage(r) {
+                        Some(Stage::Unaddressed) if r["expired"] == true => {
+                            Some(tr("Expired hint", "Wygasła podpowiedź"))
+                        }
                         Some(Stage::Unaddressed) => Some(t("Unaddressed")),
                         Some(Stage::Pending) => Some(t("Pending")),
                         Some(Stage::Live) => Some(t("Hint")),

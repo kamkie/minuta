@@ -314,6 +314,7 @@ fn metadata(event: &Value) -> Option<Value> {
             | "hint_preview"
             | "hint_cleared"
             | "hint_expired"
+            | "astra_live"
             | "model_usage"
             | "request_started"
             | "request_finished"

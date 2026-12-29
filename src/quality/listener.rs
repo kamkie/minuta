@@ -1,0 +1,271 @@
+//! One ephemeral Codex thread owns the live board, audio corrections and note.
+//! The recording stays on disk. Send only eligible, committed speech clips.
+use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, recording, store};
+use crate::{App, diagnostics, notes};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Default)]
+pub struct Listener(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    thread: Option<(Server, String)>,
+    heard: BTreeSet<u64>,
+    sequence: u64,
+}
+
+const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
+Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Aim for 100-180 words with the key facts, measurements, decisions, open issues and actions. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR then one paragraph and <!-- minuta:note --> on its own line followed by concise sections. Private Q&A and hints are coaching context separate from the meeting record.
+For the new turns (index >= first_new), report material changes with an exact quote from text, turn_id, a concise fact, and the existing topic id or a new title. For a new topic, set id to the empty string and give it a descriptive title. For an existing topic copy its exact id. Reuse existing topics when possible. Always capture the first substantive topic. For quote copy a short contiguous substring of the corresponding caption text verbatim before corrections. For corrections provide a short exact unique heard substring and likely replacement in the same spoken language. Check across neighboring captions. Use empty arrays for unchanged fields.
+When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
+
+fn schema(topics: &[Value]) -> Value {
+    let ids = std::iter::once("")
+        .chain(topics.iter().filter_map(|t| t["id"].as_str()))
+        .collect::<Vec<_>>();
+    let object = |fields: Value| {
+        let keys = fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        json!({"type":"object","properties":fields,"required":keys,"additionalProperties":false})
+    };
+    let list = |fields| json!({"type":"array","items":object(fields)});
+    let s = json!({"type":"string"});
+    let n = json!({"type":"integer"});
+    object(json!({
+        "phase":{"type":"string","enum":["listening","discussion","waiting","return","tangent"]},
+        "corrections":list(json!({"turn_id":n,"heard":s,"likely":s,"reason":s,"confidence":{"type":"number"},"vocabulary":{"type":"boolean"}})),
+        "changes":list(json!({"turn_id":n,"quote":s,"id":{"type":"string","enum":ids},"title":s,"kind":{"type":"string","enum":["question","observation","action","decision","issue","proposal"]},"text":s,"summary":s})),
+        "hints":list(json!({"text":s,"kind":{"type":"string","enum":["ask","reply","suggest","clarify","remind","challenge","revisit"]},"intent":s,"topic":{"type":"string","enum":ids},"subject":s,"why":s,"operation":{"type":"string","enum":["merge_topics","none"]},"targets":{"type":"array","items":s}})),
+        "addressed":list(json!({"index":n,"turn_id":n,"intent":s,"quote":s,"reason":s,"resolution":{"type":"string","enum":["answered","completed","attempted"]}})),
+        "title":s,"note":s
+    }))
+}
+
+fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<Vec<Turn>> {
+    let live = app
+        .recording
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| s.meeting.id == id)
+        .map(|s| (s.feed.clone(), s.audio_file.clone()));
+    if let Some((feed, file)) = live {
+        let through = recording::duration_ms(&dir.join(&file)).unwrap_or_default();
+        return astra::rolling::snapshot(&feed.lock().unwrap(), &file, through);
+    }
+    let doc = store::document(dir)?;
+    let meeting = store::read(dir)?;
+    let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language)?;
+    Ok(archive
+        .sheet
+        .turns
+        .into_iter()
+        .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
+        .collect())
+}
+
+fn audio(
+    dir: &Path,
+    turns: Vec<Turn>,
+    ids: &BTreeSet<u64>,
+) -> store::Result<(Vec<u8>, Vec<Value>)> {
+    let mut wav = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            ..crate::audio::SPEC
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let mut map = Vec::new();
+    let mut cursor = 0;
+    for t in turns {
+        let Some(row) = &t.layer else { continue };
+        if !ids.contains(&row.turn_id) || t.end <= t.start || t.end - t.start > 30_000 {
+            continue;
+        }
+        let Ok(mut clip) = t.read_clip(dir, true) else {
+            continue;
+        };
+        let samples = ((t.end - t.start) * 24) as usize;
+        // The last capture packet may have been padded to the 50 ms grid.
+        if clip.pcm.is_empty() || clip.pcm.len() + 1200 < samples {
+            continue;
+        }
+        clip.pcm.resize(samples, 0);
+        for sample in clip.pcm {
+            writer.write_sample(sample).map_err(|e| e.to_string())?;
+        }
+        let end = cursor + t.end - t.start;
+        map.push(json!({"turn_id":row.turn_id,"start":cursor,"end":end}));
+        cursor = end;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    Ok((
+        if map.is_empty() {
+            vec![]
+        } else {
+            wav.into_inner()
+        },
+        map,
+    ))
+}
+
+impl Listener {
+    // When the saved transcript was edited after the last accepted batch,
+    // reconcile the current document on the same thread.
+    pub async fn reconcile(
+        &self,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        material: String,
+    ) -> Result<String, notes::Failure> {
+        let mut state = self.0.lock().await;
+        let (server, thread) = state.thread.as_mut().ok_or_else(|| {
+            crate::i18n::tr("Astra Live did not start.", "Astra Live nie wystartowała.")
+        })?;
+        let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
+        let prompt = format!(
+            "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions.\n{material}"
+        );
+        let result = server
+            .update(thread, prompt, vec![], schema, &mut |charge| {
+                crate::update_bill(app, dir, id, |report| {
+                    report.record("final", MODEL, charge, true);
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(String::from)?;
+        let data: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
+        let note = data["note"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| crate::i18n::tr("Empty note.", "Pusta notatka."))?;
+        Ok(format!(
+            "TITLE: {}\n{note}",
+            data["title"].as_str().unwrap_or_default()
+        ))
+    }
+
+    pub async fn update(
+        &self,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        extra: &notes::Extra,
+    ) -> Result<notes::Reply, notes::Failure> {
+        let mut state = self.0.lock().await;
+        if state.thread.is_none() {
+            let mut server = Server::start().await.map_err(String::from)?;
+            let thread = server.meeting(GUIDE).await.map_err(String::from)?;
+            state.thread = Some((server, thread));
+        }
+        let ids = extra
+            .turns
+            .iter()
+            .filter(|t| t["muted"] != true && t["display_text"].is_null())
+            .filter_map(|t| t["turn_id"].as_u64())
+            .filter(|id| !state.heard.contains(id))
+            .collect();
+        let turns = candidates(app, dir, id)?;
+        let folder = dir.to_owned();
+        let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
+            .await
+            .map_err(|e| e.to_string())??;
+        let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary")})).collect::<Vec<_>>();
+        let prompt = json!({"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
+            "goal":extra.goal,"context":extra.meeting_context,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
+            "live_hints":extra.guidance["live_hints"],"requested":extra.guidance["requested"],"direction":extra.direction,
+            "hint_history":extra.guidance["hint_history"],"last_qa":extra.last_qa,"active_hints":extra.active_hints,"hint_style":extra.hint_preferences});
+        let mut billed = None;
+        let (server, thread) = state.thread.as_mut().unwrap();
+        let answer = server
+            .update(
+                thread,
+                prompt.to_string(),
+                wav,
+                schema(&topics),
+                &mut |charge| {
+                    billed = Some(charge);
+                    Ok(())
+                },
+            )
+            .await;
+        state.sequence += 1;
+        diagnostics::log_event(
+            app,
+            id,
+            json!({"kind":"astra_live","request_id":state.sequence,"turns":map.len(),"ok":answer.is_ok()}),
+        );
+        let billed_usage = billed.is_some();
+        let charge = billed.unwrap_or_else(|| crate::pricing::price(MODEL, &Value::Null));
+        let text = match answer {
+            Ok(text) => text,
+            Err(error) => {
+                if billed_usage {
+                    crate::update_bill(app, dir, id, |report| {
+                        report.record("memory", MODEL, charge, true);
+                        Ok(())
+                    })?;
+                }
+                return Err(String::from(error).into());
+            }
+        };
+        state
+            .heard
+            .extend(map.iter().filter_map(|r| r["turn_id"].as_u64()));
+        Ok(notes::Reply {
+            plan: true,
+            charge,
+            text: Ok(text),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_audio_keeps_short_final_packet_and_excludes_unselected_speech() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
+        for _ in 0..2360 {
+            writer.write_sample(777i16).unwrap();
+            writer.write_sample(123i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let turn = |id, start| Turn {
+            start,
+            end: start + 50,
+            source: 1,
+            file: "audio.wav".into(),
+            layer: Some(store::TranscriptTurn::new(id, "speech")),
+            ..Default::default()
+        };
+        let (wav, map) = audio(
+            dir.path(),
+            vec![turn(1, 0), turn(2, 50)],
+            &BTreeSet::from([2]),
+        )
+        .unwrap();
+        assert_eq!(map, vec![json!({"turn_id":2,"start":0,"end":50})]);
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
+        let samples = reader
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples.len(), 1200);
+        assert!(samples[..1160].iter().all(|n| *n == 123));
+        assert!(samples[1160..].iter().all(|n| *n == 0));
+    }
+}

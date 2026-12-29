@@ -434,8 +434,11 @@ fn live_astra_profile_and_draft_lifecycle(cx: &mut TestAppContext) {
             v.session.mode = Some(super::Mode::Device);
             v.set("final_model", "gpt-6.3-astra", w, cx);
             v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
+            assert_eq!(v.draft_mode(), "after");
+            assert!(!v.live_drafts(cx));
+            v.click(A::AstraNotes("session".into()), w, cx);
+            assert_eq!(v.draft_mode(), "session");
             assert!(v.live_drafts(cx));
-            assert_eq!(v.draft_mode(), "live");
             v.click(A::AstraNotes("audio".into()), w, cx);
             assert_eq!(v.draft_mode(), "audio");
             let (prefs, error) = Preferences::recover(&v.backend.root);
@@ -666,6 +669,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
                 topic: String::new(),
                 intent: String::new(),
                 experiment: String::new(),
+                merge_targets: vec![],
                 kind: "ask".into(),
                 why: String::new(),
                 hidden: true,
@@ -4245,6 +4249,28 @@ async fn explicit_topic_route_replay() {
             assert_eq!(intent.text, "Koszt");
         }
     }
+}
+
+#[gpui_kit::test]
+fn voice_merge_names_both_subjects_and_resolves_only_matching_hints(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,w,cx|entity.update(cx,|v,cx|{
+        cost_review(v,w,cx);
+        let mut h=super::assistant::hint_from(&serde_json::json!({"kind":"suggest","topic":"cost","text":"Combine costs and budget","intent":"combine","operation":"merge_topics","targets":["cost","budget"]})).unwrap();
+        super::opportunities::record(&mut v.topics,&mut h,770000,None,super::Stage::Live);
+        let i=h.record.unwrap();
+        v.hints.push(h);
+        let intent=Intent::parse(r#"{"action":"merge_topics","topic_ids":["budget","cost"],"text":""}"#).unwrap();
+        v.execute_voice(intent,w,cx).unwrap();
+        assert!(v.topics.topics.iter().any(|t|t.title=="Budget review + Cloud costs"));
+        assert_eq!(v.topics.memory["history"][i]["state"],"addressed");
+        assert!(v.hints.last().unwrap().hidden);
+        assert_ne!(v.topics.memory["history"][0]["state"],"addressed");
+        v.execute_voice(Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).unwrap(),w,cx).unwrap();
+        assert_eq!(v.topics.memory["history"][i]["state"],"live");
+        assert!(!v.hints.last().unwrap().hidden);
+        assert!(v.topics.topics.iter().any(|t|t.title=="Budget review"));
+    }));
 }
 
 #[gpui_kit::test]

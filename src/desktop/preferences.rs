@@ -504,11 +504,13 @@ impl Desktop {
             d=d.child(tr("Astra meeting notes","Notatki ze spotkania z Astrą"))
                 .child(self.menu(A::AstraNotes,mode,vec![
                     ("after",tr("After Stop","Po zatrzymaniu").into()),
+                    ("session",tr("Astra Live · one session","Astra Live · jedna sesja").into()),
                     ("live",tr("Live drafts · text","Szkice na żywo · tekst").into()),
                     ("audio",tr("Live drafts + audio via Codex","Szkice na żywo + audio przez Codex").into())
                 ],cx))
                 .child(self.small(match mode {
-                    "after"=>tr("Astra writes the note after speaker analysis.","Astra przygotuje notatkę po analizie mówców."),
+                    "session"=>tr("Codex sends speech clips to OpenAI using its ChatGPT login. One Astra thread corrects captions and updates hints, topics and the meeting note as you speak. Stop saves the last update.","Codex wysyła fragmenty mowy do OpenAI przez swoje konto ChatGPT. W jednej sesji Astra poprawia napisy i aktualizuje podpowiedzi, tematy i notatkę. Stop zapisuje ostatnią aktualizację."),
+                    "after"=>tr("Astra writes the note after Stop. Speaker labels can finish in parallel.","Astra przygotuje notatkę po zatrzymaniu. Mówcy mogą być rozpoznawani równolegle."),
                     "audio"=>tr("Every 20 seconds, Codex sends settled recordings to OpenAI using its ChatGPT login. Astra drafts from text every 4 minutes using the notes account.","Co 20 sekund Codex wysyła zakończone wypowiedzi do OpenAI przez swoje konto ChatGPT. Co 4 minuty Astra tworzy szkic z tekstu przez konto notatek."),
                     _=>tr("Astra updates the draft from text every 4 minutes. Extra requests use your notes plan or API key. Speaker labels can finish after the note.","Co 4 minuty Astra aktualizuje szkic z tekstu. Dodatkowe zapytania korzystają z planu lub klucza API dla notatek. Oznaczenia mówców mogą być gotowe później.")
                 }));
@@ -588,6 +590,13 @@ impl Desktop {
                 ("ask_model", "Questions during and after meetings"),
                 ("final_model", "Final note"),
             ] {
+                if id == "memory_model" && self.astra_notes(cx) && self.draft_mode() == "session" {
+                    d = d.child(self.small(tr(
+                        "Topics and hints · Astra Live via Codex",
+                        "Tematy i podpowiedzi · Astra Live przez Codex",
+                    )));
+                    continue;
+                }
                 let value = self.get(id, cx);
                 let label = if value.is_empty() {
                     t("Choose a model").to_owned()

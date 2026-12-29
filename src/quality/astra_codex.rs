@@ -1,5 +1,5 @@
-//! One hidden Codex App Server per pass. Each audio window gets its own
-//! ephemeral thread, with native audio input and no workspace or tools.
+//! One hidden Codex App Server per pass. Standalone transcription uses
+//! isolated windows. Astra Live retains a single ephemeral meeting thread.
 use super::astra_api::MODEL;
 use crate::{i18n::tr, pricing, store};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -195,6 +195,36 @@ impl Server {
         self.rpc.expected_login = login;
     }
 
+    pub(super) async fn meeting(&mut self, instructions: &str) -> Result<String> {
+        timeout(
+            Duration::from_secs(20),
+            self.rpc
+                .start_thread("You are Minuta's live meeting assistant.", instructions),
+        )
+        .await
+        .map_err(|_| deadline())?
+    }
+
+    pub(super) async fn update(
+        &mut self,
+        thread: &str,
+        text: String,
+        wav: Vec<u8>,
+        schema: Value,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
+    ) -> Result<String> {
+        let mut input = vec![json!({"type":"text","text":text})];
+        if !wav.is_empty() {
+            let mut url = String::from("data:audio/wav;base64,");
+            STANDARD.encode_string(wav, &mut url);
+            input.push(json!({"type":"audio","url":url}));
+        }
+        let params = json!({"threadId":thread,"effort":"low","input":input,"outputSchema":schema});
+        self.rpc
+            .run(thread, params, Duration::from_secs(90), bill)
+            .await
+    }
+
     pub async fn transcribe(
         &mut self,
         wav: Vec<u8>,
@@ -257,6 +287,7 @@ struct Rpc<R, W> {
     writer: W,
     id: u64,
     expected_login: Option<String>,
+    previous_usage: Option<(String, Value)>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
@@ -266,6 +297,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             writer,
             id: 0,
             expected_login: None,
+            previous_usage: None,
         }
     }
 
@@ -330,6 +362,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     }
 
     async fn thread(&mut self) -> Result<String> {
+        self.start_thread(
+            "You transcribe recorded speech.",
+            "Return the timestamped transcript in the requested JSON schema.",
+        )
+        .await
+    }
+
+    async fn start_thread(&mut self, role: &str, instructions: &str) -> Result<String> {
         let auth = self
             .call("account/read", json!({"refreshToken":false}))
             .await?;
@@ -348,14 +388,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .to_owned()
             .into());
         }
-        let started=self.call("thread/start",json!({
-            "model":MODEL, "modelProvider":"openai", "allowProviderModelFallback":false,
-            "sandbox":"read-only","approvalPolicy":"never",
-            "ephemeral":true,"isolatedDynamicTools":true,"environments":[],
-            "selectedCapabilityRoots":[],"dynamicTools":[],
-            "baseInstructions":"You transcribe recorded speech.",
-            "developerInstructions":"Return the timestamped transcript in the requested JSON schema."
-        })).await?;
+        let started = self
+            .call(
+                "thread/start",
+                json!({
+                    "model":MODEL, "modelProvider":"openai", "allowProviderModelFallback":false,
+                    "sandbox":"read-only","approvalPolicy":"never",
+                    "ephemeral":true,"isolatedDynamicTools":true,"environments":[],
+                    "selectedCapabilityRoots":[],"dynamicTools":[],
+                    "baseInstructions":role, "developerInstructions":instructions
+                }),
+            )
+            .await?;
         if started["model"] != MODEL
             || started["modelProvider"] != "openai"
             || started["thread"]["ephemeral"] != true
@@ -430,6 +474,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .filter(|s| !s.is_empty())
             .ok_or_else(unavailable)?;
         let mut answer = None;
+        let mut cumulative = Value::Null;
         loop {
             let event = self.next().await?;
             let p = &event["params"];
@@ -456,7 +501,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                 Some("thread/tokenUsage/updated")
                     if p["turnId"] == id && p["tokenUsage"]["total"].is_object() =>
                 {
-                    *usage = p["tokenUsage"]["total"].clone()
+                    let total = &p["tokenUsage"]["total"];
+                    cumulative = total.clone();
+                    *usage = usage_delta(
+                        total,
+                        self.previous_usage
+                            .as_ref()
+                            .filter(|(id, _)| id == thread)
+                            .map(|(_, v)| v),
+                    );
                 }
                 Some("item/completed")
                     if p["turnId"] == id
@@ -466,6 +519,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     answer = p["item"]["text"].as_str().map(str::to_owned);
                 }
                 Some("turn/completed") if p["turn"]["id"] == id => {
+                    if !usage.is_null() {
+                        self.previous_usage = Some((thread.to_owned(), cumulative.clone()));
+                    }
                     if p["turn"]["status"] != "completed" {
                         return Err(failure(&p["turn"]["error"]));
                     }
@@ -475,6 +531,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             }
         }
     }
+}
+
+fn usage_delta(total: &Value, previous: Option<&Value>) -> Value {
+    let mut usage = total.clone();
+    if let Some(prior) = previous {
+        for key in [
+            "inputTokens",
+            "cachedInputTokens",
+            "outputTokens",
+            "reasoningOutputTokens",
+            "cacheWriteInputTokens",
+        ] {
+            if let (Some(n), Some(old)) = (total[key].as_u64(), prior[key].as_u64()) {
+                usage[key] = json!(n.checked_sub(old).unwrap_or(n));
+            }
+        }
+    }
+    usage
 }
 
 fn charge(usage: &Value) -> pricing::Charge {
@@ -491,6 +565,17 @@ fn charge(usage: &Value) -> pricing::Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_thread_bills_the_increment_only() {
+        let first = json!({"inputTokens":1200,"cachedInputTokens":600,"outputTokens":220});
+        let total = json!({"inputTokens":3100,"cachedInputTokens":1800,"outputTokens":395});
+        let delta = usage_delta(&total, Some(&first));
+        assert_eq!(
+            delta,
+            json!({"inputTokens":1900,"cachedInputTokens":1200,"outputTokens":175})
+        );
+        assert_eq!(usage_delta(&first, None), first);
+    }
     fn stream(events: &[Value]) -> Vec<u8> {
         events
             .iter()
