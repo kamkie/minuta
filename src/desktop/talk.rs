@@ -286,20 +286,25 @@ impl Desktop {
         if self.session.talk.is_some()
             || !self.recording
             || self.paused
-            || !self.prefs.analysis
+            || !self.analysis_enabled()
             || self.session.voice_pending
             || !self.can_ask()
         {
             return Ok(());
         }
-        let (audio, settings, meeting) = {
+        let (audio, settings, meeting, engine) = {
             let slot = self.backend.recording.lock().unwrap();
             let s = slot
                 .as_ref()
                 .filter(|s| Some(&s.meeting.id) == self.id.as_ref())
                 .ok_or_else(|| tr("No active meeting.", "Brak aktywnego spotkania.").to_owned())?;
             let settings = s.settings.borrow().clone();
-            (s.recorder.hold()?, settings, s.feed.clone())
+            (
+                s.recorder.hold()?,
+                settings,
+                s.feed.clone(),
+                s.engine.clone(),
+            )
         };
         let ms = self.ms();
         let target = if destination == Destination::Question {
@@ -321,7 +326,7 @@ impl Desktop {
         self.task(
             w, cx,
             move |_| async move {
-                let listen = live::dictate(audio, settings, &worker);
+                let listen = live::dictate(audio, settings, &worker, engine);
                 tokio::pin!(listen);
                 let result = tokio::select! {
                     result = &mut listen => {
@@ -346,7 +351,7 @@ impl Desktop {
                 let sent = v.session.talk.as_ref().is_some_and(|t| !t.holding);
                 v.end_talk(true,cx);
                 let result = result.flatten().and_then(|text| {
-                    if !sent || target.account != v.prefs.account || !v.prefs.analysis || !v.recording || v.paused {
+                    if !sent || target.account != v.prefs.account || !v.analysis_enabled() || !v.recording || v.paused {
                         return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
                     }
                     if text.trim().is_empty(){return Err(tr("Nothing heard. Hold and try again.","Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.").into())}
@@ -384,7 +389,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if self.session.voice_pending || !self.prefs.analysis {
+        if self.session.voice_pending || !self.analysis_enabled() {
             return Err(tr(
                 "Voice commands unavailable.",
                 "Polecenia głosowe są niedostępne.",
@@ -441,7 +446,7 @@ impl Desktop {
                         return;
                     }
                 };
-                if !v.prefs.analysis
+                if !v.analysis_enabled()
                     || v.prefs.account != target.account
                     || v.session.stopping
                     || v.recording != recording
@@ -643,7 +648,7 @@ impl Desktop {
                 continue;
             }
             if matches!(op, UseTurn::Ask | UseTurn::Thread | UseTurn::Command)
-                && !self.prefs.analysis
+                && !self.analysis_enabled()
             {
                 continue;
             }

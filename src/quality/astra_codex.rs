@@ -191,6 +191,10 @@ impl Server {
         Ok(server)
     }
 
+    pub(super) fn expect_login(&mut self, login: Option<String>) {
+        self.rpc.expected_login = login;
+    }
+
     pub async fn transcribe(
         &mut self,
         wav: Vec<u8>,
@@ -199,7 +203,9 @@ impl Server {
         bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         if !self.reusable {
+            let identity = self.rpc.expected_login.clone();
             *self = Self::start().await?;
+            self.rpc.expected_login = identity;
         }
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
@@ -226,10 +232,31 @@ impl Server {
     }
 }
 
+pub async fn review_login() -> store::Result<String> {
+    let mut server = Server::start().await?;
+    let auth = timeout(
+        Duration::from_secs(10),
+        server
+            .rpc
+            .call("account/read", json!({"refreshToken":false})),
+    )
+    .await
+    .map_err(|_| deadline())??;
+    if auth["account"]["type"] != "chatgpt" {
+        return Err(sign_in().into());
+    }
+    auth["account"]["email"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| sign_in().into())
+}
+
 struct Rpc<R, W> {
     reader: BufReader<R>,
     writer: W,
     id: u64,
+    expected_login: Option<String>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
@@ -238,6 +265,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             reader: BufReader::new(reader),
             writer,
             id: 0,
+            expected_login: None,
         }
     }
 
@@ -307,6 +335,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .await?;
         if auth["account"]["type"] != "chatgpt" {
             return Err(sign_in());
+        }
+        if self
+            .expected_login
+            .as_deref()
+            .is_some_and(|login| Some(login) != auth["account"]["email"].as_str())
+        {
+            return Err(tr(
+                "The Codex account changed. Start the review again.",
+                "Zmieniono konto Codex. Uruchom weryfikację ponownie.",
+            )
+            .to_owned()
+            .into());
         }
         let started=self.call("thread/start",json!({
             "model":MODEL, "modelProvider":"openai", "allowProviderModelFallback":false,
@@ -529,7 +569,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Checks the local Codex login, sends no meeting data"]
+    async fn review_login_probe() {
+        assert!(!review_login().await.unwrap().is_empty());
+    }
+    #[tokio::test]
     async fn astra_codex_verifies_account_and_model_before_sending_audio() {
+        let input = stream(&[
+            json!({"id":1,"result":{"account":{"type":"chatgpt","email":"new@example.org"}}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        rpc.expected_login = Some("old@example.org".into());
+        assert!(rpc.thread().await.is_err());
+        assert_eq!(rpc.id, 1);
         for account in [Value::Null, json!({"type":"apiKey"})] {
             let input = stream(&[json!({"id":1,"result":{"account":account}})]);
             let mut rpc = Rpc::new(input.as_slice(), Vec::new());

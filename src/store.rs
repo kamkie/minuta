@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
 pub struct Meeting {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_meeting: bool,
     pub id: String,
     pub title: String,
     pub language: String,
@@ -1257,6 +1259,7 @@ mod tests {
     #[test]
     fn manual_export_round_trip_preserves_external_edits_and_line_endings() {
         let meeting = Meeting {
+            private_meeting: false,
             id: "20260101000000000".into(),
             title: "Session".into(),
             duration: 60000,
@@ -1469,6 +1472,7 @@ mod tests {
         save(
             dir,
             &Meeting {
+                private_meeting: false,
                 id: "20261214120000999".into(),
                 title: "Demo".into(),
                 language: "en".into(),
@@ -1511,6 +1515,7 @@ mod tests {
         save(
             &dir,
             &Meeting {
+                private_meeting: false,
                 id: "20261214120000999".into(),
                 title: "Plan".into(),
                 language: "pl".into(),

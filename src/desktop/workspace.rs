@@ -16,7 +16,12 @@ pub(super) fn hint_key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-type Prepared = (store::MeetingTopics, Vec<documents::Reference>, String);
+type Prepared = (
+    store::MeetingTopics,
+    Vec<documents::Reference>,
+    String,
+    Option<Mode>,
+);
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
@@ -37,6 +42,8 @@ pub(super) enum Split {
 }
 #[derive(Default)]
 pub(super) struct MeetingSession {
+    pub mode: Option<Mode>,
+    pub private_meeting: bool,
     pub mixed_voices: std::rc::Rc<BTreeMap<u64, String>>,
     pub pause_revision: u64,
     pub direction: String,
@@ -122,6 +129,7 @@ pub(super) struct MeetingSession {
     pub hinted: String,
     pub active_question: Option<QuestionDraft>,
     pub urgent: bool,
+    pub deferred_question: bool,
     pub hint_due: Option<u64>,
     pub commentary_sent: Option<u64>,
     pub latest_change_ms: u64,
@@ -147,6 +155,7 @@ pub(super) struct MeetingSession {
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub reviews: BTreeMap<String, super::astra_review::ReviewState>,
     pub panels: Vec<Page>,
     pub hidden: bool,
     pub modal: Option<Page>,
@@ -507,7 +516,7 @@ impl Desktop {
             }
             A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
             A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
-            A::Fold if !self.prefs.analysis || self.ui.no_hints => self.ui.no_notes = true,
+            A::Fold if !self.analysis_enabled() || self.ui.no_hints => self.ui.no_notes = true,
             A::Fold => self.ui.folded = !self.ui.folded,
             A::ShowWhy => self.session.why = !self.session.why,
             A::UndoHint => {
@@ -782,7 +791,7 @@ impl Desktop {
                         (self.session.expanded_covered.as_ref() != Some(&key)).then_some(key);
                 }
             }
-            A::Bring(i) if self.recording && self.prefs.analysis => {
+            A::Bring(i) if self.recording && self.analysis_enabled() => {
                 self.save_topics(cx)?;
                 if let Some(topic) = self.topics.topics.get(i) {
                     self.session.priority = topic.fields["id"].as_str().unwrap_or_default().into();

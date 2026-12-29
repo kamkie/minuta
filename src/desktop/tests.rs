@@ -329,6 +329,7 @@ impl Fixture {
         crate::store::save(
             &dir,
             &crate::store::Meeting {
+                private_meeting: false,
                 id: id.into(),
                 title: "Review".into(),
                 language: "pl".into(),
@@ -385,6 +386,171 @@ impl Fixture {
         .unwrap();
     }
 }
+#[gpui_kit::test]
+fn meeting_mode_overrides_only_the_active_account_and_preserves_advanced(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = true;
+            v.set("speech", "whisper", w, cx);
+            v.click(A::MeetingMode("private".into()), w, cx);
+            assert!(v.private_meeting());
+            assert!(!v.analysis_enabled());
+            assert_eq!(v.config(cx).model, crate::cohere::ID);
+            v.click(A::SaveMode, w, cx);
+            let (p, error) = Preferences::recover(&v.backend.root);
+            assert!(error.is_empty());
+            assert_eq!(p.profiles["personal"]["meeting_mode"], "private");
+            assert_eq!(p.fields["speech"], "whisper");
+            assert!(p.analysis);
+            v.click(A::MeetingMode("custom".into()), w, cx);
+            assert_eq!(v.config(cx).model, "whisper");
+            assert!(v.analysis_enabled());
+            v.click(A::MeetingMode("cloud".into()), w, cx);
+            assert_eq!(v.config(cx).model, "gemini-transcribe-live-1");
+            v.click(A::MeetingMode("reset".into()), w, cx);
+            assert!(v.config(cx).private_meeting);
+            v.set_profile("work", w, cx).unwrap();
+            assert!(v.private_meeting());
+            assert_eq!(v.default_mode(), super::Mode::Custom);
+            v.click(A::MeetingMode("reset".into()), w, cx);
+            assert_eq!(v.mode(), super::Mode::Custom);
+            v.set_profile("personal", w, cx).unwrap();
+            assert!(v.private_meeting());
+            assert_eq!(v.saved_field("speech", cx), "whisper");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn device_setup_and_private_override_survive_account_selection(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs
+                .profiles
+                .entry(String::new())
+                .or_default()
+                .insert("meeting_mode".into(), "device".into());
+            v.set_profile("personal", w, cx).unwrap();
+            assert_eq!(v.mode(), super::Mode::Device);
+            assert_eq!(v.config(cx).model, crate::cohere::ID);
+            v.click(A::MeetingMode("private".into()), w, cx);
+            v.set_profile("work", w, cx).unwrap();
+            assert!(v.config(cx).private_meeting);
+            assert!(!v.analysis_enabled());
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn history_preserves_prepared_private_mode(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.click(A::MeetingMode("private".into()), w, cx);
+            v.click(A::Open(ID.into()), w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.id.as_deref(), Some(ID));
+            assert!(!v.private_meeting());
+            v.click(A::New, w, cx);
+            assert!(v.id.is_none());
+            assert!(v.config(cx).private_meeting);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn failed_astra_save_can_be_retried_without_another_request(cx: &mut TestAppContext) {
+    use super::astra_review::ReviewState;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let archive =
+                crate::quality::Archive::load(&v.backend.root.join(ID), &v.transcript, 8200, "pl")
+                    .unwrap();
+            let review = crate::quality::Review::fixture(archive);
+            v.ui.reviews
+                .insert(ID.into(), ReviewState::Ready(Box::new(review)));
+            *v.backend.processing.lock().unwrap() = true;
+            v.click(A::ApplyReview, w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert!(matches!(v.ui.reviews.get(ID), Some(ReviewState::Ready(_))));
+            assert!(v.transcript.contains("Test"));
+            *v.backend.processing.lock().unwrap() = false;
+            v.click(A::ApplyReview, w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, _, cx| {
+        let v = entity.read(cx);
+        assert!(v.transcript.contains("Revised"), "{}", v.message);
+        assert!(!v.ui.reviews.contains_key(ID));
+    });
+}
+
+#[gpui_kit::test]
+fn private_archive_stays_offline_on_reopen_and_resume(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let dir = v.backend.root.join(ID);
+            let mut m = crate::store::read(&dir).unwrap();
+            m.private_meeting = true;
+            crate::store::save(&dir, &m).unwrap();
+            v.click(A::Open(ID.into()), w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.analysis = true;
+            v.click(A::MeetingMode("cloud".into()), w, cx);
+            v.click(A::ReviewLogin, w, cx);
+            assert!(v.ui.reviews.is_empty());
+            assert!(!v.analysis_enabled());
+            v.begin_session();
+            assert!(v.config(cx).private_meeting);
+            assert_eq!(v.config(cx).model, crate::cohere::ID);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn incomplete_local_question_defers_only_its_own_hint(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.meter = serde_json::json!({"ms":3600,"defer_turn":17});
+            let first = crate::store::TranscriptTurn::new(17, "How?");
+            v.update_captions("[00:01] Ada · How?".into(), vec![first.clone()], cx);
+            assert!(v.transcript.contains("How?"));
+            assert!(!v.session.urgent);
+            assert_eq!(
+                v.session.hint_due,
+                Some(v.ms() + v.prefs.turn_delay() + 500)
+            );
+            v.update_captions(
+                "[00:01] Ada · How?\n[00:04] Ada · How soon?".into(),
+                vec![first, crate::store::TranscriptTurn::new(18, "How soon?")],
+                cx,
+            );
+            assert!(v.session.urgent);
+            assert_eq!(v.session.hint_due, Some(v.ms() + v.prefs.turn_delay()));
+        })
+    });
+}
+
 #[gpui_kit::test]
 fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
@@ -2250,6 +2416,7 @@ async fn record_and_resume_loopback() {
     let mut previous = 0;
     for _ in 0..2 {
         let cfg = Settings {
+            private_meeting: false,
             model: "whisper".into(),
             account: "personal".into(),
             languages: vec!["pl".into()],
@@ -3057,6 +3224,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
             dir,
             updates,
             Default::default(),
+            None,
         ));
         let start = Instant::now();
         let mut revision = 0;
@@ -3191,6 +3359,9 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
 #[ignore = "checks runtimes beside a portable build using MINUTA_TEST_HOME"]
 fn portable_speech_runtimes() {
     crate::whisper::check().unwrap();
+    if std::env::var_os("MINUTA_EXPECT_COHERE").is_some() {
+        crate::cohere::check().unwrap();
+    }
     assert!(crate::voices::installed());
     if std::env::var_os("MINUTA_EXPECT_NEMOTRON").is_some() {
         assert!(crate::voices::enhanced());

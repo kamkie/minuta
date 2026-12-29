@@ -627,7 +627,7 @@ mod tests {
                     "delay":"low","keywords":[],"context":""
                 }))
                 .unwrap(),
-                AstraBackend::Rolling,
+                AstraPass::Automatic(AstraBackend::Rolling),
                 |_, _| panic!(),
                 |_| panic!(),
                 &mut false,

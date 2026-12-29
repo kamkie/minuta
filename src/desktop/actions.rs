@@ -38,6 +38,12 @@ pub(super) enum UiAction {
     ForgetDevice(usize, String),
     NoiseReduction(live::NoiseReduction),
     Speech(String),
+    MeetingMode(String),
+    SaveMode,
+    ReviewLogin,
+    RunReview,
+    ApplyReview,
+    DismissReview,
     AstraAfterStop(String),
     Add(usize),
     Toggle(Flag),
@@ -302,7 +308,7 @@ impl Desktop {
             return;
         };
         self.session.voice_seen.insert(turn);
-        if !self.prefs.analysis {
+        if !self.analysis_enabled() {
             return;
         }
         self.session.voice_pending = true;
@@ -349,7 +355,7 @@ impl Desktop {
                 if !v.recording
                     || v.paused
                     || !v.can_ask()
-                    || !v.prefs.analysis
+                    || !v.analysis_enabled()
                     || v.prefs.account != account
                     || !feed.lock().unwrap().command_eligible(turn)
                 {
@@ -416,7 +422,7 @@ impl Desktop {
         self.prefs.fields = SETTINGS
             .iter()
             .filter_map(|(k, _)| {
-                let value = self.get(k, cx);
+                let value = self.saved_field(k, cx);
                 (!k.ends_with("_prompt") || value != prompt(k)).then(|| (k.to_string(), value))
             })
             .collect();
@@ -428,6 +434,7 @@ impl Desktop {
     }
     pub(super) fn config(&self, cx: &App) -> live::Settings {
         live::Settings {
+            private_meeting: self.private_meeting(),
             account: self.prefs.account.clone(),
             model: self.get("speech", cx).trim().into(),
             languages: entries(&self.get("languages", cx).to_lowercase()),
@@ -532,7 +539,11 @@ impl Desktop {
                     run.skip_reply = true;
                 }
                 // Coalesce nearby commits, including edits and local speech, in one board request.
-                self.session.hint_due = Some(ms + self.prefs.turn_delay());
+                let defer = self.meter["defer_turn"].as_u64() == Some(row.turn_id);
+                self.session.deferred_question = defer && self.session.urgent;
+                self.session.urgent &= !defer;
+                self.session.hint_due =
+                    Some(ms + self.prefs.turn_delay() + if defer { 500 } else { 0 });
             }
         }
         if let Some(run) = &mut self.session.hint_run {
@@ -803,9 +814,14 @@ impl Desktop {
                             v.topics.clone(),
                             std::mem::take(&mut v.session.files),
                             v.get("topic", cx),
+                            match v.mode() {
+                                mode @ (Mode::Private | Mode::Device) => Some(mode),
+                                _ => v.session.mode,
+                            },
                         ));
                     }
                     v.clear(w, cx);
+                    v.session.private_meeting = m.private_meeting;
                     v.id = Some(id);
                     v.meter = json!({"ms":m.duration,"costs":saved.document.costs});
                     v.set("title", m.title, w, cx);
@@ -854,6 +870,8 @@ impl Desktop {
         self.hints.retain(|h| h.pinned && !h.hidden);
         let old = std::mem::take(&mut self.session);
         self.session = MeetingSession {
+            mode: old.mode,
+            private_meeting: old.private_meeting,
             voice_entries: old.voice_entries,
             files: old.files,
             failed_questions: old.failed_questions,
@@ -898,7 +916,7 @@ impl Desktop {
         let cfg = self.config(cx);
         let rolling = self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
             && cfg.model == "gpt-live-transcribe";
-        if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
+        if !crate::cohere::local(&cfg.model) && !live::speech_model(&cfg.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
         }
         let title = self.get("title", cx);
@@ -936,6 +954,7 @@ impl Desktop {
                     v.id = Some(id);
                     v.editing = None;
                     v.speaker_target = None;
+                    v.session.private_meeting = v.private_meeting();
                     v.recording = true;
                     v.paused = false;
                     v.session.dismissed_meter_error = None;
@@ -1030,7 +1049,7 @@ impl Desktop {
                         v.learn(w, cx);
                     }
                 }
-                v.end_after = v.prefs.analysis && v.prefs.final_notes;
+                v.end_after = v.analysis_enabled() && v.prefs.final_notes;
                 v.session.finishing = true;
                 v.reload(w, cx);
                 v.refresh(w, cx);
@@ -1165,6 +1184,7 @@ impl Desktop {
                         }
                         if let Some(text) = data["text"].take().as_str() {
                             v.meter["ms"] = data["ms"].clone();
+                            v.meter["defer_turn"] = data["defer_turn"].clone();
                             if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
                                 let mixed = serde_json::from_value::<BTreeMap<u64, String>>(
                                     data["mixedVoices"].take(),
@@ -1185,7 +1205,9 @@ impl Desktop {
                         if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
                             v.session.dismissed_meter_error = None;
                         }
-                        if v.meter["preview"] != data["preview"] {
+                        if v.meter["preview"] != data["preview"]
+                            || v.meter["stable"] != data["stable"]
+                        {
                             let last = v.lines.len();
                             v.list.remeasure_items(last..last + 1);
                         }
@@ -1445,7 +1467,7 @@ impl Desktop {
         rows: &[store::TranscriptTurn],
     ) {
         if self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
-            && self.prefs.analysis
+            && self.analysis_enabled()
             && (self.prefs.automatic || self.prefs.auto_notes)
             && rows
                 .iter()
@@ -1541,9 +1563,10 @@ impl Desktop {
         );
         let speakers = matches!(&action, Edit::FinishSpeakers)
             || (automatic && std::mem::take(&mut self.session.pending_speakers));
+        let applying = matches!(&action, Edit::ApplyReview(_)).then(|| id.clone());
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
         let proofreader = (automatic
-            && self.prefs.analysis
+            && self.analysis_enabled()
             && (self.prefs.automatic || self.prefs.auto_notes)
             && !self.session.failed.contains(&"memory"))
         .then(|| self.get("memory_model", cx));
@@ -1602,6 +1625,10 @@ impl Desktop {
                 v.progress = None;
                 v.ui.progress_count = None;
                 if let Ok((data, text, rows, costs)) = r {
+                    if let Some(key) = applying {
+                        v.ui.reviews.remove(&key);
+                        v.session.quality_filter = "repaired".into();
+                    }
                     v.meter["costs"] = json!(costs);
                     if let Some(warning) = data["warning"].as_str().filter(|s| !s.is_empty()) {
                         if !v.message.is_empty() {
@@ -1628,7 +1655,7 @@ impl Desktop {
                     if automatic
                         && changed
                         && v.session.finishing
-                        && v.prefs.analysis
+                        && v.analysis_enabled()
                         && (v.prefs.automatic || v.prefs.auto_notes)
                     {
                         v.queue_repairs(&rows);
@@ -1725,6 +1752,30 @@ impl Desktop {
     fn command(&mut self, action: A, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
+        if matches!(action, A::Start | A::MeetingMode(_) | A::Profile(_))
+            && matches!(
+                self.ui.reviews.get(&id),
+                Some(super::astra_review::ReviewState::Running)
+            )
+        {
+            return Err(tr(
+                "Astra is still reviewing this recording.",
+                "Astra nadal sprawdza to nagranie.",
+            )
+            .into());
+        }
+        if self.private_meeting()
+            && matches!(
+                action,
+                A::RetryAudio | A::Repair | A::RepairAll | A::Transcribe(_)
+            )
+        {
+            return Err(tr(
+                "Online repair is off for private meetings.",
+                "Naprawa online jest wyłączona dla prywatnych spotkań.",
+            )
+            .into());
+        }
         if matches!(action, A::Tab(_) | A::Folder | A::ShowTasks) {
             if let Err(e) = self.save_personal(cx) {
                 self.message = e;
@@ -1737,6 +1788,9 @@ impl Desktop {
             return Err(e);
         }
         match action {
+            A::ReviewLogin | A::RunReview | A::ApplyReview | A::DismissReview => {
+                self.review_action(action, w, cx)
+            }
             A::SavePersonal => self.save_personal(cx)?,
             A::RevertPersonal => {
                 if self.session.manual_save_failed
@@ -1774,7 +1828,8 @@ impl Desktop {
             A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);
-                if let Some((topics, files, draft)) = self.ui.prepared.take() {
+                if let Some((topics, files, draft, mode)) = self.ui.prepared.take() {
+                    self.session.mode = mode;
                     self.set("goal", topics.goal.clone(), w, cx);
                     self.topics = topics;
                     self.session.files = files;
@@ -1820,7 +1875,23 @@ impl Desktop {
             {
                 self.edit_audio(action, w, cx)?
             }
-            A::AstraAfterStop(arg) if idle => {
+            A::MeetingMode(value) if idle && !self.session.private_meeting => {
+                self.ui.menu.clear();
+                self.session.mode = (value != "reset").then(|| Mode::parse(&value));
+                self.update_rates(cx);
+                self.sync_models(w, cx);
+            }
+            A::SaveMode if idle && !self.session.private_meeting => {
+                let mode = self.mode();
+                self.prefs
+                    .profiles
+                    .entry(self.prefs.account.clone())
+                    .or_default()
+                    .insert("meeting_mode".into(), mode.id().into());
+                self.persist(cx)?;
+                self.session.mode = None;
+            }
+            A::AstraAfterStop(arg) if idle && self.mode() == Mode::Custom => {
                 self.ui.menu.clear();
                 let account = self.prefs.account.clone();
                 if account.is_empty() || (arg == "api" && !self.astra_key()) {
@@ -1842,7 +1913,7 @@ impl Desktop {
                 }
                 self.persist(cx)?;
             }
-            A::Speech(arg) if idle => {
+            A::Speech(arg) if idle && self.mode() == Mode::Custom => {
                 self.ui.menu.clear();
                 self.set("speech", arg, w, cx);
                 self.update_rates(cx);
@@ -2524,7 +2595,7 @@ impl Desktop {
                 return Ok(());
             }
             Flag::Polish => &mut self.prefs.polish_context,
-            Flag::Analysis if idle => &mut self.prefs.analysis,
+            Flag::Analysis if idle && !self.private_meeting() => &mut self.prefs.analysis,
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,

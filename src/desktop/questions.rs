@@ -108,7 +108,7 @@ impl Desktop {
                     card = card.child(self.merge_offer(a, b, false, cx));
                 }
             }
-            if q.answer.is_none() && self.prefs.analysis {
+            if q.answer.is_none() && self.analysis_enabled() {
                 let failed = self
                     .session
                     .failed_questions
@@ -171,7 +171,7 @@ impl Desktop {
         if self.ui.command_notice && self.ui.notice.is_some() {
             d = d.child(self.notice_view(None, true, cx));
         }
-        if !self.prefs.analysis {
+        if !self.analysis_enabled() {
             return d.child(self.small(t("Analysis is off. Enable it in Models and account to ask questions via the API."))).child(self.button(A::Panel(Page::Models),t("Models and account"),cx));
         }
         if !self.recording {
@@ -326,7 +326,7 @@ impl Desktop {
                     .gap_1()
                     .flex_shrink_0()
                     .flex_wrap()
-                    .when(self.recording && self.prefs.analysis && !self.paused, |r| {
+                    .when(self.recording && self.analysis_enabled() && !self.paused, |r| {
                         r.child(self.talk_button(talk::Destination::Question, cx))
                     })
                     .child(

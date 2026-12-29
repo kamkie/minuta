@@ -323,7 +323,7 @@ impl Desktop {
     pub(super) fn live_notes(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let state = &self.ui.notes;
-        let ai = self.prefs.analysis;
+        let ai = self.analysis_enabled();
         let header = row()
             .gap_1p5()
             .flex_shrink_0()
@@ -405,7 +405,7 @@ impl Desktop {
                 cx,
             )
             .when(
-                self.prefs.analysis && !self.paused && !state.personal_closed,
+                self.analysis_enabled() && !self.paused && !state.personal_closed,
                 |h| h.child(self.talk_button(talk::Destination::Note, cx)),
             )
             .when(

@@ -1,0 +1,50 @@
+"""One local transcribe.cpp session shared by both audio sources."""
+
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+from contextlib import ExitStack
+
+import numpy as np
+
+
+def main():
+    root = Path.cwd()
+    native = root / "transcribe-native-windows-x86_64-cpu-vulkan"
+    os.environ["TRANSCRIBE_LIBRARY"] = str(native / "transcribe.dll")
+    with ExitStack() as stack:
+        stack.enter_context(os.add_dll_directory(str(native)))
+        import transcribe_cpp as tc
+
+        tc.set_log_callback(lambda *_: None)
+        backend = "vulkan" if any(d.kind == "vulkan" for d in tc.backends()) else "cpu"
+        model = stack.enter_context(tc.Model(root / "cohere.gguf", backend=backend))
+        speech = stack.enter_context(model.session(n_threads=4))
+        turn_model = stack.enter_context(tc.Model(root / "turn.gguf", backend=backend))
+        turn = stack.enter_context(turn_model.turn_session(n_threads=4))
+        # Compile shaders before opening capture so first-use latency cannot
+        # fill the packet queue.
+        silence = np.zeros(16000, dtype=np.float32)
+        speech.run(silence, timestamps="none")
+        turn.run(silence)
+        print(backend, flush=True)
+        pipe = sys.stdin.buffer
+        while header := pipe.read(5):
+            count, assess = struct.unpack("<IB", header)
+            if not 0 < count <= 8 * 24000:
+                raise ValueError("Invalid sample count")
+            pcm = np.frombuffer(pipe.read(count * 2), dtype="<i2", count=count)
+            a, b, c = pcm[:count // 3 * 3].astype(np.int32).reshape(-1, 3).T
+            pairs = np.stack((2 * a + b, b + 2 * c), axis=1)
+            audio = (pairs / 3).astype(np.int16).ravel().astype(np.float32) / 32768
+            if len(audio) < 16000:
+                audio = np.pad(audio, (0, 16000 - len(audio)))
+            text = speech.run(audio, timestamps="none").text
+            ended = not assess or turn.run(audio).ended
+            print(json.dumps({"text": text, "ended": bool(ended)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

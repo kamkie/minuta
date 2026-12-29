@@ -12,6 +12,13 @@ mod astra;
 mod astra_api;
 mod astra_codex;
 pub use astra::rolling::Rolling;
+pub use astra_codex::review_login;
+mod proposal;
+pub use proposal::{Review, prepare_review};
+pub enum AstraPass {
+    Automatic(AstraBackend),
+    Review(String),
+}
 pub mod context;
 mod verification;
 pub use verification::{Background, ProofUsage, review_reading};
@@ -1006,7 +1013,8 @@ impl Archive {
             rows.push(serde_json::json!({
                 "line_index":(!t.line.is_empty()).then_some(line_index),"id":id,"start":t.start,"end":t.end,"source":t.source,
                 "speaker":t.speaker(),"text":t.text(),"issue":issue,"unknown":unnamed,
-                "manual":t.manual,"estimated":t.estimated,"repaired":t.repaired
+                "manual":t.manual,"estimated":t.estimated,"repaired":t.repaired,
+                "original":t.layer.as_ref().filter(|r|!t.private_audio && !live::muted_line(&t.line) && r.raw_text!=t.text()).map(|r|&r.raw_text)
             }));
             line_index += usize::from(!t.line.is_empty());
         }
@@ -1190,6 +1198,8 @@ fn speech_range(pcm: &[i16]) -> Option<(u64, u64, u64)> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    #[serde(skip)]
+    ApplyReview(Box<Review>),
     Inspect,
     ImproveSpeakers,
     FinishSpeakers,
@@ -1305,6 +1315,7 @@ impl Archive {
     }
     pub fn edit(&mut self, action: Action) -> Result<()> {
         match action {
+            Action::ApplyReview(review) => review.apply(self)?,
             Action::Undo => {
                 self.sheet = self.undo.take().ok_or(crate::i18n::tr(
                     "Nothing to undo.",

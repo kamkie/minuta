@@ -14,6 +14,7 @@ impl Desktop {
         let enabled = match choice(String::new()) {
             A::Delay(_) => self.delay_enabled(cx),
             A::AstraAfterStop(_) => self.idle() && !self.prefs.account.is_empty(),
+            A::MeetingMode(_) => self.idle() && !self.session.private_meeting,
             A::Profile(_) | A::Speech(_) | A::KeyAccount(_) => self.idle(),
             _ => true,
         };
@@ -291,6 +292,9 @@ impl Desktop {
     }
     pub(super) fn astra_backend(&self) -> Option<crate::quality::AstraBackend> {
         use crate::quality::AstraBackend;
+        if self.mode() != Mode::Custom {
+            return None;
+        }
         if self.prefs.astra_rolling.contains(&self.prefs.account) {
             Some(AstraBackend::Rolling)
         } else if self.prefs.astra_codex.contains(&self.prefs.account) {
@@ -309,7 +313,8 @@ impl Desktop {
     }
 
     pub(super) fn auto_audio_repair(&self) -> bool {
-        self.prefs.auto_repair
+        self.mode() == Mode::Custom
+            && self.prefs.auto_repair
             && self.astra_backend() != Some(crate::quality::AstraBackend::Rolling)
     }
 
@@ -334,10 +339,18 @@ impl Desktop {
                 "gemini-3.5-transcribe-live",
                 "Gemini · gemini-3.5-transcribe-live".into(),
             ),
+            (
+                crate::cohere::ID,
+                tr(
+                    "Cohere Transcribe 2 · local live preview",
+                    "Cohere Transcribe 2 · lokalny podgląd na żywo",
+                )
+                .into(),
+            ),
             ("whisper", t("Whisper · local, per phrase").into()),
         ];
         for (id, label) in &mut options {
-            if *id != "whisper" {
+            if !crate::cohere::local(id) {
                 let origin = if self.models.get(*id) == Some(&"speech") {
                     t("Listed by provider")
                 } else {
@@ -363,8 +376,17 @@ impl Desktop {
                 },
                 cx,
             ))
-            .child(t("Transcript"))
-            .child(self.menu(A::Speech, &speech, options, cx));
+            .child(self.profile_options(cx))
+            .when(self.mode() == Mode::Custom, |d| {
+                d.child(t("Transcript"))
+                    .child(self.menu(A::Speech, &speech, options, cx))
+            });
+        if speech == crate::cohere::ID && self.accounts["cohere"] == false {
+            d = d.child(self.small(tr(
+                "Install local transcription with cohere.ps1, then refresh devices.",
+                "Zainstaluj lokalną transkrypcję przez cohere.ps1 i odśwież urządzenia.",
+            )));
+        }
         if self.recording {
             d=d.child(self.small(t("Transcript model locked until Stop. Analysis models and effort apply on the next request.")));
             d = d.child(
@@ -375,7 +397,8 @@ impl Desktop {
                 }),
             );
         }
-        d = d
+        if self.analysis_enabled() {
+            d = d
             .child(t("Topics & Hints cadence"))
             .child(self.menu(
                 A::Cadence,
@@ -393,7 +416,8 @@ impl Desktop {
                 ["32000","64000","96000","128000","192000","272000"].into_iter()
                     .map(|n|(n,format!("{}k {}",&n[..n.len()-3],t("tokens")))).collect(),cx))
             .child(self.small(t("After this many input tokens, the next update starts from the meeting board and recent speech.")));
-        if speech != "whisper" {
+        }
+        if !crate::cohere::local(&speech) {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];
             if let Some(rate) = info["rate"].as_f64() {
@@ -418,7 +442,9 @@ impl Desktop {
             }
             d = d.child(self.small(labels.join(" · ")));
         }
-        d = d.child(self.button(A::Picker("browse"), t("Browse all provider models"), cx));
+        if self.mode() == Mode::Custom {
+            d = d.child(self.button(A::Picker("browse"), t("Browse all provider models"), cx));
+        }
         if speech.starts_with("gpt-") && speech.contains("-live") {
             d=d.child(t("Latency")).child(self.menu(A::Delay,&self.get("delay",cx),[("minimal","Minimal"),("low","Low"),("medium","Medium"),("high","High · more context"),("xhigh","Highest")].map(|(k,v)|(k,t(v).into())).to_vec(),cx))
           .child(self.small(t("Minimal displays captions sooner. Higher latency gives the model more context.")));
@@ -443,7 +469,7 @@ impl Desktop {
         }
         let installed = self.accounts["voices"] == true;
         d = d
-            .child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx))
+            .when(!self.private_meeting(),|d|d.child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx)))
             .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
             .child(self.small(t("Open the transcript in Teams to match names to speech.")))
             .child(self.check(
@@ -464,45 +490,49 @@ impl Desktop {
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));
         }
-        use crate::quality::AstraBackend;
-        let current = match self.astra_backend() {
-            Some(AstraBackend::Rolling) => "rolling",
-            Some(AstraBackend::Codex) => "codex",
-            Some(AstraBackend::Api) => "api",
-            None => "off",
-        };
-        let mut sources = vec![
-            ("off", tr("Off", "Wyłączona").into()),
-            (
-                "codex",
-                tr(
-                    "After Stop · ChatGPT via Codex",
-                    "Po zatrzymaniu · ChatGPT przez Codex",
-                )
-                .into(),
-            ),
-        ];
-        if speech == "gpt-live-transcribe" || current == "rolling" {
-            sources.push((
-                "rolling",
-                tr(
-                    "Live + after Stop · ChatGPT via Codex",
-                    "Na żywo i po zatrzymaniu · ChatGPT przez Codex",
-                )
-                .into(),
-            ));
+        if self.private_meeting() {
+            return d;
         }
-        if self.astra_key() || current == "api" {
-            sources.push((
-                "api",
-                tr(
-                    "After Stop · OpenAI API key",
-                    "Po zatrzymaniu · Klucz API OpenAI",
-                )
-                .into(),
-            ));
-        }
-        d=d.child(tr("Astra transcription","Transkrypcja Astrą"))
+        if self.mode() == Mode::Custom {
+            use crate::quality::AstraBackend;
+            let current = match self.astra_backend() {
+                Some(AstraBackend::Rolling) => "rolling",
+                Some(AstraBackend::Codex) => "codex",
+                Some(AstraBackend::Api) => "api",
+                None => "off",
+            };
+            let mut sources = vec![
+                ("off", tr("Off", "Wyłączona").into()),
+                (
+                    "codex",
+                    tr(
+                        "After Stop · ChatGPT via Codex",
+                        "Po zatrzymaniu · ChatGPT przez Codex",
+                    )
+                    .into(),
+                ),
+            ];
+            if speech == "gpt-live-transcribe" || current == "rolling" {
+                sources.push((
+                    "rolling",
+                    tr(
+                        "Live + after Stop · ChatGPT via Codex",
+                        "Na żywo i po zatrzymaniu · ChatGPT przez Codex",
+                    )
+                    .into(),
+                ));
+            }
+            if self.astra_key() || current == "api" {
+                sources.push((
+                    "api",
+                    tr(
+                        "After Stop · OpenAI API key",
+                        "Po zatrzymaniu · Klucz API OpenAI",
+                    )
+                    .into(),
+                ));
+            }
+            d=d.child(tr("Astra transcription","Transkrypcja Astrą"))
             .child(self.menu(A::AstraAfterStop,current,sources,cx))
             .child(self.small(match current {
                 "rolling" if speech != "gpt-live-transcribe" => tr("Live corrections require GPT Live. Codex will check the recording after Stop only. Automatic paid audio repair stays off.",
@@ -515,23 +545,24 @@ impl Desktop {
                 "api"=>tr("Sends recorded speech to OpenAI using this profile’s paid API key.","Wysyła nagraną mowę do OpenAI przez płatne API tego profilu."),
                 _=>tr("Optional second pass. Live captions stay unchanged.","Opcjonalna druga transkrypcja. Napisy na żywo działają bez zmian."),
             }));
-        if speech.starts_with("gpt-") && current != "rolling" {
-            d = d.child(self.toggle(
+            if speech.starts_with("gpt-") && current != "rolling" {
+                d = d.child(self.toggle(
                 Flag::AutoRepair,
                 t("Check and repair the transcript"),
                 p.auto_repair,
                 cx,
             )).child(self.small(t("Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies.")));
+            }
         }
         d = d
             .child(heading(t("Meeting analysis"), c.muted_foreground).mt_3())
             .child(self.toggle(
                 Flag::Analysis,
                 t("Hints, questions and summaries"),
-                p.analysis,
+                self.analysis_enabled(),
                 cx,
             ));
-        if p.analysis {
+        if self.analysis_enabled() {
             for (id, title) in [
                 ("memory_model", "Live analysis · Topics and Hints"),
                 ("ask_model", "Questions during and after meetings"),

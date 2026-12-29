@@ -729,6 +729,7 @@ fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
 
 fn config() -> Settings {
     Settings {
+        private_meeting: false,
         account: "test".into(),
         model: "gpt-live-transcribe".into(),
         languages: vec!["pl".into(), "en".into()],
@@ -1215,6 +1216,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
     );
     assert!(feed.lock().unwrap().preview().is_empty());
     let m = crate::store::Meeting {
+        private_meeting: false,
         context: String::new(),
         id: "20261214120000999".into(),
         title: "Plan".into(),

@@ -11,7 +11,7 @@ pub(super) struct RetryTurn {
 
 impl Desktop {
     fn preview_model(&self, line: &str, cx: &Context<Self>) -> Option<String> {
-        (self.prefs.analysis
+        (self.analysis_enabled()
             && self.prefs.auto_repair
             && (self.prefs.automatic || self.prefs.auto_notes)
             && !self.session.failed.contains(&"memory")
@@ -21,6 +21,9 @@ impl Desktop {
     }
 
     pub(super) fn audio_retry_control(&self, cx: &Context<Self>) -> Div {
+        if self.private_meeting() {
+            return column();
+        }
         let mut d = column().gap_1();
         if let Some(retry) = &self.session.reinterpret {
             d = d
@@ -313,7 +316,7 @@ impl Desktop {
         self.meeting_event(json!({"kind":"reinterpret_applied","turn_id":id}));
         self.ui
             .confirm(tr("Transcript corrected", "Poprawiono transkrypcję"));
-        if self.prefs.analysis && self.has_meeting_speech() {
+        if self.analysis_enabled() && self.has_meeting_speech() {
             self.session.recheck = Some(id);
             self.session.recheck_retried = false;
             self.request("memory", w, cx)?;

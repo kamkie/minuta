@@ -171,7 +171,7 @@ pub fn rates(model: &str, input: u64) -> Option<Rates> {
 
 fn bundled_audio(model: &str) -> Option<f64> {
     match model {
-        "whisper" => Some(0.),
+        "whisper" | crate::cohere::ID => Some(0.),
         "gpt-live-transcribe" => Some(0.017),
         "gpt-transcribe" => Some(ORIGINAL_REPAIR),
         "gemini-transcribe-live-1" => Some(0.0064),
@@ -259,9 +259,9 @@ pub fn model_prices(ids: Vec<String>) -> Value {
     for id in ids
         .iter()
         .map(String::as_str)
-        .chain(["gpt-transcribe", "whisper"])
+        .chain(["gpt-transcribe", "whisper", crate::cohere::ID])
     {
-        if id != "whisper" && !crate::live::speech_model(id) {
+        if !crate::cohere::local(id) && !crate::live::speech_model(id) {
             continue;
         }
         let live = book.audio.get(id).copied();

@@ -148,6 +148,8 @@ impl NoiseReduction {
 
 #[derive(Clone, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub private_meeting: bool,
     pub account: String,
     pub model: String,
     pub languages: Vec<String>,
@@ -406,8 +408,12 @@ async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
 }
 
 pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
-    if s.model == "whisper" {
-        crate::whisper::check()?;
+    if crate::cohere::local(&s.model) {
+        if s.model == crate::cohere::ID {
+            crate::cohere::check()?;
+        } else {
+            crate::whisper::check()?;
+        }
         return Ok([mic, system]
             .into_iter()
             .enumerate()
@@ -491,8 +497,10 @@ mod attribution;
 #[derive(Default)]
 pub struct Captions {
     pub preload: Option<crate::voices::Preload>,
+    pub stable: [usize; 2],
+    pub defer_turn: Option<u64>,
     identities: attribution::Identities,
-    private: bool,
+    pub(crate) private: bool,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
@@ -1272,6 +1280,37 @@ pub async fn finish_transcript(feed: &Feed, dir: &std::path::Path) -> Option<Str
     )
 }
 
+pub fn local_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64, stable: usize) {
+    let mut c = feed.lock().unwrap();
+    c.stable[source] = stable;
+    c.gemini_preview[source] = Some((start, end));
+    c.partial.insert((source, String::new()), text.to_owned());
+}
+pub fn local_final(
+    feed: &Feed,
+    dir: &std::path::Path,
+    source: usize,
+    start: u64,
+    end: u64,
+    text: &str,
+    ended: bool,
+) {
+    let mut c = feed.lock().unwrap();
+    c.gemini_preview[source] = None;
+    c.partial.remove(&(source, String::new()));
+    c.stable[source] = 0;
+    if text.is_empty() {
+        return;
+    }
+    c.spans.insert((start, source), (end, 0));
+    c.insert_language(start, source, text, None);
+    c.defer_turn = if ended {
+        None
+    } else {
+        c.turns.get(&(start, source)).map(|row| row.turn_id)
+    };
+    c.checkpoint(dir);
+}
 pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64) {
     let mut c = feed.lock().unwrap();
     c.gemini_preview[source] = Some((start, end));
@@ -1731,13 +1770,14 @@ pub async fn run(
     dir: PathBuf,
     settings: tokio::sync::watch::Receiver<Settings>,
     teams: crate::teams::Options,
+    engine: Option<crate::cohere::Engine>,
 ) {
     feed.lock().unwrap().languages = settings.borrow().languages.clone();
 
     let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
     let mut stamp = 0u64;
-    let offline = settings.borrow().model == "whisper";
+    let offline = crate::cohere::local(&settings.borrow().model);
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
     let mut voices = None;
@@ -1757,6 +1797,7 @@ pub async fn run(
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
                 let activity = activity.clone();
+                let engine = engine.clone();
                 let mut stop = stopping.clone();
                 jobs.spawn(async move {
                     if let Some(mut ws) = socket {
@@ -1837,6 +1878,13 @@ pub async fn run(
                                 )
                                 .into(),
                             );
+                        }
+                    } else if let Some(engine) = engine {
+                        let adaptive = s.borrow().adaptive;
+                        if let Err(e) =
+                            crate::cohere::stream(i, &mut packets, &f, &dir, engine, adaptive).await
+                        {
+                            f.lock().unwrap().error = Some(e);
                         }
                     } else if let Err(e) =
                         crate::whisper::stream(i, &mut packets, &f, &dir, s, activity).await
@@ -1953,6 +2001,7 @@ pub async fn dictate(
     mut audio: crate::audio::PrivateAudio,
     settings: Settings,
     feed: &Feed,
+    engine: Option<crate::cohere::Engine>,
 ) -> Result<String> {
     {
         let mut f = feed.lock().unwrap();
@@ -1962,7 +2011,17 @@ pub async fn dictate(
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let (_, updates) = tokio::sync::watch::channel(settings.clone());
     let rx = &mut audio.packets;
-    if settings.model == "whisper" {
+    if settings.model == crate::cohere::ID {
+        crate::cohere::stream(
+            0,
+            rx,
+            feed,
+            temp.path(),
+            engine.ok_or_else(crate::cohere::failed)?,
+            settings.adaptive,
+        )
+        .await?;
+    } else if settings.model == "whisper" {
         crate::whisper::stream(0, rx, feed, temp.path(), updates, Default::default()).await?;
     } else {
         let ws = connect(&settings, 0).await.map_err(|e| e.message)?;

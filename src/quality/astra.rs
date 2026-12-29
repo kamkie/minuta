@@ -35,6 +35,12 @@ fn invalid() -> String {
     .into()
 }
 
+fn protect_review_audio(t: &mut Turn) {
+    // A manually assigned name does not change the words. Text edits are
+    // checked separately against the transcript layer in eligible().
+    t.private_audio |= t.masked_speech() || t.layer.is_none();
+}
+
 fn eligible(t: &Turn) -> bool {
     t.end > t.start
         && t.start >= t.offset
@@ -266,6 +272,21 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize], voices: &Voices) -> Resul
     })
 }
 
+fn decode_batch(
+    text: &str,
+    intervals: &[[u64; 3]],
+    wording_only: bool,
+    unresolved: &mut usize,
+) -> Result<Option<Vec<Reading>>> {
+    match decode(text, intervals) {
+        Ok(rows) => Ok(Some(rows)),
+        Err(_) if wording_only => {
+            *unresolved += intervals.len();
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 fn decode(text: &str, intervals: &[[u64; 3]]) -> Result<Vec<Reading>> {
     let mut data: Transcript = serde_json::from_str(text).map_err(|_| invalid())?;
     if data.turns.len() != intervals.len() {
@@ -433,14 +454,25 @@ impl Archive {
         &mut self,
         dir: &Path,
         settings: &live::Settings,
-        backend: AstraBackend,
+        pass: AstraPass,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
     ) -> Result<usize> {
         let mut audio = self.sheet.turns.clone();
         let mut unresolved = 0;
+        let (backend, login) = match pass {
+            AstraPass::Automatic(backend) => (backend, None),
+            AstraPass::Review(login) => (AstraBackend::Codex, Some(login)),
+        };
+        let review = login.is_some();
         let rolling = backend == AstraBackend::Rolling;
+        let wording_only = rolling || review;
+        if review {
+            for t in &mut audio {
+                protect_review_audio(t);
+            }
+        }
         if rolling {
             for t in &mut audio {
                 t.private_audio |= t.live_checked || t.masked_speech();
@@ -465,7 +497,9 @@ impl Archive {
         let mut client = match backend {
             AstraBackend::Api => Client::Api(astra_api::Api::new(&settings.account)?),
             AstraBackend::Codex | AstraBackend::Rolling => {
-                Client::Codex(Box::new(astra_codex::Server::start().await?))
+                let mut server = astra_codex::Server::start().await?;
+                server.expect_login(login);
+                Client::Codex(Box::new(server))
             }
         };
         let mut next = crate::voices::Timeline::resume(&self.sheet.render())
@@ -508,7 +542,7 @@ impl Archive {
                     .await?
                 }
                 Client::Codex(server) => {
-                    let keywords = if rolling {
+                    let keywords = if wording_only {
                         settings.keywords.as_slice()
                     } else {
                         &[]
@@ -518,18 +552,15 @@ impl Archive {
                     server.transcribe(wav, prompt, schema, &mut bill).await?
                 }
             };
-            let mut readings = match decode(&response, &intervals) {
-                Ok(readings) => readings,
-                Err(_) if rolling => {
-                    unresolved += batch.len();
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(mut readings) =
+                decode_batch(&response, &intervals, wording_only, &mut unresolved)?
+            else {
+                continue;
             };
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
             }
-            if rolling {
+            if wording_only {
                 for (&i, reading) in batch.iter().zip(readings) {
                     let t = &mut sheet.turns[i];
                     if t.layer.is_some() {
@@ -553,7 +584,7 @@ impl Archive {
         }
         // A rolling tail can consist entirely of gaps after all speech
         // was checked live. Silence is a valid result for those intervals.
-        if !rolling && !heard {
+        if !wording_only && !heard {
             return Err(invalid());
         }
         progress(batches.len(), batches.len());
@@ -798,6 +829,47 @@ mod tests {
         let names = labels(&rows, &[1], &readings, &mut 1, &voices);
         assert_eq!(names[&10001], rows[0].speaker());
         assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn wording_review_keeps_valid_batches_and_counts_missing_turns() {
+        let intervals = [[1, 0, 1000]];
+        let mut unresolved = 0;
+        let mut t = turn(0, "Original");
+        for input in [
+            r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"Revised"}]}]}"#,
+            r#"{"turns":[]}"#,
+        ] {
+            if let Some(mut rows) = decode_batch(input, &intervals, true, &mut unresolved).unwrap()
+            {
+                rolling::revise(&mut t, rows.remove(0)).unwrap();
+            }
+        }
+        assert_eq!(t.text(), "Revised");
+        assert_eq!(unresolved, 1);
+        assert!(decode_batch("no", &intervals, false, &mut unresolved).is_err());
+    }
+
+    #[test]
+    fn review_respects_a_manual_name_and_protects_manual_text() {
+        let mut t = turn(3000, "raw");
+        t.line = t.format_line("Ada", "raw");
+        t.manual = true;
+        protect_review_audio(&mut t);
+        assert!(eligible(&t));
+        let reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 2,
+                offset_ms: 0,
+                text: "Revised".into(),
+            }],
+        };
+        assert_eq!(rolling::revise(&mut t, reading), Some(true));
+        assert_eq!(t.speaker(), "Ada");
+        assert_eq!(t.text(), "Revised");
+        t.layer.as_mut().unwrap().manual_edit = Some("Confirmed".into());
+        assert!(!eligible(&t));
     }
 
     #[test]

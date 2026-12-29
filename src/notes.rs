@@ -269,6 +269,13 @@ fn request_body(
     question: &str,
     extra: &Extra,
 ) -> Result<Value, String> {
+    if model.trim().eq_ignore_ascii_case(crate::cohere::ID) {
+        return Err(crate::i18n::tr(
+            "Cohere is for transcription only.",
+            "Cohere służy wyłącznie do transkrypcji.",
+        )
+        .into());
+    }
     if model.trim().eq_ignore_ascii_case("whisper") {
         return Err(crate::i18n::tr(
             "Whisper is for transcription only.",
@@ -695,7 +702,7 @@ type ModelList = std::collections::BTreeMap<String, &'static str>;
 
 // Keep every provider result. Classify destinations separately from discovery.
 fn model_kind(service: &str, id: &str, row: &Value) -> &'static str {
-    if provider(id) != service || id == "whisper" {
+    if provider(id) != service || crate::cohere::local(id) {
         return "other";
     }
     let supports = |method: &str| {
@@ -792,7 +799,7 @@ fn plan_models(data: &Value) -> Result<ModelList, String> {
         .flatten()
         .filter(|m| m["visibility"] == "list")
         .filter_map(|m| m["slug"].as_str())
-        .filter(|id| !id.is_empty() && provider(id) == "openai" && *id != "whisper")
+        .filter(|id| !id.is_empty() && provider(id) == "openai" && !crate::cohere::local(id))
         .map(|id| (id.to_owned(), "analysis"))
         .collect();
     if models.is_empty() {

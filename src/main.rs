@@ -5,6 +5,7 @@ mod i18n;
 mod audio;
 mod catalog;
 mod chatgpt;
+mod cohere;
 mod costs;
 mod credentials;
 mod diagnostics;
@@ -276,6 +277,7 @@ fn show_files(app: &App, id: Option<String>) -> Result<()> {
 }
 
 struct Session {
+    engine: Option<cohere::Engine>,
     rolling: Option<quality::Rolling>,
     audio_file: String,
     settings: tokio::sync::watch::Sender<live::Settings>,
@@ -308,7 +310,7 @@ fn account_status() -> serde_json::Value {
             }
         })
     };
-    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
+    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"cohere":cohere::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
 }
 
 async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
@@ -475,6 +477,7 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
     fs::create_dir(&dir).unwrap();
     let id = "20261214120000999";
     let meeting = Meeting {
+        private_meeting: false,
         id: id.into(),
         context: "Projekt".into(),
         title: "Sprint".into(),
@@ -580,10 +583,11 @@ async fn start(
         let resuming = resume.is_some();
         let id = resume.unwrap_or_else(|| now.format("%Y%m%d%H%M%S%3f").to_string());
         let dir = store::folder(&app.root, &id)?;
-        let (meeting, feed) = if resuming {
+        let (mut meeting, feed) = if resuming {
             previous(&dir, &id)?
         } else {
             let meeting = Meeting {
+                private_meeting: settings.private_meeting,
                 id: id.clone(),
                 title: if title.trim().is_empty() {
                     default_meeting_title(now.naive_local())
@@ -597,10 +601,25 @@ async fn start(
             };
             (meeting, live::Feed::default())
         };
+        if (meeting.private_meeting || settings.private_meeting)
+            && !crate::cohere::local(&settings.model)
+        {
+            return Err(crate::i18n::tr(
+                "Private meetings require local transcription.",
+                "Spotkania prywatne wymagają lokalnej transkrypcji.",
+            )
+            .into());
+        }
+        meeting.private_meeting |= settings.private_meeting;
         if let Some(name) = pair {
             feed.lock().unwrap().set_pair(name.trim())?;
         }
         let lanes = live::open(&settings, mic, system).await?;
+        let engine = if settings.model == cohere::ID {
+            Some(cohere::Engine::start().await?)
+        } else {
+            None
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(240);
         let (recorder, audio_file) = {
             // A follow-up may have finished during connection. Snapshot its bill
@@ -623,7 +642,7 @@ async fn start(
                     return Err(e);
                 }
             };
-            if !resuming {
+            if !resuming || meeting.private_meeting {
                 store::save(&dir, &meeting)?;
             }
             *slot = Some((id.clone(), report));
@@ -642,8 +661,17 @@ async fn start(
         additions
             .send(lanes)
             .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
-        let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
+        let worker = tokio::spawn(live::run(
+            receiver,
+            rx,
+            feed.clone(),
+            dir,
+            updates,
+            teams,
+            engine.clone(),
+        ));
         *app.recording.lock().unwrap() = Some(Session {
+            engine,
             rolling: None,
             audio_file,
             settings,
@@ -711,6 +739,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "mic_signal":s.recorder.mic_signal(),
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
         "turns":changed.then(||c.turns()),
+        "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
         "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
     }))
 }
@@ -886,6 +915,11 @@ async fn assist(
     on_delta: ReplyStream<String>,
 ) -> std::result::Result<AssistReply, notes::Failure> {
     let dir = store::folder(&app.root, &id)?;
+    if store::read(&dir)?.private_meeting {
+        return Err(crate::i18n::tr("Private meeting", "Spotkanie prywatne")
+            .to_owned()
+            .into());
+    }
     let asking = request.mode == "ask";
     let _guard = if asking || request.mode == "final" {
         Some(app.question.try_lock().map_err(|_| {
@@ -1135,6 +1169,11 @@ async fn quality_check(
     let result = async {
         let dir = store::folder(&app.root, &id)?;
         let meeting = store::read(&dir)?;
+        if meeting.private_meeting
+            && matches!(action, quality::Action::Astra { .. } | quality::Action::Repair { .. } | quality::Action::ApplyReview(_))
+        {
+            return Err(crate::i18n::tr("Private meeting", "Spotkanie prywatne").into());
+        }
         let doc = store::document(&dir)?;
         if doc.transcript != expected {
             return Err(crate::i18n::tr(
@@ -1151,7 +1190,7 @@ async fn quality_check(
         let mut astra_warning = None;
         let mut cleanup_warning = false;
         let mut run_speakers = speakers;
-        let astra = matches!(&action, quality::Action::Astra { .. });
+        let astra = matches!(&action, quality::Action::Astra { .. } | quality::Action::ApplyReview(_));
         let action = if let quality::Action::Astra {
             backend,
             settings,
@@ -1164,7 +1203,7 @@ async fn quality_check(
                 .transcribe_astra(
                     &dir,
                     &settings,
-                    backend,
+                    quality::AstraPass::Automatic(backend),
                     |n, count| {
                         let _ = on_progress.send((n, count));
                     },

@@ -373,7 +373,7 @@ impl Desktop {
                     ))),
             );
         }
-        if openai || speech == "whisper" {
+        if openai || crate::cohere::local(&speech) {
             processing = processing.child(self.toggle(
                 Flag::Adaptive,
                 t("Detect quiet speech"),
