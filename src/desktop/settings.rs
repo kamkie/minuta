@@ -368,12 +368,19 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let local = (account.is_empty() || self.prefs.account.is_empty())
-            && self.get("speech", cx) == "whisper";
+        let speech = self.get("speech", cx);
+        let local =
+            (account.is_empty() || self.prefs.account.is_empty()) && crate::cohere::local(&speech);
+        let mode = self.mode();
         self.persist(cx)?;
-        self.session.mode = None;
         self.prefs.account = account.into();
         self.prefs.restore_profile();
+        // Keep the prepared meeting local without changing the new account's defaults.
+        self.session.mode = match (mode, self.default_mode()) {
+            (Mode::Private, _) => Some(Mode::Private),
+            (Mode::Device, Mode::Cloud | Mode::Custom) => Some(Mode::Device),
+            _ => None,
+        };
         self.session.ignored.clear();
         self.session.learned.clear();
         self.session.initial_words = None;
@@ -390,11 +397,11 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_else(|| match key {
                     "languages" => "pl, en".into(),
+                    "speech" if local => speech.clone(),
                     "speech"
-                        if local
-                            || (self.uses_plan()
-                                && self.accounts["whisper"] == true
-                                && self.accounts[account][0] == "") =>
+                        if self.uses_plan()
+                            && self.accounts["whisper"] == true
+                            && self.accounts[account][0] == "" =>
                     {
                         "whisper".into()
                     }

@@ -412,10 +412,34 @@ fn meeting_mode_overrides_only_the_active_account_and_preserves_advanced(cx: &mu
             v.click(A::MeetingMode("reset".into()), w, cx);
             assert!(v.config(cx).private_meeting);
             v.set_profile("work", w, cx).unwrap();
+            assert!(v.private_meeting());
+            assert_eq!(v.default_mode(), super::Mode::Custom);
+            v.click(A::MeetingMode("reset".into()), w, cx);
             assert_eq!(v.mode(), super::Mode::Custom);
             v.set_profile("personal", w, cx).unwrap();
             assert!(v.private_meeting());
             assert_eq!(v.saved_field("speech", cx), "whisper");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn device_setup_and_private_override_survive_account_selection(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs
+                .profiles
+                .entry(String::new())
+                .or_default()
+                .insert("meeting_mode".into(), "device".into());
+            v.set_profile("personal", w, cx).unwrap();
+            assert_eq!(v.mode(), super::Mode::Device);
+            assert_eq!(v.config(cx).model, crate::cohere::ID);
+            v.click(A::MeetingMode("private".into()), w, cx);
+            v.set_profile("work", w, cx).unwrap();
+            assert!(v.config(cx).private_meeting);
+            assert!(!v.analysis_enabled());
         })
     });
 }
