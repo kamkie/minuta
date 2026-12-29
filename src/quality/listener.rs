@@ -134,6 +134,30 @@ fn audio(
     ))
 }
 
+// Strict output requires these properties. In the board protocol absence
+// means keep the prior value while an empty summary would delete it.
+fn board_delta(text: String) -> String {
+    let Ok(mut data) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    for field in ["role", "purpose", "suggested_goal"] {
+        if data[field] == ""
+            && let Some(map) = data.as_object_mut()
+        {
+            map.remove(field);
+        }
+    }
+    for change in data["changes"].as_array_mut().into_iter().flatten() {
+        if change["summary"]
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            change.as_object_mut().unwrap().remove("summary");
+        }
+    }
+    data.to_string()
+}
+
 fn transport(error: Fault) -> notes::Failure {
     match error {
         Fault::Transient(e) => notes::Failure::Transient(e),
@@ -295,7 +319,7 @@ impl Listener {
         Ok(notes::Reply {
             plan: true,
             charge,
-            text: Ok(text),
+            text: Ok(board_delta(text)),
         })
     }
 }
@@ -303,6 +327,15 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_live_fields_are_not_deletions() {
+        let v = json!({"purpose":"","changes":[{"summary":"","text":"new fact"},{"summary":"new information"}]});
+        let d: Value = serde_json::from_str(&board_delta(v.to_string())).unwrap();
+        assert_eq!(
+            d,
+            json!({"changes":[{"text":"new fact"},{"summary":"new information"}]})
+        );
+    }
     #[test]
     fn resume_and_interruption_preserve_context() {
         let mut state = State::default();
