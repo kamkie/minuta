@@ -13,8 +13,8 @@ use tokio::{
 
 fn unavailable() -> String {
     tr(
-        "Codex did not complete Astra transcription. Check Codex and its ChatGPT login.",
-        "Codex nie ukończył transkrypcji Astrą. Sprawdź Codex i logowanie do ChatGPT.",
+        "Codex did not complete Astra transcription.",
+        "Codex nie ukończył transkrypcji Astrą.",
     )
     .into()
 }
@@ -24,6 +24,30 @@ fn sign_in() -> String {
         "Zaloguj się do ChatGPT w programie Codex.",
     )
     .into()
+}
+fn failure(error: &Value) -> String {
+    let code = error["codexErrorInfo"]
+        .as_str()
+        .or_else(|| error["data"]["codexErrorInfo"].as_str());
+    match code {
+        Some("unauthorized") => sign_in(),
+        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "rateLimitExceeded") => tr(
+            "Codex usage limit reached. Try again later.",
+            "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
+        )
+        .into(),
+        Some("modelNotFound") => tr(
+            "Astra is unavailable in Codex.",
+            "Astra jest niedostępna w Codex.",
+        )
+        .into(),
+        Some("serverOverloaded") => tr(
+            "Codex is busy. Try again later.",
+            "Codex jest przeciążony. Spróbuj ponownie później.",
+        )
+        .into(),
+        _ => unavailable(),
+    }
 }
 fn deadline() -> String {
     tr(
@@ -156,10 +180,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             return Err(unavailable());
         }
         let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
-        if msg.get("error").is_some()
-            || (msg.get("id").is_some() && msg.get("method").is_some())
+        if let Some(error) = msg.get("error") {
+            return Err(failure(error));
+        }
+        if msg["method"] == "error" && msg["params"]["willRetry"] != true {
+            return Err(failure(&msg["params"]["error"]));
+        }
+        if (msg.get("id").is_some() && msg.get("method").is_some())
             || msg["method"] == "model/rerouted"
-            || (msg["method"] == "error" && msg["params"]["willRetry"] != true)
         {
             return Err(unavailable());
         }
@@ -297,7 +325,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                 }
                 Some("turn/completed") if p["turn"]["id"] == id => {
                     if p["turn"]["status"] != "completed" {
-                        return Err(unavailable());
+                        return Err(failure(&p["turn"]["error"]));
                     }
                     return answer.ok_or_else(unavailable);
                 }
@@ -327,6 +355,24 @@ mod tests {
             .flat_map(|x| format!("{x}\n").into_bytes())
             .collect()
     }
+    #[tokio::test]
+    async fn astra_codex_distinguishes_login_limits_and_model_errors() {
+        let input = stream(&[
+            json!({"method":"error","params":{"willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded","message":"private"}}}),
+            json!({"id":1,"error":{"data":{"codexErrorInfo":"unauthorized"}}}),
+            json!({"method":"error","params":{"error":{"codexErrorInfo":"modelNotFound"}}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        let quota = rpc.next().await.unwrap_err();
+        assert_ne!(quota, sign_in());
+        assert_ne!(quota, unavailable());
+        assert!(!quota.contains("private"));
+        assert_eq!(rpc.next().await.unwrap_err(), sign_in());
+        let model = rpc.next().await.unwrap_err();
+        assert_ne!(model, quota);
+        assert_ne!(model, unavailable());
+    }
+
     #[tokio::test]
     async fn astra_codex_verifies_account_and_model_before_sending_audio() {
         for account in [Value::Null, json!({"type":"apiKey"})] {
