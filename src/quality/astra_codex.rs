@@ -141,6 +141,7 @@ fn executable() -> Result<PathBuf> {
 
 pub(super) struct Server {
     rpc: Rpc<ChildStdout, ChildStdin>,
+    reusable: bool,
     process: Child,
     _cwd: tempfile::TempDir,
 }
@@ -179,6 +180,7 @@ impl Server {
         );
         let mut server = Self {
             rpc,
+            reusable: true,
             process: child,
             _cwd: cwd,
         };
@@ -195,6 +197,9 @@ impl Server {
         schema: Value,
         bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
+        if !self.reusable {
+            *self = Self::start().await?;
+        }
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
             .map_err(|_| deadline())??;
@@ -204,12 +209,17 @@ impl Server {
             .await;
         // Release the completed audio thread before the next live window.
         if result.is_ok() {
-            let _ = timeout(
-                Duration::from_secs(2),
-                self.rpc
-                    .call("thread/unsubscribe", json!({"threadId":thread})),
-            )
-            .await;
+            // A cancelled read can leave part of a JSON line on stdout.
+            // Never use that stream for the next window.
+            self.reusable = matches!(
+                timeout(
+                    Duration::from_secs(2),
+                    self.rpc
+                        .call("thread/unsubscribe", json!({"threadId":thread})),
+                )
+                .await,
+                Ok(Ok(_))
+            );
         }
         result
     }
@@ -253,7 +263,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             return Err(disconnected());
         }
         let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
-        if let Some(error) = msg.get("error") {
+        if let Some(error) = msg.get("error")
+            && (msg.get("id").is_none() || msg["id"] == self.id)
+        {
             return Err(failure(error));
         }
         if msg["method"] == "error" && msg["params"]["willRetry"] != true {
@@ -478,7 +490,7 @@ mod tests {
     async fn astra_codex_distinguishes_login_limits_and_model_errors() {
         let input = stream(&[
             json!({"method":"error","params":{"willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded","message":"private"}}}),
-            json!({"id":1,"error":{"data":{"codexErrorInfo":"unauthorized"}}}),
+            json!({"id":0,"error":{"data":{"codexErrorInfo":"unauthorized"}}}),
             json!({"method":"error","params":{"error":{"codexErrorInfo":"modelNotFound"}}}),
         ]);
         let mut rpc = Rpc::new(input.as_slice(), Vec::new());
@@ -498,6 +510,20 @@ mod tests {
         let model = rpc.next().await.unwrap_err();
         assert_ne!(model, quota);
         assert_ne!(model, unavailable());
+    }
+
+    #[tokio::test]
+    async fn astra_codex_ignores_stale_rpc_errors() {
+        let input = stream(&[
+            json!({"id":1,"error":{"code":-32601}}),
+            json!({"id":2,"result":{"ok":true}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        rpc.id = 1;
+        assert_eq!(
+            rpc.call("account/read", json!({})).await.unwrap()["ok"],
+            true
+        );
     }
 
     #[tokio::test]
