@@ -28,7 +28,9 @@ With automatic analysis on, edits to **My notes** can be sent as personal contex
 
 When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` for the first segment). Keep room for both files during conversion. Minuta compares every decoded sample with the WAV before removing it. If conversion fails, Minuta keeps the WAV and shows a warning. Earlier WAV recordings remain unchanged and work alongside new FLAC segments.
 
-The meeting folder can contain the recording, original and corrected transcript, personal notes, private questions, usage, logs and a full Markdown export. Meeting events can include the wording of suggested hints and commands. To share a shorter account, choose **Export note** and review the resulting file. **Full export** opens the folder containing `Minuta.md`, including your notes and selected Q&A.
+Open **Meeting files** with or without a summary. The folder can contain the recording, original and corrected transcript, personal notes, private questions, usage, logs and a full Markdown export. Meeting events can include the wording of suggested hints and commands.
+
+With a final summary, **Export note** saves a shorter account and **Full export** opens the same folder. Review the file before sharing. The full `Minuta.md` includes your notes and selected Q&A.
 
 ## Read the cost bar
 

@@ -42,7 +42,7 @@ For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeti
 1. Select **Stop** and wait for saving and any requested analysis to finish. The status bar shows progress.
 2. Open **Note** for the short summary, **Details** for supporting material or **Topics** for outstanding questions. If you skipped the summary, start with your topics or personal notes.
 3. Find the time of the disputed wording in **Transcript**. Open **Quality → All**, locate that time, choose **Edit text** and **Save**. **Undo change** reverses the last edit. With analysis enabled, choose **Regenerate notes** for a summary based on the correction.
-4. Choose **Export note** for a separate Markdown note. **Full export** opens the folder with `Minuta.md`, including personal notes and selected questions and answers. Review the file before sharing.
+4. Choose **Meeting files** to find `Minuta.md`, including personal notes and selected questions and answers. This works even without a summary. If you have a final summary, **Note → Export note** saves a shorter Markdown file. Review the file before sharing.
 
 ### History and follow-ups
 

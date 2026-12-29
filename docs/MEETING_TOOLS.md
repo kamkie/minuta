@@ -159,7 +159,7 @@ Open **My notes** to edit your own text after a meeting. Minuta saves your chang
 
 The **Actions** filter collects personal tasks and actions across topics. Mark an item done or reopen it. A failed test finishes the attempt and keeps the reported issue available for follow-up. **Questions** gathers spoken questions, including tentative answers and questions where a speaker explicitly said the answer was unknown. Observation-only topics can appear as **Informational**.
 
-The **Note** tab starts with a 30-second **TL;DR** and a concise account of key outcomes, open questions and next steps. **Export note** saves both layers to a separate Markdown file. **Details** keeps supporting evidence and timestamps. **Full export** opens the folder containing Minuta.md.
+With a final summary, the **Note** tab starts with a 30-second **TL;DR** and a concise account of key outcomes, open questions and next steps. **Export note** saves both layers to a separate Markdown file. **Details** keeps supporting evidence and timestamps. **Full export** opens the folder containing `Minuta.md`. Without a summary, choose **Meeting files** to open that folder.
 
 ## History and follow-ups
 
