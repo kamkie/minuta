@@ -427,6 +427,8 @@ impl Archive {
         self.sheet.turns.iter().any(|t| t.astra_done)
     }
 
+    /// Returns the number of split turns whose original wording was retained
+    /// because the replacement could not be aligned to the local speakers.
     pub async fn transcribe_astra(
         &mut self,
         dir: &Path,
@@ -435,8 +437,9 @@ impl Archive {
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut audio = self.sheet.turns.clone();
+        let mut unresolved = 0;
         let rolling = backend == AstraBackend::Rolling;
         if rolling {
             for t in &mut audio {
@@ -447,7 +450,7 @@ impl Archive {
         let batches = windows(&audio, &self.latest)?;
         if batches.is_empty() {
             if rolling {
-                return Ok(());
+                return Ok(0);
             }
             return Err(tr(
                 "No recorded speech available for Astra.",
@@ -519,7 +522,9 @@ impl Archive {
                     let t = &mut sheet.turns[i];
                     if t.layer.is_some() {
                         // Keep the original local split on ambiguous alignment.
-                        let _ = rolling::revise(t, reading);
+                        if rolling::revise(t, reading).is_none() {
+                            unresolved += 1;
+                        }
                     } else {
                         apply(t, reading, &BTreeMap::new(), &mut next_id);
                         t.astra_done = false;
@@ -540,7 +545,7 @@ impl Archive {
             return Err(invalid());
         }
         progress(batches.len(), batches.len());
-        Ok(())
+        Ok(unresolved)
     }
 }
 
