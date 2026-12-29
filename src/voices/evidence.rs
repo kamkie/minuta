@@ -112,10 +112,16 @@ pub(super) fn exchange(samples: &[Sample], index: usize) -> Option<(usize, usize
         if score < 0.52 {
             continue;
         }
-        let others = nearby()
+        let others = samples
+            .iter()
+            .filter(|s| s.start.abs_diff(target.start) <= 15_000)
             .filter(|s| s.start != target.start && s.start != seed.start)
             .collect::<Vec<_>>();
-        if others.iter().filter(|s| s.voice == target.voice).count() < 2
+        if others
+            .iter()
+            .filter(|s| s.cluster == Some(cluster) && s.voice == target.voice)
+            .count()
+            < 2
             || others
                 .iter()
                 .any(|s| target.score(s).max(seed.score(s)) > score - 0.10)
@@ -148,7 +154,6 @@ pub(super) fn supports_pair(samples: &[Sample], i: usize, a: usize, b: usize) ->
     weaker >= 0.39
         && samples.iter().enumerate().all(|(j, other)| {
             j == i
-                || other.cluster != s.cluster
                 || j == a
                 || j == b
                 || s.start.abs_diff(other.start) > 15_000
@@ -201,10 +206,19 @@ mod tests {
         turns[2].cluster = Some(1);
         turns.push(sample(8000, 5, 1.));
         for outside in [None, Some(0), Some(2)] {
+            turns[4] = sample(8000, 5, 0.);
             turns[4].cluster = outside;
             assert_eq!(exchange(&turns, 3), Some((5, 1)));
             assert!(!supports_pair(&turns, 4, 1, 3));
+            turns[4] = sample(8000, 7, 0.95);
+            turns[4].cluster = outside;
+            assert_eq!(exchange(&turns, 3), None);
         }
+        turns[4] = sample(8000, 4, 0.85);
+        assert!(supports_pair(&turns, 4, 1, 3));
+        turns.push(sample(9000, 7, 0.85));
+        turns[5].cluster = Some(2);
+        assert!(!supports_pair(&turns, 4, 1, 3));
     }
 
     #[test]
