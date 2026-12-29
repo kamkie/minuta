@@ -311,12 +311,16 @@ fn reconcile(
                         .get(&cluster)
                         .is_some_and(|label| crate::speakers::number(label).is_some())
                 {
-                    reply.turns[positions[i]] = vec![(samples[i].start, cluster)];
+                    for (_, voice) in &mut reply.turns[positions[i]] {
+                        *voice = cluster;
+                    }
                 }
                 continue;
             }
             let position = positions[i];
-            reply.turns[position] = vec![(samples[i].start, id as u8)];
+            for (_, voice) in &mut reply.turns[position] {
+                *voice = id as u8;
+            }
             overrides.insert(
                 position,
                 Names::from([(id as u8, tracks[&offset].labels[id - 1].clone())]),
@@ -563,7 +567,7 @@ mod tests {
             frames: vec![1; 2325],
             live: Default::default(),
         };
-        reply.turns[2][0].1 = 0;
+        reply.turns[2] = vec![(4100, 0), (4450, 0)];
         reply.turns[3][0].1 = 2;
         reply.turns[10][0].1 = 0;
         let (mut names, primary) = track.correspondences(&reply.frames, 0, 186000);
@@ -578,6 +582,7 @@ mod tests {
         );
         assert!(overrides.is_empty());
         assert!(reply.turns.iter().all(|words| words[0].1 == 1));
+        assert_eq!(reply.turns[2], [(4100, 1), (4450, 1)]);
     }
     #[test]
     fn reconcile_uses_unlabeled_turns_only_as_targets() {
@@ -683,7 +688,9 @@ mod tests {
             labels: vec!["Ada".into(), "Speaker 5 (?)".into()],
         };
         let frames = [vec![1; 10], vec![2; 10], vec![1; 10]].concat();
-        let names = track.match_frames(&frames, 800, 1600);
+        let (names, primary) = track.correspondences(&frames, 800, 1600);
+        assert_eq!(primary[1], 0); // confirmed name, outside automatic comparisons
+        assert_eq!(primary[2], 1); // the numbered owner maps back to this cluster
         assert_eq!(names[&2], "Ada");
         assert_eq!(names[&1], "Speaker 5 (?)");
         assert!(track.match_frames(&[1; 20], 0, 1600).is_empty());
