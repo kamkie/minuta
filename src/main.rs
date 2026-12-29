@@ -990,28 +990,10 @@ async fn assist(
         if let Some(listener) = &request.extra.listener {
             if !doc.transcript.is_empty() || seed.is_empty() {
                 let current = store::document(&dir)?;
-                let material = store::final_material(&dir, &current, &request.glossary)?;
+                let material = notes::speech(&current.transcript, &current.turns);
                 seed = listener.reconcile(app, &dir, &id, material).await?;
             }
             let suggested_title = notes::take_title(&mut seed);
-            let meeting = store::read(&dir)?;
-            if !meeting.manual.trim().is_empty() {
-                seed.push_str(&format!(
-                    "\n\n### {}\n{}",
-                    crate::i18n::tr("My notes", "Moje notatki"),
-                    meeting.manual
-                ));
-            }
-            for q in store::questions(&dir)? {
-                if q.question_in_note {
-                    seed.push_str(&format!("\n\n{}", q.question));
-                }
-                if q.in_note
-                    && let Some(answer) = q.answer
-                {
-                    seed.push_str(&format!("\n\n{answer}"));
-                }
-            }
             let _guard = app.billing.lock().unwrap();
             store::replace(&dir.join("summary.md"), &seed)?;
             store::export(&dir)?;
