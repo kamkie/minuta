@@ -1,5 +1,6 @@
 //! One ephemeral Codex thread owns the live board, audio corrections and note.
 //! The recording stays on disk. Send only eligible, committed speech clips.
+use super::astra_codex::Fault;
 use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, recording, store};
 use crate::{App, diagnostics, notes};
 use serde_json::{Value, json};
@@ -124,6 +125,13 @@ fn audio(
     ))
 }
 
+fn transport(error: Fault) -> notes::Failure {
+    match error {
+        Fault::Transient(e) => notes::Failure::Transient(e),
+        Fault::Permanent(e) => notes::Failure::Other(e),
+    }
+}
+
 impl Listener {
     // When the saved transcript was edited after the last accepted batch,
     // reconcile the current document on the same thread.
@@ -171,9 +179,10 @@ impl Listener {
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
         let mut state = self.0.lock().await;
+        let restart = state.thread.is_none() && state.sequence > 0;
         if state.thread.is_none() {
-            let mut server = Server::start().await.map_err(String::from)?;
-            let thread = server.meeting(GUIDE).await.map_err(String::from)?;
+            let mut server = Server::start().await.map_err(transport)?;
+            let thread = server.meeting(GUIDE).await.map_err(transport)?;
             state.thread = Some((server, thread));
         }
         let ids = extra
@@ -189,7 +198,7 @@ impl Listener {
             .await
             .map_err(|e| e.to_string())??;
         let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
-        let prompt = json!({"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
+        let prompt = json!({"recovered_transcript":restart.then(||crate::live::meeting_speech(&request.snapshot)),"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
             "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
             "live_hints":extra.guidance["live_hints"],"requested":extra.guidance["requested"],"direction":extra.direction,
             "guidance":extra.guidance,"last_qa":extra.last_qa,"active_hints":extra.active_hints,"hint_style":extra.hint_preferences});
@@ -218,13 +227,15 @@ impl Listener {
         let text = match answer {
             Ok(text) => text,
             Err(error) => {
+                state.thread = None;
+                state.heard.clear();
                 if billed_usage {
                     crate::update_bill(app, dir, id, |report| {
                         report.record("memory", MODEL, charge, true);
                         Ok(())
                     })?;
                 }
-                return Err(String::from(error).into());
+                return Err(transport(error));
             }
         };
         state

@@ -991,7 +991,24 @@ async fn assist(
             if !doc.transcript.is_empty() || seed.is_empty() {
                 let current = store::document(&dir)?;
                 let material = notes::speech(&current.transcript, &current.turns);
-                seed = listener.reconcile(app, &dir, &id, material).await?;
+                match listener.reconcile(app, &dir, &id, material).await {
+                    Ok(note) => seed = note,
+                    Err(error) => {
+                        let remaining = if seed.is_empty() {
+                            notes::speech(&current.transcript, &current.turns)
+                        } else {
+                            doc.transcript
+                        };
+                        let warning = crate::i18n::tr(
+                            "Astra Live interrupted. Remaining transcript",
+                            "Przerwano Astra Live. Pozostały zapis",
+                        );
+                        seed.push_str(&format!(
+                            "\n\n## {warning}\n{}\n\n{remaining}",
+                            error.message()
+                        ));
+                    }
+                }
             }
             let suggested_title = notes::take_title(&mut seed);
             let _guard = app.billing.lock().unwrap();
