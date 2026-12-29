@@ -301,18 +301,25 @@ impl Rescore {
         let frames = self
             .1
             .get((start / 80) as usize..end.div_ceil(80) as usize)?;
-        let voice = *frames.iter().find(|&&id| id > 0)?;
-        if voice > 8 || frames.iter().any(|&id| id > 0 && id != voice) {
+        let voice = *frames.iter().find(|&&id| id != 0)?;
+        if !(1..=8).contains(&voice)
+            || frames.iter().rfind(|&&id| id != 0) != Some(&voice)
+            || frames.iter().any(|&id| id > 0 && id != voice)
+        {
             return None;
         }
+        let mixed = spans.iter().any(|&(_, _, id)| id == voice as usize);
         // A breath inside a question contributes neither votes nor duration.
         let (mut speech, mut exclusive) = (0, 0);
-        for &(a, b, _) in spans {
+        for &(a, b, original) in spans {
             let (a, b) = (a - self.0, b - self.0);
             speech += b - a;
             for i in a / 80..b.div_ceil(80) {
                 if self.1[i as usize] == voice {
                     exclusive += b.min(i * 80 + 80) - a.max(i * 80);
+                } else if mixed && original != 0 && original != voice as usize {
+                    // Ambiguity cannot disprove the other speaker in a split.
+                    return None;
                 }
             }
         }
@@ -660,6 +667,13 @@ mod tests {
         let result = Rescore(0, vec![2; 50]);
         c.name_voice(dir.path(), 1, "Ada").unwrap();
         assert_eq!(c.turns()[0].dialogue[0].speaker, "Ada");
+        for range in [0..7, 43..50, 3..8] {
+            let mut labels = vec![2; 50];
+            labels[range].fill(-1);
+            let overlap = Rescore(0, labels);
+            assert!(!revise(&mut c, &overlap, &overlap));
+            assert_eq!(c.turns()[0].dialogue.len(), 2);
+        }
         assert!(revise(&mut c, &result, &result));
         assert!(c.turns()[0].dialogue.is_empty());
         assert_eq!(c.voice_choices()[0].1.map(String::as_str), Some("Ada"));
