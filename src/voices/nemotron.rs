@@ -216,7 +216,7 @@ fn reconcile(
 ) -> BTreeMap<usize, Names> {
     let mut overrides = BTreeMap::new();
     let mut groups = BTreeMap::<u64, Vec<(usize, Sample)>>::new();
-    let mut clusters = vec![0; rows.len()];
+    let mut clusters = vec![None; rows.len()];
     for (i, &(offset, start, end, _)) in rows.iter().enumerate() {
         let Some(track) = tracks.get(&offset) else {
             continue;
@@ -242,16 +242,18 @@ fn reconcile(
             continue;
         };
         let mut ids = words.iter().map(|&(_, v)| v).filter(|&v| v != 0);
-        let Some(first) = ids.next() else { continue };
+        let first = ids.next().unwrap_or(0);
         let name = names.get(&offset).and_then(|m| m.get(&first));
         if ids.any(|v| v != first) || name.is_some_and(|s| crate::speakers::number(s).is_none()) {
             continue;
         }
         // A minority live voice inside an offline merge can still be a
         // reliable reference. An independent secondary cluster cannot.
-        let consistent = primary[&offset][voice] == first;
-        if consistent || name.is_some() {
-            clusters[i] = first;
+        let consistent = first != 0 && primary[&offset][voice] == first;
+        // Zero carries no competing label. Accept corroboration but never
+        // count this turn as a reference or as part of a clustered exchange.
+        if first == 0 || consistent || name.is_some() {
+            clusters[i] = Some(first);
         }
         groups.entry(offset).or_default().push((
             i,
@@ -269,15 +271,16 @@ fn reconcile(
         let (positions, samples): (Vec<_>, Vec<_>) = group.into_iter().unzip();
         let mut winners = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
-            if clusters[positions[i]] == 0 {
+            let Some(cluster) = clusters[positions[i]] else {
                 continue;
-            }
+            };
             let a = samples.partition_point(|p| p.start < s.start.saturating_sub(90_000));
             let b = samples.partition_point(|p| p.start <= s.start.saturating_add(90_000));
             let peers = &samples[a..b];
             if let Some(id) = s.consensus(peers) {
                 winners.insert(i, id);
-            } else if let Some((id, seed)) = exchange(peers, i - a)
+            } else if cluster != 0
+                && let Some((id, seed)) = exchange(peers, i - a)
                 && clusters[positions[i]] == clusters[positions[a + seed]]
             {
                 winners.entry(i).or_insert(id);
@@ -473,6 +476,36 @@ mod tests {
             assert_eq!(words[0].1, 2);
         }
     }
+    #[test]
+    fn reconcile_uses_unlabeled_turns_only_as_targets() {
+        let track = VoiceTrack {
+            spans: vec![(0, 6000, 1)],
+            labels: vec!["Speaker 2 (?)".into()],
+        };
+        let rows: Vec<_> = (0..3)
+            .map(|i| (0, 2000 * i, 2000 * i + 1500, "test"))
+            .collect();
+        let mut v = vec![0.; 256];
+        v[0] = 1.;
+        let mut reply = Reply {
+            turns: vec![vec![(0, 1)], vec![(2000, 0)], vec![(4000, 1)]],
+            vectors: vec![Some(v); 3],
+            fallback: Default::default(),
+            frames: vec![1; 75],
+            live: Default::default(),
+        };
+        let (names, primary) = track.correspondences(&reply.frames, 0, 6000);
+        let overrides = reconcile(
+            &mut reply,
+            &rows,
+            &BTreeMap::from([(0, &track)]),
+            &BTreeMap::from([(0, names)]),
+            &BTreeMap::from([(0, primary)]),
+        );
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[&1][&1], "Speaker 2 (?)");
+    }
+
     #[test]
     fn reconcile_recovers_live_voices_in_one_offline_cluster() {
         for split in [6, 9] {
