@@ -34,4 +34,6 @@ Recordings and notes stay in your Windows profile. Cloud features send audio or 
 
 ## Contributing
 
+Start with [product intent](docs/PRODUCT_INTENT.md) for the goals and non-goals, [behavioral invariants](docs/INVARIANTS.md) for what should survive a rewrite, and [how we work](docs/WORKING_INTENT.md) for how we judge improvements.
+
 Minuta uses Rust and GPUI Kit. The [developer guide](CONTRIBUTING.md) covers the project layout, Windows build, tests, localization, and release workflow.
