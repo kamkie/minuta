@@ -52,6 +52,8 @@ Turn on **Local speakers · Nemotron 3 + WhisperX** in **Models and account**. S
 
 During recording, the **Live transcript** header shows the latest clear voice on the computer channel, even before the first words arrive. Nemotron uses 1.04 seconds of input buffering plus processing time. The number disappears during silence or overlap. Drafts use the voice from their own audio interval. A live label such as **Speakers 1 + 2 (?)** means both voices were heard in that turn. Short or uncertain turns may show **Others**.
 
+Minuta can revise a completed turn’s speaker when more audio makes a voice clearer. For example, a short question between two answers may initially carry the first speaker’s number and switch a few seconds later. Manual turn assignments take priority.
+
 When a mixed turn ends, Minuta shows the text right away. For English and Polish turns with measured timestamps, WhisperX then aligns the words to the audio in the background. The same turn updates in place with a line for each speaker. Unresolved overlaps stay **Others**.
 
 With computer audio and speaker detection enabled, Minuta starts loading the first supported alignment model in the background a second after startup. This only loads local model files. It does not record audio. The model stays available for the first recording for up to ten idle minutes. Starting sooner reuses the load in progress. Later recordings load the model on demand.
@@ -283,7 +285,7 @@ When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` 
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Update check | An HTTPS request to GitHub identifying the app version |
 
-**Metrics** toggles audio levels, costs, and timing. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history. ChatGPT plan calls count toward token and request totals and are excluded from estimated API charges. Check ChatGPT for actual plan and credit usage.
+**Metrics** toggles audio levels, costs, and timing. On wide screens, costs appear beside the audio levels. With less space they appear underneath. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history. ChatGPT plan calls count toward token and request totals and are excluded from estimated API charges. Check ChatGPT for actual plan and credit usage.
 
 The meeting bar shows four values during recording and after Stop. **Audio** includes transcription and audio repairs. **Thinking** covers all model calls, including live analysis, proofreading, final notes and later questions. ChatGPT plan calls are estimated at API prices. **Cache hit** is the percentage of all measured input tokens served from cache. **Cumulative rate** divides Audio plus Thinking by the recorded hours, excluding pauses. A dash means the value is unavailable. A ≥ sign marks a partial estimate. Select the bar for details by task. The spending history and Markdown export keep the separate billing totals.
 

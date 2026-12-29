@@ -46,6 +46,7 @@ pub struct Timeline {
     through: u64,
     active_since: u64,
     spans: Vec<Span>,
+    previous: Option<Rescore>,
 }
 
 impl Timeline {
@@ -288,22 +289,120 @@ pub async fn full_track(
     Ok(mapped)
 }
 
-fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
+// The same model invocation scores recent audio again. Compare consecutive
+// windows over speech, not the pre-roll and trailing silence of an ASR turn.
+#[derive(serde::Deserialize)]
+struct Rescore(u64, Vec<i8>);
+
+impl Rescore {
+    fn voice(&self, spans: &[Span]) -> Option<usize> {
+        let start = spans.first()?.0.checked_sub(self.0)?;
+        let end = spans.last()?.1.checked_sub(self.0)?;
+        let frames = self
+            .1
+            .get((start / 80) as usize..end.div_ceil(80) as usize)?;
+        let voice = *frames.iter().find(|&&id| id != 0)?;
+        if !(1..=8).contains(&voice)
+            || frames.iter().rfind(|&&id| id != 0) != Some(&voice)
+            || frames.iter().any(|&id| id > 0 && id != voice)
+        {
+            return None;
+        }
+        let mixed = spans.iter().any(|&(_, _, id)| id == voice as usize);
+        // A breath inside a question contributes neither votes nor duration.
+        let (mut speech, mut exclusive) = (0, 0);
+        for &(a, b, original) in spans {
+            let (a, b) = (a - self.0, b - self.0);
+            speech += b - a;
+            for i in a / 80..b.div_ceil(80) {
+                if self.1[i as usize] == voice {
+                    exclusive += b.min(i * 80 + 80) - a.max(i * 80);
+                } else if mixed
+                    && self.1[i as usize] < 0
+                    && original != 0
+                    && original != voice as usize
+                {
+                    // Overlap cannot disprove another speaker. A brief silence
+                    // only reduces the overall coverage checked below.
+                    return None;
+                }
+            }
+        }
+        (exclusive >= 1600 && exclusive * 100 >= speech * 85 && speech - exclusive <= 640)
+            .then_some(voice as usize)
+    }
+}
+
+// Legacy pyannote emits only the through time and new spans.
+#[derive(serde::Deserialize)]
+struct Update(u64, Vec<Span>, #[serde(default)] Option<Rescore>);
+
+fn revise(c: &mut crate::live::Captions, previous: &Rescore, current: &Rescore) -> bool {
+    if !c.voices.separate || c.assigned.is_some() {
+        return false;
+    }
+    let mut changed = false;
+    let recent = current.0.saturating_sub(30_000);
+    for (&(start, source), &(end, _)) in c.spans.range((recent, 0)..) {
+        if source != 1 || end <= start || end > c.voices.through || end <= current.0 {
+            continue;
+        }
+        let spans = &c.voices.spans;
+        let from = spans.partition_point(|&(_, stop, _)| stop <= start);
+        let to = spans.partition_point(|&(begin, _, _)| begin < end);
+        let region = &spans[from..to];
+        let Some(voice) = current.voice(region) else {
+            continue;
+        };
+        if !region.iter().any(|&(_, _, id)| id != 0 && id != voice)
+            || region.iter().any(|&(s, e, _)| s < start || e > end)
+            || previous.voice(region) != Some(voice)
+            || !c.can_revise_voice(start)
+        {
+            continue;
+        }
+        for (_, _, id) in &mut c.voices.spans[from..to] {
+            if *id != 0 {
+                *id = voice;
+            }
+        }
+        if let Some(row) = c.turns.get_mut(&(start, 1)) {
+            row.dialogue.clear();
+        }
+        c.voices.count = c.voices.count.max(voice);
+        changed = true;
+    }
+    changed
+}
+
+fn apply_update(
+    feed: &Feed,
+    dir: &Path,
+    Update(through, spans, revisions): Update,
+) -> io::Result<()> {
     let mut c = feed.lock().unwrap();
     let prior = c.voices.through;
     c.voices.extend(through, spans)?;
+    let prior_scores = c.voices.previous.take();
+    let revised = prior_scores
+        .as_ref()
+        .zip(revisions.as_ref())
+        .is_some_and(|(previous, current)| revise(&mut c, previous, current));
+    c.voices.previous = revisions;
     // A provider can finish before or after diarization. Late captions look
     // up their own interval during normal rendering. Refresh earlier ones now.
-    if c.lines.keys().any(|&(ms, src)| {
-        src == 1
-            && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
-                end > prior
-                    && end <= through
-                    && c.assigned.is_none()
-                    && !c.corrections.contains_key(&ms)
-                    && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
-            })
-    }) {
+    if revised
+        || c.lines.keys().any(|&(ms, src)| {
+            src == 1
+                && c.spans.get(&(ms, src)).is_some_and(|&(end, _)| {
+                    end > prior
+                        && end <= through
+                        && c.assigned.is_none()
+                        && !c.corrections.contains_key(&ms)
+                        && (c.voices.label(ms, end).is_some() || c.voices.mixed(ms, end).is_some())
+                })
+        })
+    {
         c.voices.revision += 1;
         c.checkpoint(dir);
     }
@@ -451,8 +550,7 @@ async fn run(
     };
     let reader = async {
         while let Some(line) = output.next_line().await? {
-            let (through, spans) = serde_json::from_str::<(u64, Vec<Span>)>(&line)?;
-            apply(feed, dir, through, spans)?;
+            apply_update(feed, dir, serde_json::from_str(&line)?)?;
         }
         if !child.wait().await?.success() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -467,6 +565,128 @@ async fn run(
 mod tests {
     use super::*;
     use crate::live::{self, Captions};
+
+    fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
+        apply_update(feed, dir, Update(through, spans, None))
+    }
+
+    #[test]
+    fn late_phrase_replaces_one_whole_voice_and_refreshes_transcript() {
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut c = feed.lock().unwrap();
+            c.voices.separate = true;
+            c.spans.insert((1000, 1), (5000, 0));
+            c.spans.insert((5000, 1), (8000, 0));
+        }
+        live::complete(&feed, dir.path(), 1, 1000, "A question").unwrap();
+        live::complete(&feed, dir.path(), 1, 5000, "An answer").unwrap();
+        let first = serde_json::from_str(
+            "[8000,[[1200,3000,1],[3000,4800,1],[5100,6400,1],[6500,8000,2]]]",
+        )
+        .unwrap();
+        apply_update(&feed, dir.path(), first).unwrap();
+        let mut labels = vec![2; 100];
+        labels[64..80].fill(1);
+        for at in [9500, 10200] {
+            apply_update(
+                &feed,
+                dir.path(),
+                Update(at, vec![], Some(Rescore(0, labels.clone()))),
+            )
+            .unwrap();
+            if at == 9500 {
+                assert_eq!(feed.lock().unwrap().voices.number(1000, 5000), Some(1));
+            }
+        }
+        let mut c = feed.lock().unwrap();
+        assert_eq!(c.voices.number(1000, 5000), Some(2));
+        assert!(c.voices.mixed(5000, 8000).is_some());
+        assert!(
+            std::fs::read_to_string(dir.path().join("transcript.txt"))
+                .unwrap()
+                .contains(" 2 (?) · A question")
+        );
+        let tail = Rescore(3500, vec![1; 20]);
+        assert!(!revise(&mut c, &tail, &tail));
+        c.corrections.insert(1000, "Ada".into());
+        let first = Rescore(0, vec![1; 60]);
+        assert!(!revise(&mut c, &first, &first));
+    }
+
+    #[test]
+    fn late_phrase_handles_pauses_and_padded_or_delayed_final() {
+        for (silence, padding) in [(1, 600), (2, 650), (5, 850), (5, 1800)] {
+            let mut c = Captions::default();
+            c.voices.separate = true;
+            let end = 4800 + padding;
+            c.spans.insert((0, 1), (end, 0));
+            c.voices
+                .extend(8000, vec![(160, 2240, 1), (2240 + silence * 80, 4800, 1)])
+                .unwrap();
+            let mut labels = vec![2; 60];
+            labels[28..28 + silence as usize].fill(0);
+            let result = Rescore(0, labels);
+            assert!(revise(&mut c, &result, &result));
+            assert_eq!(c.voices.number(0, end), Some(2));
+        }
+    }
+
+    #[test]
+    fn late_phrase_preserves_global_names_without_pinning_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        live::complete(&feed, dir.path(), 1, 0, "Answer").unwrap();
+        live::complete(&feed, dir.path(), 1, 3000, "Question").unwrap();
+        let mut c = feed.lock().unwrap();
+        c.voices.separate = true;
+        c.spans.insert((0, 1), (3000, 0));
+        c.spans.insert((3000, 1), (6000, 0));
+        c.voices
+            .extend(7000, vec![(0, 2800, 1), (3200, 5800, 1)])
+            .unwrap();
+        c.name_voice(dir.path(), 1, "Ada").unwrap();
+        assert!(c.transcript().ends_with("Ada · Question"));
+        let scores = Rescore(3200, vec![2; 40]);
+        assert!(revise(&mut c, &scores, &scores));
+        assert!(c.transcript().contains("Ada · Answer"));
+        assert!(c.transcript().ends_with(" 2 (?) · Question"));
+    }
+
+    #[test]
+    fn late_phrase_corrects_an_automatic_split_but_preserves_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        live::complete(&feed, dir.path(), 1, 0, "Two words").unwrap();
+        let mut c = feed.lock().unwrap();
+        c.voices.separate = true;
+        c.spans.insert((0, 1), (4000, 0));
+        c.voices
+            .extend(5000, vec![(0, 1000, 1), (1000, 4000, 2)])
+            .unwrap();
+        let id = c.turns()[0].turn_id;
+        let parts =
+            crate::quality::dialogue::speaker_parts("Two words", vec![(0, 1), (1000, 2)], 0);
+        assert!(c.apply_split(dir.path(), 0, 4000, id, "Two words", parts));
+        c.name_voice(dir.path(), 1, "Ada").unwrap();
+        assert_eq!(c.turns()[0].dialogue[0].speaker, "Ada");
+        for range in [0..7, 43..50, 3..8] {
+            let mut labels = vec![2; 50];
+            labels[range].fill(-1);
+            let overlap = Rescore(0, labels);
+            assert!(!revise(&mut c, &overlap, &overlap));
+            assert_eq!(c.turns()[0].dialogue.len(), 2);
+        }
+        let mut inside = Rescore(0, vec![2; 50]);
+        inside.1[6] = 0;
+        let mut edge = Rescore(0, vec![2; 50]);
+        edge.1[..2].fill(0);
+        assert!(revise(&mut c, &inside, &edge));
+        assert!(c.turns()[0].dialogue.is_empty());
+        assert_eq!(c.voice_choices()[0].1.map(String::as_str), Some("Ada"));
+        assert!(c.transcript().ends_with(" 2 (?) · Two words"));
+    }
 
     #[test]
     fn resume_requires_fresh_voice_activity_without_erasing_history() {

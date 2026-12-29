@@ -24,6 +24,21 @@ impl Captions {
         crate::voices::VoiceTrack::capture(&self.voices, &self.identities.known)
     }
 
+    pub(crate) fn can_revise_voice(&self, start: u64) -> bool {
+        // A voice binding names the voice wherever it occurs. Only direct
+        // evidence or edits on this particular turn pin its attribution.
+        if self.corrections.contains_key(&start) {
+            return false;
+        }
+        self.turns.get(&(start, 1)).is_none_or(|row| {
+            row.manual_edit.is_none()
+                && row.dialogue.iter().enumerate().all(|(i, part)| {
+                    speakers::automatic_label(&part.speaker)
+                        && !self.identities.parts.contains_key(&(row.turn_id, i))
+                })
+        })
+    }
+
     pub(crate) fn apply_split(
         &mut self,
         dir: &std::path::Path,

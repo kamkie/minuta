@@ -51,6 +51,17 @@ def decisions(prob):
     return np.where(active.sum(axis=1) == 1, active.argmax(axis=1) + 1, 0), active
 
 
+def single_voice(frames):
+    """One sustained voice, possibly with a brief interruption inside it."""
+    if len(frames) < 20 or frames[0] <= 0 or frames[-1] != frames[0]:
+        return 0
+    voice = frames[0]
+    if any(v > 0 and v != voice for v in frames):
+        return 0
+    other = sum(v != voice for v in frames)
+    return int(voice) if other <= 8 and other * 100 <= len(frames) * 15 else 0
+
+
 class Stream:
     """Hold only the current chunk, STFT margins and the bounded speaker cache."""
     def __init__(self, base, state):
@@ -109,7 +120,15 @@ class Stream:
                 spans[-1][1] = end
             elif start < end:
                 spans.append([start, end, voice])
-        print(json.dumps([until, spans]), flush=True)
+        # Each inference also rescores the FIFO. Keep the low latency of the
+        # initial prediction. Rust checks agreement across successive windows.
+        revisions = None
+        if not final and self.state.fifo_preds is not None:
+            recent = self.state.fifo_preds[-self.index:]
+            labels, mask = decisions(recent)
+            labels[mask.sum(axis=1) > 1] = -1
+            revisions = [self.base + 80*(self.index-len(labels)), labels.tolist()]
+        print(json.dumps([until, spans, revisions]), flush=True)
         self.sent = until
         self.prob = self.prob[-4:]
 
@@ -139,7 +158,9 @@ def live():
 
 
 def offline_activity(audio):
-    # Same offline-style chunking and postprocessing as the Nemotron ONNX replay.
+    # Give the model context on the far side of the 27.2 s chunk boundary.
+    # The offline worker has the entire recording and need not bound live lag.
+    cfg.chunk_right_context = 128
     runner = sf.SortformerStreamer(step, cfg)
     probs = runner.run(audio)
     _, active = decisions(probs)
@@ -347,6 +368,10 @@ def offline():
         if len(voices) < 2:
             speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
             results.append([[start, speaker]])
+            continue
+        voice = single_voice(np.trim_zeros(ids[start//80:(end+79)//80]).tolist())
+        if voice:
+            results.append([[start, voice]])
             continue
         if choose is None:
             choose = language_selector(rows, request["languages"])

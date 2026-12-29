@@ -329,6 +329,10 @@ async fn run_aligner(
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut c = feed.lock().unwrap();
+        // A FIFO rescore may have withdrawn this mixed turn during alignment.
+        if c.voices.mixed(job.start, job.end).is_none() {
+            continue;
+        }
         for (ms, _) in &mut words {
             *ms += c.offset_ms + job.start;
         }

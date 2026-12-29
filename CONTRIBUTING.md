@@ -96,6 +96,8 @@ To check the other recording, change `MINUTA_LIVE_MEETING` and run `cargo test -
 
 Set `MINUTA_PRELOAD=1` for the same replay with the startup worker ready before the first packet. Compare scheduling time, background load time and the first split delay with a cold run.
 
+For the December 29 two-speaker recording, run the same `nemotron_before_stop` replay with its meeting directory. It checks the speaker of the entire 00:21 question and both neighboring turns during recording and after Stop, including export and final-note input.
+
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |
