@@ -47,6 +47,38 @@ fn failure(e: reqwest::Error) -> String {
     }
 }
 
+// A response timeout can happen after the model has run. Retry only explicit
+// transient failures, pre-connection errors and idempotent cleanup timeouts.
+async fn send(
+    build: impl Fn() -> Result<reqwest::RequestBuilder>,
+    deleting: bool,
+) -> Result<Value> {
+    let response = build()?.send().await;
+    let delay = match &response {
+        Ok(r) if r.status().is_server_error() => Some(1),
+        Ok(r) if r.status() == 429 => r
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .filter(|s| *s <= 10),
+        Err(e) if e.is_connect() || deleting && e.is_timeout() => Some(1),
+        _ => None,
+    };
+    let result = if let Some(seconds) = delay {
+        drop(response);
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        build()?.send().await
+    } else {
+        response
+    };
+    result
+        .and_then(|r| r.error_for_status())
+        .map_err(failure)?
+        .json()
+        .await
+        .map_err(failure)
+}
+
 impl Api {
     pub fn new(account: &str) -> Result<Self> {
         let key = crate::live::key(account)?;
@@ -64,27 +96,26 @@ impl Api {
     }
 
     async fn upload(&self, wav: Vec<u8>) -> Result<String> {
-        let file = multipart::Part::bytes(wav)
-            .file_name("speech.wav")
-            .mime_str("audio/wav")
-            .map_err(failure)?;
-        let form = multipart::Form::new()
-            .text("purpose", "user_data")
-            .text("expires_after[anchor]", "created_at")
-            .text("expires_after[seconds]", "3600")
-            .part("file", file);
-        let data = self
-            .client
-            .post(format!("{}/files", self.base))
-            .bearer_auth(self.key.trim())
-            .multipart(form)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(failure)?
-            .json::<Value>()
-            .await
-            .map_err(failure)?;
+        let data = send(
+            || {
+                let file = multipart::Part::bytes(wav.clone())
+                    .file_name("speech.wav")
+                    .mime_str("audio/wav")
+                    .map_err(failure)?;
+                let form = multipart::Form::new()
+                    .text("purpose", "user_data")
+                    .text("expires_after[anchor]", "created_at")
+                    .text("expires_after[seconds]", "3600")
+                    .part("file", file);
+                Ok(self
+                    .client
+                    .post(format!("{}/files", self.base))
+                    .bearer_auth(self.key.trim())
+                    .multipart(form))
+            },
+            false,
+        )
+        .await?;
         data["id"]
             .as_str()
             .filter(|s| {
@@ -103,18 +134,17 @@ impl Api {
     }
 
     async fn remove(&self, id: &str) -> Result<bool> {
-        let deleted = self
-            .client
-            .delete(format!("{}/files/{id}", self.base))
-            .bearer_auth(self.key.trim())
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(failure)?
-            .json::<Value>()
-            .await
-            .map_err(failure)?;
+        let deleted = send(
+            || {
+                Ok(self
+                    .client
+                    .delete(format!("{}/files/{id}", self.base))
+                    .bearer_auth(self.key.trim())
+                    .timeout(Duration::from_secs(15)))
+            },
+            true,
+        )
+        .await?;
         Ok(deleted["deleted"] == true && deleted["id"] == id)
     }
 
@@ -124,34 +154,28 @@ impl Api {
         windows: &[[u64; 3]],
         languages: &[String],
         bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        cleanup_warning: &mut bool,
     ) -> Result<String> {
         let id = self.upload(wav).await?;
         let response = async {
-            let body = self
-                .client
-                .post(format!("{}/responses", self.base))
-                .bearer_auth(self.key.trim())
-                .json(&request(&id, windows, languages))
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(failure)?
-                .json::<Value>()
-                .await
-                .map_err(failure)?;
+            let body = send(
+                || {
+                    Ok(self
+                        .client
+                        .post(format!("{}/responses", self.base))
+                        .bearer_auth(self.key.trim())
+                        .json(&request(&id, windows, languages)))
+                },
+                false,
+            )
+            .await?;
             bill(pricing::price(MODEL, &body))?;
             crate::notes::response_text("openai", &body, "transcript")
         }
         .await;
         // Even incomplete and unparseable responses may incur charges.
         // Expiry also covers interrupted uploads and application shutdown.
-        if !self.remove(&id).await.unwrap_or(false) {
-            return Err(tr(
-                "OpenAI file deletion was not confirmed. The upload expires after one hour.",
-                "Brak potwierdzenia usunięcia pliku z OpenAI. Plik wygasa po godzinie.",
-            )
-            .into());
-        }
+        *cleanup_warning |= !self.remove(&id).await.unwrap_or(false);
         response
     }
 }
@@ -166,6 +190,15 @@ mod tests {
 
     #[tokio::test]
     async fn astra_binary_upload_bills_and_deletes_even_on_incomplete_response() {
+        fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn astra_keeps_paid_result_when_cleanup_retry_fails() {
+        fixture(true).await;
+    }
+
+    async fn fixture(complete: bool) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = Api {
             client: Client::builder()
@@ -177,17 +210,22 @@ mod tests {
             key: "fixture".into(),
         };
         let worker = tokio::spawn(async move {
-            for (method, response) in [
-                ("POST /files ", json!({"id":"file-test"})),
-                (
-                    "POST /responses ",
-                    json!({"status":"incomplete","usage":{"input_tokens":100,"output_tokens":10}}),
-                ),
-                (
+            let mut replies = vec![("POST /files ", 200, json!({"id":"file-test"}))];
+            if complete {
+                replies.push(("POST /responses ", 503, json!({})));
+            }
+            replies.push(("POST /responses ",200,json!({
+                "status":if complete {"completed"}else{"incomplete"},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"transcript"}]}],
+                "usage":{"input_tokens":100,"output_tokens":10}})));
+            for _ in 0..if complete { 2 } else { 1 } {
+                replies.push((
                     "DELETE /files/file-test ",
+                    if complete { 503 } else { 200 },
                     json!({"id":"file-test","deleted":true}),
-                ),
-            ] {
+                ));
+            }
+            for (method, status, response) in replies {
                 let mut stream = BufReader::new(server.accept().await.unwrap().0);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
@@ -222,24 +260,36 @@ mod tests {
                 }
                 let json = response.to_string();
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
                     json.len()
                 );
                 stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
             }
         });
         let mut charges = vec![];
+        let mut warning = false;
         let result = api
-            .transcribe(b"RIFF\x00\xff".to_vec(), &[[1, 0, 1000]], &[], &mut |c| {
-                charges.push(c);
-                Ok(())
-            })
+            .transcribe(
+                b"RIFF\x00\xff".to_vec(),
+                &[[1, 0, 1000]],
+                &[],
+                &mut |c| {
+                    charges.push(c);
+                    Ok(())
+                },
+                &mut warning,
+            )
             .await;
         tokio::time::timeout(Duration::from_secs(8), worker)
             .await
             .unwrap()
             .unwrap();
-        assert!(result.is_err());
+        assert_eq!(warning, complete);
+        if complete {
+            assert_eq!(result.unwrap(), "transcript");
+        } else {
+            assert!(result.is_err());
+        }
         assert_eq!(charges.len(), 1);
         assert_eq!((charges[0].input, charges[0].output), (100, 10));
     }

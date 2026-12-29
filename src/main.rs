@@ -1109,6 +1109,7 @@ async fn quality_check(
         let old_cost = costs::Report::load(&dir);
         let mut warning = None;
         let mut astra_warning = None;
+        let mut cleanup_warning = false;
         let mut run_speakers = speakers;
         let astra = matches!(&action, quality::Action::Astra { .. });
         let action = if let quality::Action::Astra {
@@ -1131,6 +1132,7 @@ async fn quality_check(
                             Ok(())
                         })
                     },
+                    &mut cleanup_warning,
                 )
                 .await
             {
@@ -1266,6 +1268,15 @@ async fn quality_check(
         if let Some(message) = astra_warning {
             warning =
                 Some(warning.map_or_else(|| message.clone(), |other| format!("{message} {other}")));
+        }
+        if cleanup_warning {
+            let cleanup = crate::i18n::tr(
+                "OpenAI file deletion was not confirmed. Uploads expire after one hour.",
+                "Brak potwierdzenia usunięcia pliku z OpenAI. Pliki wygasają po godzinie.",
+            );
+            warning = Some(
+                warning.map_or_else(|| cleanup.to_string(), |other| format!("{other} {cleanup}")),
+            );
         }
         view["warning"] = serde_json::json!(warning);
         Ok(view)

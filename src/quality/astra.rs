@@ -323,6 +323,7 @@ impl Archive {
         account: &str,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
+        cleanup_warning: &mut bool,
     ) -> Result<()> {
         let mut audio = self.sheet.turns.clone();
         align_estimates(&mut audio, &self.latest)?;
@@ -356,7 +357,7 @@ impl Archive {
             progress(n, batches.len());
             let (wav, intervals) = encode(dir, &audio, batch)?;
             let response = api
-                .transcribe(wav, &intervals, &self.languages, &mut bill)
+                .transcribe(wav, &intervals, &self.languages, &mut bill, cleanup_warning)
                 .await?;
             let mut readings = decode(&response, &intervals)?;
             for (&i, row) in batch.iter().zip(&mut readings) {
