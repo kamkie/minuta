@@ -269,6 +269,7 @@ fn reconcile(
     for (offset, mut group) in groups {
         group.sort_by_key(|(_, s)| s.start);
         let (positions, samples): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let distinct = super::evidence::distinct_voices(&samples, &primary[&offset]);
         let mut winners = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
             let Some(cluster) = clusters[positions[i]] else {
@@ -296,6 +297,9 @@ fn reconcile(
             }
         }
         for (i, id) in winners {
+            if !distinct[id] {
+                continue;
+            }
             let position = positions[i];
             reply.turns[position] = vec![(samples[i].start, id as u8)];
             overrides.insert(
@@ -475,6 +479,42 @@ mod tests {
             assert!(!overrides.contains_key(&i));
             assert_eq!(words[0].1, 2);
         }
+    }
+    #[test]
+    fn reconcile_does_not_restore_distant_live_drift() {
+        let track = VoiceTrack {
+            spans: vec![(0, 18000, 1), (180000, 186000, 2)],
+            labels: vec!["Speaker 1 (?)".into(), "Speaker 2 (?)".into()],
+        };
+        let rows: Vec<_> = (0..12)
+            .map(|i| {
+                let start = if i < 9 {
+                    2000 * i
+                } else {
+                    180000 + (i - 9) * 2000
+                };
+                (0, start, start + 1500, "test")
+            })
+            .collect();
+        let mut v = vec![0.; 256];
+        v[0] = 1.;
+        let mut reply = Reply {
+            turns: rows.iter().map(|r| vec![(r.1, 1)]).collect(),
+            vectors: vec![Some(v); 12],
+            fallback: Default::default(),
+            frames: vec![1; 2325],
+            live: Default::default(),
+        };
+        let (names, primary) = track.correspondences(&reply.frames, 0, 186000);
+        assert_eq!(names[&1], "Speaker 1 (?)");
+        let overrides = reconcile(
+            &mut reply,
+            &rows,
+            &BTreeMap::from([(0, &track)]),
+            &BTreeMap::from([(0, names)]),
+            &BTreeMap::from([(0, primary)]),
+        );
+        assert!(overrides.is_empty());
     }
     #[test]
     fn reconcile_uses_unlabeled_turns_only_as_targets() {
