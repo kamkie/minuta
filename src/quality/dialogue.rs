@@ -1,5 +1,27 @@
 use super::*;
 use crate::{store::SpeakerPart, voices::WordLabels};
+use std::collections::BTreeMap;
+
+// The offline worker sees one continuous stream. A missing live match in
+// multiple segments still refers to a single offline voice.
+fn fill_labels(
+    names: &mut BTreeMap<u8, String>,
+    labels: &WordLabels,
+    new_labels: &mut BTreeMap<u8, String>,
+    offset: u64,
+) {
+    for &(_, id) in labels {
+        if id != 0 {
+            names.entry(id).or_insert_with(|| {
+                let next = offset + new_labels.len() as u64;
+                new_labels
+                    .entry(id)
+                    .or_insert_with(|| label(1, next))
+                    .clone()
+            });
+        }
+    }
+}
 
 fn label(id: u8, offset: u64) -> String {
     if id == 0 {
@@ -154,7 +176,6 @@ impl Archive {
                 .await?;
         let mut changed = 0;
         let mut new_labels = std::collections::BTreeMap::new();
-        let mut next = offset;
         for (position, (i, labels)) in indices.into_iter().zip(result.turns).enumerate() {
             let turn = &mut self.sheet.turns[i];
             if turn.keep_split(result.fallback.contains(&position)) {
@@ -167,19 +188,7 @@ impl Archive {
                 .cloned()
                 .unwrap_or_default();
             if !result.names.is_empty() {
-                for &(_, id) in &labels {
-                    if id != 0 {
-                        names.entry(id).or_insert_with(|| {
-                            new_labels
-                                .entry((turn.offset, id))
-                                .or_insert_with(|| {
-                                    next += 1;
-                                    label(1, next - 1)
-                                })
-                                .clone()
-                        });
-                    }
-                }
+                fill_labels(&mut names, &labels, &mut new_labels, offset);
             }
             changed += usize::from(turn.attribute(labels, offset, Some(&names)));
         }
@@ -190,6 +199,23 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmatched_cluster_keeps_its_number_across_segments() {
+        let mut shared = BTreeMap::new();
+        let mut first = BTreeMap::new();
+        let mut second = BTreeMap::from([(1, "Ada".into())]);
+        fill_labels(&mut first, &vec![(0, 2)], &mut shared, 3);
+        fill_labels(
+            &mut second,
+            &vec![(2000, 1), (2500, 2), (3000, 0)],
+            &mut shared,
+            3,
+        );
+        assert_eq!(first[&2], second[&2]);
+        assert_eq!(second[&1], "Ada");
+        assert_eq!(shared.len(), 1);
+    }
 
     #[tokio::test]
     #[ignore = "Local Polish commentary archive in MINUTA_COMMENTARY"]
