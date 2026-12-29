@@ -45,7 +45,7 @@ async fn nemotron_before_stop() {
         println!("Aligner ready in {:?} before recording", start.elapsed());
         feed.lock().unwrap().preload = Some(preload);
     }
-    let worker = crate::voices::Worker::start(&feed, dir.path(), true);
+    let mut worker = crate::voices::Worker::start(&feed, dir.path(), true);
     let clock = Instant::now();
     let mut seen = BTreeSet::new();
     let mut drafts = BTreeSet::new();
@@ -725,6 +725,30 @@ fn temporary_write_failure_preserves_captions_until_next_turn_or_stop() {
     std::fs::remove_file(dir.join("transcript.txt")).unwrap();
     std::fs::remove_file(dir.join("turns.json")).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "Synthetic 24 kHz mono MINUTA_ASTRA_WAV with the local Codex plan"]
+async fn single_astra_audio_replay() {
+    let path = PathBuf::from(std::env::var_os("MINUTA_ASTRA_WAV").unwrap());
+    let mut reader = hound::WavReader::open(path).unwrap();
+    assert_eq!(
+        (reader.spec().channels, reader.spec().sample_rate),
+        (1, 24000)
+    );
+    let samples = reader
+        .samples::<i16>()
+        .collect::<hound::Result<Vec<_>>>()
+        .unwrap();
+    let mut billed = false;
+    let text = crate::quality::reinterpret_astra(&samples, &config(), |_| {
+        billed = true;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    println!("Synthetic clip: {text}");
+    assert!(!text.is_empty() && billed);
 }
 
 fn config() -> Settings {

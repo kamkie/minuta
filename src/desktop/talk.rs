@@ -127,6 +127,7 @@ impl Desktop {
             Destination::Note => self.execute_voice(
                 Intent {
                     action: VoiceAction::Note,
+                    topic_ids: vec![],
                     text,
                 },
                 w,
@@ -405,6 +406,11 @@ impl Desktop {
         let account = target.account.clone();
         let saved = id.clone();
         let recording = self.recording;
+        let topics = self.command_topics();
+        let extra = crate::notes::Extra {
+            context: json!({"topics":topics}),
+            ..Default::default()
+        };
         self.session.voice_pending = true;
         self.task(
             w,
@@ -422,7 +428,7 @@ impl Desktop {
                     "",
                     &text,
                     "",
-                    &Default::default(),
+                    &extra,
                     |_| {},
                 )
                 .await
@@ -462,7 +468,9 @@ impl Desktop {
                     return;
                 }
                 let action=intent.action;
-                let result = if intent.action == VoiceAction::Ask {
+                let result = if !v.targets_current(&intent,&topics) {
+                    Err(tr("The topics have changed. Repeat the command.","Tematy się zmieniły. Powtórz polecenie.").into())
+                } else if intent.action == VoiceAction::Ask {
                     v.spoken_question(intent.text, target, w, cx)
                 } else {
                     v.execute_voice(intent, w, cx)
@@ -696,6 +704,7 @@ impl Desktop {
             UseTurn::Note => self.execute_voice(
                 Intent {
                     action: VoiceAction::Note,
+                    topic_ids: vec![],
                     text,
                 },
                 w,

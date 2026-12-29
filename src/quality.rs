@@ -11,7 +11,7 @@ const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
 mod astra_api;
 mod astra_codex;
-pub use astra::rolling::Rolling;
+pub use astra::{reinterpret_astra, rolling::Rolling};
 pub use astra_codex::review_login;
 mod proposal;
 pub use proposal::{Review, prepare_review};
@@ -895,18 +895,28 @@ impl Archive {
         dir: &Path,
         index: usize,
         row: &store::TranscriptTurn,
-        active: Option<(String, u64)>,
+        active: Option<(String, live::Feed)>,
         context: &mut String,
     ) -> Result<Vec<i16>> {
         let missing = crate::i18n::tr(
             "No aligned audio for this turn.",
             "Brak dopasowanego nagrania tej wypowiedzi.",
         );
-        let turn = if let Some((file, offset)) = active
+        let turn = if let Some((file, feed)) = active
             && let Some(s) = row.span
-            && s.start >= offset
         {
+            let captions = feed.lock().unwrap();
+            let offset = captions.offset_ms;
+            if s.start < offset || s.end <= s.start {
+                return Err(missing.into());
+            }
+            let muted_ranges = if s.source == 0 {
+                captions.mute.exclusions(s.start - offset, s.end - offset)
+            } else {
+                Vec::new()
+            };
             Turn {
+                muted_ranges,
                 file,
                 offset,
                 start: s.start,

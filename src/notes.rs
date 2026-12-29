@@ -311,7 +311,7 @@ fn request_body(
 Return a JSON object with edits, an array of minimal local recognition corrections. Each has turn_id, heard (unique exact span copied from text), likely (replacement), check and confidence (0 to 1). Focus on recognition errors affecting meaning, sentence structure and grammatical agreement. Preserve spoken style including ordinary capitalization, pauses and commas.
 Use check=audio for suspect insertions and omissions. Check whether a first-person opinion interrupting a factual description was really spoken, and whether a participle following a cut lost its auxiliary verb. Supply the alternative wording with two anchor words for comparison against the real audio, even when uncertain. Use check=boundary for stranded syllables or broken words, including a one-letter word before a break that starts the following word. Give the corrected ending of the first turn, preserving the next turn's words on their own turn. Use check=text for high-confidence spelling, agreement, inflection and consistent naming, including case endings damaged by a numeric correction. Replace a false question mark in a continuing statement with a period. Use short non-overlapping spans. Return an empty edits array for clean speech."#.to_owned()
         }
-        "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Route a request to merge or consolidate topics through ask, preserving both titles and direction. Preserve the task, timing and important details in text.".to_owned(),
+        "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. Use ask for questions about how an operation works and for clarification when targets are ambiguous. For other actions return an empty topic_ids list. Use empty text for topic operations. Preserve the task, timing and important details in text.".to_owned(),
         "voice" => "Classify this one muted microphone turn in any language. Return only JSON with exactly action (ask, hint, note, add_topic, add_action or ignore) and text (string). Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty.".to_owned(),
         "memory" => {
             // Numbered, complete turns from the same snapshot used to validate quotes.
@@ -678,9 +678,20 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     } else if mode == "voice" {
         let mut actions = vec!["ask", "hint", "note", "add_topic", "add_action", "ignore"];
         if prompt == "explicit" {
-            actions.push("dismiss_hints");
+            actions.extend([
+                "dismiss_hints",
+                "merge_topics",
+                "undo_merge",
+                "cover_topic",
+                "defer_topic",
+                "reopen_topic",
+            ]);
         }
-        let schema = json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false});
+        let mut schema = json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false});
+        if prompt == "explicit" {
+            schema["properties"]["topic_ids"] = json!({"type":"array","items":{"type":"string"}});
+            schema["required"] = json!(["action", "text", "topic_ids"]);
+        }
         match provider(model) {
             "gemini" => {
                 body["generationConfig"] =
@@ -1672,6 +1683,15 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|x| x == "dismiss_hints")
+        );
+        let schema = &body["text"]["format"]["schema"];
+        assert_eq!(schema["properties"]["topic_ids"]["type"], "array");
+        assert!(
+            schema["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "merge_topics")
         );
         assert!(
             body["instructions"]

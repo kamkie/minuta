@@ -272,6 +272,60 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize], voices: &Voices) -> Resul
     })
 }
 
+fn single_reading(response: &str, interval: [u64; 3]) -> Result<String> {
+    let rows = decode(response, &[interval])?;
+    let text = rows
+        .into_iter()
+        .flat_map(|r| r.parts)
+        .map(|p| p.text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.trim().is_empty() {
+        return Err(tr(
+            "No alternative transcription found.",
+            "Nie znaleziono innej transkrypcji.",
+        )
+        .into());
+    }
+    Ok(text)
+}
+
+/// A fresh listening pass. Only the selected channel, language settings and
+/// spelling hints go to the Codex audio thread.
+pub async fn reinterpret_astra(
+    pcm: &[i16],
+    settings: &Settings,
+    mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
+) -> Result<String> {
+    if settings.private_meeting {
+        return Err(tr("Private meeting", "Spotkanie prywatne").into());
+    }
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 24000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    for &sample in pcm {
+        writer.write_sample(sample).map_err(|e| e.to_string())?;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    let interval = [1, 0, pcm.len() as u64 / 24];
+    let (mut prompt, schema) =
+        astra_api::instructions(&[interval], &[], &settings.languages, &settings.keywords);
+    prompt.push_str("\nFocus on the foreground speaker. Account for TV or computer playback in the background. Listen closely to short phrases and mixed-language technical terms.");
+    let mut server = astra_codex::Server::start().await?;
+    let response = server
+        .transcribe(wav.into_inner(), prompt, schema, &mut bill)
+        .await?;
+    single_reading(&response, interval)
+}
+
 fn decode_batch(
     text: &str,
     intervals: &[[u64; 3]],
@@ -829,6 +883,17 @@ mod tests {
         let names = labels(&rows, &[1], &readings, &mut 1, &voices);
         assert_eq!(names[&10001], rows[0].speaker());
         assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn single_audio_reading_joins_parts_and_checks_identity() {
+        let text = r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"First."},{"speaker":2,"offset_ms":660,"text":"Second."}]}]}"#;
+        assert_eq!(
+            single_reading(text, [1, 0, 1000]).unwrap(),
+            "First. Second."
+        );
+        assert!(single_reading(text, [2, 0, 1000]).is_err());
+        assert!(single_reading(r#"{"turns":[{"id":1,"parts":[]}]}"#, [1, 0, 1000]).is_err());
     }
 
     #[test]

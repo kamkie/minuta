@@ -99,7 +99,9 @@ With computer audio and speaker detection enabled, Minuta starts loading the fir
 
 During recording, select a speaker label or **Edit whole turn** and enter a name. Choose **Name Speaker 2**, for example, to apply it to earlier and later speech from that voice in this segment, including individual lines of split turns. To remove your assignment, select **Others** and then choose the same voice. **Save whole turn** assigns the entire selected turn to one person. Confirmed Teams matches can also name earlier speech. Ambiguous matches leave the voice numbered. Manual assignments take priority.
 
-After Stop, Minuta analyzes the saved segment again before composing notes, preserving named splits. It matches voice numbers to the live timeline and can retry a short exchange when the second pass hears only one voice. Resuming starts fresh numbers for the new segment.
+**On device** and **Private meeting** reuse the live speaker labels when the local speaker analysis reached the final computer turn. This saves a second scan before the note. For a more detailed pass choose **Quality → Improve speaker attribution**. An incomplete track still triggers the full pass.
+
+In the other modes, Minuta normally analyzes the saved segment again before composing notes, preserving named splits. It matches voice numbers to the live timeline and can retry a short exchange when the second pass hears only one voice. Resuming starts fresh numbers for the new segment.
 
 With the optional WeSpeaker model, Minuta also compares voices across nearby completed computer turns. A later correction can take tens of seconds while examples accumulate. The comparisons run locally. Minuta saves the timeline and labels, and discards the voice vectors. Running `speakers.ps1` installs the model. Minuta can also reuse the same model from the local pyannote folder.
 
@@ -165,6 +167,8 @@ In **Questions**, choose **Reply to this answer** on an earlier answer, then use
 
 Click a speaker name to open a menu beside that turn. **Speaker** changes the attribution. For microphone speech, choose the label that describes how you were speaking. **Actions** lets you ask about the turn, use it in the current thread, save a note, create an action or run a command. Changing the label by itself runs no command.
 
+**Actions → Reinterpret with Astra** sends the selected audio, language settings and vocabulary to OpenAI using the current Codex plan. Astra listens directly. Compare the result with the original, edit it if needed and choose **Apply correction**. Closing the menu leaves the transcript unchanged. This option works during a meeting and on saved turns. Private meetings keep online repair off.
+
 Choose **Actions → Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. To resolve sentences split across pauses, audio checks can include text and speaker labels from up to three nearby turns on each side on the same channel.
 
 With transcript repair and automatic analysis or automatic notes enabled, the conversation memory model can also review the new reading, original recognition and context. This additional text request counts toward **Thinking**. Compare the preview and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
@@ -199,7 +203,9 @@ Drag the dividers to resize panels. Double-click to reset the sidebar width, equ
 
 ### Hints and notes
 
-Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. On **Fast** (the default), a completed turn starts analysis immediately. **Balanced** groups turns for 900 ms and **Economy** for 1.8 seconds. A completed remote question can bypass this wait. Minuta includes unfinished captions as context when a turn is ready or when you request help. Caption changes alone do not start analysis. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
+In **On device**, automatic updates during passive listening are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, direct questions, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
+
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. Outside passive listening, **Fast** (the default) starts analysis immediately after a completed turn. **Balanced** groups turns for 900 ms and **Economy** for 1.8 seconds. A completed remote question can bypass this wait. Minuta includes unfinished captions as context when a turn is ready or when you request help. Caption changes alone do not start analysis. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
 
 Choose **Live analysis · Topics and Hints** in **Models and account**. One model reads the current batch and returns topic updates, live notes and timely suggestions in one response. It can update the board without offering a hint. Minuta uses your existing Topics model and its effort setting for this shared request. Questions and final notes keep their separate models.
 
@@ -252,7 +258,9 @@ For a single final summary, set live notes to **On demand** and enable **Summari
 
 Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Choose **Set manually** or **Change** to edit the goal, then **Done** to save. When analysis identifies the purpose of the meeting, Minuta fills an empty goal and displays it beside the title. Expand **Meeting goal** for **Accept**, **Edit** and **Dismiss**. Clearing or dismissing it leaves the field empty. **Suggest from discussion** requests another suggestion for review. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
 
-Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions or by voice. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
+Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
+
+With **Hold to talk** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 

@@ -1037,6 +1037,11 @@ impl Desktop {
             let settling = self.session.hint_due.is_some_and(|at| ms < at);
             let analyze = self.session.retry_analysis_at.is_some()
                 || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
+            // Coalesce passive narration. Local speech and direct questions clear
+            // this deadline at commit. A new caption never pushes it further out.
+            if (suggest || analyze) && self.batch_listening(ms, note_due) {
+                return;
+            }
             if suggest || analyze {
                 mode = Some("memory");
             } else if !due
@@ -1064,6 +1069,21 @@ impl Desktop {
         if let Some(mode) = mode {
             self.automatic_request(mode, suggest, w, cx);
         }
+    }
+
+    fn batch_listening(&self, ms: u64, note_due: bool) -> bool {
+        self.mode() == Mode::Device
+            && self.topics.memory["phase"] == "listening"
+            && ms < self.session.listening_due
+            && !note_due
+            && !self.session.urgent
+            && !self.session.deferred_question
+            && !self.session.hint_requested
+            && self.session.qa_due.is_none()
+            && !self.session.direction_pending
+            && self.session.retry_analysis_at.is_none()
+            && !self.follow_up_ready()
+            && !self.session.stopping
     }
 
     fn verify_while_recording(&mut self, now: u64) {
@@ -1959,6 +1979,9 @@ impl Desktop {
         let (tx, rx) = mpsc::channel();
         let tx = crate::ReplyStream::new(tx);
         let first_delta = tx.first.clone();
+        if mode == "memory" && self.recording && self.mode() == Mode::Device {
+            self.session.listening_due = self.ms() + self.prefs.pace(16_000);
+        }
         self.session.active.insert(mode, sent.tag);
         self.streams.insert(mode, Reply::new(rx));
         let start = Instant::now();
@@ -4238,6 +4261,44 @@ mod tests {
                 assert_eq!(g["minuta"]["local_turn_count"],1);
                 assert_eq!(g["minuta"]["models"].as_array().unwrap().len(),1);
                 assert_eq!(g["minuta"]["models"][0]["effort"], "none");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn listening_batches_only_passive_updates_until_the_deadline(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.begin_session();
+                v.session.mode = Some(crate::desktop::Mode::Device);
+                v.topics.memory = json!({"phase":"listening"});
+                v.session.listening_due = 8000;
+                v.captions("[00:00] Ada · First point".into(), cx);
+                assert!(v.batch_listening(2000, false));
+                assert!(!v.batch_listening(8000, false));
+                assert!(!v.batch_listening(2000, true));
+                v.session.hint_requested = true;
+                assert!(!v.batch_listening(2000, false));
+                v.session.hint_requested = false;
+                v.captions(
+                    "[00:00] Ada · First point\n[00:02] Ada · Any questions?".into(),
+                    cx,
+                );
+                assert!(!v.batch_listening(2100, false));
+                v.session.listening_due = 10000;
+                v.captions(
+                    "[00:00] Ada · First point\n[00:02] Ada · Any questions?\n[00:04] Ja · Yes"
+                        .into(),
+                    cx,
+                );
+                assert_eq!(v.session.listening_due, 0);
+                v.session.listening_due = 15000;
+                v.session.mode = Some(crate::desktop::Mode::Custom);
+                assert!(!v.batch_listening(6000, false));
             })
         });
     }

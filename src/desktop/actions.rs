@@ -64,6 +64,7 @@ pub(super) enum UiAction {
     UndoMerge,
     DeclineMerge,
     RetryAudio,
+    RetryAstra,
     ApplyAudio,
     EditVoice(usize),
     VoiceCommand(usize),
@@ -259,6 +260,11 @@ pub(super) enum VoiceAction {
     AddTopic,
     AddAction,
     DismissHints,
+    MergeTopics,
+    UndoMerge,
+    CoverTopic,
+    DeferTopic,
+    ReopenTopic,
     Ignore,
 }
 #[derive(Deserialize)]
@@ -266,13 +272,21 @@ pub(super) enum VoiceAction {
 pub(super) struct Intent {
     pub action: VoiceAction,
     pub text: String,
+    #[serde(default)]
+    pub topic_ids: Vec<String>,
 }
 impl Intent {
     pub(super) fn parse(reply: &str) -> Result<Self> {
         let mut intent: Self = serde_json::from_str(reply).map_err(|e| e.to_string())?;
         intent.text = intent.text.trim().to_owned();
         if intent.text.is_empty()
-            && !matches!(intent.action, VoiceAction::Hint | VoiceAction::DismissHints)
+            && matches!(
+                intent.action,
+                VoiceAction::Ask
+                    | VoiceAction::AddTopic
+                    | VoiceAction::AddAction
+                    | VoiceAction::Note
+            )
         {
             intent.action = VoiceAction::Ignore;
         }
@@ -351,7 +365,7 @@ impl Desktop {
                 }
                 v.session.voice_pending = false;
                 let Ok(intent) = result else { return };
-                if intent.action==VoiceAction::Ignore {return;}
+                if !matches!(intent.action,VoiceAction::Ask|VoiceAction::Hint|VoiceAction::Note|VoiceAction::AddTopic|VoiceAction::AddAction){return;}
                 if !v.recording
                     || v.paused
                     || !v.can_ask()
@@ -379,6 +393,13 @@ impl Desktop {
         match intent.action {
             VoiceAction::Ask => {
                 self.spoken_question(intent.text, self.fresh_voice_question(cx), w, cx)
+            }
+            VoiceAction::MergeTopics
+            | VoiceAction::UndoMerge
+            | VoiceAction::CoverTopic
+            | VoiceAction::DeferTopic
+            | VoiceAction::ReopenTopic => {
+                self.topic_command(intent.action, &intent.topic_ids, w, cx)
             }
             VoiceAction::AddAction => self.add_task(intent.text, None, cx),
             VoiceAction::DismissHints => self.dismiss_cues(cx),
@@ -532,6 +553,9 @@ impl Desktop {
             {
                 let (_, mic, words) = speech(line);
                 self.session.urgent = !mic && !late_mic && question_mark(words);
+                if mic || late_mic || self.session.urgent {
+                    self.session.listening_due = 0;
+                }
                 if (late_mic || mic || self.session.urgent)
                     && let Some(run) = &mut self.session.hint_run
                 {
@@ -1035,7 +1059,9 @@ impl Desktop {
                 v.meter["preview"] = Value::Null;
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
-                    v.session.pending_speakers = status["speakers"] == true;
+                    let reuse=v.mode().reuse_live_track(&status);
+                    v.session.pending_speakers = status["speakers"] == true && !reuse;
+                    v.log_fields(json!({"kind":"stop_speakers","reuse_live":reuse,"full_pass":v.session.pending_speakers}));
                     v.session.pending_astra = v
                         .astra_backend()
                         .filter(|_| status["quality"] == true && status["astra_failed"] != true);
@@ -1563,6 +1589,7 @@ impl Desktop {
         );
         let speakers = matches!(&action, Edit::FinishSpeakers)
             || (automatic && std::mem::take(&mut self.session.pending_speakers));
+        let speaker_start = speakers.then(Instant::now);
         let applying = matches!(&action, Edit::ApplyReview(_)).then(|| id.clone());
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
         let proofreader = (automatic
@@ -1624,6 +1651,9 @@ impl Desktop {
                 v.busy = None;
                 v.progress = None;
                 v.ui.progress_count = None;
+                if let Some(start)=speaker_start {
+                    v.log_fields(json!({"kind":"finish_with_speakers","duration_ms":start.elapsed().as_millis(),"ok":r.is_ok()}));
+                }
                 if let Ok((data, text, rows, costs)) = r {
                     if let Some(key) = applying {
                         v.ui.reviews.remove(&key);
@@ -1749,7 +1779,12 @@ impl Desktop {
         }
         cx.notify();
     }
-    fn command(&mut self, action: A, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn command(
+        &mut self,
+        action: A,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
         if matches!(action, A::Start | A::MeetingMode(_) | A::Profile(_))
@@ -1767,7 +1802,7 @@ impl Desktop {
         if self.private_meeting()
             && matches!(
                 action,
-                A::RetryAudio | A::Repair | A::RepairAll | A::Transcribe(_)
+                A::RetryAudio | A::RetryAstra | A::Repair | A::RepairAll | A::Transcribe(_)
             )
         {
             return Err(tr(
@@ -1983,7 +2018,9 @@ impl Desktop {
                 self.session.turn_actions = actions;
             }
             A::UseTurn(op) => self.use_turn(op, w, cx)?,
-            A::RetryAudio => self.retry_audio(w, cx)?,
+            A::RetryAudio | A::RetryAstra => {
+                self.retry_audio(matches!(action, A::RetryAstra), w, cx)?
+            }
             A::ApplyAudio => self.apply_audio(w, cx)?,
             A::ToggleTask(id) => self.toggle_task(&id, cx)?,
             A::ShowTasks => {

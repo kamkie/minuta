@@ -35,6 +35,9 @@ impl Mode {
             ),
         }
     }
+    pub(super) fn reuse_live_track(self, status: &Value) -> bool {
+        matches!(self, Self::Device | Self::Private) && status["live_track"] == true
+    }
     pub(super) fn speech(self) -> Option<&'static str> {
         match self {
             Self::Device | Self::Private => Some(crate::cohere::ID),

@@ -286,6 +286,8 @@ fn metadata(event: &Value) -> Option<Value> {
             | "pause"
             | "continue"
             | "stop"
+            | "stop_speakers"
+            | "finish_with_speakers"
             | "transcript"
             | "long_preview"
             | "speech_warning"
@@ -355,6 +357,9 @@ fn metadata(event: &Value) -> Option<Value> {
     }
     for field in [
         "manual",
+        "reuse_live",
+        "full_pass",
+        "ok",
         "listening_enabled",
         "covered_follow_up",
         "plan",
