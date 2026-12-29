@@ -820,9 +820,6 @@ impl PlaybackEcho {
         // already be included in the rolling low-frequency baseline.
         let bass_match =
             self.remaining > 0 && low_power > 0. && self.matches_bass(&bass, low_power * 12.);
-        if self.remaining > 0 && low_power > speech_power && fraction > 0.35 && !bass_match {
-            return 1.;
-        }
         let reflected = |s: &Self, threshold| {
             s.remaining > ROOM_MEMORY - 11
                 && mic_power <= 25. * speech_power
@@ -844,6 +841,11 @@ impl PlaybackEcho {
         let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
         if gain == 0. {
             return 0.;
+        }
+        // A confirmed room match takes precedence over a weak bass
+        // correlation when playback arrives along several paths.
+        if self.remaining > 0 && low_power > speech_power && fraction > 0.35 && !bass_match {
+            return 1.;
         }
         // TV speakers can switch the dominant reflection between packets.
         // Confirm playback over the whole window and independently on the
@@ -1447,6 +1449,42 @@ mod tests {
                 24.. => assert_eq!(gain, 1.),
                 14..=17 => assert_eq!(gain, 1.),
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn bass_heavy_room_echo_still_refreshes_the_learned_delay() {
+        let mut seed = 41_u32;
+        let mut sample = 0.;
+        let signal: Vec<f32> = (0..PACKET_FRAMES * 24)
+            .map(|i| {
+                if i % 12 == 0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    sample = seed as i32 as f32 * 0.1 / i32::MAX as f32;
+                }
+                sample
+            })
+            .collect();
+        let mut echo = PlaybackEcho::new();
+        for (i, chunk) in signal.chunks(PACKET_FRAMES).enumerate() {
+            let frames: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(j, &s)| {
+                    let t = i * PACKET_FRAMES + j;
+                    let mic = [88, 103, 127, 148, 167, 191]
+                        .into_iter()
+                        .filter_map(|delay| t.checked_sub(delay * 24).map(|p| signal[p]))
+                        .sum::<f32>()
+                        * 0.055;
+                    [mic, s]
+                })
+                .collect();
+            let gain = echo.mic_gain(&frames);
+            if i >= 9 {
+                assert_eq!(gain, 0.);
+                assert_eq!(echo.remaining, ROOM_MEMORY);
             }
         }
     }
