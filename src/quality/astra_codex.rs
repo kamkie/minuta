@@ -62,6 +62,7 @@ fn failure(error: &Value) -> Fault {
     if matches!(status, Some(400..=499)) {
         return match status {
             Some(401) => sign_in(),
+            Some(408) => disconnected(),
             Some(429) => limit_reached(),
             _ => unavailable(),
         };
@@ -461,6 +462,7 @@ mod tests {
         for (code, transient) in [
             (Value::Null, true),
             (json!(503), true),
+            (json!(408), true),
             (json!(429), false),
             (json!(401), false),
             (json!(403), false),
