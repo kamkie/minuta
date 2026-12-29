@@ -97,8 +97,22 @@ impl Rolling {
     }
 
     pub async fn finish(self) -> Result<()> {
+        self.drain(std::time::Duration::from_secs(15)).await
+    }
+
+    async fn drain(mut self, limit: std::time::Duration) -> Result<()> {
         drop(self.clock);
-        self.worker.await.map_err(|_| invalid())?
+        if let Ok(result) = tokio::time::timeout(limit, &mut self.worker).await {
+            return result.map_err(|_| invalid())?;
+        }
+        // A pending request cannot hold Stop indefinitely. Join cancellation
+        // before taking the feed. Unchecked turns remain eligible at Stop.
+        self.worker.abort();
+        match self.worker.await {
+            Ok(result) => result,
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(_) => Err(invalid()),
+        }
     }
 }
 
@@ -479,6 +493,18 @@ mod tests {
         assert_eq!(parts[1].speaker, "Speaker 2 (?)");
         assert_eq!(parts[1].start, 50500);
         assert_eq!(parts[1].text, "too");
+    }
+
+    #[tokio::test]
+    async fn rolling_astra_drain_cancels_stalled_work_and_allows_stop() {
+        let (clock, _rx) = watch::channel(0);
+        let worker = tokio::spawn(std::future::pending());
+        let handle = worker.abort_handle();
+        Rolling { clock, worker }
+            .drain(Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert!(handle.is_finished());
     }
 
     #[tokio::test]

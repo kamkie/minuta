@@ -318,12 +318,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     ) -> Result<String> {
         // Usage notifications are cumulative. Preserve the most recent report
         // even when a disconnect or timeout prevents transcript replacement.
-        let mut usage = Value::Null;
-        let answer = timeout(limit, self.receive(thread, params, &mut usage))
+        struct Pending<'a, F: FnMut(pricing::Charge) -> store::Result<()>> {
+            usage: Value,
+            bill: &'a mut F,
+        }
+        impl<F: FnMut(pricing::Charge) -> store::Result<()>> Drop for Pending<'_, F> {
+            fn drop(&mut self) {
+                // Stop can cancel a slow live request before its RPC timeout.
+                if !self.usage.is_null() {
+                    let _ = (self.bill)(charge(&self.usage));
+                }
+            }
+        }
+        let mut pending = Pending {
+            usage: Value::Null,
+            bill,
+        };
+        let answer = timeout(limit, self.receive(thread, params, &mut pending.usage))
             .await
             .unwrap_or_else(|_| Err(deadline()));
+        let usage = pending.usage.take();
         if answer.is_ok() || !usage.is_null() {
-            bill(charge(&usage))?;
+            (pending.bill)(charge(&usage))?;
         }
         answer
     }

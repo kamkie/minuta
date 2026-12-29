@@ -749,15 +749,18 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     meeting.duration = meeting.duration.saturating_add(recorder.elapsed_ms());
     meeting.manual = manual;
     let audio = recorder.stop();
-    let rolling_error = if let Some(worker) = rolling {
-        worker.finish().await.err()
-    } else {
-        None
-    };
     let result = async {
         let dir = store::folder(&app.root, &meeting.id)?;
         diagnostics::capture(&dir, capture_stats);
         let save = store::save(&dir, &meeting);
+        let rolling_error = if let Some(rolling) = rolling {
+            // Persist the latest visible state before waiting on a remote
+            // request. The stream and any late correction checkpoint again.
+            feed.lock().unwrap().checkpoint(&dir);
+            rolling.finish().await.err()
+        } else {
+            None
+        };
         let path = dir.join(&audio_file);
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
