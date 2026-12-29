@@ -74,6 +74,25 @@ pub(crate) fn failed() -> String {
     )
     .into()
 }
+fn recovered() -> String {
+    tr(
+        "Cohere resumed. The transcript may have a gap.",
+        "Wznowiono transkrypcję Cohere. W zapisie może być przerwa.",
+    )
+    .into()
+}
+
+fn mark_recovered(feed: &Feed) {
+    // All meeting inputs share one worker. A successful response on either
+    // input ends its outage, but a different warning may have taken priority.
+    let mut captions = feed.lock().unwrap();
+    if let Some(error) = &captions.error
+        && (*error == failed() || *error == missing())
+    {
+        captions.error = Some(recovered());
+    }
+}
+
 impl Engine {
     pub async fn start() -> Result<Self> {
         Ok(Self(Arc::new(Mutex::new(Slot {
@@ -237,6 +256,7 @@ impl Phrase {
                 return Ok(());
             }
         };
+        mark_recovered(feed);
         if finish {
             if reading.text.is_empty() && !self.previous.is_empty() {
                 live::recover_gemini_preview(feed, dir, source, start, end);
@@ -313,6 +333,19 @@ pub async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_changes_the_outage_notice_and_preserves_other_errors() {
+        let feed = Feed::default();
+        for error in [failed(), missing(), failed()] {
+            feed.lock().unwrap().error = Some(error);
+            mark_recovered(&feed);
+            assert_eq!(feed.lock().unwrap().error, Some(recovered()));
+        }
+        feed.lock().unwrap().error = Some("Storage error".into());
+        mark_recovered(&feed);
+        assert_eq!(feed.lock().unwrap().error.as_deref(), Some("Storage error"));
+    }
+
     #[test]
     fn previews_require_agreement_and_can_correct_a_word() {
         assert_eq!(agreed("", "Słowo"), 0);
@@ -426,7 +459,7 @@ mod tests {
         stream(0, &mut rx, &feed, dir.path(), engine.clone(), false)
             .await
             .unwrap();
-        assert!(feed.lock().unwrap().error.is_some());
+        assert_eq!(feed.lock().unwrap().error, Some(recovered()));
         let slot = engine.0.lock().await;
         assert!(slot.worker.is_some());
         assert_eq!(slot.failures, 0);
