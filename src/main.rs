@@ -741,6 +741,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "turns":changed.then(||c.turns()),
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
         "remote_speech_end":c.remote_speech_end.map(|t|t+c.offset_ms),
+        "remote_processed":c.remote_processed.map(|t|t+c.offset_ms),
         "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
     }))
 }

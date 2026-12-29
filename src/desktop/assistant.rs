@@ -1077,7 +1077,9 @@ impl Desktop {
             && ms < self.session.listening_due
             // Punctuation can be missing on requests. Flush on a pause,
             // even while the previous reply still describes passive listening.
-            && self.meter["remote_speech_end"].as_u64().is_none_or(|end| ms.saturating_sub(end) < 2000)
+            && self.meter["remote_speech_end"].as_u64().is_none_or(|end| {
+                self.meter["remote_processed"].as_u64().unwrap_or(ms).saturating_sub(end) < 2000
+            })
             && !note_due
             && !self.session.urgent
             && !self.session.deferred_question
@@ -4284,6 +4286,11 @@ mod tests {
                 assert!(v.batch_listening(2000, false));
                 v.captions("[00:00] Ada · Please share your estimate".into(), cx);
                 v.meter["remote_speech_end"] = json!(2200);
+                v.meter["remote_processed"] = json!(2200);
+                assert!(v.batch_listening(6000, false)); // decoder behind
+                v.meter["remote_processed"] = json!(4200);
+                assert!(!v.batch_listening(6000, false)); // actual silence
+                v.meter["remote_processed"] = json!(null);
                 assert!(v.batch_listening(4100, false));
                 assert!(!v.batch_listening(4200, false));
                 v.meter["remote_speech_end"] = json!(null);

@@ -326,6 +326,10 @@ pub async fn stream(
         let p = match timeout(Duration::from_millis(750), rx.recv()).await {
             Ok(Some(p)) => p,
             result => {
+                if source == 1 {
+                    // Input stopped. Silence now follows the recording clock.
+                    feed.lock().unwrap().remote_processed = None;
+                }
                 phrase.publish(&engine, feed, dir, source, true).await?;
                 if result.is_ok() {
                     return Ok(());
@@ -346,8 +350,12 @@ pub async fn stream(
         } else {
             live::rms(&p.pcm) > 115.
         };
-        if source == 1 && speech {
-            feed.lock().unwrap().remote_speech_end = next_ms;
+        if source == 1 {
+            let mut captions = feed.lock().unwrap();
+            captions.remote_processed = next_ms;
+            if speech {
+                captions.remote_speech_end = next_ms;
+            }
         }
         let finish = phrase.push(&p, speech, adaptive);
         // Coalesce stale previews under load. A final always reaches the worker.
