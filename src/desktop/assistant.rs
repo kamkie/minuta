@@ -2812,6 +2812,7 @@ impl Desktop {
                     .as_str()
                     .and_then(|s| s.lines().next())
                     .map(String::from);
+                self.session.drafts.updated_ms = self.ms();
                 self.session.drafts.ready = Some(crate::notes::Draft {
                     speech: crate::notes::speech(&prefix, &self.turns[..end]),
                     text: note.to_owned(),
@@ -2895,6 +2896,73 @@ mod tests {
         .unwrap();
         assert!(update.corrections.is_empty());
         assert!(topics.topics.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn astra_progress_during_silence(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        const BAR: &str = "astra-live-progress";
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language("en");
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.prefs.metrics = false;
+                v.ui.no_hints = true;
+                v.ui.no_notes = true;
+                v.captions("[08:59] Ada · Last sentence.".into(), cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all(BAR).is_empty());
+            entity.update(cx, |v, cx| {
+                v.session.drafts.listener = Some(Default::default());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find(BAR).label(), Some("Astra Live · Update pending"));
+            entity.update(cx, |v, cx| {
+                let mut reply = crate::desktop::Reply::new(std::sync::mpsc::channel().1);
+                reply.started -= std::time::Duration::from_secs(14);
+                v.streams.insert("memory", reply);
+                v.meter["ms"] = json!(557_400);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(
+                w.find(BAR)
+                    .label()
+                    .unwrap()
+                    .starts_with("Astra Live · Updating note · ")
+            );
+            entity.update(cx, |v, cx| {
+                v.streams.clear();
+                v.meter["ms"] = json!(559_900);
+                let sent = super::Sent {
+                    mode: "memory",
+                    tag: Default::default(),
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: String::new(),
+                    before: vec![],
+                    active: vec![],
+                    first: 0,
+                    cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                    more: false,
+                };
+                let data = json!({"phase":"listening","changes":[],"hints":[],"note":"Done."});
+                v.complete_memory(sent, data.to_string(), None, cx);
+                v.meter["ms"] = json!(580_000);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(BAR).label(),
+                Some("Astra Live · Listening · Note updated 00:09:19")
+            );
+        });
     }
 
     #[gpui_kit::test]

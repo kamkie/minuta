@@ -1359,6 +1359,31 @@ impl Desktop {
             .child(items.min_h_0())
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
+    fn astra_progress(&self) -> String {
+        let state = if let Some(reply) = self.streams.get("memory") {
+            let elapsed = reply.started.elapsed().as_secs();
+            let updating = tr("Updating note", "Aktualizuję notatkę");
+            format!("{updating} · {elapsed} s")
+        } else if self.session.failed.contains(&"memory") {
+            tr("Update failed", "Błąd aktualizacji").into()
+        } else if self.session.retry_analysis_at.is_some() {
+            tr("Retrying", "Ponawiam").into()
+        } else if self.paused {
+            t("Paused").into()
+        } else if self.session.note_due.is_some()
+            || (self.last_analysis != self.transcript && self.has_meeting_speech())
+        {
+            tr("Update pending", "Oczekuję na aktualizację").into()
+        } else if self.session.drafts.ready.is_some() {
+            let at = clock(self.session.drafts.updated_ms);
+            let updated = tr("Listening · Note updated", "Słucham · Aktualizacja notatki");
+            format!("{updated} {at}")
+        } else {
+            tr("Listening", "Słucham").into()
+        };
+        format!("Astra Live · {state}")
+    }
+
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let a = self.analysis_enabled() && !self.ui.no_hints;
@@ -1372,6 +1397,7 @@ impl Desktop {
             .child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 99. } else { 117. };
         let warning = self.audio_status();
+        let show_astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
         if self.prefs.metrics {
             let inner = width - 20.;
             let mut meters = row().gap_2().h(px(30.)).min_w_0();
@@ -1428,7 +1454,7 @@ impl Desktop {
                 head = head.child(meters).child(bill);
                 header_height += 30. + bill_height;
             }
-        } else {
+        } else if !show_astra || warning.is_some() {
             head = head
                 .child(
                     self.small(warning.unwrap_or_default())
@@ -1437,6 +1463,19 @@ impl Desktop {
                         .text_color(c.primary),
                 )
                 .mb_1();
+            header_height += 22.;
+        }
+        if show_astra {
+            let label = self.astra_progress();
+            head = head.child(
+                self.small(label.clone())
+                    .id("astra-live-progress")
+                    .test_support()
+                    .aria_label(label)
+                    .h(px(22.))
+                    .truncate()
+                    .text_color(c.primary),
+            );
             header_height += 22.;
         }
         let mut panes = div()

@@ -55,6 +55,10 @@ impl Desktop {
             return Some(busy);
         }
         Some(match self.streams.keys().next().copied() {
+            Some("memory") if self.session.drafts.listener.is_some() => tr(
+                "Astra Live · Updating note…",
+                "Astra Live · Aktualizuję notatkę…",
+            ),
             Some("memory") => tr("Analyzing the conversation…", "Analizuję rozmowę…"),
             Some("ask") => t("Preparing an answer…"),
             Some("final") => tr(
