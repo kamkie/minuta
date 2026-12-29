@@ -44,7 +44,7 @@ In builds with a meeting mode picker, choose **Advanced**. In older builds, use 
 
 1. Download the source archive for your release, extract it, and run `./whisper.ps1` from its root in PowerShell 7. The script downloads whisper.cpp and the small q5_1 model and checks their SHA-256 hashes.
 2. Copy the resulting `dist/whisper` folder next to the Minuta EXE. Keep them together if you move the app.
-3. Choose **Whisper** and turn off **Hints, questions and summaries** for local meeting processing without an API account.
+3. Choose **Whisper**. For local processing, set **Astra transcription** to **Off** and turn off **Hints, questions and summaries**.
 
 Whisper returns text after each phrase. Mixed-language speech can be harder to recognize. You can combine local transcription with cloud analysis if you want to send text to a model.
 

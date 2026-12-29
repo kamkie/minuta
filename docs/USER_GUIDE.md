@@ -17,7 +17,7 @@ Start with **New meeting** if you have a saved meeting open. Open **Models and a
 | Stream audio for captions | **Cloud live** | Save a Gemini API key in **Accounts**. Audio goes to Google and can incur charges. |
 | Pick Whisper, GPT Live or an existing setup | **Advanced** | [Install Whisper](SETUP.md#whisper) or save the speech provider’s API key. Check your analysis and audio review settings. |
 
-**No Meeting mode menu?** The [0.12.0 release](https://github.com/kamkie/minuta/blob/v0.12.0/docs/USER_GUIDE.md) has a **Transcript** picker instead. For cloud captions, add the provider’s key and choose its model. For local processing, install and select [Whisper](SETUP.md#whisper), switch off **Hints, questions and summaries** and **Check and repair the transcript**, and set **Astra transcription** to **Off**.
+**No Meeting mode menu?** The [0.12.0 release](https://github.com/kamkie/minuta/blob/v0.12.0/docs/USER_GUIDE.md) has a **Transcript** picker instead. For cloud captions, add the provider’s key and choose its model. For local processing, install and select [Whisper](SETUP.md#whisper), switch off **Hints, questions and summaries**, and set **Astra transcription** to **Off**. Whisper skips automatic paid clip repair.
 
 ### Check the sound
 
