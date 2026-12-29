@@ -2555,6 +2555,12 @@ fn astra_refreshes_only_cited_changed_words(cx: &mut TestAppContext) {
             }
             v.queue_repairs(&rows);
             assert_eq!(v.session.repair_rechecks,[rows[1].turn_id]);
+            v.topics.memory=serde_json::json!({"task_results":{"task":{"outcome":{"turn_id":rows[2].turn_id}}}});
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[2].turn_id]);
+            v.topics.memory=serde_json::json!({"history":[{"sources":[{"turn_id":rows[1].turn_id}],"resolution":{"turn_id":rows[2].turn_id}}]});
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[1].turn_id,rows[2].turn_id]);
         })
     });
 }
