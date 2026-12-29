@@ -4286,7 +4286,7 @@ mod tests {
                 v.meter["remote_speech_end"] = json!(2200);
                 assert!(v.batch_listening(4100, false));
                 assert!(!v.batch_listening(4200, false));
-                v.meter["remote_speech_end"] = Value::Null;
+                v.meter["remote_speech_end"] = json!(null);
                 assert!(!v.batch_listening(8000, false));
                 assert!(!v.batch_listening(2000, true));
                 v.session.hint_requested = true;
