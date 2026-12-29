@@ -164,7 +164,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
         if msg.get("error").is_some()
             || (msg.get("id").is_some() && msg.get("method").is_some())
-            || matches!(msg["method"].as_str(), Some("error" | "model/rerouted"))
+            || msg["method"] == "model/rerouted"
+            || (msg["method"] == "error" && msg["params"]["willRetry"] != true)
         {
             return Err(unavailable());
         }
@@ -311,6 +312,7 @@ mod tests {
             json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
             json!({"id":3,"result":{"thread":{"id":"a","ephemeral":true},"model":MODEL,"modelProvider":"openai"}}),
             json!({"id":4,"result":{"turn":{"id":"t"}}}),
+            json!({"method":"error","params":{"threadId":"a","turnId":"t","willRetry":true}}),
             json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"transcript"}}}),
             json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","phase":"commentary","text":"comment"}}}),
             json!({"method":"item/completed","params":{"threadId":"b","turnId":"t","item":{"type":"agentMessage","text":"other"}}}),
@@ -341,6 +343,7 @@ mod tests {
         assert_eq!(messages[3]["params"]["isolatedDynamicTools"], true);
         assert_eq!(messages[3]["params"]["ephemeral"], true);
         assert_eq!(messages[4]["params"]["outputSchema"], schema);
+        assert_eq!(messages.len(), 5);
         assert_eq!(
             messages[4]["params"]["input"][1],
             json!({"type":"audio","url":"data:audio/wav;base64,UklGRg=="})
