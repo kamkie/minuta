@@ -59,7 +59,7 @@ struct Reading {
     ended: bool,
 }
 
-fn failed() -> String {
+pub(crate) fn failed() -> String {
     tr(
         "Cohere stopped responding. Check cohere.ps1 and the graphics driver.",
         "Cohere nie odpowiada. Sprawdź cohere.ps1 i sterownik graficzny.",

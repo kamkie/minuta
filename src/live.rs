@@ -2001,6 +2001,7 @@ pub async fn dictate(
     mut audio: crate::audio::PrivateAudio,
     settings: Settings,
     feed: &Feed,
+    engine: Option<crate::cohere::Engine>,
 ) -> Result<String> {
     {
         let mut f = feed.lock().unwrap();
@@ -2016,7 +2017,7 @@ pub async fn dictate(
             rx,
             feed,
             temp.path(),
-            crate::cohere::Engine::start().await?,
+            engine.ok_or_else(crate::cohere::failed)?,
             settings.adaptive,
         )
         .await?;

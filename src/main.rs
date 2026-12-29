@@ -277,6 +277,7 @@ fn show_files(app: &App, id: Option<String>) -> Result<()> {
 }
 
 struct Session {
+    engine: Option<cohere::Engine>,
     rolling: Option<quality::Rolling>,
     audio_file: String,
     settings: tokio::sync::watch::Sender<live::Settings>,
@@ -667,9 +668,10 @@ async fn start(
             dir,
             updates,
             teams,
-            engine,
+            engine.clone(),
         ));
         *app.recording.lock().unwrap() = Some(Session {
+            engine,
             rolling: None,
             audio_file,
             settings,

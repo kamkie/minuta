@@ -292,14 +292,19 @@ impl Desktop {
         {
             return Ok(());
         }
-        let (audio, settings, meeting) = {
+        let (audio, settings, meeting, engine) = {
             let slot = self.backend.recording.lock().unwrap();
             let s = slot
                 .as_ref()
                 .filter(|s| Some(&s.meeting.id) == self.id.as_ref())
                 .ok_or_else(|| tr("No active meeting.", "Brak aktywnego spotkania.").to_owned())?;
             let settings = s.settings.borrow().clone();
-            (s.recorder.hold()?, settings, s.feed.clone())
+            (
+                s.recorder.hold()?,
+                settings,
+                s.feed.clone(),
+                s.engine.clone(),
+            )
         };
         let ms = self.ms();
         let target = if destination == Destination::Question {
@@ -321,7 +326,7 @@ impl Desktop {
         self.task(
             w, cx,
             move |_| async move {
-                let listen = live::dictate(audio, settings, &worker);
+                let listen = live::dictate(audio, settings, &worker, engine);
                 tokio::pin!(listen);
                 let result = tokio::select! {
                     result = &mut listen => {
