@@ -147,22 +147,29 @@ impl Desktop {
                 .await
                 {
                     Ok(reply) => reply,
-                    Err(error) => return Ok(Err(error)),
+                    Err(error) => return Ok((Err(error), None)),
                 };
-                crate::update_bill(&b, &dir, &id, |report| {
+                let billing = crate::update_bill(&b, &dir, &id, |report| {
                     report.record("digest", &model, result.charge, result.plan);
                     Ok(())
-                })?;
-                Ok(result
+                });
+                let draft = result
                     .text
                     .map(|text| notes::Draft { speech, text })
-                    .map_err(notes::Failure::from))
+                    .map_err(notes::Failure::from);
+                Ok((draft, billing.err()))
             },
             move |v, result, _, cx| {
                 if v.generation != generation {
                     return;
                 }
                 v.session.drafts.writing = false;
+                let (draft, warning) =
+                    result.unwrap_or_else(|e| (Err(notes::Failure::from(e)), None));
+                if let Some(message) = warning {
+                    v.message = message;
+                    cx.notify();
+                }
                 if !v.accepting_drafts() {
                     let duration = start.elapsed().as_millis();
                     v.log_fields(
@@ -172,7 +179,7 @@ impl Desktop {
                 }
                 let now = v.ms();
                 let drafts = &mut v.session.drafts;
-                let ok = match result.map_err(notes::Failure::from).and_then(|r| r) {
+                let ok = match draft {
                     Ok(draft) if !draft.text.trim().is_empty() => {
                         drafts.failures = 0;
                         let current = notes::speech(&v.transcript, &v.turns);
