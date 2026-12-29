@@ -225,7 +225,8 @@ impl ModelCosts {
         let mut accounted = 0.;
         for (mode, usd, missing, calls, plan_calls, plan) in tasks {
             let group = match mode {
-                "memory" | "hint" | "ask" | "summary" => &mut costs.live,
+                "memory" | "hint" | "ask" | "summary" | "reinterpret_live" => &mut costs.live,
+                "reinterpret" => &mut costs.other,
                 "final" | "digest" | "proofread" => &mut costs.final_note,
                 "followup" => &mut costs.followup,
                 _ => &mut costs.other,
@@ -607,6 +608,20 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview_charges_stay_separate_from_final_notes() {
+        let costs = super::ModelCosts::from_tasks(
+            0.03,
+            [
+                ("reinterpret_live", 0.01, 0, 1, 0, Default::default()),
+                ("reinterpret", 0.02, 0, 1, 0, Default::default()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(costs.live.usd, 0.01);
+        assert_eq!(costs.other.usd, 0.02);
+        assert!(!costs.final_note.present);
+    }
     #[test]
     fn exports_split_model_costs_in_both_languages() {
         use crate::i18n::Language;

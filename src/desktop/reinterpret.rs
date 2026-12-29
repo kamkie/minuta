@@ -106,7 +106,7 @@ impl Desktop {
                 "{} · {model}",
                 tr(
                     "Text review with context · Thinking",
-                    "Korekta tekstu z kontekstem · Analiza",
+                    "Korekta tekstu z kontekstem · Myślenie",
                 )
             ))),
             None => d,
@@ -143,8 +143,13 @@ impl Desktop {
             .unwrap()
             .as_ref()
             .filter(|s| s.meeting.id == id)
-            .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms))
-            .filter(|(_, offset)| row.span.is_some_and(|s| s.start >= *offset));
+            .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms));
+        let task = if active.is_some() {
+            "reinterpret_live"
+        } else {
+            "reinterpret"
+        };
+        let active = active.filter(|(_, offset)| row.span.is_some_and(|s| s.start >= *offset));
         if let Some((_, offset)) = &active {
             crate::quality::context::for_row(
                 &mut settings.context,
@@ -212,7 +217,7 @@ impl Desktop {
                     if let Some(model)=proofreader {
                         return crate::quality::review_reading(&b.root,&model,&settings,&row,&value,|charge,plan|{
                             crate::update_bill(&b,&dir,&id,|report|{
-                                report.record("proofread",model.trim(),charge,plan);
+                                report.record(task,model.trim(),charge,plan);
                                 Ok(())
                             })
                         }).await;
