@@ -83,9 +83,18 @@ impl Engine {
     }
 
     async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
-        // Hold both channels behind the same lock through recovery. Taking the
-        // worker also discards a half-read frame on cancellation.
-        let mut slot = self.0.lock().await;
+        // A cancelled caller can leave the queue, but once a frame starts,
+        // its owner must read the reply before releasing the shared worker.
+        let mut slot = self.0.clone().lock_owned().await;
+        let audio = pcm.to_vec();
+        tokio::spawn(async move { slot.decode(&audio, assess).await })
+            .await
+            .map_err(|_| failed())?
+    }
+}
+impl Slot {
+    async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
+        let slot = self;
         if let Some(mut worker) = slot.worker.take()
             && let Ok(reply) = worker.decode(pcm, assess).await
         {
@@ -357,6 +366,26 @@ mod tests {
         let other = engine.clone();
         let silence = vec![0; SECOND];
         engine.decode(&silence, false).await.unwrap();
+        let process = engine
+            .0
+            .lock()
+            .await
+            .worker
+            .as_ref()
+            .unwrap()
+            .child
+            .id()
+            .unwrap();
+        // Poll once, then drop the dictation wait while its task owns the pipe.
+        tokio::select! {
+            biased;
+            _ = other.decode(&silence,false) => panic!("worker finished synchronously"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            engine.0.lock().await.worker.as_ref().unwrap().child.id(),
+            Some(process)
+        );
         engine
             .0
             .lock()
