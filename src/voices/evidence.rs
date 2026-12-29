@@ -4,6 +4,7 @@ pub(super) struct Sample {
     pub start: u64,
     pub end: u64,
     pub voice: usize,
+    pub reference: bool,
     pub vector: Vec<f32>,
 }
 
@@ -21,7 +22,8 @@ impl Sample {
     pub fn consensus(&self, samples: &[Self]) -> Option<usize> {
         let mut scores = [[0f32; 2]; 9];
         for sample in samples {
-            if !(1..=8).contains(&sample.voice)
+            if !sample.reference
+                || !(1..=8).contains(&sample.voice)
                 || sample.start.abs_diff(self.start) > 90_000
                 || sample.end.saturating_sub(sample.start) < 1200
                 || (sample.end > self.start && self.end > sample.start)
@@ -123,6 +125,7 @@ mod tests {
             start,
             end: start + 1300,
             voice,
+            reference: true,
             vector: vec![x, (1. - x * x).sqrt()],
         }
     }

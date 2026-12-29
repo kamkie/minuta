@@ -204,6 +204,7 @@ fn reconcile(
 ) -> BTreeMap<usize, Names> {
     let mut overrides = BTreeMap::new();
     let mut groups = BTreeMap::<u64, Vec<(usize, Sample)>>::new();
+    let mut clusters = vec![0; rows.len()];
     for (i, &(offset, start, end, _)) in rows.iter().enumerate() {
         let Some(track) = tracks.get(&offset) else {
             continue;
@@ -229,21 +230,24 @@ fn reconcile(
             continue;
         };
         let mut ids = words.iter().map(|&(_, v)| v).filter(|&v| v != 0);
-        if let Some(first) = ids.next()
-            && (ids.any(|v| v != first)
-                || names
-                    .get(&offset)
-                    .and_then(|m| m.get(&first))
-                    .is_some_and(|s| !crate::speakers::automatic_label(s)))
-        {
+        // A distinct offline cluster without a reliable live mapping is
+        // independent evidence. Keep it even if live merged both voices.
+        let Some(first) = ids.next() else { continue };
+        let Some(name) = names.get(&offset).and_then(|m| m.get(&first)) else {
+            continue;
+        };
+        if ids.any(|v| v != first) || crate::speakers::number(name).is_none() {
             continue;
         }
+        clusters[i] = first;
         groups.entry(offset).or_default().push((
             i,
             Sample {
                 start,
                 end,
                 voice,
+                reference: *name == track.labels[voice - 1]
+                    && words.iter().all(|&(_, v)| v == first),
                 vector,
             },
         ));
@@ -258,11 +262,14 @@ fn reconcile(
             let peers = &samples[a..b];
             if let Some(id) = s.consensus(peers) {
                 winners.insert(i, id);
-            } else if let Some((id, seed)) = exchange(peers, i - a) {
+            } else if let Some((id, seed)) = exchange(peers, i - a)
+                && clusters[positions[i]] == clusters[positions[a + seed]]
+            {
                 winners.entry(i).or_insert(id);
                 winners.entry(a + seed).or_insert(id);
                 for (j, other) in peers.iter().enumerate() {
                     if other.voice == s.voice
+                        && clusters[positions[i]] == clusters[positions[a + j]]
                         && super::evidence::supports_pair(peers, j, i - a, seed)
                     {
                         winners.entry(a + j).or_insert(id);
@@ -415,6 +422,37 @@ pub async fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconcile_preserves_offline_split_of_a_merged_live_voice() {
+        let track = VoiceTrack {
+            spans: vec![(0, 16000, 1)],
+            labels: vec!["Speaker 1 (?)".into()],
+        };
+        let rows: Vec<_> = (0..8)
+            .map(|i| (0, 2000 * i, 2000 * i + 1500, "test"))
+            .collect();
+        let mut reply = Reply {
+            turns: (0..8)
+                .map(|i| vec![(2000 * i, if i < 5 { 1 } else { 2 })])
+                .collect(),
+            vectors: (0..8)
+                .map(|i| {
+                    let mut v = vec![0.; 256];
+                    v[usize::from(i >= 5)] = 1.;
+                    Some(v)
+                })
+                .collect(),
+            fallback: Default::default(),
+            frames: vec![],
+            live: Default::default(),
+        };
+        let names = BTreeMap::from([(0, Names::from([(1, "Speaker 1 (?)".into())]))]);
+        let overrides = reconcile(&mut reply, &rows, &BTreeMap::from([(0, &track)]), &names);
+        for i in 5..8 {
+            assert!(!overrides.contains_key(&i));
+            assert_eq!(reply.turns[i][0].1, 2);
+        }
+    }
     #[test]
     fn voice_evidence_clips_short_replies_and_protects_assigned_names() {
         let mut track = VoiceTrack {
