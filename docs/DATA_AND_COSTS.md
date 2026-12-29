@@ -38,6 +38,10 @@ The meeting bar shows four values during recording and after Stop. **Audio** inc
 
 Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded.
 
+### Adjust OpenAI context size
+
+With analysis enabled, open **Models and account → Compact OpenAI context at**. Choose 32k, 64k, 96k, 128k, 192k or 272k input tokens. The default is 272k. Once a response reaches that threshold, the next live text update starts from the current topics, guidance and recent speech. A lower setting can reduce repeated input, but the model sees less of the conversation word for word. Earlier transcript entries and saved hints remain on your PC.
+
 ### How estimates are calculated
 
 Minuta saves each new estimate at request time. For older plan-only tasks it estimates from saved token totals, the average input size and current rates. Older reports lack cache-write counts, so these estimates omit any write surcharges and may be low. Older tasks that mix billing sources lack separate token counts, so the equivalent is marked partial.

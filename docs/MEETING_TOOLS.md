@@ -70,7 +70,7 @@ Topics keep their insertion order across status changes and private follow-ups. 
 
 - Select **＋ Add topic** once. Enter a title and press **Enter** or **Add**. Use **Cancel**, **×** or **Esc** to exit. **Restore draft** recovers the cancelled text within the meeting.
 - **Get hint** suggests how to return to the subject.
-- **Mark covered** moves the topic to **Covered**. **Defer** moves it to **Later**. **Reopen** returns it to **Open**.
+- **Mark covered** moves the topic to **Covered** and stops suggestions on it. If Minuta marked it covered automatically, a new question can still prompt a hint. **Defer** moves it to **Later**. **Reopen** returns it to **Open**.
 - **Remove topic** removes the subject and its related notes. You can undo the latest manual status change or removal.
 
 ### Combine topics
