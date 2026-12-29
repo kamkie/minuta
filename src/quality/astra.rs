@@ -102,7 +102,7 @@ fn restore_offsets(original: &Turn, audio: &Turn, reading: &mut Reading) {
         .iter()
         .map(|p| letters(&p.text))
         .sum::<usize>();
-    if new * 2 < letters(original.text()) {
+    if new * 2 < letters(original.text().trim_start_matches("[niepotwierdzone] ")) {
         reading.parts.clear();
     }
     for p in &mut reading.parts {
@@ -556,6 +556,15 @@ mod tests {
         reading.parts[0].text = "end".into();
         restore_offsets(&rows[1], &audio[1], &mut reading);
         assert!(reading.parts.is_empty());
+        let mut preview = turn(0, "[niepotwierdzone] tak");
+        preview.estimated = true;
+        reading.parts.push(Part {
+            speaker: 1,
+            offset_ms: 0,
+            text: "Tak.".into(),
+        });
+        restore_offsets(&preview, &preview, &mut reading);
+        assert_eq!(reading.parts[0].text, "Tak.");
     }
 
     #[test]
