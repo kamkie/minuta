@@ -59,31 +59,57 @@ impl Sample {
 
 // Compare the mean embeddings across the whole segment. A late live ID
 // can otherwise win every local vote against a speaker last heard minutes ago.
-pub(super) fn distinct_voices(samples: &[Sample], primary: &[u8; 9]) -> [bool; 9] {
-    let mut centers = [[0f32; 256]; 9];
-    for s in samples.iter().filter(|s| s.reference) {
-        for (sum, x) in centers[s.voice].iter_mut().zip(&s.vector) {
+pub(super) fn distinct_voices(
+    samples: &[Sample],
+    primary: [u8; 9],
+) -> impl Fn(usize, u8, usize, Option<usize>) -> bool {
+    // Prefer clean references. A short reply with a partial word boundary
+    // can still establish a center for its own cluster in their absence.
+    let mut centers = std::collections::BTreeMap::<(u8, usize), Vec<f32>>::new();
+    let mut clean = std::collections::BTreeSet::new();
+    for s in samples {
+        let Some(c @ 1..=8) = s.cluster else { continue };
+        if primary[s.voice] != 0 && primary[s.voice] != c {
+            continue;
+        }
+        let key = (c, s.voice);
+        if !s.reference && clean.contains(&key) {
+            continue;
+        }
+        let center = centers
+            .entry(key)
+            .or_insert_with(|| vec![0.; s.vector.len()]);
+        if s.reference && clean.insert(key) {
+            center.fill(0.);
+        }
+        for (sum, x) in center.iter_mut().zip(&s.vector) {
             *sum += x;
         }
     }
-    let lengths = centers
-        .each_ref()
-        .map(|center| center.iter().map(|x| x * x).sum::<f32>().sqrt());
-    std::array::from_fn(|i| {
-        primary[i] != 0
-            && lengths[i] > 0.
-            && (1..=8).all(|j| {
-                i == j
-                    || primary[i] != primary[j]
-                    || (lengths[j] > 0.
-                        && centers[i]
-                            .iter()
-                            .zip(&centers[j])
-                            .map(|(x, y)| x * y)
-                            .sum::<f32>()
-                            < 0.5 * lengths[i] * lengths[j])
-            })
-    })
+    centers.retain(|_, v| {
+        let length = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if length <= 1e-8 {
+            return false;
+        }
+        for x in v {
+            *x /= length;
+        }
+        true
+    });
+    move |id, cluster, live, owner| {
+        let Some(a) = centers.get(&(cluster, id)) else {
+            return false;
+        };
+        (1..=8).all(|other| {
+            if other == id {
+                return true;
+            }
+            match centers.get(&(cluster, other)) {
+                Some(b) => a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() < 0.5,
+                None => Some(other) != owner && (other != live || primary[other] != cluster),
+            }
+        })
+    }
 }
 
 // A local exchange may collapse into one offline cluster. Preserve a brief
@@ -191,6 +217,28 @@ mod tests {
         refs.last_mut().unwrap().reference = false;
         assert_eq!(target.consensus(&refs), None);
     }
+    #[test]
+    fn voice_evidence_short_seed_needs_a_distinct_center() {
+        let mut turns = vec![
+            sample(0, 4, 0.),
+            sample(2000, 5, 1.),
+            sample(4000, 4, 0.),
+            sample(6000, 4, 1.),
+        ];
+        turns[1].reference = false;
+        let mut primary = [0; 9];
+        primary[4] = 1;
+        primary[3] = 1;
+        for id in [0, 1] {
+            primary[5] = id;
+            let distinct = distinct_voices(&turns, primary);
+            assert!(distinct(5, 1, 4, Some(4)));
+            assert!(!distinct(5, 1, 4, Some(3)));
+        }
+        turns[1].vector = vec![0., 1.];
+        assert!(!distinct_voices(&turns, primary)(5, 1, 4, Some(4)));
+    }
+
     #[test]
     fn voice_evidence_exchange_needs_same_cluster_surroundings() {
         let mut turns = vec![

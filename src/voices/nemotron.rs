@@ -267,7 +267,7 @@ fn reconcile(
     for (offset, mut group) in groups {
         group.sort_by_key(|(_, s)| s.start);
         let (positions, samples): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-        let distinct = super::evidence::distinct_voices(&samples, &primary[&offset]);
+        let distinct = super::evidence::distinct_voices(&samples, primary[&offset]);
         let mut winners = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
             if s.cluster.is_none() {
@@ -278,7 +278,9 @@ fn reconcile(
             let peers = &samples[a..b];
             if let Some(id) = s.consensus(peers) {
                 winners.insert(i, id);
-            } else if let Some((id, seed)) = exchange(peers, i - a) {
+            } else if let Some((id, seed)) = exchange(peers, i - a)
+                && (primary[&offset][id] == 0 || s.cluster == Some(primary[&offset][id]))
+            {
                 winners.entry(i).or_insert(id);
                 winners.entry(a + seed).or_insert(id);
                 for (j, other) in peers.iter().enumerate() {
@@ -291,7 +293,15 @@ fn reconcile(
             }
         }
         for (i, id) in winners {
-            if !distinct[id] {
+            let mut cluster = primary[&offset][id];
+            if cluster == 0 {
+                cluster = samples[i].cluster.unwrap_or(0);
+            }
+            let owner = names[&offset]
+                .get(&cluster)
+                .and_then(|label| tracks[&offset].labels.iter().position(|v| v == label))
+                .map(|n| n + 1);
+            if !distinct(id, cluster, samples[i].voice, owner) {
                 continue;
             }
             let position = positions[i];
@@ -544,8 +554,16 @@ mod tests {
     fn reconcile_recovers_live_voices_in_one_offline_cluster() {
         for split in [6, 9] {
             let track = VoiceTrack {
-                spans: vec![(0, split * 2000, 1), (split * 2000, 24000, 2)],
-                labels: vec!["Speaker 1 (?)".into(), "Speaker 2 (?)".into()],
+                spans: vec![
+                    (0, split * 2000, 1),
+                    (split * 2000, 24000, 2),
+                    (24000, 24600, 3),
+                ],
+                labels: vec![
+                    "Speaker 1 (?)".into(),
+                    "Speaker 2 (?)".into(),
+                    "Speaker 3 (?)".into(),
+                ],
             };
             let rows: Vec<_> = (0..12)
                 .map(|i| (0, 2000 * i, 2000 * i + 1500, "test"))
@@ -560,10 +578,11 @@ mod tests {
                     })
                     .collect(),
                 fallback: Default::default(),
-                frames: vec![1; 300],
+                frames: vec![1; 308],
                 live: Default::default(),
             };
-            let (names, primary) = track.correspondences(&reply.frames, 0, 24000);
+            let (names, primary) = track.correspondences(&reply.frames, 0, 24600);
+            assert_eq!(primary[3], 1);
             let overrides = reconcile(
                 &mut reply,
                 &rows,
