@@ -366,8 +366,8 @@ impl Desktop {
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len)
             };
-            d=d.child(self.small(tr("Keep this topic and its name","Zachowaj ten temat i jego nazwę")))
-              .child(div().font_weight(FontWeight::BOLD).child(b.title.clone()))
+            d=d.child(self.small(tr("Combined title","Połączony tytuł")))
+              .child(div().font_weight(FontWeight::BOLD).child(format!("{} + {}",b.title,a.title)))
               .child(self.small(format!("{} · {} + {}",tr("History","Historia"),count(b),count(a))))
               .child(tr("Notes, questions, tasks and hint history will follow the destination. You can undo this merge.","Notatki, pytania, zadania i historia podpowiedzi trafią do tematu docelowego. Możesz cofnąć połączenie."))
               .child(row().flex_wrap().gap_1()
