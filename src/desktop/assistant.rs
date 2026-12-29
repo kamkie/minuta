@@ -897,9 +897,6 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
-            if self.session.pending_speakers && self.end_after && self.live_drafts(cx) {
-                self.refine_in_parallel(w, cx);
-            }
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
                 && self.transcript != self.session.initial_text
@@ -931,7 +928,8 @@ impl Desktop {
                     cx,
                 );
                 return;
-            } else if std::mem::take(&mut self.session.pending_speakers) {
+            } else if self.session.pending_speakers && !(self.end_after && self.live_drafts(cx)) {
+                self.session.pending_speakers = false;
                 self.review(crate::quality::Action::FinishSpeakers, w, cx);
                 return;
             } else if self.analysis_enabled()
@@ -945,7 +943,13 @@ impl Desktop {
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
                     || self.transcript != self.session.initial_text)
             {
+                if self.session.pending_speakers {
+                    self.refine_in_parallel(w, cx);
+                }
                 mode = Some("final");
+            } else if std::mem::take(&mut self.session.pending_speakers) {
+                self.review(crate::quality::Action::FinishSpeakers, w, cx);
+                return;
             } else {
                 self.session.finishing = false;
                 self.select_saved_notes(cx);

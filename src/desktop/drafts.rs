@@ -176,26 +176,40 @@ impl Desktop {
             w,
             cx,
             move |b| async move {
-            let dir=store::folder(&b.root,&id)?;
-            let meeting=store::read(&dir)?;
-            let doc=store::document(&dir)?;
-            let before=Archive::load(&dir,&doc.transcript,meeting.duration,&meeting.language)?;
-            let mut after=before.clone();
-            after.analyze_speakers(&dir,true,|_,_|{}).await?;
-            Ok(Refinement{before,after,text:doc.transcript,turns:doc.turns})
+                let dir = store::folder(&b.root, &id)?;
+                let meeting = store::read(&dir)?;
+                let doc = store::document(&dir)?;
+                let before =
+                    Archive::load(&dir, &doc.transcript, meeting.duration, &meeting.language)?;
+                let mut after = before.clone();
+                after.analyze_speakers(&dir, true, |_, _| {}).await?;
+                Ok(Refinement {
+                    before,
+                    after,
+                    text: doc.transcript,
+                    turns: doc.turns,
+                })
             },
             move |v, result, _, cx| {
-            if v.generation!=generation{return;}
-            let duration=start.elapsed().as_millis();
-            v.log_fields(json!({"kind":"finish_with_speakers","duration_ms":duration,"ok":result.is_ok()}));
-            v.session.drafts.prepared=result.ok();
-            v.session.drafts.refining=v.session.drafts.prepared.is_some();
-            cx.notify();
+                if v.generation != generation {
+                    return;
+                }
+                let duration = start.elapsed().as_millis();
+                v.log_fields(json!({
+                    "kind":"finish_with_speakers","duration_ms":duration,"ok":result.is_ok()
+                }));
+                v.session.drafts.prepared = result.ok();
+                v.session.drafts.refining = v.session.drafts.prepared.is_some();
+                cx.notify();
             },
         );
     }
 
-    pub(super) fn publish_speakers(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn publish_speakers(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if self.recording
             || self.session.finishing
             || !self.streams.is_empty()
@@ -215,6 +229,9 @@ impl Desktop {
             let _guard = self.backend.billing.lock().unwrap();
             let current = store::document(&dir)?;
             if current.transcript != work.text || current.turns != work.turns {
+                drop(_guard);
+                self.log("speaker_refinement_restarted");
+                self.refine_in_parallel(w, cx);
                 return Ok(());
             }
             work.after.commit(&dir, &work.before, &work.text)?;

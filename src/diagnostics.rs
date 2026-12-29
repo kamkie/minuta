@@ -289,6 +289,7 @@ fn metadata(event: &Value) -> Option<Value> {
             | "stop_speakers"
             | "final_material"
             | "finish_with_speakers"
+            | "speaker_refinement_restarted"
             | "transcript"
             | "long_preview"
             | "speech_warning"

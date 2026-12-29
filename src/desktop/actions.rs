@@ -1320,7 +1320,7 @@ impl Desktop {
             self.sync_models(w, cx);
         }
         self.automate(dt, w, cx);
-        if let Err(e) = self.publish_speakers(cx) {
+        if let Err(e) = self.publish_speakers(w, cx) {
             self.message = e;
             cx.notify();
         }
