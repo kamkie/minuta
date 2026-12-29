@@ -1,6 +1,7 @@
 //! Delayed wording corrections. Live recognition and speaker tracking keep
 //! publishing while one Codex worker reads settled audio from this segment.
 use super::*;
+use astra_codex::Fault;
 use std::path::PathBuf;
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -8,6 +9,39 @@ const PERIOD: u64 = 20_000;
 // The recorder checkpoints the WAV header every five seconds. The extra
 // second also leaves room for mute observations and provisional labels.
 const SETTLE: u64 = 6_000;
+
+#[derive(Default)]
+struct Recovery {
+    retry_at: u64,
+    failures: u32,
+}
+
+impl Recovery {
+    fn record(
+        &mut self,
+        now: u64,
+        c: &mut Captions,
+        result: std::result::Result<bool, Fault>,
+    ) -> Result<()> {
+        match result {
+            Ok(false) => {} // No request completed.
+            Ok(true) => {
+                *self = Self::default();
+                c.astra_warning = None;
+            }
+            Err(Fault::Transient(message)) => {
+                c.astra_warning = Some(message);
+                self.retry_at = now.saturating_add(PERIOD << self.failures.min(3));
+                self.failures += 1;
+            }
+            Err(Fault::Permanent(message)) => {
+                c.astra_warning = Some(message.clone());
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct Rolling {
     clock: watch::Sender<u64>,
@@ -25,8 +59,13 @@ impl Rolling {
         let (clock, mut rx) = watch::channel(0u64);
         let worker = tokio::spawn(async move {
             let mut server = None;
+            let mut recovery = Recovery::default();
             while rx.changed().await.is_ok() {
-                let through = (*rx.borrow_and_update()).saturating_sub(SETTLE);
+                let now = *rx.borrow_and_update();
+                if now < recovery.retry_at {
+                    continue;
+                }
+                let through = now.saturating_sub(SETTLE);
                 let mut pass = Pass {
                     feed: &feed,
                     dir: &dir,
@@ -34,10 +73,12 @@ impl Rolling {
                     languages: &languages,
                     server: &mut server,
                 };
-                if let Err(e) = pass.run(through, &rx, &mut bill).await {
-                    feed.lock().unwrap().astra_warning = Some(e.clone());
-                    return Err(e);
+                let result = pass.run(through, &rx, &mut bill).await;
+                if result.is_err() {
+                    server = None;
                 }
+                let elapsed = *rx.borrow();
+                recovery.record(elapsed, &mut feed.lock().unwrap(), result)?;
             }
             Ok(())
         });
@@ -75,11 +116,12 @@ impl Pass<'_> {
         through: u64,
         clock: &watch::Receiver<u64>,
         bill: &mut impl FnMut(crate::pricing::Charge) -> Result<()>,
-    ) -> Result<()> {
+    ) -> std::result::Result<bool, Fault> {
         let path = self.dir.join(self.file);
         let Ok(readable) = recording::duration_ms(&path) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut completed = false;
         let turns = snapshot(&self.feed.lock().unwrap(), self.file, through.min(readable))?;
         for batch in windows(&turns, self.file)? {
             if clock.has_changed().is_err() {
@@ -111,10 +153,11 @@ impl Pass<'_> {
             }
             let (prompt, schema) = astra_api::instructions(&window.intervals, &[], self.languages);
             let answer = server.transcribe(window.wav, prompt, schema, bill).await?;
-            let readings = decode(&answer, &window.intervals)?;
+            let readings = decode(&answer, &window.intervals).map_err(Fault::Transient)?;
             merge(&mut self.feed.lock().unwrap(), self.dir, chunk, readings);
+            completed = true;
         }
-        Ok(())
+        Ok(completed)
     }
 }
 
@@ -265,6 +308,37 @@ mod tests {
                 text: text.into(),
             }],
         }
+    }
+
+    #[test]
+    fn rolling_astra_recovers_after_a_transient_error_and_stops_on_quota() {
+        let mut c = captions();
+        let mut state = Recovery::default();
+        for (now, due) in [(20000, 40000), (40000, 80000)] {
+            state
+                .record(now, &mut c, Err(Fault::Transient("busy".into())))
+                .unwrap();
+            assert_eq!(state.retry_at, due);
+            assert!(c.warning().is_some());
+        }
+        let batch = snapshot(&c, "audio.wav", 80000).unwrap();
+        assert_eq!(batch.len(), 3);
+        let dir = tempfile::tempdir().unwrap();
+        merge(
+            &mut c,
+            dir.path(),
+            batch,
+            vec![reading("one"), reading("two"), reading("three")],
+        );
+        state.record(80000, &mut c, Ok(true)).unwrap();
+        assert_eq!(state.retry_at, 0);
+        assert!(c.warning().is_none());
+        assert!(snapshot(&c, "audio.wav", 100000).unwrap().is_empty());
+        assert!(
+            state
+                .record(100000, &mut c, Err(Fault::Permanent("quota".into())))
+                .is_err()
+        );
     }
 
     #[test]

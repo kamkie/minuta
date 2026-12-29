@@ -1,7 +1,7 @@
 //! One hidden Codex App Server per pass. Each audio window gets its own
 //! ephemeral thread, with native audio input and no workspace or tools.
 use super::astra_api::MODEL;
-use crate::{i18n::tr, pricing, store::Result};
+use crate::{i18n::tr, pricing, store};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -11,21 +11,45 @@ use tokio::{
     time::timeout,
 };
 
-fn unavailable() -> String {
+#[derive(Debug, PartialEq)]
+pub(super) enum Fault {
+    Permanent(String),
+    Transient(String),
+}
+
+impl From<String> for Fault {
+    fn from(message: String) -> Self {
+        Self::Permanent(message)
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> String {
+        match fault {
+            Fault::Transient(message) | Fault::Permanent(message) => message,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Fault>;
+
+fn unavailable() -> Fault {
     tr(
         "Codex did not complete Astra transcription.",
         "Codex nie ukończył transkrypcji Astrą.",
     )
+    .to_owned()
     .into()
 }
-fn sign_in() -> String {
+fn sign_in() -> Fault {
     tr(
         "Sign in to ChatGPT in Codex.",
         "Zaloguj się do ChatGPT w programie Codex.",
     )
+    .to_owned()
     .into()
 }
-fn failure(error: &Value) -> String {
+fn failure(error: &Value) -> Fault {
     let code = error["codexErrorInfo"]
         .as_str()
         .or_else(|| error["data"]["codexErrorInfo"].as_str());
@@ -35,26 +59,35 @@ fn failure(error: &Value) -> String {
             "Codex usage limit reached. Try again later.",
             "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
         )
+        .to_owned()
         .into(),
         Some("modelNotFound") => tr(
             "Astra is unavailable in Codex.",
             "Astra jest niedostępna w Codex.",
         )
+        .to_owned()
         .into(),
-        Some("serverOverloaded") => tr(
-            "Codex is busy. Try again later.",
-            "Codex jest przeciążony. Spróbuj ponownie później.",
-        )
-        .into(),
+        Some("serverOverloaded") => Fault::Transient(
+            tr(
+                "Codex is busy. Try again later.",
+                "Codex jest przeciążony. Spróbuj ponownie później.",
+            )
+            .into(),
+        ),
         _ => unavailable(),
     }
 }
-fn deadline() -> String {
-    tr(
-        "Codex timed out.",
-        "Przekroczono czas oczekiwania na Codex.",
+fn deadline() -> Fault {
+    Fault::Transient(
+        tr(
+            "Codex timed out.",
+            "Przekroczono czas oczekiwania na Codex.",
+        )
+        .into(),
     )
-    .into()
+}
+fn disconnected() -> Fault {
+    Fault::Transient(unavailable().into())
 }
 
 // Launch the native executable directly, including npm's bundled Windows
@@ -76,6 +109,7 @@ fn executable() -> Result<PathBuf> {
         "Codex is not installed or is missing from PATH.",
         "Nie znaleziono Codex w zmiennej PATH.",
     )
+    .to_owned()
     .into())
 }
 
@@ -133,7 +167,7 @@ impl Server {
         wav: Vec<u8>,
         prompt: String,
         schema: Value,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
@@ -177,8 +211,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         self.writer
             .write_all(&line)
             .await
-            .map_err(|_| unavailable())?;
-        self.writer.flush().await.map_err(|_| unavailable())
+            .map_err(|_| disconnected())?;
+        self.writer.flush().await.map_err(|_| disconnected())
     }
 
     async fn next(&mut self) -> Result<Value> {
@@ -188,9 +222,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .take(64 * 1024 * 1024)
             .read_until(b'\n', &mut line)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| disconnected())?;
         if line.last() != Some(&b'\n') {
-            return Err(unavailable());
+            return Err(disconnected());
         }
         let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
         if let Some(error) = msg.get("error") {
@@ -265,7 +299,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         wav: Vec<u8>,
         prompt: String,
         schema: Value,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         let limit = Duration::from_secs(90 + wav.len() as u64 / 48000);
         let mut url = String::from("data:audio/wav;base64,");
@@ -280,7 +314,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         thread: &str,
         params: Value,
         limit: Duration,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         // Usage notifications are cumulative. Preserve the most recent report
         // even when a disconnect or timeout prevents transcript replacement.
@@ -379,7 +413,15 @@ mod tests {
         let quota = rpc.next().await.unwrap_err();
         assert_ne!(quota, sign_in());
         assert_ne!(quota, unavailable());
-        assert!(!quota.contains("private"));
+        assert!(matches!(&quota, Fault::Permanent(s) if !s.contains("private")));
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"rateLimitExceeded"})),
+            Fault::Permanent(_)
+        ));
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"serverOverloaded"})),
+            Fault::Transient(_)
+        ));
         assert_eq!(rpc.next().await.unwrap_err(), sign_in());
         let model = rpc.next().await.unwrap_err();
         assert_ne!(model, quota);
@@ -503,7 +545,14 @@ mod tests {
                     panic!("unexpected bill")
                 })
                 .await;
-            assert_eq!(result.unwrap_err(), unavailable());
+            assert_eq!(
+                result.unwrap_err(),
+                if end.is_empty() {
+                    disconnected()
+                } else {
+                    unavailable()
+                }
+            );
         }
     }
 }
