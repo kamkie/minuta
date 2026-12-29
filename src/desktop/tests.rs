@@ -2884,9 +2884,16 @@ fn rolling_astra_schedules_cited_repairs_without_paid_verification(cx: &mut Test
             v.automate(std::time::Duration::ZERO,w,cx);
             assert!(v.session.recheck_batch.is_empty());
             assert!(!v.streams.contains_key("memory"));
-            v.recording=false;
-            v.session.finishing=true;
+            v.meter=serde_json::json!({"ms":11_000,"preview":"new speech"});
             v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            v.meter["preview"]=serde_json::json!("");
+            v.session.next_live_recheck_ms=12_000;
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            v.meter["ms"]=serde_json::json!(12_000);
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert_eq!(v.session.next_live_recheck_ms,102_000);
             assert_eq!(v.session.recheck_batch,ids);
             assert!(v.streams.contains_key("memory"));
             assert!(!v.session.pending_repair);

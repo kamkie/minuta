@@ -1039,6 +1039,26 @@ impl Desktop {
                 || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
             if suggest || analyze {
                 mode = Some("memory");
+            } else if !due
+                && !changed
+                && !settling
+                && !self.session.stopping
+                && self.session.note_due.is_none()
+                && self.session.recheck.is_none()
+                && self.streams.is_empty()
+                && preview.trim().is_empty()
+                && (self.prefs.automatic || self.prefs.auto_notes)
+                && ms.saturating_sub(self.session.latest_change_ms) >= 10_000
+                && ms >= self.session.next_live_recheck_ms
+                && !self.session.repair_rechecks.is_empty()
+                && self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+                && let Some(id) = self.next_repaired_turn()
+            {
+                // Use a single bounded batch during a pause. Leave the rest
+                // queued for another quiet period or the normal Stop pass.
+                self.session.next_live_recheck_ms = ms + 90_000;
+                self.session.recheck = Some(id);
+                mode = Some("memory");
             }
         }
         if let Some(mode) = mode {
