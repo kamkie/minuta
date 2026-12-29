@@ -1564,6 +1564,7 @@ impl Desktop {
         );
         let speakers = matches!(&action, Edit::FinishSpeakers)
             || (automatic && std::mem::take(&mut self.session.pending_speakers));
+        let applying = matches!(&action, Edit::ApplyReview(_)).then(|| id.clone());
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
         let proofreader = (automatic
             && self.analysis_enabled()
@@ -1625,6 +1626,10 @@ impl Desktop {
                 v.progress = None;
                 v.ui.progress_count = None;
                 if let Ok((data, text, rows, costs)) = r {
+                    if let Some(key) = applying {
+                        v.ui.reviews.remove(&key);
+                        v.session.quality_filter = "repaired".into();
+                    }
                     v.meter["costs"] = json!(costs);
                     if let Some(warning) = data["warning"].as_str().filter(|s| !s.is_empty()) {
                         if !v.message.is_empty() {

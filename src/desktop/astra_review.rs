@@ -130,10 +130,8 @@ impl Desktop {
                 );
             }
             (A::ApplyReview, Some(ReviewState::Ready(r))) if r.changes().len() > 0 => {
-                if let Some(ReviewState::Ready(review)) = self.ui.reviews.remove(&id) {
-                    self.session.quality_filter = "repaired".into();
-                    self.review(quality::Action::ApplyReview(review), w, cx);
-                }
+                // Retain the proposal if the archive is busy or saving fails.
+                self.review(quality::Action::ApplyReview(r.clone()), w, cx);
             }
             (
                 A::DismissReview,

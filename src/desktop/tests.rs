@@ -466,6 +466,39 @@ fn history_preserves_prepared_private_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn failed_astra_save_can_be_retried_without_another_request(cx: &mut TestAppContext) {
+    use super::astra_review::ReviewState;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let archive =
+                crate::quality::Archive::load(&v.backend.root.join(ID), &v.transcript, 8200, "pl")
+                    .unwrap();
+            let review = crate::quality::Review::fixture(archive);
+            v.ui.reviews
+                .insert(ID.into(), ReviewState::Ready(Box::new(review)));
+            *v.backend.processing.lock().unwrap() = true;
+            v.click(A::ApplyReview, w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert!(matches!(v.ui.reviews.get(ID), Some(ReviewState::Ready(_))));
+            assert!(v.transcript.contains("Test"));
+            *v.backend.processing.lock().unwrap() = false;
+            v.click(A::ApplyReview, w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, _, cx| {
+        let v = entity.read(cx);
+        assert!(v.transcript.contains("Revised"), "{}", v.message);
+        assert!(!v.ui.reviews.contains_key(ID));
+    });
+}
+
+#[gpui_kit::test]
 fn private_archive_stays_offline_on_reopen_and_resume(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {

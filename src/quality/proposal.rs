@@ -2,6 +2,7 @@
 use super::*;
 use crate::{App, costs, i18n::tr};
 
+#[derive(Clone)]
 pub struct Review {
     before: Sheet,
     latest: String,
@@ -23,6 +24,12 @@ impl Review {
             changes,
             unresolved,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(mut archive: Archive) -> Self {
+        let before = archive.sheet.clone();
+        archive.sheet.turns[0].apply_repair("Revised".into());
+        Self::new(before, archive, 0)
     }
     pub fn changes(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
         self.changes
