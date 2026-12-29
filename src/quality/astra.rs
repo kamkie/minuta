@@ -35,6 +35,12 @@ fn invalid() -> String {
     .into()
 }
 
+fn protect_review_audio(t: &mut Turn) {
+    // A manually assigned name does not change the words. Text edits are
+    // checked separately against the transcript layer in eligible().
+    t.private_audio |= t.masked_speech() || t.layer.is_none();
+}
+
 fn eligible(t: &Turn) -> bool {
     t.end > t.start
         && t.start >= t.offset
@@ -449,7 +455,7 @@ impl Archive {
         let wording_only = rolling || review;
         if review {
             for t in &mut audio {
-                t.private_audio |= t.masked_speech() || t.layer.is_none() || t.manual;
+                protect_review_audio(t);
             }
         }
         if rolling {
@@ -811,6 +817,28 @@ mod tests {
         let names = labels(&rows, &[1], &readings, &mut 1, &voices);
         assert_eq!(names[&10001], rows[0].speaker());
         assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn review_respects_a_manual_name_and_protects_manual_text() {
+        let mut t = turn(3000, "raw");
+        t.line = t.format_line("Ada", "raw");
+        t.manual = true;
+        protect_review_audio(&mut t);
+        assert!(eligible(&t));
+        let reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 2,
+                offset_ms: 0,
+                text: "Revised".into(),
+            }],
+        };
+        assert_eq!(rolling::revise(&mut t, reading), Some(true));
+        assert_eq!(t.speaker(), "Ada");
+        assert_eq!(t.text(), "Revised");
+        t.layer.as_mut().unwrap().manual_edit = Some("Confirmed".into());
+        assert!(!eligible(&t));
     }
 
     #[test]
