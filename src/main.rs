@@ -987,6 +987,53 @@ async fn assist(
             &id,
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
+        if let Some(listener) = &request.extra.listener {
+            if !doc.transcript.is_empty() || seed.is_empty() {
+                let current = store::document(&dir)?;
+                let material = serde_json::json!({
+                    "speech":notes::speech(&current.transcript,&current.turns),
+                    "terms":request.glossary,"note_style":request.extra.note_style,
+                    "meeting_context":request.extra.meeting_context,"goal":request.extra.goal,
+                    "user_notes":request.extra.manual
+                })
+                .to_string();
+                match listener
+                    .reconcile(
+                        app,
+                        &dir,
+                        &id,
+                        material,
+                        request.extra.explicit_live_request,
+                    )
+                    .await
+                {
+                    Ok(note) => seed = note,
+                    Err(error) => {
+                        let remaining = if seed.is_empty() {
+                            notes::speech(&current.transcript, &current.turns)
+                        } else {
+                            doc.transcript
+                        };
+                        let warning = crate::i18n::tr(
+                            "Astra Live interrupted. Remaining transcript",
+                            "Przerwano Astra Live. Pozostały zapis",
+                        );
+                        seed.push_str(&format!(
+                            "\n\n## {warning}\n{}\n\n{remaining}",
+                            error.message()
+                        ));
+                    }
+                }
+            }
+            let suggested_title = notes::take_title(&mut seed);
+            let _guard = app.billing.lock().unwrap();
+            store::replace(&dir.join("summary.md"), &seed)?;
+            store::export(&dir)?;
+            return Ok(AssistReply {
+                text: seed,
+                suggested_title,
+            });
+        }
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
             let previous = if previous.is_empty() {
@@ -1067,7 +1114,7 @@ async fn assist(
         }
         let entry = store::Question {
             merge_topics: None,
-            request_id: request.request_id,
+            request_id: request.request_id.take(),
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
             question: request.question.clone(),
@@ -1099,20 +1146,24 @@ async fn assist(
         None
     };
     let task = request.mode.as_str();
-    let mut reply = notes::ask(
-        &key,
-        &request.model,
-        task,
-        &request.prompt,
-        &request.previous,
-        text,
-        &request.question,
-        &request.extra,
-        |part| {
-            let _ = on_delta.send(part.to_owned());
-        },
-    )
-    .await?;
+    let mut reply = if let Some(listener) = &request.extra.listener {
+        listener.update(app, &dir, &id, &request).await?
+    } else {
+        notes::ask(
+            &key,
+            &request.model,
+            task,
+            &request.prompt,
+            &request.previous,
+            text,
+            &request.question,
+            &request.extra,
+            |part| {
+                let _ = on_delta.send(part.to_owned());
+            },
+        )
+        .await?
+    };
     let save_answer = if let (Some(index), Ok(answer)) = (question_index, &mut reply.text) {
         // A previous answer may have been added to the note during this request.
         let _guard = app.billing.lock().unwrap();

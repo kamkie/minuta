@@ -134,6 +134,7 @@ pub(super) struct MeetingSession {
     pub deferred_question: bool,
     pub hint_due: Option<u64>,
     pub listening_due: u64,
+    pub remote_batch: bool,
     pub commentary_sent: Option<u64>,
     pub latest_change_ms: u64,
     pub revision: u64,

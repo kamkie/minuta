@@ -1,0 +1,465 @@
+//! One ephemeral Codex thread owns the live board, audio corrections and note.
+//! The recording stays on disk. Send only eligible, committed speech clips.
+use super::astra_codex::Fault;
+use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
+use crate::{App, diagnostics, notes};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Default)]
+pub struct Listener(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
+
+#[derive(Default)]
+struct State {
+    thread: Option<(Server, String)>,
+    heard: BTreeSet<u64>,
+    sequence: u64,
+    terminal: Option<String>,
+}
+
+const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
+Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Aim for 100-180 words with the key facts, measurements, decisions, open issues and actions. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR then one paragraph and <!-- minuta:note --> on its own line followed by concise sections. Private Q&A and hints are coaching context separate from the meeting record. The manual and user_notes fields are the user's personal context for spelling and priorities. Ground statements and decisions in meeting speech.
+For the new turns (index >= first_new), report material changes with an exact quote from text, turn_id, a concise fact, and the existing topic id or a new title. For a new topic, set id to the empty string and give it a descriptive title. For an existing topic copy its exact id. Reuse existing topics when possible. Always capture the first substantive topic. For quote copy a short contiguous substring of the corresponding caption text verbatim before corrections. For corrections provide a short exact unique heard substring and likely replacement in the same spoken language. Check across neighboring captions. Use empty arrays for unchanged fields.
+Track each spoken question using a stable intent, question_text and question_turn_ids. When an answer arrives, use the same intent and topic id with state answered, known and the answer quote. Use speaker_independent for facts independent of identity. Use replaces_id for a revision. Report explicitly dictated notes in spoken_notes. Use empty strings and arrays for absent values, and state open for ordinary observations.
+Use guidance.priority and guidance.voice_request for requested hints, guidance.interim for the unfinished caption, and guidance.opportunities and guidance.dismissed for follow-ups. When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. For explicit requests set requested true, with request_turn_id equal to the requesting caption id or null for a separate voice command. Set qa to the last_qa index when using that answer, otherwise null. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
+
+fn schema(topics: &[Value]) -> Value {
+    let ids = std::iter::once("")
+        .chain(topics.iter().filter_map(|t| t["id"].as_str()))
+        .collect::<Vec<_>>();
+    let object = |fields: Value| {
+        let keys = fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        json!({"type":"object","properties":fields,"required":keys,"additionalProperties":false})
+    };
+    let list = |fields| json!({"type":"array","items":object(fields)});
+    let s = json!({"type":"string"});
+    let n = json!({"type":"integer"});
+    object(json!({
+        "phase":{"type":"string","enum":["listening","discussion","waiting","return","tangent"]},
+        "role":s,"purpose":s,"suggested_goal":s,
+        "spoken_notes":list(json!({"turn_id":n,"quote":s,"text":s,"replaces_quote":s})),
+        "merge_topics":list(json!({"from":s,"to":s})),
+        "action_results":list(json!({"id":s,"turn_id":n,"quote":s,"outcome":{"type":"string","enum":["completed","tested_passed","tested_failed","tested_unknown","deferred"]}})),
+        "corrections":list(json!({"turn_id":n,"heard":s,"likely":s,"reason":s,"confidence":{"type":"number"},"vocabulary":{"type":"boolean"}})),
+        "changes":list(json!({"turn_id":n,"quote":s,"id":{"type":"string","enum":ids},"title":s,"kind":{"type":"string","enum":["question","observation","action","decision","issue","proposal"]},"text":s,"summary":s,
+            "state":{"type":"string","enum":["open","partial","tentative","unknown","answered","negative","deferred"]},"known":s,"gaps":{"type":"array","items":s},"intent":s,"question_text":s,"question_turn_ids":{"type":"array","items":n},"speaker_independent":{"type":"boolean"},"replaces_id":s})),
+        "hints":list(json!({"requested":{"type":"boolean"},"request_turn_id":{"type":["integer","null"]},"qa":{"type":["integer","null"]},"text":s,"kind":{"type":"string","enum":["ask","reply","suggest","clarify","remind","challenge","revisit"]},"intent":s,"topic":{"type":"string","enum":ids},"subject":s,"why":s,"operation":{"type":"string","enum":["merge_topics","none"]},"targets":{"type":"array","items":s}})),
+        "addressed":list(json!({"index":n,"turn_id":n,"intent":s,"quote":s,"reason":s,"resolution":{"type":"string","enum":["answered","completed","attempted"]}})),
+        "title":s,"note":s
+    }))
+}
+
+fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, bool)> {
+    let live = app
+        .recording
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| s.meeting.id == id)
+        .map(|s| (s.feed.clone(), s.audio_file.clone()));
+    if let Some((feed, file)) = live {
+        return Ok((
+            astra::rolling::snapshot(&feed.lock().unwrap(), &file, u64::MAX)?,
+            true,
+        ));
+    }
+    if *app.processing.lock().unwrap() {
+        return Ok((vec![], true));
+    }
+    let doc = store::document(dir)?;
+    let meeting = store::read(dir)?;
+    let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language)?;
+    Ok((
+        archive
+            .sheet
+            .turns
+            .into_iter()
+            .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
+            .collect(),
+        false,
+    ))
+}
+
+fn audio(
+    dir: &Path,
+    turns: Vec<Turn>,
+    ids: &BTreeSet<u64>,
+) -> store::Result<(Vec<u8>, Vec<Value>)> {
+    let mut wav = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            ..crate::audio::SPEC
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let mut map = Vec::new();
+    let mut cursor = 0;
+    for t in turns {
+        let Some(row) = &t.layer else { continue };
+        if !ids.contains(&row.turn_id) || t.end <= t.start || t.end - t.start > 30_000 {
+            continue;
+        }
+        let Ok(mut clip) = t.read_clip(dir, true) else {
+            continue;
+        };
+        let samples = ((t.end - t.start) * 24) as usize;
+        // The last capture packet may have been padded to the 50 ms grid.
+        if clip.pcm.is_empty() || clip.pcm.len() + 1200 < samples {
+            continue;
+        }
+        clip.pcm.resize(samples, 0);
+        for sample in clip.pcm {
+            writer.write_sample(sample).map_err(|e| e.to_string())?;
+        }
+        let end = cursor + t.end - t.start;
+        map.push(json!({"turn_id":row.turn_id,"start":cursor,"end":end}));
+        cursor = end;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    Ok((
+        if map.is_empty() {
+            vec![]
+        } else {
+            wav.into_inner()
+        },
+        map,
+    ))
+}
+
+// Strict output requires these properties. In the board protocol absence
+// means keep the prior value while an empty summary would delete it.
+fn board_delta(text: String) -> String {
+    let Ok(mut data) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    for field in ["role", "purpose", "suggested_goal"] {
+        if data[field] == ""
+            && let Some(map) = data.as_object_mut()
+        {
+            map.remove(field);
+        }
+    }
+    for change in data["changes"].as_array_mut().into_iter().flatten() {
+        if change["summary"]
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            change.as_object_mut().unwrap().remove("summary");
+        }
+    }
+    data.to_string()
+}
+
+fn transport(error: Fault) -> notes::Failure {
+    match error {
+        Fault::Transient(e) => notes::Failure::Transient(e),
+        Fault::Permanent(e) => notes::Failure::Other(e),
+    }
+}
+
+impl State {
+    fn disconnected(&mut self, error: Fault) -> notes::Failure {
+        self.thread = None;
+        self.heard.clear();
+        if let Fault::Permanent(message) = &error {
+            self.terminal = Some(message.clone());
+        }
+        transport(error)
+    }
+
+    async fn connect(&mut self) -> Result<(), notes::Failure> {
+        if let Some(message) = &self.terminal {
+            return Err(notes::Failure::Other(message.clone()));
+        }
+        if self.thread.is_none() {
+            let mut server = Server::start().await.map_err(|e| self.disconnected(e))?;
+            let thread = server
+                .meeting(GUIDE)
+                .await
+                .map_err(|e| self.disconnected(e))?;
+            self.thread = Some((server, thread));
+        }
+        Ok(())
+    }
+}
+
+fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
+    sequence > 0
+        || turns
+            .first()
+            .is_none_or(|t| t["index"].as_u64().unwrap_or_default() > 0)
+}
+
+fn retry_final(error: &notes::Failure, retried: bool) -> bool {
+    !retried && matches!(error, notes::Failure::Transient(_))
+}
+
+impl Listener {
+    async fn acquire(&self, explicit: bool) -> tokio::sync::MutexGuard<'_, State> {
+        let mut state = self.0.lock().await;
+        if explicit {
+            state.terminal = None;
+        }
+        state
+    }
+
+    pub fn take_pending(&self) -> bool {
+        self.1.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    // When the saved transcript was edited after the last accepted batch,
+    // reconcile the current document on the same thread.
+    pub async fn reconcile(
+        &self,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        material: String,
+        explicit: bool,
+    ) -> Result<String, notes::Failure> {
+        let mut state = self.acquire(explicit).await;
+        let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
+        let prompt = format!(
+            "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions. Use user_notes as personal background for terminology and emphasis.\n{material}"
+        );
+        let mut retried = false;
+        let result = loop {
+            let response = async {
+                state.connect().await?;
+                let (server, thread) = state.thread.as_mut().unwrap();
+                let reply = server
+                    .update(
+                        thread,
+                        prompt.clone(),
+                        vec![],
+                        schema.clone(),
+                        &mut |charge| {
+                            crate::update_bill(app, dir, id, |report| {
+                                report.record("final", MODEL, charge, true);
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await;
+                reply.map_err(|error| state.disconnected(error))
+            }
+            .await;
+            match response {
+                Err(e) if retry_final(&e, retried) => retried = true,
+                other => break other?,
+            }
+        };
+        let data: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
+        let note = data["note"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| crate::i18n::tr("Empty note.", "Pusta notatka."))?;
+        Ok(format!(
+            "TITLE: {}\n{note}",
+            data["title"].as_str().unwrap_or_default()
+        ))
+    }
+
+    pub async fn update(
+        &self,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        request: &crate::Request,
+    ) -> Result<notes::Reply, notes::Failure> {
+        let extra = &request.extra;
+        let mut state = self.acquire(extra.explicit_live_request).await;
+        let restart = state.thread.is_none() && needs_seed(state.sequence, &extra.turns);
+        state.connect().await?;
+        let ids = extra
+            .turns
+            .iter()
+            .filter(|t| {
+                t["muted"] != true && (t["display_text"].is_null() || t["memory_edit"] == true)
+            })
+            .filter_map(|t| t["turn_id"].as_u64())
+            .filter(|id| !state.heard.contains(id))
+            .collect::<BTreeSet<_>>();
+        let (turns, live) = candidates(app, dir, id)?;
+        let expected = turns
+            .iter()
+            .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
+            .count();
+        let switching =
+            live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
+        let folder = dir.to_owned();
+        let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
+            .await
+            .map_err(|e| e.to_string())??;
+        self.1.store(
+            live && (switching || map.len() < expected),
+            std::sync::atomic::Ordering::Release,
+        );
+        let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
+        let prompt = json!({"recovered_transcript":restart.then(||crate::live::meeting_speech(&request.snapshot)),"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
+            "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
+            "live_hints":extra.guidance["live_hints"],"requested":extra.guidance["requested"],"direction":extra.direction,
+            "guidance":extra.guidance,"last_qa":extra.last_qa,"active_hints":extra.active_hints,"hint_style":extra.hint_preferences});
+        let mut billed = None;
+        let (server, thread) = state.thread.as_mut().unwrap();
+        let answer = server
+            .update(
+                thread,
+                prompt.to_string(),
+                wav,
+                schema(&topics),
+                &mut |charge| {
+                    billed = Some(charge);
+                    Ok(())
+                },
+            )
+            .await;
+        state.sequence += 1;
+        diagnostics::log_event(
+            app,
+            id,
+            json!({"kind":"astra_live","request_id":state.sequence,"turns":map.len(),"ok":answer.is_ok()}),
+        );
+        let billed_usage = billed.is_some();
+        let charge = billed.unwrap_or_else(|| crate::pricing::price(MODEL, &Value::Null));
+        let text = match answer {
+            Ok(text) => text,
+            Err(error) => {
+                let failure = state.disconnected(error);
+                if billed_usage {
+                    crate::update_bill(app, dir, id, |report| {
+                        report.record("memory", MODEL, charge, true);
+                        Ok(())
+                    })?;
+                }
+                return Err(failure);
+            }
+        };
+        state
+            .heard
+            .extend(map.iter().filter_map(|r| r["turn_id"].as_u64()));
+        Ok(notes::Reply {
+            plan: true,
+            charge,
+            text: Ok(board_delta(text)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn empty_live_fields_are_not_deletions() {
+        let v = json!({"purpose":"","changes":[{"summary":"","text":"new fact"},{"summary":"new information"}]});
+        let d: Value = serde_json::from_str(&board_delta(v.to_string())).unwrap();
+        assert_eq!(
+            d,
+            json!({"changes":[{"text":"new fact"},{"summary":"new information"}]})
+        );
+    }
+    #[tokio::test]
+    async fn reconciliation_retries_only_transient_faults() {
+        let transient = transport(Fault::Transient("offline".into()));
+        assert!(retry_final(&transient, false));
+        assert!(!retry_final(&transient, true));
+        let listener = Listener::default();
+        let err = listener
+            .0
+            .lock()
+            .await
+            .disconnected(Fault::Permanent("login".into()));
+        assert!(!retry_final(&err, false));
+        assert!(listener.0.lock().await.terminal.is_some());
+        let held = listener.acquire(false).await;
+        assert!(held.terminal.is_some());
+        let next = listener.clone();
+        let pending = tokio::spawn(async move { next.acquire(true).await.terminal.is_none() });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        drop(held);
+        assert!(pending.await.unwrap());
+    }
+    #[test]
+    fn resume_and_interruption_preserve_context() {
+        let mut state = State::default();
+        assert!(!needs_seed(0, &[json!({"index":0})]));
+        assert!(needs_seed(0, &[json!({"index":15})]));
+        assert!(needs_seed(1, &[json!({"index":0})]));
+        state.heard.insert(14);
+        state.disconnected(Fault::Transient("offline".into()));
+        assert!(state.heard.is_empty() && state.terminal.is_none());
+        state.disconnected(Fault::Permanent("login".into()));
+        assert_eq!(state.terminal.as_deref(), Some("login"));
+    }
+    #[test]
+    fn live_contract_links_existing_topics_and_admits_new_ones() {
+        let body = schema(&[json!({"id":"item-7"})]);
+        let hint = &body["properties"]["hints"]["items"]["properties"];
+        assert_eq!(hint["requested"]["type"], "boolean");
+        assert_eq!(hint["request_turn_id"]["type"], json!(["integer", "null"]));
+        assert_eq!(hint["qa"]["type"], json!(["integer", "null"]));
+        let changes = &body["properties"]["changes"]["items"]["properties"];
+        assert_eq!(changes["id"]["enum"], json!(["", "item-7"]));
+        for key in [
+            "question_turn_ids",
+            "intent",
+            "known",
+            "state",
+            "gaps",
+            "replaces_id",
+        ] {
+            assert!(changes[key].is_object());
+        }
+        assert!(matches!(
+            transport(Fault::Transient("offline".into())),
+            notes::Failure::Transient(_)
+        ));
+        assert!(matches!(
+            transport(Fault::Permanent("login".into())),
+            notes::Failure::Other(_)
+        ));
+    }
+
+    #[test]
+    fn live_audio_keeps_short_final_packet_and_excludes_unselected_speech() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
+        for _ in 0..2360 {
+            writer.write_sample(777i16).unwrap();
+            writer.write_sample(123i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let turn = |id, start| Turn {
+            start,
+            end: start + 50,
+            source: 1,
+            file: "audio.wav".into(),
+            layer: Some(store::TranscriptTurn::new(id, "speech")),
+            ..Default::default()
+        };
+        let (wav, map) = audio(
+            dir.path(),
+            vec![turn(1, 0), turn(2, 50)],
+            &BTreeSet::from([2]),
+        )
+        .unwrap();
+        assert_eq!(map, vec![json!({"turn_id":2,"start":0,"end":50})]);
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
+        let samples = reader
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples.len(), 1200);
+        assert!(samples[..1160].iter().all(|n| *n == 123));
+        assert!(samples[1160..].iter().all(|n| *n == 0));
+    }
+}

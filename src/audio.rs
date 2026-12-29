@@ -714,6 +714,7 @@ struct PlaybackEcho {
     last: [f32; 2],
     low_fraction: [f32; 3],
     bass: Vec<f32>,
+    bass_mic: [f32; BLOCK],
     room_delay: usize,
     remaining: u16, // Includes the packet that establishes the delay.
 }
@@ -725,7 +726,8 @@ impl PlaybackEcho {
             output: vec![0.; WINDOW + DELAY],
             last: [0.; 2],
             low_fraction: [0.; 3],
-            bass: vec![0.; (DELAY + BLOCK) / 4],
+            bass: vec![0.; DELAY / 4 + BLOCK],
+            bass_mic: [0.; BLOCK],
             room_delay: 0,
             remaining: 0,
         }
@@ -734,7 +736,7 @@ impl PlaybackEcho {
     // The differenced signal underweights a low-pitched local voice.
     // Require a second match on the 2 kHz downsampled signal as well.
     fn matches_bass(&self, current: &[f32], power: f32) -> bool {
-        self.bass.windows(current.len()).any(|p| {
+        self.bass[3 * BLOCK / 4..].windows(current.len()).any(|p| {
             let level = p.iter().map(|x| x * x).sum::<f32>();
             if level <= 0. || power > 0.49 * level {
                 return false;
@@ -742,6 +744,28 @@ impl PlaybackEcho {
             let cross = p.iter().zip(current).map(|(x, y)| x * y).sum::<f32>();
             cross * cross >= 0.25 * level * power
         })
+    }
+
+    // A soft low-frequency reflection can survive differencing and open a
+    // short mic turn. Check the preceding 150 ms AND the newest 50 ms at
+    // one acoustic delay. A near-end interruption breaks the second match.
+    fn reflected_voice(&self) -> bool {
+        let recent = 3 * BLOCK / 4;
+        let matches = |mic: &[f32], reference: &[f32], threshold: f32| {
+            let level = reference.iter().map(|x| x * x).sum::<f32>();
+            let power = mic.iter().map(|x| x * x).sum::<f32>();
+            let cross = mic.iter().zip(reference).map(|(x, y)| x * y).sum::<f32>();
+            power > 0.
+                && power <= 0.30 * level
+                && cross * cross >= threshold * threshold * power * level
+        };
+        self.bass
+            .windows(BLOCK)
+            .take(DELAY / 4 - BLOCK / 4 + 1)
+            .any(|p| {
+                matches(&self.bass_mic[recent..], &p[recent..], 0.51)
+                    && matches(&self.bass_mic[..recent], &p[..recent], 0.46)
+            })
     }
 
     fn reflected_burst(&self, energy: f32, threshold: f32) -> bool {
@@ -793,12 +817,15 @@ impl PlaybackEcho {
         // mic for a new voiced component that the delay search could miss.
         let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
         self.bass.copy_within(BLOCK / 4.., 0);
-        self.bass[DELAY / 4..].fill(0.);
+        let newest = self.bass.len() - BLOCK / 4;
+        self.bass[newest..].fill(0.);
         let mut bass = [0.; BLOCK / 4];
         for (i, c) in frames.as_chunks::<12>().0.iter().enumerate() {
             bass[i] = c.iter().map(|p| p[0]).sum::<f32>();
-            self.bass[DELAY / 4 + i] = c.iter().map(|p| p[1]).sum::<f32>();
+            self.bass[newest + i] = c.iter().map(|p| p[1]).sum::<f32>();
         }
+        self.bass_mic.copy_within(BLOCK / 4.., 0);
+        self.bass_mic[3 * BLOCK / 4..].copy_from_slice(&bass);
         let low_power = bass.iter().map(|x| x * x).sum::<f32>() / 12.;
         let fraction = low_power / mic_power.max(f32::EPSILON);
         let previous = self.low_fraction.iter().copied().fold(0., f32::max);
@@ -839,7 +866,9 @@ impl PlaybackEcho {
         // A packet above twice the speech threshold would still trigger speech
         // at half amplitude. Preserve it in full on uncertain room matches.
         let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
-        if gain == 0. {
+        if gain == 0.
+            || (mic_power <= 4. * speech_power && fraction > 0.20 && self.reflected_voice())
+        {
             return 0.;
         }
         // A confirmed room match takes precedence over a weak bass
@@ -1127,7 +1156,7 @@ fn save(
             wav.write_sample(pcm16(mic))?;
             wav.write_sample(pcm16(system))?;
         }
-        if checkpoint >= RATE as usize * 5 {
+        if checkpoint >= RATE as usize {
             wav.flush()?;
             checkpoint = 0;
         }
@@ -1378,6 +1407,22 @@ mod tests {
             }
             assert_eq!(playback.mic_gain(&[[0.2, 0.02]; PACKET_FRAMES]), 1.);
         }
+    }
+
+    #[test]
+    fn bass_reflection_needs_both_history_and_a_matching_latest_packet() {
+        let mut filter = PlaybackEcho::new();
+        let mut seed = 29u32;
+        for v in &mut filter.bass {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = seed as i32 as f32 / i32::MAX as f32;
+        }
+        for (i, v) in filter.bass_mic.iter_mut().enumerate() {
+            *v = filter.bass[210 + i] * 0.42;
+        }
+        assert!(filter.reflected_voice());
+        filter.bass_mic[3 * BLOCK / 4..].reverse();
+        assert!(!filter.reflected_voice());
     }
 
     #[test]

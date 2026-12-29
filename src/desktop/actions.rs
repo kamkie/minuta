@@ -572,6 +572,7 @@ impl Desktop {
                 self.session.urgent = !mic && !late_mic && question_mark(words);
                 if mic || late_mic || self.session.urgent {
                     self.session.listening_due = 0;
+                    self.session.remote_batch = false;
                 }
                 if (late_mic || mic || self.session.urgent)
                     && let Some(run) = &mut self.session.hint_run
@@ -956,6 +957,7 @@ impl Desktop {
         );
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
+        let listen = self.live_drafts(cx) && self.draft_mode() == "session";
         let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
             && cfg.model == "gpt-live-transcribe")
             || (self.live_drafts(cx) && self.draft_mode() == "audio");
@@ -1008,6 +1010,9 @@ impl Desktop {
                     v.ui.picker.clear();
                     v.begin_session();
                     v.session.rolling_audio = rolling;
+                    if listen {
+                        v.session.drafts.listener = Some(Default::default());
+                    }
                     if v.session.initial_words.is_none() {
                         v.session.initial_words = Some(
                             entries(&v.get("words", cx))
