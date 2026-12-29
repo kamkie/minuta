@@ -2724,6 +2724,18 @@ impl Desktop {
             "delta_fields":delta_fields,"reply_bytes":text.len(),"addressed":addressed.len(),
             "phase":self.topics.memory["phase"],"topics":self.topics.topics.len()}),
         );
+        let note_current = self.session.drafts.listener.is_some()
+            && self.turns.starts_with(&sent.rows)
+            && crate::notes::speech(&sent.snapshot, &sent.rows)
+                == crate::notes::speech(
+                    &self
+                        .transcript
+                        .lines()
+                        .take(sent.rows.len())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    &self.turns[..sent.rows.len()],
+                );
         if let Err(e) = self.apply_corrections(corrections, cx) {
             self.message = e;
         }
@@ -2749,9 +2761,7 @@ impl Desktop {
             let now = self.ms();
             self.session.hint_due.get_or_insert(now);
         }
-        if self.session.drafts.listener.is_some()
-            && !sent.more
-            && !rechecking
+        if note_current
             && let Some(data) = analysis_body(&text)
             && let Some(note) = data["note"].as_str().filter(|s| !s.trim().is_empty())
         {
