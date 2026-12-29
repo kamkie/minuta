@@ -50,17 +50,34 @@ fn sign_in() -> Fault {
     .into()
 }
 fn failure(error: &Value) -> Fault {
-    let code = error["codexErrorInfo"]
+    let info = error
+        .get("codexErrorInfo")
+        .unwrap_or(&error["data"]["codexErrorInfo"]);
+    // Transport failures carry their HTTP status under the variant name.
+    let variant = info.as_object().and_then(|o| o.iter().next());
+    let code = info
         .as_str()
-        .or_else(|| error["data"]["codexErrorInfo"].as_str());
+        .or_else(|| variant.map(|(key, _)| key.as_str()));
+    let status = variant.and_then(|(_, v)| v["httpStatusCode"].as_u64());
+    if matches!(status, Some(400..=499)) {
+        return match status {
+            Some(401) => sign_in(),
+            Some(429) => limit_reached(),
+            _ => unavailable(),
+        };
+    }
     match code {
         Some("unauthorized") => sign_in(),
-        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "rateLimitExceeded") => tr(
-            "Codex usage limit reached. Try again later.",
-            "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
-        )
-        .to_owned()
-        .into(),
+        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "rateLimitExceeded") => {
+            limit_reached()
+        }
+        Some(
+            "httpConnectionFailed"
+            | "responseStreamConnectionFailed"
+            | "responseStreamDisconnected"
+            | "responseTooManyFailedAttempts"
+            | "internalServerError",
+        ) => disconnected(),
         Some("modelNotFound") => tr(
             "Astra is unavailable in Codex.",
             "Astra jest niedostępna w Codex.",
@@ -76,6 +93,15 @@ fn failure(error: &Value) -> Fault {
         ),
         _ => unavailable(),
     }
+}
+fn limit_reached() -> Fault {
+    Fault::Permanent(
+        tr(
+            "Codex usage limit reached. Try again later.",
+            "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
+        )
+        .into(),
+    )
 }
 fn deadline() -> Fault {
     Fault::Transient(
@@ -418,6 +444,36 @@ mod tests {
             .flat_map(|x| format!("{x}\n").into_bytes())
             .collect()
     }
+    #[test]
+    fn astra_codex_recognizes_transport_errors_and_http_limits() {
+        for (code, transient) in [
+            (Value::Null, true),
+            (json!(503), true),
+            (json!(429), false),
+            (json!(401), false),
+            (json!(403), false),
+        ] {
+            for kind in [
+                "httpConnectionFailed",
+                "responseStreamConnectionFailed",
+                "responseStreamDisconnected",
+                "responseTooManyFailedAttempts",
+            ] {
+                let info = json!({(kind):{"httpStatusCode":code}});
+                for error in [
+                    json!({"codexErrorInfo":info}),
+                    json!({"data":{"codexErrorInfo":info}}),
+                ] {
+                    assert_eq!(matches!(failure(&error), Fault::Transient(_)), transient);
+                }
+            }
+        }
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"internalServerError"})),
+            Fault::Transient(_)
+        ));
+    }
+
     #[tokio::test]
     async fn astra_codex_distinguishes_login_limits_and_model_errors() {
         let input = stream(&[
