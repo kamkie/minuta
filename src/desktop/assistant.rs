@@ -906,6 +906,14 @@ impl Desktop {
                 && !self.session.failed.contains(&"memory")
             {
                 mode = Some("memory");
+            } else if std::mem::take(&mut self.session.pending_astra) {
+                let action = crate::quality::Action::Astra {
+                    settings: self.config(cx),
+                    checks: std::mem::take(&mut self.session.audio_checks),
+                    fallback_repair: std::mem::take(&mut self.session.pending_repair),
+                };
+                self.review(action, w, cx);
+                return;
             } else if std::mem::take(&mut self.session.pending_repair) {
                 let checks = std::mem::take(&mut self.session.audio_checks);
                 self.review(

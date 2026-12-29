@@ -288,6 +288,16 @@ impl Desktop {
 
         d
     }
+    pub(super) fn astra_selected(&self) -> bool {
+        self.prefs.astra_after_stop.get(&self.prefs.account) == Some(&true)
+    }
+
+    pub(super) fn astra_key(&self) -> bool {
+        self.accounts[&self.prefs.account][0]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    }
+
     pub(super) fn models_panel(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let p = &self.prefs;
@@ -438,6 +448,15 @@ impl Desktop {
             .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));
+        }
+        d=d.child(self.toggle(Flag::AstraAfterStop,tr("Transcribe with Astra after Stop","Transkrypcja z Astrą po zatrzymaniu"),self.astra_selected(),cx))
+            .child(self.small(tr("Sends recorded speech to OpenAI using this profile’s paid API key. Live captions stay unchanged.",
+                "Wysyła nagraną mowę do OpenAI przez płatne API tego profilu. Transkrypcja na żywo działa bez zmian.")));
+        if !self.astra_key() {
+            d = d.child(self.small(tr(
+                "Select a profile with an OpenAI API key to use Astra.",
+                "Aby użyć Astry, wybierz profil z kluczem API OpenAI.",
+            )));
         }
         if speech.starts_with("gpt-") {
             d = d.child(self.toggle(

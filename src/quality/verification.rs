@@ -321,7 +321,10 @@ impl Edit {
 }
 
 fn eligible(t: &Turn) -> bool {
-    !live::muted_line(&t.line)
+    !t.astra_done
+        && !t.private_audio
+        && !t.masked_speech()
+        && !live::muted_line(&t.line)
         && !t.text().is_empty()
         && !t.estimated
         && t.layer.as_ref().is_some_and(|r| {
@@ -539,6 +542,7 @@ impl Archive {
         let b = self.sheet.turns.get(i + 1)?;
         (eligible(a)
             && eligible(b)
+            && b.muted_ranges.is_empty()
             && a.end == b.start
             && a.file == b.file
             && a.offset == b.offset

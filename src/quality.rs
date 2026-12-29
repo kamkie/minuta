@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
+mod astra;
+mod astra_api;
 pub mod context;
 mod verification;
 pub use verification::{Background, ProofUsage, review_reading};
@@ -197,6 +199,13 @@ pub struct Turn {
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filtered: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    private_audio: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    muted_ranges: Vec<(u64, u64)>,
+    // Protect completed windows during this Stop's standard fallback only.
+    #[serde(skip)]
+    astra_done: bool,
     #[serde(default)]
     layer: Option<store::TranscriptTurn>,
     manual: bool,
@@ -206,6 +215,12 @@ pub struct Turn {
     remote: Option<String>,
 }
 impl Turn {
+    fn masked_speech(&self) -> bool {
+        let start = self.start.saturating_sub(self.offset);
+        let end = self.end.saturating_sub(self.offset);
+        self.source == 0 && self.muted_ranges.iter().any(|&(a, b)| a < end && b > start)
+    }
+
     fn parts(&self) -> Option<(&str, &str)> {
         self.line.split_once("] ")?.1.split_once(" · ")
     }
@@ -238,7 +253,8 @@ impl Turn {
     }
 
     fn can_attribute(&self) -> bool {
-        !self.manual
+        !self.astra_done
+            && !self.manual
             && !self.named_split()
             && self.source == 1
             && !self.line.is_empty()
@@ -317,6 +333,9 @@ impl Turn {
             && adjacent.speaker() == self.speaker()
             && !self.estimated
             && !adjacent.estimated
+            && !adjacent.private_audio
+            && adjacent.muted_ranges.is_empty()
+            && !adjacent.astra_done
             && !live::muted_line(&adjacent.line)
             && adjacent
                 .layer
@@ -369,6 +388,9 @@ impl Turn {
             || next.end.saturating_sub(self.start) > 30_000
             || [self, next].iter().any(|t| {
                 t.estimated
+                    || t.private_audio
+                    || !t.muted_ranges.is_empty()
+                    || t.astra_done
                     || t.start >= t.end
                     || live::muted_line(&t.line)
                     || t.layer.as_ref().is_none_or(|r| {
@@ -551,14 +573,28 @@ impl Turn {
         let path = dir.join(&self.file);
         let start = self.start - self.offset;
         let length = self.end - self.start;
-        if automatic && self.source == 0 {
-            recording::repair_mic(&path, start, length)
+        let mut clip = if automatic && self.source == 0 {
+            recording::repair_mic(&path, start, length)?
         } else {
-            Ok(recording::RepairClip {
+            recording::RepairClip {
                 pcm: recording::clip(&path, self.source, start, length)?,
                 echo_reduced: false,
-            })
+            }
+        };
+        if self.source == 0 {
+            let frames = clip.pcm.len();
+            for &(a, b) in &self.muted_ranges {
+                let index = |ms: u64| {
+                    ms.saturating_sub(start)
+                        .saturating_mul(24)
+                        .min(frames as u64) as usize
+                };
+                if b > a {
+                    clip.pcm[index(a)..index(b)].fill(0);
+                }
+            }
         }
+        Ok(clip)
     }
 }
 
@@ -1026,6 +1062,21 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     if settings.model.starts_with("gpt-") {
         add_gaps(dir, file, c, &mut archive.sheet)?;
     }
+    for turn in archive
+        .sheet
+        .turns
+        .iter_mut()
+        .filter(|t| t.file == file && t.source == 0)
+    {
+        let start = turn.start.saturating_sub(c.offset_ms);
+        let lead = if turn.estimated { 2000 } else { 0 };
+        let end = turn.end.saturating_sub(c.offset_ms);
+        turn.muted_ranges = c.mute.exclusions(start, end);
+        turn.private_audio = turn.muted_ranges.iter().any(|&(a, b)| {
+            (a <= start && b >= end)
+                || (turn.line.is_empty() && a < end && b > start.saturating_sub(lead))
+        });
+    }
     if archive.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
         return Err(crate::i18n::tr(
             "Could not align recording timestamps.",
@@ -1128,6 +1179,12 @@ pub enum Action {
     Inspect,
     ImproveSpeakers,
     FinishSpeakers,
+    #[serde(skip)]
+    Astra {
+        settings: Settings,
+        checks: AudioChecks,
+        fallback_repair: bool,
+    },
     Channel {
         name: String,
     },
@@ -1323,6 +1380,16 @@ impl Archive {
         mut bill: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let latest = automatic.is_some();
+        if id
+            .and_then(|i| self.sheet.turns.get(i))
+            .is_some_and(|t| t.private_audio)
+        {
+            return Err(crate::i18n::tr(
+                "The selected recording interval is muted.",
+                "Wybrany fragment nagrania jest wyciszony.",
+            )
+            .into());
+        }
         if latest && !(self.model.starts_with("gpt-") && crate::live::speech_model(&self.model)) {
             return Ok(());
         }
@@ -1336,13 +1403,17 @@ impl Archive {
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                t.layer.as_ref().is_none_or(|r| {
-                    r.manual_edit.is_none()
-                        && (!latest
-                            || r.correction
-                                .as_ref()
-                                .is_none_or(|c| c.source != "reinterpret"))
-                }) && (!latest || t.file == self.latest)
+                !t.private_audio
+                    && (!latest || !t.masked_speech())
+                    && !t.astra_done
+                    && t.layer.as_ref().is_none_or(|r| {
+                        r.manual_edit.is_none()
+                            && (!latest
+                                || r.correction
+                                    .as_ref()
+                                    .is_none_or(|c| c.source != "reinterpret"))
+                    })
+                    && (!latest || t.file == self.latest)
                     && id.map_or_else(
                         || {
                             t.issue(&self.languages).is_some()
@@ -1554,6 +1625,9 @@ impl Archive {
         Ok(())
     }
     pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        for t in &mut self.sheet.turns {
+            t.astra_done = false;
+        }
         let mut next = before
             .sheet
             .turns

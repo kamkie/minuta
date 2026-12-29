@@ -2541,6 +2541,31 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn astra_refreshes_only_cited_changed_words(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,_,cx|{
+        entity.update(cx,|v,cx|{
+            let text="[00:01] Ada · First\n[00:02] Ada · Two\n[00:03] Ada · Third";
+            let mut rows=crate::store::TranscriptTurn::legacy(text);
+            v.update_captions(text.into(),rows.clone(),cx);
+            v.topics.memory=serde_json::json!({"spoken_notes":[{"turn_id":rows[0].turn_id},{"turn_id":rows[1].turn_id}]});
+            for (r,new) in rows.iter_mut().zip(["FIRST!","Three","Last"]){
+                r.display_text=new.into();
+                r.correction=Some(crate::store::Correction{heard:r.raw_text.clone(),likely:new.into(),source:"repair".into(),reason:"astra".into(),confidence:1.,vocabulary:false});
+            }
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[1].turn_id]);
+            v.topics.memory=serde_json::json!({"task_results":{"task":{"outcome":{"turn_id":rows[2].turn_id}}}});
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[2].turn_id]);
+            v.topics.memory=serde_json::json!({"history":[{"sources":[{"turn_id":rows[1].turn_id}],"resolution":{"turn_id":rows[2].turn_id}}]});
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[1].turn_id,rows[2].turn_id]);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn repaired_turns_share_a_request_before_the_final_note(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -2814,6 +2839,49 @@ fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_ne!(w.find("choose-Profile(\"\")").disabled(), Some(true));
         assert_ne!(w.find("Analysis").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn astra_after_stop_is_profile_specific_and_preserves_live_settings(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.ui.show(Page::Models);
+            v.prefs.account = "personal".into();
+            v.accounts["personal"] = serde_json::json!(["Windows", "", ""]);
+            v.prefs.analysis = false;
+            assert!(!v.astra_selected());
+            let before = v.config(cx);
+            v.click(A::Toggle(super::Flag::AstraAfterStop), w, cx);
+            assert!(v.astra_selected());
+            assert_eq!(v.config(cx).model, before.model);
+            v.prefs.account = "work".into();
+            assert!(!v.astra_selected());
+            v.prefs.account = "personal".into();
+            v.recording = true;
+            v.begin_session();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("AstraAfterStop").disabled(), Some(true));
+        entity.update(cx, |v, cx| {
+            v.click(A::Toggle(super::Flag::AstraAfterStop), w, cx);
+            assert!(v.astra_selected());
+            assert!(!v.session.pending_astra);
+            v.recording = false;
+            v.session.pending_astra = true;
+            v.session.finishing = true;
+            v.automate(std::time::Duration::ZERO, w, cx);
+            assert!(!v.session.pending_astra);
+            assert_eq!(
+                v.busy,
+                Some(super::tr(
+                    "Transcribing with Astra…",
+                    "Transkrypcja z Astrą…"
+                ))
+            );
+        });
     });
 }
 

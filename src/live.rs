@@ -91,6 +91,35 @@ impl MuteHistory {
             .partition_point(|&(a, _)| a.saturating_add(600) <= start);
         end > start && i > 0 && self.intervals[i - 1].1 >= end
     }
+
+    // The saved audio index also includes gaps with no caption to label.
+    pub(crate) fn exclusions(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let explicit = self.labels.get(&start).is_some_and(|s| s == "Ja");
+        let begin = start.saturating_sub(2000);
+        let limit = end.saturating_add(2000);
+        let first = self
+            .intervals
+            .partition_point(|&(_, b)| b.saturating_add(50) <= begin);
+        let mut ranges = Vec::new();
+        for &(a, b) in self.intervals[first..]
+            .iter()
+            .take_while(|&&(a, _)| a < limit)
+        {
+            let a = a.max(begin);
+            let b = b.saturating_add(50).min(limit);
+            if explicit {
+                if a < start {
+                    ranges.push((a, b.min(start)));
+                }
+                if b > end {
+                    ranges.push((a.max(end), b));
+                }
+            } else {
+                ranges.push((a, b));
+            }
+        }
+        ranges
+    }
 }
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 

@@ -15,6 +15,7 @@ pub(super) enum Flag {
     Metrics,
     UseQa,
     AutoRepair,
+    AstraAfterStop,
     Listen,
     Final,
 }
@@ -1008,6 +1009,7 @@ impl Desktop {
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
                     v.session.pending_speakers = status["speakers"] == true;
+                    v.session.pending_astra = status["quality"] == true && v.astra_selected();
                     v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
                         && v.get("speech", cx).starts_with("gpt-");
@@ -1431,13 +1433,51 @@ impl Desktop {
             .iter()
             .map(|r| (r.turn_id, r.visible()))
             .collect::<std::collections::BTreeMap<_, _>>();
+        // A complete second pass often changes just casing or punctuation.
+        // Only revisit evidence that was actually used to build the board.
+        fn references(value: &Value, ids: &mut std::collections::BTreeSet<u64>) {
+            match value {
+                Value::Array(items) => {
+                    for item in items {
+                        references(item, ids);
+                    }
+                }
+                Value::Object(fields) => {
+                    if let Some(id) = fields.get("turn_id").and_then(Value::as_u64) {
+                        ids.insert(id);
+                    }
+                    for child in fields.values() {
+                        references(child, ids);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut cited = std::collections::BTreeSet::new();
+        let astra =
+            |r: &store::TranscriptTurn| r.correction.as_ref().is_some_and(|c| c.reason == "astra");
+        if rows.iter().any(astra) {
+            references(&json!(self.topics.topics), &mut cited);
+            references(&self.topics.memory["spoken_notes"], &mut cited);
+            references(&self.topics.memory["task_results"], &mut cited);
+            references(&self.topics.memory["history"], &mut cited);
+            cited.extend(self.topics.highlights.iter().map(|h| h.turn_id));
+        }
+        let words = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
         self.session.repair_rechecks = rows
             .iter()
             .filter(|r| {
                 r.automatically_repaired()
-                    && before
-                        .get(&r.turn_id)
-                        .is_some_and(|old| *old != r.visible())
+                    && before.get(&r.turn_id).is_some_and(|old| {
+                        *old != r.visible()
+                            && (!astra(r)
+                                || cited.contains(&r.turn_id) && words(old) != words(r.visible()))
+                    })
             })
             .map(|r| r.turn_id)
             .collect();
@@ -1462,7 +1502,10 @@ impl Desktop {
     pub(super) fn review(&mut self, mut action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
-        let automatic = matches!(&action, Edit::Repair { latest: true, .. });
+        let automatic = matches!(
+            &action,
+            Edit::Repair { latest: true, .. } | Edit::Astra { .. }
+        );
         let speakers = matches!(&action, Edit::FinishSpeakers)
             || (automatic && std::mem::take(&mut self.session.pending_speakers));
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
@@ -1475,6 +1518,7 @@ impl Desktop {
         self.progress = Some(rx);
         self.ui.progress_count = None;
         self.busy = Some(match &action {
+            Edit::Astra { .. } => tr("Transcribing with Astra…", "Transkrypcja z Astrą…"),
             Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
             Edit::ImproveSpeakers | Edit::FinishSpeakers => {
                 tr("Analyzing the full recording…", "Analizuję całe nagranie…")
@@ -1491,7 +1535,7 @@ impl Desktop {
             |b| async move {
                 let mut background_error = None;
                 if let Some(background) = verification
-                    && let Edit::Repair { checks, .. } = &mut action
+                    && let Edit::Repair { checks, .. } | Edit::Astra { checks, .. } = &mut action
                 {
                     background_error = background.finish(checks).await.err();
                 }
@@ -2429,6 +2473,11 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::AstraAfterStop if idle && !self.prefs.account.is_empty() => self
+                .prefs
+                .astra_after_stop
+                .entry(self.prefs.account.clone())
+                .or_default(),
             Flag::Listen => &mut self.prefs.listen,
             Flag::Final => &mut self.prefs.final_notes,
             _ => return Ok(()),

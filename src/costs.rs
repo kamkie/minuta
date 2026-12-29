@@ -19,6 +19,8 @@ pub struct Report {
     pub speech: String,
     pub audio_ms: [u64; 2],
     pub audio_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astra: Option<Task>,
     #[serde(default)]
     pub repair_ms: u64,
     #[serde(default)]
@@ -310,8 +312,33 @@ impl Report {
         let previous = self.repair_total();
         self.repair_ms += ms;
         let price = ms as f64 / 60000.0 * crate::catalog::repair_rate();
-        self.active_repairs += price;
         self.repair_usd = Some(previous + price);
+        self.add_audio_charge(price);
+    }
+
+    pub fn astra(&mut self, charge: Charge) {
+        let task = self.astra.get_or_insert_with(|| Task {
+            mode: "transcription".into(),
+            model: "gpt-6.3-astra".into(),
+            ..Default::default()
+        });
+        task.calls += 1;
+        task.input += charge.input;
+        task.output += charge.output;
+        task.cached += charge.cached;
+        task.reasoning += charge.reasoning;
+        if let Some(price) = charge.usd {
+            task.usd += price;
+            self.add_audio_charge(price);
+        } else {
+            task.missing += 1;
+            self.missing += 1;
+            self.partial_audio = true;
+        }
+    }
+
+    fn add_audio_charge(&mut self, price: f64) {
+        self.active_repairs += price;
         if let Some(segment) = self.audio_segments.last_mut() {
             segment.usd = Some(segment.usd.unwrap_or_default() + price);
         }
@@ -563,6 +590,15 @@ impl Report {
         } else {
             audio
         };
+        let included = self.astra.as_ref().map_or_else(String::new, |task| {
+            localized_format!(
+                lang,
+                "  - Includes Astra after Stop × {} — {:.6} USD\n",
+                "  - W tym Astra po zatrzymaniu × {} — {:.6} USD\n",
+                task.calls,
+                task.usd
+            )
+        });
         let correction = if self.repair_ms == 0 {
             String::new()
         } else if !legacy {
@@ -599,8 +635,8 @@ impl Report {
         };
         localized_format!(
             lang,
-            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
-            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
+            "## Estimated API cost\n\n- Transcription ({}) — {audio}\n{included}{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
+            "## Szacowany koszt API\n\n- Transkrypcja ({}) — {audio}\n{included}{correction}{llm}- {label} — {total:.6} USD\n{equivalent_line}\n",
             speech
         )
     }
@@ -608,6 +644,31 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn astra_after_stop_counts_once_as_audio_across_resume_and_preserves_legacy_reports() {
+        let mut report:Report=serde_json::from_value(serde_json::json!({"speech":"whisper","audio_usd":0.0,"audio_ms":[0,12000],"llm_usd":0.0,"missing":0,"tasks":[]})).unwrap();
+        let charge = Charge {
+            input: 100,
+            cached: 0,
+            output: 25,
+            reasoning: 5,
+            usd: Some(0.01),
+        };
+        report.astra(charge.clone());
+        report.audio([0, 12000]);
+        report.repair(1000);
+        report.resume("whisper");
+        report.astra(charge);
+        report.audio([0, 5000]);
+        assert_eq!(report.llm_usd, 0.);
+        assert_eq!(report.astra.as_ref().unwrap().calls, 2);
+        assert!((report.audio_usd.unwrap() - report.repair_usd.unwrap() - 0.02).abs() < 1e-10);
+        assert!(
+            report
+                .markdown(crate::i18n::Language::English)
+                .contains("Includes Astra after Stop × 2")
+        );
+    }
     #[test]
     fn preview_charges_stay_separate_from_final_notes() {
         let costs = super::ModelCosts::from_tasks(

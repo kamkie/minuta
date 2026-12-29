@@ -38,6 +38,16 @@ Open an analysis model picker to compare base input and output prices in USD per
 
 For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_KEY_PERSONAL`, or `ANTHROPIC_API_KEY_PERSONAL`. Replace `_PERSONAL` with `_WORK` for the work profile. Personal Gemini and Claude profiles can also use unsuffixed variables. Removing a stored key leaves environment variables in place.
 
+### Astra transcription after Stop
+
+Select a profile with an OpenAI API key under **Models and account**, then enable **Transcribe with Astra after Stop**. The switch is off by default and saved separately for each profile. Keep the live transcriber you prefer. This option also works with Whisper, Gemini or meeting analysis turned off. It uses paid OpenAI API access, including when you use a ChatGPT plan for notes.
+
+After Stop, Minuta sends recorded speech from the latest segment to GPT-6.3 Astra. It uploads microphone and computer audio separately as binary WAV files in batches of up to 10 minutes or 128 turns. Later computer audio batches can start with up to eight short voice samples from that segment to help match speakers. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded. Minuta requests deletion after every response and sets an hour-long expiry on each upload.
+
+The new wording and speaker changes appear before the final note. The microphone stays **Me**. Confirmed names take priority. Minuta keeps the live timing and original recognition for comparison. Brief or overlapping voices and matches across separate uploads can be uncertain. Use **Undo** in transcript review to restore the previous version.
+
+A successful pass replaces the usual post-Stop audio repair and local speaker pass. If a later batch fails, Minuta displays a warning, keeps completed results and uses your standard settings for the remainder. Earlier live checks and any completed requests still count toward **Audio**. The cost details show how much of transcription came from Astra.
+
 ### Local transcription
 
 1. Download the source archive for your release, extract it, and run `./whisper.ps1` from its root in PowerShell 7. The script downloads whisper.cpp and the small q5_1 model and checks their SHA-256 hashes.

@@ -178,8 +178,9 @@ fn audio_lines(data: &Value) -> Vec<String> {
             t("Segment "),
             i + 1,
             s["model"].as_str().unwrap_or("—"),
-            // A saved segment price may include repairs that have no per-segment attribution.
-            if count(&data["repair_ms"]) > 0 && s["usd"].is_number() {
+            // A segment can include repair or Astra charges in addition to live speech.
+            if (count(&data["repair_ms"]) > 0 || data["astra"].is_object()) && s["usd"].is_number()
+            {
                 clock(count(&s["ms"][0]) + count(&s["ms"][1]))
             } else {
                 price(s)
@@ -335,6 +336,16 @@ impl Desktop {
                 .child(data["speech"].as_str().unwrap_or_default().to_owned());
             for line in audio_lines(data) {
                 d = d.child(self.small(line));
+            }
+            if let Some(astra) = data.get("astra").filter(|v| v.is_object()) {
+                d = d
+                    .child(self.small(format!(
+                        "{} × {} · {}",
+                        tr("Includes Astra after Stop", "W tym Astra po zatrzymaniu"),
+                        count(&astra["calls"]),
+                        task_price(astra)
+                    )))
+                    .child(self.small(tokens(astra)));
             }
             let ms = count(&data["repair_ms"]);
             if ms > 0 {
@@ -762,6 +773,10 @@ mod tests {
             &json!({"repair_ms":60000,"audio_segments":[{"model":"test","ms":[30000,30000],"usd":0.1045}]}),
         );
         assert_eq!(segments, ["Segment 1 · test · 00:01:00"]);
+        let segments = super::audio_lines(
+            &json!({"astra":{"usd":0.02},"audio_segments":[{"model":"whisper","ms":[30000,0],"usd":0.02}]}),
+        );
+        assert_eq!(segments, ["Segment 1 · whisper · 00:00:30"]);
     }
 
     #[test]

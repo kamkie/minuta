@@ -530,6 +530,10 @@ fn muted_coverage_never_rewinds_on_pause() {
     history.observe(900, Some((t + Duration::from_secs(3), true)));
     assert!(history.covers(650, 1350));
     assert!(!history.covers(1350, 1500));
+    let intersects = |&(a, b): &(u64, u64)| a < 1500 && b > 1350;
+    assert!(history.exclusions(1350, 1500).iter().any(intersects));
+    history.labels.insert(1350, "Ja".into());
+    assert!(!history.exclusions(1350, 1500).iter().any(intersects));
 }
 
 #[test]
