@@ -1,0 +1,159 @@
+//! Short-lived comparisons of complete computer turns. Feature vectors stay in
+//! the worker/session and are never part of VoiceTrack or an exported meeting.
+pub(super) struct Sample {
+    pub start: u64,
+    pub end: u64,
+    pub voice: usize,
+    pub vector: Vec<f32>,
+}
+
+impl Sample {
+    fn score(&self, other: &Self) -> f32 {
+        self.vector
+            .iter()
+            .zip(&other.vector)
+            .map(|(x, y)| x * y)
+            .sum()
+    }
+
+    // Two separate turns must support the same voice with a clear advantage
+    // over the nearest competing voice. Do not vote using the target itself.
+    pub fn consensus(&self, samples: &[Self]) -> Option<usize> {
+        let mut scores = [[0f32; 2]; 9];
+        for sample in samples {
+            if !(1..=8).contains(&sample.voice)
+                || sample.start.abs_diff(self.start) > 90_000
+                || sample.end.saturating_sub(sample.start) < 1200
+                || (sample.end > self.start && self.end > sample.start)
+            {
+                continue;
+            }
+            let score = self.score(sample);
+            let best = &mut scores[sample.voice];
+            if score > best[0] {
+                best[1] = best[0];
+                best[0] = score;
+            } else if score > best[1] {
+                best[1] = score;
+            }
+        }
+        let (winner, top) = scores
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1[1].total_cmp(&b.1[1]))?;
+        (top[1] >= 0.54
+            && scores
+                .iter()
+                .enumerate()
+                .all(|(id, v)| id == winner || top[1] - v[0] >= 0.12))
+        .then_some(winner)
+    }
+}
+
+// A local exchange may collapse into one offline cluster. Preserve a brief
+// live speaker when another reply independently matches it much better than
+// the surrounding speaker. Use original vectors for every comparison.
+pub(super) fn exchange(samples: &[Sample], index: usize) -> Option<(usize, usize)> {
+    let target = &samples[index];
+    let nearby = || {
+        samples
+            .iter()
+            .filter(|s| s.start.abs_diff(target.start) <= 15_000)
+    };
+    let mut best = None;
+    for (i, seed) in samples.iter().enumerate().filter(|(_, s)| {
+        s.start.abs_diff(target.start) <= 15_000
+            && s.end - s.start <= 2000
+            && s.voice != target.voice
+            && (s.end <= target.start || target.end <= s.start)
+    }) {
+        if nearby().filter(|s| s.voice == seed.voice).count() != 1 {
+            continue;
+        }
+        let score = target.score(seed);
+        if score < 0.52 {
+            continue;
+        }
+        let others = nearby()
+            .filter(|s| s.start != target.start && s.start != seed.start)
+            .collect::<Vec<_>>();
+        if others.iter().filter(|s| s.voice == target.voice).count() < 2
+            || others
+                .iter()
+                .any(|s| target.score(s).max(seed.score(s)) > score - 0.10)
+        {
+            continue;
+        }
+        if best.is_some() {
+            return None;
+        }
+        best = Some((seed.voice, i));
+    }
+    best
+}
+
+// A very short answer can score below the single-pair threshold. Count it
+// once when its two nearest neighbors are the same independently matched pair.
+pub(super) fn supports_pair(samples: &[Sample], i: usize, a: usize, b: usize) -> bool {
+    let s = &samples[i];
+    if s.end - s.start > 2000
+        || [a, b].iter().any(|&j| {
+            let other = &samples[j];
+            s.start.abs_diff(other.start) > 15_000 || (s.start < other.end && s.end > other.start)
+        })
+    {
+        return false;
+    }
+    let weaker = s.score(&samples[a]).min(s.score(&samples[b]));
+    weaker >= 0.39
+        && samples.iter().enumerate().all(|(j, other)| {
+            j == i
+                || j == a
+                || j == b
+                || s.start.abs_diff(other.start) > 15_000
+                || s.score(other) <= weaker - 0.10
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample(start: u64, voice: usize, x: f32) -> Sample {
+        Sample {
+            start,
+            end: start + 1300,
+            voice,
+            vector: vec![x, (1. - x * x).sqrt()],
+        }
+    }
+
+    #[test]
+    fn voice_evidence_needs_two_distinct_clear_matches() {
+        let target = sample(1000, 1, 1.);
+        let mut refs = vec![
+            sample(1200, 2, 1.),
+            sample(3000, 2, 0.65),
+            sample(92000, 2, 1.),
+        ];
+        assert_eq!(target.consensus(&refs), None);
+        refs.push(sample(9000, 2, 0.7));
+        assert_eq!(target.consensus(&refs), Some(2));
+        refs.push(sample(14000, 3, 0.6));
+        assert_eq!(target.consensus(&refs), None);
+    }
+    #[test]
+    fn voice_evidence_preserves_a_distinct_reply_only_in_a_local_exchange() {
+        let mut turns = vec![
+            sample(0, 4, 0.),
+            sample(2000, 5, 1.),
+            sample(4000, 4, 0.),
+            sample(6000, 4, 1.),
+        ];
+        assert_eq!(exchange(&turns, 3), Some((5, 1)));
+        turns.push(sample(8000, 4, 0.98));
+        assert!(supports_pair(&turns, 4, 1, 3));
+        turns.pop();
+        turns.push(sample(8000, 4, 0.95));
+        assert_eq!(exchange(&turns, 3), None);
+    }
+}

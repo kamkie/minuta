@@ -1,3 +1,4 @@
+use super::evidence::{Sample, exchange};
 use crate::{i18n::tr, recording, store::Result};
 use std::collections::BTreeMap;
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -35,6 +36,8 @@ struct Reply {
     turns: Vec<WordLabels>,
     fallback: std::collections::BTreeSet<usize>,
     frames: Vec<i8>,
+    vectors: Vec<Option<Vec<f32>>>,
+    live: std::collections::BTreeSet<usize>,
 }
 
 // Numbers are local to a model run. Match the second pass to the live run by
@@ -66,7 +69,56 @@ impl VoiceTrack {
             .enumerate()
             .map(|(i, id)| names.get(&id).cloned().unwrap_or_else(|| t.name(i + 1)))
             .collect();
-        Some(Self { spans, labels })
+        (!spans.is_empty()).then_some(Self { spans, labels })
+    }
+
+    fn valid(&self) -> bool {
+        let mut last = 0;
+        self.spans.iter().all(|&(a, b, id)| {
+            let ok = a >= last && b > a && (1..=8).contains(&id) && id <= self.labels.len();
+            last = b;
+            ok
+        })
+    }
+
+    fn activity(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
+        let i = self.spans.partition_point(|&(_, b, _)| b <= start);
+        self.spans[i..]
+            .iter()
+            .take_while(move |&&(a, _, _)| a < end)
+            .map(move |&(a, b, id)| (a.max(start), b.min(end), id))
+    }
+
+    fn prior(&self, start: u64, end: u64) -> Option<usize> {
+        let mut totals = [0u64; 9];
+        for (a, b, id) in self.activity(start, end) {
+            totals[id] += b - a;
+        }
+        let (id, &ms) = totals.iter().enumerate().max_by_key(|(_, n)| *n)?;
+        (ms >= 550
+            && ms * 10 >= totals.iter().sum::<u64>() * 7
+            && totals.iter().filter(|&&ms| ms >= 320).count() == 1
+            && crate::speakers::number(&self.labels[id - 1]).is_some())
+        .then_some(id)
+    }
+
+    fn short_frames(&self, start: u64, end: u64) -> Option<Vec<usize>> {
+        if end - start > 2500 {
+            return None;
+        }
+        let mut totals = [0u64; 9];
+        let mut frames = vec![0; (end - start).div_ceil(80) as usize];
+        for (a, b, id) in self.activity(start, end) {
+            crate::speakers::number(&self.labels[id - 1])?;
+            totals[id] += b - a;
+            for (i, v) in frames.iter_mut().enumerate() {
+                let center = (start + i as u64 * 80 + 40).min(end - 1);
+                if (a..b).contains(&center) {
+                    *v = id;
+                }
+            }
+        }
+        (totals.iter().filter(|&&ms| ms >= 320).count() == 2).then_some(frames)
     }
 
     pub fn last_number(&self) -> u64 {
@@ -137,6 +189,97 @@ pub struct Alignment {
     pub turns: Vec<WordLabels>,
     pub fallback: std::collections::BTreeSet<usize>,
     pub names: BTreeMap<u64, BTreeMap<u8, String>>,
+    pub overrides: BTreeMap<usize, BTreeMap<u8, String>>,
+}
+
+type Names = BTreeMap<u8, String>;
+
+// Keep live IDs local to a segment and to the one turn for which we have
+// evidence. Rewriting the whole offline cluster would also relabel its peers.
+fn reconcile(
+    reply: &mut Reply,
+    rows: &[(u64, u64, u64, &str)],
+    tracks: &BTreeMap<u64, &VoiceTrack>,
+    names: &BTreeMap<u64, Names>,
+) -> BTreeMap<usize, Names> {
+    let mut overrides = BTreeMap::new();
+    let mut groups = BTreeMap::<u64, Vec<(usize, Sample)>>::new();
+    for (i, &(offset, start, end, _)) in rows.iter().enumerate() {
+        let Some(track) = tracks.get(&offset) else {
+            continue;
+        };
+        let words = &reply.turns[i];
+        if reply.live.contains(&i) {
+            overrides.insert(
+                i,
+                track
+                    .labels
+                    .iter()
+                    .take(8)
+                    .enumerate()
+                    .map(|(i, name)| ((i + 1) as u8, name.clone()))
+                    .collect(),
+            );
+            continue;
+        }
+        let Some(vector) = reply.vectors[i].take().filter(|v| v.len() == 256) else {
+            continue;
+        };
+        let Some(voice) = track.prior(start - offset, end - offset) else {
+            continue;
+        };
+        let mut ids = words.iter().map(|&(_, v)| v).filter(|&v| v != 0);
+        if let Some(first) = ids.next()
+            && (ids.any(|v| v != first)
+                || names
+                    .get(&offset)
+                    .and_then(|m| m.get(&first))
+                    .is_some_and(|s| !crate::speakers::automatic_label(s)))
+        {
+            continue;
+        }
+        groups.entry(offset).or_default().push((
+            i,
+            Sample {
+                start,
+                end,
+                voice,
+                vector,
+            },
+        ));
+    }
+    for (offset, mut group) in groups {
+        group.sort_by_key(|(_, s)| s.start);
+        let (positions, samples): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let mut winners = BTreeMap::new();
+        for (i, s) in samples.iter().enumerate() {
+            let a = samples.partition_point(|p| p.start < s.start.saturating_sub(90_000));
+            let b = samples.partition_point(|p| p.start <= s.start.saturating_add(90_000));
+            let peers = &samples[a..b];
+            if let Some(id) = s.consensus(peers) {
+                winners.insert(i, id);
+            } else if let Some((id, seed)) = exchange(peers, i - a) {
+                winners.entry(i).or_insert(id);
+                winners.entry(a + seed).or_insert(id);
+                for (j, other) in peers.iter().enumerate() {
+                    if other.voice == s.voice
+                        && super::evidence::supports_pair(peers, j, i - a, seed)
+                    {
+                        winners.entry(a + j).or_insert(id);
+                    }
+                }
+            }
+        }
+        for (i, id) in winners {
+            let position = positions[i];
+            reply.turns[position] = vec![(samples[i].start, id as u8)];
+            overrides.insert(
+                position,
+                Names::from([(id as u8, tracks[&offset].labels[id - 1].clone())]),
+            );
+        }
+    }
+    overrides
 }
 
 pub async fn align(
@@ -159,7 +302,13 @@ pub async fn align(
         segments.insert(*offset, (total, length));
         total = total.checked_add(length).ok_or(failed)?;
     }
+    let tracks: BTreeMap<_, _> = tracks
+        .iter()
+        .filter(|(_, track)| track.valid())
+        .map(|(&k, v)| (k, v))
+        .collect();
     let mut input_rows = Vec::new();
+    let mut short = BTreeMap::new();
     for &(offset, start, end, text) in rows {
         let &(base, length) = segments.get(&offset).ok_or(failed)?;
         let a = start.checked_sub(offset).ok_or(failed)?;
@@ -167,10 +316,13 @@ pub async fn align(
         if a >= b {
             return Err(failed.into());
         }
+        if let Some(frames) = tracks.get(&offset).and_then(|t| t.short_frames(a, b)) {
+            short.insert(input_rows.len(), frames);
+        }
         input_rows.push((base + a, base + b, text));
     }
     let mut request = serde_json::to_vec(
-        &serde_json::json!({"rows":input_rows,"languages":languages,"frames":!tracks.is_empty()}),
+        &serde_json::json!({"rows":input_rows,"languages":languages,"frames":!tracks.is_empty(),"short":short}),
     )
     .map_err(|_| failed)?;
     request.push(b'\n');
@@ -215,7 +367,7 @@ pub async fn align(
             return Err(failed.into());
         }
         let mut reply: Reply = serde_json::from_slice(&output.stdout).map_err(|_| failed)?;
-        if reply.turns.len() != rows.len() {
+        if reply.turns.len() != rows.len() || reply.vectors.len() != rows.len() {
             return Err(failed.into());
         }
         for ((words, &(a, b, text)), &(_, start, _, _)) in
@@ -247,7 +399,9 @@ pub async fn align(
                 ))
             })
             .collect();
+        let overrides = reconcile(&mut reply, rows, &tracks, &names);
         Ok(Alignment {
+            overrides,
             turns: reply.turns,
             fallback: reply.fallback,
             names,
@@ -261,6 +415,25 @@ pub async fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_evidence_clips_short_replies_and_protects_assigned_names() {
+        let mut track = VoiceTrack {
+            spans: vec![(0, 800, 1), (800, 1440, 2)],
+            labels: vec!["Speaker 3 (?)".into(), "Speaker 4 (?)".into()],
+        };
+        assert_eq!(track.prior(0, 800), Some(1));
+        assert_eq!(track.prior(0, 1440), None);
+        assert_eq!(
+            track.short_frames(480, 1120).unwrap(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+        assert!(track.short_frames(490, 1120).is_none());
+        track.labels[1] = "Ada".into();
+        assert!(track.short_frames(480, 1120).is_none());
+        assert!(track.prior(800, 1440).is_none());
+        track.spans.push((1200, 1500, 9));
+        assert!(!track.valid());
+    }
     #[test]
     fn pending_turn_matches_swapped_speaker_ids_by_segment_overlap() {
         let track = VoiceTrack {

@@ -127,6 +127,17 @@ async fn nemotron_before_stop() {
             }
         }
     }
+    if meeting.id == "20261229023217967" {
+        let pair = {
+            let c = feed.lock().unwrap();
+            assert_eq!(c.voices.status, Some("ready"));
+            (c.voices.number(21950, 25700), c.voices.number(26550, 32050))
+        };
+        println!("Commentary and following turn before Stop: {pair:?}");
+        worker.finish(&feed, dir.path()).await;
+        assert_eq!(pair, (Some(2), Some(1)));
+        return;
+    }
     if question {
         let c = feed.lock().unwrap();
         assert_eq!(c.voices.status, Some("ready"));
