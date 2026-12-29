@@ -2541,6 +2541,25 @@ fn finishing_revisits_the_last_extended_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn astra_refreshes_only_cited_changed_words(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,_,cx|{
+        entity.update(cx,|v,cx|{
+            let text="[00:01] Ada · First\n[00:02] Ada · Two\n[00:03] Ada · Third";
+            let mut rows=crate::store::TranscriptTurn::legacy(text);
+            v.update_captions(text.into(),rows.clone(),cx);
+            v.topics.memory=serde_json::json!({"spoken_notes":[{"turn_id":rows[0].turn_id},{"turn_id":rows[1].turn_id}]});
+            for (r,new) in rows.iter_mut().zip(["FIRST!","Three","Last"]){
+                r.display_text=new.into();
+                r.correction=Some(crate::store::Correction{heard:r.raw_text.clone(),likely:new.into(),source:"repair".into(),reason:"astra".into(),confidence:1.,vocabulary:false});
+            }
+            v.queue_repairs(&rows);
+            assert_eq!(v.session.repair_rechecks,[rows[1].turn_id]);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn repaired_turns_share_a_request_before_the_final_note(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

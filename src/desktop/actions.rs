@@ -1433,13 +1433,49 @@ impl Desktop {
             .iter()
             .map(|r| (r.turn_id, r.visible()))
             .collect::<std::collections::BTreeMap<_, _>>();
+        // A complete second pass often changes just casing or punctuation.
+        // Only revisit evidence that was actually used to build the board.
+        fn references(value: &Value, ids: &mut std::collections::BTreeSet<u64>) {
+            match value {
+                Value::Array(items) => {
+                    for item in items {
+                        references(item, ids);
+                    }
+                }
+                Value::Object(fields) => {
+                    if let Some(id) = fields.get("turn_id").and_then(Value::as_u64) {
+                        ids.insert(id);
+                    }
+                    for child in fields.values() {
+                        references(child, ids);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut cited = std::collections::BTreeSet::new();
+        let astra =
+            |r: &store::TranscriptTurn| r.correction.as_ref().is_some_and(|c| c.reason == "astra");
+        if rows.iter().any(astra) {
+            references(&json!(self.topics.topics), &mut cited);
+            references(&self.topics.memory["spoken_notes"], &mut cited);
+            cited.extend(self.topics.highlights.iter().map(|h| h.turn_id));
+        }
+        let words = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
         self.session.repair_rechecks = rows
             .iter()
             .filter(|r| {
                 r.automatically_repaired()
-                    && before
-                        .get(&r.turn_id)
-                        .is_some_and(|old| *old != r.visible())
+                    && before.get(&r.turn_id).is_some_and(|old| {
+                        *old != r.visible()
+                            && (!astra(r)
+                                || cited.contains(&r.turn_id) && words(old) != words(r.visible()))
+                    })
             })
             .map(|r| r.turn_id)
             .collect();
