@@ -114,13 +114,7 @@ impl Server {
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
             .map_err(|_| deadline())??;
-        let secs = 90 + wav.len() as u64 / 48000;
-        timeout(
-            Duration::from_secs(secs),
-            self.rpc.turn(thread, wav, prompt, schema, bill),
-        )
-        .await
-        .map_err(|_| deadline())?
+        self.rpc.turn(thread, wav, prompt, schema, bill).await
     }
 }
 
@@ -232,17 +226,40 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         schema: Value,
         bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
     ) -> Result<String> {
+        let limit = Duration::from_secs(90 + wav.len() as u64 / 48000);
         let mut url = String::from("data:audio/wav;base64,");
         STANDARD.encode_string(wav, &mut url);
         let mut params = json!({"threadId":thread,"effort":"medium","input":[{"type":"text","text":prompt},{"type":"audio"}],"outputSchema":schema});
         params["input"][1]["url"] = Value::String(url);
+        self.run(&thread, params, limit, bill).await
+    }
+
+    async fn run(
+        &mut self,
+        thread: &str,
+        params: Value,
+        limit: Duration,
+        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+    ) -> Result<String> {
+        // Usage notifications are cumulative. Preserve the most recent report
+        // even when a disconnect or timeout prevents transcript replacement.
+        let mut usage = Value::Null;
+        let answer = timeout(limit, self.receive(thread, params, &mut usage))
+            .await
+            .unwrap_or_else(|_| Err(deadline()));
+        if answer.is_ok() || !usage.is_null() {
+            bill(charge(&usage))?;
+        }
+        answer
+    }
+
+    async fn receive(&mut self, thread: &str, params: Value, usage: &mut Value) -> Result<String> {
         let started = self.call("turn/start", params).await?;
         let id = started["turn"]["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(unavailable)?;
         let mut answer = None;
-        let mut usage = Value::Null;
         loop {
             let event = self.next().await?;
             let p = &event["params"];
@@ -266,8 +283,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                 {
                     return Err(unavailable());
                 }
-                Some("thread/tokenUsage/updated") if p["turnId"] == id => {
-                    usage = p["tokenUsage"]["total"].clone()
+                Some("thread/tokenUsage/updated")
+                    if p["turnId"] == id && p["tokenUsage"]["total"].is_object() =>
+                {
+                    *usage = p["tokenUsage"]["total"].clone()
                 }
                 Some("item/completed")
                     if p["turnId"] == id
@@ -280,7 +299,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     if p["turn"]["status"] != "completed" {
                         return Err(unavailable());
                     }
-                    bill(charge(&usage))?;
                     return answer.ok_or_else(unavailable);
                 }
                 _ => {}
@@ -376,6 +394,35 @@ mod tests {
             messages[4]["params"]["input"][1],
             json!({"type":"audio","url":"data:audio/wav;base64,UklGRg=="})
         );
+    }
+
+    #[tokio::test]
+    async fn astra_codex_preserves_only_latest_usage_on_failure_or_timeout() {
+        for fail in [false, true] {
+            let (mut input, reader) = tokio::io::duplex(2048);
+            input.write_all(&stream(&[
+                json!({"id":1,"result":{"turn":{"id":"t"}}}),
+                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"t","tokenUsage":{"total":{"inputTokens":30,"outputTokens":0}}}}),
+                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"t","tokenUsage":{"total":{"inputTokens":100,"outputTokens":7}}}})
+            ])).await.unwrap();
+            if fail {
+                input.write_all(&stream(&[json!({"method":"turn/completed","params":{"threadId":"a","turn":{"id":"t","status":"failed"}}})])).await.unwrap();
+            }
+            let mut bills = vec![];
+            let mut rpc = Rpc::new(reader, Vec::new());
+            let r = rpc
+                .run("a", json!({}), Duration::from_millis(100), &mut |c| {
+                    bills.push(c);
+                    Ok(())
+                })
+                .await;
+            assert_eq!(
+                r.unwrap_err(),
+                if fail { unavailable() } else { deadline() }
+            );
+            assert_eq!(bills.len(), 1);
+            assert_eq!((bills[0].input, bills[0].output), (100, 7));
+        }
     }
 
     #[tokio::test]
