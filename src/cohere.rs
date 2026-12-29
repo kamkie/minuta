@@ -101,10 +101,13 @@ impl Reading {
             }
             let gap = start - *end;
             let word = word.trim();
+            // A short title before a name and a period followed by a
+            // number are weak sentence boundaries in continuous speech.
             let abbreviation = word.ends_with('.')
                 && gap < 250
                 && (word.chars().count() <= 3
-                    || pair[1].0.trim_start().starts_with(char::is_lowercase));
+                    || (word.starts_with(char::is_uppercase) && word.chars().count() <= 5)
+                    || !pair[1].0.trim_start().starts_with(char::is_uppercase));
             if !abbreviation && stops(word) {
                 best = Some((i, *end, start));
                 break;
@@ -496,14 +499,16 @@ mod tests {
         r.words[2].1 = 3260;
         assert!(r.sentence_cut().is_none());
 
-        r.text = "Spotkanie o godz. dziesiątej".into();
-        r.words = vec![
-            ("Spotkanie".into(), 0, 3200),
-            ("o".into(), 3200, 3650),
-            ("godz.".into(), 3650, 5450),
-            ("dziesiątej".into(), 5500, 8000),
-        ];
-        assert!(r.sentence_cut().is_none());
+        for (prefix, tail, cut) in [
+            ("godz.", "dziesiątej", false),
+            ("godz.", "10", false),
+            ("Prof.", "Nowak", false),
+            ("gotowe.", "Teraz", true),
+        ] {
+            r.text = format!("{prefix} {tail}");
+            r.words = vec![(prefix.into(), 0, 5450), (tail.into(), 5500, 8000)];
+            assert_eq!(r.sentence_cut().is_some(), cut, "{}", r.text);
+        }
     }
 
     #[test]
