@@ -850,7 +850,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
         let last_computer=c.spans.iter().filter_map(|(&(_,src),&(end,_))|(src==1).then_some(end)).max();
         let speakers=ready && use_speakers && last_computer.is_some();
-        let live_track=speakers && last_computer.is_some_and(|end|c.voices.complete_through(end));
+        let live_track=speakers && last_computer.is_some_and(|end|voices::reusable(&c, end));
         Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"live_track":live_track,"ms":meeting.duration,"astra_failed":rolling_error.is_some()}))
     }
     .await;

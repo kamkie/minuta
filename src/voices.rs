@@ -50,6 +50,10 @@ pub struct Timeline {
     previous: Option<Rescore>,
 }
 
+pub(crate) fn reusable(c: &crate::live::Captions, end: u64) -> bool {
+    c.voices.complete_through(end) && !turns::needs_split(c)
+}
+
 impl Timeline {
     pub(crate) fn complete_through(&self, end: u64) -> bool {
         self.separate
@@ -779,6 +783,8 @@ mod tests {
         {
             let c = feed.lock().unwrap();
             assert!(c.current_voice(2500).unwrap().ends_with(" 5 (?)"));
+            assert!(c.voices.complete_through(2000));
+            assert!(!reusable(&c, 2000));
             assert_eq!(c.voices.revision, 1);
             assert!(
                 c.mixed_voices()
