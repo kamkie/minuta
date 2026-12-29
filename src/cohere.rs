@@ -67,6 +67,8 @@ struct Reading {
     ended: bool,
     #[serde(default)]
     words: Vec<(String, u64, u64)>,
+    #[serde(default)]
+    continuations: Vec<usize>,
 }
 
 impl Reading {
@@ -101,14 +103,7 @@ impl Reading {
             }
             let gap = start - *end;
             let word = word.trim();
-            // A short title before a name and a period followed by a
-            // number are weak sentence boundaries in continuous speech.
-            let abbreviation = word.ends_with('.')
-                && gap < 250
-                && (word.chars().count() <= 3
-                    || (word.starts_with(char::is_uppercase) && word.chars().count() <= 5)
-                    || !pair[1].0.trim_start().starts_with(char::is_uppercase));
-            if !abbreviation && stops(word) {
+            if stops(word) && !self.continuations.contains(&i) {
                 best = Some((i, *end, start));
                 break;
             }
@@ -460,6 +455,7 @@ mod tests {
     fn timed_boundary_keeps_the_next_sentence_in_the_preview() {
         let mut r = Reading {
             text: "trzyma się twardo. Szybko".into(),
+            continuations: vec![],
             ended: true,
             words: vec![
                 ("trzyma".into(), 0, 3200),
@@ -485,6 +481,7 @@ mod tests {
     fn timed_boundary_uses_a_pause_instead_of_a_short_abbreviation() {
         let mut r = Reading {
             text: "Next we asked Dr. Lee".into(),
+            continuations: vec![3],
             ended: true,
             words: vec![
                 ("Next".into(), 0, 1450),
@@ -499,15 +496,19 @@ mod tests {
         r.words[2].1 = 3260;
         assert!(r.sentence_cut().is_none());
 
-        for (prefix, tail, cut) in [
-            ("godz.", "dziesiątej", false),
-            ("godz.", "10", false),
-            ("Prof.", "Nowak", false),
-            ("gotowe.", "Teraz", true),
+        // These are simulated Smart Turn responses, indexed by word.
+        for (prefix, tail, continues) in [
+            ("godz.", "dziesiątej", true),
+            ("godz.", "10", true),
+            ("Prof.", "Nowak", true),
+            ("prof.", "Nowak", true),
+            ("Tak.", "Teraz", false),
+            ("gotowe.", "10", false),
         ] {
             r.text = format!("{prefix} {tail}");
             r.words = vec![(prefix.into(), 0, 5450), (tail.into(), 5500, 8000)];
-            assert_eq!(r.sentence_cut().is_some(), cut, "{}", r.text);
+            r.continuations = if continues { vec![0] } else { vec![] };
+            assert_eq!(r.sentence_cut().is_none(), continues, "{}", r.text);
         }
     }
 
