@@ -40,13 +40,16 @@ For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_K
 
 ### Astra transcription after Stop
 
-Select a profile with an OpenAI API key under **Models and account**, then enable **Transcribe with Astra after Stop**. The switch is off by default and saved separately for each profile. Keep the live transcriber you prefer. This option also works with Whisper, Gemini or meeting analysis turned off. It uses paid OpenAI API access, including when you use a ChatGPT plan for notes.
+Under **Models and account**, choose **Astra transcription after Stop** for the selected profile. The default is **Off**. Your live transcriber stays the same, including Whisper or Gemini. You can use Astra with meeting analysis turned off.
 
-After Stop, Minuta sends recorded speech from the latest segment to GPT-6.3 Astra. It uploads microphone and computer audio separately as binary WAV files in batches of up to 10 minutes or 128 turns. Later computer audio batches can start with up to eight short voice samples from that segment to help match speakers. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded. Minuta requests deletion after every response and sets an hour-long expiry on each upload.
+- **ChatGPT · Codex** uses the ChatGPT account signed in to Codex on this PC. This can differ from the account you use in Minuta for notes. Run `codex login status` to check the login method. You need a version of Codex with App Server audio support and access to GPT-6.3 Astra. Minuta starts Codex after Stop, sends audio directly to a temporary thread for each batch, and closes the process when the pass ends. Usage counts toward your Codex plan. The **Audio** estimate includes its value at API rates, separately from API charges.
+- **OpenAI API key** uses this profile’s paid API key. Existing profiles with Astra enabled keep this setting. This option uploads binary WAV files with a one-hour expiry and requests deletion after every response.
+
+Both options send recorded speech from the latest segment to OpenAI. Minuta processes microphone and computer audio separately in batches of up to 10 minutes or 128 turns. Later computer audio batches can start with up to eight short voice samples from that segment to help match speakers. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded.
 
 The new wording and speaker changes appear before the final note. The microphone stays **Me**. Confirmed names take priority. Minuta keeps the live timing and original recognition for comparison. Brief or overlapping voices and matches across separate uploads can be uncertain. Use **Undo** in transcript review to restore the previous version.
 
-A successful pass replaces the usual post-Stop audio repair and local speaker pass. If a later batch fails, Minuta displays a warning, keeps completed results and uses your standard settings for the remainder. Earlier live checks and any completed requests still count toward **Audio**. The cost details show how much of transcription came from Astra.
+A successful pass replaces the usual post-Stop audio repair and local speaker pass. If Codex is unavailable, signed out, times out or fails during a batch, Minuta displays a warning and keeps completed results. It continues with your usual settings for the remaining turns, including paid audio repairs if enabled. Minuta never switches from Codex to paid Astra automatically. Earlier live checks and any completed requests still count toward **Audio**.
 
 ### Local transcription
 

@@ -1,0 +1,372 @@
+//! One hidden Codex App Server per Stop. Each audio window gets its own
+//! ephemeral thread, with native audio input and no workspace or tools.
+use super::astra_api::MODEL;
+use crate::{i18n::tr, pricing, store::Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+
+fn unavailable() -> String {
+    tr(
+        "Codex did not complete Astra transcription. Check Codex and its ChatGPT login.",
+        "Codex nie ukończył transkrypcji Astrą. Sprawdź Codex i logowanie do ChatGPT.",
+    )
+    .into()
+}
+fn sign_in() -> String {
+    tr(
+        "Sign in to ChatGPT in Codex.",
+        "Zaloguj się do ChatGPT w programie Codex.",
+    )
+    .into()
+}
+fn deadline() -> String {
+    tr(
+        "Codex timed out.",
+        "Przekroczono czas oczekiwania na Codex.",
+    )
+    .into()
+}
+
+// Launch the native executable directly, including npm's bundled Windows
+// runtime. This avoids shell wrappers and leaves a single child to stop.
+fn executable() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+        for name in [
+            "codex.exe",
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        ] {
+            let file = dir.join(name);
+            if file.is_file() {
+                return Ok(file);
+            }
+        }
+    }
+    Err(tr(
+        "Codex is not installed or is missing from PATH.",
+        "Nie znaleziono Codex w zmiennej PATH.",
+    )
+    .into())
+}
+
+pub(super) struct Server {
+    rpc: Rpc<ChildStdout, ChildStdin>,
+    process: Child,
+    _cwd: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Windows holds a handle to the working directory until the child
+        // exits. Terminate before dropping TempDir, even on startup failure.
+        let _ = self.process.start_kill();
+        let until = std::time::Instant::now() + Duration::from_millis(250);
+        while matches!(self.process.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Server {
+    pub async fn start() -> Result<Self> {
+        let cwd = tempfile::tempdir().map_err(|_| unavailable())?;
+        let mut cmd = Command::new(executable()?);
+        cmd.args(["app-server", "--stdio", "--forced-login-method", "chatgpt"])
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
+            .current_dir(cwd.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd.spawn().map_err(|_| unavailable())?;
+        let rpc = Rpc::new(
+            child.stdout.take().ok_or_else(unavailable)?,
+            child.stdin.take().ok_or_else(unavailable)?,
+        );
+        let mut server = Self {
+            rpc,
+            process: child,
+            _cwd: cwd,
+        };
+        timeout(Duration::from_secs(15), server.rpc.initialize())
+            .await
+            .map_err(|_| deadline())??;
+        Ok(server)
+    }
+
+    pub async fn transcribe(
+        &mut self,
+        wav: Vec<u8>,
+        prompt: String,
+        schema: Value,
+        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+    ) -> Result<String> {
+        let thread = timeout(Duration::from_secs(20), self.rpc.thread())
+            .await
+            .map_err(|_| deadline())??;
+        let secs = 90 + wav.len() as u64 / 48000;
+        timeout(
+            Duration::from_secs(secs),
+            self.rpc.turn(thread, wav, prompt, schema, bill),
+        )
+        .await
+        .map_err(|_| deadline())?
+    }
+}
+
+struct Rpc<R, W> {
+    reader: BufReader<R>,
+    writer: W,
+    id: u64,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
+    fn new(reader: R, writer: W) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            id: 0,
+        }
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let mut line = serde_json::to_vec(&message).map_err(|_| unavailable())?;
+        drop(message);
+        line.push(b'\n');
+        self.writer
+            .write_all(&line)
+            .await
+            .map_err(|_| unavailable())?;
+        self.writer.flush().await.map_err(|_| unavailable())
+    }
+
+    async fn next(&mut self) -> Result<Value> {
+        // App Server can echo inline WAV input in a userMessage event.
+        let mut line = Vec::new();
+        (&mut self.reader)
+            .take(64 * 1024 * 1024)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| unavailable())?;
+        if line.last() != Some(&b'\n') {
+            return Err(unavailable());
+        }
+        let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
+        if msg.get("error").is_some()
+            || (msg.get("id").is_some() && msg.get("method").is_some())
+            || matches!(msg["method"].as_str(), Some("error" | "model/rerouted"))
+        {
+            return Err(unavailable());
+        }
+        Ok(msg)
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        let mut msg = json!({"id":self.id,"method":method});
+        msg["params"] = params;
+        self.send(msg).await?;
+        loop {
+            let mut msg = self.next().await?;
+            if msg["id"] == self.id {
+                return msg
+                    .get_mut("result")
+                    .map(Value::take)
+                    .ok_or_else(unavailable);
+            }
+        }
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        self.call("initialize",json!({"clientInfo":{"name":"minuta","title":"Minuta","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
+        self.send(json!({"method":"initialized","params":{}})).await
+    }
+
+    async fn thread(&mut self) -> Result<String> {
+        let auth = self
+            .call("account/read", json!({"refreshToken":false}))
+            .await?;
+        if auth["account"]["type"] != "chatgpt" {
+            return Err(sign_in());
+        }
+        let started=self.call("thread/start",json!({
+            "model":MODEL, "modelProvider":"openai", "allowProviderModelFallback":false,
+            "ephemeral":true,"isolatedDynamicTools":true,"environments":[],
+            "selectedCapabilityRoots":[],"dynamicTools":[],
+            "baseInstructions":"You transcribe recorded speech.",
+            "developerInstructions":"Return the timestamped transcript in the requested JSON schema."
+        })).await?;
+        if started["model"] != MODEL
+            || started["modelProvider"] != "openai"
+            || started["thread"]["ephemeral"] != true
+        {
+            return Err(unavailable());
+        }
+        started["thread"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(unavailable)
+    }
+
+    async fn turn(
+        &mut self,
+        thread: String,
+        wav: Vec<u8>,
+        prompt: String,
+        schema: Value,
+        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+    ) -> Result<String> {
+        let mut url = String::from("data:audio/wav;base64,");
+        STANDARD.encode_string(wav, &mut url);
+        let mut params = json!({"threadId":thread,"effort":"medium","input":[{"type":"text","text":prompt},{"type":"audio"}],"outputSchema":schema});
+        params["input"][1]["url"] = Value::String(url);
+        let started = self.call("turn/start", params).await?;
+        let id = started["turn"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(unavailable)?;
+        let mut answer = None;
+        let mut usage = Value::Null;
+        loop {
+            let event = self.next().await?;
+            let p = &event["params"];
+            if p["threadId"] != thread {
+                continue;
+            }
+            match event["method"].as_str() {
+                Some("thread/tokenUsage/updated") if p["turnId"] == id => {
+                    usage = p["tokenUsage"]["total"].clone()
+                }
+                Some("item/completed")
+                    if p["turnId"] == id
+                        && p["item"]["type"] == "agentMessage"
+                        && p["item"]["phase"] != "commentary" =>
+                {
+                    answer = p["item"]["text"].as_str().map(str::to_owned);
+                }
+                Some("turn/completed") if p["turn"]["id"] == id => {
+                    if p["turn"]["status"] != "completed" {
+                        return Err(unavailable());
+                    }
+                    bill(charge(&usage))?;
+                    return answer.ok_or_else(unavailable);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn charge(usage: &Value) -> pricing::Charge {
+    pricing::price(
+        MODEL,
+        &json!({"usage":{
+            "input_tokens":usage["inputTokens"],"output_tokens":usage["outputTokens"],
+            "input_tokens_details":{"cached_tokens":usage["cachedInputTokens"],"cache_write_tokens":usage["cacheWriteInputTokens"]},
+            "output_tokens_details":{"reasoning_tokens":usage["reasoningOutputTokens"]}
+        }}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stream(events: &[Value]) -> Vec<u8> {
+        events
+            .iter()
+            .flat_map(|x| format!("{x}\n").into_bytes())
+            .collect()
+    }
+    #[tokio::test]
+    async fn astra_codex_verifies_account_and_model_before_sending_audio() {
+        for account in [Value::Null, json!({"type":"apiKey"})] {
+            let input = stream(&[json!({"id":1,"result":{"account":account}})]);
+            let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+            assert_eq!(rpc.thread().await.unwrap_err(), sign_in());
+            assert_eq!(rpc.id, 1);
+        }
+        let input = stream(&[
+            json!({"id":1,"result":{"account":{"type":"chatgpt"}}}),
+            json!({"id":2,"result":{"thread":{"id":"a","ephemeral":true},"model":"other","modelProvider":"openai"}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        assert_eq!(rpc.thread().await.unwrap_err(), unavailable());
+        assert_eq!(rpc.id, 2);
+    }
+    #[tokio::test]
+    async fn astra_codex_uses_isolated_native_audio_and_final_answer_only() {
+        let input = stream(&[
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
+            json!({"id":3,"result":{"thread":{"id":"a","ephemeral":true},"model":MODEL,"modelProvider":"openai"}}),
+            json!({"id":4,"result":{"turn":{"id":"t"}}}),
+            json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"transcript"}}}),
+            json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","phase":"commentary","text":"comment"}}}),
+            json!({"method":"item/completed","params":{"threadId":"b","turnId":"t","item":{"type":"agentMessage","text":"other"}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"t","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":30,"outputTokens":20,"reasoningOutputTokens":5}}}}),
+            json!({"method":"turn/completed","params":{"threadId":"a","turn":{"id":"t","status":"completed"}}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        rpc.initialize().await.unwrap();
+        let thread = rpc.thread().await.unwrap();
+        let mut bills = vec![];
+        let (prompt, schema) = super::super::astra_api::instructions(&[[1, 0, 500]], &[], &[]);
+        let answer = rpc
+            .turn(thread, b"RIFF".to_vec(), prompt, schema.clone(), &mut |c| {
+                bills.push(c);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, "transcript");
+        assert_eq!(bills.len(), 1);
+        let c = &bills[0];
+        assert_eq!((c.input, c.cached, c.output, c.reasoning), (100, 30, 20, 5));
+        assert!(c.usd.is_some());
+        let messages: Vec<Value> = serde_json::Deserializer::from_slice(&rpc.writer)
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(messages[3]["params"]["isolatedDynamicTools"], true);
+        assert_eq!(messages[3]["params"]["ephemeral"], true);
+        assert_eq!(messages[4]["params"]["outputSchema"], schema);
+        assert_eq!(
+            messages[4]["params"]["input"][1],
+            json!({"type":"audio","url":"data:audio/wav;base64,UklGRg=="})
+        );
+    }
+
+    #[tokio::test]
+    async fn astra_codex_drops_interrupted_failed_or_malformed_runs() {
+        for end in [
+            "",
+            "{bad JSON}\n",
+            "{\"method\":\"error\",\"params\":{\"error\":{\"message\":\"private audio\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"a\",\"turn\":{\"id\":\"t\",\"status\":\"failed\"}}}\n",
+        ] {
+            let mut input = stream(&[
+                json!({"id":1,"result":{"turn":{"id":"t"}}}),
+                json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","text":"partial"}}}),
+            ]);
+            input.extend_from_slice(end.as_bytes());
+            let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+            let result = rpc
+                .turn("a".into(), vec![], String::new(), Value::Null, &mut |_| {
+                    panic!("unexpected bill")
+                })
+                .await;
+            assert_eq!(result.unwrap_err(), unavailable());
+        }
+    }
+}

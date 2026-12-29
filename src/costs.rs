@@ -21,6 +21,8 @@ pub struct Report {
     pub audio_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub astra: Option<Task>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astra_plan: Option<Task>,
     #[serde(default)]
     pub repair_ms: u64,
     #[serde(default)]
@@ -108,6 +110,31 @@ pub(crate) struct PlanEstimate {
 }
 
 impl Task {
+    fn add(&mut self, charge: &Charge, plan: bool) {
+        // Snapshot legacy plan-only usage before a paid request can mix in.
+        if self.plan_equivalent.is_none() && self.plan_calls > 0 {
+            self.plan_equivalent = Some(self.estimate());
+        }
+        self.calls += 1;
+        self.input += charge.input;
+        self.cached += charge.cached;
+        self.output += charge.output;
+        self.reasoning += charge.reasoning;
+        if plan {
+            self.plan_calls += 1;
+            let estimate = self.plan_equivalent.get_or_insert_default();
+            if let Some(price) = charge.usd {
+                estimate.usd += price;
+            } else {
+                estimate.missing += 1;
+            }
+        } else if let Some(price) = charge.usd {
+            self.usd += price;
+        } else {
+            self.missing += 1;
+        }
+    }
+
     fn estimate(&self) -> PlanEstimate {
         if let Some(saved) = self.plan_equivalent {
             return saved;
@@ -316,22 +343,24 @@ impl Report {
         self.add_audio_charge(price);
     }
 
-    pub fn astra(&mut self, charge: Charge) {
-        let task = self.astra.get_or_insert_with(|| Task {
+    pub fn astra(&mut self, charge: Charge, plan: bool) {
+        let slot = if plan {
+            &mut self.astra_plan
+        } else {
+            &mut self.astra
+        };
+        let task = slot.get_or_insert_with(|| Task {
             mode: "transcription".into(),
             model: "gpt-6.3-astra".into(),
             ..Default::default()
         });
-        task.calls += 1;
-        task.input += charge.input;
-        task.output += charge.output;
-        task.cached += charge.cached;
-        task.reasoning += charge.reasoning;
+        task.add(&charge, plan);
+        if plan {
+            return;
+        }
         if let Some(price) = charge.usd {
-            task.usd += price;
             self.add_audio_charge(price);
         } else {
-            task.missing += 1;
             self.missing += 1;
             self.partial_audio = true;
         }
@@ -368,29 +397,13 @@ impl Report {
                 });
                 self.tasks.len() - 1
             });
-        let task = &mut self.tasks[index];
-        // Snapshot legacy plan-only usage before a paid request can mix in.
-        if task.plan_equivalent.is_none() && task.plan_calls > 0 {
-            task.plan_equivalent = Some(task.estimate());
-        }
-        task.calls += 1;
-        task.input += charge.input;
-        task.cached += charge.cached;
-        task.output += charge.output;
-        task.reasoning += charge.reasoning;
+        self.tasks[index].add(&charge, plan);
         if plan {
-            task.plan_calls += 1;
-            let estimate = task.plan_equivalent.get_or_insert_default();
-            if let Some(price) = charge.usd {
-                estimate.usd += price;
-            } else {
-                estimate.missing += 1;
-            }
-        } else if let Some(price) = charge.usd {
-            task.usd += price;
+            return;
+        }
+        if let Some(price) = charge.usd {
             self.llm_usd += price;
         } else {
-            task.missing += 1;
             self.missing += 1;
         }
     }
@@ -527,8 +540,12 @@ impl Report {
             }),
         );
         let mut llm = String::new();
-        let mut plan = PlanEstimate::default();
-        let mut plan_calls = 0;
+        let mut plan = self
+            .astra_plan
+            .as_ref()
+            .map(Task::estimate)
+            .unwrap_or_default();
+        let mut plan_calls = self.astra_plan.as_ref().map_or(0, |t| t.plan_calls);
         for (name, group) in [
             (lang.text("Live LLM", "LLM na żywo"), costs.live),
             (lang.text("Final note", "Notatka końcowa"), costs.final_note),
@@ -590,7 +607,7 @@ impl Report {
         } else {
             audio
         };
-        let included = self.astra.as_ref().map_or_else(String::new, |task| {
+        let mut included = self.astra.as_ref().map_or_else(String::new, |task| {
             localized_format!(
                 lang,
                 "  - Includes Astra after Stop × {} — {:.6} USD\n",
@@ -599,6 +616,24 @@ impl Report {
                 task.usd
             )
         });
+        if let Some(task) = &self.astra_plan {
+            let estimate = task.estimate();
+            let value = if estimate.missing >= task.plan_calls {
+                lang.text("unpriced", "brak wyceny").to_string()
+            } else {
+                format!(
+                    "{}{:0.6} USD",
+                    if estimate.missing > 0 { "≥ " } else { "≈ " },
+                    estimate.usd
+                )
+            };
+            included.push_str(&localized_format!(
+                lang,
+                "  - Astra after Stop · Codex × {} — ChatGPT plan ({value} at API rates)\n",
+                "  - Astra po zatrzymaniu · Codex × {} — Plan ChatGPT ({value} wg stawek API)\n",
+                task.calls
+            ));
+        }
         let correction = if self.repair_ms == 0 {
             String::new()
         } else if !legacy {
@@ -654,11 +689,11 @@ mod tests {
             reasoning: 5,
             usd: Some(0.01),
         };
-        report.astra(charge.clone());
+        report.astra(charge.clone(), false);
         report.audio([0, 12000]);
         report.repair(1000);
         report.resume("whisper");
-        report.astra(charge);
+        report.astra(charge, false);
         report.audio([0, 5000]);
         assert_eq!(report.llm_usd, 0.);
         assert_eq!(report.astra.as_ref().unwrap().calls, 2);

@@ -235,8 +235,20 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
     if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
         rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
     }
-    let mut plan = crate::costs::PlanEstimate::default();
-    let mut plan_calls = 0;
+    let mut plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
+    let mut plan_calls = cost["astra_plan"]["plan_calls"]
+        .as_u64()
+        .unwrap_or_default();
+    if plan_calls > 0 {
+        rows.push((
+            "Astra · Codex",
+            super::billing::with_plan_price(
+                format!("{} × {plan_calls}", t("ChatGPT plan")),
+                plan,
+                plan_calls,
+            ),
+        ));
+    }
     for (name, group) in [
         (t("Live LLM"), &costs.live),
         (t("Final note"), &costs.final_note),

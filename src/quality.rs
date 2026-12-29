@@ -10,12 +10,19 @@ use std::{fs, path::Path};
 const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
 mod astra_api;
+mod astra_codex;
 pub mod context;
 mod verification;
 pub use verification::{Background, ProofUsage, review_reading};
 
 /// Exact, per-session snapshots of live recognition results to check at stop.
 pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AstraBackend {
+    Api,
+    Codex,
+}
 
 pub struct AudioCheck {
     pub raw: String,
@@ -1181,6 +1188,7 @@ pub enum Action {
     FinishSpeakers,
     #[serde(skip)]
     Astra {
+        backend: AstraBackend,
         settings: Settings,
         checks: AudioChecks,
         fallback_repair: bool,

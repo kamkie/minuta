@@ -5,7 +5,7 @@ use reqwest::{Client, multipart};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const MODEL: &str = "gpt-6.3-astra";
+pub(super) const MODEL: &str = "gpt-6.3-astra";
 const BASE: &str = "https://api.openai.com/v1";
 
 pub(super) struct Api {
@@ -14,7 +14,11 @@ pub(super) struct Api {
     base: String,
 }
 
-fn request(file: &str, windows: &[[u64; 3]], examples: &[[u64; 3]], languages: &[String]) -> Value {
+pub(super) fn instructions(
+    windows: &[[u64; 3]],
+    examples: &[[u64; 3]],
+    languages: &[String],
+) -> (String, Value) {
     let task = "Produce a complete verbatim transcript in the languages actually spoken, including short replies, interruptions and code-switching. Listen across pauses to resolve words, names and sentence boundaries. Each input interval is [id, start_ms, end_ms] on this clip. Return one entry per interval in order with the matching id. Assign each spoken word once, to the interval in which it starts. Return empty parts for silence. Within an interval start a new part whenever the voice changes, including overlapping voices. Give each distinct voice one consistent positive integer speaker number throughout the clip, or 0 for an uncertain voice. Set offset_ms to the elapsed milliseconds from the start of that interval, starting the first part at 0. Put just the spoken words, with conventional punctuation, in text.";
     let part = json!({"type":"object","additionalProperties":false,
         "properties":{"speaker":{"type":"integer"},"offset_ms":{"type":"integer"},"text":{"type":"string"}},
@@ -29,12 +33,20 @@ fn request(file: &str, windows: &[[u64; 3]], examples: &[[u64; 3]], languages: &
             "The prefix contains reference voices [speaker number, start_ms, end_ms]. Use these numbers for matching voices, 0 if uncertain. Transcribe the numbered intervals following the examples."
         );
     }
+    (
+        format!("{task}\n{context}"),
+        json!({"type":"object","additionalProperties":false,
+        "properties":{"turns":{"type":"array","items":turn}},"required":["turns"]}),
+    )
+}
+
+fn request(file: &str, windows: &[[u64; 3]], examples: &[[u64; 3]], languages: &[String]) -> Value {
+    let (prompt, schema) = instructions(windows, examples, languages);
     json!({"model":MODEL,"store":false,"reasoning":{"effort":"medium"},"max_output_tokens":32000,
         "input":[{"role":"user","content":[{"type":"input_audio","file_id":file},
-            {"type":"input_text","text":format!("{task}\n{context}")}]}],
+            {"type":"input_text","text":prompt}]}],
         "text":{"format":{"type":"json_schema","name":"transcription","strict":true,
-            "schema":{"type":"object","additionalProperties":false,
-                "properties":{"turns":{"type":"array","items":turn}},"required":["turns"]}}}})
+            "schema":schema}}})
 }
 
 fn failure(e: reqwest::Error) -> String {

@@ -94,7 +94,7 @@ pub(super) struct MeetingSession {
     pub quality_filter: String,
     pub gap: Option<usize>,
     pub pending_repair: bool,
-    pub pending_astra: bool,
+    pub pending_astra: Option<crate::quality::AstraBackend>,
     pub pending_speakers: bool,
     pub audio_checks: crate::quality::AudioChecks,
     pub verification: crate::quality::Background,

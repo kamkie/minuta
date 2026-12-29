@@ -124,7 +124,6 @@ impl Desktop {
     pub(super) fn toggle(&self, id: Flag, label: &str, on: bool, cx: &Context<Self>) -> Switch {
         let enabled = match id {
             Flag::Analysis | Flag::AutoRepair => self.idle(),
-            Flag::AstraAfterStop => self.idle() && (self.astra_selected() || self.astra_key()),
             Flag::Voices | Flag::VoiceCommands | Flag::Teams | Flag::Adaptive => !self.recording,
             Flag::EchoSuppression | Flag::MicBoost => self.busy.is_none(),
             _ => true,
