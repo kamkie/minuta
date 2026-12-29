@@ -105,6 +105,12 @@ pub struct Extra {
     #[serde(skip)]
     pub draft: Option<Draft>,
     #[serde(skip)]
+    pub listener: Option<crate::quality::Listener>,
+    #[serde(skip)]
+    pub note_style: String,
+    #[serde(skip)]
+    pub explicit_live_request: bool,
+    #[serde(skip)]
     pub live_digest: bool,
     #[serde(skip)]
     pub gemini_cache: Option<GeminiCache>,
@@ -257,6 +263,7 @@ fn memory_schema() -> Value {
     json!({"type":"object","properties":{
         "phase":{"enum":["discussion","tangent","return","waiting","listening"]},
         "hints":{"type":"array","items":{"type":"object","properties":{
+            "operation":{"enum":["merge_topics"]},"targets":{"type":"array","items":text},
             "kind":cue,"requested":{"type":"boolean"},"request_turn_id":id,
             "text":text,"experiment":{"type":"string"},"intent":text,"subject":text,"topic":text,"why":text,"ttl_s":{"type":"integer"},"development":{"type":"string"},"update":{"type":"integer","minimum":0},"qa":{"type":"integer","minimum":0}
         },"required":["kind","text","intent"]}},
@@ -356,7 +363,7 @@ Use check=audio for suspect insertions and omissions. Check whether a first-pers
                 "Classify this one muted microphone turn in any language. Use topic operations for clear commands to Minuta. Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty."
             };
             format!(
-                "{input_kind} Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. For other actions return an empty topic_ids list. Use empty text for topic operations except when the user gives a NEW title for the merged topic. In that case put the exact new title in text and use the first named existing topic as destination followed by the other IDs."
+                "{input_kind} Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. For other actions return an empty topic_ids list. For merge_topics put the requested new title in text, or compose one concise combined title covering the named topics in their language. Use the first named existing topic as destination when the requested title is new. Use empty text for other topic operations."
             )
         }
         "memory" => {
@@ -432,6 +439,7 @@ Copy the existing id into topic or the new title into subject. A covered topic c
 Example {"hints":[{"kind":"revisit","topic":"item-1","intent":"release-approver","text":"Can we confirm who signs off?","why":"Release is next and approval is still open","ttl_s":45}]}.
 
 Topics and evidence
+For a hint recommending a topic merge set operation to merge_topics and targets to the exact IDs of all topics in the suggested merge. The UI completes matching hints when the operation succeeds. Use hint_history for the actual status and originating question of recent hints. Explain that expired suggestions left the screen on a timer when asked about them.
 When later evidence shows an early substep belongs inside a broader existing topic, propose merge_topics with from and to set to exact IDs. A shared source turn can indicate overlap. Keep distinct outcomes separate. The UI displays the pair for review. A user reading a title back is discussing that label. A correction supersedes the earlier misunderstanding. For guidance.corrected_turn, compare original_asr with the corrected wording of that turn. Use affected_topics to revise the claims that depend on the old reading, preserving newer conclusions. If an affected topic was a misreading of a subject already covered elsewhere, propose merge_topics from the misread topic to its correct counterpart.
 Capture the local participant's substantive findings immediately, including early observations, experiments and their results, even without a goal, question or explicit request. Track each channel independently. For every new remote turn, capture substantive developments even during overlap, local testing, media playback, presentations or a language switch. A sustained explanation on computer audio is a subject in its own right. Name it for the overall subject instead of its first substep. Keep important parameters in the summary as later steps arrive. Separate preparation and later reuse when they serve different needs. Preserve its method, constraints, quantities, trade-offs and results as they develop. Group steps into a concise, cumulative informational topic. Give a new outcome such as troubleshooting or later use its own card when useful. Reuse an existing entry_id via replaces_id to refine an observation. A local reference to this material brings that subject into focus. Distinguish the content of a presentation from feedback about the app. A label ending in (?) indicates speaker uncertainty, not content uncertainty.
 Match each development to the existing workflow and the specific item it changes. Return one entry per change in meaning. A repeat belongs in the evidence timeline. Example {"title":"Search","kind":"observation","summary":"Filters survive a reload.","text":"Filter persisted on reload","turn_id":123,"quote":"the filter stayed after reload"}. Cite a new completed turn (index >= first_new) by stable turn_id with an exact raw text substring. Group related observations by existing id or identical new title. Use id for updates. For an updated proposal, preference, correction or decision copy the earlier related entry's entry_id into replaces_id and write the new current state. Example: alternatives narrowed to a tentative preference revise one proposal. Use replaces with exact previous text for legacy entries. Skip duplicates of [My note]. kind: observation for facts, issue for a reported problem, proposal for a proposed change, decision only for confirmed agreement, action for requested work, question for open questions, deferred for postponed evaluation. Include owner/deadline only if stated. Never invent gaps.

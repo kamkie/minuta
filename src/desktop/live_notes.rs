@@ -471,6 +471,12 @@ impl Desktop {
             }
         }
         if ai && self.live_drafts(cx) {
+            if self.session.drafts.listener.is_some() {
+                body = body.child(self.small(tr(
+                    "Astra Live · audio, topics and hints",
+                    "Astra Live · audio, tematy i podpowiedzi",
+                )));
+            }
             if let Some(draft) = &self.session.drafts.ready {
                 body = body
                     .child(self.small(tr("Astra · working draft", "Astra · szkic roboczy")))

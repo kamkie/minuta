@@ -365,7 +365,10 @@ impl Phrase {
                 live::local_partial(feed, source, &self.previous, edge, end, 0);
                 return Ok(());
             }
-            if reading.text.is_empty() && !self.previous.is_empty() {
+            // Empty final recognition of an isolated mic burst often
+            // contradicts an optimistic preview of playback leakage.
+            let rejected_burst = source == 0 && self.voiced <= 3;
+            if reading.text.is_empty() && !self.previous.is_empty() && !rejected_burst {
                 live::recover_gemini_preview(feed, dir, source, start, end);
             } else {
                 live::local_final(feed, dir, source, start, end, &reading.text, reading.ended);

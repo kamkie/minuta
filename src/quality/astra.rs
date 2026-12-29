@@ -41,7 +41,7 @@ fn protect_review_audio(t: &mut Turn) {
     t.private_audio |= t.masked_speech() || t.layer.is_none();
 }
 
-fn eligible(t: &Turn) -> bool {
+pub(super) fn eligible(t: &Turn) -> bool {
     t.end > t.start
         && t.start >= t.offset
         && !live::muted_line(&t.line)

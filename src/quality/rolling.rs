@@ -206,7 +206,7 @@ fn defer(c: &mut Captions, chunk: &[Turn]) {
     }
 }
 
-fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
+pub(in crate::quality) fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
     let mut turns = Vec::new();
     let mut ends = [0; 2];
     for (&(start, source), &(end, voiced)) in &c.spans {

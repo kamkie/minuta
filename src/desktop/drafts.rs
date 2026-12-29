@@ -1,5 +1,5 @@
-//! On-device captions feed a separate rolling draft. The final request still
-//! owns the published note and uses the latest manual notes and selected Q&A.
+//! On-device notes. Four-minute drafts seed synthesis. Astra Live produces
+//! a publishable note with each board update.
 use super::*;
 use crate::{notes, quality::Archive};
 
@@ -9,6 +9,8 @@ const INTERVAL: u64 = 240_000;
 pub(super) struct Drafts {
     pub ready: Option<notes::Draft>,
     pub writing: bool,
+    pub listener: Option<crate::quality::Listener>,
+    pub title: Option<String>,
     next: u64,
     failures: u32,
     pub refining: bool,
@@ -59,7 +61,7 @@ impl Desktop {
             Some("after") => "after",
             Some("audio") => "audio",
             Some("live") => "live",
-            _ if self.uses_plan() => "live",
+            Some("session") => "session",
             _ => "after",
         }
     }
@@ -78,6 +80,7 @@ impl Desktop {
     pub(super) fn maybe_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let ms = self.ms();
         if self.session.stopping
+            || self.session.drafts.listener.is_some()
             || self.session.drafts.writing
             || ms < self.session.drafts.next
             || !self.live_drafts(cx)
