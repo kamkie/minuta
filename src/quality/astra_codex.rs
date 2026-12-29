@@ -755,6 +755,19 @@ mod tests {
             );
             assert_eq!(bills.len(), 1);
             assert_eq!((bills[0].input, bills[0].output), (100, 7));
+            input.write_all(&stream(&[
+                json!({"id":2,"result":{"turn":{"id":"next"}}}),
+                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"next","tokenUsage":{"total":{"inputTokens":145,"outputTokens":16}}}}),
+                json!({"method":"item/completed","params":{"threadId":"a","turnId":"next","item":{"type":"agentMessage","text":"ok"}}}),
+                json!({"method":"turn/completed","params":{"threadId":"a","turn":{"id":"next","status":"completed"}}})
+            ])).await.unwrap();
+            rpc.run("a", json!({}), Duration::from_secs(2), &mut |c| {
+                bills.push(c);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!((bills[1].input, bills[1].output), (45, 9));
         }
     }
 

@@ -276,6 +276,31 @@ impl Listener {
 mod tests {
     use super::*;
     #[test]
+    fn live_contract_links_existing_topics_and_admits_new_ones() {
+        let body = schema(&[json!({"id":"item-7"})]);
+        let changes = &body["properties"]["changes"]["items"]["properties"];
+        assert_eq!(changes["id"]["enum"], json!(["", "item-7"]));
+        for key in [
+            "question_turn_ids",
+            "intent",
+            "known",
+            "state",
+            "gaps",
+            "replaces_id",
+        ] {
+            assert!(changes[key].is_object());
+        }
+        assert!(matches!(
+            transport(Fault::Transient("offline".into())),
+            notes::Failure::Transient(_)
+        ));
+        assert!(matches!(
+            transport(Fault::Permanent("login".into())),
+            notes::Failure::Other(_)
+        ));
+    }
+
+    #[test]
     fn live_audio_keeps_short_final_packet_and_excludes_unselected_speech() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
