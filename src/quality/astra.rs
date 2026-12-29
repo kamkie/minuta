@@ -516,7 +516,6 @@ impl Archive {
             }
             if rolling {
                 for (&i, reading) in batch.iter().zip(readings) {
-                    heard |= !reading.parts.is_empty();
                     let t = &mut sheet.turns[i];
                     if t.layer.is_some() {
                         // Keep the original local split on ambiguous alignment.
@@ -535,7 +534,9 @@ impl Archive {
             }
             voices.remember(&sheet.turns, batch);
         }
-        if !heard {
+        // A rolling tail can consist entirely of gaps after all speech
+        // was checked live. Silence is a valid result for those intervals.
+        if !rolling && !heard {
             return Err(invalid());
         }
         progress(batches.len(), batches.len());

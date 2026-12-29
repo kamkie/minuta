@@ -1185,7 +1185,10 @@ async fn quality_check(
                 Err(reason) => {
                     astra_warning = Some(format!(
                         "{} {reason}",
-                        if archive.has_astra_results(){crate::i18n::tr(
+                        if backend == quality::AstraBackend::Rolling {crate::i18n::tr(
+                            "Astra could not finish checking the recording. Kept the transcript and any completed corrections.",
+                            "Astra nie ukończyła sprawdzania nagrania. Zachowano transkrypcję i wszystkie gotowe korekty."
+                        )}else if archive.has_astra_results(){crate::i18n::tr(
                             "Kept completed Astra results. Using standard processing for the rest.",
                             "Zachowano gotowe wyniki Astry. Pozostałe wypowiedzi przetwarzam standardowo."
                         )}else{crate::i18n::tr(
