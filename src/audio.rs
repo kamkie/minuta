@@ -843,9 +843,6 @@ impl PlaybackEcho {
         // A room reflection rarely matches sample-for-sample. Check a shorter
         // window too, with a tighter level guard on the current packet.
         let speech_power = frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
-        if mic_power <= 4. * speech_power && fraction > 0.45 && self.reflected_voice() {
-            return 0.;
-        }
         // Preserve a sustained quiet voice too. After its onset it will
         // already be included in the rolling low-frequency baseline.
         let bass_match =
@@ -869,7 +866,9 @@ impl PlaybackEcho {
         // A packet above twice the speech threshold would still trigger speech
         // at half amplitude. Preserve it in full on uncertain room matches.
         let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
-        if gain == 0. {
+        if gain == 0.
+            || (mic_power <= 4. * speech_power && fraction > 0.20 && self.reflected_voice())
+        {
             return 0.;
         }
         // A confirmed room match takes precedence over a weak bass
