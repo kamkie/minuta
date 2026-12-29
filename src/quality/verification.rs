@@ -321,7 +321,8 @@ impl Edit {
 }
 
 fn eligible(t: &Turn) -> bool {
-    !live::muted_line(&t.line)
+    !t.private_audio
+        && !live::muted_line(&t.line)
         && !t.text().is_empty()
         && !t.estimated
         && t.layer.as_ref().is_some_and(|r| {

@@ -199,6 +199,8 @@ pub struct Turn {
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filtered: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    private_audio: bool,
     #[serde(default)]
     layer: Option<store::TranscriptTurn>,
     manual: bool,
@@ -319,6 +321,7 @@ impl Turn {
             && adjacent.speaker() == self.speaker()
             && !self.estimated
             && !adjacent.estimated
+            && !adjacent.private_audio
             && !live::muted_line(&adjacent.line)
             && adjacent
                 .layer
@@ -371,6 +374,7 @@ impl Turn {
             || next.end.saturating_sub(self.start) > 30_000
             || [self, next].iter().any(|t| {
                 t.estimated
+                    || t.private_audio
                     || t.start >= t.end
                     || live::muted_line(&t.line)
                     || t.layer.as_ref().is_none_or(|r| {
@@ -1028,6 +1032,19 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     if settings.model.starts_with("gpt-") {
         add_gaps(dir, file, c, &mut archive.sheet)?;
     }
+    for turn in archive
+        .sheet
+        .turns
+        .iter_mut()
+        .filter(|t| t.file == file && t.source == 0)
+    {
+        let start = turn.start.saturating_sub(c.offset_ms);
+        let lead = if turn.estimated { 2000 } else { 0 };
+        turn.private_audio = c.mute.intersects(
+            start.saturating_sub(lead),
+            turn.end.saturating_sub(c.offset_ms),
+        );
+    }
     if archive.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
         return Err(crate::i18n::tr(
             "Could not align recording timestamps.",
@@ -1344,13 +1361,15 @@ impl Archive {
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                t.layer.as_ref().is_none_or(|r| {
-                    r.manual_edit.is_none()
-                        && (!latest
-                            || r.correction
-                                .as_ref()
-                                .is_none_or(|c| c.source != "reinterpret"))
-                }) && (!latest || t.file == self.latest)
+                !t.private_audio
+                    && t.layer.as_ref().is_none_or(|r| {
+                        r.manual_edit.is_none()
+                            && (!latest
+                                || r.correction
+                                    .as_ref()
+                                    .is_none_or(|c| c.source != "reinterpret"))
+                    })
+                    && (!latest || t.file == self.latest)
                     && id.map_or_else(
                         || {
                             t.issue(&self.languages).is_some()

@@ -36,6 +36,7 @@ fn eligible(t: &Turn) -> bool {
     t.end > t.start
         && t.start >= t.offset
         && !live::muted_line(&t.line)
+        && !t.private_audio
         && t.filtered.is_none()
         && !t.named_split()
         && t.layer.as_ref().is_none_or(|r| {
@@ -343,16 +344,23 @@ mod tests {
     #[test]
     fn astra_windows_exclude_protected_intervals_and_split_long_recordings() {
         let mut rows: Vec<_> = (0..8).map(|i| turn(i * 1000, "text")).collect();
-        rows[0].file = "audio-1.flac".into();
         rows[1].line = rows[1].format_line(live::MUTED, "text");
         rows[2].line = rows[2].format_line(live::COMMAND, "text");
         rows[3].layer.as_mut().unwrap().manual_edit = Some("text".into());
         rows[4].filtered = Some("text".into());
         rows[5].source = 0;
+        rows[0].file = "audio.flac".into();
+        rows[0].line.clear();
+        rows[0].source = 0;
+        rows[0].private_audio = true;
+        rows[0].layer = None;
+        let mut previous = turn(0, "older segment");
+        previous.file = "audio-1.flac".into();
+        rows.push(previous);
         rows.push(turn(WINDOW + 6000, "later"));
         assert_eq!(
             windows(&rows, "audio.flac").unwrap(),
-            [vec![5], vec![6, 7], vec![8]]
+            [vec![5], vec![6, 7], vec![9]]
         );
         rows[7].start -= 1;
         assert!(windows(&rows, "audio.flac").is_err());

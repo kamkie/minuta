@@ -91,6 +91,12 @@ impl MuteHistory {
             .partition_point(|&(a, _)| a.saturating_add(600) <= start);
         end > start && i > 0 && self.intervals[i - 1].1 >= end
     }
+
+    // The saved audio index also includes gaps with no caption to label.
+    pub(crate) fn intersects(&self, start: u64, end: u64) -> bool {
+        let i = self.intervals.partition_point(|&(_, b)| b < start);
+        self.intervals.get(i).is_some_and(|&(a, _)| a < end)
+    }
 }
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 

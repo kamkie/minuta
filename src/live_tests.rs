@@ -530,6 +530,8 @@ fn muted_coverage_never_rewinds_on_pause() {
     history.observe(900, Some((t + Duration::from_secs(3), true)));
     assert!(history.covers(650, 1350));
     assert!(!history.covers(1350, 1500));
+    assert!(history.intersects(1350, 1500));
+    assert!(!history.intersects(1500, 1700));
 }
 
 #[test]
