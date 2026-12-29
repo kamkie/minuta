@@ -8,6 +8,8 @@ const INTERVAL: u64 = 240_000;
 #[derive(Default)]
 pub(super) struct Drafts {
     pub ready: Option<notes::Draft>,
+    // Recording clock when a live note was accepted, not the end of the last clip.
+    pub updated_ms: Option<u64>,
     pub writing: bool,
     pub listener: Option<crate::quality::Listener>,
     pub title: Option<String>,
