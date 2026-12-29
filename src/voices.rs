@@ -622,6 +622,27 @@ mod tests {
     }
 
     #[test]
+    fn late_phrase_preserves_global_names_without_pinning_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        live::complete(&feed, dir.path(), 1, 0, "Answer").unwrap();
+        live::complete(&feed, dir.path(), 1, 3000, "Question").unwrap();
+        let mut c = feed.lock().unwrap();
+        c.voices.separate = true;
+        c.spans.insert((0, 1), (3000, 0));
+        c.spans.insert((3000, 1), (6000, 0));
+        c.voices
+            .extend(7000, vec![(0, 2800, 1), (3200, 5800, 1)])
+            .unwrap();
+        c.name_voice(dir.path(), 1, "Ada").unwrap();
+        assert!(c.transcript().ends_with("Ada · Question"));
+        let scores = Rescore(3200, vec![2; 40]);
+        assert!(revise(&mut c, &scores, &scores));
+        assert!(c.transcript().contains("Ada · Answer"));
+        assert!(c.transcript().ends_with(" 2 (?) · Question"));
+    }
+
+    #[test]
     fn late_phrase_corrects_an_automatic_split_but_preserves_names() {
         let dir = tempfile::tempdir().unwrap();
         let feed = Feed::default();
@@ -638,11 +659,10 @@ mod tests {
         assert!(c.apply_split(dir.path(), 0, 4000, id, "Two words", parts));
         let result = Rescore(0, vec![2; 50]);
         c.name_voice(dir.path(), 1, "Ada").unwrap();
-        assert!(!revise(&mut c, &result, &result));
         assert_eq!(c.turns()[0].dialogue[0].speaker, "Ada");
-        c.name_voice(dir.path(), 1, "Rozmówcy").unwrap();
         assert!(revise(&mut c, &result, &result));
         assert!(c.turns()[0].dialogue.is_empty());
+        assert_eq!(c.voice_choices()[0].1.map(String::as_str), Some("Ada"));
         assert!(c.transcript().ends_with(" 2 (?) · Two words"));
     }
 
