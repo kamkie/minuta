@@ -45,10 +45,13 @@ impl Desktop {
                 let changes = review.changes();
                 let count = changes.len();
                 d = d.child(self.small(format!(
-                    "{} · {count}   {} · {}",
+                    "{} · {count}   {}",
                     tr("Astra suggestions", "Propozycje Astry"),
-                    tr("Unresolved", "Nierozstrzygnięte"),
-                    review.unresolved
+                    match &review.coverage {
+                        Ok(n) => format!("{} · {n}", tr("Unresolved", "Nierozstrzygnięte")),
+                        Err(e) =>
+                            format!("{} · {e}", tr("Partial review", "Częściowa weryfikacja")),
+                    }
                 )));
                 for (before, after) in changes {
                     d = d.child(

@@ -55,6 +55,8 @@ Local transcription has no provider charge. Cloud transcription, analysis and au
 
 After Stop, open **Quality → Review with Astra…**. Check the Codex account shown, then choose **Send for review** to send eligible speech from the last recording segment and your vocabulary to OpenAI using that Codex plan. Review runs in the background. You can switch meetings. Suggestions stay in memory until you apply or discard them or close Minuta.
 
+Astra keeps manually assigned speaker names and skips manually edited text. If a batch cannot be read, its turns count as unresolved. If review stops after finding changes, **Partial review** shows the reason and keeps the finished suggestions.
+
 Compare the saved wording with each suggestion. **Apply changes** updates the transcript in one undoable step. **Keep current transcript** discards the proposal. If you edit the transcript while waiting, start a new review. **Corrected** shows the original wording, and **Undo change** restores the previous version. Regenerate notes separately if needed.
 
 For automatic checks, under **Models and account → Advanced**, choose **Astra transcription** for the selected profile. The default is **Off**. Your live transcriber stays the same, including Whisper or Gemini. You can use Astra with meeting analysis turned off.

@@ -272,6 +272,21 @@ fn encode(dir: &Path, turns: &[Turn], batch: &[usize], voices: &Voices) -> Resul
     })
 }
 
+fn decode_batch(
+    text: &str,
+    intervals: &[[u64; 3]],
+    wording_only: bool,
+    unresolved: &mut usize,
+) -> Result<Option<Vec<Reading>>> {
+    match decode(text, intervals) {
+        Ok(rows) => Ok(Some(rows)),
+        Err(_) if wording_only => {
+            *unresolved += intervals.len();
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 fn decode(text: &str, intervals: &[[u64; 3]]) -> Result<Vec<Reading>> {
     let mut data: Transcript = serde_json::from_str(text).map_err(|_| invalid())?;
     if data.turns.len() != intervals.len() {
@@ -537,13 +552,10 @@ impl Archive {
                     server.transcribe(wav, prompt, schema, &mut bill).await?
                 }
             };
-            let mut readings = match decode(&response, &intervals) {
-                Ok(readings) => readings,
-                Err(_) if rolling => {
-                    unresolved += batch.len();
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(mut readings) =
+                decode_batch(&response, &intervals, wording_only, &mut unresolved)?
+            else {
+                continue;
             };
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
@@ -817,6 +829,25 @@ mod tests {
         let names = labels(&rows, &[1], &readings, &mut 1, &voices);
         assert_eq!(names[&10001], rows[0].speaker());
         assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn wording_review_keeps_valid_batches_and_counts_missing_turns() {
+        let intervals = [[1, 0, 1000]];
+        let mut unresolved = 0;
+        let mut t = turn(0, "Original");
+        for input in [
+            r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"Revised"}]}]}"#,
+            r#"{"turns":[]}"#,
+        ] {
+            if let Some(mut rows) = decode_batch(input, &intervals, true, &mut unresolved).unwrap()
+            {
+                rolling::revise(&mut t, rows.remove(0)).unwrap();
+            }
+        }
+        assert_eq!(t.text(), "Revised");
+        assert_eq!(unresolved, 1);
+        assert!(decode_batch("no", &intervals, false, &mut unresolved).is_err());
     }
 
     #[test]
