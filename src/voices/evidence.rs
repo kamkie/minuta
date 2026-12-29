@@ -5,6 +5,7 @@ pub(super) struct Sample {
     pub end: u64,
     pub voice: usize,
     pub reference: bool,
+    pub cluster: Option<u8>,
     pub vector: Vec<f32>,
 }
 
@@ -90,14 +91,16 @@ pub(super) fn distinct_voices(samples: &[Sample], primary: &[u8; 9]) -> [bool; 9
 // the surrounding speaker. Use original vectors for every comparison.
 pub(super) fn exchange(samples: &[Sample], index: usize) -> Option<(usize, usize)> {
     let target = &samples[index];
+    let cluster = target.cluster.filter(|&c| c != 0)?;
     let nearby = || {
         samples
             .iter()
-            .filter(|s| s.start.abs_diff(target.start) <= 15_000)
+            .filter(|s| s.cluster == Some(cluster) && s.start.abs_diff(target.start) <= 15_000)
     };
     let mut best = None;
     for (i, seed) in samples.iter().enumerate().filter(|(_, s)| {
-        s.start.abs_diff(target.start) <= 15_000
+        s.cluster == Some(cluster)
+            && s.start.abs_diff(target.start) <= 15_000
             && s.end - s.start <= 2000
             && s.voice != target.voice
             && (s.end <= target.start || target.end <= s.start)
@@ -131,7 +134,9 @@ pub(super) fn exchange(samples: &[Sample], index: usize) -> Option<(usize, usize
 // once when its two nearest neighbors are the same independently matched pair.
 pub(super) fn supports_pair(samples: &[Sample], i: usize, a: usize, b: usize) -> bool {
     let s = &samples[i];
-    if s.end - s.start > 2000
+    if s.cluster != samples[a].cluster
+        || s.cluster != samples[b].cluster
+        || s.end - s.start > 2000
         || [a, b].iter().any(|&j| {
             let other = &samples[j];
             s.start.abs_diff(other.start) > 15_000 || (s.start < other.end && s.end > other.start)
@@ -143,6 +148,7 @@ pub(super) fn supports_pair(samples: &[Sample], i: usize, a: usize, b: usize) ->
     weaker >= 0.39
         && samples.iter().enumerate().all(|(j, other)| {
             j == i
+                || other.cluster != s.cluster
                 || j == a
                 || j == b
                 || s.start.abs_diff(other.start) > 15_000
@@ -159,6 +165,7 @@ mod tests {
             end: start + 1300,
             voice,
             reference: true,
+            cluster: Some(1),
             vector: vec![x, (1. - x * x).sqrt()],
         }
     }
@@ -179,6 +186,27 @@ mod tests {
         refs.last_mut().unwrap().reference = false;
         assert_eq!(target.consensus(&refs), None);
     }
+    #[test]
+    fn voice_evidence_exchange_needs_same_cluster_surroundings() {
+        let mut turns = vec![
+            sample(0, 4, 0.),
+            sample(2000, 5, 1.),
+            sample(4000, 4, 0.),
+            sample(6000, 4, 1.),
+        ];
+        turns[0].cluster = Some(0);
+        turns[2].cluster = None;
+        assert_eq!(exchange(&turns, 3), None);
+        turns[0].cluster = Some(1);
+        turns[2].cluster = Some(1);
+        turns.push(sample(8000, 5, 1.));
+        for outside in [None, Some(0), Some(2)] {
+            turns[4].cluster = outside;
+            assert_eq!(exchange(&turns, 3), Some((5, 1)));
+            assert!(!supports_pair(&turns, 4, 1, 3));
+        }
+    }
+
     #[test]
     fn voice_evidence_preserves_a_distinct_reply_only_in_a_local_exchange() {
         let mut turns = vec![

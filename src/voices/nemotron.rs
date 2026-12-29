@@ -216,7 +216,6 @@ fn reconcile(
 ) -> BTreeMap<usize, Names> {
     let mut overrides = BTreeMap::new();
     let mut groups = BTreeMap::<u64, Vec<(usize, Sample)>>::new();
-    let mut clusters = vec![None; rows.len()];
     for (i, &(offset, start, end, _)) in rows.iter().enumerate() {
         let Some(track) = tracks.get(&offset) else {
             continue;
@@ -252,15 +251,14 @@ fn reconcile(
         let consistent = first != 0 && primary[&offset][voice] == first;
         // Zero carries no competing label. Accept corroboration but never
         // count this turn as a reference or as part of a clustered exchange.
-        if first == 0 || consistent || name.is_some() {
-            clusters[i] = Some(first);
-        }
+        let cluster = (first == 0 || consistent || name.is_some()).then_some(first);
         groups.entry(offset).or_default().push((
             i,
             Sample {
                 start,
                 end,
                 voice,
+                cluster,
                 reference: consistent && words.iter().all(|&(_, v)| v == first),
                 vector,
             },
@@ -272,23 +270,19 @@ fn reconcile(
         let distinct = super::evidence::distinct_voices(&samples, &primary[&offset]);
         let mut winners = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
-            let Some(cluster) = clusters[positions[i]] else {
+            if s.cluster.is_none() {
                 continue;
-            };
+            }
             let a = samples.partition_point(|p| p.start < s.start.saturating_sub(90_000));
             let b = samples.partition_point(|p| p.start <= s.start.saturating_add(90_000));
             let peers = &samples[a..b];
             if let Some(id) = s.consensus(peers) {
                 winners.insert(i, id);
-            } else if cluster != 0
-                && let Some((id, seed)) = exchange(peers, i - a)
-                && clusters[positions[i]] == clusters[positions[a + seed]]
-            {
+            } else if let Some((id, seed)) = exchange(peers, i - a) {
                 winners.entry(i).or_insert(id);
                 winners.entry(a + seed).or_insert(id);
                 for (j, other) in peers.iter().enumerate() {
                     if other.voice == s.voice
-                        && clusters[positions[i]] == clusters[positions[a + j]]
                         && super::evidence::supports_pair(peers, j, i - a, seed)
                     {
                         winners.entry(a + j).or_insert(id);

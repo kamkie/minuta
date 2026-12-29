@@ -392,6 +392,7 @@ async fn run_aligner(
                         end: job.end,
                         voice,
                         reference: true,
+                        cluster: None,
                         vector,
                     },
                 );
