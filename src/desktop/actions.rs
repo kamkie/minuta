@@ -815,6 +815,10 @@ impl Desktop {
                             v.topics.clone(),
                             std::mem::take(&mut v.session.files),
                             v.get("topic", cx),
+                            match v.mode() {
+                                mode @ (Mode::Private | Mode::Device) => Some(mode),
+                                _ => v.session.mode,
+                            },
                         ));
                     }
                     v.clear(w, cx);
@@ -1820,7 +1824,8 @@ impl Desktop {
             A::New if idle && self.id.is_some() => {
                 self.navigate(Page::Setup, w, cx);
                 self.clear(w, cx);
-                if let Some((topics, files, draft)) = self.ui.prepared.take() {
+                if let Some((topics, files, draft, mode)) = self.ui.prepared.take() {
+                    self.session.mode = mode;
                     self.set("goal", topics.goal.clone(), w, cx);
                     self.topics = topics;
                     self.session.files = files;

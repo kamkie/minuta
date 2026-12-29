@@ -445,6 +445,27 @@ fn device_setup_and_private_override_survive_account_selection(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn history_preserves_prepared_private_mode(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.click(A::MeetingMode("private".into()), w, cx);
+            v.click(A::Open(ID.into()), w, cx);
+        })
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert_eq!(v.id.as_deref(), Some(ID));
+            assert!(!v.private_meeting());
+            v.click(A::New, w, cx);
+            assert!(v.id.is_none());
+            assert!(v.config(cx).private_meeting);
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn private_archive_stays_offline_on_reopen_and_resume(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {

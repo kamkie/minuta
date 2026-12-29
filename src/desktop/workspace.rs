@@ -16,7 +16,12 @@ pub(super) fn hint_key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-type Prepared = (store::MeetingTopics, Vec<documents::Reference>, String);
+type Prepared = (
+    store::MeetingTopics,
+    Vec<documents::Reference>,
+    String,
+    Option<Mode>,
+);
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
