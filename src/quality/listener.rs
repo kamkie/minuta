@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
-pub struct Listener(Arc<Mutex<State>>);
+pub struct Listener(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
 
 #[derive(Default)]
 struct State {
@@ -54,7 +54,7 @@ fn schema(topics: &[Value]) -> Value {
     }))
 }
 
-fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<Vec<Turn>> {
+fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, bool)> {
     let live = app
         .recording
         .lock()
@@ -63,18 +63,26 @@ fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<Vec<Turn>> {
         .filter(|s| s.meeting.id == id)
         .map(|s| (s.feed.clone(), s.audio_file.clone()));
     if let Some((feed, file)) = live {
-        let through = recording::duration_ms(&dir.join(&file)).unwrap_or_default();
-        return astra::rolling::snapshot(&feed.lock().unwrap(), &file, through);
+        return Ok((
+            astra::rolling::snapshot(&feed.lock().unwrap(), &file, u64::MAX)?,
+            true,
+        ));
+    }
+    if *app.processing.lock().unwrap() {
+        return Ok((vec![], true));
     }
     let doc = store::document(dir)?;
     let meeting = store::read(dir)?;
     let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language)?;
-    Ok(archive
-        .sheet
-        .turns
-        .into_iter()
-        .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
-        .collect())
+    Ok((
+        archive
+            .sheet
+            .turns
+            .into_iter()
+            .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
+            .collect(),
+        false,
+    ))
 }
 
 fn audio(
@@ -133,6 +141,9 @@ fn transport(error: Fault) -> notes::Failure {
 }
 
 impl Listener {
+    pub fn take_pending(&self) -> bool {
+        self.1.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
     // When the saved transcript was edited after the last accepted batch,
     // reconcile the current document on the same thread.
     pub async fn reconcile(
@@ -188,15 +199,27 @@ impl Listener {
         let ids = extra
             .turns
             .iter()
-            .filter(|t| t["muted"] != true && t["display_text"].is_null())
+            .filter(|t| {
+                t["muted"] != true && (t["display_text"].is_null() || t["memory_edit"] == true)
+            })
             .filter_map(|t| t["turn_id"].as_u64())
             .filter(|id| !state.heard.contains(id))
-            .collect();
-        let turns = candidates(app, dir, id)?;
+            .collect::<BTreeSet<_>>();
+        let (turns, live) = candidates(app, dir, id)?;
+        let expected = turns
+            .iter()
+            .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
+            .count();
+        let switching =
+            live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
         let folder = dir.to_owned();
         let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
             .await
             .map_err(|e| e.to_string())??;
+        self.1.store(
+            live && (switching || map.len() < expected),
+            std::sync::atomic::Ordering::Release,
+        );
         let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
         let prompt = json!({"recovered_transcript":restart.then(||crate::live::meeting_speech(&request.snapshot)),"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
             "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,

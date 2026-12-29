@@ -333,7 +333,15 @@ fn merge_targeted(
         context.notes,
     )
     .ok_or(bad)?;
-    let recent = crate::notes::correction_start(new.start)..new.end;
+    let first = if context
+        .live
+        .is_some_and(|v| v.session.drafts.listener.is_some())
+    {
+        new.start.saturating_sub(12)
+    } else {
+        crate::notes::correction_start(new.start)
+    };
+    let recent = first..new.end;
     let mut audio_checks =
         crate::quality::audio_checks(&data, turns.get(recent.clone()).unwrap_or_default());
     let mut corrections = conversation::corrections(&data, &rows[recent]);
@@ -916,6 +924,15 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
+            let audio_due = self
+                .session
+                .drafts
+                .listener
+                .as_ref()
+                .is_some_and(|l| l.take_pending());
+            if audio_due {
+                self.session.refresh_board = true;
+            }
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
                 && self.transcript != self.session.initial_text
@@ -923,7 +940,7 @@ impl Desktop {
                     || self.prefs.auto_notes
                     || self.session.drafts.listener.is_some())
                 && self.has_meeting_speech()
-                && self.last_analysis != self.transcript
+                && (self.last_analysis != self.transcript || audio_due)
                 && !self.session.failed.contains(&"memory")
             {
                 mode = Some("memory");

@@ -1156,7 +1156,7 @@ fn save(
             wav.write_sample(pcm16(mic))?;
             wav.write_sample(pcm16(system))?;
         }
-        if checkpoint >= RATE as usize * 5 {
+        if checkpoint >= RATE as usize {
             wav.flush()?;
             checkpoint = 0;
         }
