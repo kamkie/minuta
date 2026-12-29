@@ -1458,9 +1458,9 @@ impl Desktop {
             |r: &store::TranscriptTurn| r.correction.as_ref().is_some_and(|c| c.reason == "astra");
         if rows.iter().any(astra) {
             references(&json!(self.topics.topics), &mut cited);
-            for key in ["spoken_notes", "task_results", "history"] {
-                references(&self.topics.memory[key], &mut cited);
-            }
+            references(&self.topics.memory["spoken_notes"], &mut cited);
+            references(&self.topics.memory["task_results"], &mut cited);
+            references(&self.topics.memory["history"], &mut cited);
             cited.extend(self.topics.highlights.iter().map(|h| h.turn_id));
         }
         let words = |s: &str| {
