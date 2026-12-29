@@ -990,7 +990,12 @@ async fn assist(
         if let Some(listener) = &request.extra.listener {
             if !doc.transcript.is_empty() || seed.is_empty() {
                 let current = store::document(&dir)?;
-                let material = notes::speech(&current.transcript, &current.turns);
+                let material = serde_json::json!({
+                    "speech":notes::speech(&current.transcript,&current.turns),
+                    "terms":request.glossary,"note_style":request.extra.note_style,
+                    "meeting_context":request.extra.meeting_context,"goal":request.extra.goal
+                })
+                .to_string();
                 match listener.reconcile(app, &dir, &id, material).await {
                     Ok(note) => seed = note,
                     Err(error) => {

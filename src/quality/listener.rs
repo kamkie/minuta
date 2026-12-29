@@ -15,6 +15,7 @@ struct State {
     thread: Option<(Server, String)>,
     heard: BTreeSet<u64>,
     sequence: u64,
+    terminal: Option<String>,
 }
 
 const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
@@ -140,6 +141,39 @@ fn transport(error: Fault) -> notes::Failure {
     }
 }
 
+impl State {
+    fn disconnected(&mut self, error: Fault) -> notes::Failure {
+        self.thread = None;
+        self.heard.clear();
+        if let Fault::Permanent(message) = &error {
+            self.terminal = Some(message.clone());
+        }
+        transport(error)
+    }
+
+    async fn connect(&mut self) -> Result<(), notes::Failure> {
+        if let Some(message) = &self.terminal {
+            return Err(notes::Failure::Other(message.clone()));
+        }
+        if self.thread.is_none() {
+            let mut server = Server::start().await.map_err(|e| self.disconnected(e))?;
+            let thread = server
+                .meeting(GUIDE)
+                .await
+                .map_err(|e| self.disconnected(e))?;
+            self.thread = Some((server, thread));
+        }
+        Ok(())
+    }
+}
+
+fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
+    sequence > 0
+        || turns
+            .first()
+            .is_none_or(|t| t["index"].as_u64().unwrap_or_default() > 0)
+}
+
 impl Listener {
     pub fn take_pending(&self) -> bool {
         self.1.swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -154,9 +188,8 @@ impl Listener {
         material: String,
     ) -> Result<String, notes::Failure> {
         let mut state = self.0.lock().await;
-        let (server, thread) = state.thread.as_mut().ok_or_else(|| {
-            crate::i18n::tr("Astra Live did not start.", "Astra Live nie wystartowała.")
-        })?;
+        state.connect().await?;
+        let (server, thread) = state.thread.as_mut().unwrap();
         let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
         let prompt = format!(
             "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions.\n{material}"
@@ -190,12 +223,8 @@ impl Listener {
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
         let mut state = self.0.lock().await;
-        let restart = state.thread.is_none() && state.sequence > 0;
-        if state.thread.is_none() {
-            let mut server = Server::start().await.map_err(transport)?;
-            let thread = server.meeting(GUIDE).await.map_err(transport)?;
-            state.thread = Some((server, thread));
-        }
+        let restart = state.thread.is_none() && needs_seed(state.sequence, &extra.turns);
+        state.connect().await?;
         let ids = extra
             .turns
             .iter()
@@ -250,15 +279,14 @@ impl Listener {
         let text = match answer {
             Ok(text) => text,
             Err(error) => {
-                state.thread = None;
-                state.heard.clear();
+                let failure = state.disconnected(error);
                 if billed_usage {
                     crate::update_bill(app, dir, id, |report| {
                         report.record("memory", MODEL, charge, true);
                         Ok(())
                     })?;
                 }
-                return Err(transport(error));
+                return Err(failure);
             }
         };
         state
@@ -275,6 +303,18 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_and_interruption_preserve_context() {
+        let mut state = State::default();
+        assert!(!needs_seed(0, &[json!({"index":0})]));
+        assert!(needs_seed(0, &[json!({"index":15})]));
+        assert!(needs_seed(1, &[json!({"index":0})]));
+        state.heard.insert(14);
+        state.disconnected(Fault::Transient("offline".into()));
+        assert!(state.heard.is_empty() && state.terminal.is_none());
+        state.disconnected(Fault::Permanent("login".into()));
+        assert_eq!(state.terminal.as_deref(), Some("login"));
+    }
     #[test]
     fn live_contract_links_existing_topics_and_admits_new_ones() {
         let body = schema(&[json!({"id":"item-7"})]);
