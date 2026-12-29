@@ -202,6 +202,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         }
         let started=self.call("thread/start",json!({
             "model":MODEL, "modelProvider":"openai", "allowProviderModelFallback":false,
+            "sandbox":"read-only","approvalPolicy":"never",
             "ephemeral":true,"isolatedDynamicTools":true,"environments":[],
             "selectedCapabilityRoots":[],"dynamicTools":[],
             "baseInstructions":"You transcribe recorded speech.",
@@ -210,6 +211,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         if started["model"] != MODEL
             || started["modelProvider"] != "openai"
             || started["thread"]["ephemeral"] != true
+            || started["isolatedDynamicTools"] != true
+            || started["sandbox"]["type"] != "readOnly"
+            || started["sandbox"]["networkAccess"] != false
         {
             return Err(unavailable());
         }
@@ -246,6 +250,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                 continue;
             }
             match event["method"].as_str() {
+                Some("item/started" | "item/completed")
+                    if matches!(
+                        p["item"]["type"].as_str(),
+                        Some(
+                            "commandExecution"
+                                | "fileChange"
+                                | "mcpToolCall"
+                                | "dynamicToolCall"
+                                | "webSearch"
+                                | "collabAgentToolCall"
+                                | "imageGeneration"
+                        )
+                    ) =>
+                {
+                    return Err(unavailable());
+                }
                 Some("thread/tokenUsage/updated") if p["turnId"] == id => {
                     usage = p["tokenUsage"]["total"].clone()
                 }
@@ -299,10 +319,17 @@ mod tests {
         }
         let input = stream(&[
             json!({"id":1,"result":{"account":{"type":"chatgpt"}}}),
-            json!({"id":2,"result":{"thread":{"id":"a","ephemeral":true},"model":"other","modelProvider":"openai"}}),
+            json!({"id":2,"result":{"thread":{"id":"a","ephemeral":true},"model":"other","modelProvider":"openai","isolatedDynamicTools":true,"sandbox":{"type":"readOnly","networkAccess":false}}}),
         ]);
         let mut rpc = Rpc::new(input.as_slice(), Vec::new());
         assert_eq!(rpc.thread().await.unwrap_err(), unavailable());
+        assert_eq!(rpc.id, 2);
+        let input = stream(&[
+            json!({"id":1,"result":{"account":{"type":"chatgpt"}}}),
+            json!({"id":2,"result":{"thread":{"id":"a","ephemeral":true},"model":MODEL,"modelProvider":"openai","sandbox":{"type":"readOnly","networkAccess":false}}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        assert!(rpc.thread().await.is_err());
         assert_eq!(rpc.id, 2);
     }
     #[tokio::test]
@@ -310,7 +337,7 @@ mod tests {
         let input = stream(&[
             json!({"id":1,"result":{}}),
             json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
-            json!({"id":3,"result":{"thread":{"id":"a","ephemeral":true},"model":MODEL,"modelProvider":"openai"}}),
+            json!({"id":3,"result":{"thread":{"id":"a","ephemeral":true},"model":MODEL,"modelProvider":"openai","isolatedDynamicTools":true,"sandbox":{"type":"readOnly","networkAccess":false}}}),
             json!({"id":4,"result":{"turn":{"id":"t"}}}),
             json!({"method":"error","params":{"threadId":"a","turnId":"t","willRetry":true}}),
             json!({"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"transcript"}}}),
@@ -342,6 +369,7 @@ mod tests {
             .unwrap();
         assert_eq!(messages[3]["params"]["isolatedDynamicTools"], true);
         assert_eq!(messages[3]["params"]["ephemeral"], true);
+        assert_eq!(messages[3]["params"]["sandbox"], "read-only");
         assert_eq!(messages[4]["params"]["outputSchema"], schema);
         assert_eq!(messages.len(), 5);
         assert_eq!(
