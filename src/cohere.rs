@@ -101,8 +101,11 @@ impl Reading {
             }
             let gap = start - *end;
             let word = word.trim();
-            let short_period = word.ends_with('.') && word.chars().count() <= 3 && gap < 250;
-            if !short_period && stops(word) {
+            let abbreviation = word.ends_with('.')
+                && gap < 250
+                && (word.chars().count() <= 3
+                    || pair[1].0.trim_start().starts_with(char::is_lowercase));
+            if !abbreviation && stops(word) {
                 best = Some((i, *end, start));
                 break;
             }
@@ -491,6 +494,15 @@ mod tests {
         let (split, cut) = r.sentence_cut().unwrap();
         assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
         r.words[2].1 = 3260;
+        assert!(r.sentence_cut().is_none());
+
+        r.text = "Spotkanie o godz. dziesiątej".into();
+        r.words = vec![
+            ("Spotkanie".into(), 0, 3200),
+            ("o".into(), 3200, 3650),
+            ("godz.".into(), 3650, 5450),
+            ("dziesiątej".into(), 5500, 8000),
+        ];
         assert!(r.sentence_cut().is_none());
     }
 
