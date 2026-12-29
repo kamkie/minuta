@@ -186,7 +186,15 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
             completed.push(json!({"index":i,"state":h["state"]}));
         }
     }
-    for item in &completed {
+    for item in &mut completed {
+        let target = board.memory["history"][item["index"].as_u64().unwrap() as usize].clone();
+        if let Some(pins) = board.memory.get_mut("pins").and_then(Value::as_array_mut)
+            && let Some(i) = pins
+                .iter()
+                .position(|p| p["text"] == target["text"] && p["id"] == target["id"])
+        {
+            item["pin"] = pins.remove(i);
+        }
         let row = &mut board.memory["history"][item["index"].as_u64().unwrap() as usize];
         row["state"] = json!(Stage::Addressed);
         row["completed_merge"] = json!(true);
@@ -317,6 +325,15 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         {
             h["state"] = prior["state"].clone();
             h.as_object_mut().unwrap().remove("completed_merge");
+            if prior["pin"].is_object() {
+                if !board.memory["pins"].is_array() {
+                    board.memory["pins"] = json!([]);
+                }
+                board.memory["pins"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(prior["pin"].clone());
+            }
         }
     }
     let mut pinned = entry["pins"].as_array().cloned().unwrap_or_default();
@@ -635,7 +652,12 @@ impl Desktop {
                     h.hidden = true;
                     h.pinned = false;
                 } else if undoing && self.topics.memory["history"][i]["completed_merge"] == true {
-                    h.hidden = opportunities::stage(row) != Some(Stage::Live);
+                    h.pinned = next.memory["pins"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p["text"] == h.text && p["id"] == row["id"]);
+                    h.hidden = !h.pinned && opportunities::stage(row) != Some(Stage::Live);
                 }
             }
             if let Some(id) = h

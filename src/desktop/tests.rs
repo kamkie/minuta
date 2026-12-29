@@ -4259,16 +4259,20 @@ fn voice_merge_names_both_subjects_and_resolves_only_matching_hints(cx: &mut Tes
         let mut h=super::assistant::hint_from(&serde_json::json!({"kind":"suggest","topic":"cost","text":"Combine costs and budget","intent":"combine","operation":"merge_topics","targets":["cost","budget"]})).unwrap();
         super::opportunities::record(&mut v.topics,&mut h,770000,None,super::Stage::Live);
         let i=h.record.unwrap();
+        h.pinned=true;
         v.hints.push(h);
+        v.persist_pins(cx).unwrap();
         let intent=Intent::parse(r#"{"action":"merge_topics","topic_ids":["budget","cost"],"text":""}"#).unwrap();
         v.execute_voice(intent,w,cx).unwrap();
         assert!(v.topics.topics.iter().any(|t|t.title=="Budget review + Cloud costs"));
         assert_eq!(v.topics.memory["history"][i]["state"],"addressed");
         assert!(v.hints.last().unwrap().hidden);
+        assert!(v.topics.memory["pins"].as_array().unwrap().iter().all(|p|p["intent"]!="combine"));
         assert_ne!(v.topics.memory["history"][0]["state"],"addressed");
         v.execute_voice(Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).unwrap(),w,cx).unwrap();
         assert_eq!(v.topics.memory["history"][i]["state"],"live");
         assert!(!v.hints.last().unwrap().hidden);
+        assert!(v.hints.last().unwrap().pinned);
         assert!(v.topics.topics.iter().any(|t|t.title=="Budget review"));
     }));
 }
