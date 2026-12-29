@@ -993,7 +993,8 @@ async fn assist(
                 let material = serde_json::json!({
                     "speech":notes::speech(&current.transcript,&current.turns),
                     "terms":request.glossary,"note_style":request.extra.note_style,
-                    "meeting_context":request.extra.meeting_context,"goal":request.extra.goal
+                    "meeting_context":request.extra.meeting_context,"goal":request.extra.goal,
+                    "user_notes":request.extra.manual
                 })
                 .to_string();
                 match listener.reconcile(app, &dir, &id, material).await {

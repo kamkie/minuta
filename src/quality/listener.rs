@@ -198,7 +198,22 @@ fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
             .is_none_or(|t| t["index"].as_u64().unwrap_or_default() > 0)
 }
 
+async fn recover(
+    mut attempt: impl AsyncFnMut() -> Result<String, notes::Failure>,
+) -> Result<String, notes::Failure> {
+    match attempt().await {
+        Err(notes::Failure::Transient(_)) => attempt().await,
+        result => result,
+    }
+}
+
 impl Listener {
+    pub fn retry_after_user_action(&self) {
+        if let Ok(mut state) = self.0.try_lock() {
+            state.terminal = None;
+        }
+    }
+
     pub fn take_pending(&self) -> bool {
         self.1.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
@@ -212,21 +227,30 @@ impl Listener {
         material: String,
     ) -> Result<String, notes::Failure> {
         let mut state = self.0.lock().await;
-        state.connect().await?;
-        let (server, thread) = state.thread.as_mut().unwrap();
         let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
         let prompt = format!(
             "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions.\n{material}"
         );
-        let result = server
-            .update(thread, prompt, vec![], schema, &mut |charge| {
-                crate::update_bill(app, dir, id, |report| {
-                    report.record("final", MODEL, charge, true);
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(String::from)?;
+        let result = recover(async || {
+            state.connect().await?;
+            let (server, thread) = state.thread.as_mut().unwrap();
+            let reply = server
+                .update(
+                    thread,
+                    prompt.clone(),
+                    vec![],
+                    schema.clone(),
+                    &mut |charge| {
+                        crate::update_bill(app, dir, id, |report| {
+                            report.record("final", MODEL, charge, true);
+                            Ok(())
+                        })
+                    },
+                )
+                .await;
+            reply.map_err(|error| state.disconnected(error))
+        })
+        .await?;
         let data: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
         let note = data["note"]
             .as_str()
@@ -335,6 +359,36 @@ mod tests {
             d,
             json!({"changes":[{"text":"new fact"},{"summary":"new information"}]})
         );
+    }
+    #[tokio::test]
+    async fn reconciliation_retries_only_transient_faults() {
+        let mut count = 0;
+        let reply = recover(async || {
+            count += 1;
+            if count == 1 {
+                Err(transport(Fault::Transient("offline".into())))
+            } else {
+                Ok("ready".to_owned())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((reply.as_str(), count), ("ready", 2));
+        let listener = Listener::default();
+        let err = recover(async || {
+            count += 1;
+            Err(listener
+                .0
+                .lock()
+                .await
+                .disconnected(Fault::Permanent("login".into())))
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(count, 3);
+        assert!(listener.0.lock().await.terminal.is_some());
+        listener.retry_after_user_action();
+        assert!(listener.0.lock().await.terminal.is_none());
     }
     #[test]
     fn resume_and_interruption_preserve_context() {
