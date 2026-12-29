@@ -317,8 +317,13 @@ impl Rescore {
             for i in a / 80..b.div_ceil(80) {
                 if self.1[i as usize] == voice {
                     exclusive += b.min(i * 80 + 80) - a.max(i * 80);
-                } else if mixed && original != 0 && original != voice as usize {
-                    // Ambiguity cannot disprove the other speaker in a split.
+                } else if mixed
+                    && self.1[i as usize] < 0
+                    && original != 0
+                    && original != voice as usize
+                {
+                    // Overlap cannot disprove another speaker. A brief silence
+                    // only reduces the overall coverage checked below.
                     return None;
                 }
             }
@@ -664,7 +669,6 @@ mod tests {
         let parts =
             crate::quality::dialogue::speaker_parts("Two words", vec![(0, 1), (1000, 2)], 0);
         assert!(c.apply_split(dir.path(), 0, 4000, id, "Two words", parts));
-        let result = Rescore(0, vec![2; 50]);
         c.name_voice(dir.path(), 1, "Ada").unwrap();
         assert_eq!(c.turns()[0].dialogue[0].speaker, "Ada");
         for range in [0..7, 43..50, 3..8] {
@@ -674,7 +678,11 @@ mod tests {
             assert!(!revise(&mut c, &overlap, &overlap));
             assert_eq!(c.turns()[0].dialogue.len(), 2);
         }
-        assert!(revise(&mut c, &result, &result));
+        let mut inside = Rescore(0, vec![2; 50]);
+        inside.1[6] = 0;
+        let mut edge = Rescore(0, vec![2; 50]);
+        edge.1[..2].fill(0);
+        assert!(revise(&mut c, &inside, &edge));
         assert!(c.turns()[0].dialogue.is_empty());
         assert_eq!(c.voice_choices()[0].1.map(String::as_str), Some("Ada"));
         assert!(c.transcript().ends_with(" 2 (?) · Two words"));
