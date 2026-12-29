@@ -260,7 +260,7 @@ Before a call, open **Meeting goal and topics**. During recording, expand **Meet
 
 Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
 
-With **Hold to talk** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
+With **Hold to talk** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
 
 During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
 

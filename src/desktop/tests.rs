@@ -4158,7 +4158,7 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
             let topics = v.command_topics();
             let merge = || {
                 Intent::parse(
-                    r#"{"action":"merge_topics","topic_ids":["budget","cost","roll"],"text":""}"#,
+                    r#"{"action":"merge_topics","topic_ids":["budget","cost","roll"],"text":"Koszt"}"#,
                 )
                 .unwrap()
             };
@@ -4175,6 +4175,7 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
             assert_eq!(v.hints[0].topic, "budget");
             assert_eq!(v.topics.topics.len(), 1);
             assert!(!v.targets_current(&merge(), &topics));
+            assert_eq!(v.topics.topics[0].title, "Koszt");
             assert_eq!(
                 crate::store::topics(&v.backend.root.join(ID))
                     .unwrap()
@@ -4192,6 +4193,7 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
             }
             assert_eq!(v.hints[0].topic, "cost");
             assert_eq!(v.topics.topics.len(), 3);
+            assert_eq!(v.command_topics(), topics);
             for (command, state) in [
                 ("cover_topic", "covered"),
                 ("defer_topic", "deferred"),

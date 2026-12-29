@@ -398,9 +398,7 @@ impl Desktop {
             | VoiceAction::UndoMerge
             | VoiceAction::CoverTopic
             | VoiceAction::DeferTopic
-            | VoiceAction::ReopenTopic => {
-                self.topic_command(intent.action, &intent.topic_ids, w, cx)
-            }
+            | VoiceAction::ReopenTopic => self.topic_command(intent, w, cx),
             VoiceAction::AddAction => self.add_task(intent.text, None, cx),
             VoiceAction::DismissHints => self.dismiss_cues(cx),
             VoiceAction::Hint => {

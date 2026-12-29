@@ -214,6 +214,11 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         return Err(unavailable());
     }
     let dest = &mut board.topics[at];
+    if entry["new_title"] == dest.title
+        && let Some(previous) = entry["previous_title"].as_str()
+    {
+        dest.title = previous.to_owned();
+    }
     for key in entry["facts"].as_array().into_iter().flatten() {
         if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
             let mut fact = dest.related.remove(i);
@@ -459,15 +464,15 @@ impl Desktop {
 
     pub(super) fn topic_command(
         &mut self,
-        action: actions::VoiceAction,
-        ids: &[String],
+        intent: actions::Intent,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         use actions::VoiceAction::*;
-        match (action, ids) {
+        let action = intent.action;
+        match (action, intent.topic_ids.as_slice()) {
             (MergeTopics, [dest, from @ ..]) if !from.is_empty() => {
-                self.merge_group(from, dest, w, cx)
+                self.merge_group(from, dest, &intent.text, w, cx)
             }
             (UndoMerge, []) => self.change_merge(true, w, cx),
             (CoverTopic | DeferTopic | ReopenTopic, [id]) => {
@@ -498,10 +503,10 @@ impl Desktop {
         if undoing {
             let last = journal(&self.topics).last().ok_or_else(unavailable)?;
             let to = last["to"].as_str().ok_or_else(unavailable)?.to_owned();
-            self.merge_group(&[], &to, w, cx)
+            self.merge_group(&[], &to, "", w, cx)
         } else {
             let (from, to) = self.session.merge_pair.clone();
-            self.merge_group(&[from], &to, w, cx)
+            self.merge_group(&[from], &to, "", w, cx)
         }
     }
 
@@ -511,6 +516,7 @@ impl Desktop {
         &mut self,
         sources: &[String],
         to: &str,
+        title: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -548,6 +554,26 @@ impl Desktop {
                     .and_then(|v| v.last_mut())
                     .ok_or_else(unavailable)?["unrecorded"] = json!(moved);
                 affected.push(from.clone());
+            }
+            if !title.is_empty() {
+                let at = index(&next, to).ok_or_else(unavailable)?;
+                if next
+                    .topics
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != at && hint_key(&t.title) == hint_key(title))
+                {
+                    return Err(unavailable());
+                }
+                let dest = &mut next.topics[at];
+                let entry = next.memory["merges"]
+                    .as_array_mut()
+                    .and_then(|v| v.last_mut())
+                    .ok_or_else(unavailable)?;
+                entry["previous_title"] = json!(dest.title);
+                entry["new_title"] = json!(title);
+                dest.fields.insert("id".into(), json!(to));
+                dest.title = title.to_owned();
             }
         }
         for h in &mut hints {
