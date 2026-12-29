@@ -173,6 +173,12 @@ impl Timeline {
     }
 }
 
+// Inspect the final snapshot after both producers have drained. A late
+// caption or an earlier failed split can outlive the background aligner.
+pub(super) fn needs_split(c: &crate::live::Captions) -> bool {
+    next_job(c, 0, &mut BTreeMap::new(), false).is_some()
+}
+
 fn next_job(
     c: &crate::live::Captions,
     recent: u64,

@@ -713,6 +713,7 @@ struct PlaybackEcho {
     output: Vec<f32>,
     last: [f32; 2],
     low_fraction: [f32; 3],
+    bass: Vec<f32>,
     room_delay: usize,
     remaining: u16, // Includes the packet that establishes the delay.
 }
@@ -724,9 +725,52 @@ impl PlaybackEcho {
             output: vec![0.; WINDOW + DELAY],
             last: [0.; 2],
             low_fraction: [0.; 3],
+            bass: vec![0.; (DELAY + BLOCK) / 4],
             room_delay: 0,
             remaining: 0,
         }
+    }
+
+    // The differenced signal underweights a low-pitched local voice.
+    // Require a second match on the 2 kHz downsampled signal as well.
+    fn matches_bass(&self, current: &[f32], power: f32) -> bool {
+        self.bass.windows(current.len()).any(|p| {
+            let level = p.iter().map(|x| x * x).sum::<f32>();
+            if level <= 0. || power > 0.49 * level {
+                return false;
+            }
+            let cross = p.iter().zip(current).map(|(x, y)| x * y).sum::<f32>();
+            cross * cross >= 0.25 * level * power
+        })
+    }
+
+    fn reflected_burst(&self, energy: f32, threshold: f32) -> bool {
+        let power = dot(&self.mic, &self.mic);
+        let tail = WINDOW - BLOCK;
+        let current = &self.mic[tail..];
+        let mut reference = dot(&self.output[..WINDOW], &self.output[..WINDOW]);
+        for (i, playback) in self.output.windows(WINDOW).enumerate() {
+            if i > 0 {
+                reference += playback[WINDOW - 1].powi(2) - self.output[i - 1].powi(2);
+            }
+            if reference <= 0.
+                || power > MAX_ECHO_POWER * reference
+                || dot(&self.mic, playback).powi(2) < threshold.powi(2) * power * reference
+            {
+                continue;
+            }
+            // Up to 16 ms between paths at 8 kHz.
+            let center = i + tail;
+            let nearby = &self.output[center - 128..(center + BLOCK + 128).min(self.output.len())];
+            if nearby.windows(BLOCK).any(|p| {
+                let level = dot(p, p);
+                energy <= 0.36 * level
+                    && dot(current, p).powi(2) >= threshold.powi(2) * energy * level
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     fn mic_gain(&mut self, frames: &[[f32; 2]]) -> f32 {
@@ -748,12 +792,14 @@ impl PlaybackEcho {
         // Differencing deliberately discounts low frequencies. Check the raw
         // mic for a new voiced component that the delay search could miss.
         let mic_power = frames.iter().map(|p| p[0] * p[0]).sum::<f32>();
-        let low_power = frames
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|c| c.iter().map(|p| p[0]).sum::<f32>().powi(2) / 12.)
-            .sum::<f32>();
+        self.bass.copy_within(BLOCK / 4.., 0);
+        self.bass[DELAY / 4..].fill(0.);
+        let mut bass = [0.; BLOCK / 4];
+        for (i, c) in frames.as_chunks::<12>().0.iter().enumerate() {
+            bass[i] = c.iter().map(|p| p[0]).sum::<f32>();
+            self.bass[DELAY / 4 + i] = c.iter().map(|p| p[1]).sum::<f32>();
+        }
+        let low_power = bass.iter().map(|x| x * x).sum::<f32>() / 12.;
         let fraction = low_power / mic_power.max(f32::EPSILON);
         let previous = self.low_fraction.iter().copied().fold(0., f32::max);
         self.low_fraction.rotate_left(1);
@@ -770,18 +816,41 @@ impl PlaybackEcho {
         // A room reflection rarely matches sample-for-sample. Check a shorter
         // window too, with a tighter level guard on the current packet.
         let speech_power = frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        // Preserve a sustained quiet voice too. After its onset it will
+        // already be included in the rolling low-frequency baseline.
+        let bass_match =
+            self.remaining > 0 && low_power > 0. && self.matches_bass(&bass, low_power * 12.);
+        let reflected = |s: &Self, threshold| {
+            s.remaining > ROOM_MEMORY - 11
+                && mic_power <= 25. * speech_power
+                && bass_match
+                && s.reflected_burst(energy, threshold)
+        };
         if self.remaining > 0
             && previous > 0.
             && low_power > speech_power
             && fraction > 2.5 * previous
         {
-            return 1.;
+            // A sudden onset normally belongs to the local speaker. Require
+            // stronger evidence on both windows to override that protection.
+            return if reflected(self, 0.44) { 0. } else { 1. };
         }
         let loud = mic_power > speech_power;
         // A packet above twice the speech threshold would still trigger speech
         // at half amplitude. Preserve it in full on uncertain room matches.
         let gain = self.room_gain(energy, mic_power <= 4. * speech_power);
         if gain == 0. {
+            return 0.;
+        }
+        // A confirmed room match takes precedence over a weak bass
+        // correlation when playback arrives along several paths.
+        if self.remaining > 0 && low_power > speech_power && fraction > 0.35 && !bass_match {
+            return 1.;
+        }
+        // TV speakers can switch the dominant reflection between packets.
+        // Confirm playback over the whole window and independently on the
+        // new packet. Do not extend the learned delay with a weaker match.
+        if loud && reflected(self, 0.32) {
             return 0.;
         }
         // A louder reflection can move between paths while the room is active.
@@ -1364,7 +1433,12 @@ mod tests {
                     let delayed = |ms| n.checked_sub(ms * 24usize).map_or(0., |k| signal[k]);
                     let scale = if i < 10 { 0.10 } else { 0.16 };
                     let echo = scale * (delayed(145) + delayed(153) + delayed(169));
-                    let reply = if i == 14 { 0.5 * signal[n - 400] } else { 0. };
+                    let reply = match i {
+                        14 => 0.5 * signal[n - 400],
+                        // A quiet voiced reply just above the speech threshold.
+                        15..=17 => 0.006 * (j as f32 * 0.046).sin(),
+                        _ => 0.,
+                    };
                     [echo + reply, sample]
                 })
                 .collect();
@@ -1373,8 +1447,44 @@ mod tests {
                 9 => assert_eq!(gain, 0.),
                 12 | 13 => assert!(gain <= 0.15),
                 24.. => assert_eq!(gain, 1.),
-                14 => assert_eq!(gain, 1.),
+                14..=17 => assert_eq!(gain, 1.),
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn bass_heavy_room_echo_still_refreshes_the_learned_delay() {
+        let mut seed = 41_u32;
+        let mut sample = 0.;
+        let signal: Vec<f32> = (0..PACKET_FRAMES * 24)
+            .map(|i| {
+                if i % 12 == 0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    sample = seed as i32 as f32 * 0.1 / i32::MAX as f32;
+                }
+                sample
+            })
+            .collect();
+        let mut echo = PlaybackEcho::new();
+        for (i, chunk) in signal.chunks(PACKET_FRAMES).enumerate() {
+            let frames: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(j, &s)| {
+                    let t = i * PACKET_FRAMES + j;
+                    let mic = [88, 103, 127, 148, 167, 191]
+                        .into_iter()
+                        .filter_map(|delay| t.checked_sub(delay * 24).map(|p| signal[p]))
+                        .sum::<f32>()
+                        * 0.055;
+                    [mic, s]
+                })
+                .collect();
+            let gain = echo.mic_gain(&frames);
+            if i >= 9 {
+                assert_eq!(gain, 0.);
+                assert_eq!(echo.remaining, ROOM_MEMORY);
             }
         }
     }

@@ -50,7 +50,19 @@ pub struct Timeline {
     previous: Option<Rescore>,
 }
 
+pub(crate) fn reusable(c: &crate::live::Captions, end: u64) -> bool {
+    c.voices.complete_through(end) && !turns::needs_split(c)
+}
+
 impl Timeline {
+    pub(crate) fn complete_through(&self, end: u64) -> bool {
+        self.separate
+            && self.status == Some("ready")
+            && !self.deferred
+            && self.count > 0
+            && self.through >= end
+    }
+
     pub fn last_number(&self) -> u64 {
         self.offset + self.count as u64
     }
@@ -414,6 +426,7 @@ pub struct Worker {
     tx: mpsc::Sender<(u64, Vec<i16>)>,
     task: JoinSet<io::Result<()>>,
     turns: Option<turns::Aligner>,
+    missed: bool,
 }
 
 impl Worker {
@@ -434,16 +447,21 @@ impl Worker {
             }
             result
         });
-        Self { tx, task, turns }
+        Self {
+            tx,
+            task,
+            turns,
+            missed: false,
+        }
     }
 
-    pub fn offer(&self, p: &Packet) {
+    pub fn offer(&mut self, p: &Packet) {
         if p.source == 1 && !self.tx.is_closed() {
             // If inference falls behind, skip these frames only in the worker.
             // Absolute timestamps reset its window at the next discontinuity.
-            if self.tx.try_send((p.ms, p.pcm.clone())).is_ok()
-                && let Some(worker) = &self.turns
-            {
+            if self.tx.try_send((p.ms, p.pcm.clone())).is_err() {
+                self.missed = true;
+            } else if let Some(worker) = &self.turns {
                 worker.offer(p);
             }
         }
@@ -454,12 +472,16 @@ impl Worker {
         if let Some(worker) = self.turns.take() {
             worker.finish().await;
         }
+        if self.missed {
+            feed.lock().unwrap().voices.deferred = true;
+        }
         // Drain concurrently with transcription. Include the eight seconds
         // of queued audio and allow extra time for the final model pass.
         match timeout(Duration::from_secs(12), self.task.join_next()).await {
             Ok(Some(Ok(_))) => (),
             Err(_) => {
                 self.task.shutdown().await;
+                feed.lock().unwrap().voices.deferred = true;
                 crate::diagnostics::speech(
                     dir,
                     "voices_incomplete",
@@ -567,6 +589,22 @@ mod tests {
     use super::*;
     use crate::live::{self, Captions};
 
+    #[test]
+    fn fast_stop_uses_only_complete_live_speaker_results() {
+        let mut t = Timeline {
+            separate: true,
+            status: Some("ready"),
+            ..Default::default()
+        };
+        t.extend(1000, vec![(0, 900, 1)]).unwrap();
+        assert!(t.complete_through(1000));
+        assert!(!t.complete_through(1050));
+        t.deferred = true;
+        assert!(!t.complete_through(1000));
+        t.deferred = false;
+        t.status = Some("failed");
+        assert!(!t.complete_through(1000));
+    }
     fn apply(feed: &Feed, dir: &Path, through: u64, spans: Vec<Span>) -> io::Result<()> {
         apply_update(feed, dir, Update(through, spans, None))
     }
@@ -745,6 +783,8 @@ mod tests {
         {
             let c = feed.lock().unwrap();
             assert!(c.current_voice(2500).unwrap().ends_with(" 5 (?)"));
+            assert!(c.voices.complete_through(2000));
+            assert!(!reusable(&c, 2000));
             assert_eq!(c.voices.revision, 1);
             assert!(
                 c.mixed_voices()

@@ -410,7 +410,9 @@ impl Desktop {
                 ],
                 cx,
             ))
-            .child(self.small(t("Fast analyzes completed turns immediately.")))
+            .child(self.small(if self.mode()==Mode::Device {
+                tr("While listening, group updates every 8, 16 or 32 seconds. Questions and your own speech take priority.","W trybie słuchania łącz aktualizacje co 8, 16 lub 32 sekundy. Pytania i własna mowa mają priorytet.")
+            } else { t("Fast analyzes completed turns immediately.") }))
             .child(t("Compact OpenAI context at"))
             .child(self.menu(A::CompactAt, &self.prefs.compact_at.to_string(),
                 ["32000","64000","96000","128000","192000","272000"].into_iter()
@@ -479,13 +481,15 @@ impl Desktop {
                 !self.recording && installed,
                 cx,
             ))
-            .child(self.small(t(if self.accounts["nemotron"]==true {
+            .child(self.small(if self.accounts["nemotron"]==true && matches!(self.mode(),Mode::Device|Mode::Private) {
+                tr("Keep live speaker labels at Stop. Refine them later in Quality.","Po zatrzymaniu zachowaj oznaczenia mówców na żywo. Możesz je dopracować w zakładce Jakość.")
+            } else {t(if self.accounts["nemotron"]==true {
                 "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority."
             } else if installed {
                 "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."
             } else {
                 "Run speakers.ps1 to install local speaker detection, then restart Minuta."
-            })))
+            })}))
             .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
         if self.ui.pair {
             d = d.child(self.field("pair", t("Remote speaker")));

@@ -76,6 +76,23 @@ impl Desktop {
         if row.manual_edit.is_some() {
             return d.child(self.small(tr("Manually edited", "Poprawiono ręcznie")));
         }
+        let astra = tr("Reinterpret with Astra", "Rozpoznaj z Astrą");
+        d = d
+            .child(
+                self.control(
+                    A::RetryAstra,
+                    astra,
+                    false,
+                    self.busy.is_none() && !self.session.stopping,
+                    cx,
+                )
+                .w_full()
+                .label(astra),
+            )
+            .child(self.small(tr(
+                "Selected audio and vocabulary to OpenAI · Codex plan",
+                "Wybrany fragment i słownik do OpenAI · plan Codex",
+            )));
         let label = tr(
             "Reinterpret this turn from audio",
             "Rozpoznaj wypowiedź ponownie",
@@ -116,7 +133,12 @@ impl Desktop {
         }
     }
 
-    pub(super) fn retry_audio(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn retry_audio(
+        &mut self,
+        astra: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let Some((i, line)) = self.speaker_target.as_ref() else {
             return Ok(());
         };
@@ -146,20 +168,23 @@ impl Desktop {
             .unwrap()
             .as_ref()
             .filter(|s| s.meeting.id == id)
-            .map(|s| (s.audio_file.clone(), s.feed.lock().unwrap().offset_ms));
+            .map(|s| (s.audio_file.clone(), s.feed.clone()));
         let task = if active.is_some() {
             "reinterpret_live"
         } else {
             "reinterpret"
         };
-        let active = active.filter(|(_, offset)| row.span.is_some_and(|s| s.start >= *offset));
-        if let Some((_, offset)) = &active {
+        let active = active.filter(|(_, feed)| {
+            row.span
+                .is_some_and(|s| s.start >= feed.lock().unwrap().offset_ms)
+        });
+        if let Some((_, feed)) = &active {
             crate::quality::context::for_row(
                 &mut settings.context,
                 &row,
                 &self.turns,
                 &self.lines,
-                *offset,
+                feed.lock().unwrap().offset_ms,
             );
         }
         settings.context.push('\n');
@@ -193,7 +218,14 @@ impl Desktop {
         });
         let turn_id = row.turn_id;
         let proofreader = self.preview_model(line, cx);
-        self.meeting_event(json!({"kind":"reinterpret_requested","turn_id":turn_id}));
+        let engine = if astra {
+            "gpt-6.3-astra"
+        } else {
+            "gpt-transcribe"
+        };
+        self.meeting_event(
+            json!({"kind":"reinterpret_requested","turn_id":turn_id,"model":engine}),
+        );
         self.task(
             w,
             cx,
@@ -201,6 +233,14 @@ impl Desktop {
                 let result: Result<String> = async {
                     let dir = store::folder(&b.root, &id)?;
                     let pcm = crate::quality::Archive::selected_audio(&dir, index, &row, active, &mut settings.context)?;
+                    if astra {
+                        return crate::quality::reinterpret_astra(&pcm,&settings,|charge| {
+                            crate::update_bill(&b,&dir,&id,|report| {
+                                report.astra(charge,true);
+                                Ok(())
+                            })
+                        }).await;
+                    }
                     let mut sent = 0;
                     let response = live::replay(&settings, &pcm, &mut sent).await;
                     if sent > 0 {
@@ -229,7 +269,7 @@ impl Desktop {
                 }
                 .await;
                 crate::diagnostics::meeting_event(&b.root,&id,json!({
-                    "kind":"reinterpret_result","turn_id":turn_id,
+                    "kind":"reinterpret_result","turn_id":turn_id,"model":engine,
                     "outcome":match &result { Ok(words) if *words==wording(row.visible())=>"unchanged", Ok(_)=>"proposed",Err(_)=>"failed" },
                     "proposal":result.as_ref().ok()
                 }));

@@ -740,6 +740,8 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
         "turns":changed.then(||c.turns()),
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
+        "remote_speech_end":c.remote_speech_end.map(|t|t+c.offset_ms),
+        "remote_processed":c.remote_processed.map(|t|t+c.offset_ms),
         "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
     }))
 }
@@ -848,8 +850,10 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         errors.extend(quality.err());
         errors.extend(store::export(&dir).err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
-        let speakers=ready && use_speakers && c.spans.keys().any(|&(_,src)|src==1);
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"ms":meeting.duration,"astra_failed":rolling_error.is_some()}))
+        let last_computer=c.spans.iter().filter_map(|(&(_,src),&(end,_))|(src==1).then_some(end)).max();
+        let speakers=ready && use_speakers && last_computer.is_some();
+        let live_track=speakers && last_computer.is_some_and(|end|voices::reusable(&c, end));
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"live_track":live_track,"ms":meeting.duration,"astra_failed":rolling_error.is_some()}))
     }
     .await;
     *app.processing.lock().unwrap() = false;

@@ -37,6 +37,9 @@ pub(super) fn alias(memory: &Value, title: &str) -> Option<String> {
     let mut id = None;
     for entry in memory["merges"].as_array().into_iter().flatten() {
         if hint_key(entry["source"]["title"].as_str()?) == title
+            || entry["previous_title"]
+                .as_str()
+                .is_some_and(|s| hint_key(s) == title)
             || id.is_some_and(|s: &str| entry["from"] == s)
         {
             id = entry["to"].as_str();
@@ -214,6 +217,11 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
         return Err(unavailable());
     }
     let dest = &mut board.topics[at];
+    if entry["new_title"] == dest.title
+        && let Some(previous) = entry["previous_title"].as_str()
+    {
+        dest.title = previous.to_owned();
+    }
     for key in entry["facts"].as_array().into_iter().flatten() {
         if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
             let mut fact = dest.related.remove(i);
@@ -433,61 +441,154 @@ impl Desktop {
         }
         d
     }
+    pub(super) fn command_topics(&self) -> Vec<Value> {
+        self.topics
+            .topics
+            .iter()
+            .map(|t| json!({"id":topic_key(t),"title":t.title,"status":t.status}))
+            .collect()
+    }
+    pub(super) fn targets_current(&self, intent: &actions::Intent, snapshot: &[Value]) -> bool {
+        use actions::VoiceAction::*;
+        if intent.action == UndoMerge {
+            return snapshot == self.command_topics();
+        }
+        if intent.topic_ids.is_empty() {
+            return true;
+        }
+        let current = self.command_topics();
+        intent.topic_ids.iter().all(|id| {
+            let Some(prior) = snapshot.iter().find(|t| t["id"] == *id) else {
+                return false;
+            };
+            current.contains(prior)
+        })
+    }
+
+    pub(super) fn topic_command(
+        &mut self,
+        intent: actions::Intent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        use actions::VoiceAction::*;
+        let action = intent.action;
+        match (action, intent.topic_ids.as_slice()) {
+            (MergeTopics, [dest, from @ ..]) if !from.is_empty() => {
+                self.merge_group(from, dest, &intent.text, w, cx)
+            }
+            (UndoMerge, []) => self.change_merge(true, w, cx),
+            (CoverTopic | DeferTopic | ReopenTopic, [id]) => {
+                let at = index(&self.topics, id).ok_or_else(unavailable)?;
+                self.command(
+                    match action {
+                        CoverTopic => A::Cover(at),
+                        DeferTopic => A::Later(at),
+                        _ => A::Reopen(at),
+                    },
+                    w,
+                    cx,
+                )?;
+                self.reveal_topic(at, w);
+                self.ui.confirm(tr("Topic updated", "Zaktualizowano temat"));
+                Ok(())
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
     pub(super) fn change_merge(
         &mut self,
         undoing: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if undoing {
+            let last = journal(&self.topics).last().ok_or_else(unavailable)?;
+            let to = last["to"].as_str().ok_or_else(unavailable)?.to_owned();
+            self.merge_group(&[], &to, "", w, cx)
+        } else {
+            let (from, to) = self.session.merge_pair.clone();
+            self.merge_group(&[from], &to, "", w, cx)
+        }
+    }
+
+    // Stage every source before publishing any changes. Keep one journal entry
+    // per source so the existing Undo action restores links in reverse order.
+    fn merge_group(
+        &mut self,
+        sources: &[String],
+        to: &str,
+        title: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let undoing = sources.is_empty();
         let mut next = self.topics.clone();
-        let (a, b) = if undoing {
+        let mut hints = self.hints.clone();
+        let mut affected = Vec::new();
+        if undoing {
             let last = journal(&next).last().ok_or_else(unavailable)?;
-            let pair = (
-                last["from"].as_str().unwrap_or_default().to_owned(),
-                last["to"].as_str().unwrap_or_default().to_owned(),
-            );
+            let from = last["from"].as_str().ok_or_else(unavailable)?.to_owned();
+            let moved = last["unrecorded"].as_array().cloned().unwrap_or_default();
             undo(&mut next)?;
             conversation::reconcile_turns(&mut next, &self.transcript, &self.turns);
-            pair
-        } else {
-            let (a, b) = self.session.merge_pair.clone();
-            combine(&mut next, &a, &b)?;
-            (a, b)
-        };
-        let old = self.hints.clone();
-        let moved = if undoing {
-            journal(&self.topics)
-                .last()
-                .and_then(|e| e["unrecorded"].as_array())
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            let ids = old
-                .iter()
-                .filter(|h| h.record.is_none() && h.topic == a)
-                .map(|h| json!([h.hint_id, h.text]))
-                .collect::<Vec<_>>();
-            if let Some(last) = next.memory["merges"]
-                .as_array_mut()
-                .and_then(|l| l.last_mut())
-            {
-                last["unrecorded"] = json!(ids);
+            for h in &mut hints {
+                if h.record.is_none()
+                    && h.topic == to
+                    && moved.contains(&json!([h.hint_id, h.text]))
+                {
+                    h.topic.clone_from(&from);
+                }
             }
-            ids
-        };
-        for h in &mut self.hints {
+            affected.push(from);
+        } else {
+            for from in sources {
+                combine(&mut next, from, to)?;
+                let mut moved = Vec::new();
+                for h in &mut hints {
+                    if h.record.is_none() && h.topic == *from {
+                        moved.push(json!([h.hint_id, h.text]));
+                        h.topic = to.to_owned();
+                    }
+                }
+                next.memory["merges"]
+                    .as_array_mut()
+                    .and_then(|v| v.last_mut())
+                    .ok_or_else(unavailable)?["unrecorded"] = json!(moved);
+                affected.push(from.clone());
+            }
+            if !title.is_empty() {
+                let at = index(&next, to).ok_or_else(unavailable)?;
+                if next
+                    .topics
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != at && hint_key(&t.title) == hint_key(title))
+                {
+                    return Err(unavailable());
+                }
+                let dest = &mut next.topics[at];
+                let entry = next.memory["merges"]
+                    .as_array_mut()
+                    .and_then(|v| v.last_mut())
+                    .ok_or_else(unavailable)?;
+                entry["previous_title"] = json!(dest.title);
+                entry["new_title"] = json!(title);
+                dest.fields.insert("id".into(), json!(to));
+                dest.title = title.to_owned();
+            }
+        }
+        for h in &mut hints {
             if let Some(id) = h
                 .record
                 .and_then(|i| opportunities::history(&next).get(i))
                 .and_then(|v| v["id"].as_str())
             {
-                h.topic = id.into();
-            } else if undoing && h.topic == b && moved.contains(&json!([h.hint_id, h.text])) {
-                h.topic.clone_from(&a);
-            } else if !undoing && h.topic == a {
-                h.topic.clone_from(&b);
+                h.topic = id.to_owned();
             }
         }
+        let old = std::mem::replace(&mut self.hints, hints);
         if let Err(e) = self.commit_topics(next, cx) {
             self.hints = old;
             return Err(e);
@@ -501,13 +602,15 @@ impl Desktop {
         } else {
             "topic_merge"
         });
-        self.meeting_event(
-            json!({"kind":if undoing{"merge_undone"}else{"topics_merged"},"from":a,"to":b}),
-        );
+        for from in &affected {
+            self.meeting_event(
+                json!({"kind":if undoing{"merge_undone"}else{"topics_merged"},"from":from,"to":to}),
+            );
+        }
         if self.ui.modal == Some(Page::Merge) {
             self.close_modal(w, cx);
         }
-        if let Some(i) = index(&self.topics, if undoing { &a } else { &b }) {
+        if let Some(i) = index(&self.topics, if undoing { &affected[0] } else { to }) {
             self.reveal_topic(i, w);
         }
         self.ui.confirm(if undoing {

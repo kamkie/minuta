@@ -499,6 +499,8 @@ pub struct Captions {
     pub preload: Option<crate::voices::Preload>,
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
+    pub remote_speech_end: Option<u64>,
+    pub remote_processed: Option<u64>,
     identities: attribution::Identities,
     pub(crate) private: bool,
     pub mute: MuteHistory,

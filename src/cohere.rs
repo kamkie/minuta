@@ -212,6 +212,7 @@ struct Phrase {
     quiet: usize,
     next_preview: usize,
     previous: String,
+    voiced: usize,
 }
 const SECOND: usize = 24_000;
 impl Phrase {
@@ -227,8 +228,28 @@ impl Phrase {
             self.next_preview = SECOND;
         }
         self.pcm.extend_from_slice(&p.pcm);
+        self.voiced += usize::from(speech);
         self.quiet = if speech { 0 } else { self.quiet + 1 };
         self.quiet >= if adaptive { 15 } else { 12 } || self.pcm.len() >= 8 * SECOND
+    }
+    // A click can open the mic detector. Check whether almost all the
+    // energy was in a single 20 ms burst, including across packet edges.
+    fn isolated_click(&self) -> bool {
+        if self.voiced > 3 {
+            return false;
+        }
+        let mut recent = [0u64; 4];
+        let (mut total, mut peak) = (0, 0);
+        for (i, chunk) in self.pcm.chunks(SECOND / 200).enumerate() {
+            let energy = chunk
+                .iter()
+                .map(|&x| i64::from(x).pow(2) as u64)
+                .sum::<u64>();
+            recent[i % 4] = energy;
+            total += energy;
+            peak = peak.max(recent.iter().sum::<u64>());
+        }
+        peak * 10 > total * 7
     }
     async fn publish(
         &mut self,
@@ -241,6 +262,14 @@ impl Phrase {
         let Some(start) = self.start else {
             return Ok(());
         };
+        if source == 0 && self.previous.is_empty() && self.isolated_click() {
+            if finish {
+                *self = Self::default();
+            } else {
+                self.next_preview = self.pcm.len() + SECOND;
+            }
+            return Ok(());
+        }
         let end = start + self.pcm.len() as u64 / 24;
         let audio = &self.pcm[..self.pcm.len().min(8 * SECOND)];
         let reading = match engine.decode(audio, finish && self.quiet > 0).await {
@@ -297,6 +326,10 @@ pub async fn stream(
         let p = match timeout(Duration::from_millis(750), rx.recv()).await {
             Ok(Some(p)) => p,
             result => {
+                if source == 1 {
+                    // Input stopped. Silence now follows the recording clock.
+                    feed.lock().unwrap().remote_processed = None;
+                }
                 phrase.publish(&engine, feed, dir, source, true).await?;
                 if result.is_ok() {
                     return Ok(());
@@ -317,6 +350,13 @@ pub async fn stream(
         } else {
             live::rms(&p.pcm) > 115.
         };
+        if source == 1 {
+            let mut captions = feed.lock().unwrap();
+            captions.remote_processed = next_ms;
+            if speech {
+                captions.remote_speech_end = next_ms;
+            }
+        }
         let finish = phrase.push(&p, speech, adaptive);
         // Coalesce stale previews under load. A final always reaches the worker.
         if finish
@@ -333,6 +373,68 @@ pub async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_speech_survives_a_click_across_packet_boundaries() {
+        let mut phrase = Phrase {
+            pcm: vec![0; SECOND],
+            voiced: 2,
+            ..Default::default()
+        };
+        phrase.pcm[1080..1320].fill(4000);
+        assert!(phrase.isolated_click());
+        phrase.pcm[1500..3900].fill(1500);
+        assert!(!phrase.isolated_click());
+        phrase.pcm.fill(500);
+        assert!(!phrase.isolated_click());
+    }
+
+    #[tokio::test]
+    #[ignore = "Local dual-channel Minuta test recording via MINUTA_FLOW_DIR"]
+    async fn home_office_echo_replay() {
+        let path = PathBuf::from(std::env::var_os("MINUTA_FLOW_DIR").unwrap()).join("audio.flac");
+        let packets = crate::audio::replay_packets(&path);
+        let (tx, mut rx) = mpsc::channel(packets.len());
+        for packet in packets.into_iter().filter(|p| p.source == 0) {
+            tx.try_send(packet).ok().unwrap();
+        }
+        drop(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        stream(
+            0,
+            &mut rx,
+            &feed,
+            dir.path(),
+            Engine::start().await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let c = feed.lock().unwrap();
+        assert!(c.error.is_none());
+        let starts = c.lines.keys().map(|k| k.0).collect::<Vec<_>>();
+        println!("Mic turns {} at {starts:?}", starts.len());
+        for (lo, hi) in [
+            (118850, 124000),
+            (130000, 139000),
+            (372600, 373750),
+            (445000, 447000),
+        ] {
+            assert!(
+                !starts.iter().any(|t| (lo..hi).contains(t)),
+                "unexpected mic turn near {lo}"
+            );
+        }
+        for ms in [
+            116150, 124100, 126800, 143950, 155900, 181800, 203200, 221650, 373800, 491000, 627450,
+        ] {
+            assert!(
+                starts.iter().any(|t| t.abs_diff(ms) <= 500),
+                "missing speech near {ms}"
+            );
+        }
+    }
+
     #[test]
     fn recovery_changes_the_outage_notice_and_preserves_other_errors() {
         let feed = Feed::default();

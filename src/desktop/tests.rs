@@ -117,7 +117,7 @@ fn muted_voice_preserves_drafts(cx: &mut gpui_kit::TestAppContext) {
             v.set("manual","Draft",w,cx);
             v.set("topic","Unfinished",w,cx);
             for (action,text) in [(VoiceAction::Note,"44 ms"),(VoiceAction::AddTopic,"Budget")] {
-                v.execute_voice(Intent{action,text:text.into()},w,cx).unwrap();
+                v.execute_voice(Intent{action,text:text.into(),topic_ids:vec![]},w,cx).unwrap();
             }
             assert_eq!(v.get("manual",cx),"Draft\n44 ms");
             assert_eq!(v.get("topic",cx),"Unfinished");
@@ -1047,6 +1047,7 @@ fn archived_transcript_scrollbar_moves_and_exposes_audio_retry(cx: &mut TestAppC
         w.click("TurnActions(true)", cx);
         w.render_frame(cx);
         assert_eq!(w.find_all("RetryAudio").len(), 1);
+        assert_eq!(w.find_all("RetryAstra").len(), 1);
         w.press("escape", cx);
         assert!(entity.read(cx).session.turn_menu.is_none());
     });
@@ -1953,6 +1954,7 @@ fn private_voice_and_notifications_keep_controls_in_place(cx: &mut TestAppContex
             v.execute_voice(
                 Intent {
                     action: VoiceAction::Note,
+                    topic_ids: vec![],
                     text: "Memo".into(),
                 },
                 w,
@@ -4098,6 +4100,138 @@ fn live_goal_respects_dismissal_and_manual_text(cx: &mut TestAppContext) {
             v.topics.memory["suggested_goal"] = serde_json::json!("Compare prices");
             v.adopt_goal(w, cx).unwrap();
             assert_eq!(v.get("goal", cx), "Compare sleeper fares");
+        })
+    });
+}
+
+#[test]
+fn local_profiles_only_reuse_ready_speakers() {
+    use super::Mode;
+    let ready = serde_json::json!({"live_track":true});
+    assert!(Mode::Device.reuse_live_track(&ready) && Mode::Private.reuse_live_track(&ready));
+    assert!(!Mode::Custom.reuse_live_track(&ready));
+    assert!(!Mode::Device.reuse_live_track(&serde_json::Value::Null));
+}
+
+#[tokio::test]
+#[ignore = "Synthetic Polish voice command with the personal ChatGPT plan"]
+async fn explicit_topic_route_replay() {
+    let root = std::path::PathBuf::from(std::env::var_os("MINUTA_PROFILE_ROOT").unwrap());
+    assert_eq!(crate::chatgpt::status(&root, "personal")["plan"], true);
+    let account = crate::notes::Account {
+        root: &root,
+        profile: "personal",
+    };
+    let extra = crate::notes::Extra {
+        context: serde_json::json!({"topics":[{"id":"a","title":"Audio cost","status":"open"},{"id":"b","title":"Thinking cost","status":"open"},{"id":"c","title":"Koszt","status":"open"}]}),
+        ..Default::default()
+    };
+    for (route, existing) in [("explicit", true), ("explicit", false), ("", false)] {
+        let mut extra = crate::notes::Extra {
+            context: extra.context.clone(),
+            ..Default::default()
+        };
+        if !existing {
+            extra.context["topics"].as_array_mut().unwrap().pop();
+        }
+        let result = crate::notes::ask(
+            &account,
+            "gpt-6.1-terra",
+            "voice",
+            route,
+            "",
+            "Minuta, połącz tematy audio cost i thinking cost w jeden temat Koszt.",
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .map_err(crate::notes::Failure::message)
+        .unwrap();
+        assert!(result.plan);
+        let reply = result.text.unwrap();
+        println!("Routed synthetic merge: {reply}");
+        let intent = Intent::parse(&reply).unwrap();
+        assert_eq!(intent.action, VoiceAction::MergeTopics);
+        if existing {
+            assert_eq!(intent.topic_ids[0], "c");
+            assert_eq!(intent.topic_ids.len(), 3);
+        } else {
+            assert_eq!(intent.topic_ids.len(), 2);
+            assert_eq!(intent.text, "Koszt");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            let topics = v.command_topics();
+            let merge = || {
+                Intent::parse(
+                    r#"{"action":"merge_topics","topic_ids":["budget","cost","roll"],"text":"Koszt"}"#,
+                )
+                .unwrap()
+            };
+            assert!(v.targets_current(&merge(), &topics));
+            let bad = Intent::parse(
+                r#"{"action":"merge_topics","topic_ids":["budget","cost","gone"],"text":""}"#,
+            )
+            .unwrap();
+            assert!(!v.targets_current(&bad, &topics));
+            assert!(v.execute_voice(bad, w, cx).is_err());
+            assert_eq!(v.command_topics(), topics);
+            assert_eq!(v.hints[0].topic, "cost");
+            v.execute_voice(merge(), w, cx).unwrap();
+            assert_eq!(v.hints[0].topic, "budget");
+            assert_eq!(v.topics.topics.len(), 1);
+            assert!(!v.targets_current(&merge(), &topics));
+            assert_eq!(v.topics.topics[0].title, "Koszt");
+            let before=v.topics.topics.clone();
+            let turns=[serde_json::json!({"index":0,"turn_id":77,"text":"Add storage","speaker":"Ada","time":"00:12"})];
+            let update=serde_json::json!({"changes":[{"title":"Budget review","turn_id":77,"quote":"Add storage","text":"Include storage","kind":"observation"}]});
+            super::conversation::merge(&mut v.topics,&before,&turns,0..1,&update,Some("")).unwrap();
+            assert_eq!(v.topics.topics.len(),1);
+            assert!(v.topics.topics[0].related.iter().any(|h|h.text=="Include storage"));
+            assert_eq!(
+                crate::store::topics(&v.backend.root.join(ID))
+                    .unwrap()
+                    .topics
+                    .len(),
+                1
+            );
+            for _ in 0..2 {
+                v.execute_voice(
+                    Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).unwrap(),
+                    w,
+                    cx,
+                )
+                .unwrap();
+            }
+            assert_eq!(v.hints[0].topic, "cost");
+            assert_eq!(v.topics.topics.len(), 3);
+            assert_eq!(v.command_topics(), topics);
+            assert!(super::merge::alias(&v.topics.memory,"budget review").is_none());
+            for (command, state) in [
+                ("cover_topic", "covered"),
+                ("defer_topic", "deferred"),
+                ("reopen_topic", "open"),
+            ] {
+                let intent = Intent::parse(
+                    &serde_json::json!({"action":command,"topic_ids":["cost"],"text":""})
+                        .to_string(),
+                )
+                .unwrap();
+                v.execute_voice(intent, w, cx).unwrap();
+                assert!(
+                    v.command_topics()
+                        .iter()
+                        .any(|t| t["id"] == "cost" && t["status"] == state)
+                );
+            }
         })
     });
 }

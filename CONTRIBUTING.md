@@ -112,6 +112,8 @@ To test live Astra corrections with the same recording, run `cargo test --locked
 | `./tests/voices.ps1 -HomeDir ./dist` | Replays alternating UK and US English SAPI voices at real speed through Whisper and local speaker detection. Prepare both runtimes in the same folder using `./whisper.ps1` and `./pyannote.ps1`. See [local speaker detection](docs/USER_GUIDE.md#local-speaker-detection-experimental). |
 | `cargo test --locked --release updates::tests::public_release -- --ignored --nocapture` | Downloads the latest public GitHub EXE and checks its metadata and SHA-256 without installing it. |
 
+The optional `home_office_echo_replay` test reads the December 29 dual-channel Minuta test from `MINUTA_FLOW_DIR` with Cohere installed under `MINUTA_TEST_HOME`. It checks microphone turn starts against commentary, isolated clicks and reflected playback. `single_astra_audio_replay` sends a synthetic mono 24 kHz PCM16 WAV from `MINUTA_ASTRA_WAV` through the local Codex plan. `explicit_topic_route_replay` sends a synthetic Polish command and three topic titles using the personal ChatGPT plan in `MINUTA_PROFILE_ROOT` (the meetings directory).
+
 Other ignored tests have their own prerequisites, including provider credentials or a local meeting archive. Check the individual test before running it.
 
 To time local account checks, audio enumeration and meeting metadata reads separately, set `MINUTA_TEST_MEETINGS` to the directory containing the meeting folders, and `MINUTA_TEST_HOME` to the Minuta installation folder. Run `cargo test --locked --release profile_startup -- --ignored --nocapture`. Compare with the [application log](docs/USER_GUIDE.md) for elapsed startup times including window creation.
