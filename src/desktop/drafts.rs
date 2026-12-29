@@ -75,6 +75,13 @@ impl Desktop {
         }
     }
 
+    // A draft may complete while Stop drains the last words or board
+    // update. Once final synthesis has started the bill still belongs to
+    // the original meeting but its draft is no longer a UI result.
+    pub(super) fn accepting_drafts(&self) -> bool {
+        self.recording || self.session.finishing && self.end_after
+    }
+
     pub(super) fn live_drafts(&self, cx: &App) -> bool {
         self.astra_notes(cx) && self.draft_mode() != "after"
     }
@@ -166,9 +173,16 @@ impl Desktop {
                 if v.generation != generation {
                     return;
                 }
+                v.session.drafts.writing = false;
+                if !v.accepting_drafts() {
+                    let duration = start.elapsed().as_millis();
+                    v.log_fields(
+                        json!({"kind":"draft_superseded","mode":"digest","duration_ms":duration}),
+                    );
+                    return;
+                }
                 let now = v.ms();
                 let drafts = &mut v.session.drafts;
-                drafts.writing = false;
                 let ok = match result.map_err(notes::Failure::from).and_then(|r| r) {
                     Ok(draft) if !draft.text.trim().is_empty() => {
                         drafts.failures = 0;

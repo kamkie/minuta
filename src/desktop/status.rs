@@ -43,7 +43,6 @@ impl Desktop {
             || !self.streams.is_empty()
             || self.session.finishing
             || self.session.drafts.refining
-            || (!self.recording && self.session.drafts.writing)
     }
     pub(super) fn phase(&self) -> Option<&'static str> {
         if self.session.stopping {
@@ -67,9 +66,6 @@ impl Desktop {
                 "Refining transcript speaker labels…",
                 "Doprecyzowuję oznaczenia mówców w transkrypcji…",
             ),
-            _ if self.session.drafts.writing => {
-                tr("Finishing the Astra draft…", "Kończę szkic Astry…")
-            }
             _ => return None,
         })
     }

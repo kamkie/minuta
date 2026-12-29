@@ -460,8 +460,16 @@ fn live_astra_profile_and_draft_lifecycle(cx: &mut TestAppContext) {
             assert!(v.session.drafts.ready.is_some());
             v.captions("[00:00] Ja (muted) · Spoken\n[00:03] Ada · New".into(), cx);
             assert!(v.session.drafts.ready.is_none());
-            v.session.drafts.refining = true;
+            v.session.drafts.writing = true;
             v.recording = false;
+            v.end_after = true;
+            v.session.finishing = true;
+            assert!(v.accepting_drafts());
+            v.end_after = false;
+            assert!(!v.accepting_drafts());
+            v.session.finishing = false;
+            assert!(!v.working());
+            v.session.drafts.refining = true;
             assert!(v.working());
             assert!(v.phase().is_some());
         });
