@@ -168,7 +168,7 @@ pub(super) fn exchange(samples: &[Sample], index: usize) -> Option<(usize, usize
             < 2
             || others
                 .iter()
-                .any(|s| target.score(s).max(seed.score(s)) > score - 0.10)
+                .any(|s| s.voice != seed.voice && target.score(s).max(seed.score(s)) > score - 0.10)
         {
             continue;
         }
@@ -286,7 +286,7 @@ mod tests {
         turns[2].cluster = Some(1);
         turns.push(sample(8000, 5, 1.));
         for outside in [None, Some(0), Some(2)] {
-            turns[4] = sample(8000, 5, 0.);
+            turns[4] = sample(8000, 5, 1.);
             turns[4].cluster = outside;
             assert_eq!(exchange(&turns, 3), Some((5, 1)));
             assert!(!supports_pair(&turns, 4, 1, 3));
