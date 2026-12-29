@@ -329,11 +329,17 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
 }
 
 impl Desktop {
-    fn bill(&self, cx: &Context<Self>) -> Div {
+    fn bill(&self, width: f32, cx: &Context<Self>) -> (Div, f32) {
         let c = cx.theme().colors;
         if !self.meter["costs"].is_object() {
-            return div();
+            return (div(), 0.);
         }
+        let metrics = super::billing::meeting_metrics(&self.meter["costs"], self.ms());
+        let details = metrics
+            .iter()
+            .map(|(k, v)| format!("{k}  {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let bar = self
             .control(
                 A::Bill,
@@ -343,6 +349,8 @@ impl Desktop {
                 cx,
             )
             .max_w(relative(1.))
+            .tooltip(details)
+            .px_1()
             .h_auto()
             .min_h(px(30.))
             .py_1()
@@ -350,35 +358,73 @@ impl Desktop {
             .border_1()
             .border_color(c.border)
             .text_xs();
-        let metrics = super::billing::meeting_metrics(&self.meter["costs"], self.ms());
-        let mut items = row().min_w_0().flex_wrap().gap_1();
-        for (i, (name, value)) in metrics.into_iter().enumerate() {
-            items = items.child(
-                row()
-                    .gap_1p5()
-                    .px_2()
-                    .when(i > 0, |cell| cell.border_l_1().border_color(c.border))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(c.muted_foreground)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(value),
-                    )
-                    .id(("bill-metric", i))
-                    .test_support(),
-            );
+        // Only the available space chooses the layout. New digits, partial
+        // estimates and missing readings must not push another cell down.
+        let inline = width >= 900.;
+        let columns = if width >= 600. { 4 } else { 2 };
+        let compact = ((width - 40.).max(0.) / columns as f32).min(168.);
+        let mut items = column().gap_1();
+        for (r, group) in metrics.chunks(columns).enumerate() {
+            let mut strip = row();
+            for (j, (name, value)) in group.iter().enumerate() {
+                let i = r * columns + j;
+                let cell_width = if inline {
+                    [178., 193., 201., 281.][i]
+                } else {
+                    compact
+                };
+                let cell = if inline {
+                    row().gap_1()
+                } else {
+                    column().items_end()
+                };
+                strip = strip.child(
+                    cell.w(px(cell_width))
+                        .flex_none()
+                        .px_1p5()
+                        .when(j > 0, |cell| cell.border_l_1().border_color(c.border))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .truncate()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(c.muted_foreground)
+                                .child(*name),
+                        )
+                        .child(
+                            div()
+                                .when(inline, |d| d.flex_1())
+                                .when(!inline, |d| d.w_full())
+                                .min_w_0()
+                                .truncate()
+                                .text_right()
+                                .font_family("Consolas")
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(value.clone())
+                                .id(("bill-value", i))
+                                .test_support(),
+                        )
+                        .id(("bill-metric", i))
+                        .test_support(),
+                );
+            }
+            items = items.child(strip);
         }
-        row()
+        let height = if inline {
+            38.
+        } else if columns == 4 {
+            52.
+        } else {
+            90.
+        };
+        let strip = row()
             .my_1()
             .flex_shrink_0()
-            .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)))
+            .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)));
+        (strip, height)
     }
     fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
@@ -1295,14 +1341,19 @@ impl Desktop {
             .px_2p5()
             .mt_2p5()
             .child(self.deck(width, h, cx));
-        head = head.child(
-            self.small(self.audio_status().unwrap_or_default())
-                .h(px(18.))
-                .truncate()
-                .text_color(c.primary),
-        );
+        let mut header_height = if h <= 700. { 99. } else { 117. };
+        if let Some(message) = self.audio_status() {
+            head = head.child(
+                self.small(message)
+                    .h(px(18.))
+                    .truncate()
+                    .text_color(c.primary),
+            );
+            header_height += 18.;
+        }
         if self.prefs.metrics {
-            let mut meters = row().gap_3p5().py_1p5();
+            let inner = width - 20.;
+            let mut meters = row().gap_2().py_1p5().min_w_0();
             for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
                 let silent = !self.paused
                     && self.ms().saturating_sub(self.last_signal[i]) >= 5000
@@ -1327,9 +1378,23 @@ impl Desktop {
                         d.child(self.small(tr("No signal", "Brak sygnału")))
                     });
             }
-            head = head.child(meters).child(self.bill(cx));
+            // Leave room for both inputs and their no-signal warnings.
+            let together = inner >= 1020.;
+            let (bill, bill_height) = self.bill(if together { inner - 420. } else { inner }, cx);
+            let meters = meters
+                .when(together, |d| d.flex_1())
+                .id("audio-meters")
+                .test_support();
+            if together {
+                head = head.child(row().gap_3().child(meters).child(bill));
+                header_height += bill_height.max(30.);
+            } else {
+                head = head.child(meters).child(bill);
+                header_height += 30. + bill_height;
+            }
         } else {
             head = head.mb_1();
+            header_height += 4.;
         }
         let mut panes = div()
             .flex()
@@ -1360,8 +1425,7 @@ impl Desktop {
                 .bg(c.background)
                 .when(narrow, |d| d.h(relative(0.65)))
                 .when(!narrow, |d| d.w(relative(0.5)));
-            let total =
-                (h - if self.prefs.metrics { 213. } else { 140. }) * if narrow { 0.65 } else { 1. };
+            let total = (h - header_height) * if narrow { 0.65 } else { 1. };
             let hints = || self.advice(if narrow { width } else { width / 2. }, cx);
             if a && n && !self.ui.folded {
                 side = side.child(self.split(
@@ -1536,7 +1600,7 @@ impl Desktop {
                             .child(t("Resume")),
                     ),
             )
-            .child(self.bill(cx));
+            .child(self.bill(width, cx).0);
         use gpui_kit::component::tab::{Tab as PageTab, TabBar};
         let pages = [
             (Tab::Brief, tr("Note", "Notatka")),

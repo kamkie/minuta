@@ -2673,6 +2673,11 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
         (560., "en"),
         (760., "en"),
         (760., "pl"),
+        (900., "pl"),
+        (964., "pl"),
+        (1084., "pl"),
+        (1284., "pl"),
+        (1384., "pl"),
         (1600., "pl"),
         (3673., "en"),
     ] {
@@ -2694,6 +2699,13 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
             });
             w.render_frame(cx);
             let bar = w.find("Bill").bounds();
+            let meters = w.find("audio-meters").bounds();
+            if width >= 1084. {
+                assert!(meters.right() <= bar.left() && meters.size.width >= px(400.), "{width} {meters:?} {bar:?}");
+                assert!(meters.top() < bar.bottom() && meters.bottom() > bar.top());
+            } else {
+                assert!(meters.bottom() <= bar.top());
+            }
             assert!(w.find_all(("bill-metric",4usize)).is_empty());
             assert!(bar.size.width <= px(width));
             if width >= 1600. {
@@ -2711,6 +2723,24 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
                 assert!(metric.size.width > px(0.));
                 assert!(metric.left() >= bar.left() && metric.right() <= bar.right());
                 assert!(metric.top() >= bar.top() && metric.bottom() <= bar.bottom());
+            }
+            let layout = |w: &gpui_kit::Window| {
+                let cells = [0usize,1,2,3].map(|i| (w.find(("bill-metric",i)).bounds(),w.find(("bill-value",i)).bounds()));
+                (w.find("Bill").bounds(),w.find("audio-meters").bounds(),cells)
+            };
+            let before = layout(w);
+            for (i, (_,value)) in before.2.iter().enumerate() {
+                let min = [100.,100.,48.,114.][i];
+                assert!(value.size.width >= px(min),"{width} {language} {i} {value:?}");
+            }
+            for cost in [
+                serde_json::json!({}),
+                serde_json::json!({"audio_usd":0.0156, "llm_usd":0.0167, "tasks":[{"input":1000,"cached":829}]}),
+                serde_json::json!({"audio_usd":12.3456,"partial_audio":true,"llm_usd":123.4567, "tasks":[{"input":1000,"cached":1000}]}),
+            ] {
+                entity.update(cx, |v,cx| {v.meter["costs"]=cost;cx.notify();});
+                w.render_frame(cx);
+                assert_eq!(layout(w), before, "{width} {language}");
             }
         });
     }
