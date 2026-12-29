@@ -10,14 +10,38 @@ pub(super) struct Drafts {
     pub ready: Option<notes::Draft>,
     pub writing: bool,
     next: u64,
+    failures: u32,
     pub refining: bool,
     prepared: Option<Refinement>,
 }
 
 impl Drafts {
+    pub(super) fn unavailable(&self) -> bool {
+        self.next == u64::MAX
+    }
+    fn failed(&mut self, now: u64, error: &notes::Failure) {
+        self.next = if matches!(error, notes::Failure::Transient(_)) {
+            let delay = 30_000u64 << self.failures.min(3);
+            self.failures = self.failures.saturating_add(1);
+            now.saturating_add(delay)
+        } else {
+            u64::MAX
+        };
+    }
     pub(super) fn next_after(&mut self, ms: u64) {
         self.next = ms.saturating_add(INTERVAL);
     }
+}
+
+#[test]
+fn draft_retry_is_bounded_and_distinguishes_terminal_failure() {
+    let mut d = Drafts::default();
+    for delay in [30_000, 60_000, 120_000, 240_000, 240_000] {
+        d.failed(400, &notes::Failure::Transient("offline".into()));
+        assert_eq!(d.next, delay + 400);
+    }
+    d.failed(400, &notes::Failure::Other("account".into()));
+    assert!(d.unavailable());
 }
 
 struct Refinement {
@@ -113,7 +137,7 @@ impl Desktop {
                     root: &b.root,
                     profile: &account,
                 };
-                let result = notes::ask(
+                let result = match notes::ask(
                     &key,
                     &model,
                     "digest",
@@ -125,30 +149,42 @@ impl Desktop {
                     |_| {},
                 )
                 .await
-                .map_err(notes::Failure::message)?;
+                {
+                    Ok(reply) => reply,
+                    Err(error) => return Ok(Err(error)),
+                };
                 crate::update_bill(&b, &dir, &id, |report| {
                     report.record("digest", &model, result.charge, result.plan);
                     Ok(())
                 })?;
-                let text = result.text?;
-                Ok(notes::Draft { speech, text })
+                Ok(result
+                    .text
+                    .map(|text| notes::Draft { speech, text })
+                    .map_err(notes::Failure::from))
             },
             move |v, result, _, cx| {
                 if v.generation != generation {
                     return;
                 }
+                let now = v.ms();
                 let drafts = &mut v.session.drafts;
                 drafts.writing = false;
-                let ok = match result {
+                let ok = match result.map_err(notes::Failure::from).and_then(|r| r) {
                     Ok(draft) if !draft.text.trim().is_empty() => {
+                        drafts.failures = 0;
                         let current = notes::speech(&v.transcript, &v.turns);
                         if draft.tail(&current).is_some() {
                             drafts.ready = Some(draft);
                         }
                         true
                     }
-                    _ => {
-                        drafts.next = u64::MAX;
+                    Ok(_) => {
+                        drafts.failed(now, &notes::Failure::Transient(String::new()));
+                        false
+                    }
+                    Err(error) => {
+                        drafts.failed(now, &error);
+                        v.message = error.message();
                         false
                     }
                 };
