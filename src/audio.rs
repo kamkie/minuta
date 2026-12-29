@@ -816,11 +816,17 @@ impl PlaybackEcho {
         // A room reflection rarely matches sample-for-sample. Check a shorter
         // window too, with a tighter level guard on the current packet.
         let speech_power = frames.len() as f32 * (115. / i16::MAX as f32).powi(2);
+        // Preserve a sustained quiet voice too. After its onset it will
+        // already be included in the rolling low-frequency baseline.
+        let bass_match =
+            self.remaining > 0 && low_power > 0. && self.matches_bass(&bass, low_power * 12.);
+        if self.remaining > 0 && low_power > speech_power && fraction > 0.35 && !bass_match {
+            return 1.;
+        }
         let reflected = |s: &Self, threshold| {
             s.remaining > ROOM_MEMORY - 11
                 && mic_power <= 25. * speech_power
-                && low_power > 0.
-                && s.matches_bass(&bass, low_power * 12.)
+                && bass_match
                 && s.reflected_burst(energy, threshold)
         };
         if self.remaining > 0
@@ -1425,7 +1431,12 @@ mod tests {
                     let delayed = |ms| n.checked_sub(ms * 24usize).map_or(0., |k| signal[k]);
                     let scale = if i < 10 { 0.10 } else { 0.16 };
                     let echo = scale * (delayed(145) + delayed(153) + delayed(169));
-                    let reply = if i == 14 { 0.5 * signal[n - 400] } else { 0. };
+                    let reply = match i {
+                        14 => 0.5 * signal[n - 400],
+                        // A quiet voiced reply just above the speech threshold.
+                        15..=17 => 0.006 * (j as f32 * 0.046).sin(),
+                        _ => 0.,
+                    };
                     [echo + reply, sample]
                 })
                 .collect();
@@ -1434,7 +1445,7 @@ mod tests {
                 9 => assert_eq!(gain, 0.),
                 12 | 13 => assert!(gain <= 0.15),
                 24.. => assert_eq!(gain, 1.),
-                14 => assert_eq!(gain, 1.),
+                14..=17 => assert_eq!(gain, 1.),
                 _ => {}
             }
         }
