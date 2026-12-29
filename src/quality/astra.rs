@@ -48,6 +48,56 @@ fn eligible(t: &Turn) -> bool {
         })
 }
 
+// Gemini timestamps the arrival of hypotheses. Expand only the audio copy
+// within free space, leaving saved timestamps and the live transcript intact.
+fn align_estimates(turns: &mut [Turn], file: &str) -> Result<()> {
+    for source in 0..2 {
+        let mut last = 0;
+        let mut previous_eligible = false;
+        for t in turns
+            .iter_mut()
+            .filter(|t| t.file == file && t.source == source)
+        {
+            let allowed = eligible(t);
+            if t.estimated && allowed {
+                if t.start < last && (!previous_eligible || last - t.start > 50) {
+                    return Err(invalid());
+                }
+                t.start = t.start.saturating_sub(2000).max(last).max(t.offset);
+                // Back-to-back buffered finals may leave only a millisecond.
+                // Keep the live words when there is no usable audio left.
+                if t.end.saturating_sub(t.start) < 150 {
+                    t.end = t.end.max(last);
+                    t.start = t.end;
+                }
+            }
+            previous_eligible = allowed;
+            last = t.end;
+        }
+    }
+    Ok(())
+}
+
+fn restore_offsets(original: &Turn, audio: &Turn, reading: &mut Reading) {
+    if !original.estimated {
+        return;
+    }
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).count();
+    let new = reading
+        .parts
+        .iter()
+        .map(|p| letters(&p.text))
+        .sum::<usize>();
+    if new * 2 < letters(original.text()) {
+        reading.parts.clear();
+    }
+    for p in &mut reading.parts {
+        p.offset_ms = (audio.start + p.offset_ms)
+            .saturating_sub(original.start)
+            .min(original.end - original.start - 1);
+    }
+}
+
 fn windows(turns: &[Turn], file: &str) -> Result<Vec<Vec<usize>>> {
     let mut result = Vec::new();
     let mut offset = None;
@@ -274,7 +324,9 @@ impl Archive {
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
     ) -> Result<()> {
-        let batches = windows(&self.sheet.turns, &self.latest)?;
+        let mut audio = self.sheet.turns.clone();
+        align_estimates(&mut audio, &self.latest)?;
+        let batches = windows(&audio, &self.latest)?;
         if batches.is_empty() {
             return Err(tr(
                 "No recorded speech available for Astra.",
@@ -302,11 +354,14 @@ impl Archive {
         let mut heard = false;
         for (n, batch) in batches.iter().enumerate() {
             progress(n, batches.len());
-            let (wav, intervals) = encode(dir, &sheet.turns, batch)?;
+            let (wav, intervals) = encode(dir, &audio, batch)?;
             let response = api
                 .transcribe(wav, &intervals, &self.languages, &mut bill)
                 .await?;
-            let readings = decode(&response, &intervals)?;
+            let mut readings = decode(&response, &intervals)?;
+            for (&i, row) in batch.iter().zip(&mut readings) {
+                restore_offsets(&sheet.turns[i], &audio[i], row);
+            }
             let names = labels(&sheet.turns, batch, &readings, &mut next);
             for (&i, row) in batch.iter().zip(readings) {
                 heard |= !row.parts.is_empty();
@@ -339,6 +394,39 @@ mod tests {
         };
         t.line = t.format_line("Speaker 1 (?)", words);
         t
+    }
+
+    #[test]
+    fn astra_gemini_lead_in_stops_at_private_audio_and_keeps_buffered_finals() {
+        let mut rows = vec![
+            turn(100, "private"),
+            turn(2100, "an entire sentence"),
+            turn(3050, "reply"),
+            turn(3051, "late"),
+        ];
+        for r in &mut rows {
+            r.estimated = true;
+        }
+        rows[0].private_audio = true;
+        rows[3].end = 4051;
+        let mut audio = rows.clone();
+        align_estimates(&mut audio, "audio.flac").unwrap();
+        assert_eq!(audio[1].start, 1100);
+        assert_eq!(audio[2].start, 3100);
+        assert_eq!(windows(&audio, "audio.flac").unwrap(), [vec![1, 2]]);
+        let mut reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 1,
+                offset_ms: 1200,
+                text: "an entire sentence".into(),
+            }],
+        };
+        restore_offsets(&rows[1], &audio[1], &mut reading);
+        assert_eq!(reading.parts[0].offset_ms, 200);
+        reading.parts[0].text = "end".into();
+        restore_offsets(&rows[1], &audio[1], &mut reading);
+        assert!(reading.parts.is_empty());
     }
 
     #[test]
