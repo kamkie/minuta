@@ -1,0 +1,209 @@
+# Meeting tools
+
+[First meeting](USER_GUIDE.md) · [Hints](#hints-and-notes) · [Topics](#meeting-goal-and-topics) · [Questions](#ask-a-question) · [Voice](#hold-to-talk) · [Corrections](#review-a-transcript) · [Astra](#astra-meeting-notes)
+
+[Saved meetings](#history-and-follow-ups) · [Automatic audio checks](#automatic-audio-checks) · [Meeting data](DATA_AND_COSTS.md)
+
+## Arrange the workspace
+
+Start with **New meeting**, optionally enter a title, then select **Start recording**. The meeting list collapses to make room for the transcript. The right toolbar opens up to two panels. A third replaces the older panel. Use **Settings** to hide or restore the panels, or **Esc** to close the most recent one.
+
+Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore hints to 55% of its column. The dividers also support the arrow keys.
+
+The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
+
+## Hints and notes
+
+The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
+
+One spinner and timer in **Hints** show live analysis activity. When you hide Hints, the indicator moves to **Live notes**. Each suggestion has its own expiry bar. Hover over the list to hold incoming suggestions and countdowns while you read. Analysis continues and confirmed answers can still retire unpaused hints.
+
+Live analysis chooses the lifetime by importance. Low priority gets 15–30 seconds, normal gets 30–60 seconds and high gets 60–120 seconds. The default is 30 seconds. Unpaused hints disappear even during hover when their topic closes or Minuta recognizes that they were answered, superseded or challenged. Conversation analysis checks both standalone and topic-linked hints against new transcript evidence. A completed suggestion can disappear while its topic stays open. Minuta remembers the last twelve resolved suggestions with their evidence so the next hint can build on completed work. Editing away the evidence clears the corresponding resolution.
+
+Click a hint’s countdown to keep its wording and pause that hint after you move the pointer away. Click again to resume with the remaining time. Pausing a standalone hint pins it to a topic. **New wording** refreshes unpaused hints. **Dismiss** hides an unwanted suggestion and leaves its topic open. **Undo** restores the suggestion.
+
+Select the history icon above the live hints or **Hint history** in a saved meeting. Search the meeting’s past suggestions by wording or explanation. The list includes expired and addressed suggestions with their original times. Earlier meetings show the entries retained in their local `topics.json`.
+
+Minuta estimates your role and what you want to achieve as people speak. It keeps draft follow-ups as the speaker adds details. With automatic hints and **Suggest follow-ups while listening** enabled, Minuta can review the drafts together while you speak. A new draft can trigger one extra request even if the room goes quiet. The model can drop an answered question and ask about a remaining gap. For example, when you’re leading a design review it might ask for the trade-off behind a choice. When you’re presenting the design it might help you explain that trade-off.
+
+An automatic goal can change as the conversation becomes clearer. **Accept** or edit it to keep your wording. Use **Steer** in the question panel for private, meeting-specific guidance. **My notes** still provides personal context.
+
+### Control when suggestions appear
+
+For fewer interruptions during a presentation, turn off **Suggest follow-ups while listening**. To ask only when you need help, choose **On demand** and use **Get hint**.
+
+Open **Prompts** and edit **Topics and live notes** for the facts and follow-ups to capture. Edit **Hints** for what to say next. Existing custom prompts are preserved. **Prompts** also lets you edit wording preferences, include the latest question and answer, and choose **With new turns** or **On demand**. Automatic updates follow changes in the conversation. Live notes update with completed turns and edits to **My notes**. Minuta combines pending changes into one batch. Only one live analysis request can be in flight. A direct question or an explicit refresh can bring the next update forward. Automatic mode also processes outstanding turns when you stop. Choose **On demand** to request hints manually. When catching up after a long gap, analysis may need multiple requests.
+
+#### Timing and automatic updates
+
+In **On device**, automatic updates during continuous remote speech, including when the last analysis labeled the meeting a discussion, are grouped at intervals of 8 seconds for Fast, 16 for Balanced and 32 for Economy. Local speech, a question mark, two seconds of silence from the computer, manual hints and pending note edits can trigger earlier analysis. Stop processes remaining changes.
+
+Select **Get hint** to ask for a suggestion even while listening or waiting for an answer. The current live caption can help with an unfinished sentence. Outside passive listening, **Fast** (the default) starts analysis immediately after a completed turn. **Balanced** groups turns for 900 ms and **Economy** for 1.8 seconds. A completed remote question can bypass this wait. Minuta includes unfinished captions as context when a turn is ready or when you request help. Caption changes alone do not start analysis. A private hint can appear while you speak, as soon as the model returns its hint list and before the rest of the topic update arrives. Additional requests can increase API costs. Turn off **Suggest follow-ups while listening** for quieter presentations or choose **On demand** for manual hints only. Topics use completed turns. Conversation analysis can update or close a topic even when hints are off.
+
+For standard live analysis, choose **Live analysis · Topics and Hints** in **Models and account**. One model reads the current batch and returns topic updates, live notes and timely suggestions in one response. It can update the board without offering a hint. Minuta uses your existing Topics model and its effort setting for this shared request. Questions and final notes keep their separate models.
+
+The hints header shows when Minuta is listening, processing, waiting, retrying or paused. With metrics enabled, a countdown appears for pending work and changes to a status when the interval expires. Each visible hint keeps its own lifetime.
+
+### Live notes
+
+- **My notes** holds your own text and the questions and answers you chose to include. Select text and choose **Use selection as topic** to start a draft. Your original text stays in place.
+- **Topics** shows the current understanding of each subject and labels decisions, actions, proposals and issues. **Unanswered**, **Partial answer** and **Answered** apply to individual spoken questions. A topic can stay open after one of its questions has been answered. Expand **Discussion history** to see a timeline. Click the time to read the quotation, or ↗ to jump to the transcript. **Refresh** reviews recent turns.
+- **Private Q&A** groups your question and Minuta’s answer under the related topic. Unmatched exchanges have their own section. Choose **Ask privately** on a spoken question to draft a private question. Choose **Ask a follow-up** to continue a private thread. The composer shows the target. Use **×** or **Esc** to detach it and keep your draft. **Enter** sends and **Shift+Enter** inserts a new line. An AI response leaves the meeting question open until the participants address it. You can add selected content to your notes.
+- With **Use the latest question and answer in hints** and automatic hints enabled, completing a question triggers a hint refresh. A refined suggestion links back to the exchange. Choose **Compare previous hint** to see what changed.
+- **Hints** highlights timely suggestions from Topics. Each has its own countdown. Expiry leaves a suggestion as **Unaddressed** in its topic. **Show as hint** brings it back. **Addressed** records your confirmation. When Minuta detects a participant’s answer, the observation links to the quoted turn, even if the hint has already timed out.
+
+Computer speech participates in live topics and hints even when speakers overlap. Microphone-only recordings use individual coaching.
+
+With analysis off, you can still write notes and track topics manually.
+
+For a single final summary, set live notes to **On demand** and enable **Summarize when the meeting ends**. This makes a separate request after new audio is recorded. If the full meeting exceeds the model’s context window, Minuta passes a running digest between chunks. When full notes are off, the Markdown export includes the live board. A completed final summary takes its place in the export.
+
+## Meeting goal and topics
+
+Before a call, open **Meeting goal and topics**. During recording, expand **Meeting goal** above **My notes**. Choose **Set manually** or **Change** to edit the goal, then **Done** to save. When analysis identifies the purpose of the meeting, Minuta fills an empty goal and displays it beside the title. Expand **Meeting goal** for **Accept**, **Edit** and **Dismiss**. Clearing or dismissing it leaves the field empty. **Suggest from discussion** requests another suggestion for review. **Reference files** expands separately. The goal, topics, evidence, suggestions and pins are saved in the meeting’s local `topics.json`.
+
+**Reference files** accepts UTF-8 TXT, MD and CSV files, such as a release plan or a career path. Choose **Add folder** to attach supported files directly inside the selected directory. Subfolders are skipped. Minuta ranks excerpts locally using the recent transcript, goal, questions and open gaps. It sends up to four matching excerpts of 600 characters each, including filenames and line numbers, to live analysis and questions. **Detach** removes a file from future requests. Files detach when recording ends or the app closes. You can attach them again in history.
+
+During a presentation, Minuta can track the subjects being discussed even without a goal or a spoken question. Each topic shows what the speaker said and any remaining questions.
+
+Topics keep their insertion order across status changes and private follow-ups. Use the filters to narrow the list. Asking about database products, schema design and indexing can open several separate issues. A list of products answers only one. An explicit “I did not design the schema” answers another. A brief change of subject leaves the gaps open. Minuta can stay quiet while you are listening or waiting for an answer. The **Info** filter shows informational topics. Topics follow both sides of the conversation, including presentations. The goal helps rank hints. When the computer channel falls silent, suggestions can resume during solo work. Checks on the same test can share one hint. **Tested · Result unknown** records an attempt when the speaker has yet to confirm the result.
+
+- Select **＋ Add topic** once. Enter a title and press **Enter** or **Add**. Use **Cancel**, **×** or **Esc** to exit. **Restore draft** recovers the cancelled text within the meeting.
+- **Get hint** suggests how to return to the subject.
+- **Mark covered** moves the topic to **Covered** and stops suggestions on it. If Minuta marked it covered automatically, a new question can still prompt a hint. **Defer** moves it to **Later**. **Reopen** returns it to **Open**.
+- **Remove topic** removes the subject and its related notes. You can undo the latest manual status change or removal.
+
+### Combine topics
+
+Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
+
+With **Hold to talk** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
+
+A completed topic merge retires suggestions targeting the merged topics. Without a title, Minuta combines the titles of the source and destination. Undo restores the previous title. Expired hints are labeled separately from outstanding questions.
+
+## Ask a question
+
+Select **Ask a question**. Press **Enter** to send or **Shift+Enter** for a new line. **Prompt** edits the shared instructions for live and post-meeting questions. **Questions only** expands the question panel when two panels are open. **Both panels** restores the previous layout.
+
+Paste, drop, or select a JPEG, PNG, or WebP image. Minuta converts it to JPEG locally with a maximum long edge of 2,048 pixels. Only the current question includes the image. Choose a model that supports images. **Retry** uses the current model and instructions. After reopening a meeting, reattach the image before choosing **Retry with image**.
+
+Choose **Include question in meeting note** and **Include answer in meeting note** independently to include the question, answer, or both in `Minuta.md`. Removing a selection keeps the original in history. Images are excluded from notes. The selection appears in the full export. Your editable text in **My notes** stays unchanged.
+
+During recording, type a direction such as “Watch for commitments without an owner” and select **Steer**. Minuta uses it for live hints and private answers throughout this meeting. If speech is available, Minuta requests a hint immediately. **Replace direction** applies new text. **Clear** removes the direction. The direction is private live context and stays out of the transcript, saved Q&A and final notes.
+
+Hints and questions use the same meeting context. A private question can stream while live analysis continues. **Use the latest question and answer in hints** controls whether that exchange informs future hints. Minuta keeps the local board and transcript when it refreshes model context after a correction, a change in private context or a long conversation.
+
+## Hold to talk
+
+During recording, hold **Hold to talk** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
+
+Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
+
+In **My notes**, use **Hold to dictate** to append speech directly. Release to keep it or press **Esc** to cancel. As with typed notes, saved dictation is included in the full export. While you hold, the recording bar shows the live text. Confirmations appear in the panel footer and disappear after 15 seconds.
+
+In **Questions**, choose **Reply to this answer** on an earlier answer, then use **Hold to reply**. With no explicit selection the voice button follows the latest answer, or starts a question when the thread is empty. Your typed draft stays in the editor.
+
+“Clear all hints” dismisses unpinned hints. Pinned hints stay visible.
+
+A command Minuta cannot recognize appears in Questions when open. Otherwise it appears below Hints. Temporary notices count down for 15 seconds. With Hints closed, they use a separate footer below the live panels.
+
+Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 seconds” on your microphone. **Spoken notes** displays the requested fact after the next conversation analysis. The model uses the language of the request. Summary generation receives the requested measurements. Spoken interface commands such as “Zrób countdown” do not start a timer or create an action item. When you discuss Minuta itself, summaries can distinguish recorded model usage, cache rates, costs and timings from estimates in the transcript.
+
+### Voice commands while muted
+
+Before recording, switch on **Voice commands when muted in Teams** in **Models and account**. Use **Test Teams** to check the microphone indicator. Keep one desktop call visible, mute in Teams and wait for **Teams muted** before speaking. Hardware mute can cut off Minuta's microphone too. Teams speaker names and the transcript pane are optional.
+
+Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. You can also address Minuta directly to merge, cover, defer or reopen topics, or undo a merge. The model receives the current topic IDs, titles and status. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The live analysis model classifies muted speech when analysis is enabled, which may incur API charges.
+
+**Me** is ordinary microphone speech. **Me (muted)** marks speech captured entirely during confirmed mute. **Me → Minuta** marks a recognized command. Both remain in the recording, transcript and Markdown export. Other participants did not hear them. Click a microphone label to correct it without running a command.
+
+If Teams is minimized, the control is unreadable or the turn crosses a mute transition, Minuta can label speech as ordinary and skip the command. With analysis off, confirmed muted turns keep their muted label.
+
+## Review a transcript
+
+Hover over the spelling check icon beside a turn to see what changed and why. A pencil identifies a manual edit. Click either icon to compare the original wording with the displayed text. Press Esc to close the details. When the selected languages use Latin script, Minuta can hide short, unexpected fragments locally. This includes a short Japanese kana fragment separated from the following words by a double space. The rest of the caption stays visible. Conversation analysis can correct high-confidence recognition mistakes in names or technical terms and offer the corrected term in **Add to vocabulary?**. Your edits take precedence. Hints, notes and Markdown use the displayed text. The meeting folder keeps original speech recognition text and correction history in `turns.json`.
+
+Click a speaker name to open a menu beside that turn. **Speaker** changes the attribution. For microphone speech, choose the label that describes how you were speaking. **Actions** lets you ask about the turn, use it in the current thread, save a note, create an action or run a command. Changing the label by itself runs no command.
+
+**Actions → Reinterpret with Astra** sends the selected audio, language settings and vocabulary to OpenAI using the current Codex plan. Astra listens directly. Compare the result with the original, edit it if needed and choose **Apply correction**. Closing the menu leaves the transcript unchanged. This option works during a meeting and on saved turns. Private meetings keep online repair off.
+
+Choose **Actions → Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. To resolve sentences split across pauses, audio checks can include text and speaker labels from up to three nearby turns on each side on the same channel.
+
+With transcript repair and automatic analysis or automatic notes enabled, the conversation memory model can also review the new reading, original recognition and context. This additional text request counts toward **Thinking**. Compare the preview and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
+
+Click a remote speaker in the transcript to correct the name or select **Others**. A channel-wide correction also covers earlier segments of a saved meeting and preserves manual edits. Speaker changes update the transcript and its Markdown copy. Regenerate notes separately to incorporate corrections.
+
+In **Transcript**, drag the scrollbar to move through a saved meeting or jump to a timestamp from Topics. Select the underlined speaker, then **Actions → Reinterpret this turn from audio** to preview a correction for that turn.
+
+Select **Quality** to review short, missing, unconfirmed, or unexpected-script turns. An **[unconfirmed]** marker means Minuta preserved a partial caption after receiving an empty final result. An empty result can also be noise.
+
+- For OpenAI recordings, **Check and repair the transcript** is on by default. Live analysis can flag missing numbers, conflicting measurements, ambiguous units, clipped names and uncertain wording. Minuta starts checking selected clips in the background once they have been saved. It matches results to the original words, channel and timestamps before applying them after Stop. Short names may use nearby speech for context. Automatic audio repair skips Whisper and Gemini recordings.
+- With automatic analysis enabled, the conversation model proofreads the latest recording segment in batches. It compares the original wording, earlier corrections and new audio readings. For suspected omissions or broken sentences Minuta can check the audio again, including adjacent speech from the same speaker. Manual edits stay in place. Minuta groups changed turns when updating topics before generating the note. Proofreading uses the configured model account. Audio checks use the OpenAI API and incur transcription charges.
+- **Quality** can open on **Needs review** or **Uncertain speakers**. Choose **All** to see unflagged speech. Find the timestamp, select **Edit text**, correct the wording and choose **Save**. Use **Undo change** for the last quality edit. The original transcript is kept in `transcript-original.txt`.
+- Outside private meetings, **Transcribe again** can check a timed clip online. With analysis enabled, **Regenerate notes** refreshes the summary after edits.
+- **Compare with Teams** reads DOCX, VTT, or timestamped TXT locally. For TXT use lines like `[00:03:12] Alex · We approved the pilot.` Minuta estimates the time offset, suggests speaker matches and flags possible gaps. Review a proposed turn before adding it. Older mono recordings have approximate timing.
+
+With the local speaker runtime installed, select **Improve speaker attribution** in **Quality** to reanalyze the entire computer channel and cluster voices across the recording. Only unnamed and numbered automatic labels are eligible. Manual names and Teams matches stay intact. Use **Undo change** to revert or **Regenerate notes** to refresh the summary.
+
+### Read and update the saved meeting
+
+Select **Stop** to save. The status bar shows the current step and elapsed time while Minuta saves the audio, checks the transcript and prepares any requested notes. If you try to close Minuta early, a red warning explains what is still running. Dismissing that warning leaves the progress indicator visible. Wait until processing finishes before closing Minuta.
+
+While notes are being prepared, the heading shows the title from the meeting list. If you left it blank, Minuta shows the meeting date and time until a summary title is available. A title you entered takes priority. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
+
+The saved meeting opens on **Note** for a quick overview. **Details** contains supporting evidence, personal notes, selected questions and answers, and usage costs. **Topics** opens the board with filters for status, actions and spoken questions. With no final summary the app opens the board if available, then falls back to personal notes. Use **Questions** for private exchanges, **Transcript** for the timeline, **Hint history** for earlier suggestions and **Quality** for diagnostics.
+
+Open **My notes** to edit your own text after a meeting. Minuta saves your changes locally as you type. **Save** writes pending edits immediately and **Revert** restores the last saved text. The full Markdown export includes your notes. If you also edited that section outside Minuta, check the export separately. **Regenerate notes** in Quality updates the AI summary when you choose.
+
+### Actions and results
+
+The **Actions** filter collects personal tasks and actions across topics. Mark an item done or reopen it. A failed test finishes the attempt and keeps the reported issue available for follow-up. **Questions** gathers spoken questions, including tentative answers and questions where a speaker explicitly said the answer was unknown. Observation-only topics can appear as **Informational**.
+
+With a final summary, the **Note** tab starts with a 30-second **TL;DR** and a concise account of key outcomes, open questions and next steps. **Export note** saves both layers to a separate Markdown file. **Details** keeps supporting evidence and timestamps. **Full export** opens the folder containing `Minuta.md`. Without a summary, choose **Meeting files** to open that folder.
+
+## History and follow-ups
+
+Select **Copy path** beside **Pause** during recording or beside **Meeting files** afterwards to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows, look for the two overlapping sheets.
+
+Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
+
+**Resume** records another segment with the current devices and models, preserving the timeline, notes, questions, and costs. New segments are numbered from `audio-0002.flac`. Minuta backs up the earlier export as `Minuta-przed-0002.md` before updating it.
+
+## Astra meeting notes
+
+To change **when the note is written**, use this section. To check **what was said**, see [Astra transcription](#astra-transcription). Both audio options and text analysis can use online services. [Check what leaves the PC](DATA_AND_COSTS.md#what-leaves-the-pc).
+
+With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes, open **Models and account → Astra meeting notes**. Each account remembers its choice.
+
+- **After Stop** is the default for every account. Astra starts the final note after Stop. Speaker labels can finish in parallel.
+- **Astra Live · one session** uses your local Codex ChatGPT login. Minuta sends batches of eligible speech clips, captions and meeting context to OpenAI. One ephemeral Astra thread checks wording, updates topics and hints, and maintains a readable note in Live notes. At Stop Minuta finishes any outstanding turns and saves the note. An edit that invalidates the note can require another update on that thread. The live option consumes extra plan usage. Questions and voice commands use their existing routes.
+- **Live drafts · text** is optional. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
+
+### Finishing a live draft
+
+At Stop, Minuta sends the last matching draft, the remaining speech and current meeting context to the final model. Changing text, speaker attribution or mute status in a covered turn invalidates the draft. If no matching draft is ready, Minuta sends the full transcript. Only the final note goes into the saved summary. Manual note regeneration always uses the complete transcript.
+
+With live drafts, local speaker refinement can run alongside final notes. You can read the note while labels finish. Minuta applies the refined labels to the transcript and export after the note is ready. This does not rewrite the note. For a note based on the revised labels, regenerate it from the saved meeting.
+
+## Astra transcription
+
+After Stop, open **Quality → Review with Astra…**. Check the Codex account shown, then choose **Send for review** to send eligible speech from the last recording segment and your vocabulary to OpenAI using that Codex plan. Review runs in the background. You can switch meetings. Suggestions stay in memory until you apply or discard them or close Minuta.
+
+Astra keeps manually assigned speaker names and skips manually edited text. If a batch cannot be read, its turns count as unresolved. If review stops after finding changes, **Partial review** shows the reason and keeps the finished suggestions.
+
+Compare the saved wording with each suggestion. **Apply changes** updates the transcript in one undoable step. **Keep current transcript** discards the proposal. If you edit the transcript while waiting, start a new review. **Corrected** shows the original wording, and **Undo change** restores the previous version. Regenerate notes separately if needed.
+
+### Automatic audio checks
+
+For automatic checks, under **Models and account → Advanced**, choose **Astra transcription** for the selected profile. The default is **Off**. Your live transcriber stays the same, including Whisper or Gemini. You can use Astra with meeting analysis turned off.
+
+- **Live + after Stop · ChatGPT via Codex** keeps GPT Live captions, local speaker tracking and your usual analysis model for hints and topics. Every 20 seconds Minuta checks for completed speech at least six seconds old. Astra corrects wording in the background. The analysis model can revisit changed citations after a ten-second pause, at most once every 90 seconds. Remaining checks run before the final note. Slow requests can delay updates. Stop allows up to 15 seconds for the current batch, then checks remaining speech. Minuta retries temporary connection failures with increasing delays. If Codex is missing, signed out, out of quota or otherwise unavailable permanently, corrections end for this recording, including at Stop. This mode replaces automatic paid audio repair, even if Codex fails. A warning appears and the existing transcript stays available. If you switch away from GPT Live, only the Stop pass runs.
+- **After Stop · ChatGPT via Codex** uses the ChatGPT account signed in to Codex on this PC. This can differ from the account you use in Minuta for notes. Run `codex login status` to check the login method. You need a version of Codex with App Server audio support and access to GPT-6.3 Astra. Both Codex modes send audio directly to a temporary thread for each batch, and close the process when the pass ends. Usage counts toward your Codex plan. The **Audio** estimate includes its value at API rates, separately from API charges.
+- **After Stop · OpenAI API key** uses this profile’s paid API key. Existing profiles with Astra enabled keep this setting. This option uploads binary WAV files with a one-hour expiry and requests deletion after every response.
+
+All Astra options send recorded speech from the latest segment to OpenAI. Minuta processes microphone and computer audio separately in batches of up to 10 minutes or 128 turns. Later computer audio batches can start with up to eight short voice samples from that segment to help match speakers. Muted turns, voice commands, manual text edits and previously accepted audio retries are excluded.
+
+The two After Stop options can change wording and speaker labels before the final note. The microphone stays **Me**. Confirmed names take priority. Minuta keeps the live timing and original recognition for comparison. Brief or overlapping voices and matches across separate uploads can be uncertain. Use **Undo** in transcript review to restore the version before the Stop pass, including any live corrections.
+
+With either After Stop option, a successful pass replaces the usual post-Stop audio repair and local speaker pass. If Codex is unavailable, signed out, times out or fails during a batch, Minuta displays a warning and keeps completed results. It continues with your usual settings for the remaining turns, including paid audio repairs if enabled. Minuta never switches from Codex to paid Astra automatically. Earlier live checks and any completed requests still count toward **Audio**.
