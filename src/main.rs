@@ -1133,7 +1133,7 @@ async fn assist(
     };
     let task = request.mode.as_str();
     let mut reply = if let Some(listener) = &request.extra.listener {
-        listener.update(app, &dir, &id, &request.extra).await?
+        listener.update(app, &dir, &id, &request).await?
     } else {
         notes::ask(
             &key,

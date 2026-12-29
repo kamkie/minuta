@@ -167,8 +167,9 @@ impl Listener {
         app: &App,
         dir: &Path,
         id: &str,
-        extra: &notes::Extra,
+        request: &crate::Request,
     ) -> Result<notes::Reply, notes::Failure> {
+        let extra = &request.extra;
         let mut state = self.0.lock().await;
         if state.thread.is_none() {
             let mut server = Server::start().await.map_err(String::from)?;
@@ -189,7 +190,7 @@ impl Listener {
             .map_err(|e| e.to_string())??;
         let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
         let prompt = json!({"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
-            "goal":extra.goal,"context":extra.meeting_context,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
+            "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,
             "live_hints":extra.guidance["live_hints"],"requested":extra.guidance["requested"],"direction":extra.direction,
             "guidance":extra.guidance,"last_qa":extra.last_qa,"active_hints":extra.active_hints,"hint_style":extra.hint_preferences});
         let mut billed = None;

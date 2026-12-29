@@ -1506,6 +1506,7 @@ impl Desktop {
         let model = if live_session {
             extra.listener = self.session.drafts.listener.clone();
             extra.note_style = self.get("final_prompt", cx);
+            extra.meeting_context = self.get("context", cx);
             if mode == "final"
                 && let Some(draft) = &mut extra.draft
                 && let Some(title) = &self.session.drafts.title
