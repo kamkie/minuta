@@ -93,6 +93,12 @@ fn align_estimates(turns: &mut [Turn], file: &str) -> Result<()> {
 }
 
 fn restore_offsets(original: &Turn, audio: &Turn, reading: &mut Reading) {
+    // Audio missing words from the middle cannot replace the whole caption.
+    // Compare against the original span, before any Gemini padding.
+    if original.masked_speech() {
+        reading.parts.clear();
+        return;
+    }
     if !original.estimated {
         return;
     }
@@ -510,6 +516,36 @@ mod tests {
         };
         t.line = t.format_line("Speaker 1 (?)", words);
         t
+    }
+
+    #[test]
+    fn astra_keeps_partly_muted_gpt_wording_but_allows_masked_padding() {
+        let mut t = turn(3000, "entire live caption");
+        t.source = 0;
+        t.offset = 2000;
+        t.muted_ranges = vec![(1400, 1600)];
+        let mut reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 1,
+                offset_ms: 0,
+                text: "partial".into(),
+            }],
+        };
+        restore_offsets(&t, &t, &mut reading);
+        apply(&mut t, reading, &BTreeMap::new(), &mut 4);
+        assert_eq!(t.text(), "entire live caption");
+        t.muted_ranges = vec![(200, 1000), (2000, 2400)];
+        let mut reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 1,
+                offset_ms: 0,
+                text: "entire corrected caption".into(),
+            }],
+        };
+        restore_offsets(&t, &t, &mut reading);
+        assert_eq!(reading.parts.len(), 1);
     }
 
     #[test]

@@ -215,6 +215,12 @@ pub struct Turn {
     remote: Option<String>,
 }
 impl Turn {
+    fn masked_speech(&self) -> bool {
+        let start = self.start.saturating_sub(self.offset);
+        let end = self.end.saturating_sub(self.offset);
+        self.source == 0 && self.muted_ranges.iter().any(|&(a, b)| a < end && b > start)
+    }
+
     fn parts(&self) -> Option<(&str, &str)> {
         self.line.split_once("] ")?.1.split_once(" · ")
     }
@@ -1396,6 +1402,7 @@ impl Archive {
             .enumerate()
             .filter(|(i, t)| {
                 !t.private_audio
+                    && (!latest || !t.masked_speech())
                     && !t.astra_done
                     && t.layer.as_ref().is_none_or(|r| {
                         r.manual_edit.is_none()

@@ -323,6 +323,7 @@ impl Edit {
 fn eligible(t: &Turn) -> bool {
     !t.astra_done
         && !t.private_audio
+        && !t.masked_speech()
         && !live::muted_line(&t.line)
         && !t.text().is_empty()
         && !t.estimated
