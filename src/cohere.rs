@@ -83,23 +83,35 @@ impl Reading {
             return None;
         }
         let stops = |s: &str| {
-            s.trim_end_matches(['"', '”', '»', ')', ']'])
-                .ends_with(['.', '!', '?', '。', '！', '？'])
+            let word = s.trim_end_matches(['"', '”', '»', ')', ']']);
+            !word.ends_with("...") && word.ends_with(['.', '!', '?', '。', '！', '？'])
         };
-        if stops(self.text.trim_end()) {
+        // At the forced edge the decoder may add punctuation to a
+        // fragment. Trust a final stop only if audio followed it.
+        if self.words.last()?.2 < 7900 && stops(self.text.trim_end()) {
             return None;
         }
-        let (i, pair) = self
-            .words
-            .windows(2)
-            .enumerate()
-            .rev()
-            .find(|(_, pair)| stops(pair[0].0.trim_end()))?;
-        let (_, _, end) = pair[0];
-        let (_, start, _) = pair[1];
-        if start < end || end < 3000 || start > 7950 {
-            return None;
+        let mut best = None;
+        let mut longest = 0;
+        for (i, pair) in self.words.windows(2).enumerate().rev() {
+            let (word, _, end) = &pair[0];
+            let start = pair[1].1;
+            if start < *end || *end < 3000 || start > 7950 {
+                continue;
+            }
+            let gap = start - *end;
+            let word = word.trim();
+            let short_period = word.ends_with('.') && word.chars().count() <= 3 && gap < 250;
+            if !short_period && stops(word) {
+                best = Some((i, *end, start));
+                break;
+            }
+            if gap >= longest && (gap >= 350 || gap >= 250 && word.ends_with([',', ':', ';'])) {
+                longest = gap;
+                best = Some((i, *end, start));
+            }
         }
+        let (i, end, start) = best?;
         let split = self.text.match_indices(' ').nth(i)?.0;
         // Keep the remainder aligned to the 50 ms packet clock, so
         // repeated cuts never discard samples past the eight-second limit.
@@ -444,9 +456,31 @@ mod tests {
         assert_eq!((&r.text[..at], sample), ("trzyma się twardo.", 7300 * 24));
         r.words[3].1 = 7651;
         assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        r.text.push('.');
+        r.words[3].0.push('.');
+        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
         r.words[3].1 = 6800;
         assert!(r.sentence_cut().is_none());
         r.words.clear();
+        assert!(r.sentence_cut().is_none());
+    }
+
+    #[test]
+    fn timed_boundary_uses_a_pause_instead_of_a_short_abbreviation() {
+        let mut r = Reading {
+            text: "Next we asked Dr. Lee".into(),
+            ended: true,
+            words: vec![
+                ("Next".into(), 0, 1450),
+                ("we".into(), 1450, 3260),
+                ("asked".into(), 3700, 5100),
+                ("Dr.".into(), 5150, 6290),
+                ("Lee".into(), 6300, 8000),
+            ],
+        };
+        let (split, cut) = r.sentence_cut().unwrap();
+        assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
+        r.words[2].1 = 3260;
         assert!(r.sentence_cut().is_none());
     }
 
@@ -494,7 +528,7 @@ mod tests {
         let c = feed.lock().unwrap();
         let text = c.transcript();
         let speech = crate::notes::speech(&text, &c.turns());
-        for phrase in ["trzyma się twardo", "szybka operacja"] {
+        for phrase in ["trzyma się twardo", "szybka operacja", "ormus, tkwi"] {
             assert_eq!(speech.to_lowercase().matches(phrase).count(), 1, "{phrase}");
         }
         let ranges = c
