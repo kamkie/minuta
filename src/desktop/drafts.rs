@@ -150,9 +150,18 @@ impl Desktop {
                     Err(error) => return Ok((Err(error), None)),
                 };
                 let billing = crate::update_bill(&b, &dir, &id, |report| {
-                    report.record("digest", &model, result.charge, result.plan);
+                    report.record("digest", &model, result.charge.clone(), result.plan);
                     Ok(())
                 });
+                crate::diagnostics::log_event(
+                    &b,
+                    &id,
+                    json!({
+                        "kind":"model_usage", "mode":"digest", "plan":result.plan,
+                        "input_tokens":result.charge.input, "cached_tokens":result.charge.cached,
+                        "output_tokens":result.charge.output, "billing_saved":billing.is_ok(),
+                    }),
+                );
                 let draft = result
                     .text
                     .map(|text| notes::Draft { speech, text })

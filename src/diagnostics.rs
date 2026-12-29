@@ -363,6 +363,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "manual",
         "reuse_live",
         "draft_used",
+        "billing_saved",
         "full_pass",
         "ok",
         "listening_enabled",
@@ -524,7 +525,7 @@ mod tests {
     fn board_diagnostics_keep_counts_and_history_links_without_meeting_text() {
         for event in [
             json!({"kind":"hint_expired","history":3,"ttl_s":45,"covered_follow_up":true}),
-            json!({"kind":"model_usage","plan":true,"input_tokens":7100,"cached_tokens":6000,"output_tokens":2}),
+            json!({"kind":"model_usage","mode":"digest","billing_saved":false,"plan":true,"input_tokens":7100,"cached_tokens":6000,"output_tokens":2}),
             json!({"kind":"analysis_finished","request_id":4,"delta_fields":0,"reply_bytes":2,"addressed":0}),
         ] {
             let mut raw = event.clone();
