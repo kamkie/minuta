@@ -104,6 +104,8 @@ Run `cargo test --locked --release --bin minuta astra_` for local checks includi
 
 To replay through the local Codex ChatGPT login, use `cargo test --locked --release --bin minuta astra_codex_stop_replay -- --ignored --nocapture`. This sends audio to OpenAI and uses Codex plan quota. Run the compiled test binary with `--ignored --exact quality::astra::tests::astra_codex_unavailable_replay` and a process-local PATH containing just the Windows system directory to verify the warning, unchanged transcript and absence of an Astra charge when Codex is missing.
 
+To test live Astra corrections with the same recording, run `cargo test --locked --release --bin minuta rolling_astra_replay -- --ignored --nocapture`. This uses Codex ChatGPT quota. The fixture plays audio.flac at recording speed with saved raw turns and speaker labels, then checks the Stop pass, original text and billing. Use a single segment over 30 seconds with completed turns near the start. GPT Live, local speaker recognition and hint generation are not rerun.
+
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |

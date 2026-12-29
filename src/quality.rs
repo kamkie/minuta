@@ -11,6 +11,7 @@ const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
 mod astra_api;
 mod astra_codex;
+pub use astra::rolling::Rolling;
 pub mod context;
 mod verification;
 pub use verification::{Background, ProofUsage, review_reading};
@@ -22,6 +23,7 @@ pub type AudioChecks = std::collections::BTreeMap<u64, AudioCheck>;
 pub enum AstraBackend {
     Api,
     Codex,
+    Rolling,
 }
 
 pub struct AudioCheck {
@@ -213,6 +215,8 @@ pub struct Turn {
     // Protect completed windows during this Stop's standard fallback only.
     #[serde(skip)]
     astra_done: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_checked: bool,
     #[serde(default)]
     layer: Option<store::TranscriptTurn>,
     manual: bool,
@@ -1053,6 +1057,9 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
         archive.sheet.turns.push(Turn {
             start: c.offset_ms + start,
             end: c.offset_ms + end,
+            live_checked: c.turns.get(&(start, source)).is_some_and(|row| {
+                c.astra_checked.get(&row.turn_id) == Some(&(start, source, end))
+            }),
             source,
             voiced,
             remote: c.assigned.clone(),

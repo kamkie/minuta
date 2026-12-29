@@ -499,6 +499,9 @@ pub struct Captions {
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
     pub(crate) turns: BTreeMap<(u64, usize), TranscriptTurn>,
+    pub(crate) astra_checked: BTreeMap<u64, (u64, usize, u64)>,
+    pub(crate) astra_deferred: BTreeMap<u64, (u64, usize, u64)>,
+    pub(crate) astra_warning: Option<String>,
     next_id: u64,
     pub voices: crate::voices::Timeline,
     pub filtered: BTreeMap<(u64, usize), String>,
@@ -640,7 +643,7 @@ impl Captions {
                         .is_some_and(|&(end, _)| end > through)
             })
     }
-    fn mic_label(&self, start: u64) -> &str {
+    pub(crate) fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
             return label;
         }
@@ -734,6 +737,11 @@ impl Captions {
                 .iter()
                 .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
                 && row.manual_edit.is_none()
+                && !(row.correction.as_ref().is_some_and(|c| c.reason == "astra")
+                    && new
+                        .correction
+                        .as_ref()
+                        .is_some_and(|c| c.source == "memory"))
             {
                 let mut next = new.clone();
                 next.dialogue.clone_from(&row.dialogue);
@@ -1006,7 +1014,10 @@ impl Captions {
     }
 
     pub fn warning(&self) -> Option<String> {
-        self.write_error.clone().or_else(|| self.error.clone())
+        self.write_error
+            .clone()
+            .or_else(|| self.error.clone())
+            .or_else(|| self.astra_warning.clone())
     }
 
     pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {

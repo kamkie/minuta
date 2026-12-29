@@ -2843,6 +2843,71 @@ fn selection_and_idle_guards_match_their_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn rolling_astra_schedules_cited_repairs_without_paid_verification(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx,|entity,w,cx|{
+        entity.update(cx,|v,cx|{
+            v.prefs.account="personal".into();
+            v.prefs.auto_repair=true;
+            v.set("speech","gpt-live-transcribe",w,cx);
+            v.set("memory_model","gpt-6.1-terra",w,cx);
+            v.click(A::AstraAfterStop("rolling".into()),w,cx);
+            assert_eq!(v.astra_backend(),Some(crate::quality::AstraBackend::Rolling));
+            assert!(!v.auto_audio_repair());
+            assert_eq!(v.config(cx).model,"gpt-live-transcribe");
+            assert_eq!(v.get("memory_model",cx),"gpt-6.1-terra");
+            v.prefs.account="work".into();
+            assert!(v.auto_audio_repair());
+            assert_eq!(v.astra_backend(),None);
+            v.prefs.account="personal".into();
+            v.begin_session();
+            v.recording=true;
+            v.prefs.analysis=true;
+            v.prefs.auto_notes=true;
+            let text="[00:01] Ada · One\n[00:02] Ada · Two\n[00:03] Ada · Three";
+            let mut rows=crate::store::TranscriptTurn::legacy(text);
+            v.update_captions(text.into(),rows.clone(),cx);
+            v.session.hint_due=None;
+            v.last_analysis=v.transcript.clone();
+            v.topics.memory=serde_json::json!({"spoken_notes":[{"turn_id":rows[0].turn_id},{"turn_id":rows[2].turn_id}]});
+            let mut edited=text.to_owned();
+            for (i,new) in [(0,"Won"),(1,"Too"),(2,"Tree")] {
+                let r=&mut rows[i];
+                edited=edited.replace(&r.raw_text,new);
+                r.display_text=new.into();
+                r.correction=Some(crate::store::Correction{heard:r.raw_text.clone(),likely:new.into(),source:"repair".into(),reason:"astra".into(),confidence:1.,vocabulary:false});
+                v.update_captions(edited.clone(),rows.clone(),cx);
+            }
+            let ids=[rows[0].turn_id,rows[2].turn_id];
+            assert_eq!(v.session.repair_rechecks,ids);
+            assert!(v.session.hint_due.is_none());
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            assert!(!v.streams.contains_key("memory"));
+            // This fixture resumes a saved meeting, so measure silence from
+            // the caption update, not from the start of the first segment.
+            let last = v.session.latest_change_ms;
+            v.meter=serde_json::json!({"ms":last+9_999,"preview":""});
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            v.meter=serde_json::json!({"ms":last+11_000,"preview":"new speech"});
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            v.meter["preview"]=serde_json::json!("");
+            v.session.next_live_recheck_ms=last+12_000;
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert!(v.session.recheck_batch.is_empty());
+            v.meter["ms"]=serde_json::json!(last+12_000);
+            v.automate(std::time::Duration::ZERO,w,cx);
+            assert_eq!(v.session.next_live_recheck_ms,last+102_000);
+            assert_eq!(v.session.recheck_batch,ids);
+            assert!(v.streams.contains_key("memory"));
+            assert!(!v.session.pending_repair);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn astra_after_stop_is_profile_specific_and_preserves_live_settings(cx: &mut TestAppContext) {
     use crate::quality::AstraBackend;
     let f = Fixture::new(cx, true);

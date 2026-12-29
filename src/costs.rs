@@ -343,6 +343,13 @@ impl Report {
         self.add_audio_charge(price);
     }
 
+    pub fn rolling_astra(&mut self, charge: Charge) {
+        self.astra(charge, true);
+        if let Some(task) = &mut self.astra_plan {
+            task.mode = "rolling".into();
+        }
+    }
+
     pub fn astra(&mut self, charge: Charge, plan: bool) {
         let slot = if plan {
             &mut self.astra_plan
@@ -627,10 +634,15 @@ impl Report {
                     estimate.usd
                 )
             };
+            let label = if task.mode == "rolling" {
+                "Astra"
+            } else {
+                lang.text("Astra after Stop", "Astra po zatrzymaniu")
+            };
             included.push_str(&localized_format!(
                 lang,
-                "  - Astra after Stop · Codex × {} — ChatGPT plan ({value} at API rates)\n",
-                "  - Astra po zatrzymaniu · Codex × {} — Plan ChatGPT ({value} wg stawek API)\n",
+                "  - {label} · Codex × {} — ChatGPT plan ({value} at API rates)\n",
+                "  - {label} · Codex × {} — Plan ChatGPT ({value} wg stawek API)\n",
                 task.calls
             ));
         }

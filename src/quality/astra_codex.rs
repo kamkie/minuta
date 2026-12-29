@@ -1,7 +1,7 @@
-//! One hidden Codex App Server per Stop. Each audio window gets its own
+//! One hidden Codex App Server per pass. Each audio window gets its own
 //! ephemeral thread, with native audio input and no workspace or tools.
 use super::astra_api::MODEL;
-use crate::{i18n::tr, pricing, store::Result};
+use crate::{i18n::tr, pricing, store};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -11,50 +11,110 @@ use tokio::{
     time::timeout,
 };
 
-fn unavailable() -> String {
+#[derive(Debug, PartialEq)]
+pub(super) enum Fault {
+    Permanent(String),
+    Transient(String),
+}
+
+impl From<String> for Fault {
+    fn from(message: String) -> Self {
+        Self::Permanent(message)
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> String {
+        match fault {
+            Fault::Transient(message) | Fault::Permanent(message) => message,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Fault>;
+
+fn unavailable() -> Fault {
     tr(
         "Codex did not complete Astra transcription.",
         "Codex nie ukończył transkrypcji Astrą.",
     )
+    .to_owned()
     .into()
 }
-fn sign_in() -> String {
+fn sign_in() -> Fault {
     tr(
         "Sign in to ChatGPT in Codex.",
         "Zaloguj się do ChatGPT w programie Codex.",
     )
+    .to_owned()
     .into()
 }
-fn failure(error: &Value) -> String {
-    let code = error["codexErrorInfo"]
+fn failure(error: &Value) -> Fault {
+    let info = error
+        .get("codexErrorInfo")
+        .unwrap_or(&error["data"]["codexErrorInfo"]);
+    // Transport failures carry their HTTP status under the variant name.
+    let variant = info.as_object().and_then(|o| o.iter().next());
+    let code = info
         .as_str()
-        .or_else(|| error["data"]["codexErrorInfo"].as_str());
+        .or_else(|| variant.map(|(key, _)| key.as_str()));
+    let status = variant.and_then(|(_, v)| v["httpStatusCode"].as_u64());
+    if matches!(status, Some(400..=499)) {
+        return match status {
+            Some(401) => sign_in(),
+            Some(408) => disconnected(),
+            Some(429) => limit_reached(),
+            _ => unavailable(),
+        };
+    }
     match code {
         Some("unauthorized") => sign_in(),
-        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "rateLimitExceeded") => tr(
-            "Codex usage limit reached. Try again later.",
-            "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
-        )
-        .into(),
+        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "rateLimitExceeded") => {
+            limit_reached()
+        }
+        Some(
+            "httpConnectionFailed"
+            | "responseStreamConnectionFailed"
+            | "responseStreamDisconnected"
+            | "responseTooManyFailedAttempts"
+            | "internalServerError",
+        ) => disconnected(),
         Some("modelNotFound") => tr(
             "Astra is unavailable in Codex.",
             "Astra jest niedostępna w Codex.",
         )
+        .to_owned()
         .into(),
-        Some("serverOverloaded") => tr(
-            "Codex is busy. Try again later.",
-            "Codex jest przeciążony. Spróbuj ponownie później.",
-        )
-        .into(),
+        Some("serverOverloaded") => Fault::Transient(
+            tr(
+                "Codex is busy. Try again later.",
+                "Codex jest przeciążony. Spróbuj ponownie później.",
+            )
+            .into(),
+        ),
         _ => unavailable(),
     }
 }
-fn deadline() -> String {
-    tr(
-        "Codex timed out.",
-        "Przekroczono czas oczekiwania na Codex.",
+fn limit_reached() -> Fault {
+    Fault::Permanent(
+        tr(
+            "Codex usage limit reached. Try again later.",
+            "Osiągnięto limit użycia Codex. Spróbuj ponownie później.",
+        )
+        .into(),
     )
-    .into()
+}
+fn deadline() -> Fault {
+    Fault::Transient(
+        tr(
+            "Codex timed out.",
+            "Przekroczono czas oczekiwania na Codex.",
+        )
+        .into(),
+    )
+}
+fn disconnected() -> Fault {
+    Fault::Transient(unavailable().into())
 }
 
 // Launch the native executable directly, including npm's bundled Windows
@@ -76,11 +136,13 @@ fn executable() -> Result<PathBuf> {
         "Codex is not installed or is missing from PATH.",
         "Nie znaleziono Codex w zmiennej PATH.",
     )
+    .to_owned()
     .into())
 }
 
 pub(super) struct Server {
     rpc: Rpc<ChildStdout, ChildStdin>,
+    reusable: bool,
     process: Child,
     _cwd: tempfile::TempDir,
 }
@@ -119,6 +181,7 @@ impl Server {
         );
         let mut server = Self {
             rpc,
+            reusable: true,
             process: child,
             _cwd: cwd,
         };
@@ -133,12 +196,33 @@ impl Server {
         wav: Vec<u8>,
         prompt: String,
         schema: Value,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
+        if !self.reusable {
+            *self = Self::start().await?;
+        }
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
             .map_err(|_| deadline())??;
-        self.rpc.turn(thread, wav, prompt, schema, bill).await
+        let result = self
+            .rpc
+            .turn(thread.clone(), wav, prompt, schema, bill)
+            .await;
+        // Release the completed audio thread before the next live window.
+        if result.is_ok() {
+            // A cancelled read can leave part of a JSON line on stdout.
+            // Never use that stream for the next window.
+            self.reusable = matches!(
+                timeout(
+                    Duration::from_secs(2),
+                    self.rpc
+                        .call("thread/unsubscribe", json!({"threadId":thread})),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+        }
+        result
     }
 }
 
@@ -164,8 +248,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         self.writer
             .write_all(&line)
             .await
-            .map_err(|_| unavailable())?;
-        self.writer.flush().await.map_err(|_| unavailable())
+            .map_err(|_| disconnected())?;
+        self.writer.flush().await.map_err(|_| disconnected())
     }
 
     async fn next(&mut self) -> Result<Value> {
@@ -175,12 +259,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .take(64 * 1024 * 1024)
             .read_until(b'\n', &mut line)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| disconnected())?;
         if line.last() != Some(&b'\n') {
-            return Err(unavailable());
+            return Err(disconnected());
         }
         let msg: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
-        if let Some(error) = msg.get("error") {
+        if let Some(error) = msg.get("error")
+            && (msg.get("id").is_none() || msg["id"] == self.id)
+        {
             return Err(failure(error));
         }
         if msg["method"] == "error" && msg["params"]["willRetry"] != true {
@@ -252,7 +338,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         wav: Vec<u8>,
         prompt: String,
         schema: Value,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         let limit = Duration::from_secs(90 + wav.len() as u64 / 48000);
         let mut url = String::from("data:audio/wav;base64,");
@@ -267,16 +353,32 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         thread: &str,
         params: Value,
         limit: Duration,
-        bill: &mut impl FnMut(pricing::Charge) -> Result<()>,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
     ) -> Result<String> {
         // Usage notifications are cumulative. Preserve the most recent report
         // even when a disconnect or timeout prevents transcript replacement.
-        let mut usage = Value::Null;
-        let answer = timeout(limit, self.receive(thread, params, &mut usage))
+        struct Pending<'a, F: FnMut(pricing::Charge) -> store::Result<()>> {
+            usage: Value,
+            bill: &'a mut F,
+        }
+        impl<F: FnMut(pricing::Charge) -> store::Result<()>> Drop for Pending<'_, F> {
+            fn drop(&mut self) {
+                // Stop can cancel a slow live request before its RPC timeout.
+                if !self.usage.is_null() {
+                    let _ = (self.bill)(charge(&self.usage));
+                }
+            }
+        }
+        let mut pending = Pending {
+            usage: Value::Null,
+            bill,
+        };
+        let answer = timeout(limit, self.receive(thread, params, &mut pending.usage))
             .await
             .unwrap_or_else(|_| Err(deadline()));
+        let usage = pending.usage.take();
         if answer.is_ok() || !usage.is_null() {
-            bill(charge(&usage))?;
+            (pending.bill)(charge(&usage))?;
         }
         answer
     }
@@ -355,22 +457,75 @@ mod tests {
             .flat_map(|x| format!("{x}\n").into_bytes())
             .collect()
     }
+    #[test]
+    fn astra_codex_recognizes_transport_errors_and_http_limits() {
+        for (code, transient) in [
+            (Value::Null, true),
+            (json!(503), true),
+            (json!(408), true),
+            (json!(429), false),
+            (json!(401), false),
+            (json!(403), false),
+        ] {
+            for kind in [
+                "httpConnectionFailed",
+                "responseStreamConnectionFailed",
+                "responseStreamDisconnected",
+                "responseTooManyFailedAttempts",
+            ] {
+                let info = json!({(kind):{"httpStatusCode":code}});
+                for error in [
+                    json!({"codexErrorInfo":info}),
+                    json!({"data":{"codexErrorInfo":info}}),
+                ] {
+                    assert_eq!(matches!(failure(&error), Fault::Transient(_)), transient);
+                }
+            }
+        }
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"internalServerError"})),
+            Fault::Transient(_)
+        ));
+    }
+
     #[tokio::test]
     async fn astra_codex_distinguishes_login_limits_and_model_errors() {
         let input = stream(&[
             json!({"method":"error","params":{"willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded","message":"private"}}}),
-            json!({"id":1,"error":{"data":{"codexErrorInfo":"unauthorized"}}}),
+            json!({"id":0,"error":{"data":{"codexErrorInfo":"unauthorized"}}}),
             json!({"method":"error","params":{"error":{"codexErrorInfo":"modelNotFound"}}}),
         ]);
         let mut rpc = Rpc::new(input.as_slice(), Vec::new());
         let quota = rpc.next().await.unwrap_err();
         assert_ne!(quota, sign_in());
         assert_ne!(quota, unavailable());
-        assert!(!quota.contains("private"));
+        assert!(matches!(&quota, Fault::Permanent(s) if !s.contains("private")));
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"rateLimitExceeded"})),
+            Fault::Permanent(_)
+        ));
+        assert!(matches!(
+            failure(&json!({"codexErrorInfo":"serverOverloaded"})),
+            Fault::Transient(_)
+        ));
         assert_eq!(rpc.next().await.unwrap_err(), sign_in());
         let model = rpc.next().await.unwrap_err();
         assert_ne!(model, quota);
         assert_ne!(model, unavailable());
+    }
+
+    #[tokio::test]
+    async fn astra_codex_ignores_stale_rpc_errors() {
+        let input = stream(&[
+            json!({"id":1,"error":{"code":-32601}}),
+            json!({"id":2,"result":{"ok":true}}),
+        ]);
+        let mut rpc = Rpc::new(input.as_slice(), Vec::new());
+        rpc.id = 1;
+        assert_eq!(
+            rpc.call("account/read", json!({})).await.unwrap()["ok"],
+            true
+        );
     }
 
     #[tokio::test]
@@ -414,7 +569,7 @@ mod tests {
         rpc.initialize().await.unwrap();
         let thread = rpc.thread().await.unwrap();
         let mut bills = vec![];
-        let (prompt, schema) = super::super::astra_api::instructions(&[[1, 0, 500]], &[], &[]);
+        let (prompt, schema) = super::super::astra_api::instructions(&[[1, 0, 500]], &[], &[], &[]);
         let answer = rpc
             .turn(thread, b"RIFF".to_vec(), prompt, schema.clone(), &mut |c| {
                 bills.push(c);
@@ -490,7 +645,14 @@ mod tests {
                     panic!("unexpected bill")
                 })
                 .await;
-            assert_eq!(result.unwrap_err(), unavailable());
+            assert_eq!(
+                result.unwrap_err(),
+                if end.is_empty() {
+                    disconnected()
+                } else {
+                    unavailable()
+                }
+            );
         }
     }
 }

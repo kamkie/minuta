@@ -18,6 +18,7 @@ pub(super) fn instructions(
     windows: &[[u64; 3]],
     examples: &[[u64; 3]],
     languages: &[String],
+    keywords: &[String],
 ) -> (String, Value) {
     let task = "Produce a complete verbatim transcript in the languages actually spoken, including short replies, interruptions and code-switching. Listen across pauses to resolve words, names and sentence boundaries. Each input interval is [id, start_ms, end_ms] on this clip. Return one entry per interval in order with the matching id. Assign each spoken word once, to the interval in which it starts. Return empty parts for silence. Within an interval start a new part whenever the voice changes, including overlapping voices. Give each distinct voice one consistent positive integer speaker number throughout the clip, or 0 for an uncertain voice. Set offset_ms to the elapsed milliseconds from the start of that interval, starting the first part at 0. Put just the spoken words, with conventional punctuation, in text.";
     let part = json!({"type":"object","additionalProperties":false,
@@ -27,6 +28,9 @@ pub(super) fn instructions(
         "properties":{"id":{"type":"integer"},"parts":{"type":"array","items":part}},
         "required":["id","parts"]});
     let mut context = json!({"likely_languages":languages,"intervals":windows});
+    if !keywords.is_empty() {
+        context["spelling_hints"] = json!(keywords);
+    }
     if !examples.is_empty() {
         context["voice_examples"] = json!(examples);
         context["matching"] = json!(
@@ -41,7 +45,7 @@ pub(super) fn instructions(
 }
 
 fn request(file: &str, windows: &[[u64; 3]], examples: &[[u64; 3]], languages: &[String]) -> Value {
-    let (prompt, schema) = instructions(windows, examples, languages);
+    let (prompt, schema) = instructions(windows, examples, languages, &[]);
     json!({"model":MODEL,"store":false,"reasoning":{"effort":"medium"},"max_output_tokens":32000,
         "input":[{"role":"user","content":[{"type":"input_audio","file_id":file},
             {"type":"input_text","text":prompt}]}],

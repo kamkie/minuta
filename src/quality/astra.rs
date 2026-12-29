@@ -4,6 +4,9 @@ use super::*;
 use crate::{i18n::tr, store::SpeakerPart};
 use std::collections::BTreeMap;
 
+#[path = "rolling.rs"]
+pub(super) mod rolling;
+
 // 24 kHz mono i16, at most 28.8 MB per request, below both audio limits.
 const WINDOW: u64 = 600_000;
 const MAX_TURNS: usize = 128;
@@ -424,19 +427,31 @@ impl Archive {
         self.sheet.turns.iter().any(|t| t.astra_done)
     }
 
+    /// Returns the number of intervals left unchanged after an invalid reply
+    /// or an ambiguous speaker boundary.
     pub async fn transcribe_astra(
         &mut self,
         dir: &Path,
-        account: &str,
+        settings: &live::Settings,
         backend: AstraBackend,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut audio = self.sheet.turns.clone();
+        let mut unresolved = 0;
+        let rolling = backend == AstraBackend::Rolling;
+        if rolling {
+            for t in &mut audio {
+                t.private_audio |= t.live_checked || t.masked_speech();
+            }
+        }
         align_estimates(&mut audio, &self.latest)?;
         let batches = windows(&audio, &self.latest)?;
         if batches.is_empty() {
+            if rolling {
+                return Ok(0);
+            }
             return Err(tr(
                 "No recorded speech available for Astra.",
                 "Brak nagranej mowy do transkrypcji przez Astrę.",
@@ -448,8 +463,10 @@ impl Archive {
             Codex(Box<astra_codex::Server>),
         }
         let mut client = match backend {
-            AstraBackend::Api => Client::Api(astra_api::Api::new(account)?),
-            AstraBackend::Codex => Client::Codex(Box::new(astra_codex::Server::start().await?)),
+            AstraBackend::Api => Client::Api(astra_api::Api::new(&settings.account)?),
+            AstraBackend::Codex | AstraBackend::Rolling => {
+                Client::Codex(Box::new(astra_codex::Server::start().await?))
+            }
         };
         let mut next = crate::voices::Timeline::resume(&self.sheet.render())
             .last_number()
@@ -491,14 +508,41 @@ impl Archive {
                     .await?
                 }
                 Client::Codex(server) => {
+                    let keywords = if rolling {
+                        settings.keywords.as_slice()
+                    } else {
+                        &[]
+                    };
                     let (prompt, schema) =
-                        astra_api::instructions(&intervals, &examples, &self.languages);
+                        astra_api::instructions(&intervals, &examples, &self.languages, keywords);
                     server.transcribe(wav, prompt, schema, &mut bill).await?
                 }
             };
-            let mut readings = decode(&response, &intervals)?;
+            let mut readings = match decode(&response, &intervals) {
+                Ok(readings) => readings,
+                Err(_) if rolling => {
+                    unresolved += batch.len();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
+            }
+            if rolling {
+                for (&i, reading) in batch.iter().zip(readings) {
+                    let t = &mut sheet.turns[i];
+                    if t.layer.is_some() {
+                        // Keep the original local split on ambiguous alignment.
+                        if rolling::revise(t, reading).is_none() {
+                            unresolved += 1;
+                        }
+                    } else {
+                        apply(t, reading, &BTreeMap::new(), &mut next_id);
+                        t.astra_done = false;
+                    }
+                }
+                continue;
             }
             let names = labels(&sheet.turns, batch, &readings, &mut next, &voices);
             for (&i, row) in batch.iter().zip(readings) {
@@ -507,11 +551,13 @@ impl Archive {
             }
             voices.remember(&sheet.turns, batch);
         }
-        if !heard {
+        // A rolling tail can consist entirely of gaps after all speech
+        // was checked live. Silence is a valid result for those intervals.
+        if !rolling && !heard {
             return Err(invalid());
         }
         progress(batches.len(), batches.len());
-        Ok(())
+        Ok(unresolved)
     }
 }
 
