@@ -427,8 +427,8 @@ impl Archive {
         self.sheet.turns.iter().any(|t| t.astra_done)
     }
 
-    /// Returns the number of split turns whose original wording was retained
-    /// because the replacement could not be aligned to the local speakers.
+    /// Returns the number of intervals left unchanged after an invalid reply
+    /// or an ambiguous speaker boundary.
     pub async fn transcribe_astra(
         &mut self,
         dir: &Path,
@@ -518,7 +518,14 @@ impl Archive {
                     server.transcribe(wav, prompt, schema, &mut bill).await?
                 }
             };
-            let mut readings = decode(&response, &intervals)?;
+            let mut readings = match decode(&response, &intervals) {
+                Ok(readings) => readings,
+                Err(_) if rolling => {
+                    unresolved += batch.len();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
             }

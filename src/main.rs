@@ -1181,8 +1181,8 @@ async fn quality_check(
                 Ok(unresolved) => {
                     if unresolved > 0 {
                         astra_warning = Some(format!("{} {unresolved}",crate::i18n::tr(
-                            "Kept the original wording where speaker boundaries were unclear. Affected turns:",
-                            "Zachowano oryginalną treść tam, gdzie zmiana rozmówcy była niejasna. Liczba wypowiedzi:"
+                            "Kept the transcript for unclear speaker boundaries or invalid Astra responses. Affected intervals:",
+                            "Zachowano transkrypcję przy niejasnej zmianie rozmówcy lub błędnej odpowiedzi Astry. Liczba fragmentów:"
                         )));
                     }
                     run_speakers &= backend == quality::AstraBackend::Rolling;

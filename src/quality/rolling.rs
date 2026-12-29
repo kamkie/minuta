@@ -136,6 +136,7 @@ impl Pass<'_> {
             return Ok(false);
         };
         let mut completed = false;
+        let mut malformed = None;
         let turns = snapshot(&self.feed.lock().unwrap(), self.file, through.min(readable))?;
         for batch in windows(&turns, self.file)? {
             if clock.has_changed().is_err() {
@@ -175,11 +176,33 @@ impl Pass<'_> {
                 )
             };
             let answer = server.transcribe(window.wav, prompt, schema, bill).await?;
-            let readings = decode(&answer, &window.intervals).map_err(Fault::Transient)?;
+            let readings = match decode(&answer, &window.intervals) {
+                Ok(readings) => readings,
+                Err(error) => {
+                    defer(&mut self.feed.lock().unwrap(), &chunk);
+                    malformed = Some(error);
+                    continue;
+                }
+            };
             merge(&mut self.feed.lock().unwrap(), self.dir, chunk, readings);
             completed = true;
         }
-        Ok(completed)
+        malformed.map_or(Ok(completed), |e| Err(Fault::Transient(e)))
+    }
+}
+
+// Quarantine only the failed window until Stop. Other channels and later
+// turns remain eligible even if this batch can never be decoded.
+fn defer(c: &mut Captions, chunk: &[Turn]) {
+    for t in chunk {
+        if current(c, t)
+            && let Some(row) = &t.layer
+        {
+            c.astra_deferred.insert(
+                row.turn_id,
+                (t.start - t.offset, t.source, t.end - t.offset),
+            );
+        }
     }
 }
 
@@ -461,6 +484,34 @@ mod tests {
         stale.correction.as_mut().unwrap().source = "memory".into();
         c.correct_words(dir.path(), &[stale]).unwrap();
         assert_eq!(c.turns[&(0, 1)].visible(), "won");
+    }
+
+    #[test]
+    fn rolling_astra_invalid_microphone_window_leaves_computer_audio_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = captions();
+        c.turns.insert((0, 0), store::TranscriptTurn::new(1, "mic"));
+        c.lines.insert((0, 0), "mic".into());
+        c.spans.insert((0, 0), (1000, 800));
+        let turns = snapshot(&c, "audio.wav", 4000).unwrap();
+        let batches = windows(&turns, "audio.wav").unwrap();
+        assert_eq!(batches.len(), 2);
+        for batch in batches {
+            let t = turns[batch[0]].clone();
+            let reply = if t.source == 0 {
+                r#"{"turns":[]}"#
+            } else {
+                r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"won"}]}]}"#
+            };
+            match decode(reply, &[[1, 0, 1000]]) {
+                Ok(readings) => merge(&mut c, dir.path(), vec![t], readings),
+                Err(_) => defer(&mut c, &[t]),
+            }
+        }
+        assert_eq!(c.turns[&(0, 1)].visible(), "won");
+        assert!(c.astra_deferred.contains_key(&1));
+        assert!(!c.astra_checked.contains_key(&1));
+        assert!(snapshot(&c, "audio.wav", 4000).unwrap().is_empty());
     }
 
     #[test]
