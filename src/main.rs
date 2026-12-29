@@ -1099,7 +1099,7 @@ async fn assist(
         }
         let entry = store::Question {
             merge_topics: None,
-            request_id: request.request_id,
+            request_id: request.request_id.take(),
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
             question: request.question.clone(),

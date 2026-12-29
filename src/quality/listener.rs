@@ -1,7 +1,7 @@
 //! One ephemeral Codex thread owns the live board, audio corrections and note.
 //! The recording stays on disk. Send only eligible, committed speech clips.
 use super::astra_codex::Fault;
-use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, recording, store};
+use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
 use crate::{App, diagnostics, notes};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
