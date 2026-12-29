@@ -10,6 +10,16 @@ pub(super) struct RetryTurn {
 }
 
 impl Desktop {
+    fn preview_model(&self, line: &str, cx: &Context<Self>) -> Option<String> {
+        (self.prefs.analysis
+            && self.prefs.auto_repair
+            && (self.prefs.automatic || self.prefs.auto_notes)
+            && !self.session.failed.contains(&"memory")
+            && !live::muted_line(line))
+        .then(|| self.get("memory_model", cx))
+        .filter(|m| !m.trim().is_empty())
+    }
+
     pub(super) fn audio_retry_control(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap_1();
         if let Some(retry) = &self.session.reinterpret {
@@ -67,25 +77,40 @@ impl Desktop {
             "Reinterpret this turn from audio",
             "Rozpoznaj wypowiedź ponownie",
         );
-        d.child(
-            self.control(
-                A::RetryAudio,
-                label,
-                false,
-                self.busy.is_none() && !self.session.stopping,
-                cx,
-            )
-            .w_full()
+        let review = self
+            .speaker_target
+            .as_ref()
+            .and_then(|(_, line)| self.preview_model(line, cx));
+        let d = d
             .child(
-                view::left_row()
-                    .child(view::icon(Glyph::Headphones, 16., cx))
-                    .child(label),
-            ),
-        )
-        .child(self.small(tr(
-            "gpt-transcribe · Selected clip only · Paid API",
-            "gpt-transcribe · Wybrany fragment · Płatne API",
-        )))
+                self.control(
+                    A::RetryAudio,
+                    label,
+                    false,
+                    self.busy.is_none() && !self.session.stopping,
+                    cx,
+                )
+                .w_full()
+                .child(
+                    view::left_row()
+                        .child(view::icon(Glyph::Headphones, 16., cx))
+                        .child(label),
+                ),
+            )
+            .child(self.small(tr(
+                "gpt-transcribe · Clip and nearby text · Paid API",
+                "gpt-transcribe · Fragment i sąsiedni tekst · Płatne API",
+            )));
+        match review {
+            Some(model) => d.child(self.small(format!(
+                "{} · {model}",
+                tr(
+                    "Text review with context · Thinking",
+                    "Korekta tekstu z kontekstem · Analiza",
+                )
+            ))),
+            None => d,
+        }
     }
 
     pub(super) fn retry_audio(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -159,13 +184,7 @@ impl Desktop {
             token: token.clone(),
         });
         let turn_id = row.turn_id;
-        let proofreader = (self.prefs.analysis
-            && self.prefs.auto_repair
-            && (self.prefs.automatic || self.prefs.auto_notes)
-            && !self.session.failed.contains(&"memory")
-            && !live::muted_line(line))
-        .then(|| self.get("memory_model", cx))
-        .filter(|m| !m.trim().is_empty());
+        let proofreader = self.preview_model(line, cx);
         self.meeting_event(json!({"kind":"reinterpret_requested","turn_id":turn_id}));
         self.task(
             w,
