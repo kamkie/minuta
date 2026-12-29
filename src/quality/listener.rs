@@ -22,7 +22,7 @@ const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each 
 Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Aim for 100-180 words with the key facts, measurements, decisions, open issues and actions. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR then one paragraph and <!-- minuta:note --> on its own line followed by concise sections. Private Q&A and hints are coaching context separate from the meeting record.
 For the new turns (index >= first_new), report material changes with an exact quote from text, turn_id, a concise fact, and the existing topic id or a new title. For a new topic, set id to the empty string and give it a descriptive title. For an existing topic copy its exact id. Reuse existing topics when possible. Always capture the first substantive topic. For quote copy a short contiguous substring of the corresponding caption text verbatim before corrections. For corrections provide a short exact unique heard substring and likely replacement in the same spoken language. Check across neighboring captions. Use empty arrays for unchanged fields.
 Track each spoken question using a stable intent, question_text and question_turn_ids. When an answer arrives, use the same intent and topic id with state answered, known and the answer quote. Use speaker_independent for facts independent of identity. Use replaces_id for a revision. Report explicitly dictated notes in spoken_notes. Use empty strings and arrays for absent values, and state open for ordinary observations.
-Use guidance.priority and guidance.voice_request for requested hints, guidance.interim for the unfinished caption, and guidance.opportunities and guidance.dismissed for follow-ups. When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
+Use guidance.priority and guidance.voice_request for requested hints, guidance.interim for the unfinished caption, and guidance.opportunities and guidance.dismissed for follow-ups. When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. For explicit requests set requested true, with request_turn_id equal to the requesting caption id or null for a separate voice command. Set qa to the last_qa index when using that answer, otherwise null. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
 
 fn schema(topics: &[Value]) -> Value {
     let ids = std::iter::once("")
@@ -49,7 +49,7 @@ fn schema(topics: &[Value]) -> Value {
         "corrections":list(json!({"turn_id":n,"heard":s,"likely":s,"reason":s,"confidence":{"type":"number"},"vocabulary":{"type":"boolean"}})),
         "changes":list(json!({"turn_id":n,"quote":s,"id":{"type":"string","enum":ids},"title":s,"kind":{"type":"string","enum":["question","observation","action","decision","issue","proposal"]},"text":s,"summary":s,
             "state":{"type":"string","enum":["open","partial","tentative","unknown","answered","negative","deferred"]},"known":s,"gaps":{"type":"array","items":s},"intent":s,"question_text":s,"question_turn_ids":{"type":"array","items":n},"speaker_independent":{"type":"boolean"},"replaces_id":s})),
-        "hints":list(json!({"text":s,"kind":{"type":"string","enum":["ask","reply","suggest","clarify","remind","challenge","revisit"]},"intent":s,"topic":{"type":"string","enum":ids},"subject":s,"why":s,"operation":{"type":"string","enum":["merge_topics","none"]},"targets":{"type":"array","items":s}})),
+        "hints":list(json!({"requested":{"type":"boolean"},"request_turn_id":{"type":["integer","null"]},"qa":{"type":["integer","null"]},"text":s,"kind":{"type":"string","enum":["ask","reply","suggest","clarify","remind","challenge","revisit"]},"intent":s,"topic":{"type":"string","enum":ids},"subject":s,"why":s,"operation":{"type":"string","enum":["merge_topics","none"]},"targets":{"type":"array","items":s}})),
         "addressed":list(json!({"index":n,"turn_id":n,"intent":s,"quote":s,"reason":s,"resolution":{"type":"string","enum":["answered","completed","attempted"]}})),
         "title":s,"note":s
     }))
@@ -351,6 +351,10 @@ mod tests {
     #[test]
     fn live_contract_links_existing_topics_and_admits_new_ones() {
         let body = schema(&[json!({"id":"item-7"})]);
+        let hint = &body["properties"]["hints"]["items"]["properties"];
+        assert_eq!(hint["requested"]["type"], "boolean");
+        assert_eq!(hint["request_turn_id"]["type"], json!(["integer", "null"]));
+        assert_eq!(hint["qa"]["type"], json!(["integer", "null"]));
         let changes = &body["properties"]["changes"]["items"]["properties"];
         assert_eq!(changes["id"]["enum"], json!(["", "item-7"]));
         for key in [
