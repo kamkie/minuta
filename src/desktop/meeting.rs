@@ -1342,27 +1342,34 @@ impl Desktop {
             .mt_2p5()
             .child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 99. } else { 117. };
-        if let Some(message) = self.audio_status() {
-            head = head.child(
-                self.small(message)
-                    .h(px(18.))
-                    .truncate()
-                    .text_color(c.primary),
-            );
-            header_height += 18.;
-        }
+        let warning = self.audio_status();
         if self.prefs.metrics {
             let inner = width - 20.;
-            let mut meters = row().gap_2().py_1p5().min_w_0();
+            let mut meters = row().gap_2().h(px(30.)).min_w_0();
+            if let Some(message) = warning {
+                meters = meters.child(
+                    self.small(message.clone())
+                        .truncate()
+                        .min_w_0()
+                        .text_color(c.primary)
+                        .id("audio-warning")
+                        .test_support()
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(message.clone()).build(w, cx)
+                        }),
+                );
+            }
             for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
-                let silent = !self.paused
-                    && self.ms().saturating_sub(self.last_signal[i]) >= 5000
-                    && self.devices.active[i].is_some();
+                if self.devices.active[i].is_none() {
+                    continue;
+                }
+                let silent = !self.paused && self.ms().saturating_sub(self.last_signal[i]) >= 5000;
                 meters = meters
-                    .child(self.small(t(key)))
+                    .child(self.small(t(key)).flex_shrink_0())
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(20.))
                             .h(px(6.))
                             .rounded_full()
                             .bg(c.secondary)
@@ -1375,7 +1382,7 @@ impl Desktop {
                             ),
                     )
                     .when(silent, |d| {
-                        d.child(self.small(tr("No signal", "Brak sygnału")))
+                        d.child(self.small(tr("No signal", "Brak sygnału")).truncate())
                     });
             }
             // Leave room for both inputs and their no-signal warnings.
@@ -1393,8 +1400,15 @@ impl Desktop {
                 header_height += 30. + bill_height;
             }
         } else {
-            head = head.mb_1();
-            header_height += 4.;
+            head = head
+                .child(
+                    self.small(warning.unwrap_or_default())
+                        .h(px(18.))
+                        .truncate()
+                        .text_color(c.primary),
+                )
+                .mb_1();
+            header_height += 22.;
         }
         let mut panes = div()
             .flex()

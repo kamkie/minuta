@@ -2742,6 +2742,16 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
                 w.render_frame(cx);
                 assert_eq!(layout(w), before, "{width} {language}");
             }
+            for connected in [true, false, true] {
+                entity.update(cx, |v,cx| {
+                    v.prefs.audio[0].enabled = true;
+                    v.devices.active = [connected.then(|| "desk".into()), Some("output".into())];
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find_all("audio-warning").is_empty(),connected);
+                assert_eq!(layout(w),before,"device change {width} {language}");
+            }
         });
     }
     f.run(cx, |entity, w, cx| {
