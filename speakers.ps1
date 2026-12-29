@@ -30,6 +30,7 @@ Get-SpeakerAsset "$nemotron/LICENSE" LICENSE '2ab44b68365473c112f5092211a38f231c
 Get-SpeakerAsset "$nemotron/NOTICE" NOTICE '8bbde4543d01c7f2488c7596cab3c31ddf19d7787576493f09b7e2df6627a9b8'
 Get-SpeakerAsset "$nemotron/sortformer.onnx" sortformer.onnx 'b87e1ee58d2c57869ed076de064a10971186a4cbcb099df67e8f84b5867fd62f'
 Get-SpeakerAsset "$nemotron/sortformer_stream.py" sortformer_stream.py '15a93a8d7c85ad0f8c6091d8550f087e2e1a3e995b762f1110a798d6e324f625'
+Get-SpeakerAsset 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx' embedding.onnx 'ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b'
 
 $en = 'wav2vec2_fairseq_base_ls960_asr_ls960.pth'
 Get-SpeakerAsset "https://download.pytorch.org/torchaudio/models/$en" $en '488fd4f16de84438ffc945334278c1b9fb9b7159a806c1080b16111a958c945d'

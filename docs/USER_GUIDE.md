@@ -60,7 +60,9 @@ With computer audio and speaker detection enabled, Minuta starts loading the fir
 
 During recording, select a speaker label or **Edit whole turn** and enter a name. Choose **Name Speaker 2**, for example, to apply it to earlier and later speech from that voice in this segment, including individual lines of split turns. To remove your assignment, select **Others** and then choose the same voice. **Save whole turn** assigns the entire selected turn to one person. Confirmed Teams matches can also name earlier speech. Ambiguous matches leave the voice numbered. Manual assignments take priority.
 
-After Stop, Minuta analyzes the saved segment again before composing notes, preserving named splits. Voice numbers may change after the full pass. Resuming starts fresh numbers for the new segment.
+After Stop, Minuta analyzes the saved segment again before composing notes, preserving named splits. It matches voice numbers to the live timeline and can retry a short exchange when the second pass hears only one voice. Resuming starts fresh numbers for the new segment.
+
+With the optional WeSpeaker model, Minuta also compares voices across nearby completed computer turns. A later correction can take tens of seconds while examples accumulate. The comparisons run locally. Minuta saves the timeline and labels, and discards the voice vectors. Running `speakers.ps1` installs the model. Minuta can also reuse the same model from the local pyannote folder.
 
 The transcript pane, Markdown export and material for the final note show speaker changes on separate lines. A wording correction inside one speaker’s text keeps the split. Edits across speakers can remove it. Minuta keeps the turn ID, original words, corrections and recording range. The raw transcript file stays aligned with those turns. Use **Quality → Improve speaker attribution** for an older recording. Approximate timestamps, including Gemini transcription, support one label per turn.
 
@@ -124,7 +126,9 @@ In **Questions**, choose **Reply to this answer** on an earlier answer, then use
 
 Click a speaker name to open a menu beside that turn. **Speaker** changes the attribution. For microphone speech, choose the label that describes how you were speaking. **Actions** lets you ask about the turn, use it in the current thread, save a note, create an action or run a command. Changing the label by itself runs no command.
 
-Choose **Actions → Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. Compare the result and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
+Choose **Actions → Reinterpret this turn from audio** in the speaker menu during or after a meeting. Minuta sends the selected channel and time range to OpenAI gpt-transcribe for a separate, billed pass. To resolve sentences split across pauses, audio checks can include text and speaker labels from up to three nearby turns on each side on the same channel.
+
+With transcript repair and automatic analysis or automatic notes enabled, the conversation memory model can also review the new reading, original recognition and context. This additional text request counts toward **Thinking**. Compare the preview and choose **Apply correction** or **Cancel**. The original words remain available. With analysis on, the board revisits the corrected turn. Manual edits are preserved.
 
 A command Minuta cannot recognize appears in Questions when open. Otherwise it appears below Hints. Temporary notices count down for 15 seconds. With Hints closed, they use a separate footer below the live panels.
 

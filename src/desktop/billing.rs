@@ -124,6 +124,7 @@ fn task_label(mode: &str) -> &str {
         "hint" => "Hints",
         "summary" => "Live notes",
         "proofread" => "Transcript proofreading",
+        "reinterpret_live" | "reinterpret" => "Selected turn review",
         "final" | "digest" => "Final note",
         "ask" => "Live questions",
         "followup" => "Post-meeting questions",

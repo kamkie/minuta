@@ -194,6 +194,90 @@ pub enum ProofUsage {
 struct Review {
     edits: Vec<Edit>,
 }
+
+// This result is an explicit preview. The user decides whether it becomes
+// a correction. Background repairs still use their audio verification path.
+pub async fn review_reading(
+    root: &Path,
+    model: &str,
+    settings: &Settings,
+    row: &TranscriptTurn,
+    reading: &str,
+    bill: impl FnOnce(crate::pricing::Charge, bool) -> Result<()>,
+) -> Result<String> {
+    let extra = notes::Extra {
+        turns: vec![json!({"turn_id":row.turn_id,"text":reading,"raw":row.raw_text})],
+        meeting_context: settings.context.clone(),
+        effort: notes::effort::automatic(model, "memory")
+            .unwrap_or_default()
+            .into(),
+        ..Default::default()
+    };
+    let account = notes::Account {
+        root,
+        profile: &settings.account,
+    };
+    let Ok(reply) = notes::ask(
+        &account,
+        model,
+        "proofread",
+        "selected",
+        "",
+        "",
+        "",
+        &extra,
+        |_| {},
+    )
+    .await
+    else {
+        return Ok(reading.to_owned());
+    };
+    bill(reply.charge, reply.plan)?;
+    Ok(reply
+        .text
+        .ok()
+        .and_then(|text| preview(row.turn_id, reading, &text))
+        .unwrap_or_else(|| reading.to_owned()))
+}
+
+fn preview(id: u64, reading: &str, response: &str) -> Option<String> {
+    let review: Review = serde_json::from_str(response).ok()?;
+    let mut edits = review
+        .edits
+        .into_iter()
+        .filter(|e| e.turn_id == id && e.check == "text" && digits(&e.heard) == digits(&e.likely))
+        .filter_map(|e| Some((e.preview_span(reading)?, e.likely)))
+        .collect::<Vec<_>>();
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut end = reading.len();
+    let mut value = reading.to_owned();
+    for (span, words) in edits.into_iter().rev() {
+        if span.end > end {
+            return None;
+        }
+        end = span.start;
+        value.replace_range(span, &words);
+    }
+    Some(value)
+}
+#[test]
+fn selected_preview_keeps_numbers_boundaries_and_automatic_threshold() {
+    let response = json!({"edits":[
+        {"turn_id":7,"heard":"we no","likely":"we know","check":"text","confidence":0.86},
+        {"turn_id":8,"heard":"us","likely":"them","check":"text","confidence":0.98},
+        {"turn_id":7,"heard":"3","likely":"4","check":"text","confidence":0.99},
+        {"turn_id":7,"heard":"pea","likely":"tea","check":"text","confidence":0.99},
+        {"turn_id":7,"heard":"us","likely":"me","check":"text","confidence":0.79}
+    ]});
+    let input = "we no 3 people speak to us";
+    assert_eq!(
+        preview(7, input, &response.to_string()).unwrap(),
+        "we know 3 people speak to us"
+    );
+    let edit: Edit = serde_json::from_value(response["edits"][0].clone()).unwrap();
+    assert!(edit.span(input).is_none());
+}
+
 #[derive(Deserialize)]
 struct Edit {
     turn_id: u64,
@@ -204,9 +288,17 @@ struct Edit {
 }
 
 impl Edit {
+    fn preview_span(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        self.checked_span(text, 0.8)
+    }
+
     fn span(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        self.checked_span(text, 0.95)
+    }
+
+    fn checked_span(&self, text: &str, threshold: f64) -> Option<std::ops::Range<usize>> {
         if !(0.0..=1.).contains(&self.confidence)
-            || self.check == "text" && self.confidence < 0.95
+            || self.check == "text" && self.confidence < threshold
             || self.heard.trim().is_empty()
             || self.likely.trim().is_empty() && self.check != "boundary"
             || self.likely.contains(['\n', '\r'])
@@ -540,14 +632,17 @@ impl Archive {
                     verify = true;
                 }
                 if verify && range.end.saturating_sub(range.start) <= 30_000 {
-                    clips.push((*i, range, boundary));
+                    let mut settings = s.clone();
+                    context::for_clip(&mut settings.context, &range, &self.sheet.turns);
+                    clips.push((*i, range, boundary, settings));
                 }
             }
             let mut readings = BTreeMap::new();
-            let mut requests = stream::iter(clips.into_iter().map(|(i, range, boundary)| {
-                let settings = s.clone();
-                async move { (i, boundary, read_proof(dir, range, settings).await) }
-            }))
+            let mut requests = stream::iter(clips.into_iter().map(
+                |(i, range, boundary, settings)| async move {
+                    (i, boundary, read_proof(dir, range, settings).await)
+                },
+            ))
             .buffer_unordered(2);
             let mut error = None;
             while let Some((i, boundary, (result, sent))) = requests.next().await {

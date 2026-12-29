@@ -98,6 +98,8 @@ Set `MINUTA_PRELOAD=1` for the same replay with the startup worker ready before 
 
 For the December 29 two-speaker recording, run the same `nemotron_before_stop` replay with its meeting directory. It checks the speaker of the entire 00:21 question and both neighboring turns during recording and after Stop, including export and final-note input.
 
+For the December 29 Polish commentary, set `MINUTA_LIVE_MEETING` and `MINUTA_COMMENTARY` to its saved meeting directory. With the local WeSpeaker weights installed, run the same live replay and `cargo test --locked --release --bin minuta commentary_speaker_replay -- --ignored --nocapture` for the final pass. Both simulate changes in memory or a disposable copy. The separate `contextual_audio_replay` test uses the personal OpenAI profile for a paid audio check and text review, and prints the preview locally.
+
 | Command | What it exercises |
 | --- | --- |
 | `./tests/speech.ps1` | Generates a Polish speech sample with Windows SAPI and transcribes it locally. Install a Polish voice and prepare Whisper first. |

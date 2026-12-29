@@ -1,5 +1,27 @@
 use super::*;
 use crate::{store::SpeakerPart, voices::WordLabels};
+use std::collections::BTreeMap;
+
+// The offline worker sees one continuous stream. A missing live match in
+// multiple segments still refers to a single offline voice.
+fn fill_labels(
+    names: &mut BTreeMap<u8, String>,
+    labels: &WordLabels,
+    new_labels: &mut BTreeMap<u8, String>,
+    offset: u64,
+) {
+    for &(_, id) in labels {
+        if id != 0 {
+            names.entry(id).or_insert_with(|| {
+                let next = offset + new_labels.len() as u64;
+                new_labels
+                    .entry(id)
+                    .or_insert_with(|| label(1, next))
+                    .clone()
+            });
+        }
+    }
+}
 
 fn label(id: u8, offset: u64) -> String {
     if id == 0 {
@@ -153,12 +175,22 @@ impl Archive {
             crate::voices::align(files, &rows, &self.languages, &self.voice_tracks, progress)
                 .await?;
         let mut changed = 0;
+        let mut new_labels = std::collections::BTreeMap::new();
         for (position, (i, labels)) in indices.into_iter().zip(result.turns).enumerate() {
             let turn = &mut self.sheet.turns[i];
             if turn.keep_split(result.fallback.contains(&position)) {
                 continue;
             }
-            changed += usize::from(turn.attribute(labels, offset, result.names.get(&turn.offset)));
+            let mut names = result
+                .overrides
+                .get(&position)
+                .or_else(|| result.names.get(&turn.offset))
+                .cloned()
+                .unwrap_or_default();
+            if !result.names.is_empty() {
+                fill_labels(&mut names, &labels, &mut new_labels, offset);
+            }
+            changed += usize::from(turn.attribute(labels, offset, Some(&names)));
         }
         Ok(changed)
     }
@@ -167,6 +199,73 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmatched_cluster_keeps_its_number_across_segments() {
+        let mut shared = BTreeMap::new();
+        let mut first = BTreeMap::new();
+        let mut second = BTreeMap::from([(1, "Ada".into())]);
+        fill_labels(&mut first, &vec![(0, 2)], &mut shared, 3);
+        fill_labels(
+            &mut second,
+            &vec![(2000, 1), (2500, 2), (3000, 0)],
+            &mut shared,
+            3,
+        );
+        assert_eq!(first[&2], second[&2]);
+        assert_eq!(second[&1], "Ada");
+        assert_eq!(shared.len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "Local Polish commentary archive in MINUTA_COMMENTARY"]
+    async fn commentary_speaker_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINUTA_COMMENTARY").unwrap());
+        let doc = store::document(&dir).unwrap();
+        let meeting = store::read(&dir).unwrap();
+        let ms = crate::recording::duration_ms(&dir.join("audio.flac")).unwrap();
+        let mut archive = Archive::load(&dir, &doc.transcript, ms, &meeting.language).unwrap();
+        let before = archive.clone();
+        archive
+            .analyze_speakers(&dir, false, |_, _| {})
+            .await
+            .unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        for (original, t) in before.sheet.turns.iter().zip(&archive.sheet.turns) {
+            assert_eq!(original.text(), t.text());
+            let Some(r) = t.layer.as_ref() else { continue };
+            if r.turn_id == 4 {
+                assert_eq!(
+                    r.dialogue
+                        .iter()
+                        .map(|p| crate::speakers::number(&p.speaker))
+                        .collect::<Vec<_>>(),
+                    [Some(2), Some(3)]
+                );
+            }
+            println!(
+                "{} {} -> {} {:?}",
+                r.turn_id,
+                original.speaker(),
+                t.speaker(),
+                r.dialogue
+                    .iter()
+                    .map(|p| (&p.speaker, &p.text))
+                    .collect::<Vec<_>>()
+            );
+            names.insert(r.turn_id, crate::speakers::number(t.speaker()));
+        }
+        assert_eq!(names[&7], Some(2));
+        assert_eq!(names[&8], Some(1));
+        assert_eq!(names[&30], Some(2));
+        assert_eq!(names[&33], Some(5));
+        assert_eq!(names[&35], Some(5));
+        assert_eq!(names[&37], Some(5));
+        for id in [32, 34, 36, 38] {
+            assert_eq!(names[&id], Some(4));
+        }
+        assert_eq!(names[&50], None);
+    }
     #[test]
     fn speaker_parts_drop_ambiguous_word_edits_at_turn_boundaries() {
         for (first, second, edit) in [

@@ -275,6 +275,7 @@ pub(super) fn t(key: &str) -> &str {
         }
         "Transcript" => "Transkrypcja",
         "Transcript proofreading" => "Korekta transkrypcji",
+        "Selected turn review" => "Korekta wybranej wypowiedzi",
         "Quality" => "Jakość",
         "No saved questions yet. Ask about this meeting." => {
             "Nie ma jeszcze zapisanych pytań. Możesz zapytać o treść tego spotkania."

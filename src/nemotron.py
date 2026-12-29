@@ -297,6 +297,46 @@ def turn_labels(aligners, lang, req, audio, loader=load_aligner):
         return None
 
 
+class VoiceEncoder:
+    """Optional WeSpeaker comparison, local to the alignment worker."""
+    def __init__(self):
+        self.net = None
+        self.disabled = False
+
+    def encode(self, audio):
+        if self.disabled or not 12000 <= len(audio) <= 192000:
+            return None
+        try:
+            if self.net is None:
+                weights = next((p for p in (Path("embedding.onnx"), Path("../pyannote/embedding.onnx"))
+                                if p.is_file()), None)
+                if weights is None or hashlib.sha256(weights.read_bytes()).hexdigest() != (
+                        "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"):
+                    self.disabled = True
+                    return None
+                import onnxruntime as runtime
+                import torch
+                torch.set_num_threads(min(4, os.cpu_count() or 1))
+                options = runtime.SessionOptions()
+                options.intra_op_num_threads = 2
+                options.inter_op_num_threads = 1
+                self.net = runtime.InferenceSession(str(weights), options,
+                                                    providers=["CPUExecutionProvider"])
+            import torch
+            from torchaudio.compliance import kaldi
+            samples = torch.from_numpy(audio * 32768).view(1, -1)
+            feats = kaldi.fbank(samples, num_mel_bins=80, sample_frequency=16000, dither=0.).numpy()
+            feats -= feats.mean(axis=0)
+            vector = self.net.run(None, {"feats": feats[None]})[0][0]
+            norm = np.linalg.norm(vector)
+            if np.isfinite(norm) and norm > 1e-8:
+                return (vector / norm).tolist()
+        except Exception:
+            # A missing optional runtime must not take down word alignment.
+            self.disabled = True
+        return None
+
+
 def turns():
     # Separate process so loading and running WhisperX cannot block Nemotron.
     global np
@@ -306,6 +346,7 @@ def turns():
         languages = json.loads(source.readline())
         first = next((lang for lang in languages if lang in ("pl", "en")), "en")
         aligners = {}
+        encoder = VoiceEncoder()
         try:
             aligners[first] = load_aligner(first)
         except (RuntimeError, ValueError, OSError, LookupError):
@@ -315,6 +356,9 @@ def turns():
             req = json.loads(line)
             size = req["duration"]
             audio = resample(source.read(48 * size))
+            if req.get("embedding"):
+                print(json.dumps(encoder.encode(audio)), file=output, flush=True)
+                continue
             text = req["text"]
             rows = [(0, 0, req["previous"]), (0, 0, text)]
             lang = language_selector(rows, req["languages"])(1)
@@ -358,12 +402,30 @@ def offline():
     choose = None
     results = []
     fallback = []
+    encoder = VoiceEncoder()
+    vectors = []
+    live = []
     for i, (start, end, text) in enumerate(rows):
+        vectors.append(encoder.encode(audio[start*16:end*16]) if text and request.get("frames") else None)
         if not text:
             results.append([[start, dominant(ids, start, end)]])
             continue
         mask = active[start//80:(end+79)//80]
         voices = np.flatnonzero(mask.any(axis=0))
+        # A clipped reply can disappear from the second pass. Align its words
+        # against the saved live activity when the offline pass lost a voice.
+        prior = request.get("short", {}).get(str(i))
+        if prior and len(voices) < 2:
+            if choose is None:
+                choose = language_selector(rows, request["languages"])
+            lang = choose(i)
+            if lang:
+                labels = offline_labels(aligners, lang, text, audio[start*16:end*16],
+                                        0, end-start, prior)
+                if labels and len({v for _, v in labels if v}) > 1:
+                    live.append(i)
+                    results.append([[start+ms, v] for ms, v in labels])
+                    continue
         # Word timing can only change the choice when there are competing voices.
         if len(voices) < 2:
             speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
@@ -385,6 +447,7 @@ def offline():
             labels = [[start, dominant(ids, start, end)]]
         results.append(labels)
     return {"language":list(aligners), "turns":results, "fallback":fallback,
+            "vectors":vectors, "live":live,
             "frames":ids.tolist() if request.get("frames") else []}
 
 

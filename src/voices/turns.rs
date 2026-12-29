@@ -1,5 +1,6 @@
 //! A single warmed WhisperX process runs alongside the live activity detector.
-//! Only completed, mixed turns are copied out of the rolling computer track.
+//! Complete turns supply word boundaries and local speaker comparisons.
+use super::evidence::Sample;
 use super::*;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -149,6 +150,7 @@ struct Job {
     id: u64,
     text: String,
     header: Vec<u8>,
+    voice: Option<usize>,
 }
 
 impl Timeline {
@@ -175,6 +177,7 @@ fn next_job(
     c: &crate::live::Captions,
     recent: u64,
     tried: &mut BTreeMap<u64, (u64, u64, String)>,
+    compare: bool,
 ) -> Option<Job> {
     tried.retain(|start, _| *start >= recent);
     for (&(start, source), row) in c.turns.range((recent, 0)..) {
@@ -200,7 +203,16 @@ fn next_job(
             continue;
         }
         tried.insert(start, (row.turn_id, end, text.into()));
-        if text.split_whitespace().nth(1).is_none() || c.voices.mixed(start, end).is_none() {
+        let mixed = c.voices.mixed(start, end).is_some();
+        let voice = if !mixed && compare && (750..=12000).contains(&(end - start)) {
+            c.voices
+                .number(start, end)
+                .map(|id| (id - c.voices.offset) as usize)
+                .filter(|v| (1..=8).contains(v))
+        } else {
+            None
+        };
+        if voice.is_none() && (!mixed || text.split_whitespace().nth(1).is_none()) {
             continue;
         }
         let previous = c
@@ -209,10 +221,14 @@ fn next_job(
             .next_back()
             .map(|(_, r)| r.visible())
             .unwrap_or_default();
-        let mut header = serde_json::json!({
-            "duration":end-start,"shift":start%80,"frames":c.voices.frames(start,end),
-            "languages":c.languages,"text":text,"previous":previous
-        })
+        let mut header = if voice.is_some() {
+            serde_json::json!({"duration":end-start,"embedding":true})
+        } else {
+            serde_json::json!({
+                "duration":end-start,"shift":start%80,"frames":c.voices.frames(start,end),
+                "languages":c.languages,"text":text,"previous":previous
+            })
+        }
         .to_string()
         .into_bytes();
         header.push(b'\n');
@@ -222,9 +238,58 @@ fn next_job(
             id: row.turn_id,
             text: text.into(),
             header,
+            voice,
         });
     }
     None
+}
+
+fn compare_turns(feed: &Feed, dir: &Path, samples: &mut Vec<Sample>, new: Sample) {
+    let mut c = feed.lock().unwrap();
+    if c.assigned.is_some() {
+        return;
+    }
+    samples.retain(|s| new.start.abs_diff(s.start) <= 90_000 && new.start != s.start);
+    samples.push(new);
+    samples.retain(|s| {
+        c.spans
+            .get(&(s.start, 1))
+            .is_some_and(|&(end, _)| end == s.end)
+            && c.voices.number(s.start, s.end) == Some(c.voices.offset + s.voice as u64)
+            && c.can_revise_voice(s.start)
+            && c.turns
+                .get(&(s.start, 1))
+                .is_some_and(|row| row.dialogue.is_empty())
+    });
+    let mut changed = false;
+    for sample in samples.iter() {
+        // Give the short rolling rescore priority while it can see this turn.
+        if c.voices.through < sample.end + 22_000 {
+            continue;
+        }
+        let Some(voice) = sample.consensus(samples).filter(|&v| v != sample.voice) else {
+            continue;
+        };
+        let spans = &mut c.voices.spans;
+        let from = spans.partition_point(|&(_, end, _)| end <= sample.start);
+        let to = spans.partition_point(|&(start, _, _)| start < sample.end);
+        let region = &mut spans[from..to];
+        if region.iter().any(|&(a, b, id)| {
+            a < sample.start || b > sample.end || (id != 0 && id != sample.voice)
+        }) {
+            continue;
+        }
+        for (_, _, id) in region {
+            if *id != 0 {
+                *id = voice;
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        c.voices.revision += 1;
+        c.checkpoint(dir);
+    }
 }
 
 async fn launch(root: &Path, languages: &[String]) -> io::Result<Process> {
@@ -283,12 +348,15 @@ async fn run_aligner(
         }
     };
     feed.lock().unwrap().voices.deferred = false;
+    let mut comparisons = Vec::new();
+    let compare =
+        root.join("embedding.onnx").is_file() || root.join("../pyannote/embedding.onnx").is_file();
     loop {
         if child.try_wait()?.is_some() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let recent = audio.lock().unwrap().0.front().map_or(0, |p| p.0);
-        let next = next_job(&feed.lock().unwrap(), recent, tried);
+        let next = next_job(&feed.lock().unwrap(), recent, tried, compare);
         let Some(job) = next else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -311,6 +379,26 @@ async fn run_aligner(
         } else {
             reply
         };
+        if let Some(voice) = job.voice {
+            if let Some(vector) =
+                serde_json::from_str::<Option<Vec<f32>>>(&reply)?.filter(|v| v.len() == 256)
+            {
+                compare_turns(
+                    feed,
+                    dir,
+                    &mut comparisons,
+                    Sample {
+                        start: job.start,
+                        end: job.end,
+                        voice,
+                        reference: true,
+                        cluster: None,
+                        vector,
+                    },
+                );
+            }
+            continue;
+        }
         let Some(mut words) = serde_json::from_str::<Option<WordLabels>>(&reply)? else {
             feed.lock().unwrap().voices.deferred = true;
             crate::diagnostics::speech(dir, "live_alignment_deferred", 1, job.start, false);
