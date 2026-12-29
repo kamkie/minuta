@@ -504,7 +504,7 @@ mod tests {
             turn(100, "private"),
             turn(2100, "an entire sentence"),
             turn(3050, "reply"),
-            turn(3051, "late"),
+            turn(4001, "late"),
         ];
         for r in &mut rows {
             r.estimated = true;
@@ -593,6 +593,27 @@ mod tests {
                 if (24000..48000).contains(&i) { 0 } else { 800 }
             );
         }
+    }
+
+    #[test]
+    fn astra_completed_window_is_preserved_by_fallback() {
+        let mut archive = Archive::default();
+        archive.sheet.turns = vec![turn(0, "before"), turn(2000, "untouched")];
+        let reading = Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 1,
+                offset_ms: 0,
+                text: "after".into(),
+            }],
+        };
+        let names = BTreeMap::from([(1, "Speaker 2 (?)".into())]);
+        apply(&mut archive.sheet.turns[0], reading, &names, &mut 2);
+        assert!(archive.has_astra_results());
+        assert!(!archive.sheet.turns[0].can_attribute());
+        assert!(archive.sheet.turns[1].can_attribute());
+        assert_eq!(archive.sheet.turns[0].text(), "after");
+        assert_eq!(archive.sheet.turns[1].text(), "untouched");
     }
 
     #[test]
