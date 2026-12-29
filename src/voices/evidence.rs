@@ -21,9 +21,9 @@ impl Sample {
     // over the nearest competing voice. Do not vote using the target itself.
     pub fn consensus(&self, samples: &[Self]) -> Option<usize> {
         let mut scores = [[0f32; 2]; 9];
+        let mut strongest = [0f32; 9];
         for sample in samples {
-            if !sample.reference
-                || !(1..=8).contains(&sample.voice)
+            if !(1..=8).contains(&sample.voice)
                 || sample.start.abs_diff(self.start) > 90_000
                 || sample.end.saturating_sub(sample.start) < 1200
                 || (sample.end > self.start && self.end > sample.start)
@@ -31,6 +31,10 @@ impl Sample {
                 continue;
             }
             let score = self.score(sample);
+            strongest[sample.voice] = strongest[sample.voice].max(score);
+            if !sample.reference {
+                continue;
+            }
             let best = &mut scores[sample.voice];
             if score > best[0] {
                 best[1] = best[0];
@@ -44,10 +48,10 @@ impl Sample {
             .enumerate()
             .max_by(|a, b| a.1[1].total_cmp(&b.1[1]))?;
         (top[1] >= 0.54
-            && scores
+            && strongest
                 .iter()
                 .enumerate()
-                .all(|(id, v)| id == winner || top[1] - v[0] >= 0.12))
+                .all(|(id, v)| id == winner || top[1] - v >= 0.12))
         .then_some(winner)
     }
 }
@@ -142,6 +146,8 @@ mod tests {
         refs.push(sample(9000, 2, 0.7));
         assert_eq!(target.consensus(&refs), Some(2));
         refs.push(sample(14000, 3, 0.6));
+        assert_eq!(target.consensus(&refs), None);
+        refs.last_mut().unwrap().reference = false;
         assert_eq!(target.consensus(&refs), None);
     }
     #[test]
