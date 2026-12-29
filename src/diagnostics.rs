@@ -287,7 +287,10 @@ fn metadata(event: &Value) -> Option<Value> {
             | "continue"
             | "stop"
             | "stop_speakers"
+            | "final_material"
+            | "draft_superseded"
             | "finish_with_speakers"
+            | "speaker_refinement_restarted"
             | "transcript"
             | "long_preview"
             | "speech_warning"
@@ -333,6 +336,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "duration_ms",
         "cadence_s",
         "partial_chars",
+        "tail_bytes",
         "partial_ms",
         "attempt",
         "warnings",
@@ -358,6 +362,8 @@ fn metadata(event: &Value) -> Option<Value> {
     for field in [
         "manual",
         "reuse_live",
+        "draft_used",
+        "billing_saved",
         "full_pass",
         "ok",
         "listening_enabled",
@@ -378,7 +384,9 @@ fn metadata(event: &Value) -> Option<Value> {
         ),
         (
             "mode",
-            &["memory", "hint", "summary", "final", "ask", "followup"][..],
+            &[
+                "memory", "hint", "summary", "digest", "final", "ask", "followup",
+            ][..],
         ),
         (
             "reason",
@@ -517,7 +525,7 @@ mod tests {
     fn board_diagnostics_keep_counts_and_history_links_without_meeting_text() {
         for event in [
             json!({"kind":"hint_expired","history":3,"ttl_s":45,"covered_follow_up":true}),
-            json!({"kind":"model_usage","plan":true,"input_tokens":7100,"cached_tokens":6000,"output_tokens":2}),
+            json!({"kind":"model_usage","mode":"digest","billing_saved":false,"plan":true,"input_tokens":7100,"cached_tokens":6000,"output_tokens":2}),
             json!({"kind":"analysis_finished","request_id":4,"delta_fields":0,"reply_bytes":2,"addressed":0}),
         ] {
             let mut raw = event.clone();

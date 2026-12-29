@@ -470,6 +470,23 @@ impl Desktop {
                 body = body.child(self.legacy_notes(cx));
             }
         }
+        if ai && self.live_drafts(cx) {
+            if let Some(draft) = &self.session.drafts.ready {
+                body = body
+                    .child(self.small(tr("Astra · working draft", "Astra · szkic roboczy")))
+                    .child(TextView::markdown("astra-draft", draft.text.clone()));
+            }
+            if self.session.drafts.unavailable() {
+                body = body.child(self.small(tr(
+                    "Live drafts stopped. The final note will use the latest available text.",
+                    "Szkice zatrzymane. Notatka końcowa uwzględni najnowszy tekst.",
+                )));
+            }
+            if self.session.drafts.writing {
+                body =
+                    body.child(self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
+            }
+        }
         panel.child(body)
     }
 }

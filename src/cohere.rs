@@ -65,6 +65,59 @@ struct Slot {
 struct Reading {
     text: String,
     ended: bool,
+    #[serde(default)]
+    words: Vec<(String, u64, u64)>,
+    #[serde(default)]
+    continuations: Vec<usize>,
+}
+
+impl Reading {
+    // Keep an unfinished sentence in the growing preview. Cut in the
+    // acoustic gap, not at a proportional character or packet offset.
+    fn sentence_cut(&self) -> Option<(usize, usize)> {
+        if self.words.len() != self.text.split_whitespace().count()
+            || self
+                .words
+                .iter()
+                .zip(self.text.split_whitespace())
+                .any(|((word, a, b), actual)| word.trim() != actual || a > b || *b > 8000)
+        {
+            return None;
+        }
+        let stops = |s: &str| {
+            let word = s.trim_end_matches(['"', '”', '»', ')', ']']);
+            !word.ends_with("...") && word.ends_with(['.', '!', '?', '。', '！', '？'])
+        };
+        // At the forced edge the decoder may add punctuation to a
+        // fragment. Trust a final stop only if audio followed it.
+        if self.words.last()?.2 < 7900 && stops(self.text.trim_end()) {
+            return None;
+        }
+        let mut best = None;
+        let mut longest = 0;
+        for (i, pair) in self.words.windows(2).enumerate().rev() {
+            let (word, _, end) = &pair[0];
+            let start = pair[1].1;
+            if start < *end || *end < 3000 || start > 7950 {
+                continue;
+            }
+            let gap = start - *end;
+            let word = word.trim();
+            if stops(word) && !self.continuations.contains(&i) {
+                best = Some((i, *end, start));
+                break;
+            }
+            if gap >= longest && (gap >= 350 || gap >= 250 && word.ends_with([',', ':', ';'])) {
+                longest = gap;
+                best = Some((i, *end, start));
+            }
+        }
+        let (i, end, start) = best?;
+        let split = self.text.match_indices(' ').nth(i)?.0;
+        // Keep the remainder aligned to the 50 ms packet clock, so
+        // repeated cuts never discard samples past the eight-second limit.
+        Some((split, ((end + start + 50) / 100) as usize * (SECOND / 20)))
+    }
 }
 
 pub(crate) fn failed() -> String {
@@ -215,6 +268,16 @@ struct Phrase {
     voiced: usize,
 }
 const SECOND: usize = 24_000;
+// Dictation has its own lifecycle. Keep a muted command (including a
+// transition into mute) on the original recognition window.
+fn can_carry(feed: &Feed, source: usize, start: u64, end: u64) -> bool {
+    if source == 1 {
+        return true;
+    }
+    let c = feed.lock().unwrap();
+    !c.private && c.mute.state != Some(true) && c.mute.exclusions(start, end).is_empty()
+}
+
 impl Phrase {
     fn push(&mut self, p: &Packet, speech: bool, adaptive: bool) -> bool {
         if self.start.is_none() {
@@ -287,6 +350,21 @@ impl Phrase {
         };
         mark_recovered(feed);
         if finish {
+            if self.pcm.len() == 8 * SECOND
+                && self.quiet < 12
+                && can_carry(feed, source, start, end)
+                && let Some((at, samples)) = reading.sentence_cut()
+            {
+                let edge = start + samples as u64 / 24;
+                live::local_final(feed, dir, source, start, edge, &reading.text[..at], true);
+                self.pcm.drain(..samples);
+                self.voiced = self.pcm.len() / (SECOND / 20);
+                self.start = Some(edge);
+                self.previous = reading.text[at..].trim().to_owned();
+                self.next_preview = self.pcm.len() + SECOND;
+                live::local_partial(feed, source, &self.previous, edge, end, 0);
+                return Ok(());
+            }
             if reading.text.is_empty() && !self.previous.is_empty() {
                 live::recover_gemini_preview(feed, dir, source, start, end);
             } else {
@@ -374,6 +452,81 @@ pub async fn stream(
 mod tests {
     use super::*;
     #[test]
+    fn timed_boundary_keeps_the_next_sentence_in_the_preview() {
+        let mut r = Reading {
+            text: "trzyma się twardo. Szybko".into(),
+            continuations: vec![],
+            ended: true,
+            words: vec![
+                ("trzyma".into(), 0, 3200),
+                ("się".into(), 3200, 4500),
+                ("twardo.".into(), 4500, 7000),
+                ("Szybko".into(), 7600, 8000),
+            ],
+        };
+        let (at, sample) = r.sentence_cut().unwrap();
+        assert_eq!((&r.text[..at], sample), ("trzyma się twardo.", 7300 * 24));
+        r.words[3].1 = 7651;
+        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        r.text.push('.');
+        r.words[3].0.push('.');
+        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        r.words[3].1 = 6800;
+        assert!(r.sentence_cut().is_none());
+        r.words.clear();
+        assert!(r.sentence_cut().is_none());
+    }
+
+    #[test]
+    fn timed_boundary_uses_a_pause_instead_of_a_short_abbreviation() {
+        let mut r = Reading {
+            text: "Next we asked Dr. Lee".into(),
+            continuations: vec![3],
+            ended: true,
+            words: vec![
+                ("Next".into(), 0, 1450),
+                ("we".into(), 1450, 3260),
+                ("asked".into(), 3700, 5100),
+                ("Dr.".into(), 5150, 6290),
+                ("Lee".into(), 6300, 8000),
+            ],
+        };
+        let (split, cut) = r.sentence_cut().unwrap();
+        assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
+        r.words[2].1 = 3260;
+        assert!(r.sentence_cut().is_none());
+
+        // These are simulated Smart Turn responses, indexed by word.
+        for (prefix, tail, continues) in [
+            ("godz.", "dziesiątej", true),
+            ("godz.", "10", true),
+            ("Prof.", "Nowak", true),
+            ("prof.", "Nowak", true),
+            ("Tak.", "Teraz", false),
+            ("gotowe.", "10", false),
+        ] {
+            r.text = format!("{prefix} {tail}");
+            r.words = vec![(prefix.into(), 0, 5450), (tail.into(), 5500, 8000)];
+            r.continuations = if continues { vec![0] } else { vec![] };
+            assert_eq!(r.sentence_cut().is_none(), continues, "{}", r.text);
+        }
+    }
+
+    #[test]
+    fn microphone_carry_respects_mute_and_dictation() {
+        let feed = Feed::default();
+        assert!(can_carry(&feed, 0, 500, 8500));
+        feed.lock().unwrap().mute.state = Some(true);
+        assert!(!can_carry(&feed, 0, 500, 8500));
+        assert!(can_carry(&feed, 1, 500, 8500));
+        let mut c = feed.lock().unwrap();
+        c.mute.state = Some(false);
+        c.private = true;
+        drop(c);
+        assert!(!can_carry(&feed, 0, 500, 8500));
+    }
+
+    #[test]
     fn short_speech_survives_a_click_across_packet_boundaries() {
         let mut phrase = Phrase {
             pcm: vec![0; SECOND],
@@ -386,6 +539,46 @@ mod tests {
         assert!(!phrase.isolated_click());
         phrase.pcm.fill(500);
         assert!(!phrase.isolated_click());
+    }
+
+    #[tokio::test]
+    #[ignore = "Local Polish recording with a sentence crossing the 8 s cutoff"]
+    async fn polish_boundary_replay() {
+        let path =
+            PathBuf::from(std::env::var_os("MINUTA_BOUNDARY_DIR").unwrap()).join("audio.flac");
+        let packets = crate::audio::replay_packets(&path);
+        let (tx, mut rx) = mpsc::channel(packets.len());
+        for packet in packets
+            .into_iter()
+            .filter(|p| p.source == 1 && p.ms < 204000)
+        {
+            tx.try_send(packet).unwrap();
+        }
+        drop(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        stream(
+            1,
+            &mut rx,
+            &feed,
+            dir.path(),
+            Engine::start().await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let c = feed.lock().unwrap();
+        let text = c.transcript();
+        let speech = crate::notes::speech(&text, &c.turns());
+        for phrase in ["trzyma się twardo", "szybka operacja", "ormus, tkwi"] {
+            assert_eq!(speech.to_lowercase().matches(phrase).count(), 1, "{phrase}");
+        }
+        let ranges = c
+            .spans
+            .iter()
+            .map(|(&(a, _), &(b, _))| (a, b))
+            .collect::<Vec<_>>();
+        assert!(ranges.windows(2).all(|p| p[0].1 <= p[1].0));
     }
 
     #[tokio::test]

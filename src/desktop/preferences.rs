@@ -13,7 +13,9 @@ impl Desktop {
         let key = format!("{:?}", choice(String::new()));
         let enabled = match choice(String::new()) {
             A::Delay(_) => self.delay_enabled(cx),
-            A::AstraAfterStop(_) => self.idle() && !self.prefs.account.is_empty(),
+            A::AstraAfterStop(_) | A::AstraNotes(_) => {
+                self.idle() && !self.prefs.account.is_empty()
+            }
             A::MeetingMode(_) => self.idle() && !self.session.private_meeting,
             A::Profile(_) | A::Speech(_) | A::KeyAccount(_) => self.idle(),
             _ => true,
@@ -496,6 +498,20 @@ impl Desktop {
         }
         if self.private_meeting() {
             return d;
+        }
+        if self.astra_notes(cx) {
+            let mode = self.draft_mode();
+            d=d.child(tr("Astra meeting notes","Notatki ze spotkania z Astrą"))
+                .child(self.menu(A::AstraNotes,mode,vec![
+                    ("after",tr("After Stop","Po zatrzymaniu").into()),
+                    ("live",tr("Live drafts · text","Szkice na żywo · tekst").into()),
+                    ("audio",tr("Live drafts + audio via Codex","Szkice na żywo + audio przez Codex").into())
+                ],cx))
+                .child(self.small(match mode {
+                    "after"=>tr("Astra writes the note after speaker analysis.","Astra przygotuje notatkę po analizie mówców."),
+                    "audio"=>tr("Every 20 seconds, Codex sends settled recordings to OpenAI using its ChatGPT login. Astra drafts from text every 4 minutes using the notes account.","Co 20 sekund Codex wysyła zakończone wypowiedzi do OpenAI przez swoje konto ChatGPT. Co 4 minuty Astra tworzy szkic z tekstu przez konto notatek."),
+                    _=>tr("Astra updates the draft from text every 4 minutes. Extra requests use your notes plan or API key. Speaker labels can finish after the note.","Co 4 minuty Astra aktualizuje szkic z tekstu. Dodatkowe zapytania korzystają z planu lub klucza API dla notatek. Oznaczenia mówców mogą być gotowe później.")
+                }));
         }
         if self.mode() == Mode::Custom {
             use crate::quality::AstraBackend;

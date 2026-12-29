@@ -41,9 +41,25 @@ def main():
             audio = (pairs / 3).astype(np.int16).ravel().astype(np.float32) / 32768
             if len(audio) < 16000:
                 audio = np.pad(audio, (0, 16000 - len(audio)))
-            text = speech.run(audio, timestamps="none").text
+            # Only a forced split needs timing. Keep draft decoding light.
+            timed = count == 8 * 24000
+            result = speech.run(audio, timestamps="word" if timed else "none")
+            text = result.text
+            words = [[w.text, w.t0_ms, w.t1_ms] for w in result.words] if timed else []
+            # A brief gap after a title or a short sentence can look the
+            # same on paper. Ask Smart Turn about the audio up to the gap.
+            continuations = []
+            for i, ((word, _, end), (following, start, _)) in enumerate(zip(words, words[1:])):
+                token = word.strip().rstrip('"”»)]')
+                if (3000 <= end <= start <= 7950 and start - end < 250
+                        and token.endswith(".") and not token.endswith("...")
+                        and (len(token) <= 5 or "." in token[:-1]
+                             or not following.lstrip()[:1].isupper())):
+                    if not turn.run(audio[:(end + start) * 8]).ended:
+                        continuations.append(i)
             ended = not assess or turn.run(audio).ended
-            print(json.dumps({"text": text, "ended": bool(ended)}), flush=True)
+            print(json.dumps({"text": text, "ended": bool(ended), "words": words,
+                              "continuations": continuations}), flush=True)
 
 
 if __name__ == "__main__":

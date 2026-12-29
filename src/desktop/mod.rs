@@ -8,6 +8,7 @@ mod chat_account;
 mod conversation;
 mod devices;
 mod documents;
+mod drafts;
 mod hints;
 mod live_notes;
 mod meeting;

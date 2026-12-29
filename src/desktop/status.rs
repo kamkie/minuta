@@ -39,7 +39,10 @@ impl Desktop {
         !self.recording && !self.working()
     }
     pub(super) fn working(&self) -> bool {
-        self.busy.is_some() || !self.streams.is_empty() || self.session.finishing
+        self.busy.is_some()
+            || !self.streams.is_empty()
+            || self.session.finishing
+            || self.session.drafts.refining
     }
     pub(super) fn phase(&self) -> Option<&'static str> {
         if self.session.stopping {
@@ -59,6 +62,10 @@ impl Desktop {
                 "Przygotowuję pełną notatkę ze spotkania…",
             ),
             _ if self.session.finishing => tr("Finishing the save…", "Kończę zapisywanie…"),
+            _ if self.session.drafts.refining => tr(
+                "Refining transcript speaker labels…",
+                "Doprecyzowuję oznaczenia mówców w transkrypcji…",
+            ),
             _ => return None,
         })
     }

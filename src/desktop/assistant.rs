@@ -928,7 +928,8 @@ impl Desktop {
                     cx,
                 );
                 return;
-            } else if std::mem::take(&mut self.session.pending_speakers) {
+            } else if self.session.pending_speakers && !(self.end_after && self.live_drafts(cx)) {
+                self.session.pending_speakers = false;
                 self.review(crate::quality::Action::FinishSpeakers, w, cx);
                 return;
             } else if self.analysis_enabled()
@@ -942,7 +943,13 @@ impl Desktop {
                 && (self.meter["revision"].as_u64().unwrap_or_default() > 0
                     || self.transcript != self.session.initial_text)
             {
+                if self.session.pending_speakers {
+                    self.refine_in_parallel(w, cx);
+                }
                 mode = Some("final");
+            } else if std::mem::take(&mut self.session.pending_speakers) {
+                self.review(crate::quality::Action::FinishSpeakers, w, cx);
+                return;
             } else {
                 self.session.finishing = false;
                 self.select_saved_notes(cx);
@@ -981,6 +988,7 @@ impl Desktop {
             }
         } else if self.recording && !self.paused && self.analysis_enabled() {
             let ms = self.ms();
+            self.maybe_draft(w, cx);
             if self.auto_audio_repair()
                 && !self.session.stopping
                 && !self.session.audio_checks.is_empty()
@@ -1056,7 +1064,7 @@ impl Desktop {
                 && ms.saturating_sub(self.session.latest_change_ms) >= 10_000
                 && ms >= self.session.next_live_recheck_ms
                 && !self.session.repair_rechecks.is_empty()
-                && self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+                && self.rolling_audio_active()
                 && let Some(id) = self.next_repaired_turn()
             {
                 // Use a single bounded batch during a pause. Leave the rest
@@ -1427,6 +1435,9 @@ impl Desktop {
             more,
         };
         let mut extra = self.extra(&sent, batch, image, guidance);
+        if mode == "final" && self.session.finishing && self.live_drafts(cx) {
+            extra.draft = self.session.drafts.ready.take();
+        }
         extra.manual = self.get("manual", cx);
         extra.diagnostics = json!({"selected":{"speech":self.get("speech",cx),"memory":self.get("memory_model",cx),"final":self.get("final_model",cx)}});
         // Keep the full evidence locally. Continuations need the current subject,
