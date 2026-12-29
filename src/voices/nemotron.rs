@@ -302,6 +302,15 @@ fn reconcile(
                 .and_then(|label| tracks[&offset].labels.iter().position(|v| v == label))
                 .map(|n| n + 1);
             if !distinct(id, cluster, samples[i].voice, owner) {
+                // Agreement on a different offline cluster can resolve an
+                // abstention or a wrong cluster without reviving a drifted ID.
+                if samples[i].cluster != Some(cluster)
+                    && names[&offset]
+                        .get(&cluster)
+                        .is_some_and(|label| crate::speakers::number(label).is_some())
+                {
+                    reply.turns[positions[i]] = vec![(samples[i].start, cluster)];
+                }
                 continue;
             }
             let position = positions[i];
@@ -509,7 +518,11 @@ mod tests {
             frames: vec![1; 2325],
             live: Default::default(),
         };
-        let (names, primary) = track.correspondences(&reply.frames, 0, 186000);
+        reply.turns[2][0].1 = 0;
+        reply.turns[3][0].1 = 2;
+        reply.turns[10][0].1 = 0;
+        let (mut names, primary) = track.correspondences(&reply.frames, 0, 186000);
+        names.insert(2, "Speaker 3 (?)".into());
         assert_eq!(names[&1], "Speaker 1 (?)");
         let overrides = reconcile(
             &mut reply,
@@ -519,6 +532,7 @@ mod tests {
             &BTreeMap::from([(0, primary)]),
         );
         assert!(overrides.is_empty());
+        assert!(reply.turns.iter().all(|words| words[0].1 == 1));
     }
     #[test]
     fn reconcile_uses_unlabeled_turns_only_as_targets() {
