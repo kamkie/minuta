@@ -107,22 +107,26 @@ pub(super) fn distinct_voices(
         let Some(a) = centers.get(&(cluster, id)) else {
             return VoiceMatch::Unclear;
         };
-        let matches = |b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() >= 0.5;
-        if (1..=8).all(|other| {
+        let mut strongest = 0f32;
+        let mut owner_score = 0f32;
+        let mut missing = false;
+        for (other, &main_cluster) in primary.iter().enumerate().skip(1) {
             if other == id {
-                return true;
+                continue;
             }
-            match centers.get(&(cluster, other)) {
-                Some(b) => !matches(b),
-                None => Some(other) != owner && (other != live || primary[other] != cluster),
+            if let Some(b) = centers.get(&(cluster, other)) {
+                let score = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+                strongest = strongest.max(score);
+                if Some(other) == owner {
+                    owner_score = score;
+                }
+            } else if Some(other) == owner || (other == live && main_cluster == cluster) {
+                missing = true;
             }
-        }) {
+        }
+        if !missing && strongest < 0.5 {
             VoiceMatch::Distinct
-        } else if owner == Some(id)
-            || owner
-                .and_then(|n| centers.get(&(cluster, n)))
-                .is_some_and(|b| matches(b))
-        {
+        } else if owner == Some(id) || (owner_score >= 0.5 && strongest - owner_score < 0.12) {
             VoiceMatch::Owner
         } else {
             VoiceMatch::Unclear
@@ -269,6 +273,18 @@ mod tests {
             assert_eq!(compare(2, 1, 2, Some(1)), VoiceMatch::Unclear);
             assert_eq!(compare(2, 1, 2, Some(3)), VoiceMatch::Owner);
         }
+    }
+
+    #[test]
+    fn voice_evidence_stronger_nonowner_blocks_a_borderline_owner_match() {
+        let turns = [
+            sample(0, 1, 0.52),
+            sample(3000, 2, 1.),
+            sample(180000, 3, 0.95),
+        ];
+        let compare = distinct_voices(&turns, [0, 1, 1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(compare(2, 1, 2, Some(1)), VoiceMatch::Unclear);
+        assert_eq!(compare(2, 1, 2, Some(3)), VoiceMatch::Owner);
     }
 
     #[test]
