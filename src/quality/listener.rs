@@ -203,10 +203,12 @@ fn retry_final(error: &notes::Failure, retried: bool) -> bool {
 }
 
 impl Listener {
-    pub fn retry_after_user_action(&self) {
-        if let Ok(mut state) = self.0.try_lock() {
+    async fn acquire(&self, explicit: bool) -> tokio::sync::MutexGuard<'_, State> {
+        let mut state = self.0.lock().await;
+        if explicit {
             state.terminal = None;
         }
+        state
     }
 
     pub fn take_pending(&self) -> bool {
@@ -220,8 +222,9 @@ impl Listener {
         dir: &Path,
         id: &str,
         material: String,
+        explicit: bool,
     ) -> Result<String, notes::Failure> {
-        let mut state = self.0.lock().await;
+        let mut state = self.acquire(explicit).await;
         let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
         let prompt = format!(
             "Update the final Markdown meeting note from the latest corrected transcript and meeting material. This document supersedes previous captions.\n{material}"
@@ -272,7 +275,7 @@ impl Listener {
         request: &crate::Request,
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
-        let mut state = self.0.lock().await;
+        let mut state = self.acquire(extra.explicit_live_request).await;
         let restart = state.thread.is_none() && needs_seed(state.sequence, &extra.turns);
         state.connect().await?;
         let ids = extra
@@ -375,8 +378,14 @@ mod tests {
             .disconnected(Fault::Permanent("login".into()));
         assert!(!retry_final(&err, false));
         assert!(listener.0.lock().await.terminal.is_some());
-        listener.retry_after_user_action();
-        assert!(listener.0.lock().await.terminal.is_none());
+        let held = listener.acquire(false).await;
+        assert!(held.terminal.is_some());
+        let next = listener.clone();
+        let pending = tokio::spawn(async move { next.acquire(true).await.terminal.is_none() });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        drop(held);
+        assert!(pending.await.unwrap());
     }
     #[test]
     fn resume_and_interruption_preserve_context() {

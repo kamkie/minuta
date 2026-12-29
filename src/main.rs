@@ -997,7 +997,16 @@ async fn assist(
                     "user_notes":request.extra.manual
                 })
                 .to_string();
-                match listener.reconcile(app, &dir, &id, material).await {
+                match listener
+                    .reconcile(
+                        app,
+                        &dir,
+                        &id,
+                        material,
+                        request.extra.explicit_live_request,
+                    )
+                    .await
+                {
                     Ok(note) => seed = note,
                     Err(error) => {
                         let remaining = if seed.is_empty() {

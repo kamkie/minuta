@@ -1307,6 +1307,8 @@ impl Desktop {
         }
         let snapshot = self.transcript.clone();
         let refreshing = self.session.refresh_board;
+        let explicit_live_request = !self.session.finishing
+            && (mode == "final" || refreshing || self.session.hint_requested);
         let replay = self
             .session
             .recheck
@@ -1522,6 +1524,7 @@ impl Desktop {
             && self.session.drafts.listener.is_some();
         let model = if live_session {
             extra.listener = self.session.drafts.listener.clone();
+            extra.explicit_live_request = explicit_live_request;
             extra.note_style = self.get("final_prompt", cx);
             extra.meeting_context = self.get("context", cx);
             if mode == "final"
@@ -2212,6 +2215,15 @@ impl Desktop {
     fn take_queued(&mut self, mode: &'static str) -> Option<Option<workspace::QuestionDraft>> {
         let queued = self.session.queued.remove(mode);
         if mode == "memory" {
+            if queued.is_some()
+                && self.session.drafts.listener.is_some()
+                && !self.session.finishing
+                && (self.session.hint_requested || self.session.refresh_board)
+            {
+                self.session.failed.retain(|name| *name != mode);
+                self.session.retry_analysis_at = None;
+                return queued;
+            }
             if self.session.failed.contains(&mode) {
                 // A terminal error ends the batch. A later refresh starts with fresh intent.
                 self.session.hint_requested = false;

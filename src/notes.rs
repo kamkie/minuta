@@ -109,6 +109,8 @@ pub struct Extra {
     #[serde(skip)]
     pub note_style: String,
     #[serde(skip)]
+    pub explicit_live_request: bool,
+    #[serde(skip)]
     pub live_digest: bool,
     #[serde(skip)]
     pub gemini_cache: Option<GeminiCache>,

@@ -2191,11 +2191,6 @@ impl Desktop {
                     self.session.hint_requested = true;
                 }
                 if key == "memory" {
-                    if self.session.failed.contains(&key)
-                        && let Some(listener) = &self.session.drafts.listener
-                    {
-                        listener.retry_after_user_action();
-                    }
                     self.session.analysis_misses = 0;
                     self.session.retry_analysis_at = None;
                 }
