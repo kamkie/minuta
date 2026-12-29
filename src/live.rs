@@ -500,6 +500,7 @@ pub struct Captions {
     pub prefix_turns: Vec<TranscriptTurn>,
     pub(crate) turns: BTreeMap<(u64, usize), TranscriptTurn>,
     pub(crate) astra_checked: BTreeMap<u64, (u64, usize, u64)>,
+    pub(crate) astra_deferred: BTreeMap<u64, (u64, usize, u64)>,
     pub(crate) astra_warning: Option<String>,
     next_id: u64,
     pub voices: crate::voices::Timeline,

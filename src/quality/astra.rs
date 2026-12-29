@@ -519,7 +519,8 @@ impl Archive {
                     heard |= !reading.parts.is_empty();
                     let t = &mut sheet.turns[i];
                     if t.layer.is_some() {
-                        rolling::revise(t, reading);
+                        // Keep the original local split on ambiguous alignment.
+                        let _ = rolling::revise(t, reading);
                     } else {
                         apply(t, reading, &BTreeMap::new(), &mut next_id);
                         t.astra_done = false;

@@ -178,7 +178,9 @@ fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
         let Some(row) = c.turns.get(&(start, source)) else {
             continue;
         };
-        if c.astra_checked.get(&row.turn_id) == Some(&(start, source, end)) {
+        if c.astra_checked.get(&row.turn_id) == Some(&(start, source, end))
+            || c.astra_deferred.get(&row.turn_id) == Some(&(start, source, end))
+        {
             continue;
         }
         let mut t = Turn {
@@ -222,20 +224,67 @@ fn current(c: &Captions, t: &Turn) -> bool {
                     .any(|&(a, b)| a < end && b > key.0)))
 }
 
+// Prefer matching speech boundaries to text guesses. When Astra heard one
+// continuous voice, keep a boundary only if its neighboring words still match.
+fn align_parts(t: &Turn, reading: &Reading, words: &str) -> Option<Vec<SpeakerPart>> {
+    let mut parts = t.layer.as_ref()?.dialogue.clone();
+    if reading.parts.len() == parts.len()
+        && parts
+            .iter()
+            .zip(&reading.parts)
+            .skip(1)
+            .all(|(old, new)| old.start.abs_diff(t.start + new.offset_ms) <= 250)
+    {
+        let last = parts.len() - 1;
+        for (i, (p, new)) in parts.iter_mut().zip(&reading.parts).enumerate() {
+            p.text.clone_from(&new.text);
+            if i != last {
+                p.text.push(' ');
+            }
+        }
+        return Some(parts);
+    }
+    let tokens: Vec<_> = words.split_whitespace().map(Turn::edge_word).collect();
+    let positions: Vec<_> = words
+        .match_indices(|c: char| !c.is_whitespace())
+        .filter_map(|(i, _)| (i == 0 || words[..i].ends_with(char::is_whitespace)).then_some(i))
+        .collect();
+    let mut from = 0;
+    for i in 1..parts.len() {
+        let left = Turn::edge_word(parts[i - 1].text.split_whitespace().next_back()?);
+        let right = Turn::edge_word(parts[i].text.split_whitespace().next()?);
+        if left.is_empty() || right.is_empty() {
+            return None;
+        }
+        let mut matches = tokens
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0] == left && pair[1] == right);
+        let cut = positions[matches.next()?.0 + 1];
+        if matches.next().is_some() || cut <= from {
+            return None;
+        }
+        parts[i - 1].text = words[from..cut].into();
+        from = cut;
+    }
+    parts.last_mut()?.text = words[from..].into();
+    Some(parts)
+}
+
 // Wording can improve while the local timeline is still learning who spoke.
 // Keep its identities and any existing split, even if Astra numbers differently.
-pub(super) fn revise(t: &mut Turn, reading: Reading) -> bool {
+pub(super) fn revise(t: &mut Turn, reading: Reading) -> Option<bool> {
     if reading.parts.is_empty() {
-        return false;
+        return Some(false);
     }
     let words = reading
         .parts
-        .into_iter()
-        .map(|p| p.text)
+        .iter()
+        .map(|p| p.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
     if words == t.text() {
-        return false;
+        return Some(false);
     }
     let mut candidate = t.clone();
     candidate.apply_repair(words);
@@ -243,7 +292,10 @@ pub(super) fn revise(t: &mut Turn, reading: Reading) -> bool {
         if !r.dialogue.is_empty() {
             r.reconcile_dialogue(&candidate.line);
             if r.dialogue.is_empty() {
-                return false;
+                r.dialogue = align_parts(t, &reading, r.visible())?;
+                if r.parts(&candidate.line).is_empty() {
+                    return None;
+                }
             }
         }
         if let Some(edit) = &mut r.correction {
@@ -251,7 +303,7 @@ pub(super) fn revise(t: &mut Turn, reading: Reading) -> bool {
         }
     }
     *t = candidate;
-    true
+    Some(true)
 }
 
 fn merge(c: &mut Captions, dir: &Path, turns: Vec<Turn>, readings: Vec<Reading>) {
@@ -264,10 +316,13 @@ fn merge(c: &mut Captions, dir: &Path, turns: Vec<Turn>, readings: Vec<Reading>)
         let Some(id) = t.layer.as_ref().map(|r| r.turn_id) else {
             continue;
         };
-        c.astra_checked.insert(id, (key.0, key.1, t.end - t.offset));
-        if revise(&mut t, reading)
-            && let Some(row) = t.layer
-        {
+        let span = (key.0, key.1, t.end - t.offset);
+        let Some(updated) = revise(&mut t, reading) else {
+            c.astra_deferred.insert(id, span);
+            continue;
+        };
+        c.astra_checked.insert(id, span);
+        if updated && let Some(row) = t.layer {
             c.turns.insert(key, row);
             changed = true;
         }
@@ -396,8 +451,29 @@ mod tests {
             },
         ];
         let mut t = snapshot(&c, "audio.wav", 4000).unwrap().remove(0);
-        assert!(!revise(&mut t, reading("changed both")));
-        assert!(revise(&mut t, reading("one too")));
+        assert_eq!(revise(&mut t, reading("changed both")), None);
+        let dir = tempfile::tempdir().unwrap();
+        merge(
+            &mut c,
+            dir.path(),
+            vec![t.clone()],
+            vec![reading("changed both")],
+        );
+        assert!(c.astra_checked.is_empty());
+        assert!(snapshot(&c, "audio.wav", 4000).unwrap().is_empty());
+        let mut formatted = t.clone();
+        assert_eq!(revise(&mut formatted, reading("One! Two?")), Some(true));
+        assert_eq!(formatted.layer.unwrap().dialogue[1].text, "Two?");
+        let mut aligned = t.clone();
+        let mut both = reading("won");
+        both.parts.push(Part {
+            speaker: 7,
+            offset_ms: 510,
+            text: "too".into(),
+        });
+        assert_eq!(revise(&mut aligned, both), Some(true));
+        assert_eq!(aligned.layer.unwrap().dialogue[0].text, "won ");
+        assert_eq!(revise(&mut t, reading("one too")), Some(true));
         let parts = &t.layer.as_ref().unwrap().dialogue;
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1].speaker, "Speaker 2 (?)");
