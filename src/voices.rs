@@ -906,6 +906,7 @@ mod tests {
             dir.path().to_owned(),
             updates,
             Default::default(),
+            None,
         ));
         let mut ms = 0;
         let mut starts = Vec::new();

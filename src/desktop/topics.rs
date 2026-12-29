@@ -223,7 +223,7 @@ impl Desktop {
             d = d.child(self.field("goal", ""));
         } else if !goal.trim().is_empty() {
             d = d.child(goal);
-        } else if self.prefs.analysis && self.has_meeting_speech() {
+        } else if self.analysis_enabled() && self.has_meeting_speech() {
             let label = tr("Suggest from discussion", "Zaproponuj na podstawie rozmowy");
             tools = tools.child(
                 self.control(A::SuggestGoal, label, false, self.can_suggest_goal(), cx)
@@ -479,7 +479,7 @@ impl Desktop {
                     && !historical
                     && opportunities::waiting(r)
                     && self.recording
-                    && self.prefs.analysis
+                    && self.analysis_enabled()
                 {
                     line = line.child(
                         row().child(
@@ -816,7 +816,7 @@ impl Desktop {
                         && open
                         && opportunities::waiting(r)
                         && self.recording
-                        && self.prefs.analysis
+                        && self.analysis_enabled()
                     {
                         meta = meta.child(
                             self.button(A::Promote(index), t("Show as hint"), cx)
@@ -886,7 +886,7 @@ impl Desktop {
                         }
                     }
                 }
-                if q.pending() && self.prefs.analysis {
+                if q.pending() && self.analysis_enabled() {
                     block = block.child(
                         row().child(
                             self.button(
@@ -1210,7 +1210,7 @@ impl Desktop {
                         "Przenieś temat do sekcji Na później",
                     ),
                 ));
-                if self.recording && self.prefs.analysis {
+                if self.recording && self.analysis_enabled() {
                     controls = controls.child(action(
                         A::Bring(n),
                         t("Get hint"),

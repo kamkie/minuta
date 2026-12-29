@@ -433,14 +433,25 @@ impl Archive {
         &mut self,
         dir: &Path,
         settings: &live::Settings,
-        backend: AstraBackend,
+        pass: AstraPass,
         mut progress: impl FnMut(usize, usize),
         mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
         cleanup_warning: &mut bool,
     ) -> Result<usize> {
         let mut audio = self.sheet.turns.clone();
         let mut unresolved = 0;
+        let (backend, login) = match pass {
+            AstraPass::Automatic(backend) => (backend, None),
+            AstraPass::Review(login) => (AstraBackend::Codex, Some(login)),
+        };
+        let review = login.is_some();
         let rolling = backend == AstraBackend::Rolling;
+        let wording_only = rolling || review;
+        if review {
+            for t in &mut audio {
+                t.private_audio |= t.masked_speech() || t.layer.is_none() || t.manual;
+            }
+        }
         if rolling {
             for t in &mut audio {
                 t.private_audio |= t.live_checked || t.masked_speech();
@@ -465,7 +476,9 @@ impl Archive {
         let mut client = match backend {
             AstraBackend::Api => Client::Api(astra_api::Api::new(&settings.account)?),
             AstraBackend::Codex | AstraBackend::Rolling => {
-                Client::Codex(Box::new(astra_codex::Server::start().await?))
+                let mut server = astra_codex::Server::start().await?;
+                server.expect_login(login);
+                Client::Codex(Box::new(server))
             }
         };
         let mut next = crate::voices::Timeline::resume(&self.sheet.render())
@@ -508,7 +521,7 @@ impl Archive {
                     .await?
                 }
                 Client::Codex(server) => {
-                    let keywords = if rolling {
+                    let keywords = if wording_only {
                         settings.keywords.as_slice()
                     } else {
                         &[]
@@ -529,7 +542,7 @@ impl Archive {
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
             }
-            if rolling {
+            if wording_only {
                 for (&i, reading) in batch.iter().zip(readings) {
                     let t = &mut sheet.turns[i];
                     if t.layer.is_some() {
@@ -553,7 +566,7 @@ impl Archive {
         }
         // A rolling tail can consist entirely of gaps after all speech
         // was checked live. Silence is a valid result for those intervals.
-        if !rolling && !heard {
+        if !wording_only && !heard {
             return Err(invalid());
         }
         progress(batches.len(), batches.len());

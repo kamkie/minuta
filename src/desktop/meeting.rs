@@ -630,7 +630,7 @@ impl Desktop {
             if self.prefs.voice_commands {
                 status.push(
                     match self.meter["muted"].as_bool() {
-                        Some(true) if self.prefs.analysis => tr(
+                        Some(true) if self.analysis_enabled() => tr(
                             "Teams muted · Voice commands",
                             "Teams wyciszone · Polecenia głosowe",
                         ),
@@ -691,6 +691,9 @@ impl Desktop {
             .selected
             .and_then(|i| self.topics.topics.get(i))
             .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64());
+        let local_draft = self.meter["local_draft"] == true;
+        let stable =
+            [0, 1].map(|i: usize| self.meter["stable"][i].as_u64().unwrap_or_default() as usize);
         let preview = self.meter["preview"]
             .as_str()
             .unwrap_or_default()
@@ -698,7 +701,7 @@ impl Desktop {
         // Keep voice activity outside the caption array. Indices continue to address
         // real utterances for speaker edits, playback, selection and board citations.
         let mut private = BTreeMap::<usize, Vec<(usize, talk::Entry)>>::new();
-        let show_actions = self.prefs.analysis && self.can_ask() && !self.session.voice_pending;
+        let show_actions = self.analysis_enabled() && self.can_ask() && !self.session.voice_pending;
         for (index, entry) in self.session.voice_entries.iter().enumerate() {
             let slot = turns
                 .iter()
@@ -845,7 +848,21 @@ impl Desktop {
                                     .min_w_0()
                                     .flex_1()
                                     .whitespace_normal()
-                                    .child(words.to_owned()),
+                                    .child(if local_draft {
+                                        let n = stable[usize::from(speaker != "Ja")];
+                                        let n = if words.is_char_boundary(n) { n } else { 0 };
+                                        StyledText::new(words.to_owned())
+                                            .with_highlights((n < words.len()).then_some((
+                                                n..words.len(),
+                                                HighlightStyle {
+                                                    color: Some(c.muted_foreground),
+                                                    ..Default::default()
+                                                },
+                                            )))
+                                            .into_any_element()
+                                    } else {
+                                        words.to_owned().into_any_element()
+                                    }),
                             )
                     }))
                     .into_any_element();
@@ -1344,7 +1361,7 @@ impl Desktop {
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
-        let a = self.prefs.analysis && !self.ui.no_hints;
+        let a = self.analysis_enabled() && !self.ui.no_hints;
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
         let wide = width >= 1200. && a && n && !self.ui.folded;

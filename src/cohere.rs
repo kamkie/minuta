@@ -1,0 +1,356 @@
+//! Offline phrase recognizer. One child owns both models for the recording.
+use crate::{
+    audio::Packet,
+    i18n::tr,
+    live::{self, Feed},
+    store::Result,
+};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    sync::{Mutex, mpsc},
+    time::timeout,
+};
+
+pub const ID: &str = "cohere-transcribe-2.0";
+pub fn local(model: &str) -> bool {
+    matches!(model, "whisper" | ID)
+}
+fn missing() -> String {
+    tr(
+        "Cohere files missing. Run cohere.ps1.",
+        "Brak plików Cohere. Uruchom cohere.ps1.",
+    )
+    .into()
+}
+pub fn check() -> Result<PathBuf> {
+    let root = crate::runtime_dir("cohere").ok_or_else(missing)?;
+    if [
+        "env/Scripts/python.exe",
+        "cohere.gguf",
+        "turn.gguf",
+        "transcribe-native-windows-x86_64-cpu-vulkan/transcribe.dll",
+    ]
+    .iter()
+    .all(|p| root.join(p).is_file())
+    {
+        Ok(root)
+    } else {
+        Err(missing())
+    }
+}
+
+struct Worker {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+#[derive(Clone)]
+pub struct Engine(Arc<Mutex<Option<Worker>>>);
+
+#[derive(serde::Deserialize)]
+struct Reading {
+    text: String,
+    ended: bool,
+}
+
+fn failed() -> String {
+    tr(
+        "Cohere stopped responding. Check cohere.ps1 and the graphics driver.",
+        "Cohere nie odpowiada. Sprawdź cohere.ps1 i sterownik graficzny.",
+    )
+    .into()
+}
+impl Engine {
+    pub async fn start() -> Result<Self> {
+        let root = check()?;
+        let mut command = Command::new(root.join("env/Scripts/python.exe"));
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command
+            .current_dir(root)
+            .args(["-I", "-B", "-u", "-c", include_str!("cohere.py")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| failed())?;
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        timeout(Duration::from_secs(90), output.read_line(&mut ready))
+            .await
+            .map_err(|_| failed())?
+            .map_err(|_| failed())?;
+        if !matches!(ready.trim(), "vulkan" | "cpu") {
+            return Err(failed());
+        }
+        Ok(Self(Arc::new(Mutex::new(Some(Worker { child, output })))))
+    }
+    async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
+        // Cancellation or a partial frame invalidates the wire protocol. Drop
+        // the child in that case instead of handing its next reply to another lane.
+        let mut slot = self.0.lock().await;
+        let mut worker = slot.take().ok_or_else(failed)?;
+        let mut data = Vec::with_capacity(5 + pcm.len() * 2);
+        data.extend((pcm.len() as u32).to_le_bytes());
+        data.push(u8::from(assess));
+        data.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
+        let mut line = String::new();
+        timeout(Duration::from_secs(30), async {
+            let input = worker.child.stdin.as_mut().unwrap();
+            input.write_all(&data).await?;
+            input.flush().await?;
+            worker.output.read_line(&mut line).await
+        })
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
+        let mut reply: Reading = serde_json::from_str(&line).map_err(|_| failed())?;
+        reply.text = reply.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        *slot = Some(worker);
+        Ok(reply)
+    }
+}
+
+// Only exact, whole words agreed by successive passes get normal contrast.
+// A later correction can shorten the stable prefix, including at a word edge.
+fn agreed(previous: &str, next: &str) -> usize {
+    let count = previous
+        .split_whitespace()
+        .zip(next.split_whitespace())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if count == 0 {
+        return 0;
+    }
+    next.match_indices(' ')
+        .nth(count - 1)
+        .map_or(next.len(), |(i, _)| i)
+}
+
+#[derive(Default)]
+struct Phrase {
+    pcm: Vec<i16>,
+    start: Option<u64>,
+    quiet: usize,
+    next_preview: usize,
+    previous: String,
+}
+const SECOND: usize = 24_000;
+impl Phrase {
+    fn push(&mut self, p: &Packet, speech: bool, adaptive: bool) -> bool {
+        if self.start.is_none() {
+            if !speech {
+                let retain = if adaptive { 8 } else { 5 } * (SECOND / 20);
+                self.pcm.extend_from_slice(&p.pcm);
+                self.pcm.drain(..self.pcm.len().saturating_sub(retain));
+                return false;
+            }
+            self.start = Some(p.ms.saturating_sub(self.pcm.len() as u64 / 24));
+            self.next_preview = SECOND;
+        }
+        self.pcm.extend_from_slice(&p.pcm);
+        self.quiet = if speech { 0 } else { self.quiet + 1 };
+        self.quiet >= if adaptive { 15 } else { 12 } || self.pcm.len() >= 8 * SECOND
+    }
+    async fn publish(
+        &mut self,
+        engine: &Engine,
+        feed: &Feed,
+        dir: &Path,
+        source: usize,
+        finish: bool,
+    ) -> Result<()> {
+        let Some(start) = self.start else {
+            return Ok(());
+        };
+        let end = start + self.pcm.len() as u64 / 24;
+        let audio = &self.pcm[..self.pcm.len().min(8 * SECOND)];
+        let reading = match engine.decode(audio, finish && self.quiet > 0).await {
+            Ok(r) => r,
+            Err(e) => {
+                live::recover_gemini_preview(feed, dir, source, start, end);
+                return Err(e);
+            }
+        };
+        if finish {
+            if reading.text.is_empty() && !self.previous.is_empty() {
+                live::recover_gemini_preview(feed, dir, source, start, end);
+            } else {
+                live::local_final(feed, dir, source, start, end, &reading.text, reading.ended);
+            }
+            *self = Self::default();
+        } else {
+            self.next_preview = self.pcm.len() + SECOND;
+            if !reading.text.is_empty() {
+                live::local_partial(
+                    feed,
+                    source,
+                    &reading.text,
+                    start,
+                    end,
+                    agreed(&self.previous, &reading.text),
+                );
+                self.previous = reading.text;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn stream(
+    source: usize,
+    rx: &mut mpsc::Receiver<Packet>,
+    feed: &Feed,
+    dir: &Path,
+    engine: Engine,
+    adaptive: bool,
+) -> Result<()> {
+    let mut phrase = Phrase::default();
+    let mut detector = live::Detector::default();
+    let mut next_ms: Option<u64> = None;
+    loop {
+        let p = match timeout(Duration::from_millis(750), rx.recv()).await {
+            Ok(Some(p)) => p,
+            result => {
+                phrase.publish(&engine, feed, dir, source, true).await?;
+                if result.is_ok() {
+                    return Ok(());
+                }
+                phrase = Phrase::default();
+                continue;
+            }
+        };
+        // A disabled input can resume before the receive timeout. A gap
+        // belongs to neither phrase and must not shift later audio spans.
+        if next_ms.is_some_and(|ms| p.ms.abs_diff(ms) > 5) {
+            phrase.publish(&engine, feed, dir, source, true).await?;
+            phrase = Phrase::default();
+        }
+        next_ms = Some(p.ms + p.pcm.len() as u64 / 24);
+        let speech = if adaptive {
+            detector.speech(&p.pcm, phrase.start.is_some())
+        } else {
+            live::rms(&p.pcm) > 115.
+        };
+        let finish = phrase.push(&p, speech, adaptive);
+        // Coalesce stale previews under load. A final always reaches the worker.
+        if finish
+            || phrase.start.is_some()
+                && phrase.pcm.len() >= phrase.next_preview
+                && rx.len() < 5
+                && !rx.is_closed()
+        {
+            phrase.publish(&engine, feed, dir, source, finish).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn previews_require_agreement_and_can_correct_a_word() {
+        assert_eq!(agreed("", "Słowo"), 0);
+        assert_eq!(agreed("Zażółć gęślą", "Zażółć gęślą!"), "Zażółć".len());
+        assert_eq!(agreed("two days", "two days remain"), 8);
+        assert_eq!(agreed("one day", "one"), 3);
+        assert_eq!(agreed("not ready", "ready"), 0);
+    }
+    #[test]
+    fn phrase_boundaries_keep_preroll_and_cap_narration() {
+        let mut phrase = Phrase::default();
+        let packet = |n: u64| Packet {
+            source: 1,
+            ms: n * 50,
+            pcm: vec![0; 1200],
+        };
+        for n in 0..15 {
+            assert!(!phrase.push(&packet(n), false, true));
+        }
+        assert_eq!(phrase.pcm.len(), 8 * 1200);
+        assert!(!phrase.push(&packet(15), true, true));
+        assert_eq!(phrase.start, Some(350));
+        for n in 16..31 {
+            assert_eq!(phrase.push(&packet(n), false, true), n == 30);
+        }
+        let mut sustained = Phrase::default();
+        for n in 0..160 {
+            assert_eq!(sustained.push(&packet(n), true, true), n == 159);
+        }
+    }
+    #[test]
+    fn smart_turn_defers_analysis_without_hiding_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        live::local_partial(&feed, 1, "Hello world", 0, 2000, 5);
+        assert!(feed.lock().unwrap().transcript().is_empty());
+        live::local_final(&feed, dir.path(), 1, 0, 2260, "Hello world", false);
+        let c = feed.lock().unwrap();
+        assert!(c.preview().is_empty());
+        assert!(c.transcript().contains("Hello world"));
+        assert_eq!(c.defer_turn, Some(c.turns[&(0, 1)].turn_id));
+        drop(c);
+        live::local_final(&feed, dir.path(), 0, 2500, 3200, "Hi", true);
+        assert_eq!(feed.lock().unwrap().defer_turn, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "Installed Cohere runtime and the M4 recording. Local processing only."]
+    async fn cohere_echo_replay() {
+        let engine = Engine::start().await.unwrap();
+        let path =
+            PathBuf::from(std::env::var_os("MINUTA_COMMENTARY_DIR").unwrap()).join("audio.flac");
+        let packets = crate::audio::replay_packets(&path);
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        // Two simultaneous lanes, real pacing and the live echo filter. Keep
+        // the end of local commentary and the start of playback only.
+        let (a, mut mic) = mpsc::channel(240);
+        let (b, mut output) = mpsc::channel(240);
+        let push = async {
+            let start = tokio::time::Instant::now();
+            let mut draft = false;
+            for p in packets
+                .into_iter()
+                .filter(|p| (128000..202000).contains(&p.ms))
+            {
+                tokio::time::sleep_until(start + Duration::from_millis(p.ms - 128000)).await;
+                draft |= !feed.lock().unwrap().preview().is_empty();
+                if p.source == 0 {
+                    a.send(p).await.unwrap()
+                } else {
+                    b.send(p).await.unwrap()
+                }
+            }
+            drop((a, b));
+            assert!(draft);
+        };
+        let (_, one, two) = tokio::join!(
+            push,
+            stream(0, &mut mic, &feed, dir.path(), engine.clone(), true),
+            stream(1, &mut output, &feed, dir.path(), engine, true)
+        );
+        one.unwrap();
+        two.unwrap();
+        let c = feed.lock().unwrap();
+        let mut counts = [0; 3];
+        for &(ms, ch) in c.lines.keys() {
+            counts[if ch == 1 {
+                2
+            } else {
+                usize::from(ms >= 180000)
+            }] += 1;
+        }
+        println!("Local speech, playback leaking into mic, computer turns: {counts:?}");
+        assert!(counts[0] > 0 && counts[2] > 0);
+        assert_eq!(counts[1], 0);
+        assert!(c.preview().is_empty());
+    }
+}

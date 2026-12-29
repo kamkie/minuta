@@ -1,6 +1,7 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
 mod assistant;
+mod astra_review;
 mod billing;
 mod board;
 mod chat_account;
@@ -14,6 +15,8 @@ mod merge;
 mod opportunities;
 mod panels;
 mod preferences;
+mod profiles;
+use profiles::Mode;
 mod questions;
 mod reinterpret;
 mod resources;
@@ -437,7 +440,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (prefs, message) = Preferences::recover(&backend.root);
+        let (mut prefs, message) = Preferences::recover(&backend.root);
+        // Existing accounts keep their selected engines. A fresh portable setup
+        // with the runtime installed starts in the on-device mode.
+        if !Preferences::path(&backend.root).exists() && crate::cohere::check().is_ok() {
+            prefs
+                .profiles
+                .entry(prefs.account.clone())
+                .or_default()
+                .insert("meeting_mode".into(), "device".into());
+            prefs.analysis = false;
+        }
         backend
             .echo
             .store(prefs.echo_suppression, std::sync::atomic::Ordering::Relaxed);
@@ -641,6 +654,14 @@ impl Desktop {
     }
 
     fn get(&self, key: &str, cx: &App) -> String {
+        if key == "speech"
+            && let Some(speech) = self.mode().speech()
+        {
+            return speech.into();
+        }
+        self.saved_field(key, cx)
+    }
+    fn saved_field(&self, key: &str, cx: &App) -> String {
         if let Some(editor) = self.areas.get(key) {
             editor.read(cx).value().to_string()
         } else {
@@ -729,7 +750,7 @@ impl Desktop {
                             .collect::<Vec<_>>();
                         if !cfg!(test)
                             && v.prefs.account.is_empty()
-                            && v.get("speech", cx) != "whisper"
+                            && !crate::cohere::local(&v.get("speech", cx))
                             && let [account] = configured.as_slice()
                             && let Err(error) = v.set_profile(account, w, cx)
                         {

@@ -351,7 +351,7 @@ impl Desktop {
             };
             if page == Page::Notes && !self.recording
                 || matches!(page, Page::Ask | Page::Hints)
-                    && !(self.recording && self.prefs.analysis)
+                    && !(self.recording && self.analysis_enabled())
                 || page == Page::Topics && self.recording
             {
                 continue;
@@ -461,7 +461,7 @@ impl Desktop {
             ),
         ] {
             if !self.recording && !matches!(glyph, Glyph::Mic | Glyph::SlidersHorizontal)
-                || glyph == Glyph::MessageSquareText && !self.prefs.analysis
+                || glyph == Glyph::MessageSquareText && !self.analysis_enabled()
             {
                 continue;
             }
@@ -706,7 +706,7 @@ impl Desktop {
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
-            if self.prefs.analysis && !self.paused {
+            if self.analysis_enabled() && !self.paused {
                 actions = actions.child(self.talk_button(talk::Destination::Command, cx));
             }
             if self.id.is_some() {
@@ -801,7 +801,7 @@ impl Desktop {
         let c = cx.theme().colors;
         let title = self.get("title", cx);
         let config = self.config(cx);
-        let local = config.model == "whisper";
+        let local = crate::cohere::local(&config.model);
         let profile = match self.prefs.account.as_str() {
             "personal" => t("Personal"),
             "work" => t("Work"),
@@ -828,8 +828,14 @@ impl Desktop {
             .border_color(c.border)
             .rounded_xl()
             .px_4();
-        let model = if local { "Whisper" } else { &config.model };
-        let tag = if local && !self.prefs.analysis {
+        let model = if local {
+            settings::brand(&config.model)
+        } else {
+            &config.model
+        };
+        let tag = if self.mode() != Mode::Custom {
+            format!("{} · {model}", self.mode().label())
+        } else if local && !self.analysis_enabled() {
             format!("{model}{}", t(" · local"))
         } else {
             format!("{model} · {profile}")
@@ -877,7 +883,19 @@ impl Desktop {
                 ),
             );
         }
-        let mut notice = if local {
+        let mut notice = if self.private_meeting() {
+            tr(
+                "Private meeting. Audio and text stay on this PC. ",
+                "Spotkanie prywatne. Audio i tekst zostają na komputerze. ",
+            )
+            .to_string()
+        } else if config.model == crate::cohere::ID {
+            tr(
+                "Cohere transcribes locally. ",
+                "Cohere przetwarza audio lokalnie. ",
+            )
+            .to_string()
+        } else if local {
             t("Whisper processes audio locally. ").to_string()
         } else {
             format!(
@@ -887,7 +905,22 @@ impl Desktop {
             )
         };
         let mut paid_api = !local;
-        if self.prefs.analysis {
+        if let Some(backend) = self.astra_backend() {
+            match backend {
+                crate::quality::AstraBackend::Api => {
+                    paid_api = true;
+                    notice.push_str(tr(
+                        "Astra sends audio to OpenAI after Stop using the API key. ",
+                        "Astra wysyła audio do OpenAI po zatrzymaniu przez klucz API. ",
+                    ));
+                }
+                _ => notice.push_str(tr(
+                    "Astra sends audio to OpenAI through the Codex login. ",
+                    "Astra wysyła audio do OpenAI przez konto Codex. ",
+                )),
+            }
+        }
+        if self.analysis_enabled() {
             let mut providers = Vec::new();
             for key in settings::MODELS.into_iter().skip(1) {
                 let model = self.get(key, cx);

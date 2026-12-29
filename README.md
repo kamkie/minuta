@@ -12,7 +12,7 @@ Minuta is a portable meeting assistant for **Windows x64**. Follow a live transc
 ## Get started
 
 1. Download the `Minuta-<version>.exe` asset from [Releases](https://github.com/kamkie/minuta/releases/latest). Put it in a writable folder and run it.
-2. Open **Models and account**. Choose [local Whisper](docs/USER_GUIDE.md#local-transcription) or a cloud transcription model with a provider key. For meeting analysis, [sign in with ChatGPT or use API keys](docs/USER_GUIDE.md#accounts-and-models).
+2. Open **Models and account**. Choose a [meeting mode](docs/USER_GUIDE.md#meeting-mode) for local Cohere captions, a private recording or Gemini Live. Advanced keeps your saved models, including Whisper and GPT Live. For meeting analysis, [sign in with ChatGPT or use API keys](docs/USER_GUIDE.md#accounts-and-models).
 3. Minuta follows Windows audio defaults. In **Audio**, drag devices into your preferred order for the microphone and computer audio. Minuta records all apps playing through the active output.
 4. Choose the languages you expect to hear in **Languages and vocabulary**. Let participants know you are recording, then select **Start recording**.
 5. Select **Stop** and open **Meetings folder** to find the recording, transcript, and `Minuta.md`.
@@ -24,7 +24,7 @@ Minuta is a portable meeting assistant for **Windows x64**. Follow a live transc
 
 | Goal | Where to start |
 | --- | --- |
-| Transcribe on your computer | [Use Whisper and turn off cloud analysis](docs/USER_GUIDE.md#local-transcription) |
+| Transcribe on your computer | [Set up local Cohere or Whisper](docs/USER_GUIDE.md#local-transcription) |
 | See who is speaking in Microsoft Teams | [Open the Teams transcript and test speaker matching](docs/USER_GUIDE.md#teams-speakers) |
 | Track an agenda or ask about a screenshot | [Use topics, hints, and questions](docs/USER_GUIDE.md#during-a-meeting) |
 | Correct a transcript and regenerate notes | [Review quality and compare with Teams](docs/USER_GUIDE.md#review-a-transcript) |

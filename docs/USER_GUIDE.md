@@ -15,7 +15,7 @@ The instructions below use English button names. To change the interface, select
 In **Models and account**, choose a personal or work profile. Open **Accounts** from the key icon. Each profile has its own ChatGPT sign-in and API keys.
 
 1. Select **Continue with ChatGPT** and authorize plan usage in the browser. Return to Minuta and check for **Using ChatGPT plan** and your email.
-2. Choose **Whisper** for local transcription or add a provider key for cloud transcription. ChatGPT plan usage covers OpenAI meeting analysis, including image questions on compatible models. Cloud audio and transcript repair still need a provider key.
+2. Choose **On device** for local Cohere captions or **Advanced** for Whisper or add a provider key for cloud transcription. ChatGPT plan usage covers OpenAI meeting analysis, including image questions on compatible models. Cloud audio and transcript repair still need a provider key.
 3. In **Models and account**, select analysis models available to the signed-in account. Minuta preserves existing selections. Change any saved model that your plan cannot use.
 
 Plan requests use the allowance or credits you have enabled in [ChatGPT usage settings](https://chatgpt.com/settings/usage). **Manage usage** opens those settings. When ChatGPT reports a plan limit, Minuta pauses plan requests. Select **Use ChatGPT plan** after the limit resets. To use an OpenAI API key instead, save it and select **Switch to paid API key**. This changes future OpenAI analysis requests for the profile. Minuta never retries a failed plan request against your key automatically.
@@ -38,9 +38,26 @@ Open an analysis model picker to compare base input and output prices in USD per
 
 For environment-based configuration use `OPENAI_API_KEY_PERSONAL`, `GEMINI_API_KEY_PERSONAL`, or `ANTHROPIC_API_KEY_PERSONAL`. Replace `_PERSONAL` with `_WORK` for the work profile. Personal Gemini and Claude profiles can also use unsuffixed variables. Removing a stored key leaves environment variables in place.
 
+### Meeting mode
+
+Choose **Models and account → Meeting mode** before recording. Use **Set as account default** to reuse your choice for that account. **Use account default** clears a temporary override. Existing setups keep their saved choices under **Advanced**.
+
+| Mode | Speech | Analysis and review |
+| --- | --- | --- |
+| On device | Local Cohere Transcribe 2 | Hints and summaries can send text to your configured provider when enabled. Audio review is optional. |
+| Private meeting | Local Cohere Transcribe 2 | Online analysis, online audio repair and Astra stay off, including after reopening or resuming a private recording. |
+| Cloud live | Gemini Live 1 sends audio to Google using your API key | Uses the account’s analysis settings. Audio review is optional. |
+| Advanced | Your saved model, including Whisper or GPT Live | Keeps the account’s automatic repair and Astra choices. |
+
+Local transcription has no provider charge. Cloud transcription, analysis and audio review can consume provider credit or plan usage. Starting a private segment in an existing meeting makes the saved meeting private going forward.
+
 ### Astra transcription
 
-Under **Models and account**, choose **Astra transcription** for the selected profile. The default is **Off**. Your live transcriber stays the same, including Whisper or Gemini. You can use Astra with meeting analysis turned off.
+After Stop, open **Quality → Review with Astra…**. Check the Codex account shown, then choose **Send for review** to send eligible speech from the last recording segment and your vocabulary to OpenAI using that Codex plan. Review runs in the background. You can switch meetings. Suggestions stay in memory until you apply or discard them or close Minuta.
+
+Compare the saved wording with each suggestion. **Apply changes** updates the transcript in one undoable step. **Keep current transcript** discards the proposal. If you edit the transcript while waiting, start a new review. **Corrected** shows the original wording, and **Undo change** restores the previous version. Regenerate notes separately if needed.
+
+For automatic checks, under **Models and account → Advanced**, choose **Astra transcription** for the selected profile. The default is **Off**. Your live transcriber stays the same, including Whisper or Gemini. You can use Astra with meeting analysis turned off.
 
 - **Live + after Stop · ChatGPT via Codex** keeps GPT Live captions, local speaker tracking and your usual analysis model for hints and topics. Every 20 seconds Minuta checks for completed speech at least six seconds old. Astra corrects wording in the background. The analysis model can revisit changed citations after a ten-second pause, at most once every 90 seconds. Remaining checks run before the final note. Slow requests can delay updates. Stop allows up to 15 seconds for the current batch, then checks remaining speech. Minuta retries temporary connection failures with increasing delays. If Codex is missing, signed out, out of quota or otherwise unavailable permanently, corrections end for this recording, including at Stop. This mode replaces automatic paid audio repair, even if Codex fails. A warning appears and the existing transcript stays available. If you switch away from GPT Live, only the Stop pass runs.
 - **After Stop · ChatGPT via Codex** uses the ChatGPT account signed in to Codex on this PC. This can differ from the account you use in Minuta for notes. Run `codex login status` to check the login method. You need a version of Codex with App Server audio support and access to GPT-6.3 Astra. Both Codex modes send audio directly to a temporary thread for each batch, and close the process when the pass ends. Usage counts toward your Codex plan. The **Audio** estimate includes its value at API rates, separately from API charges.
@@ -53,6 +70,12 @@ The two After Stop options can change wording and speaker labels before the fina
 With either After Stop option, a successful pass replaces the usual post-Stop audio repair and local speaker pass. If Codex is unavailable, signed out, times out or fails during a batch, Minuta displays a warning and keeps completed results. It continues with your usual settings for the remaining turns, including paid audio repairs if enabled. Minuta never switches from Codex to paid Astra automatically. Earlier live checks and any completed requests still count toward **Audio**.
 
 ### Local transcription
+
+For **Cohere Transcribe 2** and **Smart Turn 3.2**, install [uv](https://docs.astral.sh/uv/) and use PowerShell 7 on Windows x64. From the extracted source directory run `./cohere.ps1 -Destination 'D:\Programy\Minuta\cohere'` with your own EXE directory in place of `D:\Programy\Minuta`. The default destination is `dist/cohere`. The script prepares Python 3.13, transcribe.cpp and both models. Allow several GB of space. Restart Minuta and choose **On device** or **Private meeting**.
+
+Minuta warms up one recognizer per recording, using Vulkan where available or CPU otherwise. It shares the recognizer between both channels. Drafts refresh roughly every second when the computer keeps up. Words that match across two passes appear at normal contrast. The dim tail can still change. Only completed phrases enter the transcript and feed analysis. A pause or eight seconds of continuous speech closes a phrase. When Smart Turn hears an unfinished thought at a pause, automatic hints wait another half second. Cohere detects language automatically. Vocabulary is available to Astra review.
+
+For **Whisper**, use **Advanced** and follow these steps.
 
 1. Download the source archive for your release, extract it, and run `./whisper.ps1` from its root in PowerShell 7. The script downloads whisper.cpp and the small q5_1 model and checks their SHA-256 hashes.
 2. Copy the resulting `dist/whisper` folder next to the Minuta EXE. Keep them together if you move the app.
@@ -104,7 +127,7 @@ In **Audio → Microphone processing**, configure live microphone filtering with
 
 - **Speaker echo suppression** (on by default) compares microphone audio with recent playback before live transcription. You can switch it on or off during a meeting — for example, turn it off when using headphones.
 - **Noise reduction** (OpenAI speech models) enables OpenAI’s microphone noise filter (**Off**, **Near-field** for headsets/close mics, or **Far-field** for desk mics and speakerphones). Changes apply live between utterances.
-- **Detect quiet speech** (OpenAI and Whisper) adapts to background noise, keeps a short lead-in and allows brief pauses.
+- **Detect quiet speech** (OpenAI, Cohere and Whisper) adapts to background noise, keeps a short lead-in and allows brief pauses.
 - **Microphone boost (+12 dB)** (OpenAI, off by default) amplifies a quiet microphone up to fourfold for live transcription without changing the saved audio. Keep it off if speaker bleed leaks into your transcript.
 
 Minuta also hides a duplicate microphone draft while the same phrase is visible on the computer channel. The stereo recording keeps both original channels. Headphones can help when room reflections still reach the microphone.

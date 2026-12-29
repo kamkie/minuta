@@ -98,6 +98,9 @@ pub(super) fn norm(text: &str) -> String {
         .collect()
 }
 pub(super) fn brand(id: &str) -> &'static str {
+    if id == crate::cohere::ID {
+        return "Cohere";
+    }
     if id == "whisper" {
         return "Whisper";
     }
@@ -127,6 +130,7 @@ pub(super) fn custom_id(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
         && !id.eq_ignore_ascii_case("whisper")
+        && !id.eq_ignore_ascii_case(crate::cohere::ID)
 }
 
 // Treat numeric version parts as numbers and prefer a stable alias over a dated snapshot.
@@ -190,7 +194,7 @@ impl Desktop {
     }
 
     pub(super) fn suggest_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.recording || !self.prefs.analysis || self.prefs.account.is_empty() {
+        if self.recording || !self.analysis_enabled() || self.prefs.account.is_empty() {
             return;
         }
         let preferred = if self.uses_plan() {
@@ -258,15 +262,26 @@ impl Desktop {
     pub(super) fn needs(&self, cx: &App) -> Option<String> {
         let p = &self.prefs;
         let speech = self.get("speech", cx);
+        if speech == crate::cohere::ID && self.accounts["cohere"] == false {
+            return Some(
+                tr(
+                    "Cohere files missing. Run cohere.ps1.",
+                    "Brak plików Cohere. Uruchom cohere.ps1.",
+                )
+                .into(),
+            );
+        }
         if speech == "whisper" && self.accounts["whisper"] == false {
             return Some(t("Whisper files missing. Run whisper.ps1.").into());
         }
-        if p.account.is_empty() && (p.analysis || speech != "whisper") {
+        if p.account.is_empty() && (self.analysis_enabled() || !crate::cohere::local(&speech)) {
             return Some(t("Choose an account").into());
         }
         let mut missing = Vec::new();
         for field in MODELS {
-            if field != "speech" && (!p.analysis || field == "final_model" && !p.final_notes) {
+            if field != "speech"
+                && (!self.analysis_enabled() || field == "final_model" && !p.final_notes)
+            {
                 continue;
             }
             let model = self.get(field, cx);
@@ -279,7 +294,7 @@ impl Desktop {
                 }
                 continue;
             }
-            if model == "whisper" {
+            if crate::cohere::local(&model) {
                 continue;
             }
             if let Some((index, (_, name))) = PROVIDERS
@@ -356,6 +371,7 @@ impl Desktop {
         let local = (account.is_empty() || self.prefs.account.is_empty())
             && self.get("speech", cx) == "whisper";
         self.persist(cx)?;
+        self.session.mode = None;
         self.prefs.account = account.into();
         self.prefs.restore_profile();
         self.session.ignored.clear();
@@ -438,7 +454,9 @@ impl Desktop {
     pub(super) fn sync_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.catalog_checked = Some(Instant::now());
         self.suggest_models(w, cx);
-        if self.recording || !(self.prefs.analysis || self.get("speech", cx) != "whisper") {
+        if self.recording
+            || !(self.analysis_enabled() || !crate::cohere::local(&self.get("speech", cx)))
+        {
             return;
         }
         self.fetch_models(w, cx);
@@ -448,7 +466,7 @@ impl Desktop {
         if profile.is_empty() || self.ui.loading.is_some() {
             return;
         }
-        let speech_only = !self.prefs.analysis && self.ui.picker.is_empty();
+        let speech_only = !self.analysis_enabled() && self.ui.picker.is_empty();
         let enabled = PROVIDERS
             .into_iter()
             .enumerate()

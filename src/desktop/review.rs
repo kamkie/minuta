@@ -36,12 +36,12 @@ impl Desktop {
         }
         let idle = !self.working();
         let repair = self.review["issues"].as_u64().unwrap_or_default() > 0;
-        d=d.child(filters).child(row().gap_2().flex_wrap()
-        .child(self.control(A::RepairAll,t("Fix automatically"),true,idle&&repair,cx).child(t("Fix automatically")))
+        d=d.child(self.astra_controls(cx)).child(filters).child(row().gap_2().flex_wrap()
+        .when(!self.private_meeting(),|d|d.child(self.control(A::RepairAll,t("Fix automatically"),true,idle&&repair,cx).child(t("Fix automatically"))))
         .when(self.accounts["voices"]==true,|r|r.child(self.control(A::ImproveSpeakers,t("Improve speaker attribution"),false,idle && rows.iter().any(|r|r["source"]==1&&r["manual"]!=true&&r["speaker"].as_str().is_some_and(crate::speakers::automatic_label)),cx).child(t("Improve speaker attribution"))))
         .child(self.control(A::Undo,t("Undo change"),false,idle && self.review["undo"]==true,cx).child(t("Undo change")))
-        .child(self.control(A::Final,t("Regenerate notes"),false,idle && self.prefs.analysis && !self.transcript.trim().is_empty(),cx).child(t("Regenerate notes"))))
-        .child(self.small(t("Audio repair sends selected clips to OpenAI gpt-transcribe. Text and speaker edits leave existing notes unchanged.")));
+        .child(self.control(A::Final,t("Regenerate notes"),false,idle && self.analysis_enabled() && !self.transcript.trim().is_empty(),cx).child(t("Regenerate notes"))))
+        .when(!self.private_meeting(),|d|d.child(self.small(t("Audio repair sends selected clips to OpenAI gpt-transcribe. Text and speaker edits leave existing notes unchanged."))));
         let compare = &self.session.comparison;
         d = d.child(
             row()
@@ -114,6 +114,10 @@ impl Desktop {
                         .caption(r["text"].as_str().unwrap_or_default())
                         .into_owned(),
                 );
+            if let Some(original) = r["original"].as_str() {
+                card =
+                    card.child(self.small(format!("{} · {original}", tr("Original", "Oryginał"))));
+            }
             if let Some((_, person, line)) = team {
                 card = card.child(self.small(format!("Teams · {person} · {line}")));
             }
@@ -137,9 +141,10 @@ impl Desktop {
                     row()
                         .flex_wrap()
                         .child(self.button(A::Row(i), t("Edit text"), cx))
-                        .when(r["end"].as_u64() > r["start"].as_u64(), |d| {
-                            d.child(self.button(A::Transcribe(i), t("Transcribe again"), cx))
-                        }),
+                        .when(
+                            !self.private_meeting() && r["end"].as_u64() > r["start"].as_u64(),
+                            |d| d.child(self.button(A::Transcribe(i), t("Transcribe again"), cx)),
+                        ),
                 );
             }
             d = d.child(card);
