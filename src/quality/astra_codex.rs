@@ -474,7 +474,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .filter(|s| !s.is_empty())
             .ok_or_else(unavailable)?;
         let mut answer = None;
-        let mut cumulative = Value::Null;
+        let previous = self
+            .previous_usage
+            .as_ref()
+            .filter(|(id, _)| id == thread)
+            .map(|(_, v)| v.clone());
         loop {
             let event = self.next().await?;
             let p = &event["params"];
@@ -502,14 +506,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     if p["turnId"] == id && p["tokenUsage"]["total"].is_object() =>
                 {
                     let total = &p["tokenUsage"]["total"];
-                    cumulative = total.clone();
-                    *usage = usage_delta(
-                        total,
-                        self.previous_usage
-                            .as_ref()
-                            .filter(|(id, _)| id == thread)
-                            .map(|(_, v)| v),
-                    );
+                    *usage = usage_delta(total, previous.as_ref());
+                    self.previous_usage = Some((thread.to_owned(), total.clone()));
                 }
                 Some("item/completed")
                     if p["turnId"] == id
@@ -519,9 +517,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     answer = p["item"]["text"].as_str().map(str::to_owned);
                 }
                 Some("turn/completed") if p["turn"]["id"] == id => {
-                    if !usage.is_null() {
-                        self.previous_usage = Some((thread.to_owned(), cumulative.clone()));
-                    }
                     if p["turn"]["status"] != "completed" {
                         return Err(failure(&p["turn"]["error"]));
                     }
