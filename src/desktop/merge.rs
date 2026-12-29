@@ -37,6 +37,9 @@ pub(super) fn alias(memory: &Value, title: &str) -> Option<String> {
     let mut id = None;
     for entry in memory["merges"].as_array().into_iter().flatten() {
         if hint_key(entry["source"]["title"].as_str()?) == title
+            || entry["previous_title"]
+                .as_str()
+                .is_some_and(|s| hint_key(s) == title)
             || id.is_some_and(|s: &str| entry["from"] == s)
         {
             id = entry["to"].as_str();

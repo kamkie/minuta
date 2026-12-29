@@ -4190,6 +4190,12 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
             assert_eq!(v.topics.topics.len(), 1);
             assert!(!v.targets_current(&merge(), &topics));
             assert_eq!(v.topics.topics[0].title, "Koszt");
+            let before=v.topics.topics.clone();
+            let turns=[serde_json::json!({"index":0,"turn_id":77,"text":"Add storage","speaker":"Ada","time":"00:12"})];
+            let update=serde_json::json!({"changes":[{"title":"Budget review","turn_id":77,"quote":"Add storage","text":"Include storage","kind":"observation"}]});
+            super::conversation::merge(&mut v.topics,&before,&turns,0..1,&update,Some("")).unwrap();
+            assert_eq!(v.topics.topics.len(),1);
+            assert!(v.topics.topics[0].related.iter().any(|h|h.text=="Include storage"));
             assert_eq!(
                 crate::store::topics(&v.backend.root.join(ID))
                     .unwrap()
@@ -4208,6 +4214,7 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
             assert_eq!(v.hints[0].topic, "cost");
             assert_eq!(v.topics.topics.len(), 3);
             assert_eq!(v.command_topics(), topics);
+            assert!(super::merge::alias(&v.topics.memory,"budget review").is_none());
             for (command, state) in [
                 ("cover_topic", "covered"),
                 ("defer_topic", "deferred"),
