@@ -424,6 +424,51 @@ fn meeting_mode_overrides_only_the_active_account_and_preserves_advanced(cx: &mu
 }
 
 #[gpui_kit::test]
+fn live_astra_profile_and_draft_lifecycle(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = true;
+            v.prefs.final_notes = true;
+            v.session.mode = Some(super::Mode::Device);
+            v.set("final_model", "gpt-6.3-astra", w, cx);
+            v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
+            assert!(v.live_drafts(cx));
+            assert_eq!(v.draft_mode(), "live");
+            v.click(A::AstraNotes("audio".into()), w, cx);
+            assert_eq!(v.draft_mode(), "audio");
+            let (prefs, error) = Preferences::recover(&v.backend.root);
+            assert!(error.is_empty());
+            assert_eq!(prefs.profiles["personal"]["astra_notes"], "audio");
+            v.click(A::AstraNotes("after".into()), w, cx);
+            assert!(!v.live_drafts(cx));
+            v.click(A::AstraNotes("live".into()), w, cx);
+            v.session.mode = Some(super::Mode::Private);
+            assert!(!v.live_drafts(cx));
+            v.session.mode = Some(super::Mode::Device);
+            v.recording = true;
+            v.begin_session();
+            v.click(A::AstraNotes("audio".into()), w, cx);
+            assert_eq!(v.draft_mode(), "live");
+            v.captions("[00:00] Ja · Spoken".into(), cx);
+            v.session.drafts.ready = Some(crate::notes::Draft {
+                speech: v.transcript.clone(),
+                text: "Draft".into(),
+            });
+            v.captions("[00:00] Ja · Spoken\n[00:03] Ada · New".into(), cx);
+            assert!(v.session.drafts.ready.is_some());
+            v.captions("[00:00] Ja (muted) · Spoken\n[00:03] Ada · New".into(), cx);
+            assert!(v.session.drafts.ready.is_none());
+            v.session.drafts.refining = true;
+            v.recording = false;
+            assert!(v.working());
+            assert!(v.phase().is_some());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn device_setup_and_private_override_survive_account_selection(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {

@@ -897,6 +897,9 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
+            if self.session.pending_speakers && self.end_after && self.live_drafts(cx) {
+                self.refine_in_parallel(w, cx);
+            }
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
                 && self.transcript != self.session.initial_text
@@ -981,6 +984,7 @@ impl Desktop {
             }
         } else if self.recording && !self.paused && self.analysis_enabled() {
             let ms = self.ms();
+            self.maybe_draft(w, cx);
             if self.auto_audio_repair()
                 && !self.session.stopping
                 && !self.session.audio_checks.is_empty()
@@ -1427,6 +1431,9 @@ impl Desktop {
             more,
         };
         let mut extra = self.extra(&sent, batch, image, guidance);
+        if mode == "final" && self.session.finishing && self.live_drafts(cx) {
+            extra.draft = self.session.drafts.ready.take();
+        }
         extra.manual = self.get("manual", cx);
         extra.diagnostics = json!({"selected":{"speech":self.get("speech",cx),"memory":self.get("memory_model",cx),"final":self.get("final_model",cx)}});
         // Keep the full evidence locally. Continuations need the current subject,

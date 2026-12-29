@@ -967,14 +967,33 @@ async fn assist(
         request.extra.diagnostics["measured"] = measured;
     }
     if request.mode == "final" {
-        let doc = store::document(&dir)?;
+        let mut doc = store::document(&dir)?;
         if live::meeting_speech(&doc.transcript).trim().is_empty() {
             return Err(
                 crate::i18n::tr("No meeting transcript.", "Brak transkrypcji spotkania.").into(),
             );
         }
+        let mut seed = String::new();
+        if let Some(draft) = request.extra.draft.take() {
+            let speech = notes::speech(&doc.transcript, &doc.turns);
+            if let Some(tail) = draft.tail(&speech) {
+                doc.transcript = tail.to_owned();
+                doc.turns.clear(); // Already expanded by notes::speech.
+                seed = draft.text;
+            }
+        }
+        diagnostics::log_event(
+            app,
+            &id,
+            serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
+        );
         let material = store::final_material(&dir, &doc, &request.glossary)?;
         let mut text = notes::compose(&material, |mode, previous, part| {
+            let previous = if previous.is_empty() {
+                seed.clone()
+            } else {
+                previous
+            };
             let (dir, id) = (&dir, &id);
             let extra = &request.extra;
             let (key, model, prompt) = (&key, &request.model, &request.prompt);

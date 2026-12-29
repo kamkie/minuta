@@ -1,0 +1,229 @@
+//! On-device captions feed a separate rolling draft. The final request still
+//! owns the published note and uses the latest manual notes and selected Q&A.
+use super::*;
+use crate::{notes, quality::Archive};
+
+const INTERVAL: u64 = 240_000;
+
+#[derive(Default)]
+pub(super) struct Drafts {
+    pub ready: Option<notes::Draft>,
+    pub writing: bool,
+    next: u64,
+    pub refining: bool,
+    prepared: Option<Refinement>,
+}
+
+impl Drafts {
+    pub(super) fn next_after(&mut self, ms: u64) {
+        self.next = ms.saturating_add(INTERVAL);
+    }
+}
+
+struct Refinement {
+    before: Archive,
+    after: Archive,
+    text: String,
+    turns: Vec<store::TranscriptTurn>,
+}
+
+impl Desktop {
+    pub(super) fn astra_notes(&self, cx: &App) -> bool {
+        self.mode() == Mode::Device
+            && self.analysis_enabled()
+            && self.prefs.final_notes
+            && crate::pricing::base_model(&self.get("final_model", cx)) == "gpt-6.3-astra"
+    }
+
+    pub(super) fn draft_mode(&self) -> &'static str {
+        match self
+            .prefs
+            .profiles
+            .get(&self.prefs.account)
+            .and_then(|p| p.get("astra_notes"))
+            .map(String::as_str)
+        {
+            Some("after") => "after",
+            Some("audio") => "audio",
+            Some("live") => "live",
+            _ if self.uses_plan() => "live",
+            _ => "after",
+        }
+    }
+
+    pub(super) fn live_drafts(&self, cx: &App) -> bool {
+        self.astra_notes(cx) && self.draft_mode() != "after"
+    }
+
+    pub(super) fn maybe_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let ms = self.ms();
+        if self.session.stopping
+            || self.session.drafts.writing
+            || ms < self.session.drafts.next
+            || !self.live_drafts(cx)
+        {
+            return;
+        }
+        let Some(id) = self.id.clone() else { return };
+        let model = self.get("final_model", cx);
+        let account = self.prefs.account.clone();
+        let prompt = self.get("final_prompt", cx);
+        // Keep the newest turns for the next update. Live word alignment
+        // and optional audio corrections can still be revising them.
+        let end = self
+            .turns
+            .iter()
+            .take_while(|t| t.span.is_none_or(|s| s.end + 30_000 <= ms))
+            .count();
+        let prefix = self
+            .transcript
+            .lines()
+            .take(end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let speech = notes::speech(&prefix, &self.turns[..end]);
+        let state = &mut self.session.drafts;
+        let (previous, part) = notes::Draft::resume(state.ready.as_ref(), &speech);
+        if part.trim().is_empty() {
+            state.next = ms + 15_000;
+            return;
+        }
+        let part = part.to_owned();
+        let previous = previous.to_owned();
+        state.writing = true;
+        state.next = ms + INTERVAL;
+        let generation = self.generation;
+        let start = Instant::now();
+        let mut extra = notes::Extra {
+            live_digest: true,
+            effort: "low".into(),
+            goal: self.get("goal", cx),
+            meeting_context: self.get("context", cx),
+            ..Default::default()
+        };
+        extra.context =
+            json!({"meeting_context":extra.meeting_context,"terms":self.get("words",cx)});
+        self.log_fields(json!({"kind":"request_started","mode":"digest","turns":end}));
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                let key = notes::Account {
+                    root: &b.root,
+                    profile: &account,
+                };
+                let result = notes::ask(
+                    &key,
+                    &model,
+                    "digest",
+                    &prompt,
+                    &previous,
+                    &part,
+                    "",
+                    &extra,
+                    |_| {},
+                )
+                .await
+                .map_err(notes::Failure::message)?;
+                crate::update_bill(&b, &dir, &id, |report| {
+                    report.record("digest", &model, result.charge, result.plan);
+                    Ok(())
+                })?;
+                let text = result.text?;
+                Ok(notes::Draft { speech, text })
+            },
+            move |v, result, _, cx| {
+                if v.generation != generation {
+                    return;
+                }
+                let drafts = &mut v.session.drafts;
+                drafts.writing = false;
+                let ok = match result {
+                    Ok(draft) if !draft.text.trim().is_empty() => {
+                        let current = notes::speech(&v.transcript, &v.turns);
+                        if draft.tail(&current).is_some() {
+                            drafts.ready = Some(draft);
+                        }
+                        true
+                    }
+                    _ => {
+                        drafts.next = u64::MAX;
+                        false
+                    }
+                };
+                let kind = if ok {
+                    "request_finished"
+                } else {
+                    "request_failed"
+                };
+                let duration = start.elapsed().as_millis();
+                v.log_fields(json!({"kind":kind,"mode":"digest","duration_ms":duration}));
+                cx.notify();
+            },
+        );
+    }
+
+    // Only the read/compute part runs concurrently. Publish labels after the
+    // note has been saved, with a second check against the actual disk layers.
+    pub(super) fn refine_in_parallel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id.clone() else { return };
+        self.session.pending_speakers = false;
+        self.session.drafts.refining = true;
+        let generation = self.generation;
+        let start = Instant::now();
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+            let dir=store::folder(&b.root,&id)?;
+            let meeting=store::read(&dir)?;
+            let doc=store::document(&dir)?;
+            let before=Archive::load(&dir,&doc.transcript,meeting.duration,&meeting.language)?;
+            let mut after=before.clone();
+            after.analyze_speakers(&dir,true,|_,_|{}).await?;
+            Ok(Refinement{before,after,text:doc.transcript,turns:doc.turns})
+            },
+            move |v, result, _, cx| {
+            if v.generation!=generation{return;}
+            let duration=start.elapsed().as_millis();
+            v.log_fields(json!({"kind":"finish_with_speakers","duration_ms":duration,"ok":result.is_ok()}));
+            v.session.drafts.prepared=result.ok();
+            v.session.drafts.refining=v.session.drafts.prepared.is_some();
+            cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn publish_speakers(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if self.recording
+            || self.session.finishing
+            || !self.streams.is_empty()
+            || self.busy.is_some()
+        {
+            return Ok(());
+        }
+        let Some(mut work) = self.session.drafts.prepared.take() else {
+            return Ok(());
+        };
+        self.session.drafts.refining = false;
+        let Some(id) = self.id.as_ref() else {
+            return Ok(());
+        };
+        let dir = store::folder(&self.backend.root, id)?;
+        let doc = {
+            let _guard = self.backend.billing.lock().unwrap();
+            let current = store::document(&dir)?;
+            if current.transcript != work.text || current.turns != work.turns {
+                return Ok(());
+            }
+            work.after.commit(&dir, &work.before, &work.text)?;
+            store::document(&dir)?
+        };
+        self.review = work.after.view();
+        self.update_captions(doc.transcript, doc.turns, cx);
+        self.save_topics(cx)?;
+        cx.notify();
+        Ok(())
+    }
+}

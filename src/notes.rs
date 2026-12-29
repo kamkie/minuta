@@ -65,9 +65,47 @@ fn question_blocks(transcript: &str) -> Vec<&str> {
     blocks
 }
 
+/// The covered speech stays local. A prefix is reusable only when every
+/// included turn still matches, including attribution and mute changes.
+pub struct Draft {
+    pub speech: String,
+    pub text: String,
+}
+
+pub fn speech(text: &str, turns: &[crate::store::TranscriptTurn]) -> String {
+    crate::live::meeting_speech(&crate::store::dialogue(text, turns))
+        .trim_end()
+        .replace("\r\n", "\n")
+}
+
+impl Draft {
+    pub fn tail<'a>(&self, speech: &'a str) -> Option<&'a str> {
+        let rest = speech.strip_prefix(&self.speech)?;
+        if rest.is_empty() {
+            Some(rest)
+        } else {
+            rest.strip_prefix('\n')
+        }
+    }
+
+    pub fn resume<'a>(draft: Option<&'a Self>, speech: &'a str) -> (&'a str, &'a str) {
+        if let Some(draft) = draft
+            && let Some(tail) = draft.tail(speech)
+        {
+            (&draft.text, tail)
+        } else {
+            ("", speech)
+        }
+    }
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Extra {
+    #[serde(skip)]
+    pub draft: Option<Draft>,
+    #[serde(skip)]
+    pub live_digest: bool,
     #[serde(skip)]
     pub gemini_cache: Option<GeminiCache>,
     pub meeting_context: String,
@@ -512,6 +550,12 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
             instructions.push_str(r#"
 When topics is empty, every topic is new. Group its changes by repeating the same title. Minuta assigns the ID after accepting the changes. For example, for “The train leaves at noon. Which platform?” on turn 7, return changes like [{"title":"Train departure","kind":"observation","turn_id":7,"quote":"The train leaves at noon.","text":"Departure at noon"},{"title":"Train departure","kind":"question","turn_id":7,"quote":"Which platform?","question_text":"Which platform?","question_turn_ids":[7],"intent":"departure-platform","state":"open"}]. Use that title as the hint subject. For updates, copy id from the matching input topic."#);
         }
+    }
+    if mode == "digest" && extra.live_digest {
+        instructions.push_str("\nProduce an evolving meeting draft in compact Markdown, in the requested note language. Update previous with this new portion. Keep timestamped evidence, corrections, measurements, names, open questions, ownership and changes of direction. Treat provisional speaker numbers as uncertain. Keep the draft concise enough to scan during the meeting.");
+    }
+    if mode == "final" && !previous.is_empty() {
+        instructions.push_str("\nThe working draft covers earlier speech. Reconcile it with the remaining turns, current notes and the meeting board. Treat provisional speaker numbers as uncertain. Make the details concise, retaining significant evidence and timestamps.");
     }
     if matches!(mode, "summary" | "digest" | "final") {
         instructions.push_str("\nInclude spoken_notes as explicit observations with their exact facts and measurements. Do not claim UI commands were executed.");
@@ -1447,6 +1491,34 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_reuses_only_unchanged_complete_public_turns() {
+        use super::{Draft, speech};
+        let covered = speech(
+            "[00:00] Ja · One\r\n[00:02] Ja (muted) · Hidden\r\n[00:03] Ja → Minuta · Command\r\n",
+            &[],
+        );
+        assert_eq!(covered, "[00:00] Ja · One");
+        let draft = Draft {
+            speech: covered.clone(),
+            text: "Early notes".into(),
+        };
+        let added = format!("{covered}\n[00:05] Ada · Two");
+        assert_eq!(
+            Draft::resume(Some(&draft), &added),
+            ("Early notes", "[00:05] Ada · Two")
+        );
+        assert_eq!(Draft::resume(Some(&draft), &covered), ("Early notes", ""));
+        for changed in [
+            "[00:00] Ja · One more",
+            "[00:00] Ada · One",
+            "[00:00] Ja · Fixed",
+            "",
+        ] {
+            assert_eq!(Draft::resume(Some(&draft), changed), ("", changed));
+        }
+    }
+
     #[test]
     fn only_transient_http_errors_retry() {
         for code in [400, 401, 403, 404, 413, 429] {

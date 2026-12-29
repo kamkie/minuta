@@ -65,6 +65,46 @@ struct Slot {
 struct Reading {
     text: String,
     ended: bool,
+    #[serde(default)]
+    words: Vec<(String, u64, u64)>,
+}
+
+impl Reading {
+    // Keep an unfinished sentence in the growing preview. Cut in the
+    // acoustic gap, not at a proportional character or packet offset.
+    fn sentence_cut(&self) -> Option<(usize, usize)> {
+        if self.words.len() != self.text.split_whitespace().count()
+            || self
+                .words
+                .iter()
+                .zip(self.text.split_whitespace())
+                .any(|((word, a, b), actual)| word.trim() != actual || a > b || *b > 8000)
+        {
+            return None;
+        }
+        let stops = |s: &str| {
+            s.trim_end_matches(['"', '”', '»', ')', ']'])
+                .ends_with(['.', '!', '?', '。', '！', '？'])
+        };
+        if stops(self.text.trim_end()) {
+            return None;
+        }
+        let (i, pair) = self
+            .words
+            .windows(2)
+            .enumerate()
+            .rev()
+            .find(|(_, pair)| stops(pair[0].0.trim_end()))?;
+        let (_, _, end) = pair[0];
+        let (_, start, _) = pair[1];
+        if start < end || end < 3000 || start > 7950 {
+            return None;
+        }
+        let split = self.text.match_indices(' ').nth(i)?.0;
+        // Keep the remainder aligned to the 50 ms packet clock, so
+        // repeated cuts never discard samples past the eight-second limit.
+        Some((split, ((end + start + 50) / 100) as usize * (SECOND / 20)))
+    }
 }
 
 pub(crate) fn failed() -> String {
@@ -287,6 +327,21 @@ impl Phrase {
         };
         mark_recovered(feed);
         if finish {
+            if source == 1
+                && self.pcm.len() == 8 * SECOND
+                && self.quiet < 12
+                && let Some((at, samples)) = reading.sentence_cut()
+            {
+                let edge = start + samples as u64 / 24;
+                live::local_final(feed, dir, source, start, edge, &reading.text[..at], true);
+                self.pcm.drain(..samples);
+                self.voiced = self.pcm.len() / (SECOND / 20);
+                self.start = Some(edge);
+                self.previous = reading.text[at..].trim().to_owned();
+                self.next_preview = self.pcm.len() + SECOND;
+                live::local_partial(feed, source, &self.previous, edge, end, 0);
+                return Ok(());
+            }
             if reading.text.is_empty() && !self.previous.is_empty() {
                 live::recover_gemini_preview(feed, dir, source, start, end);
             } else {
@@ -374,6 +429,28 @@ pub async fn stream(
 mod tests {
     use super::*;
     #[test]
+    fn timed_boundary_keeps_the_next_sentence_in_the_preview() {
+        let mut r = Reading {
+            text: "trzyma się twardo. Szybko".into(),
+            ended: true,
+            words: vec![
+                ("trzyma".into(), 0, 3200),
+                ("się".into(), 3200, 4500),
+                ("twardo.".into(), 4500, 7000),
+                ("Szybko".into(), 7600, 8000),
+            ],
+        };
+        let (at, sample) = r.sentence_cut().unwrap();
+        assert_eq!((&r.text[..at], sample), ("trzyma się twardo.", 7300 * 24));
+        r.words[3].1 = 7651;
+        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        r.words[3].1 = 6800;
+        assert!(r.sentence_cut().is_none());
+        r.words.clear();
+        assert!(r.sentence_cut().is_none());
+    }
+
+    #[test]
     fn short_speech_survives_a_click_across_packet_boundaries() {
         let mut phrase = Phrase {
             pcm: vec![0; SECOND],
@@ -386,6 +463,46 @@ mod tests {
         assert!(!phrase.isolated_click());
         phrase.pcm.fill(500);
         assert!(!phrase.isolated_click());
+    }
+
+    #[tokio::test]
+    #[ignore = "Local Polish recording with a sentence crossing the 8 s cutoff"]
+    async fn polish_boundary_replay() {
+        let path =
+            PathBuf::from(std::env::var_os("MINUTA_BOUNDARY_DIR").unwrap()).join("audio.flac");
+        let packets = crate::audio::replay_packets(&path);
+        let (tx, mut rx) = mpsc::channel(packets.len());
+        for packet in packets
+            .into_iter()
+            .filter(|p| p.source == 1 && p.ms < 204000)
+        {
+            tx.try_send(packet).unwrap();
+        }
+        drop(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        stream(
+            1,
+            &mut rx,
+            &feed,
+            dir.path(),
+            Engine::start().await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let c = feed.lock().unwrap();
+        let text = c.transcript();
+        let speech = crate::notes::speech(&text, &c.turns());
+        for phrase in ["trzyma się twardo", "szybka operacja"] {
+            assert_eq!(speech.to_lowercase().matches(phrase).count(), 1, "{phrase}");
+        }
+        let ranges = c
+            .spans
+            .iter()
+            .map(|(&(a, _), &(b, _))| (a, b))
+            .collect::<Vec<_>>();
+        assert!(ranges.windows(2).all(|p| p[0].1 <= p[1].0));
     }
 
     #[tokio::test]

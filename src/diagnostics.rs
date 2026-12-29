@@ -287,6 +287,7 @@ fn metadata(event: &Value) -> Option<Value> {
             | "continue"
             | "stop"
             | "stop_speakers"
+            | "final_material"
             | "finish_with_speakers"
             | "transcript"
             | "long_preview"
@@ -333,6 +334,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "duration_ms",
         "cadence_s",
         "partial_chars",
+        "tail_bytes",
         "partial_ms",
         "attempt",
         "warnings",
@@ -358,6 +360,7 @@ fn metadata(event: &Value) -> Option<Value> {
     for field in [
         "manual",
         "reuse_live",
+        "draft_used",
         "full_pass",
         "ok",
         "listening_enabled",
@@ -378,7 +381,9 @@ fn metadata(event: &Value) -> Option<Value> {
         ),
         (
             "mode",
-            &["memory", "hint", "summary", "final", "ask", "followup"][..],
+            &[
+                "memory", "hint", "summary", "digest", "final", "ask", "followup",
+            ][..],
         ),
         (
             "reason",

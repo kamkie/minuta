@@ -45,6 +45,7 @@ pub(super) enum UiAction {
     ApplyReview,
     DismissReview,
     AstraAfterStop(String),
+    AstraNotes(String),
     Add(usize),
     Toggle(Flag),
     Teams,
@@ -497,6 +498,15 @@ impl Desktop {
         if self.transcript == text && *self.turns == rows {
             return;
         }
+        if self
+            .session
+            .drafts
+            .ready
+            .as_ref()
+            .is_some_and(|draft| draft.tail(&crate::notes::speech(&text, &rows)).is_none())
+        {
+            self.session.drafts.ready = None;
+        }
         if self.recording || self.session.finishing {
             self.queue_live_repairs(&self.turns.clone(), &rows);
         }
@@ -919,6 +929,7 @@ impl Desktop {
             ..Default::default()
         };
         self.last_analysis.clone_from(&self.transcript);
+        self.session.drafts.next_after(self.ms());
     }
 
     fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -945,8 +956,9 @@ impl Desktop {
         );
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
-        let rolling = self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
-            && cfg.model == "gpt-live-transcribe";
+        let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+            && cfg.model == "gpt-live-transcribe")
+            || (self.live_drafts(cx) && self.draft_mode() == "audio");
         if !crate::cohere::local(&cfg.model) && !live::speech_model(&cfg.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
         }
@@ -1308,6 +1320,10 @@ impl Desktop {
             self.sync_models(w, cx);
         }
         self.automate(dt, w, cx);
+        if let Err(e) = self.publish_speakers(cx) {
+            self.message = e;
+            cx.notify();
+        }
         self.inspect_if_ready(w, cx);
     }
     pub(super) fn level(&self, i: usize) -> f32 {
@@ -1932,6 +1948,19 @@ impl Desktop {
                     .insert("meeting_mode".into(), mode.id().into());
                 self.persist(cx)?;
                 self.session.mode = None;
+            }
+            A::AstraNotes(arg)
+                if idle
+                    && self.astra_notes(cx)
+                    && matches!(arg.as_str(), "live" | "audio" | "after") =>
+            {
+                self.ui.menu.clear();
+                self.prefs
+                    .profiles
+                    .entry(self.prefs.account.clone())
+                    .or_default()
+                    .insert("astra_notes".into(), arg);
+                self.persist(cx)?;
             }
             A::AstraAfterStop(arg) if idle && self.mode() == Mode::Custom => {
                 self.ui.menu.clear();

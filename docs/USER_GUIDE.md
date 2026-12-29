@@ -51,6 +51,18 @@ Choose **Models and account → Meeting mode** before recording. Use **Set as ac
 
 Local transcription has no provider charge. Cloud transcription, analysis and audio review can consume provider credit or plan usage. Starting a private segment in an existing meeting makes the saved meeting private going forward.
 
+### Astra meeting notes
+
+With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes, open **Models and account → Astra meeting notes**. Each account remembers its choice.
+
+- **Live drafts · text** is the default with a ChatGPT plan. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
+- **After Stop** is the default for API key billing. This keeps the original workflow with one final synthesis after speaker refinement. Choosing either live mode can incur additional plan usage or API charges.
+
+At Stop, Minuta sends the last matching draft, the remaining speech and current meeting context to the final model. Changing text, speaker attribution or mute status in a covered turn invalidates the draft. If no matching draft is ready, Minuta sends the full transcript. Only the final note goes into the saved summary. Manual note regeneration always uses the complete transcript.
+
+With live drafts, local speaker refinement can run alongside final notes. You can read the note while labels finish. Minuta applies the refined labels to the transcript and export after the note is ready. This does not rewrite the note. For a note based on the revised labels, regenerate it from the saved meeting.
+
 ### Astra transcription
 
 After Stop, open **Quality → Review with Astra…**. Check the Codex account shown, then choose **Send for review** to send eligible speech from the last recording segment and your vocabulary to OpenAI using that Codex plan. Review runs in the background. You can switch meetings. Suggestions stay in memory until you apply or discard them or close Minuta.
@@ -75,7 +87,7 @@ With either After Stop option, a successful pass replaces the usual post-Stop au
 
 For **Cohere Transcribe 2** and **Smart Turn 3.2**, install [uv](https://docs.astral.sh/uv/) and use PowerShell 7 on Windows x64. From the extracted source directory run `./cohere.ps1 -Destination 'D:\Programy\Minuta\cohere'` with your own EXE directory in place of `D:\Programy\Minuta`. The default destination is `dist/cohere`. The script prepares Python 3.13, transcribe.cpp and both models. Allow several GB of space. Restart Minuta and choose **On device** or **Private meeting**.
 
-Minuta warms up one recognizer per recording, using Vulkan where available or CPU otherwise. It shares the recognizer between both channels. Drafts refresh roughly every second when the computer keeps up. Words that match across two passes appear at normal contrast. The dim tail can still change. Only completed phrases enter the transcript and feed analysis. A pause or eight seconds of continuous speech closes a phrase. When Smart Turn hears an unfinished thought at a pause, automatic hints wait another half second. Cohere detects language automatically. Vocabulary is available to Astra review.
+Minuta warms up one recognizer per recording, using Vulkan where available or CPU otherwise. It shares the recognizer between both channels. Drafts refresh roughly every second when the computer keeps up. Words that match across two passes appear at normal contrast. The dim tail can still change. Only completed phrases enter the transcript and feed analysis. A pause or eight seconds of continuous speech triggers a phrase check. For continuous computer speech, Cohere can move an unfinished sentence back into the preview at a timed sentence boundary. It listens to that audio again with the following words. The previous row can shorten as the next one takes shape. When Smart Turn hears an unfinished thought at a pause, automatic hints wait another half second. Cohere detects language automatically. Vocabulary is available to Astra review.
 
 For **Whisper**, use **Advanced** and follow these steps.
 

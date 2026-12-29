@@ -41,9 +41,13 @@ def main():
             audio = (pairs / 3).astype(np.int16).ravel().astype(np.float32) / 32768
             if len(audio) < 16000:
                 audio = np.pad(audio, (0, 16000 - len(audio)))
-            text = speech.run(audio, timestamps="none").text
+            # Only a forced split needs timing. Keep draft decoding light.
+            timed = count == 8 * 24000
+            result = speech.run(audio, timestamps="word" if timed else "none")
+            text = result.text
+            words = [[w.text, w.t0_ms, w.t1_ms] for w in result.words] if timed else []
             ended = not assess or turn.run(audio).ended
-            print(json.dumps({"text": text, "ended": bool(ended)}), flush=True)
+            print(json.dumps({"text": text, "ended": bool(ended), "words": words}), flush=True)
 
 
 if __name__ == "__main__":
