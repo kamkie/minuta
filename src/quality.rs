@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
+mod astra;
+mod astra_api;
 pub mod context;
 mod verification;
 pub use verification::{Background, ProofUsage, review_reading};
@@ -1128,6 +1130,12 @@ pub enum Action {
     Inspect,
     ImproveSpeakers,
     FinishSpeakers,
+    #[serde(skip)]
+    Astra {
+        settings: Settings,
+        checks: AudioChecks,
+        fallback_repair: bool,
+    },
     Channel {
         name: String,
     },

@@ -336,6 +336,16 @@ impl Desktop {
             for line in audio_lines(data) {
                 d = d.child(self.small(line));
             }
+            if let Some(astra) = data.get("astra").filter(|v| v.is_object()) {
+                d = d
+                    .child(self.small(format!(
+                        "{} × {} · {}",
+                        tr("Includes Astra after Stop", "W tym Astra po zatrzymaniu"),
+                        count(&astra["calls"]),
+                        task_price(astra)
+                    )))
+                    .child(self.small(tokens(astra)));
+            }
             let ms = count(&data["repair_ms"]);
             if ms > 0 {
                 d = d

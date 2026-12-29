@@ -912,7 +912,7 @@ pub async fn list_models(service: String, account: String) -> Result<ModelList, 
     Ok(ids)
 }
 
-fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, String> {
+pub(crate) fn response_text(service: &str, body: &Value, mode: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     // Keep an explicitly marked partial final note. An incomplete digest
     // must never silently become the input to the next part of the meeting.

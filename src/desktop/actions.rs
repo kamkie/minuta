@@ -15,6 +15,7 @@ pub(super) enum Flag {
     Metrics,
     UseQa,
     AutoRepair,
+    AstraAfterStop,
     Listen,
     Final,
 }
@@ -1008,6 +1009,7 @@ impl Desktop {
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
                     v.session.pending_speakers = status["speakers"] == true;
+                    v.session.pending_astra = status["quality"] == true && v.astra_selected();
                     v.session.pending_repair = status["quality"] == true
                         && v.prefs.auto_repair
                         && v.get("speech", cx).starts_with("gpt-");
@@ -1462,7 +1464,10 @@ impl Desktop {
     pub(super) fn review(&mut self, mut action: Edit, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let text = self.transcript.clone();
-        let automatic = matches!(&action, Edit::Repair { latest: true, .. });
+        let automatic = matches!(
+            &action,
+            Edit::Repair { latest: true, .. } | Edit::Astra { .. }
+        );
         let speakers = matches!(&action, Edit::FinishSpeakers)
             || (automatic && std::mem::take(&mut self.session.pending_speakers));
         let verification = automatic.then(|| std::mem::take(&mut self.session.verification));
@@ -1475,6 +1480,7 @@ impl Desktop {
         self.progress = Some(rx);
         self.ui.progress_count = None;
         self.busy = Some(match &action {
+            Edit::Astra { .. } => tr("Transcribing with Astra…", "Transkrypcja z Astrą…"),
             Edit::Repair { .. } => tr("Repairing the transcript…", "Poprawiam transkrypcję…"),
             Edit::ImproveSpeakers | Edit::FinishSpeakers => {
                 tr("Analyzing the full recording…", "Analizuję całe nagranie…")
@@ -1491,7 +1497,7 @@ impl Desktop {
             |b| async move {
                 let mut background_error = None;
                 if let Some(background) = verification
-                    && let Edit::Repair { checks, .. } = &mut action
+                    && let Edit::Repair { checks, .. } | Edit::Astra { checks, .. } = &mut action
                 {
                     background_error = background.finish(checks).await.err();
                 }
@@ -2429,6 +2435,11 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::AstraAfterStop if idle && !self.prefs.account.is_empty() => self
+                .prefs
+                .astra_after_stop
+                .entry(self.prefs.account.clone())
+                .or_default(),
             Flag::Listen => &mut self.prefs.listen,
             Flag::Final => &mut self.prefs.final_notes,
             _ => return Ok(()),

@@ -1108,6 +1108,59 @@ async fn quality_check(
         let before = archive.clone();
         let old_cost = costs::Report::load(&dir);
         let mut warning = None;
+        let mut astra_warning = None;
+        let mut run_speakers = speakers;
+        let astra = matches!(&action, quality::Action::Astra { .. });
+        let action = if let quality::Action::Astra {
+            settings,
+            checks,
+            fallback_repair,
+        } = action
+        {
+            costs::Report::load_for_update(&dir)?;
+            match archive
+                .transcribe_astra(
+                    &dir,
+                    &settings.account,
+                    |n, count| {
+                        let _ = on_progress.send((n, count));
+                    },
+                    |charge| {
+                        update_bill(app, &dir, &id, |report| {
+                            report.astra(charge);
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+            {
+                Ok(()) => {
+                    run_speakers = false;
+                    quality::Action::Inspect
+                }
+                Err(reason) => {
+                    astra_warning = Some(format!(
+                        "{} {reason}",
+                        crate::i18n::tr(
+                            "Astra transcription unavailable. Using standard processing.",
+                            "Transkrypcja Astry niedostępna. Użyto standardowego przetwarzania."
+                        )
+                    ));
+                    if fallback_repair {
+                        quality::Action::Repair {
+                            settings,
+                            latest: true,
+                            checks,
+                            id: None,
+                        }
+                    } else {
+                        quality::Action::Inspect
+                    }
+                }
+            }
+        } else {
+            action
+        };
         match action {
             quality::Action::Inspect | quality::Action::FinishSpeakers => {}
             quality::Action::ImproveSpeakers => {
@@ -1180,7 +1233,7 @@ async fn quality_check(
             }
             other => archive.edit(other)?,
         }
-        if speakers
+        if run_speakers
             && let Err(error) = archive
                 .analyze_speakers(&dir, true, |n, count| {
                     let _ = on_progress.send((n, count));
@@ -1191,9 +1244,16 @@ async fn quality_check(
                 Some(warning.map_or_else(|| error.clone(), |prior| format!("{prior} {error}")));
         }
         let _billing = app.billing.lock().unwrap();
+        if astra && store::document(&dir)?.turns != doc.turns {
+            return Err(crate::i18n::tr(
+                "The transcript has changed. Reopen the meeting.",
+                "Transkrypcja zmieniła się. Otwórz spotkanie ponownie.",
+            )
+            .into());
+        }
         archive.commit(&dir, &before, &expected)?;
         if let (Some(prior), Some(current)) = (old_cost, costs::Report::load(&dir))
-            && (prior.repair_ms != current.repair_ms || proofreader.is_some())
+            && (prior.repair_ms != current.repair_ms || proofreader.is_some() || astra)
         {
             let path = dir.join("Minuta.md");
             if let Ok(md) = fs::read_to_string(&path)
@@ -1203,6 +1263,10 @@ async fn quality_check(
             }
         }
         let mut view = archive.view();
+        if let Some(message) = astra_warning {
+            warning =
+                Some(warning.map_or_else(|| message.clone(), |other| format!("{message} {other}")));
+        }
         view["warning"] = serde_json::json!(warning);
         Ok(view)
     }

@@ -1,0 +1,544 @@
+//! Replace the wording of the latest recording in one undoable operation.
+//! Keep the ASR turn IDs so notes, quotes and edits still address the same audio.
+use super::*;
+use crate::{i18n::tr, store::SpeakerPart};
+use std::collections::BTreeMap;
+
+// 24 kHz mono i16, at most 28.8 MB per request, below both audio limits.
+const WINDOW: u64 = 600_000;
+const MAX_TURNS: usize = 128;
+
+#[derive(Deserialize)]
+struct Transcript {
+    turns: Vec<Reading>,
+}
+#[derive(Deserialize)]
+struct Reading {
+    id: usize,
+    parts: Vec<Part>,
+}
+#[derive(Deserialize)]
+struct Part {
+    speaker: u32,
+    offset_ms: u64,
+    text: String,
+}
+
+fn invalid() -> String {
+    tr(
+        "Incomplete or invalid Astra transcription.",
+        "Niepełna lub nieprawidłowa transkrypcja Astry.",
+    )
+    .into()
+}
+
+fn eligible(t: &Turn) -> bool {
+    t.end > t.start
+        && t.start >= t.offset
+        && !live::muted_line(&t.line)
+        && t.filtered.is_none()
+        && !t.named_split()
+        && t.layer.as_ref().is_none_or(|r| {
+            r.manual_edit.is_none()
+                && r.correction
+                    .as_ref()
+                    .is_none_or(|e| e.source != "reinterpret")
+                && r.visible() == t.text()
+        })
+}
+
+fn windows(turns: &[Turn], file: &str) -> Result<Vec<Vec<usize>>> {
+    let mut result = Vec::new();
+    let mut offset = None;
+    for source in 0..2 {
+        let mut batch = Vec::new();
+        let mut start = 0;
+        let mut last = 0;
+        for (i, t) in turns
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.file == file && t.source == source)
+        {
+            // Ambiguous or overlapping index entries cannot safely define
+            // exclusions for a muted or private interval.
+            if offset.replace(t.offset).is_some_and(|old| old != t.offset)
+                || t.start < last
+                || t.end < t.start
+                || t.start < t.offset
+                || t.end - t.start > WINDOW
+            {
+                return Err(invalid());
+            }
+            last = t.end;
+            if !eligible(t) {
+                continue;
+            }
+            if !batch.is_empty() && (t.end - start > WINDOW || batch.len() == MAX_TURNS) {
+                result.push(std::mem::take(&mut batch));
+            }
+            if batch.is_empty() {
+                start = t.start;
+            }
+            batch.push(i);
+        }
+        if !batch.is_empty() {
+            result.push(batch);
+        }
+    }
+    Ok(result)
+}
+
+// Build the window from approved ranges only. The opposite channel, excluded
+// turns and gaps between ranges are never mixed into the request.
+fn encode(dir: &Path, turns: &[Turn], batch: &[usize]) -> Result<(Vec<u8>, Vec<[u64; 3]>)> {
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 24000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut wav, spec).map_err(|e| e.to_string())?;
+    let origin = turns[batch[0]].start;
+    let mut intervals = Vec::new();
+    let mut cursor = origin;
+    for (n, &i) in batch.iter().enumerate() {
+        let t = &turns[i];
+        for _ in 0..(t.start - cursor) * 24 {
+            writer.write_sample(0i16).map_err(|e| e.to_string())?;
+        }
+        intervals.push([(n + 1) as u64, t.start - origin, t.end - origin]);
+        let mut range = t.clone();
+        while range.start < t.end {
+            range.end = t.end.min(range.start.saturating_add(30_000));
+            let pcm = range.read_clip(dir, true)?.pcm;
+            if pcm.is_empty()
+                || (pcm.len() != (range.end - range.start) as usize * 24
+                    && range.end < turns[*batch.last().unwrap()].end)
+            {
+                return Err(invalid());
+            }
+            for sample in pcm {
+                writer.write_sample(sample).map_err(|e| e.to_string())?;
+            }
+            range.start = range.end;
+        }
+        cursor = t.end;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    Ok((wav.into_inner(), intervals))
+}
+
+fn decode(text: &str, intervals: &[[u64; 3]]) -> Result<Vec<Reading>> {
+    let mut data: Transcript = serde_json::from_str(text).map_err(|_| invalid())?;
+    if data.turns.len() != intervals.len() {
+        return Err(invalid());
+    }
+    for (reading, &[id, start, end]) in data.turns.iter_mut().zip(intervals) {
+        if reading.id as u64 != id {
+            return Err(invalid());
+        }
+        let mut last = 0;
+        for part in &mut reading.parts {
+            if part.offset_ms < last || part.offset_ms >= end - start {
+                return Err(invalid());
+            }
+            last = part.offset_ms;
+            part.text = clean(&part.text)?;
+        }
+    }
+    Ok(data.turns)
+}
+
+// Speaker IDs belong to one response. Reuse an existing automatic number
+// only when it is supported by a clear majority of this voice's speech.
+fn labels(
+    turns: &[Turn],
+    batch: &[usize],
+    readings: &[Reading],
+    next: &mut u64,
+) -> BTreeMap<u32, String> {
+    let mut weights = BTreeMap::<u32, (u64, BTreeMap<u64, u64>)>::new();
+    for (&i, row) in batch.iter().zip(readings) {
+        let t = &turns[i];
+        if t.source != 1 || t.manual || t.remote.is_some() {
+            continue;
+        }
+        for (j, p) in row.parts.iter().enumerate().filter(|(_, p)| p.speaker != 0) {
+            let duration = row
+                .parts
+                .get(j + 1)
+                .map_or(t.end - t.start, |n| n.offset_ms)
+                - p.offset_ms;
+            let (total, by_voice) = weights.entry(p.speaker).or_default();
+            *total += duration;
+            if let Some(id) = crate::speakers::number(t.speaker()) {
+                *by_voice.entry(id).or_default() += duration;
+            }
+        }
+    }
+    let mut winners = BTreeMap::new();
+    for (&voice, (total, scores)) in &weights {
+        for (&id, &score) in scores {
+            if score >= 550 && score * 10 >= total * 7 {
+                let entry = winners.entry(id).or_insert((0, 0));
+                if score > entry.0 {
+                    *entry = (score, voice);
+                }
+            }
+        }
+    }
+    let reused: BTreeMap<_, _> = winners
+        .into_iter()
+        .map(|(id, (_, voice))| (voice, id))
+        .collect();
+    weights
+        .keys()
+        .map(|&voice| {
+            let number = reused.get(&voice).copied().unwrap_or_else(|| {
+                *next += 1;
+                *next
+            });
+            (voice, format!("{} {number} (?)", tr("Speaker", "Mówca")))
+        })
+        .collect()
+}
+
+fn apply(t: &mut Turn, reading: Reading, names: &BTreeMap<u32, String>, next_id: &mut u64) {
+    if reading.parts.is_empty() {
+        return;
+    }
+    let fixed = t.source == 0
+        || t.manual
+        || t.remote.is_some()
+        || !crate::speakers::automatic_label(t.speaker());
+    let mut parts: Vec<SpeakerPart> = Vec::new();
+    for p in reading.parts {
+        let name = if fixed {
+            t.speaker().to_owned()
+        } else {
+            names
+                .get(&p.speaker)
+                .cloned()
+                .unwrap_or_else(|| "Rozmówcy".into())
+        };
+        if let Some(last) = parts.last_mut() {
+            last.text.push(' ');
+            if last.speaker == name {
+                last.text.push_str(&p.text);
+                continue;
+            }
+        }
+        parts.push(SpeakerPart {
+            start: t.start + p.offset_ms,
+            speaker: name,
+            text: p.text,
+        });
+    }
+    let text = parts.iter().map(|p| p.text.as_str()).collect::<String>();
+    let speaker = if parts.len() == 1 {
+        parts.pop().unwrap().speaker
+    } else {
+        "Rozmówcy".into()
+    };
+    if t.layer.is_none() {
+        *next_id += 1;
+        let mut row = store::TranscriptTurn::new(*next_id, &text);
+        if !t.estimated {
+            row.span = Some(store::TurnSpan {
+                start: t.start,
+                end: t.end,
+                source: t.source,
+            });
+        }
+        t.layer = Some(row);
+        t.repaired = true;
+    } else if t.text() != text {
+        t.apply_repair(text.clone());
+        if let Some(edit) = t.layer.as_mut().and_then(|r| r.correction.as_mut()) {
+            edit.reason = "astra".into();
+        }
+    }
+    t.line = t.format_line(&speaker, &text);
+    if let Some(r) = &mut t.layer {
+        r.dialogue = parts;
+    }
+}
+
+impl Archive {
+    pub async fn transcribe_astra(
+        &mut self,
+        dir: &Path,
+        account: &str,
+        mut progress: impl FnMut(usize, usize),
+        mut bill: impl FnMut(crate::pricing::Charge) -> Result<()>,
+    ) -> Result<()> {
+        let batches = windows(&self.sheet.turns, &self.latest)?;
+        if batches.is_empty() {
+            return Err(tr(
+                "No recorded speech available for Astra.",
+                "Brak nagranej mowy do transkrypcji przez Astrę.",
+            )
+            .into());
+        }
+        let api = astra_api::Api::new(account)?;
+        let mut next = crate::voices::Timeline::resume(&self.sheet.render())
+            .last_number()
+            .max(
+                self.voice_tracks
+                    .values()
+                    .map(|t| t.last_number())
+                    .max()
+                    .unwrap_or_default(),
+            );
+        let mut sheet = self.sheet.clone();
+        let mut next_id = sheet
+            .turns
+            .iter()
+            .filter_map(|t| t.layer.as_ref().map(|r| r.turn_id))
+            .max()
+            .unwrap_or_default();
+        let mut heard = false;
+        for (n, batch) in batches.iter().enumerate() {
+            progress(n, batches.len());
+            let (wav, intervals) = encode(dir, &sheet.turns, batch)?;
+            let response = api
+                .transcribe(wav, &intervals, &self.languages, &mut bill)
+                .await?;
+            let readings = decode(&response, &intervals)?;
+            let names = labels(&sheet.turns, batch, &readings, &mut next);
+            for (&i, row) in batch.iter().zip(readings) {
+                heard |= !row.parts.is_empty();
+                apply(&mut sheet.turns[i], row, &names, &mut next_id);
+            }
+        }
+        if !heard {
+            return Err(invalid());
+        }
+        self.sheet = sheet;
+        progress(batches.len(), batches.len());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{App, ReplyStream, costs, quality_check};
+    use std::{path::PathBuf, time::Instant};
+
+    fn turn(start: u64, words: &str) -> Turn {
+        let mut t = Turn {
+            start,
+            end: start + 1000,
+            source: 1,
+            file: "audio.flac".into(),
+            layer: Some(store::TranscriptTurn::new(1 + start / 1000, words)),
+            ..Default::default()
+        };
+        t.line = t.format_line("Speaker 1 (?)", words);
+        t
+    }
+
+    #[test]
+    fn astra_windows_exclude_protected_intervals_and_split_long_recordings() {
+        let mut rows: Vec<_> = (0..8).map(|i| turn(i * 1000, "text")).collect();
+        rows[0].file = "audio-1.flac".into();
+        rows[1].line = rows[1].format_line(live::MUTED, "text");
+        rows[2].line = rows[2].format_line(live::COMMAND, "text");
+        rows[3].layer.as_mut().unwrap().manual_edit = Some("text".into());
+        rows[4].filtered = Some("text".into());
+        rows[5].source = 0;
+        rows.push(turn(WINDOW + 6000, "later"));
+        assert_eq!(
+            windows(&rows, "audio.flac").unwrap(),
+            [vec![5], vec![6, 7], vec![8]]
+        );
+        rows[7].start -= 1;
+        assert!(windows(&rows, "audio.flac").is_err());
+    }
+
+    #[test]
+    fn astra_wav_contains_only_the_selected_channel_with_private_spans_silenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
+        for i in 0..72000 {
+            writer.write_sample(1500i16).unwrap();
+            writer
+                .write_sample(if (24000..48000).contains(&i) {
+                    2300i16
+                } else {
+                    800i16
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut rows: Vec<_> = (0..3).map(|i| turn(i * 1000, "text")).collect();
+        for t in &mut rows {
+            t.file = "audio.wav".into();
+        }
+        rows[1].line = rows[1].format_line(live::MUTED, "text");
+        let batches = windows(&rows, "audio.wav").unwrap();
+        let (bytes, intervals) = encode(dir.path(), &rows, &batches[0]).unwrap();
+        assert_eq!(intervals, [[1, 0, 1000], [2, 2000, 3000]]);
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.duration(), 72000);
+        for (i, s) in reader.samples::<i16>().enumerate() {
+            assert_eq!(
+                s.unwrap(),
+                if (24000..48000).contains(&i) { 0 } else { 800 }
+            );
+        }
+    }
+
+    #[test]
+    fn astra_keeps_turn_identity_and_splits_replies_within_it() {
+        let mut t = turn(3000, "raw");
+        let json = r#"{"turns":[{"id":1,"parts":[{"speaker":1,"offset_ms":0,"text":"First."},{"speaker":2,"offset_ms":660,"text":"Second."}]}]}"#;
+        let intervals = [[1, 0, 1000]];
+        for bad in [
+            json.replace("660", "1000"),
+            json.replace("\"id\":1", "\"id\":2"),
+            json.replace("First.", " "),
+        ] {
+            assert!(decode(&bad, &intervals).is_err());
+        }
+        let mut rows = decode(json, &intervals).unwrap();
+        let names = labels(std::slice::from_ref(&t), &[0], &rows, &mut 1);
+        apply(&mut t, rows.pop().unwrap(), &names, &mut 4);
+        let row = t.layer.as_ref().unwrap();
+        assert_eq!(row.turn_id, 4);
+        assert_eq!(row.raw_text, "raw");
+        assert_eq!(row.visible(), "First. Second.");
+        assert_eq!(row.parts(&t.line)[1].start, 3660);
+        assert_ne!(row.dialogue[0].speaker, row.dialogue[1].speaker);
+        t.line = t.format_line("Ada", t.text());
+        t.layer.as_mut().unwrap().dialogue.clear();
+        apply(
+            &mut t,
+            decode(json, &intervals).unwrap().pop().unwrap(),
+            &names,
+            &mut 4,
+        );
+        assert_eq!(t.speaker(), "Ada");
+        assert!(t.layer.unwrap().dialogue.is_empty());
+        let mut gap = Turn {
+            start: 5000,
+            end: 6000,
+            source: 1,
+            ..Default::default()
+        };
+        apply(
+            &mut gap,
+            decode(json, &intervals).unwrap().pop().unwrap(),
+            &names,
+            &mut 4,
+        );
+        let recovered = gap.layer.as_ref().unwrap();
+        assert_eq!(recovered.turn_id, 5);
+        assert_eq!(recovered.parts(&gap.line)[1].start, 5660);
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses a paid OpenAI file upload and Responses call on a disposable copy"]
+    async fn astra_stop_replay() {
+        let source = PathBuf::from(std::env::var_os("MINUTA_COMMENTARY").unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let meeting = store::read(&source).unwrap();
+        let dir = store::folder(root.path(), &meeting.id).unwrap();
+        fs::create_dir(&dir).unwrap();
+        store::save(&dir, &meeting).unwrap();
+        fs::copy(source.join("audio.flac"), dir.join("audio.flac")).unwrap();
+        let mut archive = Archive::replay_before_repairs(&source);
+        // Simulate Stop before any saved audio retry or later user edits.
+        for t in &mut archive.sheet.turns {
+            if let Some(r) = &t.layer {
+                let mut raw = store::TranscriptTurn::new(r.turn_id, &r.raw_text);
+                raw.span = r.span;
+                t.line = t.format_line(t.speaker(), raw.visible());
+                t.layer = Some(raw);
+                t.repaired = false;
+            }
+        }
+        let (original, rows) = archive.replay_document();
+        archive.save(&dir).unwrap();
+        store::replace(&dir.join("transcript.txt"), &original).unwrap();
+        store::save_turns(&dir, &rows).unwrap();
+        let mut report = costs::Report::new(&archive.model);
+        report.audio([0, meeting.duration]);
+        report.save(&dir).unwrap();
+        store::export(&dir).unwrap();
+        let app = App {
+            root: root.path().into(),
+            launched: Instant::now(),
+            echo: crate::audio::echo_control(true),
+            preload: Default::default(),
+            probe: Default::default(),
+            recording: Default::default(),
+            processing: Default::default(),
+            billing: Default::default(),
+            question: Default::default(),
+        };
+        let settings:Settings=serde_json::from_value(serde_json::json!({"model":archive.model,"account":"personal","languages":["pl","en"],"delay":"low","keywords":[],"context":""})).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let action = Action::Astra {
+            settings,
+            checks: Default::default(),
+            fallback_repair: false,
+        };
+        let result = quality_check(
+            &app,
+            meeting.id.clone(),
+            original.clone(),
+            action,
+            None,
+            true,
+            ReplyStream::new(tx),
+        )
+        .await
+        .unwrap();
+        let doc = store::document(&dir).unwrap();
+        let bill = serde_json::to_value(doc.costs.unwrap()).unwrap();
+        println!(
+            "Astra usage {} progress {:?}",
+            bill["astra"],
+            rx.try_iter().collect::<Vec<_>>()
+        );
+        assert!(result["warning"].is_null(), "{}", result["warning"]);
+        assert!(bill["astra"]["usd"].as_f64().unwrap() > 0.);
+        assert_eq!(bill["llm_usd"], 0.);
+        assert!(doc.transcript != original);
+        assert!(rows.iter().all(|r| {
+            doc.turns
+                .iter()
+                .any(|t| t.turn_id == r.turn_id && t.raw_text == r.raw_text)
+        }));
+        let dialogue = store::dialogue(&doc.transcript, &doc.turns);
+        println!("{dialogue}");
+        let md = fs::read_to_string(dir.join("Minuta.md")).unwrap();
+        assert!(md.contains("Astra"));
+        if let Some(out) = std::env::var_os("MINUTA_ASTRA_RESULT") {
+            use std::io::Write;
+            fs::File::create_new(out)
+                .unwrap()
+                .write_all(md.as_bytes())
+                .unwrap();
+        }
+        quality_check(
+            &app,
+            meeting.id,
+            doc.transcript,
+            Action::Undo,
+            None,
+            false,
+            ReplyStream::new(std::sync::mpsc::channel().0),
+        )
+        .await
+        .unwrap();
+        let restored = store::document(&dir).unwrap();
+        assert_eq!(restored.transcript, original);
+        assert_eq!(restored.turns, rows);
+    }
+}
