@@ -267,6 +267,16 @@ struct Phrase {
     voiced: usize,
 }
 const SECOND: usize = 24_000;
+// Dictation has its own lifecycle. Keep a muted command (including a
+// transition into mute) on the original recognition window.
+fn can_carry(feed: &Feed, source: usize, start: u64, end: u64) -> bool {
+    if source == 1 {
+        return true;
+    }
+    let c = feed.lock().unwrap();
+    !c.private && c.mute.state != Some(true) && c.mute.exclusions(start, end).is_empty()
+}
+
 impl Phrase {
     fn push(&mut self, p: &Packet, speech: bool, adaptive: bool) -> bool {
         if self.start.is_none() {
@@ -339,9 +349,9 @@ impl Phrase {
         };
         mark_recovered(feed);
         if finish {
-            if source == 1
-                && self.pcm.len() == 8 * SECOND
+            if self.pcm.len() == 8 * SECOND
                 && self.quiet < 12
+                && can_carry(feed, source, start, end)
                 && let Some((at, samples)) = reading.sentence_cut()
             {
                 let edge = start + samples as u64 / 24;
@@ -482,6 +492,20 @@ mod tests {
         assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
         r.words[2].1 = 3260;
         assert!(r.sentence_cut().is_none());
+    }
+
+    #[test]
+    fn microphone_carry_respects_mute_and_dictation() {
+        let feed = Feed::default();
+        assert!(can_carry(&feed, 0, 500, 8500));
+        feed.lock().unwrap().mute.state = Some(true);
+        assert!(!can_carry(&feed, 0, 500, 8500));
+        assert!(can_carry(&feed, 1, 500, 8500));
+        let mut c = feed.lock().unwrap();
+        c.mute.state = Some(false);
+        c.private = true;
+        drop(c);
+        assert!(!can_carry(&feed, 0, 500, 8500));
     }
 
     #[test]
