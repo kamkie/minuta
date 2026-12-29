@@ -301,7 +301,7 @@ fn request_body(
     }
     let mut image = None;
     let task = match mode {
-        "proofread" if prompt=="selected" => {
+        "proofread" if prompt == "selected" => {
             input = json!({"turns":extra.turns,"context":extra.meeting_context});
             r#"Review one selected transcription for a user preview. The text is a fresh audio reading, raw is the original recognition, and before and after provide surrounding speech. Read the sentence through the following turns, including across pauses. Use grammar, language switches and phonetic similarity to resolve misheard sounds, including a single spoken word recognized as several words. Return edits for this turn as minimal local replacements in the spoken language. For each edit give turn_id, heard (the unique exact substring from text), likely (its replacement), check=text and confidence from 0 to 1. Return an empty edits array for a good reading."#.to_owned()
         }
@@ -311,21 +311,40 @@ fn request_body(
 Return a JSON object with edits, an array of minimal local recognition corrections. Each has turn_id, heard (unique exact span copied from text), likely (replacement), check and confidence (0 to 1). Focus on recognition errors affecting meaning, sentence structure and grammatical agreement. Preserve spoken style including ordinary capitalization, pauses and commas.
 Use check=audio for suspect insertions and omissions. Check whether a first-person opinion interrupting a factual description was really spoken, and whether a participle following a cut lost its auxiliary verb. Supply the alternative wording with two anchor words for comparison against the real audio, even when uncertain. Use check=boundary for stranded syllables or broken words, including a one-letter word before a break that starts the following word. Give the corrected ending of the first turn, preserving the next turn's words on their own turn. Use check=text for high-confidence spelling, agreement, inflection and consistent naming, including case endings damaged by a numeric correction. Replace a false question mark in a continuing statement with a period. Use short non-overlapping spans. Return an empty edits array for clean speech."#.to_owned()
         }
-        "voice" if prompt=="explicit" => "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. Use ask for questions about how an operation works and for clarification when targets are ambiguous. For other actions return an empty topic_ids list. Use empty text for topic operations except when the user gives a NEW title for the merged topic. In that case put the exact new title in text and use the first named existing topic as destination followed by the other IDs. Preserve the task, timing and important details in text.".to_owned(),
-        "voice" => "Classify this one muted microphone turn in any language. Return only JSON with exactly action (ask, hint, note, add_topic, add_action or ignore) and text (string). Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty.".to_owned(),
+        "voice" => {
+            let input_kind = if prompt == "explicit" {
+                "Interpret the selected utterance or push-to-talk input addressed to Minuta. Return action and text in the original language. Use ask for a question, note for dictation, add_topic for a subject, add_action for a task or reminder, hint for a cue request (put the requested subject in text), dismiss_hints for an explicit request to clear current hints, and ignore for ambiguous input. Use ask for questions about how an operation works and for clarification when targets are ambiguous. Preserve the task, timing and important details in text."
+            } else {
+                "Classify this one muted microphone turn in any language. Use topic operations for clear commands to Minuta. Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty."
+            };
+            format!(
+                "{input_kind} Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. For other actions return an empty topic_ids list. Use empty text for topic operations except when the user gives a NEW title for the merged topic. In that case put the exact new title in text and use the first named existing topic as destination followed by the other IDs."
+            )
+        }
         "memory" => {
             // Numbered, complete turns from the same snapshot used to validate quotes.
             input["transcript"] = json!(extra.turns);
             input["first_new"] = json!(extra.first_new);
             let first = correction_start(extra.first_new) as u64;
-            let review = extra.turns.iter().filter(|turn| {
-                turn["index"].as_u64().is_some_and(|i| i >= first)
-                    && turn["muted"] != true && turn["display_text"].is_null()
-            }).filter_map(|turn| turn["turn_id"].as_u64()).collect::<Vec<_>>();
+            let review = extra
+                .turns
+                .iter()
+                .filter(|turn| {
+                    turn["index"].as_u64().is_some_and(|i| i >= first)
+                        && turn["muted"] != true
+                        && turn["display_text"].is_null()
+                })
+                .filter_map(|turn| turn["turn_id"].as_u64())
+                .collect::<Vec<_>>();
             if let Some(repairs) = extra.guidance["repairs"].as_array() {
-                input["proofread"] = json!(repairs.iter().filter_map(|r|r["spelling_review"].as_str().map(|task|json!({
-                    "turn_ids":[r["corrected_turn"]],"task":task,"text":r["corrected_text"]
-                }))).collect::<Vec<_>>());
+                input["proofread"] = json!(
+                    repairs
+                        .iter()
+                        .filter_map(|r| r["spelling_review"].as_str().map(|task| json!({
+                            "turn_ids":[r["corrected_turn"]],"task":task,"text":r["corrected_text"]
+                        })))
+                        .collect::<Vec<_>>()
+                );
             } else if let Some(task) = extra.guidance["spelling_review"].as_str() {
                 input["proofread"] = json!([{"turn_ids":[extra.guidance["corrected_turn"]],
                     "task":task,"text":extra.guidance["corrected_text"]}]);
@@ -340,9 +359,14 @@ Use check=audio for suspect insertions and omissions. Check whether a first-pers
             }
             input["active_hints"] = json!(extra.active_hints);
             input["guidance"] = json!(extra.guidance);
-            if extra.guidance["live_hints"]==true {
-                input["recent_hints"]=json!(extra.recent_hints);
-                input["last_qa"]=json!(extra.last_qa.as_deref().map(|qa|qa.chars().take(MAX_QA_CHARS).collect::<String>()));
+            if extra.guidance["live_hints"] == true {
+                input["recent_hints"] = json!(extra.recent_hints);
+                input["last_qa"] = json!(
+                    extra
+                        .last_qa
+                        .as_deref()
+                        .map(|qa| qa.chars().take(MAX_QA_CHARS).collect::<String>())
+                );
             }
             r#"Maintain one meeting board for the local participant. The microphone speaker token "Ja" means self. Use context.self_name for the participant's verified name when available, otherwise use first-person or neutral wording. For example, "Filters survive reload" and "Check the speaker mapping". Use self for a local task owner. Topics show the current understanding and open items. Hints show which of those items would help the local participant right now. Evaluate both on every update.
 Return a sparse JSON object with just this batch's changes. {} acknowledges a batch with no change. Put hints FIRST when offering new or revised cues so they can be shown immediately. Emit each list only when it has new entries. Each changes entry describes one changed item with its current evidence and resulting state. Include phase (initially discussion) and focus only when they change. Omitted fields retain their local values. Use listening for a presentation. Write topic content in the conversation language unless preferences specify otherwise.
@@ -678,20 +702,18 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
     } else if mode == "voice" {
         let mut actions = vec!["ask", "hint", "note", "add_topic", "add_action", "ignore"];
         if prompt == "explicit" {
-            actions.extend([
-                "dismiss_hints",
-                "merge_topics",
-                "undo_merge",
-                "cover_topic",
-                "defer_topic",
-                "reopen_topic",
-            ]);
+            actions.push("dismiss_hints");
         }
+        actions.extend([
+            "merge_topics",
+            "undo_merge",
+            "cover_topic",
+            "defer_topic",
+            "reopen_topic",
+        ]);
         let mut schema = json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false});
-        if prompt == "explicit" {
-            schema["properties"]["topic_ids"] = json!({"type":"array","items":{"type":"string"}});
-            schema["required"] = json!(["action", "text", "topic_ids"]);
-        }
+        schema["properties"]["topic_ids"] = json!({"type":"array","items":{"type":"string"}});
+        schema["required"] = json!(["action", "text", "topic_ids"]);
         match provider(model) {
             "gemini" => {
                 body["generationConfig"] =
@@ -1712,7 +1734,19 @@ mod tests {
             };
             assert_eq!(
                 schema["properties"]["action"]["enum"],
-                json!(["ask", "hint", "note", "add_topic", "add_action", "ignore"])
+                json!([
+                    "ask",
+                    "hint",
+                    "note",
+                    "add_topic",
+                    "add_action",
+                    "ignore",
+                    "merge_topics",
+                    "undo_merge",
+                    "cover_topic",
+                    "defer_topic",
+                    "reopen_topic"
+                ])
             );
         }
     }

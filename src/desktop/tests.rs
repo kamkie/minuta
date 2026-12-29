@@ -4126,27 +4126,41 @@ async fn explicit_topic_route_replay() {
         context: serde_json::json!({"topics":[{"id":"a","title":"Audio cost","status":"open"},{"id":"b","title":"Thinking cost","status":"open"},{"id":"c","title":"Koszt","status":"open"}]}),
         ..Default::default()
     };
-    let result = crate::notes::ask(
-        &account,
-        "gpt-6.1-terra",
-        "voice",
-        "explicit",
-        "",
-        "Połącz tematy audio cost i thinking cost w jeden temat Koszt.",
-        "",
-        &extra,
-        |_| {},
-    )
-    .await
-    .map_err(crate::notes::Failure::message)
-    .unwrap();
-    assert!(result.plan);
-    let reply = result.text.unwrap();
-    println!("Routed synthetic merge: {reply}");
-    let intent = Intent::parse(&reply).unwrap();
-    assert_eq!(intent.action, VoiceAction::MergeTopics);
-    assert_eq!(intent.topic_ids[0], "c");
-    assert_eq!(intent.topic_ids.len(), 3);
+    for (route, existing) in [("explicit", true), ("explicit", false), ("", false)] {
+        let mut extra = crate::notes::Extra {
+            context: extra.context.clone(),
+            ..Default::default()
+        };
+        if !existing {
+            extra.context["topics"].as_array_mut().unwrap().pop();
+        }
+        let result = crate::notes::ask(
+            &account,
+            "gpt-6.1-terra",
+            "voice",
+            route,
+            "",
+            "Minuta, połącz tematy audio cost i thinking cost w jeden temat Koszt.",
+            "",
+            &extra,
+            |_| {},
+        )
+        .await
+        .map_err(crate::notes::Failure::message)
+        .unwrap();
+        assert!(result.plan);
+        let reply = result.text.unwrap();
+        println!("Routed synthetic merge: {reply}");
+        let intent = Intent::parse(&reply).unwrap();
+        assert_eq!(intent.action, VoiceAction::MergeTopics);
+        if existing {
+            assert_eq!(intent.topic_ids[0], "c");
+            assert_eq!(intent.topic_ids.len(), 3);
+        } else {
+            assert_eq!(intent.topic_ids.len(), 2);
+            assert_eq!(intent.text, "Koszt");
+        }
+    }
 }
 
 #[gpui_kit::test]

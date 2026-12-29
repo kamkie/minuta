@@ -179,7 +179,7 @@ A command Minuta cannot recognize appears in Questions when open. Otherwise it a
 
 Before recording, switch on **Voice commands when muted in Teams** in **Models and account**. Use **Test Teams** to check the microphone indicator. Keep one desktop call visible, mute in Teams and wait for **Teams muted** before speaking. Hardware mute can cut off Minuta's microphone too. Teams speaker names and the transcript pane are optional.
 
-Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The live analysis model classifies muted speech when analysis is enabled, which may incur API charges.
+Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. You can also address Minuta directly to merge, cover, defer or reopen topics, or undo a merge. The model receives the current topic IDs, titles and status. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The live analysis model classifies muted speech when analysis is enabled, which may incur API charges.
 
 **Me** is ordinary microphone speech. **Me (muted)** marks speech captured entirely during confirmed mute. **Me → Minuta** marks a recognized command. Both remain in the recording, transcript and Markdown export. Other participants did not hear them. Click a microphone label to correct it without running a command.
 

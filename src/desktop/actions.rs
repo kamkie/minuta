@@ -332,6 +332,11 @@ impl Desktop {
         let account = profile.clone();
         let dir = self.backend.root.join(&id);
         let path = dir.clone();
+        let topics = self.command_topics();
+        let extra = crate::notes::Extra {
+            context: json!({"topics":topics}),
+            ..Default::default()
+        };
         self.task(
             w,
             cx,
@@ -348,7 +353,7 @@ impl Desktop {
                     "",
                     &text,
                     "",
-                    &Default::default(),
+                    &extra,
                     |_| {},
                 )
                 .await
@@ -365,7 +370,11 @@ impl Desktop {
                 }
                 v.session.voice_pending = false;
                 let Ok(intent) = result else { return };
-                if !matches!(intent.action,VoiceAction::Ask|VoiceAction::Hint|VoiceAction::Note|VoiceAction::AddTopic|VoiceAction::AddAction){return;}
+                if matches!(intent.action,VoiceAction::Ignore|VoiceAction::DismissHints){return;}
+                if !v.targets_current(&intent,&topics){
+                    v.message=tr("The topics have changed. Repeat the command.","Tematy się zmieniły. Powtórz polecenie.").into();
+                    return;
+                }
                 if !v.recording
                     || v.paused
                     || !v.can_ask()
