@@ -4,6 +4,9 @@ use super::*;
 use crate::{i18n::tr, store::SpeakerPart};
 use std::collections::BTreeMap;
 
+#[path = "rolling.rs"]
+pub(super) mod rolling;
+
 // 24 kHz mono i16, at most 28.8 MB per request, below both audio limits.
 const WINDOW: u64 = 600_000;
 const MAX_TURNS: usize = 128;
@@ -434,9 +437,18 @@ impl Archive {
         cleanup_warning: &mut bool,
     ) -> Result<()> {
         let mut audio = self.sheet.turns.clone();
+        let rolling = backend == AstraBackend::Rolling;
+        if rolling {
+            for t in &mut audio {
+                t.private_audio |= t.live_checked || t.masked_speech();
+            }
+        }
         align_estimates(&mut audio, &self.latest)?;
         let batches = windows(&audio, &self.latest)?;
         if batches.is_empty() {
+            if rolling {
+                return Ok(());
+            }
             return Err(tr(
                 "No recorded speech available for Astra.",
                 "Brak nagranej mowy do transkrypcji przez Astrę.",
@@ -449,7 +461,9 @@ impl Archive {
         }
         let mut client = match backend {
             AstraBackend::Api => Client::Api(astra_api::Api::new(account)?),
-            AstraBackend::Codex => Client::Codex(Box::new(astra_codex::Server::start().await?)),
+            AstraBackend::Codex | AstraBackend::Rolling => {
+                Client::Codex(Box::new(astra_codex::Server::start().await?))
+            }
         };
         let mut next = crate::voices::Timeline::resume(&self.sheet.render())
             .last_number()
@@ -499,6 +513,19 @@ impl Archive {
             let mut readings = decode(&response, &intervals)?;
             for (&i, row) in batch.iter().zip(&mut readings) {
                 restore_offsets(&sheet.turns[i], &audio[i], row);
+            }
+            if rolling {
+                for (&i, reading) in batch.iter().zip(readings) {
+                    heard |= !reading.parts.is_empty();
+                    let t = &mut sheet.turns[i];
+                    if t.layer.is_some() {
+                        rolling::revise(t, reading);
+                    } else {
+                        apply(t, reading, &BTreeMap::new(), &mut next_id);
+                        t.astra_done = false;
+                    }
+                }
+                continue;
             }
             let names = labels(&sheet.turns, batch, &readings, &mut next, &voices);
             for (&i, row) in batch.iter().zip(readings) {

@@ -355,7 +355,11 @@ impl Desktop {
                 d = d
                     .child(self.small(format!(
                         "{} × {} · {}",
-                        tr("Includes Astra after Stop", "W tym Astra po zatrzymaniu"),
+                        if astra["mode"] == "rolling" {
+                            tr("Includes Astra", "W tym Astra")
+                        } else {
+                            tr("Includes Astra after Stop", "W tym Astra po zatrzymaniu")
+                        },
                         count(&astra["calls"]),
                         task_price(astra)
                     )))

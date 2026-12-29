@@ -981,7 +981,7 @@ impl Desktop {
             }
         } else if self.recording && !self.paused && self.prefs.analysis {
             let ms = self.ms();
-            if self.prefs.auto_repair
+            if self.auto_audio_repair()
                 && !self.session.stopping
                 && !self.session.audio_checks.is_empty()
                 && ms >= self.session.verification_due
@@ -1038,6 +1038,14 @@ impl Desktop {
             let analyze = self.session.retry_analysis_at.is_some()
                 || (self.prefs.auto_notes || automatic) && (changed && !settling || note_due);
             if suggest || analyze {
+                mode = Some("memory");
+            } else if !settling
+                && !self.session.stopping
+                && self.session.recheck.is_none()
+                && !self.session.repair_rechecks.is_empty()
+                && let Some(id) = self.next_repaired_turn()
+            {
+                self.session.recheck = Some(id);
                 mode = Some("memory");
             }
         }
@@ -2562,7 +2570,7 @@ impl Desktop {
             self.message = e;
             return;
         }
-        if self.prefs.auto_repair && (self.recording || self.session.pending_repair) {
+        if self.auto_audio_repair() && (self.recording || self.session.pending_repair) {
             crate::quality::merge_audio_checks(&mut self.session.audio_checks, audio_checks);
         }
         if reviewed || !changed_drafts.is_empty() || self.session.review_follow_ups != queued {
@@ -2615,6 +2623,10 @@ impl Desktop {
         }
         if rechecking {
             self.finish_recheck(&sent, false);
+        } else if self.transcript != sent.snapshot {
+            // A live correction can land while a request is still producing
+            // the first citation of that turn.
+            self.queue_live_repairs(&sent.rows, &self.turns.clone());
         }
         self.session.addressed.extend(addressed);
         self.retire_addressed();

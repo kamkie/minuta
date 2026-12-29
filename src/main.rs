@@ -276,6 +276,7 @@ fn show_files(app: &App, id: Option<String>) -> Result<()> {
 }
 
 struct Session {
+    rolling: Option<quality::Rolling>,
     audio_file: String,
     settings: tokio::sync::watch::Sender<live::Settings>,
     additions: tokio::sync::mpsc::UnboundedSender<live::Lanes>,
@@ -643,6 +644,7 @@ async fn start(
             .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
         let worker = tokio::spawn(live::run(receiver, rx, feed.clone(), dir, updates, teams));
         *app.recording.lock().unwrap() = Some(Session {
+            rolling: None,
             audio_file,
             settings,
             additions,
@@ -658,6 +660,31 @@ async fn start(
     result
 }
 
+fn start_rolling(app: &std::sync::Arc<App>, id: &str) {
+    let mut slot = app.recording.lock().unwrap();
+    let Some(s) = slot.as_mut().filter(|s| s.meeting.id == id) else {
+        return;
+    };
+    let id = id.to_owned();
+    let dir = app.root.join(&id);
+    let weak = std::sync::Arc::downgrade(app);
+    s.rolling = Some(quality::Rolling::start(
+        s.feed.clone(),
+        dir.clone(),
+        s.audio_file.clone(),
+        s.settings.borrow().languages.clone(),
+        move |charge| {
+            let Some(app) = weak.upgrade() else {
+                return Ok(());
+            };
+            update_bill(&app, &dir, &id, |report| {
+                report.rolling_astra(charge);
+                Ok(())
+            })
+        },
+    ));
+}
+
 fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
@@ -669,6 +696,9 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         report.recognition = Some(c.recognition.clone());
     }
     let elapsed = s.recorder.elapsed_ms();
+    if let Some(rolling) = &s.rolling {
+        rolling.tick(elapsed);
+    }
     let changed = revision != c.revision || voice_revision != c.voices.revision;
     Some(serde_json::json!({
         "costs":report, "muted":c.mute.state,
@@ -697,6 +727,7 @@ fn pause(app: &App, paused: bool) {
 
 async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let Session {
+        rolling,
         audio_file,
         recorder,
         mut meeting,
@@ -718,6 +749,11 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     meeting.duration = meeting.duration.saturating_add(recorder.elapsed_ms());
     meeting.manual = manual;
     let audio = recorder.stop();
+    let rolling_error = if let Some(worker) = rolling {
+        worker.finish().await.err()
+    } else {
+        None
+    };
     let result = async {
         let dir = store::folder(&app.root, &meeting.id)?;
         diagnostics::capture(&dir, capture_stats);
@@ -763,6 +799,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
                 .err()
                 .map(|_| crate::i18n::tr("Transcript save interrupted.", "Przerwano zapis transkrypcji.").to_string()),
             c.error.clone(),
+            rolling_error.clone(),
         ]
         .into_iter()
         .flatten()
@@ -780,7 +817,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         errors.extend(store::export(&dir).err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
         let speakers=ready && use_speakers && c.spans.keys().any(|&(_,src)|src==1);
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"ms":meeting.duration}))
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"ms":meeting.duration,"astra_failed":rolling_error.is_some()}))
     }
     .await;
     *app.processing.lock().unwrap() = false;
@@ -1130,7 +1167,7 @@ async fn quality_check(
                     },
                     |charge| {
                         update_bill(app, &dir, &id, |report| {
-                            report.astra(charge, backend == quality::AstraBackend::Codex);
+                            report.astra(charge, backend != quality::AstraBackend::Api);
                             Ok(())
                         })
                     },
@@ -1139,7 +1176,7 @@ async fn quality_check(
                 .await
             {
                 Ok(()) => {
-                    run_speakers = false;
+                    run_speakers &= backend == quality::AstraBackend::Rolling;
                     quality::Action::Inspect
                 }
                 Err(reason) => {
@@ -1153,7 +1190,7 @@ async fn quality_check(
                             "Transkrypcja Astry niedostępna. Użyto standardowego przetwarzania."
                         )}
                     ));
-                    if fallback_repair {
+                    if fallback_repair && backend != quality::AstraBackend::Rolling {
                         quality::Action::Repair {
                             settings,
                             latest: true,

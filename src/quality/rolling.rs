@@ -1,0 +1,538 @@
+//! Delayed wording corrections. Live recognition and speaker tracking keep
+//! publishing while one Codex worker reads settled audio from this segment.
+use super::*;
+use std::path::PathBuf;
+use tokio::{sync::watch, task::JoinHandle};
+
+const PERIOD: u64 = 20_000;
+// The recorder checkpoints the WAV header every five seconds. The extra
+// second also leaves room for mute observations and provisional labels.
+const SETTLE: u64 = 6_000;
+
+pub struct Rolling {
+    clock: watch::Sender<u64>,
+    worker: JoinHandle<Result<()>>,
+}
+
+impl Rolling {
+    pub fn start(
+        feed: live::Feed,
+        dir: PathBuf,
+        file: String,
+        languages: Vec<String>,
+        mut bill: impl FnMut(crate::pricing::Charge) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let (clock, mut rx) = watch::channel(0u64);
+        let worker = tokio::spawn(async move {
+            let mut server = None;
+            while rx.changed().await.is_ok() {
+                let through = (*rx.borrow_and_update()).saturating_sub(SETTLE);
+                let mut pass = Pass {
+                    feed: &feed,
+                    dir: &dir,
+                    file: &file,
+                    languages: &languages,
+                    server: &mut server,
+                };
+                if let Err(e) = pass.run(through, &rx, &mut bill).await {
+                    feed.lock().unwrap().astra_warning = Some(e.clone());
+                    return Err(e);
+                }
+            }
+            Ok(())
+        });
+        Self { clock, worker }
+    }
+
+    pub fn tick(&self, elapsed: u64) {
+        // A watch channel keeps only the newest boundary during a slow call.
+        self.clock.send_if_modified(|last| {
+            if elapsed.saturating_sub(*last) < PERIOD {
+                return false;
+            }
+            *last = elapsed;
+            true
+        });
+    }
+
+    pub async fn finish(self) -> Result<()> {
+        drop(self.clock);
+        self.worker.await.map_err(|_| invalid())?
+    }
+}
+
+struct Pass<'a> {
+    feed: &'a live::Feed,
+    dir: &'a Path,
+    file: &'a str,
+    languages: &'a [String],
+    server: &'a mut Option<astra_codex::Server>,
+}
+
+impl Pass<'_> {
+    async fn run(
+        &mut self,
+        through: u64,
+        clock: &watch::Receiver<u64>,
+        bill: &mut impl FnMut(crate::pricing::Charge) -> Result<()>,
+    ) -> Result<()> {
+        let path = self.dir.join(self.file);
+        let Ok(readable) = recording::duration_ms(&path) else {
+            return Ok(());
+        };
+        let turns = snapshot(&self.feed.lock().unwrap(), self.file, through.min(readable))?;
+        for batch in windows(&turns, self.file)? {
+            if clock.has_changed().is_err() {
+                break;
+            }
+            if self.server.is_none() {
+                *self.server = Some(astra_codex::Server::start().await?);
+            }
+            let server = self.server.as_mut().ok_or_else(invalid)?;
+            let chunk: Vec<_> = batch.iter().map(|&i| turns[i].clone()).collect();
+            let dir = self.dir.to_path_buf();
+            let (chunk, window) = tokio::task::spawn_blocking(move || {
+                let indices = (0..chunk.len()).collect::<Vec<_>>();
+                let window = encode(&dir, &chunk, &indices, &Voices::default())?;
+                Ok::<_, String>((chunk, window))
+            })
+            .await
+            .map_err(|_| invalid())??;
+            if clock.has_changed().is_err() {
+                break;
+            }
+            // Names, edits and mute labels can change while starting Codex.
+            let fresh = {
+                let c = self.feed.lock().unwrap();
+                chunk.iter().all(|t| current(&c, t))
+            };
+            if !fresh {
+                continue;
+            }
+            let (prompt, schema) = astra_api::instructions(&window.intervals, &[], self.languages);
+            let answer = server.transcribe(window.wav, prompt, schema, bill).await?;
+            let readings = decode(&answer, &window.intervals)?;
+            merge(&mut self.feed.lock().unwrap(), self.dir, chunk, readings);
+        }
+        Ok(())
+    }
+}
+
+fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
+    let mut turns = Vec::new();
+    let mut ends = [0; 2];
+    for (&(start, source), &(end, voiced)) in &c.spans {
+        if start >= through {
+            break;
+        }
+        if source > 1 || start < ends[source] || end < start {
+            return Err(invalid());
+        }
+        ends[source] = end;
+        if end > through || end == start {
+            continue;
+        }
+        let Some(row) = c.turns.get(&(start, source)) else {
+            continue;
+        };
+        if c.astra_checked.get(&row.turn_id) == Some(&(start, source, end)) {
+            continue;
+        }
+        let mut t = Turn {
+            start: c.offset_ms + start,
+            end: c.offset_ms + end,
+            source,
+            offset: c.offset_ms,
+            file: file.into(),
+            voiced,
+            layer: Some(row.clone()),
+            ..Default::default()
+        };
+        t.line = t.format_line(
+            if source == 0 {
+                c.mic_label(start)
+            } else {
+                "Rozmówcy"
+            },
+            row.visible(),
+        );
+        if eligible(&t) && current(c, &t) {
+            turns.push(t);
+        }
+    }
+    Ok(turns)
+}
+
+fn current(c: &Captions, t: &Turn) -> bool {
+    let key = (t.start - t.offset, t.source);
+    let end = t.end - t.offset;
+    c.offset_ms == t.offset
+        && c.spans.get(&key).is_some_and(|s| s.0 == end)
+        && c.turns.get(&key) == t.layer.as_ref()
+        && !c.filtered.contains_key(&key)
+        && (t.source != 0
+            || (c.mic_label(key.0) == "Ja"
+                && !c
+                    .mute
+                    .exclusions(key.0, end)
+                    .iter()
+                    .any(|&(a, b)| a < end && b > key.0)))
+}
+
+// Wording can improve while the local timeline is still learning who spoke.
+// Keep its identities and any existing split, even if Astra numbers differently.
+pub(super) fn revise(t: &mut Turn, reading: Reading) -> bool {
+    if reading.parts.is_empty() {
+        return false;
+    }
+    let words = reading
+        .parts
+        .into_iter()
+        .map(|p| p.text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if words == t.text() {
+        return false;
+    }
+    let mut candidate = t.clone();
+    candidate.apply_repair(words);
+    if let Some(r) = &mut candidate.layer {
+        if !r.dialogue.is_empty() {
+            r.reconcile_dialogue(&candidate.line);
+            if r.dialogue.is_empty() {
+                return false;
+            }
+        }
+        if let Some(edit) = &mut r.correction {
+            edit.reason = "astra".into();
+        }
+    }
+    *t = candidate;
+    true
+}
+
+fn merge(c: &mut Captions, dir: &Path, turns: Vec<Turn>, readings: Vec<Reading>) {
+    let mut changed = false;
+    for (mut t, reading) in turns.into_iter().zip(readings) {
+        if !current(c, &t) {
+            continue;
+        }
+        let key = (t.start - t.offset, t.source);
+        let Some(id) = t.layer.as_ref().map(|r| r.turn_id) else {
+            continue;
+        };
+        c.astra_checked.insert(id, (key.0, key.1, t.end - t.offset));
+        if revise(&mut t, reading)
+            && let Some(row) = t.layer
+        {
+            c.turns.insert(key, row);
+            changed = true;
+        }
+    }
+    if changed {
+        c.revision += 1;
+        c.checkpoint(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{App, ReplyStream, costs, quality_check};
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    fn captions() -> Captions {
+        let mut c = Captions::default();
+        c.offset_ms = 50_000;
+        for (start, word) in [(0, "one"), (5000, "two"), (14000, "three")] {
+            c.lines.insert((start, 1), word.into());
+            c.spans.insert((start, 1), (start + 1000, 800));
+            c.turns
+                .insert((start, 1), store::TranscriptTurn::new(start + 10, word));
+        }
+        c
+    }
+
+    fn reading(text: &str) -> Reading {
+        Reading {
+            id: 1,
+            parts: vec![Part {
+                speaker: 47,
+                offset_ms: 0,
+                text: text.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn rolling_astra_waits_for_stable_audio_and_respects_new_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = captions();
+        let batch = snapshot(&c, "audio-2.wav", PERIOD - SETTLE).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].start, 50_000);
+        c.turns.get_mut(&(5000, 1)).unwrap().manual_edit = Some("edited".into());
+        c.corrections.insert(0, "Ada".into());
+        merge(
+            &mut c,
+            dir.path(),
+            batch,
+            vec![reading("won"), reading("too")],
+        );
+        let row = &c.turns[&(0, 1)];
+        assert_eq!(
+            (&*row.raw_text, row.visible(), row.turn_id),
+            ("one", "won", 10)
+        );
+        assert!(c.transcript().contains("Ada · won"));
+        assert_eq!(c.turns[&(5000, 1)].visible(), "edited");
+        assert_eq!(c.astra_checked.len(), 1);
+        let next = snapshot(&c, "audio-2.wav", 40_000).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].text(), "three");
+        c.spans.insert((14000, 1), (15500, 1100));
+        merge(&mut c, dir.path(), next, vec![reading("tree")]);
+        assert_eq!(c.turns[&(14000, 1)].visible(), "three");
+        let mut stale = store::TranscriptTurn::new(10, "one");
+        stale.correction = c.turns[&(0, 1)].correction.clone();
+        stale.correction.as_mut().unwrap().source = "memory".into();
+        c.correct_words(dir.path(), &[stale]).unwrap();
+        assert_eq!(c.turns[&(0, 1)].visible(), "won");
+    }
+
+    #[test]
+    fn rolling_astra_preserves_local_speaker_boundaries() {
+        let mut c = captions();
+        let r = c.turns.get_mut(&(0, 1)).unwrap();
+        r.raw_text = "one two".into();
+        r.display_text = r.raw_text.clone();
+        r.dialogue = vec![
+            SpeakerPart {
+                start: 50000,
+                speaker: "Speaker 1 (?)".into(),
+                text: "one ".into(),
+            },
+            SpeakerPart {
+                start: 50500,
+                speaker: "Speaker 2 (?)".into(),
+                text: "two".into(),
+            },
+        ];
+        let mut t = snapshot(&c, "audio.wav", 4000).unwrap().remove(0);
+        assert!(!revise(&mut t, reading("changed both")));
+        assert!(revise(&mut t, reading("one too")));
+        let parts = &t.layer.as_ref().unwrap().dialogue;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].speaker, "Speaker 2 (?)");
+        assert_eq!(parts[1].start, 50500);
+        assert_eq!(parts[1].text, "too");
+    }
+
+    #[tokio::test]
+    async fn rolling_astra_coalesces_ticks_and_skips_an_already_checked_tail() {
+        let (clock, mut rx) = watch::channel(0u64);
+        let worker = Rolling {
+            clock,
+            worker: tokio::spawn(async { Ok(()) }),
+        };
+        worker.tick(19999);
+        assert!(!rx.has_changed().unwrap());
+        worker.tick(20000);
+        worker.tick(40000);
+        worker.tick(60000);
+        assert_eq!(*rx.borrow_and_update(), 60000);
+        assert!(!rx.has_changed().unwrap());
+        worker.finish().await.unwrap();
+        let mut archive = Archive {
+            latest: "audio.wav".into(),
+            ..Default::default()
+        };
+        archive.sheet.turns = snapshot(&captions(), "audio.wav", 60000).unwrap();
+        for t in &mut archive.sheet.turns {
+            t.live_checked = true;
+        }
+        archive
+            .transcribe_astra(
+                Path::new("."),
+                "",
+                AstraBackend::Rolling,
+                |_, _| panic!(),
+                |_| panic!(),
+                &mut false,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "Uses Codex plan audio on a temporary live replay at real recording speed"]
+    async fn rolling_astra_replay() {
+        let src = PathBuf::from(std::env::var_os("MINUTA_COMMENTARY").unwrap());
+        let original = Archive::replay_before_repairs(&src);
+        let meeting = store::read(&src).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(&meeting.id);
+        fs::create_dir(&dir).unwrap();
+        store::save(&dir, &meeting).unwrap();
+        let file = "audio.wav";
+        let mut writer = hound::WavWriter::create(dir.join(file), crate::audio::SPEC).unwrap();
+        let mut audio = recording::replay(&src.join("audio.flac"));
+        let feed = live::Feed::default();
+        let mut report = costs::Report::new(&original.model);
+        report.audio([0, meeting.duration]);
+        let saved = Arc::new(Mutex::new(report));
+        let charges = saved.clone();
+        let start = Instant::now();
+        let worker = Rolling::start(
+            feed.clone(),
+            dir.clone(),
+            file.into(),
+            original.languages.clone(),
+            move |usage| {
+                println!(
+                    "Codex response {:.1}s input {} output {}",
+                    start.elapsed().as_secs_f32(),
+                    usage.input,
+                    usage.output
+                );
+                charges.lock().unwrap().rolling_astra(usage);
+                Ok(())
+            },
+        );
+        let mut turns = original.sheet.turns.iter().peekable();
+        let mut ms = 0;
+        let mut prior = 0;
+        let mut before_stop = 0;
+        while ms < meeting.duration {
+            ms = (ms + 1000).min(meeting.duration);
+            tokio::time::sleep_until((start + Duration::from_millis(ms)).into()).await;
+            let count = if ms == meeting.duration {
+                usize::MAX
+            } else {
+                48_000
+            };
+            for sample in audio.by_ref().take(count) {
+                writer.write_sample(sample).unwrap();
+            }
+            if ms.is_multiple_of(5000) {
+                writer.flush().unwrap();
+            }
+            {
+                let mut c = feed.lock().unwrap();
+                while turns
+                    .peek()
+                    .is_some_and(|t| t.end + 1000 <= ms || ms == meeting.duration)
+                {
+                    let t = turns.next().unwrap();
+                    let key = (t.start, t.source);
+                    c.spans.insert(key, (t.end, t.voiced));
+                    if let Some(row) = &t.layer {
+                        let raw = store::TranscriptTurn::new(row.turn_id, &row.raw_text);
+                        c.lines.insert(key, row.raw_text.clone());
+                        c.turns.insert(key, raw);
+                        if t.source == 1 {
+                            c.corrections.insert(t.start, t.speaker().to_owned());
+                        }
+                    }
+                }
+                let checked = c.astra_checked.len();
+                if checked != prior {
+                    before_stop = checked;
+                    println!(
+                        "At {ms} ms checked {checked} of {} committed rows",
+                        c.turns.len()
+                    );
+                    prior = checked;
+                }
+            }
+            worker.tick(ms);
+        }
+        let stopped = Instant::now();
+        writer.finalize().unwrap();
+        worker.finish().await.unwrap();
+        assert!(before_stop > 0);
+        let settings: Settings=serde_json::from_value(serde_json::json!({"model":original.model,"account":"personal","languages":original.languages,"delay":"low","keywords":[],"context":""})).unwrap();
+        let (text, rows, checked) = {
+            let mut c = feed.lock().unwrap();
+            c.checkpoint(&dir);
+            c.flush(&dir).unwrap();
+            super::super::super::capture(&dir, &c, file, &settings).unwrap();
+            (c.transcript(), c.turns(), c.astra_checked.len())
+        };
+        let report = saved.lock().unwrap().clone();
+        report.save(&dir).unwrap();
+        store::export(&dir).unwrap();
+        let baseline = Archive::load(&dir, &text, meeting.duration, &meeting.language).unwrap();
+        assert_eq!(
+            baseline
+                .sheet
+                .turns
+                .iter()
+                .filter(|t| t.live_checked)
+                .count(),
+            checked
+        );
+        let app = App {
+            root: root.path().into(),
+            launched: Instant::now(),
+            echo: crate::audio::echo_control(true),
+            preload: Default::default(),
+            probe: Default::default(),
+            recording: Default::default(),
+            processing: Default::default(),
+            billing: Default::default(),
+            question: Default::default(),
+        };
+        let result = quality_check(
+            &app,
+            meeting.id.clone(),
+            text.clone(),
+            Action::Astra {
+                backend: AstraBackend::Rolling,
+                settings,
+                checks: Default::default(),
+                fallback_repair: false,
+            },
+            None,
+            false,
+            ReplyStream::new(std::sync::mpsc::channel().0),
+        )
+        .await
+        .unwrap();
+        assert!(result["warning"].is_null(), "{}", result["warning"]);
+        let doc = store::document(&dir).unwrap();
+        for row in &rows {
+            let after = doc.turns.iter().find(|r| r.turn_id == row.turn_id).unwrap();
+            assert_eq!(after.raw_text, row.raw_text);
+            if feed
+                .lock()
+                .unwrap()
+                .astra_checked
+                .contains_key(&row.turn_id)
+            {
+                assert_eq!(after.visible(), row.visible());
+            }
+        }
+        let bill = serde_json::to_value(doc.costs.unwrap()).unwrap();
+        assert!(bill["astra"].is_null());
+        assert_eq!(bill["repair_ms"], 0);
+        assert!(bill["astra_plan"]["plan_calls"].as_u64().unwrap() > 0);
+        println!(
+            "{} checked before Stop {before_stop}, with drain {checked}, rows {}, after Stop {:.2}s, plan {}",
+            meeting.id,
+            rows.len(),
+            stopped.elapsed().as_secs_f32(),
+            bill["astra_plan"]
+        );
+        if let Some(out) = std::env::var_os("MINUTA_ASTRA_RESULT") {
+            use std::io::Write;
+            fs::File::create_new(out)
+                .unwrap()
+                .write_all(doc.transcript.as_bytes())
+                .unwrap();
+        }
+    }
+}

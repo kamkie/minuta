@@ -291,7 +291,9 @@ impl Desktop {
     }
     pub(super) fn astra_backend(&self) -> Option<crate::quality::AstraBackend> {
         use crate::quality::AstraBackend;
-        if self.prefs.astra_codex.contains(&self.prefs.account) {
+        if self.prefs.astra_rolling.contains(&self.prefs.account) {
+            Some(AstraBackend::Rolling)
+        } else if self.prefs.astra_codex.contains(&self.prefs.account) {
             Some(AstraBackend::Codex)
         } else if self.prefs.astra_after_stop.get(&self.prefs.account) == Some(&true) {
             Some(AstraBackend::Api)
@@ -304,6 +306,11 @@ impl Desktop {
         self.accounts[&self.prefs.account][0]
             .as_str()
             .is_some_and(|s| !s.is_empty())
+    }
+
+    pub(super) fn auto_audio_repair(&self) -> bool {
+        self.prefs.auto_repair
+            && self.astra_backend() != Some(crate::quality::AstraBackend::Rolling)
     }
 
     pub(super) fn models_panel(&self, cx: &Context<Self>) -> Div {
@@ -459,27 +466,56 @@ impl Desktop {
         }
         use crate::quality::AstraBackend;
         let current = match self.astra_backend() {
+            Some(AstraBackend::Rolling) => "rolling",
             Some(AstraBackend::Codex) => "codex",
             Some(AstraBackend::Api) => "api",
             None => "off",
         };
         let mut sources = vec![
             ("off", tr("Off", "Wyłączona").into()),
-            ("codex", "ChatGPT · Codex".into()),
+            (
+                "codex",
+                tr(
+                    "After Stop · ChatGPT via Codex",
+                    "Po zatrzymaniu · ChatGPT przez Codex",
+                )
+                .into(),
+            ),
         ];
-        if self.astra_key() || current == "api" {
-            sources.push(("api", tr("OpenAI API key", "Klucz API OpenAI").into()));
+        if speech == "gpt-live-transcribe" || current == "rolling" {
+            sources.push((
+                "rolling",
+                tr(
+                    "Live + after Stop · ChatGPT via Codex",
+                    "Na żywo i po zatrzymaniu · ChatGPT przez Codex",
+                )
+                .into(),
+            ));
         }
-        d=d.child(tr("Astra transcription after Stop","Transkrypcja Astrą po zatrzymaniu"))
+        if self.astra_key() || current == "api" {
+            sources.push((
+                "api",
+                tr(
+                    "After Stop · OpenAI API key",
+                    "Po zatrzymaniu · Klucz API OpenAI",
+                )
+                .into(),
+            ));
+        }
+        d=d.child(tr("Astra transcription","Transkrypcja Astrą"))
             .child(self.menu(A::AstraAfterStop,current,sources,cx))
             .child(self.small(match current {
+                "rolling" if speech != "gpt-live-transcribe" => tr("Live corrections require GPT Live. Codex will check the recording after Stop only. Automatic paid audio repair stays off.",
+                    "Korekty na żywo wymagają GPT Live. Codex sprawdzi nagranie po zatrzymaniu. Płatna automatyczna naprawa pozostaje wyłączona."),
+                "rolling"=>tr("Every 20 seconds, Codex sends completed speech to OpenAI using its ChatGPT login. Live captions, speakers and hints keep running. This replaces automatic paid audio repair.",
+                    "Co 20 sekund Codex wysyła zakończone wypowiedzi do OpenAI przez konto ChatGPT. Napisy, rozpoznawanie rozmówców i podpowiedzi działają na bieżąco. Ten tryb zastępuje płatną automatyczną naprawę."),
                 "codex"=>tr("Sends speech to OpenAI using the ChatGPT account signed in to Codex on this PC. If unavailable, standard processing continues.",
                    "Wysyła mowę do OpenAI przez konto ChatGPT zalogowane w Codex na tym komputerze. Gdy Codex jest niedostępny, Minuta kontynuuje standardowe przetwarzanie."),
                 "api" if !self.astra_key()=>tr("Add an OpenAI API key to this profile.","Dodaj klucz API OpenAI do tego profilu."),
                 "api"=>tr("Sends recorded speech to OpenAI using this profile’s paid API key.","Wysyła nagraną mowę do OpenAI przez płatne API tego profilu."),
                 _=>tr("Optional second pass. Live captions stay unchanged.","Opcjonalna druga transkrypcja. Napisy na żywo działają bez zmian."),
             }));
-        if speech.starts_with("gpt-") {
+        if speech.starts_with("gpt-") && current != "rolling" {
             d = d.child(self.toggle(
                 Flag::AutoRepair,
                 t("Check and repair the transcript"),

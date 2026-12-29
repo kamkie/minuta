@@ -1,4 +1,4 @@
-//! One hidden Codex App Server per Stop. Each audio window gets its own
+//! One hidden Codex App Server per pass. Each audio window gets its own
 //! ephemeral thread, with native audio input and no workspace or tools.
 use super::astra_api::MODEL;
 use crate::{i18n::tr, pricing, store::Result};
@@ -138,7 +138,20 @@ impl Server {
         let thread = timeout(Duration::from_secs(20), self.rpc.thread())
             .await
             .map_err(|_| deadline())??;
-        self.rpc.turn(thread, wav, prompt, schema, bill).await
+        let result = self
+            .rpc
+            .turn(thread.clone(), wav, prompt, schema, bill)
+            .await;
+        // Release the completed audio thread before the next live window.
+        if result.is_ok() {
+            let _ = timeout(
+                Duration::from_secs(2),
+                self.rpc
+                    .call("thread/unsubscribe", json!({"threadId":thread})),
+            )
+            .await;
+        }
+        result
     }
 }
 

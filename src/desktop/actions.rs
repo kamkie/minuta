@@ -462,6 +462,9 @@ impl Desktop {
         if self.transcript == text && *self.turns == rows {
             return;
         }
+        if self.recording || self.session.finishing {
+            self.queue_live_repairs(&self.turns.clone(), &rows);
+        }
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let same = lines
             .iter()
@@ -893,6 +896,8 @@ impl Desktop {
         );
         let priorities = self.prefs.audio.clone();
         let cfg = self.config(cx);
+        let rolling = self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+            && cfg.model == "gpt-live-transcribe";
         if cfg.model != "whisper" && !live::speech_model(&cfg.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
         }
@@ -912,6 +917,9 @@ impl Desktop {
                 let devices = crate::audio::devices();
                 let ids = devices::choices(&priorities, &devices);
                 let id = crate::start(&b, title, cfg, ids, teams, pair, resume).await?;
+                if rolling {
+                    crate::start_rolling(&b, &id);
+                }
                 let active = b
                     .recording
                     .lock()
@@ -1009,10 +1017,11 @@ impl Desktop {
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
                     v.session.pending_speakers = status["speakers"] == true;
-                    v.session.pending_astra =
-                        v.astra_backend().filter(|_| status["quality"] == true);
+                    v.session.pending_astra = v
+                        .astra_backend()
+                        .filter(|_| status["quality"] == true && status["astra_failed"] != true);
                     v.session.pending_repair = status["quality"] == true
-                        && v.prefs.auto_repair
+                        && v.auto_audio_repair()
                         && v.get("speech", cx).starts_with("gpt-");
                     v.message = status["error"].as_str().unwrap_or_default().into();
                     if let Some(data) = status["suggestions"].as_array() {
@@ -1427,10 +1436,29 @@ impl Desktop {
     }
 
     pub(super) fn queue_repairs(&mut self, rows: &[store::TranscriptTurn]) {
+        self.queue_since(&self.turns.clone(), rows);
+    }
+
+    pub(super) fn queue_live_repairs(
+        &mut self,
+        prior: &[store::TranscriptTurn],
+        rows: &[store::TranscriptTurn],
+    ) {
+        if self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+            && self.prefs.analysis
+            && (self.prefs.automatic || self.prefs.auto_notes)
+            && rows
+                .iter()
+                .any(|r| r.correction.as_ref().is_some_and(|c| c.reason == "astra"))
+        {
+            self.queue_since(prior, rows);
+        }
+    }
+
+    fn queue_since(&mut self, prior: &[store::TranscriptTurn], rows: &[store::TranscriptTurn]) {
         // New rows advance the normal cursor. Only existing rows whose
         // wording changed in the audio pass need a targeted recheck.
-        let before = self
-            .turns
+        let before = prior
             .iter()
             .map(|r| (r.turn_id, r.visible()))
             .collect::<std::collections::BTreeMap<_, _>>();
@@ -1470,15 +1498,19 @@ impl Desktop {
                 .map(str::to_lowercase)
                 .collect::<Vec<_>>()
         };
+        let rolling = self.astra_backend() == Some(crate::quality::AstraBackend::Rolling);
+        let pending = &self.session.repair_rechecks;
         self.session.repair_rechecks = rows
             .iter()
             .filter(|r| {
                 r.automatically_repaired()
-                    && before.get(&r.turn_id).is_some_and(|old| {
-                        *old != r.visible()
-                            && (!astra(r)
-                                || cited.contains(&r.turn_id) && words(old) != words(r.visible()))
-                    })
+                    && (rolling && pending.contains(&r.turn_id)
+                        || before.get(&r.turn_id).is_some_and(|old| {
+                            *old != r.visible()
+                                && (!astra(r)
+                                    || cited.contains(&r.turn_id)
+                                        && words(old) != words(r.visible()))
+                        }))
             })
             .map(|r| r.turn_id)
             .collect();
@@ -1798,6 +1830,11 @@ impl Desktop {
                 self.prefs
                     .astra_after_stop
                     .insert(account.clone(), arg == "api");
+                if arg == "rolling" {
+                    self.prefs.astra_rolling.insert(account.clone());
+                } else {
+                    self.prefs.astra_rolling.remove(&account);
+                }
                 if arg == "codex" {
                     self.prefs.astra_codex.insert(account);
                 } else {
