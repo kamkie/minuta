@@ -1,8 +1,16 @@
 # How we work on Minuta
 
-**The goal is a better next meeting.** We want to learn quickly from real use, preserve the things people already rely on and be able to explain why a change helped. These principles summarize recurring choices in the design, testing and delivery discussions. Build instructions live in [Contributing](../CONTRIBUTING.md).
+**The goal is a better next meeting.** We want to learn quickly from real use, preserve the things people already rely on and be able to explain why a change helped. These principles summarize recurring choices in the design, testing and delivery discussions. Build instructions live in the [developer guide](DEVELOPMENT.md).
 
-## What stays fixed and what can change
+## Accidental implementation
+
+An **accidental implementation detail** is a choice we could replace while delivering the same outcome. It may have been carefully chosen. The test is whether a different solution would break a promise to the person in the meeting.
+
+For example, the user needs time to read a hint and a way to find it later. The exact countdown, color and number of columns are adjustable. Treating the end of that countdown as proof that someone answered would change the meaning of the meeting.
+
+Likewise, a single ongoing conversation can span several connections. Losing a manually deferred topic on reconnect breaks continuity. Replacing the connection strategy while preserving the topic is an engineering choice.
+
+### What changes and what stays
 
 | What we want to preserve | What we have changed or can try again |
 | --- | --- |

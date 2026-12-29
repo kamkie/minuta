@@ -1,0 +1,51 @@
+# Meeting data and costs
+
+[First meeting](USER_GUIDE.md) · [What leaves the PC](#what-leaves-the-pc) · [Files](#saved-files) · [Costs](#read-the-cost-bar)
+
+## What leaves the PC
+
+**Private meeting** keeps meeting content on the PC, including after reopening or resuming. Starting a private segment in an existing meeting applies that protection going forward. It cannot recall data already sent.
+
+**On device** transcribes locally. If analysis is enabled, text can go to the selected provider. Audio review and live audio features can also send clips. A private question is private from the room and may still go to the configured provider.
+
+The following transfers depend on your [settings](SETUP.md#meeting-mode).
+
+| Feature | What it sends |
+| --- | --- |
+| Cloud transcription | Microphone and computer audio, language settings, vocabulary, and configured context |
+| Live analysis | Transcript turns, notes, goal, topics and reference excerpts. When suggestions are active the same request can include recent hints and resolutions, model diagnostics, up to 2,000 characters of live captions and the latest private exchange if enabled. |
+| Questions | Relevant transcript, goal, topic memory, notes, instructions and applicable excerpts or attachments |
+| Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
+| Audio repair and Astra review | Selected speech, vocabulary and relevant context. [Astra options](MEETING_TOOLS.md#astra-transcription) explain which account is used and which turns are eligible. |
+| Astra Live and audio drafts | Speech clips and meeting context go to OpenAI through the local Codex login when you select an audio option. |
+| Update check | An HTTPS request to GitHub identifying the app version |
+
+With automatic analysis on, edits to **My notes** can be sent as personal context. [Reference files](MEETING_TOOLS.md#meeting-goal-and-topics) can supply matching excerpts, filenames and line numbers. Check the account and recording mode before sharing sensitive material.
+
+## Saved files
+
+**Meetings folder** opens `%LOCALAPPDATA%\io.github.kamkie.minuta\Spotkania`. Each meeting has its own folder. Minuta records stereo WAV audio (about 346 MB per hour). If a connection drops, recording continues and captions may have gaps.
+
+When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` for the first segment). Keep room for both files during conversion. Minuta compares every decoded sample with the WAV before removing it. If conversion fails, Minuta keeps the WAV and shows a warning. Earlier WAV recordings remain unchanged and work alongside new FLAC segments.
+
+The meeting folder can contain the recording, original and corrected transcript, personal notes, private questions, usage, logs and a full Markdown export. Meeting events can include the wording of suggested hints and commands. To share a shorter account, choose **Export note** and review the resulting file. **Full export** opens the folder containing `Minuta.md`, including your notes and selected Q&A.
+
+## Read the cost bar
+
+The meeting bar shows four values during recording and after Stop. **Audio** includes transcription and audio repairs. **Thinking** covers all model calls, including live analysis, proofreading, final notes and later questions. ChatGPT plan calls are estimated at API prices. **Cache hit** is the percentage of all measured input tokens served from cache. **Cumulative rate** divides Audio plus Thinking by the recorded hours, excluding pauses. A dash means the value is unavailable. A ≥ sign marks a partial estimate. Select the bar for details by task. The spending history and Markdown export keep the separate billing totals.
+
+**Metrics** toggles audio levels, costs, and timing. On wide screens, costs appear beside the audio levels. With less space they appear underneath. Select the cost bar to see model calls, tokens, and successful response times. **Wait** measures the interval from new speech to an automatic request. **First text** and **Total** start when the request is made. **API costs** aggregates priced meetings by month or across history. ChatGPT plan calls count toward token and request totals and are excluded from estimated API charges. Check ChatGPT for actual plan and credit usage.
+
+Unknown prices or missing usage produce partial totals. Taxes, discounts, free allowances, and requests without a server response are excluded.
+
+### How estimates are calculated
+
+Minuta saves each new estimate at request time. For older plan-only tasks it estimates from saved token totals, the average input size and current rates. Older reports lack cache-write counts, so these estimates omit any write surcharges and may be low. Older tasks that mix billing sources lack separate token counts, so the equivalent is marked partial.
+
+**Live analysis cache** shows the share of input tokens served from cache. Older sessions can also show **Hint cache** for previously separate hint requests. Select the cost bar to see each model’s percentage next to its cost. Period totals divide all cached input tokens by all input tokens for that task. A measured zero shows as **0.0%**. The percentage is hidden when there are no measured input tokens. **Transcript** covers the selected speech model. **Transcript repair** shows the cost and duration of clips processed again by `gpt-transcribe`. Both charges count once toward the total. Text corrections made during conversation analysis appear under **Live analysis · Topics and Hints**.
+
+Minuta estimates each channel separately using the samples sent to the provider. OpenAI skips long silences. Gemini receives silence too. The Gemini estimate assumes 25 audio tokens per second and 175 output tokens per minute. Whisper runs locally with zero API cost.
+
+With a configured cloud provider, Minuta checks the public [LiteLLM price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) daily outside recordings. This download from GitHub sends no API keys, model selections or meeting data. Minuta saves the last successful list locally and uses built-in estimates for missing entries where available. Rate changes leave saved charges intact.
+
+**Live LLM** covers conversation analysis, hints, live notes and questions asked during recording. **Live rate** combines those charges with transcription per recorded hour, excluding pauses and repair audio. **Final note** includes transcript proofreading and processing long meetings in parts. Select the cost bar to see **Transcript proofreading** separately. Final notes and post-meeting questions count toward the total. **Other LLM** covers charges without a known task.
