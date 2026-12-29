@@ -569,7 +569,7 @@ mod tests {
         rpc.initialize().await.unwrap();
         let thread = rpc.thread().await.unwrap();
         let mut bills = vec![];
-        let (prompt, schema) = super::super::astra_api::instructions(&[[1, 0, 500]], &[], &[]);
+        let (prompt, schema) = super::super::astra_api::instructions(&[[1, 0, 500]], &[], &[], &[]);
         let answer = rpc
             .turn(thread, b"RIFF".to_vec(), prompt, schema.clone(), &mut |c| {
                 bills.push(c);
