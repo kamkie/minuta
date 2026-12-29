@@ -2812,7 +2812,7 @@ impl Desktop {
                     .as_str()
                     .and_then(|s| s.lines().next())
                     .map(String::from);
-                self.session.drafts.updated_ms = self.ms();
+                self.session.drafts.updated_ms = Some(self.ms());
                 self.session.drafts.ready = Some(crate::notes::Draft {
                     speech: crate::notes::speech(&prefix, &self.turns[..end]),
                     text: note.to_owned(),
@@ -2904,6 +2904,7 @@ mod tests {
         const BAR: &str = "astra-live-progress";
         let f = crate::desktop::tests::Fixture::new(cx, true);
         f.run(cx, |entity, w, cx| {
+            let first = "[08:59] Ada · Last sentence.";
             entity.update(cx, |v, cx| {
                 crate::i18n::set_ui_language("en");
                 v.recording = true;
@@ -2912,7 +2913,7 @@ mod tests {
                 v.prefs.metrics = false;
                 v.ui.no_hints = true;
                 v.ui.no_notes = true;
-                v.captions("[08:59] Ada · Last sentence.".into(), cx);
+                v.captions(first.into(), cx);
                 cx.notify();
             });
             w.render_frame(cx);
@@ -2937,7 +2938,14 @@ mod tests {
                     .unwrap()
                     .starts_with("Astra Live · Updating note · ")
             );
-            for (incoming, state) in [(true, "Update pending"), (false, "Listening")] {
+            let both = format!("{first}\n[09:17] Ada · Another point.");
+            let relabeled = both.replace("Ada", "Sam");
+            for (captions, ms, state) in [
+                (&both, 559_900, "Update pending"),
+                (&both, 559_900, "Listening"),
+                (&relabeled, 580_000, "Draft needs refresh"),
+                (&relabeled, 590_000, "Listening"),
+            ] {
                 entity.update(cx, |v, cx| {
                     let sent = super::Sent {
                         mode: "memory",
@@ -2952,23 +2960,32 @@ mod tests {
                         more: false,
                     };
                     let data = json!({"phase":"listening","changes":[],"hints":[],"note":"Done."});
-                    if incoming {
-                        v.captions(
-                            format!("{}\n[09:17] Ada · Another point.", v.transcript),
-                            cx,
-                        );
-                    }
+                    v.captions(captions.clone(), cx);
                     v.streams.clear();
-                    v.meter["ms"] = json!(559_900);
+                    v.meter["ms"] = json!(ms);
                     v.complete_memory(sent, data.to_string(), None, cx);
                     cx.notify();
                 });
                 w.render_frame(cx);
+                let at = if ms == 590_000 {
+                    "00:09:50"
+                } else {
+                    "00:09:19"
+                };
                 assert_eq!(
                     w.find(BAR).label(),
-                    Some(format!("Astra Live · {state} · Note updated 00:09:19").as_str())
+                    Some(format!("Astra Live · {state} · Last update {at}").as_str())
                 );
             }
+            entity.update(cx, |v, cx| {
+                v.captions(both, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(BAR).label(),
+                Some("Astra Live · Draft needs refresh · Last update 00:09:50")
+            );
         });
     }
 
