@@ -51,7 +51,7 @@ pub fn for_row(
         target,
         rows.iter().zip(lines).filter_map(|(r, line)| {
             let span = r.span?;
-            (r.turn_id != row.turn_id && span.start >= offset && r.manual_edit.is_none())
+            (r.turn_id != row.turn_id && span.start >= offset)
                 .then(|| (span, line.as_str(), r.visible()))
         }),
     );
@@ -67,11 +67,7 @@ pub(super) fn for_clip(prompt: &mut String, target: &Turn, rows: &[Turn]) {
         prompt,
         span(target),
         rows.iter()
-            .filter(|t| {
-                t.file == target.file
-                    && t.offset == target.offset
-                    && t.layer.as_ref().is_none_or(|r| r.manual_edit.is_none())
-            })
+            .filter(|t| t.file == target.file && t.offset == target.offset)
             .map(|t| (span(t), t.line.as_str(), t.text())),
     );
 }
@@ -85,6 +81,9 @@ mod tests {
         let rows: Vec<_> = (0..10)
             .map(|i| {
                 let mut r = TranscriptTurn::new(i, &format!("line {i}"));
+                if i == 6 {
+                    r.manual_edit = Some("corrected name".into());
+                }
                 r.span = Some(TurnSpan {
                     start: i * 2000,
                     end: i * 2000 + 1600,
@@ -103,7 +102,8 @@ mod tests {
         assert!(
             prompt.contains("line 3") && prompt.contains("line 5") && prompt.contains("line 8")
         );
-        for n in [0, 1, 2, 4, 7, 9] {
+        assert!(prompt.contains("corrected name"));
+        for n in [0, 1, 2, 4, 6, 7, 9] {
             assert!(!prompt.contains(&format!("line {n}")))
         }
     }
