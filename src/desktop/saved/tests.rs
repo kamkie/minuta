@@ -407,6 +407,12 @@ fn a_docked_title_editor_stays_in_its_row(cx: &mut TestAppContext) {
                 );
                 let field = at(w, "title_edit");
                 assert!(field.size.width >= px(110.), "{case} {field:?}");
+                let cancel = at(w, "CancelTitle");
+                if at(w, "saved-header").size.width < px(480.) {
+                    assert!(cancel.size.width <= px(34.), "{case} {cancel:?}");
+                } else {
+                    assert!(cancel.size.width > px(40.), "{case} {cancel:?}");
+                }
                 w.press("escape", cx);
                 w.render_frame(cx);
                 // Esc closes the editor before the dock.
@@ -587,4 +593,28 @@ fn title_ideas_skip_the_layer_markers() {
     let inline = format!("Release plan {} Schema first", store::NOTE_MARKER);
     assert_eq!(title_ideas(&inline), ["Release plan", "Schema first"]);
     assert!(title_ideas(store::DETAIL_MARKER).is_empty());
+    assert_eq!(
+        strip_note_markers(&format!(
+            "Release {} {}",
+            store::NOTE_MARKER,
+            store::DETAIL_MARKER
+        )),
+        "Release"
+    );
+    assert!(strip_note_markers(store::NOTE_MARKER).is_empty());
+}
+
+#[gpui_kit::test]
+fn suggest_title_strips_markers_from_model_suggestions(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, w, cx);
+            v.session.suggested = format!("Release {}", store::NOTE_MARKER);
+            v.summary = store::DETAIL_MARKER.into();
+            v.click(A::EditTitle, w, cx);
+            v.click(A::SuggestTitle, w, cx);
+            assert_eq!(v.get("title_edit", cx), "Release");
+        });
+    });
 }

@@ -48,6 +48,15 @@ fn started(id: &str, ms: u64) -> String {
     })
 }
 
+/// Remove structural note-layer markers from a candidate title string.
+pub(super) fn strip_note_markers(text: &str) -> String {
+    text.replace(store::NOTE_MARKER, " ")
+        .replace(store::DETAIL_MARKER, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Lines of the note that could serve as a title. The layer markers are not text.
 pub(super) fn title_ideas(summary: &str) -> Vec<String> {
     summary

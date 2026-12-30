@@ -650,7 +650,7 @@ impl Desktop {
             }
             A::CancelTitle => self.cancel_rename(w, cx),
             A::SuggestTitle => {
-                let mut list = vec![self.session.suggested.clone()];
+                let mut list = vec![saved::strip_note_markers(&self.session.suggested)];
                 list.extend(saved::title_ideas(&self.summary));
                 list.retain(|s| !s.is_empty());
                 if !list.is_empty() {
