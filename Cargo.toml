@@ -18,6 +18,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 regex = "1"
 unicode-normalization = "0.1"
+unicode-script = "0.5"
 windows-sys = {version="0.101", features=["Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Security","Win32_Foundation","Win32_Security_Cryptography"]}
 cpal = "0.18.2"
 hound = "3.5"

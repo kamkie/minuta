@@ -1944,6 +1944,77 @@ fn joined_pair(dir: &std::path::Path) -> Captions {
 }
 
 #[test]
+fn manual_join_survives_interruption_redecode_and_speaker_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut c = joined_pair(dir);
+    let mut edited = c.turns()[1].clone();
+    edited.manual_edit = Some("alpha gamma".into());
+    c.correct_words(dir, &[edited]).unwrap();
+    let check = |c: &mut Captions| {
+        let text = c.transcript();
+        assert_eq!(text.matches("alpha gamma").count(), 1, "{text}");
+        let current = c.turns();
+        assert!(current[0].hidden());
+        let last = current.last().unwrap();
+        assert_eq!(last.manual_edit.as_deref(), Some("alpha gamma"));
+        assert_eq!(last.resegment.as_ref().unwrap().group, [1, 2]);
+        c.checkpoint(dir);
+        let saved = crate::store::document(dir).unwrap();
+        assert_eq!(saved.transcript, text);
+        assert_eq!(saved.turns, current);
+    };
+    c.insert(1500, 0, "interrupt");
+    check(&mut c);
+    assert_eq!(c.turns().len(), 3);
+    c.matches.insert((0, 1), "Ben".into());
+    check(&mut c);
+    c.matches.clear();
+    check(&mut c);
+    c.insert(3000, 1, "replacement");
+    c.insert(0, 1, "replacement");
+    check(&mut c);
+    c.voices.separate = true;
+    c.voices
+        .extend(4000, vec![(0, 400, 1), (400, 800, 2)])
+        .unwrap();
+    check(&mut c);
+}
+
+#[test]
+fn automatic_join_dissolves_on_lost_or_mixed_attribution() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for case in ["generic", "others", "mixed"] {
+        let mut c = joined_pair(dir);
+        match case {
+            "generic" => c.matches.clear(),
+            "others" => c.matches.values_mut().for_each(|n| *n = "Others".into()),
+            _ => {
+                // Even matching Teams labels cannot resolve a mixed audio span.
+                c.voices.separate = true;
+                c.voices
+                    .extend(4000, vec![(0, 400, 1), (400, 800, 2)])
+                    .unwrap();
+                assert!(c.turns()[0].mixed_voices);
+            }
+        }
+        assert!(c.turns().iter().all(|r| r.resegment.is_none()), "{case}");
+        let text = c.transcript();
+        assert!(text.lines().next().unwrap().ends_with(" · alpha"), "{text}");
+        assert!(text.ends_with(" · beta"), "{text}");
+        c.checkpoint(dir);
+        let doc = crate::store::document(dir).unwrap();
+        assert_eq!(doc.transcript, text);
+        assert!(
+            doc.turns
+                .iter()
+                .all(|r| r.resegment.is_none() && r.manual_edit.is_none())
+        );
+    }
+}
+
+#[test]
 fn joined_pair_dissolves_on_diarization_or_late_interruption() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -2040,6 +2111,7 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
     let feed = Captions::resume(String::new(), 0);
     let mut c = feed.lock().unwrap();
     c.audio_file = file.into();
+    c.set_pair("Ada").unwrap();
     for (start, end, text) in [
         (0, 500, "dalsza"),
         (400, 800, "krawędź,"),

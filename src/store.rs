@@ -734,12 +734,18 @@ impl TranscriptTurn {
     }
 
     pub fn remember_segment(&mut self) {
-        if let Some(s) = &self.resegment
-            && !s.text.is_empty()
-            && s.text != self.raw_text
-            && !self.prior_evidence.contains(&s.text)
+        if self.resegment.is_some() {
+            self.remember_evidence();
+        }
+    }
+
+    pub fn remember_evidence(&mut self) {
+        let text = self.evidence_text();
+        if !text.is_empty()
+            && text != self.raw_text
+            && !self.prior_evidence.iter().any(|old| old == text)
         {
-            self.prior_evidence.push(s.text.clone());
+            self.prior_evidence.push(text.to_owned());
         }
     }
 

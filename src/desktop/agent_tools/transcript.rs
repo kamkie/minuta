@@ -4,7 +4,8 @@ use super::{Ledger, Meeting, Op, Reject, conversation, fingerprint};
 use crate::store::{Correction, Resegmentation, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_script::{Script, UnicodeScript};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -130,18 +131,23 @@ struct Wording {
 }
 
 impl Wording {
+    fn sentence_punctuation(c: char) -> bool {
+        matches!(
+            c,
+            '.' | ',' | ':' | ';' | '?' | '!' | '…' | '。' | '，' | '！' | '？'
+        )
+    }
+
     fn from_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Self {
         let mut out = Self::default();
         for text in rows.filter(|s| !s.is_empty()) {
             let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
             let mut digit = false;
             while let Some(c) = chars.next() {
-                let punctuation = matches!(
-                    c,
-                    '.' | ',' | ':' | ';' | '?' | '!' | '…' | '。' | '，' | '！' | '？'
-                );
                 if c.is_whitespace()
-                    || punctuation && !digit && !chars.peek().is_some_and(|c| c.is_numeric())
+                    || Self::sentence_punctuation(c)
+                        && !digit
+                        && !chars.peek().is_some_and(|c| c.is_numeric())
                 {
                     out.gaps.entry(out.body.len()).or_default().push(c);
                 } else {
@@ -154,12 +160,63 @@ impl Wording {
         out
     }
 
+    // At a moved cut the other version must still have a word boundary.
+    // Numeric punctuation remains in body, so check both sides of it too.
+    fn allows_cut(&self, at: usize) -> bool {
+        if self.cuts.contains(&at)
+            || self
+                .gaps
+                .get(&at)
+                .is_some_and(|s| s.contains(char::is_whitespace))
+        {
+            return true;
+        }
+        let (left, right) = self.body.split_at(at);
+        let mut before = left.chars().rev().filter(|&c| !is_combining_mark(c));
+        let mut after = right.chars();
+        let (Some(a), Some(b)) = (before.next(), after.next()) else {
+            return true;
+        };
+        if is_combining_mark(b)
+            || a.is_numeric()
+                && Self::sentence_punctuation(b)
+                && after.next().is_some_and(char::is_numeric)
+            || b.is_numeric()
+                && Self::sentence_punctuation(a)
+                && before.next().is_some_and(char::is_numeric)
+        {
+            return false;
+        }
+        if a.is_numeric() && b.is_numeric() {
+            return false;
+        }
+        let spaceless = |c: char| {
+            matches!(
+                c.script(),
+                Script::Han
+                    | Script::Hiragana
+                    | Script::Katakana
+                    | Script::Thai
+                    | Script::Lao
+                    | Script::Khmer
+                    | Script::Myanmar
+            )
+        };
+        !a.is_alphanumeric() || !b.is_alphanumeric() || spaceless(a) || spaceless(b)
+    }
+
     fn conserved(mut self, mut other: Self) -> bool {
+        if self.body != other.body
+            || !self.cuts.iter().all(|&at| other.allows_cut(at))
+            || !other.cuts.iter().all(|&at| self.allows_cut(at))
+        {
+            return false;
+        }
         for at in self.cuts.iter().chain(&other.cuts) {
             self.gaps.remove(at);
             other.gaps.remove(at);
         }
-        self.body == other.body && self.gaps == other.gaps
+        self.gaps == other.gaps
     }
 }
 
@@ -238,7 +295,7 @@ fn resegment(
             return Err(Reject::locked("dialogue", ""));
         }
         let speaker = crate::desktop::actions::split_line(line).1;
-        if row.mixed_voices || speaker == "Rozmówcy" || speaker == "Others" {
+        if row.mixed_voices || crate::live::unattributed(speaker) {
             return Err(Reject::locked(
                 "unattributed",
                 "Wait for a single speaker label.",
@@ -295,7 +352,9 @@ fn resegment(
         } else {
             row.visible().to_owned()
         };
-        row.remember_segment();
+        // The first join can replace a cited audio review. Later joins
+        // can replace a cited presentation of the same physical row.
+        row.remember_evidence();
         row.resegment = Some(Resegmentation {
             group: group.clone(),
             text: next,

@@ -1391,6 +1391,86 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
 }
 
 #[test]
+fn delta_first_join_keeps_citations_of_reviewed_audio() {
+    for source in ["repair", "reinterpret", "proofread"] {
+        let mut live = aligned(&["Three volts", "was measured"]);
+        let row = &mut live.rows[0];
+        row.raw_text = "Free bolts".into();
+        row.correction = Some(Correction {
+            heard: row.raw_text.clone(),
+            likely: row.display_text.clone(),
+            source: source.into(),
+            reason: "Audio review".into(),
+            confidence: 1.,
+            vocabulary: false,
+        });
+        let topic = live.board(json!([{"op":"create_topic","title":"Measurements"}]))["results"][0]
+            ["topic_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let fact = live.fact(&topic, 1, "Three volts", "Voltage measured");
+        let rev = live.rev("transcript_rev");
+        let join = boundary(&[1, 2], &["", "Three volts was measured"]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+        assert_eq!(statuses(&reply), ["ok"], "{source}: {reply}");
+        assert!(live.rows[0].hidden());
+        assert_eq!(live.rows[0].prior_evidence, ["Three volts"]);
+        let temp = tempfile::tempdir().unwrap();
+        crate::store::save_turns(temp.path(), &live.rows).unwrap();
+        let rows = crate::store::load_turns(temp.path(), &live.transcript).unwrap();
+        conversation::reconcile_turns(&mut live.topics, &live.transcript, &rows);
+        assert!(
+            live.topic(&topic)
+                .related
+                .iter()
+                .any(|r| r.entry_id == fact),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn delta_resegment_respects_word_and_number_boundaries_at_cuts() {
+    for (before, after) in [
+        (["1", "5"], ["15", ""]),
+        (["Version 1.", "5"], ["Version 1.5", ""]),
+        (["Version 1", ".5"], ["Version 1.5", ""]),
+        (["Ada brings", "rice"], ["Ada bringsrice", ""]),
+        (["go", "nowhere"], ["go now", "here"]),
+        (["café", "bar"], ["cafébar", ""]),
+        (["๑", "๕"], ["๑๕", ""]),
+    ] {
+        for (input, output) in [(before, after), (after, before)] {
+            if input.contains(&"") {
+                continue;
+            }
+            let mut live = aligned(&input);
+            let rev = live.rev("transcript_rev");
+            let op = boundary(&[1, 2], &output);
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(
+                reply["results"][0]["code"], "wording_changed",
+                "{input:?} -> {output:?}: {reply}"
+            );
+        }
+    }
+    for (before, after) in [
+        (["Ada brings", "rice"], ["Ada", "brings rice"]),
+        (["Version 1.", "5"], ["Version", "1. 5"]),
+        (["寿司", "三つ"], ["寿司三つ", ""]),
+        (["カタ", "カナ"], ["カタカナ", ""]),
+        (["สวัสดี", "ครับ"], ["สวัสดีครับ", ""]),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &after);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{before:?} -> {after:?}: {reply}");
+    }
+}
+
+#[test]
 fn delta_resegment_preserves_facts_questions_and_answers_after_changes() {
     use crate::{
         quality::{Action, Archive},

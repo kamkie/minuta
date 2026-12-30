@@ -123,6 +123,10 @@ impl MuteHistory {
 }
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
+pub(crate) fn unattributed(name: &str) -> bool {
+    name == LABELS[1] || name == "Others"
+}
+
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
@@ -631,12 +635,7 @@ impl Captions {
                 if disputed.contains(&row.turn_id) {
                     row.unjoin();
                 }
-                row.mixed_voices = source == 1
-                    && self.remote_name(start).is_none()
-                    && self
-                        .spans
-                        .get(&(start, source))
-                        .is_some_and(|&(end, _)| self.voices.mixed(start, end).is_some());
+                row.mixed_voices = self.mixed_turn(start, source);
                 if self.assigned.is_some() || self.corrections.contains_key(&start) {
                     row.dialogue.clear();
                 } else {
@@ -790,12 +789,20 @@ impl Captions {
                     .filter(|s| s.group.contains(&right.turn_id))
             });
         if let Some(group) = affected.map(|s| s.group.clone()) {
-            for row in self
-                .turns
-                .values_mut()
-                .filter(|r| group.contains(&r.turn_id))
-            {
-                row.unjoin();
+            if self.manually_joined().iter().any(|id| group.contains(id)) {
+                // Keep every physical source of a manual edit. A new
+                // interruption still gets its own chronological slot.
+                if self.turns.contains_key(&key) {
+                    return;
+                }
+            } else {
+                for row in self
+                    .turns
+                    .values_mut()
+                    .filter(|r| group.contains(&r.turn_id))
+                {
+                    row.unjoin();
+                }
             }
         }
         if row.visible().trim().is_empty() {
@@ -1201,6 +1208,25 @@ impl Captions {
             .map_or_else(|| LABELS[source].into(), Into::into)
     }
 
+    fn mixed_turn(&self, ms: u64, source: usize) -> bool {
+        source == 1
+            && self
+                .spans
+                .get(&(ms, source))
+                .is_some_and(|&(end, _)| self.voices.mixed(ms, end).is_some())
+    }
+
+    // Automatic updates may retire an entire join only when none of its
+    // members carries a user edit. Explicit Undo uses the saved snapshot.
+    fn manually_joined(&self) -> BTreeSet<u64> {
+        self.turns
+            .values()
+            .filter(|r| r.manual_edit.is_some())
+            .filter_map(|r| r.resegment.as_ref())
+            .flat_map(|s| s.group.iter().copied())
+            .collect()
+    }
+
     // Both readers must agree even between diarization and the checkpoint
     // that permanently retires the disputed overlay.
     fn disputed_groups(&self) -> BTreeSet<u64> {
@@ -1209,9 +1235,17 @@ impl Captions {
         for (&(ms, src), row) in &self.turns {
             let Some(s) = &row.resegment else { continue };
             let name = self.speaker(ms, src);
-            if first.entry(s.group.first()).or_insert_with(|| name.clone()) != &name {
+            if unattributed(&name)
+                || row.mixed_voices
+                || self.mixed_turn(ms, src)
+                || first.entry(s.group.first()).or_insert_with(|| name.clone()) != &name
+            {
                 disputed.extend(s.group.iter().copied());
             }
+        }
+        if !disputed.is_empty() {
+            let protected = self.manually_joined();
+            disputed.retain(|id| !protected.contains(id));
         }
         disputed
     }
