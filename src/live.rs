@@ -503,6 +503,7 @@ pub struct Captions {
     pub remote_processed: Option<u64>,
     identities: attribution::Identities,
     pub(crate) private: bool,
+    pub(crate) audio_file: String,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
@@ -552,7 +553,8 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     };
     if row.manual_edit.is_some()
-        || row.correction.as_ref().is_some_and(|c| c.reason == "astra")
+        || new.resegment.is_none()
+            && row.correction.as_ref().is_some_and(|c| c.reason == "astra")
             && new
                 .correction
                 .as_ref()
@@ -632,6 +634,15 @@ impl Captions {
                         self.resolve_part(row.turn_id, i, part);
                     }
                 }
+                row.audio_file.clone_from(&self.audio_file);
+                row.private_audio = self.private
+                    || source == 0
+                        && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
+                            self.mute
+                                .exclusions(start, end)
+                                .iter()
+                                .any(|&(a, b)| a < end && b > start)
+                        });
                 row.span =
                     self.spans
                         .get(&(start, source))
@@ -752,6 +763,20 @@ impl Captions {
         }
         // A new ASR decode replaces a provisional Whisper block. Relabels
         // and display corrections never allocate an identity.
+        if let Some(group) = self
+            .turns
+            .get(&key)
+            .and_then(|r| r.resegment.as_ref())
+            .map(|s| s.group.clone())
+        {
+            for row in self
+                .turns
+                .values_mut()
+                .filter(|r| group.contains(&r.turn_id))
+            {
+                row.resegment = None;
+            }
+        }
         let mut row = TranscriptTurn::new(self.next_id + 1, &text);
         script_guard(&mut row, &self.languages);
         if row.visible().trim().is_empty() {

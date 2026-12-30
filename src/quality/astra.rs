@@ -50,6 +50,7 @@ pub(super) fn eligible(t: &Turn) -> bool {
         && !t.named_split()
         && t.layer.as_ref().is_none_or(|r| {
             r.manual_edit.is_none()
+                && r.resegment.is_none()
                 && r.correction
                     .as_ref()
                     .is_none_or(|e| e.source != "reinterpret")

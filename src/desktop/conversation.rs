@@ -1155,6 +1155,7 @@ pub(super) fn corrections(
         let Some((index, row)) = sent.iter().enumerate().find(|(_, r)| {
             r.turn_id == candidate["turn_id"].as_u64().unwrap_or(0)
                 && r.manual_edit.is_none()
+                && r.resegment.is_none()
                 && r.correction.is_none()
                 && r.raw_text.matches(&heard).count() == 1
         }) else {

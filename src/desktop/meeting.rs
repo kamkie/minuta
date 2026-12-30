@@ -867,6 +867,9 @@ impl Desktop {
                     }))
                     .into_any_element();
             };
+            if turns.get(i).is_some_and(store::TranscriptTurn::hidden) {
+                return slot.into_any_element();
+            }
             let (stamp, speaker, text) = actions::split_line(line);
             let mut r = div()
                 .flex()
@@ -896,7 +899,9 @@ impl Desktop {
                 );
             }
             if let Some(turn) = turns.get(i)
-                && (turn.correction.is_some() || turn.manual_edit.is_some())
+                && (turn.resegment.is_some()
+                    || turn.correction.is_some()
+                    || turn.manual_edit.is_some())
             {
                 r = r.child(correction_marker(
                     turn,

@@ -641,8 +641,22 @@ pub struct SpeakerPart {
     pub text: String,
 }
 
+/// The physical wording remains underneath this presentation layer. Every
+/// member, including an empty one, points to the same ordered source IDs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resegmentation {
+    pub group: Vec<u64>,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptTurn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resegment: Option<Resegmentation>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audio_file: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<TurnSpan>,
     pub turn_id: u64,
@@ -667,6 +681,9 @@ impl TranscriptTurn {
         Self {
             turn_id,
             span: None,
+            resegment: None,
+            audio_file: String::new(),
+            private_audio: false,
             raw_text: text.into(),
             display_text: text.into(),
             correction: None,
@@ -698,6 +715,9 @@ impl TranscriptTurn {
                 .is_some_and(|c| c.source == "repair" && c.reason == "short_reference")
     }
     pub fn evidence_text(&self) -> &str {
+        if self.resegment.is_some() {
+            return self.visible();
+        }
         if let Some(c) = &self.correction
             && c.source == "reference_spelling"
         {
@@ -714,7 +734,15 @@ impl TranscriptTurn {
         }
     }
     pub fn visible(&self) -> &str {
-        self.manual_edit.as_deref().unwrap_or(&self.display_text)
+        self.manual_edit.as_deref().unwrap_or_else(|| {
+            self.resegment
+                .as_ref()
+                .map_or(&self.display_text, |s| &s.text)
+        })
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.resegment.is_some() && self.visible().is_empty()
     }
 
     /// Keep word ownership across a correction confined to one speaker.
@@ -824,11 +852,14 @@ impl TranscriptTurn {
 
 /// Expand dialogue for readers, keeping the on-disk alignment key one line per ASR turn.
 pub fn dialogue(text: &str, rows: &[TranscriptTurn]) -> String {
-    if !rows.iter().any(|r| !r.dialogue.is_empty()) {
+    if !rows.iter().any(|r| !r.dialogue.is_empty() || r.hidden()) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     for (i, line) in text.split_inclusive('\n').enumerate() {
+        if rows.get(i).is_some_and(TranscriptTurn::hidden) {
+            continue;
+        }
         let body = line.trim_end_matches(['\r', '\n']);
         let sep = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
         if let Some(expanded) = rows.get(i).and_then(|r| r.dialogue_text(body, sep)) {
@@ -836,6 +867,12 @@ pub fn dialogue(text: &str, rows: &[TranscriptTurn]) -> String {
             out.push_str(&line[body.len()..]);
         } else {
             out.push_str(line)
+        }
+    }
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+        if out.ends_with('\r') {
+            out.pop();
         }
     }
     out
@@ -953,7 +990,10 @@ pub fn document(dir: &Path) -> Result<Document> {
         Err(e) => return Err(message(e)),
     };
     let mut turns = load_turns(dir, &transcript)?;
-    if turns.iter().any(|r| r.span.is_none()) {
+    if turns
+        .iter()
+        .any(|r| r.span.is_none() || r.audio_file.is_empty())
+    {
         crate::quality::restore_spans(dir, &transcript, &mut turns);
     }
     Ok(Document {

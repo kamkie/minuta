@@ -294,6 +294,7 @@ impl Turn {
 
     fn can_attribute(&self) -> bool {
         !self.astra_done
+            && self.layer.as_ref().is_none_or(|r| r.resegment.is_none())
             && !self.manual
             && !self.named_split()
             && self.source == 1
@@ -380,7 +381,7 @@ impl Turn {
             && adjacent
                 .layer
                 .as_ref()
-                .is_some_and(|row| row.manual_edit.is_none())
+                .is_some_and(|row| row.manual_edit.is_none() && row.resegment.is_none())
             && adjacent.text().split_whitespace().count() >= 2
     }
 
@@ -435,6 +436,7 @@ impl Turn {
                     || live::muted_line(&t.line)
                     || t.layer.as_ref().is_none_or(|r| {
                         r.manual_edit.is_some()
+                            || r.resegment.is_some()
                             || r.visible() != t.text()
                             || match &r.correction {
                                 Some(c) => c.source != "memory" && c.source != "repair",
@@ -571,7 +573,7 @@ impl Turn {
     }
 
     fn issue(&self, languages: &[String]) -> Option<&'static str> {
-        if self.repaired {
+        if self.repaired || self.layer.as_ref().is_some_and(|r| r.resegment.is_some()) {
             return None;
         }
         let text = self.text();
@@ -670,6 +672,38 @@ pub struct Sheet {
     trailing: bool,
 }
 impl Sheet {
+    // Another review or a later recording can consume the archive's single
+    // Undo slot. The physical wording still supplies a complete snapshot.
+    fn before_join(&self) -> Option<Self> {
+        let group = self
+            .turns
+            .iter()
+            .rev()
+            .filter_map(|t| t.layer.as_ref()?.resegment.as_ref())
+            .map(|s| &s.group)
+            .find(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| {
+                        self.turns.iter().filter_map(|t| t.layer.as_ref()).any(|r| {
+                            r.turn_id == *id
+                                && r.manual_edit.is_none()
+                                && r.resegment.as_ref().is_some_and(|s| s.group == **ids)
+                        })
+                    })
+            })?;
+        let mut earlier = self.clone();
+        for t in &mut earlier.turns {
+            if let Some(row) = &mut t.layer
+                && group.contains(&row.turn_id)
+            {
+                row.resegment = None;
+                let words = row.visible().to_owned();
+                t.line = t.format_line(t.speaker(), &words);
+            }
+        }
+        Some(earlier)
+    }
+
     fn render(&self) -> String {
         let sep = if self.crlf { "\r\n" } else { "\n" };
         let mut output = self
@@ -834,6 +868,8 @@ pub fn restore_spans(dir: &Path, text: &str, rows: &mut [store::TranscriptTurn])
         .iter_mut()
         .zip(archive.sheet.turns.iter().filter(|t| !t.line.is_empty()))
     {
+        row.audio_file.clone_from(&t.file);
+        row.private_audio |= t.private_audio || t.masked_speech();
         if row.span.is_none() && !t.estimated && t.end > t.start {
             row.span = Some(store::TurnSpan {
                 start: t.start,
@@ -924,6 +960,9 @@ impl Archive {
         {
             t.layer = Some(row);
         }
+        if data.undo.is_none() {
+            data.undo = data.sheet.before_join();
+        }
         Ok(data)
     }
     pub fn selected_audio(
@@ -937,28 +976,52 @@ impl Archive {
             "No aligned audio for this turn.",
             "Brak dopasowanego nagrania tej wypowiedzi.",
         );
-        let turn = if let Some((file, feed)) = active
+        let group = row.resegment.as_ref().map(|s| &s.group);
+        let mut sources = if let Some((file, feed)) = active
             && let Some(s) = row.span
         {
             let captions = feed.lock().unwrap();
             let offset = captions.offset_ms;
-            if s.start < offset || s.end <= s.start {
-                return Err(missing.into());
-            }
-            let muted_ranges = if s.source == 0 {
-                captions.mute.exclusions(s.start - offset, s.end - offset)
+            let spans = if let Some(ids) = group {
+                let current = captions.turns();
+                if current.get(index) != Some(row) {
+                    return Err(missing.into());
+                }
+                ids.iter()
+                    .map(|id| {
+                        current
+                            .iter()
+                            .find(|r| r.turn_id == *id && !r.private_audio && r.audio_file == file)
+                            .and_then(|r| r.span)
+                            .ok_or(missing)
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
             } else {
-                Vec::new()
+                vec![s]
             };
-            Turn {
-                muted_ranges,
-                file,
-                offset,
-                start: s.start,
-                end: s.end,
-                source: s.source,
-                ..Default::default()
-            }
+            spans
+                .into_iter()
+                .map(|span| {
+                    if span.start < offset || span.end <= span.start || span.source != s.source {
+                        return Err(missing);
+                    }
+                    Ok(Turn {
+                        muted_ranges: if span.source == 0 {
+                            captions
+                                .mute
+                                .exclusions(span.start - offset, span.end - offset)
+                        } else {
+                            Vec::new()
+                        },
+                        file: file.clone(),
+                        offset,
+                        start: span.start,
+                        end: span.end,
+                        source: span.source,
+                        ..Default::default()
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let archive: Self =
                 serde_json::from_slice(&fs::read(dir.join("quality.json")).map_err(|_| missing)?)
@@ -976,10 +1039,56 @@ impl Archive {
                             .is_none_or(|s| s.start == t.start && s.source == t.source)
                 })
                 .ok_or(missing)?;
-            context::for_clip(context, selected, &archive.sheet.turns);
-            selected.clone()
+            if let Some(ids) = group {
+                let mut sources = Vec::new();
+                for id in ids {
+                    let t = archive
+                        .sheet
+                        .turns
+                        .iter()
+                        .find(|t| {
+                            t.layer.as_ref().is_some_and(|r| {
+                                r.turn_id == *id
+                                    && r.resegment.as_ref().is_some_and(|s| s.group == *ids)
+                            })
+                        })
+                        .ok_or(missing)?;
+                    if t.file != selected.file
+                        || t.offset != selected.offset
+                        || t.source != selected.source
+                        || t.private_audio
+                        || t.masked_speech()
+                        || live::muted_line(&t.line)
+                        || t.end <= t.start
+                    {
+                        return Err(missing.into());
+                    }
+                    sources.push(t.clone());
+                }
+                sources
+            } else {
+                context::for_clip(context, selected, &archive.sheet.turns);
+                vec![selected.clone()]
+            }
         };
-        let duration = turn.end.saturating_sub(turn.start);
+        // Union the actual intervals. A bounding box could include unrelated
+        // speech in pauses, and concatenating overlaps would repeat samples.
+        sources.sort_by_key(|t| t.start);
+        let mut ranges: Vec<Turn> = Vec::new();
+        for t in sources {
+            if let Some(last) = ranges.last_mut()
+                && t.start <= last.end
+            {
+                last.end = last.end.max(t.end);
+                last.muted_ranges.extend(t.muted_ranges);
+            } else {
+                ranges.push(t);
+            }
+        }
+        let duration = ranges
+            .iter()
+            .map(|t| t.end.saturating_sub(t.start))
+            .sum::<u64>();
         if duration > 30_000 {
             return Err(crate::i18n::tr(
                 "This turn exceeds the 30-second repair limit.",
@@ -987,7 +1096,10 @@ impl Archive {
             )
             .into());
         }
-        let pcm = turn.read_clip(dir, true)?.pcm;
+        let mut pcm = Vec::new();
+        for turn in ranges {
+            pcm.extend(turn.read_clip(dir, true)?.pcm);
+        }
         if pcm.len() < 3600 || (pcm.len() as u64) < duration * 24 {
             return Err(crate::i18n::tr(
                 "Audio is incomplete. Try again shortly.",
@@ -1020,18 +1132,19 @@ impl Archive {
                     .filter(|old| *old != row)
                     .cloned()
             } else {
-                row.correction
-                    .as_ref()
-                    .filter(|e| {
-                        row.manual_edit.is_none() && e.source == "memory" && e.reason != "astra"
-                    })
-                    .map(|_| {
-                        let mut old = row.clone();
-                        old.correction = None;
-                        old.memory_edits.clear();
-                        old.display_text.clone_from(&old.raw_text);
-                        old
-                    })
+                let mut old = row.clone();
+                old.resegment = None;
+                if row.manual_edit.is_none()
+                    && row
+                        .correction
+                        .as_ref()
+                        .is_some_and(|e| e.source == "memory" && e.reason != "astra")
+                {
+                    old.correction = None;
+                    old.memory_edits.clear();
+                    old.display_text.clone_from(&old.raw_text);
+                }
+                (old != *row).then_some(old)
             };
             let Some(mut old) = old else { continue };
             t.line = t.format_line(t.speaker(), old.visible());
@@ -1090,6 +1203,10 @@ impl Archive {
         let mut issues = 0;
         let mut rows = Vec::new();
         for (id, t) in self.sheet.turns.iter().enumerate() {
+            if t.layer.as_ref().is_some_and(store::TranscriptTurn::hidden) {
+                line_index += 1;
+                continue;
+            }
             let issue = t.issue(&self.languages);
             let unnamed = t.source == 1
                 && !t.line.is_empty()
@@ -1204,7 +1321,19 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     archive.model = settings.model.clone();
     archive.undo = archive.before_live_corrections(c);
     if let Some(earlier) = &archive.undo {
-        store::keep_original(dir, &earlier.render())?;
+        // A resumed transcript can contain both CRLF and LF. Preserve the
+        // physical labels and original separators byte for byte.
+        let mut original = String::new();
+        for (line, turn) in text
+            .split_inclusive('\n')
+            .zip(earlier.turns.iter().filter(|t| !t.line.is_empty()))
+        {
+            let body = line.trim_end_matches(['\r', '\n']);
+            original.push_str(&body[..body.len() - store::TranscriptTurn::words(body).len()]);
+            original.push_str(turn.text());
+            original.push_str(&line[body.len()..]);
+        }
+        store::keep_original(dir, &original)?;
     }
     archive.save(dir)
 }
@@ -1527,6 +1656,7 @@ impl Archive {
                     && !t.astra_done
                     && t.layer.as_ref().is_none_or(|r| {
                         r.manual_edit.is_none()
+                            && r.resegment.is_none()
                             && (!latest
                                 || r.correction
                                     .as_ref()
@@ -1819,7 +1949,11 @@ impl Archive {
         let new_view = store::dialogue(&new, &layers);
         if new.replace("\r\n", "\n") == old.replace("\r\n", "\n") && prior_view == new_view {
             store::save_turns(dir, &layers)?;
-            return self.save(dir);
+            if let Err(e) = self.save(dir) {
+                store::save_turns(dir, &current.turns)?;
+                return Err(e);
+            }
+            return Ok(());
         }
         let export = dir.join("Minuta.md");
         let markdown = match fs::read_to_string(&export) {
@@ -1874,17 +2008,17 @@ impl Archive {
             store::replace(&path, old)?;
             return Err(e);
         }
-        if let Err(e) = store::save_turns(dir, &layers).and_then(|_| self.save(dir)) {
-            let previous = before
-                .sheet
-                .turns
-                .iter()
-                .filter_map(|t| t.layer.clone())
-                .collect::<Vec<_>>();
-            store::save_turns(dir, &previous)?;
+        let saved = store::save_turns(dir, &layers);
+        let changed_rows = saved.is_ok();
+        if let Err(e) = saved.and_then(|_| self.save(dir)) {
             store::replace(&path, old)?;
             if let Some((old, _)) = markdown {
                 store::replace(&export, old)?
+            }
+            // A failed atomic row replacement leaves the old rows intact.
+            // Restore them only if the subsequent archive write failed.
+            if changed_rows {
+                store::save_turns(dir, &current.turns)?;
             }
             return Err(e);
         }

@@ -46,7 +46,6 @@ enum Status {
     Stale,
     Locked,
     Invalid,
-    Unsupported,
 }
 
 struct Reject {
@@ -167,16 +166,15 @@ pub(super) struct Meeting<'a> {
     pub ms: u64,
 }
 
-/// Effects for the caller to apply. Each kind has its own field, so another
-/// operation, such as a speaker overlay, can add one independently.
+/// Effects for the caller to apply before publishing the receipt.
 #[derive(Default)]
 pub(super) struct Outcome {
     pub reply: Value,
     /// Topics or hints changed and need saving.
     pub board: bool,
     pub note: bool,
-    /// Complete replacement rows for corrected turns.
-    pub corrections: Vec<TranscriptTurn>,
+    /// One atomic replacement set, including emptied source rows.
+    pub transcript_changes: Vec<TranscriptTurn>,
 }
 
 type CallId = (String, String, String);
@@ -517,23 +515,20 @@ impl Engine {
             args,
             self.transcript.rev,
             |engine, base, op: transcript::TranscriptOp| {
-                if let transcript::TranscriptOp::Correct { turn_id, .. } = &op {
-                    engine.transcript.fresh(&transcript::key(*turn_id), base)?;
-                }
-                transcript::apply(m, &mut rows, op)
+                transcript::apply(m, &mut rows, op, &engine.transcript, base)
             },
         );
         let results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
         };
-        out.corrections = rows
+        out.transcript_changes = rows
             .iter()
             .zip(m.rows)
             .filter(|(new, old)| new != old)
             .map(|(new, _)| new.clone())
             .collect();
-        if !out.corrections.is_empty() {
+        if !out.transcript_changes.is_empty() {
             self.transcript.observe(
                 rows.iter()
                     .zip(m.transcript.lines())
@@ -541,7 +536,10 @@ impl Engine {
             );
             // The agent knows its own wording.
             for (row, line) in rows.iter().zip(m.transcript.lines()) {
-                if out.corrections.iter().any(|r| r.turn_id == row.turn_id)
+                if out
+                    .transcript_changes
+                    .iter()
+                    .any(|r| r.turn_id == row.turn_id)
                     && let Some(seen) = self.delivered.get_mut(&row.turn_id)
                 {
                     *seen = transcript::hash(row, line);
@@ -661,13 +659,20 @@ impl Engine {
                     Some(at) => at,
                     None => return failure("unknown_turn", ""),
                 },
-                None => m.rows.len().saturating_sub(limit),
+                None => m
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, r)| !r.hidden())
+                    .nth(limit - 1)
+                    .map_or(0, |(i, _)| i),
             };
-            state["turns"] = turns(m.transcript, m.rows, start)
+            let mut visible = turns(m.transcript, m.rows, start)
                 .into_iter()
-                .take(limit)
-                .collect();
-            state["more_turns"] = json!(m.rows.len().saturating_sub(start) > limit);
+                .filter(|t| t["hidden"] != true);
+            state["turns"] = visible.by_ref().take(limit).collect();
+            state["more_turns"] = json!(visible.next().is_some());
         }
         state
     }

@@ -516,7 +516,9 @@ impl Desktop {
             .iter()
             .zip(self.lines.iter())
             .zip(rows.iter().zip(self.turns.iter()))
-            .take_while(|((a, b), (r, s))| a == b && r.dialogue == s.dialogue)
+            .take_while(|((a, b), (r, s))| {
+                a == b && r.dialogue == s.dialogue && r.resegment == s.resegment
+            })
             .count();
         let ids = self
             .turns
@@ -714,11 +716,15 @@ impl Desktop {
                     && r.raw_text == update.raw_text
                     && r.manual_edit.is_none()
                     && match update.correction.as_ref() {
+                        _ if revise && update.resegment.is_some() => true,
                         Some(c) if c.source == "reference_spelling" => {
                             r.short_reference() && c.heard == r.display_text
                         }
                         Some(c) if c.source == "reinterpret" => true,
-                        _ => r.correction.is_none() || revise && agent_tools::revisable(r),
+                        _ => {
+                            r.resegment.is_none()
+                                && (r.correction.is_none() || revise && agent_tools::revisable(r))
+                        }
                     }
             }) else {
                 continue;
@@ -742,7 +748,12 @@ impl Desktop {
             return Ok(());
         }
         if let Some(id) = &self.id {
-            crate::correct_words(&self.backend, id, &accepted)?;
+            crate::correct_words(
+                &self.backend,
+                id,
+                &accepted,
+                (&self.transcript, &self.turns),
+            )?;
         }
         for term in terms {
             if crate::discovery::dictionary_term(&term)

@@ -1834,7 +1834,7 @@ fn live_corrections_of_a_resumed_meeting_survive_stop_and_reopen() {
     let doc = check(&text);
     assert_eq!(doc.turns[0].correction.as_ref().unwrap().heard, "ordred");
     let original = std::fs::read_to_string(dir.join("transcript-original.txt")).unwrap();
-    assert_eq!(lines(&original), lines(&raw));
+    assert_eq!(original, raw);
     let mut archive = Archive::load(dir, &text, 14_000, "en").unwrap();
     let view = archive.view();
     assert_eq!(view["undo"], true);
@@ -1850,6 +1850,126 @@ fn live_corrections_of_a_resumed_meeting_survive_stop_and_reopen() {
     assert!(doc.turns.iter().all(|r| r.correction.is_none()));
     let ids = |rows: &[TranscriptTurn]| rows.iter().map(|r| r.turn_id).collect::<Vec<_>>();
     assert_eq!(ids(&doc.turns), ids(&turns));
+}
+
+#[test]
+fn resegment_live_stop_export_audio_and_atomic_undo() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let file = "audio.wav";
+    let mut wav = hound::WavWriter::create(dir.join(file), crate::audio::SPEC).unwrap();
+    for ms in 0..1800 {
+        let value: i16 = match ms {
+            0..800 => 10,
+            800..1000 => 99,
+            _ => 20,
+        };
+        for _ in 0..24 {
+            wav.write_sample(0i16).unwrap();
+            wav.write_sample(value).unwrap();
+        }
+    }
+    wav.finalize().unwrap();
+    let feed = Captions::resume(String::new(), 0);
+    let mut c = feed.lock().unwrap();
+    c.audio_file = file.into();
+    for (start, end, text) in [
+        (0, 500, "dalsza"),
+        (400, 800, "krawędź,"),
+        (1000, 1800, "ta od nas"),
+    ] {
+        c.spans.insert((start, 1), (end, 400));
+        c.insert(start, 1, text);
+    }
+    c.checkpoint(dir);
+    let original = c.transcript();
+    let before = c.turns();
+    let mut rows = before.clone();
+    for (row, text) in rows.iter_mut().zip(["", "dalsza krawędź, ta od nas", ""]) {
+        row.resegment = Some(store::Resegmentation {
+            group: vec![1, 2, 3],
+            text: text.into(),
+        });
+    }
+    let blocker = dir.join("turns.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &rows).is_err());
+    assert_eq!(c.turns(), before);
+    let disk = store::document(dir).unwrap();
+    assert_eq!(disk.transcript, original);
+    assert_eq!(disk.turns, before);
+    std::fs::remove_dir(&blocker).unwrap();
+    c.correct_words(dir, &rows).unwrap();
+    let text = c.transcript();
+    assert_eq!(text.lines().count(), 3);
+    assert_eq!(store::document(dir).unwrap().turns, rows);
+    drop(c);
+    let expected = [vec![10; 19200], vec![20; 19200]].concat();
+    let clip =
+        |active| Archive::selected_audio(dir, 1, &rows[1], active, &mut String::new()).unwrap();
+    assert_eq!(clip(Some((file.into(), feed.clone()))), expected);
+    let mut settings = config();
+    settings.model = "whisper".into();
+    capture(dir, &feed.lock().unwrap(), file, &settings).unwrap();
+    store::save(
+        dir,
+        &store::Meeting {
+            private_meeting: false,
+            id: "20250102030405006".into(),
+            title: String::new(),
+            language: "pl".into(),
+            duration: 1800,
+            context: String::new(),
+            manual: String::new(),
+        },
+    )
+    .unwrap();
+    let doc = store::export(dir).unwrap();
+    assert_eq!(doc.turns, rows);
+    assert_eq!(clip(None), expected);
+    let projected = text.lines().nth(1).unwrap();
+    assert_eq!(store::dialogue(&text, &rows), projected);
+    assert_eq!(crate::notes::speech(&text, &rows), projected);
+    let md = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+    assert_eq!(md.matches("[00:00]").count(), 1, "{md}");
+    assert!(md.contains("dalsza krawędź, ta od nas"));
+    let mut archive = Archive::load(dir, &text, 1800, "pl").unwrap();
+    assert_eq!(archive.view()["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(archive.view()["rows"][0]["line_index"], 1);
+    assert_eq!(archive.view()["undo"], true);
+    // Resuming and stopping a second time consumes the recording snapshot.
+    // The overlay still carries all the information for the same Undo.
+    let resumed = Captions::resume(text.clone(), 1800);
+    resumed.lock().unwrap().prefix_turns = doc.turns.clone();
+    capture(dir, &resumed.lock().unwrap(), "audio-0002.wav", &settings).unwrap();
+    archive = Archive::load(dir, &text, 1800, "pl").unwrap();
+    assert_eq!(archive.view()["undo"], true);
+    let saved = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(archive.commit(dir, &saved, &text).is_err());
+    assert_eq!(store::document(dir).unwrap().turns, rows);
+    assert_eq!(std::fs::read_to_string(dir.join("Minuta.md")).unwrap(), md);
+    std::fs::remove_dir(&blocker).unwrap();
+    archive.commit(dir, &saved, &text).unwrap();
+    let restored = store::document(dir).unwrap();
+    assert_eq!(restored.transcript, original);
+    assert_eq!(restored.turns, before);
+    assert_eq!(
+        std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+        original.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .matches("[00:")
+            .count(),
+        3
+    );
 }
 
 #[test]

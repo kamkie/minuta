@@ -55,7 +55,7 @@ impl Live {
 
     pub fn serve(&mut self, call: &ToolCall) -> Value {
         let out = self.lend(|engine, m| engine.call(m, call));
-        for row in out.corrections {
+        for row in out.transcript_changes {
             let at = self
                 .rows
                 .iter()
@@ -495,14 +495,7 @@ fn delta_transcript_corrections_can_be_refined_but_never_override_people() {
     assert_eq!(
         statuses(&reply),
         [
-            "ok",
-            "locked",
-            "locked",
-            "locked",
-            "invalid",
-            "invalid",
-            "invalid",
-            "unsupported"
+            "ok", "locked", "locked", "locked", "invalid", "invalid", "invalid", "invalid"
         ]
     );
     let code = |i: usize| reply["results"][i]["code"].as_str().unwrap();
@@ -511,7 +504,7 @@ fn delta_transcript_corrections_can_be_refined_but_never_override_people() {
     assert_eq!(code(3), "reviewed_audio");
     assert_eq!(code(5), "heard_not_unique");
     assert_eq!(code(6), "low_confidence");
-    assert_eq!(code(7), "resegment_not_enabled");
+    assert_eq!(code(7), "invalid_params");
     assert_eq!(reply["new_rev"], base + 1);
     assert_eq!(
         live.rows[0].visible(),
@@ -1213,7 +1206,7 @@ fn delta_hints_need_a_recording_but_can_be_resolved_after_stop() {
 }
 
 #[test]
-fn delta_resegment_placeholder_matches_the_published_schema() {
+fn delta_resegment_matches_the_published_schema() {
     let schemas = json!(functions());
     let schema = schemas
         .as_array()
@@ -1222,27 +1215,199 @@ fn delta_resegment_placeholder_matches_the_published_schema() {
         .find(|t| t["name"] == spec::TRANSCRIPT)
         .unwrap()["inputSchema"]["properties"]["ops"]["items"]
         .clone();
-    let op = json!({"op":"resegment","turn_id":1});
+    let op = json!({"op":"resegment","turn_ids":[1,2],"rows":[{"turn_id":2,"text":"A B"}]});
     assert_eq!(schema["additionalProperties"], false);
     for key in schema["required"].as_array().unwrap() {
         assert!(!op[key.as_str().unwrap()].is_null());
     }
-    for (key, value) in op.as_object().unwrap() {
-        let kind = &schema["properties"][key]["type"];
-        assert_eq!(*kind == "integer", value.is_u64(), "{key}: {kind}");
-    }
+    let props = &schema["properties"];
+    assert_eq!(props["turn_ids"]["items"]["type"], "integer");
+    assert_eq!(props["rows"]["items"]["additionalProperties"], false);
+    assert_eq!(
+        props["rows"]["items"]["required"],
+        json!(["turn_id", "text"])
+    );
+    let namespace = json!(spec::tools());
+    let tool = namespace[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == spec::TRANSCRIPT)
+        .unwrap();
+    assert_eq!(tool["inputSchema"]["properties"]["ops"]["items"], schema);
     assert!(
         schema["properties"]["op"]["enum"]
             .as_array()
             .unwrap()
             .contains(&op["op"])
     );
-    let mut live = Live::new(TALK);
-    let before = live.rows.clone();
+    let mut live = aligned(&["A", "B"]);
     let rev = live.rev("transcript_rev");
     let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
-    assert_eq!(statuses(&reply), ["unsupported"]);
-    assert_eq!(reply["results"][0]["code"], "resegment_not_enabled");
-    assert_eq!(reply["new_rev"], rev);
-    assert_eq!(live.rows, before);
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(live.rows[0].hidden());
+    assert_eq!(live.rows[1].visible(), "A B");
+    let state = live.call(spec::GET_STATE, json!({"what":["turns"]}));
+    assert_eq!(state["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(state["turns"][0]["text"], "A B");
+    assert_eq!(state["turns"][0]["index"], 1);
+}
+
+fn aligned(words: &[&str]) -> Live {
+    let text = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("[00:{i:02}] Ada · {w}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut live = Live::new(&text);
+    for (i, r) in live.rows.iter_mut().enumerate() {
+        r.audio_file = "audio.wav".into();
+        let start = i as u64 * 1000;
+        r.span = Some(crate::store::TurnSpan {
+            start,
+            end: start + 800,
+            source: 1,
+        });
+    }
+    live
+}
+
+fn boundary(ids: &[u64], words: &[&str]) -> Value {
+    let rows = ids
+        .iter()
+        .zip(words)
+        .map(|(id, text)| json!({"turn_id":id,"text":text}))
+        .collect::<Vec<_>>();
+    json!({"op":"resegment","turn_ids":ids,"rows":rows})
+}
+
+#[test]
+fn delta_resegment_conserves_unicode_and_physical_evidence() {
+    for (before, after) in [
+        (
+            ["...ale kluczowe: dalsza", "krawędź, ta od nas pozostaje..."],
+            ["...ale kluczowe:", "dalsza krawędź, ta od nas pozostaje..."],
+        ),
+        (
+            ["...ale kluczowe: dalsza", "krawędź, ta od nas pozostaje..."],
+            ["...ale kluczowe.", "Dalsza krawędź, ta od nas pozostaje..."],
+        ),
+        (["Straße über", "Öl"], ["STRAẞE!", "Über Öl"]),
+        (["Příliš žluťoučký", "kůň"], ["Příliš", "Žluťoučký kůň"]),
+        (["Привет мир", "再見"], ["ПРИВЕТ", "Мир。再見"]),
+        (["寿司三", "つください"], ["寿司", "三つください。"]),
+    ] {
+        let mut live = aligned(&before);
+        let original = live.rows.clone();
+        let base = live.rev("transcript_rev");
+        let args = json!({"base_rev":base,"ops":[boundary(&[1,2], &after)]});
+        let reply = live.call_as("join", spec::TRANSCRIPT, args.clone());
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(live.call_as("join", spec::TRANSCRIPT, args), reply);
+        assert_eq!(live.rev("transcript_rev"), base + 1);
+        for (i, row) in live.rows.iter().enumerate() {
+            assert_eq!(row.visible(), after[i]);
+            assert_eq!(row.evidence_text(), after[i]);
+            assert!(row.supports(before[i]));
+            let mut underlying = row.clone();
+            assert_eq!(underlying.resegment.take().unwrap().group, [1, 2]);
+            assert_eq!(underlying, original[i]);
+        }
+    }
+}
+
+#[test]
+fn delta_resegment_rejects_invalid_groups_without_side_effects() {
+    for case in 0..18 {
+        let mut live = aligned(&["A", "ß", "C", "D", "E"]);
+        let mut op = boundary(&[1, 2], &["A ß"]);
+        match case {
+            0 => op = boundary(&[1, 2], &["A ss"]),
+            1 => op = boundary(&[1, 3], &["A C"]),
+            2 => live.transcript = live.transcript.replacen("Ada", "Ben", 1),
+            3 => live.rows[1].span.as_mut().unwrap().source = 0,
+            4 => live.rows[1].audio_file = "audio-0002.wav".into(),
+            5 => live.rows[1].manual_edit = Some("ß".into()),
+            6 => live.transcript = live.transcript.replace("Ada", crate::live::MUTED),
+            7 => live.transcript = live.transcript.replace("Ada", crate::live::COMMAND),
+            8 => live.rows[1].private_audio = true,
+            9 => live.rows[1].dialogue.push(crate::store::SpeakerPart {
+                start: 0,
+                speaker: "Bob".into(),
+                text: "ß".into(),
+            }),
+            10 => op["rows"] = json!([{"turn_id":1,"text":"A"},{"turn_id":1,"text":"ß"}]),
+            11 => op["rows"] = json!([{"turn_id":2,"text":"A"},{"turn_id":1,"text":"ß"}]),
+            12 => op["rows"][0]["turn_id"] = json!(3),
+            13 => op = boundary(&[1, 2], &["A\nß"]),
+            14 => op = boundary(&[1, 2, 3, 4, 5], &["A ß C D E"]),
+            15 => op = boundary(&[1], &["A"]),
+            16 => live.rows[0].span = None,
+            _ => {
+                live = aligned(&["!", "."]);
+                op = boundary(&[1, 2], &["", ""]);
+            }
+        }
+        let original = live.rows.clone();
+        let base = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
+        assert_eq!(reply["status"], "rejected", "case {case}: {reply}");
+        assert_eq!(live.rows, original);
+        assert_eq!(reply["new_rev"], base);
+    }
+}
+
+#[test]
+fn delta_resegment_checks_every_revision_and_composes_with_correct() {
+    let mut live = aligned(&["A", "B", "C", "D", "Rice", "and", "soja", "souce"]);
+    let base = live.rev("transcript_rev");
+    live.rows[3].span.as_mut().unwrap().end += 10;
+    let fix = json!({"op":"correct","turn_id":8,"heard":"souce","likely":"sauce","reason":"Audio","confidence":0.99});
+    let args = json!({"base_rev":base,"ops":[
+        boundary(&[1,2,3,4],&["A B C D"]),
+        boundary(&[1,2],&["wrong"]),
+        fix,
+        boundary(&[5,6,7,8],&["Rice and","soja sauce"])
+    ]});
+    let reply = live.call_as("mix", spec::TRANSCRIPT, args.clone());
+    assert_eq!(
+        statuses(&reply),
+        ["stale", "invalid", "ok", "ok"],
+        "{reply}"
+    );
+    assert_eq!(reply["status"], "partial");
+    assert_eq!(live.call_as("mix", spec::TRANSCRIPT, args), reply);
+    assert_eq!(live.rows[5].visible(), "soja sauce");
+    assert!(live.rows[6].hidden() && live.rows[7].hidden());
+    let state = live.call(spec::GET_STATE, json!({"what":["turns"],"limit":2}));
+    assert_eq!(state["turns"][0]["text"], "Rice and");
+    let base = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":6,"heard":"soja","likely":"soy","reason":"Audio","confidence":0.99});
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[fix]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.rows[5].visible(), "soy sauce");
+    assert_eq!(live.rows[5].raw_text, "and");
+}
+
+#[test]
+fn delta_resegment_tracks_hidden_sources_across_later_joins() {
+    let mut live = aligned(&["A", "B", "C", "D"]);
+    for op in [
+        boundary(&[1, 2], &["A B"]),
+        boundary(&[1, 3, 4], &["A", "B C D"]),
+    ] {
+        let base = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    assert!(live.rows[1].hidden() && live.rows[3].hidden());
+    for row in &live.rows {
+        assert_eq!(row.resegment.as_ref().unwrap().group, [1, 2, 3, 4]);
+    }
+    let base = live.rev("transcript_rev");
+    live.rows[1].private_audio = true;
+    let op = boundary(&[1, 3], &["A B C D"]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["stale"]);
 }

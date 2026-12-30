@@ -117,7 +117,13 @@ fn transcript() -> Value {
         "transcript_rev",
         json!({
             "op":choice(json!(["correct","resegment"]),
-                "correct: turn_id, heard, likely, reason, confidence. resegment is not available yet."),
+                "correct: turn_id, heard, likely, reason, confidence. resegment: turn_ids and rows. Move a sentence boundary without changing words."),
+            "turn_ids":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":4,
+                "description":"Adjacent visible captions in order, same speaker and channel."},
+            "rows":{"type":"array","minItems":1,"maxItems":4,
+                "description":"Complete new wording by input ID in increasing order. Omit an emptied ID or give it empty text.",
+                "items":{"type":"object","properties":{"turn_id":number("Input ID."),"text":text("One line.")},
+                    "required":["turn_id","text"],"additionalProperties":false}},
             "turn_id":number("Turn to correct."),
             "heard":text("Whole words occurring exactly once in the turn as currently displayed."),
             "likely":text("What was said, in the spoken language, up to 6 words."),
@@ -180,7 +186,7 @@ fn catalog() -> [Function; 5] {
         ),
         function(
             TRANSCRIPT,
-            "Correct misheard words in captions. The recognized text remains available for quotes.",
+            "Correct misheard words or move a sentence boundary across adjacent captions.",
             transcript(),
         ),
         function(
