@@ -106,7 +106,7 @@ fn options(cwd: &Path) -> ThreadOptions<'_> {
         runtime_workspace_roots: None,
         instructions: "Use the supplied context.",
         mode: ThreadMode::Persisted {
-            allowed_mcp: &["allowed"],
+            allowed_mcp: &[],
             web_search: WebSearch::Disabled,
         },
     }
@@ -206,16 +206,23 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
                 "dynamicTools":[f,{"type":"namespace","name":"notes","description":"Notes","tools":[f]}]
             })
         );
-        let p = peer.respond("mcpServerStatus/list", json!({"data":[
-            {"name":"allowed","runtimeStatus":"connected"},{"name":"global","runtimeStatus":"disabled"},
-            {"name":"project","runtimeStatus":null}],"nextCursor":"page2"})).await;
-        assert_eq!(p, json!({"threadId":"a","detail":"toolsAndAuthOnly"}));
-        let p = peer.respond("mcpServerStatus/list",
-            json!({"data":[{"name":"dotted.name","runtimeStatus":"disabled"}],"nextCursor":null})).await;
-        assert_eq!(
-            p,
-            json!({"threadId":"a","detail":"toolsAndAuthOnly","cursor":"page2"})
-        );
+        let mut names = HashSet::from(["global", "project", "dotted.name"]);
+        for _ in 0..3 {
+            let req = peer.request("mcpServerStatus/list").await;
+            let name = req["params"]["serverName"].as_str().unwrap();
+            assert!(names.remove(name));
+            let mut params = json!({"threadId":"a","serverName":name,"detail":"toolsAndAuthOnly"});
+            assert_eq!(req["params"], params);
+            peer.send(json!({"id":req["id"],"result":{"data":[{"name":name,"runtimeStatus":null}],"nextCursor":"page2"}})).await;
+            params["cursor"] = json!("page2");
+            let p = peer
+                .respond(
+                    "mcpServerStatus/list",
+                    json!({"data":[{"name":name,"runtimeStatus":"disabled"}],"nextCursor":null}),
+                )
+                .await;
+            assert_eq!(p, params);
+        }
     };
     tokio::join!(client, server);
 }
@@ -272,7 +279,7 @@ async fn resume_rename_update_inject_and_delete() {
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
     options.mode = ThreadMode::Persisted {
-        allowed_mcp: &["allowed"],
+        allowed_mcp: &[],
         web_search: WebSearch::Live,
     };
     let items = vec![
@@ -716,6 +723,7 @@ async fn unexpected_mcp_servers_are_rejected_after_start_and_resume() {
                 )
                 .await;
             assert_eq!(p["threadId"], "a");
+            assert_eq!(p["serverName"], "project");
             peer.unsubscribe().await;
         });
         assert_eq!(
@@ -726,6 +734,54 @@ async fn unexpected_mcp_servers_are_rejected_after_start_and_resume() {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn slow_allowed_server_does_not_delay_disabled_server_checks_on_start_or_resume() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let mut options = options(&cwd);
+    options.mode = ThreadMode::Persisted {
+        allowed_mcp: &["slow"],
+        web_search: WebSearch::Disabled,
+    };
+    let client = async {
+        assert_eq!(rpc.start_thread(&options, None).await.unwrap().id, "a");
+        rpc.unsubscribe("a").await.unwrap();
+        assert_eq!(rpc.resume("a", &options).await.unwrap().id, "a");
+    };
+    let server = async {
+        for method in ["thread/start", "thread/resume"] {
+            peer.respond(
+                "config/read",
+                json!({"config":{"mcp_servers":{"slow":{},"blocked":{}}}}),
+            )
+            .await;
+            let p = peer.respond(method, started(&cwd)).await;
+            assert_eq!(
+                p["config"]["mcp_servers"],
+                json!({"blocked":{"enabled":false}})
+            );
+            let req = peer.request("mcpServerStatus/list").await;
+            // A full listing would wait for the slow server's cold start.
+            if req["params"]["serverName"] != "blocked" {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+            assert_eq!(
+                req["params"],
+                json!({"threadId":"a","serverName":"blocked","detail":"toolsAndAuthOnly"})
+            );
+            peer.send(json!({"id":req["id"],"result":{"data":[{"name":"blocked","runtimeStatus":"disabled"}],"nextCursor":null}})).await;
+            if method == "thread/start" {
+                peer.unsubscribe().await;
+            }
+        }
+    };
+    timeout(MCP_TIMEOUT, async {
+        tokio::join!(client, server);
+    })
+    .await
+    .expect("waited for the allowed server");
 }
 
 #[tokio::test]
@@ -934,6 +990,100 @@ async fn check_resumed_usage(replay: bool) {
         peer.send(usage_event("new", 500, 20)).await;
     };
     tokio::join!(client, server);
+}
+
+#[tokio::test]
+async fn timed_out_resume_releases_its_known_subscription() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let (result, _) = tokio::join!(
+        rpc.open_thread(&options, None, Some("a"), Duration::from_millis(50)),
+        async {
+            peer.config(&cwd).await;
+            let request = peer.request("thread/resume").await;
+            assert_eq!(request["params"]["threadId"], "a");
+            peer.unsubscribe().await;
+        }
+    );
+    assert_eq!(result, Err(Fault::Timeout));
+}
+
+#[tokio::test]
+async fn late_thread_start_releases_orphan_without_blocking_another_call() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let (result, start) = tokio::join!(
+        rpc.open_thread(&options, None, None, Duration::from_millis(50)),
+        async {
+            peer.config(&cwd).await;
+            peer.request("thread/start").await
+        }
+    );
+    assert_eq!(result, Err(Fault::Timeout));
+    // Force pruning of abandoned waiters before the delayed response.
+    let (result, _) = tokio::join!(rpc.call("other", json!({})), async {
+        let other = peer.request("other").await;
+        peer.send(json!({"id":start["id"],"result":started(&cwd)}))
+            .await;
+        let cleanup = peer.request("thread/unsubscribe").await;
+        assert_eq!(cleanup["params"], json!({"threadId":"a"}));
+        assert_ne!(cleanup["id"], start["id"]);
+        assert_ne!(cleanup["id"], other["id"]);
+        peer.send(json!({"id":other["id"],"result":42})).await;
+        peer.send(json!({"id":cleanup["id"],"result":{"status":"unsubscribed"}}))
+            .await;
+    });
+    assert_eq!(result.unwrap(), 42);
+}
+
+#[tokio::test]
+async fn cancelled_turn_start_still_bills_late_usage_on_resumed_threads() {
+    for notification_first in [false, true] {
+        let (rpc, mut events, mut peer, _) = connect(WAIT);
+        let cwd = std::env::current_dir().unwrap();
+        let options = options(&cwd);
+        let (result, _) = tokio::join!(rpc.resume("a", &options), async {
+            peer.config(&cwd).await;
+            peer.respond("thread/resume", started(&cwd)).await;
+            peer.mcp().await;
+        });
+        result.unwrap();
+        // Drop the caller once we know the server has received turn/start.
+        let start = tokio::select! {
+            req = peer.request("turn/start") => req,
+            result = rpc.start_turn(high_turn()) => panic!("unexpected early result {result:?}"),
+        };
+        let (result, _) = tokio::join!(
+            rpc.set_name("a", "New"),
+            peer.respond("thread/name/set", json!({}))
+        );
+        result.unwrap();
+        let reply = json!({"id":start["id"],"result":{"turn":{"id":"local"}}});
+        if notification_first {
+            peer.send(
+                json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"local"}}}),
+            )
+            .await;
+            event(&mut events, "turn/started").await;
+        } else {
+            peer.send(reply.clone()).await;
+        }
+        peer.send(usage_event("local", 480, 120)).await;
+        let usage = event(&mut events, "thread/tokenUsage/updated").await;
+        assert_eq!(usage.usage_delta, Some(json!({"totalTokens":120})));
+        if notification_first {
+            peer.send(reply).await;
+        }
+        peer.send(usage_event("old", 360, 70)).await;
+        assert_eq!(
+            event(&mut events, "thread/tokenUsage/updated")
+                .await
+                .usage_delta,
+            None
+        );
+    }
 }
 
 #[tokio::test]

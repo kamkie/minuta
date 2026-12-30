@@ -1,4 +1,4 @@
-use super::{Event, Fault, Request, ToolHandler};
+use super::{Event, Fault, Request, ToolHandler, nonempty};
 use crate::quality::astra_codex::usage_delta;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -46,6 +46,14 @@ async fn write(
     writer.shutdown().await
 }
 
+// Start responses have effects on this connection even after the caller
+// stops waiting. Keep those IDs until the server answers or disconnects.
+enum FollowUp {
+    TurnStart(String),
+    ThreadStart,
+    None,
+}
+
 async fn read(
     reader: impl AsyncRead + Unpin,
     mut requests: UnboundedReceiver<Request>,
@@ -81,9 +89,13 @@ async fn read(
                     if request.method == "thread/resume" && let Some(id) = thread {
                         usage.insert(id.to_owned(), Usage::resumed());
                     }
-                    let starting = thread.filter(|_| request.method == "turn/start").map(str::to_owned);
-                    pending.insert(next_id, (reply, starting));
-                    pending.retain(|_, (tx, _)| !tx.is_closed());
+                    let follow_up = match (request.method, thread) {
+                        ("turn/start", Some(id)) => FollowUp::TurnStart(id.to_owned()),
+                        ("thread/start", _) => FollowUp::ThreadStart,
+                        _ => FollowUp::None,
+                    };
+                    pending.insert(next_id, (reply, follow_up));
+                    pending.retain(|_, (tx, action)| !tx.is_closed() || !matches!(action, FollowUp::None));
                 }
                 let _ = out.send(message);
             }
@@ -103,7 +115,7 @@ async fn read(
                 line.clear();
                 let Some(method) = message["method"].as_str() else {
                     if let Some(id) = message["id"].as_u64()
-                        && let Some((reply, starting)) = pending.remove(&id)
+                        && let Some((reply, action)) = pending.remove(&id)
                     {
                         let result = if let Some(error) = message.get_mut("error") {
                             Err(Fault::Server(error.take()))
@@ -112,12 +124,22 @@ async fn read(
                                 .map(Value::take)
                                 .ok_or(Fault::Protocol("result"))
                         };
-                        if let (Some(thread), Ok(response)) = (starting, &result)
-                            && let Some(state) = usage.get_mut(&thread)
+                        if let (FollowUp::TurnStart(thread), Ok(response)) = (&action, &result)
+                            && let Some(state) = usage.get_mut(thread)
                         {
                             state.started(response);
                         }
-                        let _ = reply.send(result);
+                        if let Err(Ok(orphan)) = reply.send(result)
+                            && matches!(action, FollowUp::ThreadStart)
+                            && let Ok(thread) = nonempty(&orphan["thread"]["id"], "thread.id")
+                        {
+                            // Best effort only. Allocate a distinct request ID
+                            // and let the reader ignore its eventual response.
+                            next_id += 1;
+                            let _ = out.send(json!({
+                                "id":next_id, "method":"thread/unsubscribe", "params":{"threadId":thread}
+                            }));
+                        }
                     }
                     continue;
                 };
@@ -136,7 +158,7 @@ async fn read(
                         if method == "thread/tokenUsage/updated" {
                             usage_delta = usage.entry(thread.to_owned()).or_default().increment(&params);
                         } else if method == "turn/started"
-                            && pending.values().any(|(_, id)| id.as_deref() == Some(thread))
+                            && pending.values().any(|(_, action)| matches!(action, FollowUp::TurnStart(id) if id == thread))
                             && let Some(state) = usage.get_mut(thread)
                         {
                             state.started(&params);

@@ -2,7 +2,7 @@
 //! The caller owns the event stream independently of outstanding RPCs.
 use super::astra_codex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -340,7 +340,7 @@ impl Rpc {
 
     // Reading effective configuration includes project layers without starting
     // any servers. Keep each server name as one literal key, including dots.
-    async fn disabled_servers(&self, cwd: &Path, allowed: &[&str]) -> Result<Value> {
+    async fn disabled_servers(&self, cwd: &Path, allowed: &[&str]) -> Result<Map<String, Value>> {
         let response = self
             .call_with_timeout(
                 "config/read",
@@ -351,7 +351,7 @@ impl Rpc {
         let config = response["config"]
             .as_object()
             .ok_or(Fault::Protocol("config"))?;
-        let mut disabled = json!({});
+        let mut disabled = Map::new();
         if let Some(servers) = config.get("mcp_servers") {
             for name in servers
                 .as_object()
@@ -359,28 +359,50 @@ impl Rpc {
                 .keys()
             {
                 if !allowed.contains(&name.as_str()) {
-                    disabled[name] = json!({"enabled":false});
+                    disabled.insert(name.clone(), json!({"enabled":false}));
                 }
             }
         }
         Ok(disabled)
     }
 
-    async fn verify_servers(&self, id: &str, allowed: &[&str], disabled: &Value) -> Result<()> {
+    async fn verify_servers(
+        &self,
+        id: &str,
+        allowed: &[&str],
+        disabled: &Map<String, Value>,
+    ) -> Result<()> {
+        // An unfiltered list waits for every enabled MCP server to finish
+        // starting. Named lookups reuse the thread's individual connections.
+        for name in disabled.keys() {
+            self.verify_status(id, Some(name), disabled).await?;
+        }
+        if allowed.is_empty() {
+            self.verify_status(id, None, disabled).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_status(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        disabled: &Map<String, Value>,
+    ) -> Result<()> {
         let mut params = json!({"threadId":id,"detail":"toolsAndAuthOnly"});
+        if let Some(name) = target {
+            params["serverName"] = json!(name);
+        }
         let mut seen = HashSet::new();
         loop {
             let page = self.call("mcpServerStatus/list", params.clone()).await?;
             for server in page["data"].as_array().ok_or(Fault::Protocol("data"))? {
                 let name = nonempty(&server["name"], "name")?;
-                if allowed.contains(&name) {
-                    continue;
-                }
                 // Disabled entries can remain in the catalog. An unavailable
                 // runtime status alone is not evidence that a server is off.
                 let inactive = match server["runtimeStatus"].as_str() {
                     Some("disabled") => true,
-                    Some("notStarted") | None => disabled.get(name).is_some(),
+                    Some("notStarted") | None => disabled.contains_key(name),
                     _ => false,
                 };
                 if !inactive
@@ -408,11 +430,12 @@ impl Rpc {
         options: &ThreadOptions<'_>,
         tools: Option<&[ToolSpec]>,
     ) -> Result<Thread> {
-        self.open_thread(options, tools, None).await
+        self.open_thread(options, tools, None, CALL_TIMEOUT).await
     }
 
     pub async fn resume(&self, id: &str, options: &ThreadOptions<'_>) -> Result<Thread> {
-        self.open_thread(options, None, Some(id)).await
+        self.open_thread(options, None, Some(id), CALL_TIMEOUT)
+            .await
     }
 
     async fn open_thread(
@@ -420,6 +443,7 @@ impl Rpc {
         options: &ThreadOptions<'_>,
         tools: Option<&[ToolSpec]>,
         resume: Option<&str>,
+        limit: Duration,
     ) -> Result<Thread> {
         let cwd = normalize_cwd(options.cwd)?;
         let mut params = json!({
@@ -449,8 +473,8 @@ impl Rpc {
             } => {
                 let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
                 params["config"]["web_search"] = json!(web_search);
-                if disabled != json!({}) {
-                    params["config"]["mcp_servers"] = disabled.clone();
+                if !disabled.is_empty() {
+                    params["config"]["mcp_servers"] = Value::Object(disabled.clone());
                 }
                 if resume.is_none() {
                     params["ephemeral"] = json!(false);
@@ -476,7 +500,15 @@ impl Rpc {
             }
         };
 
-        let response = self.call(method, params).await.map_err(writer_error)?;
+        let response = match self.call_with_timeout(method, params, limit).await {
+            Err(Fault::Timeout) => {
+                if let Some(id) = resume {
+                    let _ = self.unsubscribe(id).await;
+                }
+                return Err(Fault::Timeout);
+            }
+            result => result.map_err(writer_error)?,
+        };
         let id = nonempty(&response["thread"]["id"], "thread.id")
             .ok()
             .or(resume)
