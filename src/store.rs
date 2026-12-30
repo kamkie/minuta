@@ -349,11 +349,12 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
     let rows = load_turns(dir, &old)?;
     let members = relabel_group(&mut new, &rows, index, expected, name)?;
     let mut next = rows.clone();
-    let clear = next.get_mut(index).is_some_and(|row| {
-        let changed = !row.dialogue.is_empty();
-        row.dialogue.clear();
-        changed
-    });
+    for &i in &members {
+        if let Some(row) = next.get_mut(i) {
+            row.lock_speaker();
+        }
+    }
+    let clear = rows != next;
     let export = dir.join("Minuta.md");
     let markdown = match fs::read_to_string(&export) {
         Ok(mut md) => {
@@ -695,6 +696,14 @@ pub struct SpeakerPart {
     pub text: String,
 }
 
+/// A live speaker edit keeps the prior label and split for Stop and recovery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attribution {
+    pub speaker: String,
+    pub previous: String,
+    pub dialogue: Vec<SpeakerPart>,
+}
+
 /// The physical wording remains underneath this presentation layer. Every
 /// member, including an empty one, points to the same ordered source IDs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -711,6 +720,10 @@ pub struct TranscriptTurn {
     pub prior_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mixed_voices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Attribution>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speaker_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resegment: Option<Resegmentation>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -743,6 +756,8 @@ impl TranscriptTurn {
             span: None,
             prior_evidence: Vec::new(),
             mixed_voices: false,
+            attribution: None,
+            speaker_locked: false,
             resegment: None,
             audio_file: String::new(),
             private_audio: false,
@@ -755,6 +770,42 @@ impl TranscriptTurn {
             dialogue: Vec::new(),
         }
     }
+    pub fn lock_speaker(&mut self) {
+        self.dialogue.clear();
+        self.attribution = None;
+        self.speaker_locked = true;
+    }
+
+    pub fn named_split(&self) -> bool {
+        self.dialogue
+            .iter()
+            .any(|part| !crate::speakers::automatic_label(&part.speaker))
+    }
+
+    pub fn attributes(&self, old: &Self) -> bool {
+        self.attribution.is_some()
+            && (self.attribution != old.attribution || self.dialogue != old.dialogue)
+    }
+
+    /// Apply a staged label only when this patch changes attribution. A later
+    /// wording correction must respect the current live or manually edited label.
+    pub fn patched_line(&self, old: &Self, line: &str) -> Option<String> {
+        let (label, _) = Self::split_body(line)?;
+        if self.attributes(old)
+            && let Some(edit) = &self.attribution
+        {
+            let (stamp, _) = label.split_once("] ")?;
+            return Some(format!("{stamp}] {} · {}", edit.speaker, self.visible()));
+        }
+        Some(format!("{label} · {}", self.visible()))
+    }
+
+    pub fn undo_attribution(&mut self) -> Option<String> {
+        let edit = self.attribution.take()?;
+        self.dialogue = edit.dialogue;
+        Some(edit.previous)
+    }
+
     // A user edit supersedes an outcome, while the original quote remains in history.
     pub fn supports_result(&self, quote: &str) -> bool {
         self.manual_edit
@@ -1103,10 +1154,19 @@ pub fn physical_text<'a>(text: &str, rows: impl Iterator<Item = &'a TranscriptTu
     for (line, row) in text.split_inclusive('\n').zip(rows) {
         let body = line.trim_end_matches(['\r', '\n']);
         if let Some((label, _)) = TranscriptTurn::split_body(body) {
-            out.push_str(label);
+            if let Some(edit) = &row.attribution
+                && let Some((stamp, name)) = label.split_once("] ")
+                && name == edit.speaker
+            {
+                out.push_str(stamp);
+                out.push_str("] ");
+                out.push_str(&edit.previous);
+            } else {
+                out.push_str(label);
+            }
             out.push_str(" · ");
         }
-        out.push_str(if row.resegment.is_some() {
+        out.push_str(if row.resegment.is_some() || row.attribution.is_some() {
             &row.raw_text
         } else {
             row.visible()

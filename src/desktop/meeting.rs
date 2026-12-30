@@ -1380,6 +1380,56 @@ impl Desktop {
             .child(items.min_h_0())
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
+    fn lag_color(delay: u64, pending: Option<usize>, cx: &App) -> Hsla {
+        let c = cx.theme().colors;
+        match pending {
+            Some(0) => c.success,
+            _ if delay >= 60 => c.danger,
+            _ if delay >= 30 => c.warning,
+            _ => c.muted_foreground,
+        }
+    }
+
+    fn lag_strip(&self, cx: &Context<Self>) -> Div {
+        let mut pending = 0;
+        let mut oldest = None;
+        let mut audio = None;
+        let mut now = self.ms();
+        for (row, line) in self.turns.iter().zip(self.lines.iter()) {
+            if row.hidden() || row.private_audio || live::muted_line(line) {
+                continue;
+            }
+            if let Some(span) = row.span {
+                now = now.max(span.end);
+            }
+            if !self.session.drafts.covered.contains(&row.turn_id) {
+                pending += 1;
+                oldest = oldest.or_else(|| caption_ms(row, line));
+            }
+            if audio.is_none() && self.audio_pending(row) {
+                audio = caption_ms(row, line);
+            }
+        }
+        let seconds = |start: Option<u64>| now.saturating_sub(start.unwrap_or(now)) / 1000;
+        let tag = |id: &'static str, delay, turns| {
+            let label = resources::lag_label(delay, turns);
+            self.small(label.clone())
+                .id(id)
+                .test_support()
+                .aria_label(label)
+                .text_color(Self::lag_color(delay, turns, cx))
+                .truncate()
+                .min_w_0()
+        };
+        row()
+            .gap_2()
+            .min_w_0()
+            .child(tag("analysis-lag", seconds(oldest), Some(pending)))
+            .when(seconds(audio) >= 15, |d| {
+                d.child(tag("audio-lag", seconds(audio), None))
+            })
+    }
+
     fn astra_progress(&self) -> String {
         let name = if self.agent().is_some() {
             "Astra Agent"
@@ -1433,6 +1483,7 @@ impl Desktop {
         let mut header_height = if h <= 700. { 99. } else { 117. };
         let warning = self.audio_status();
         let show_astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
+        let show_lag = self.recording && self.analysis_enabled();
         if self.prefs.metrics {
             let inner = width - 20.;
             let mut meters = row().gap_2().h(px(30.)).min_w_0();
@@ -1475,6 +1526,9 @@ impl Desktop {
                         d.child(self.small(tr("No signal", "Brak sygnału")).truncate())
                     });
             }
+            if show_lag && !show_astra {
+                meters = meters.child(self.lag_strip(cx));
+            }
             // Leave room for both inputs and their no-signal warnings.
             let together = inner >= 1020.;
             let (bill, bill_height) = self.bill(if together { inner - 420. } else { inner }, cx);
@@ -1492,10 +1546,17 @@ impl Desktop {
         } else if !show_astra || warning.is_some() {
             head = head
                 .child(
-                    self.small(warning.unwrap_or_default())
+                    row()
+                        .gap_2()
                         .h(px(18.))
-                        .truncate()
-                        .text_color(c.primary),
+                        .child(
+                            self.small(warning.unwrap_or_default())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(c.primary),
+                        )
+                        .when(show_lag && !show_astra, |d| d.child(self.lag_strip(cx))),
                 )
                 .mb_1();
             header_height += 22.;
@@ -1510,26 +1571,24 @@ impl Desktop {
                 .h(px(22.))
                 .truncate()
                 .text_color(c.primary);
-            head = if let Some(agent) = self.agent().filter(|a| a.running()) {
+            let mut strip = row()
+                .gap_1p5()
+                .h(px(22.))
+                .child(progress.flex_1().min_w_0())
+                .when(show_lag, |d| d.child(self.lag_strip(cx)));
+            if let Some(agent) = self.agent().filter(|a| a.running()) {
                 let (action, label, short) = if agent.answering() {
                     (A::StopAnswer, t("Stop answer"), t("Stop answer"))
                 } else {
                     (A::SkipTurn, t("Skip this update"), t("Skip"))
                 };
-                head.child(
-                    row()
-                        .gap_1p5()
+                strip = strip.child(
+                    self.control(action, label, false, true, cx)
                         .h(px(22.))
-                        .child(progress.flex_1().min_w_0())
-                        .child(
-                            self.control(action, label, false, true, cx)
-                                .h(px(22.))
-                                .child(short),
-                        ),
-                )
-            } else {
-                head.child(progress)
-            };
+                        .child(short),
+                );
+            }
+            head = head.child(strip);
             header_height += 22.;
         }
         let mut panes = div()
@@ -1988,7 +2047,21 @@ impl Desktop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{caption_ms, store};
+    use super::{ActiveTheme, Desktop, caption_ms, store};
+
+    #[gpui_kit::test]
+    fn lag_color_tracks_backlog_thresholds(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |_, _, cx| {
+            let c = cx.theme().colors;
+            assert_eq!(Desktop::lag_color(75, Some(0), cx), c.success);
+            assert_eq!(Desktop::lag_color(29, Some(1), cx), c.muted_foreground);
+            assert_eq!(Desktop::lag_color(30, Some(3), cx), c.warning);
+            assert_eq!(Desktop::lag_color(59, None, cx), c.warning);
+            assert_eq!(Desktop::lag_color(60, None, cx), c.danger);
+            assert_eq!(Desktop::lag_color(75, Some(8), cx), c.danger);
+        });
+    }
     #[test]
     fn legacy_voice_positions_use_meeting_elapsed_time() {
         let row = store::TranscriptTurn::new(1, "Later");

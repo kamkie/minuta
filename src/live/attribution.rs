@@ -58,6 +58,7 @@ impl Captions {
             || row.visible() != text
             || row.manual_edit.is_some()
             || row.resegment.is_some()
+            || row.attribution.is_some()
             || !row.dialogue.is_empty()
         {
             return false;

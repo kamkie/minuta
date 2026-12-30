@@ -34,11 +34,37 @@ pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
         .expect("registered Lucide icon")
 }
 
+pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
+    let lang = crate::i18n::current();
+    if pending == Some(0) {
+        return t("Caught up").into();
+    }
+    let duration = if seconds < 60 {
+        localized_format!(lang, "{seconds}s", "{seconds} s")
+    } else {
+        localized_format!(lang, "{}m {}s", "{}m {}s", seconds / 60, seconds % 60)
+    };
+    match pending {
+        None => localized_format!(lang, "Audio {duration} behind", "Audio {duration} w tyle"),
+        Some(1) => localized_format!(
+            lang,
+            "{duration} behind · 1 turn",
+            "{duration} w tyle · 1 wyp."
+        ),
+        Some(n) => localized_format!(
+            lang,
+            "{duration} behind · {n} turns",
+            "{duration} w tyle · {n} wyp."
+        ),
+    }
+}
+
 pub(super) fn t(key: &str) -> &str {
     if crate::i18n::current() == crate::i18n::Language::English {
         return key;
     }
     match key {
+        "Caught up" => "Nadąża",
         "Microphone processing" => "Przetwarzanie mikrofonu",
         "Speaker echo suppression" => "Eliminacja echa głośników",
         "Needs both microphone and computer audio." => "Wymaga mikrofonu i dźwięku komputera.",

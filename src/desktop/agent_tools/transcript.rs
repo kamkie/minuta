@@ -1,7 +1,7 @@
 //! Reversible wording corrections proposed by the agent. The recognized text
 //! stays in raw_text, so evidence quotes survive every correction.
 use super::{Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
-use crate::store::{Correction, Resegmentation, TranscriptTurn};
+use crate::store::{self, Attribution, Correction, Resegmentation, SpeakerPart, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -19,10 +19,23 @@ pub(super) enum TranscriptOp {
         #[serde(default)]
         vocabulary: Option<bool>,
     },
+    Attribute {
+        turn_id: u64,
+        speaker: Option<String>,
+        parts: Option<Vec<Part>>,
+        reason: String,
+    },
     Resegment {
         turn_ids: Vec<u64>,
         rows: Vec<OutputRow>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Part {
+    speaker: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +83,8 @@ pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
             &row.audio_file,
             row.span,
             row.private_audio,
+            row.speaker_locked,
+            &row.attribution,
             stamp,
         )),
         speaker: named.then(|| fingerprint(&speaker)),
@@ -278,6 +293,150 @@ impl Wording {
     }
 }
 
+fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {
+    if row.attributes(old)
+        && let Some(edit) = &row.attribution
+    {
+        return &edit.speaker;
+    }
+    crate::desktop::actions::split_line(line).1
+}
+
+fn remote_label(name: &str) -> Result<String, Reject> {
+    if name.chars().any(char::is_control) {
+        return Err(Reject::invalid("invalid_speaker", ""));
+    }
+    let name = name.trim();
+    if crate::live::unattributed(name)
+        || (crate::speakers::number(name).is_none() && store::validate_speaker(name).is_err())
+    {
+        return Err(Reject::invalid(
+            "invalid_speaker",
+            "Use a numbered voice or a remote name.",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn split_parts(
+    row: &TranscriptTurn,
+    span: store::TurnSpan,
+    parts: Vec<Part>,
+) -> Result<Vec<SpeakerPart>, Reject> {
+    if !(2..=4).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.text.trim().is_empty() || p.text.chars().any(char::is_control))
+    {
+        return Err(Reject::invalid(
+            "invalid_parts",
+            "Supply 2-4 nonempty parts.",
+        ));
+    }
+    let text = row.visible();
+    let changed = || {
+        Reject::invalid(
+            "wording_changed",
+            "Copy the exact words in order. Use correct first for wording changes.",
+        )
+    };
+    if !Wording::from_rows(std::iter::once(text))
+        .conserved(Wording::from_rows(parts.iter().map(|p| p.text.trim())))
+    {
+        return Err(changed());
+    }
+    // Preserve the literal caption, including separators at cuts and scripts
+    // without spaces. The reader expands parts only if they concatenate exactly.
+    let mut rest = text;
+    let mut dialogue = Vec::new();
+    for part in parts {
+        let next = rest
+            .trim_start()
+            .strip_prefix(part.text.trim())
+            .ok_or_else(changed)?
+            .trim_start();
+        let elapsed = (span.end - span.start) as u128 * (text.len() - rest.len()) as u128
+            / text.len() as u128;
+        dialogue.push(SpeakerPart {
+            start: span.start + elapsed as u64,
+            speaker: remote_label(&part.speaker)?,
+            text: rest[..rest.len() - next.len()].to_owned(),
+        });
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err(changed());
+    }
+    if dialogue.iter().all(|p| p.speaker == dialogue[0].speaker) {
+        return Err(Reject::invalid(
+            "same_speaker",
+            "Use at least two speakers.",
+        ));
+    }
+    Ok(dialogue)
+}
+
+fn attribute(
+    m: &Meeting,
+    rows: &mut [TranscriptTurn],
+    id: u64,
+    speaker: Option<String>,
+    parts: Option<Vec<Part>>,
+    reason: String,
+) -> Op {
+    let i = rows
+        .iter()
+        .position(|r| r.turn_id == id)
+        .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+    let row = &mut rows[i];
+    let line = m
+        .transcript
+        .lines()
+        .nth(i)
+        .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+    let current = staged_speaker(row, &m.rows[i], line);
+    let span = row
+        .span
+        .filter(|s| s.source == 1 && s.start < s.end)
+        .ok_or_else(|| Reject::locked("remote_only", ""))?;
+    if !m.writable
+        || row.private_audio
+        || crate::live::local(current)
+        || row.manual_edit.is_some()
+        || row.speaker_locked
+        || row.named_split()
+        || row.resegment.is_some()
+        || !(crate::speakers::automatic_label(current) || crate::live::unattributed(current))
+    {
+        return Err(Reject::locked(
+            "protected_speaker",
+            "Only provisional remote speakers can change.",
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(Reject::invalid("missing_reason", ""));
+    }
+    let (label, dialogue) = match (speaker, parts) {
+        (Some(name), None) => (remote_label(&name)?, vec![]),
+        (None, Some(parts)) => ("Rozmówcy".to_owned(), split_parts(row, span, parts)?),
+        _ => {
+            return Err(Reject::invalid(
+                "invalid_params",
+                "Choose speaker or parts.",
+            ));
+        }
+    };
+    let previous = current.to_owned();
+    let edit = row.attribution.get_or_insert_with(|| Attribution {
+        speaker: String::new(),
+        previous,
+        dialogue: row.dialogue.clone(),
+    });
+    edit.speaker = label;
+    row.dialogue = dialogue;
+    Ok(json!({"turn_id":id, "speaker":edit.speaker, "parts":row.dialogue}))
+}
+
 fn resegment(
     m: &Meeting,
     rows: &mut [TranscriptTurn],
@@ -352,7 +511,7 @@ fn resegment(
         if !row.dialogue.is_empty() {
             return Err(Reject::locked("dialogue", ""));
         }
-        let speaker = crate::desktop::actions::split_line(line).1;
+        let speaker = staged_speaker(row, &m.rows[i], line);
         if row.mixed_voices || crate::live::unattributed(speaker) {
             return Err(Reject::locked(
                 "unattributed",
@@ -429,6 +588,15 @@ pub(super) fn apply(
     base: u64,
 ) -> Op {
     let (turn_id, heard, likely, reason, confidence, vocabulary) = match op {
+        TranscriptOp::Attribute {
+            turn_id,
+            speaker,
+            parts,
+            reason,
+        } => {
+            ledger.fresh(&key(turn_id), base)?;
+            return attribute(m, rows, turn_id, speaker, parts, reason);
+        }
         TranscriptOp::Resegment {
             turn_ids,
             rows: output,

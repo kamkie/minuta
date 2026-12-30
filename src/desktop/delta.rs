@@ -293,6 +293,10 @@ impl Desktop {
         if speech != crate::notes::speech(&lines[..end].join("\n"), &covered[..end]) {
             return;
         }
+        self.session
+            .drafts
+            .covered
+            .extend(covered[..end].iter().map(|r| r.turn_id));
         let note = &delta.engine.note;
         self.session.drafts.updated_ms = Some(now);
         self.session.drafts.title = titled(note);

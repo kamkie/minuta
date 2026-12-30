@@ -623,13 +623,26 @@ impl Engine {
             .map(|(new, _)| new.clone())
             .collect();
         if !out.transcript_changes.is_empty() {
+            let lines = rows
+                .iter()
+                .zip(m.rows)
+                .zip(m.transcript.lines())
+                .map(|((row, old), line)| {
+                    if row.attributes(old)
+                        && let Some(next) = row.patched_line(old, line)
+                    {
+                        return std::borrow::Cow::Owned(next);
+                    }
+                    std::borrow::Cow::Borrowed(line)
+                })
+                .collect::<Vec<_>>();
             self.transcript.observe(
                 rows.iter()
-                    .zip(m.transcript.lines())
+                    .zip(&lines)
                     .map(|(r, l)| (transcript::key(r.turn_id), transcript::mark(r, l))),
             );
             // The agent knows its own wording.
-            for (row, line) in rows.iter().zip(m.transcript.lines()) {
+            for (row, line) in rows.iter().zip(&lines) {
                 if !self.separate_editor
                     && out
                         .transcript_changes
