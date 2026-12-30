@@ -1479,6 +1479,13 @@ fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
         ),
         (["我们去。超市", "买米"], ["我们去超市。", "买米"]),
         (["我们去。超市买", "米"], ["我们", "去超市。买米"]),
+        (["我用Rust。写代码", "吧"], ["我用Rust写代码。", "吧"]),
+        (["Use .NET", "now"], ["Use", ".NET now."]),
+        (["Open .env.", "Then stop"], ["Open", ".env then. Stop"]),
+        (
+            ["visit 例子.com. It", "works"],
+            ["visit", "例子.com it. Works"],
+        ),
     ] {
         let mut live = aligned(&before);
         let rev = live.rev("transcript_rev");
@@ -1495,6 +1502,13 @@ fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
         ("in 20. The", "in 20 the"),
         ("now here", "here now"),
         ("gained one, million", "gained onemillion"),
+        ("Use .NET", "Use NET"),
+        ("Open .env", "Open env"),
+        (".NET works", "NET works"),
+        ("visit 例子.com", "visit 例子com"),
+        ("visit example.ไทย", "visit exampleไทย"),
+        ("visit 例子.中国", "visit 例子中国"),
+        ("visit 例子:com", "visit 例子com"),
     ] {
         let mut live = aligned(&[before, "end"]);
         let rev = live.rev("transcript_rev");
@@ -1504,6 +1518,48 @@ fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
             reply["results"][0]["code"], "wording_changed",
             "{before} -> {after}: {reply}"
         );
+    }
+}
+
+#[test]
+fn delta_resegment_keeps_a_leading_dot_at_a_cut() {
+    for (before, after) in [
+        (["Use", ".NET"], ["Use NET", ""]),
+        (["Use", ".NET"], ["Use.NET", ""]),
+        (["Use .NET", "now"], ["Use", "NET now"]),
+        (["example.com", "now"], ["example", ".com now"]),
+        (["visit 例子.com", "now"], ["visit 例子.", "com now"]),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &after);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(
+            reply["results"][0]["code"], "wording_changed",
+            "{before:?} -> {after:?}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn delta_mixed_turns_keep_their_named_speaker() {
+    // Both rows change from Ada to Ben, with and without settling on one voice.
+    for mixed in [true, false] {
+        let mut live = aligned(&["We leave", "on Fryday"]);
+        live.rows[0].mixed_voices = true;
+        live.rows[1].mixed_voices = true;
+        let rev = live.rev("transcript_rev");
+        live.transcript = live.transcript.replace("Ada", "Ben");
+        for row in &mut live.rows {
+            row.mixed_voices = mixed;
+        }
+        let rows = live.rows.clone();
+        let fix = json!({"op":"correct","turn_id":2,"heard":"Fryday","likely":"Friday",
+            "reason":"Spelling","confidence":0.99});
+        let join = boundary(&[1, 2], &["We leave on Fryday"]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix, join]}));
+        assert_eq!(statuses(&reply), ["stale", "stale"], "{mixed}: {reply}");
+        assert_eq!(live.rows, rows);
     }
 }
 

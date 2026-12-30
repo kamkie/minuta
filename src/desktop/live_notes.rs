@@ -118,6 +118,24 @@ fn highlights<'a>(
     (!heading_pending).then_some(rows)
 }
 
+// The overview and details of a live draft. A layer without anything below its
+// headings counts as missing.
+fn working_layers(text: &str) -> (Option<String>, Option<String>) {
+    let (overview, details) = text
+        .trim_start()
+        .strip_prefix(store::DETAIL_MARKER)
+        .map_or_else(|| store::note_parts(text), |details| ("", details));
+    let layer = |text: &str| {
+        let text = text
+            .replace(store::NOTE_MARKER, "")
+            .replace(store::DETAIL_MARKER, "");
+        text.lines()
+            .any(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .then_some(text)
+    };
+    (layer(overview), layer(details))
+}
+
 // GPUI runs frame callbacks before drawing. Give a newly opened panel
 // one layout pass so the anchor points at the new card or input.
 fn reveal_after_layout(w: &Window, anchor: ScrollAnchor) {
@@ -484,15 +502,9 @@ impl Desktop {
                 .drafts
                 .writing
                 .then(|| self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
-            if let Some(text) = self.session.drafts.working() {
-                let (overview, details) = store::note_parts(&text);
-                let layer = |text: &str| {
-                    let text = text
-                        .replace(store::NOTE_MARKER, "")
-                        .replace(store::DETAIL_MARKER, "");
-                    (!text.trim().is_empty()).then_some(text)
-                };
-                let (overview, details) = (layer(overview), layer(details));
+            let (overview, details) =
+                working_layers(&self.session.drafts.working().unwrap_or_default());
+            if let Some(text) = overview {
                 body = body.child(
                     self.note_section(
                         NotesSection::Working,
@@ -502,7 +514,7 @@ impl Desktop {
                     )
                     .children(writing),
                 );
-                if let Some(text) = overview.filter(|_| state.working_open) {
+                if state.working_open {
                     body = body.child(
                         column()
                             .id("working-note")
@@ -511,25 +523,25 @@ impl Desktop {
                             .child(TextView::markdown("astra-draft", text)),
                     );
                 }
-                if let Some(text) = details {
-                    body = body.child(self.note_section(
-                        NotesSection::Details,
-                        t("Details").into(),
-                        !state.details_open,
-                        cx,
-                    ));
-                    if state.details_open {
-                        body = body.child(
-                            column()
-                                .id("working-details")
-                                .test_support()
-                                .flex_shrink_0()
-                                .child(TextView::markdown("astra-draft-details", text)),
-                        );
-                    }
-                }
             } else {
                 body = body.children(writing);
+            }
+            if let Some(text) = details {
+                body = body.child(self.note_section(
+                    NotesSection::Details,
+                    t("Details").into(),
+                    !state.details_open,
+                    cx,
+                ));
+                if state.details_open {
+                    body = body.child(
+                        column()
+                            .id("working-details")
+                            .test_support()
+                            .flex_shrink_0()
+                            .child(TextView::markdown("astra-draft-details", text)),
+                    );
+                }
             }
             if self.session.drafts.unavailable() {
                 body = body.child(self.small(tr(
@@ -544,7 +556,27 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{highlights, json, store};
+    use super::{highlights, json, store, working_layers};
+    #[test]
+    fn working_layers_leave_out_an_empty_overview() {
+        let details = "### Order\n\n- 00:05 Ada orders rice.";
+        let (note, more) = (store::NOTE_MARKER, store::DETAIL_MARKER);
+        for text in [
+            format!("{more}\n\n{details}"),
+            format!("{note}\n\n{more}\n\n{details}"),
+            format!("# Party plan\n\n{note}\n\n{more}\n\n{details}"),
+        ] {
+            let (overview, evidence) = working_layers(&text);
+            assert_eq!(overview, None, "{text}");
+            assert_eq!(evidence.unwrap().trim(), details);
+        }
+        assert_eq!(working_layers(""), (None, None));
+        assert_eq!(
+            working_layers("Rice is ordered."),
+            (Some("Rice is ordered.".into()), None)
+        );
+    }
+
     #[test]
     fn highlights_share_only_exact_matches_and_preserve_custom_markdown() {
         let topic: store::Topic = serde_json::from_value(json!({

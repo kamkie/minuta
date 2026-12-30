@@ -40,7 +40,6 @@ use tokio::{
 const LIVE_LIMIT: Duration = Duration::from_secs(45);
 const ORIENT_LIMIT: Duration = Duration::from_secs(30);
 const FINAL_LIMIT: Duration = Duration::from_secs(90);
-const CLOSING_LIMIT: Duration = Duration::from_secs(60);
 // Stop saves the recording before the meeting accepts further changes.
 const APPLY_LIMIT: Duration = Duration::from_secs(20);
 
@@ -1603,8 +1602,8 @@ impl Agent {
             return Ok(None);
         }
         state.closing = true;
-        // A spent quota ends the turns, yet the settings still need changing.
-        let turns = state.terminal.take().is_none();
+        // The handover runs no turn, so a spent quota does not stop it.
+        state.terminal = None;
         self.connect(&mut state, app, dir, id).await?;
         self.watch.doing(Some(Activity::Closing));
         let name = thread_name(title, id);
@@ -1620,24 +1619,27 @@ impl Agent {
             link.title = name;
         }
         let generated = self.shared.generated();
-        if let Some(message) = closing_message(dir, generated.as_deref()).filter(|_| turns) {
-            let run = self.run(
-                &mut state,
-                Step {
-                    mode: "final",
-                    effort: Effort::Low,
-                    input: text(message),
-                    context: Some(BTreeMap::new()),
-                    schema: false,
-                    limit: CLOSING_LIMIT,
-                },
-            );
-            closing = run
-                .await
-                .map(|(_, charge)| self.bill("final", charge.as_ref()));
-            // A lost connection must not leave the thread in its live settings.
-            state.terminal = None;
-            self.connect(&mut state, app, dir, id).await?;
+        if let Some(message) = closing_message(dir, generated.as_deref())
+            && let Some(connection) = state.connection()
+        {
+            // Codex reads this with the user's next message. A turn here would
+            // cost a request without a schema, which misses the prompt cache.
+            let item = json!({"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":message}]});
+            let sent = connection
+                .rpc
+                .inject_items(&connection.thread, vec![item])
+                .await;
+            if let Err(error) = sent {
+                let refused = matches!(error, rpc::Fault::Server(_));
+                closing = Err(transport(fault(error)));
+                if !refused {
+                    // A lost connection must not leave the thread in its live
+                    // settings.
+                    state.session = None;
+                    self.connect(&mut state, app, dir, id).await?;
+                }
+            }
         }
         let mut released = Ok(());
         if let Some(connection) = state.connection() {
@@ -1692,7 +1694,7 @@ pub fn thread_name(title: &str, id: &str) -> String {
     )
 }
 
-/// None without a note, so an empty meeting ends without a turn.
+/// None without a note, so an empty meeting ends without a message.
 fn closing_message(dir: &Path, generated: Option<&str>) -> Option<String> {
     let note = store::saved_summary(dir).ok()?;
     if note.trim_ascii().is_empty() && generated.is_none() {
@@ -1700,7 +1702,7 @@ fn closing_message(dir: &Path, generated: Option<&str>) -> Option<String> {
     }
     let files = meeting_files(dir, generated);
     Some(format!(
-        "### Meeting finished\nMinuta saved the final note and closed the live session. The user may continue in this thread from Codex Desktop, where changes to files need their approval.\n\nReply in readable Markdown, not JSON, in the language of the note. Summarize the outcome in a few sentences, list the open questions, and suggest the next steps that fit this folder's instructions. Don't start on them and don't open the files now.\n\nFiles:\n{files}"
+        "### Meeting finished\nMinuta saved the final note and closed the live session. Your live role and its structured updates end here. The user may continue in this thread from Codex Desktop, where changes to files need their approval. Answer their messages in readable Markdown, not JSON. Only a later message headed \"Recording resumed\" brings the live role back.\n\nThese files hold the final state of the meeting and replace earlier drafts in this thread. Open them when a request needs them.\n\nFiles:\n{files}"
     ))
 }
 

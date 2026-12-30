@@ -58,7 +58,8 @@ pub(super) fn hash(row: &TranscriptTurn, line: &str) -> u64 {
 /// and mute rules are checked against the current row in any case.
 pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
     let (stamp, speaker, _) = crate::desktop::actions::split_line(line);
-    let settled = !row.mixed_voices && !speaker.is_empty() && !crate::live::unattributed(speaker);
+    // A named turn keeps its name here even while several voices share it.
+    let named = !speaker.is_empty() && !crate::live::unattributed(speaker);
     Mark {
         content: fingerprint(&(
             &row.raw_text,
@@ -71,7 +72,7 @@ pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
             row.private_audio,
             stamp,
         )),
-        speaker: settled.then(|| fingerprint(&speaker)),
+        speaker: named.then(|| fingerprint(&speaker)),
     }
 }
 
@@ -145,7 +146,8 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
 // Compare the full Unicode stream, including marks and symbols. Sentence
 // punctuation can move to another word boundary, spacing can vary only at a
 // cut. A separator next to a number belongs to that number even when the
-// caption ends there.
+// caption ends there. A dot that starts or joins a token, as in a file name
+// or a domain, belongs to that token.
 #[derive(Default)]
 struct Wording {
     body: String,
@@ -165,18 +167,24 @@ impl Wording {
         let mut out = Self::default();
         for text in rows.filter(|s| !s.is_empty()) {
             let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
-            let mut digit = false;
+            let mut previous: Option<char> = None;
             while let Some(c) = chars.next() {
+                let next = chars.peek().copied();
+                let numeric = |c: Option<char>| c.is_some_and(char::is_numeric);
+                let token = c == '.'
+                    && !previous.is_some_and(Self::sentence_punctuation)
+                    && next.is_some_and(|c| !c.is_whitespace() && !Self::sentence_punctuation(c));
                 if c.is_whitespace()
                     || Self::sentence_punctuation(c)
-                        && !digit
-                        && !chars.peek().is_some_and(|c| c.is_numeric())
+                        && !token
+                        && !numeric(previous)
+                        && !numeric(next)
                 {
                     out.gaps.entry(out.body.len()).or_default().push(c);
                 } else {
                     out.body.push(c);
                 }
-                digit = c.is_numeric();
+                previous = Some(c);
             }
             out.cuts.push(out.body.len());
         }
@@ -200,7 +208,12 @@ impl Wording {
         let (Some(a), Some(b)) = (before.next(), after.next()) else {
             return true;
         };
+        // A dot in the body belongs to the token around it.
         if is_combining_mark(b)
+            || a == '.' && b.is_alphanumeric()
+            || a.is_alphanumeric()
+                && b == '.'
+                && after.clone().next().is_some_and(char::is_alphanumeric)
             || a.is_numeric()
                 && Self::sentence_punctuation(b)
                 && after.next().is_some_and(char::is_numeric)
@@ -231,7 +244,8 @@ impl Wording {
 
     // Word boundaries away from the cuts. A space marks one whatever sentence
     // punctuation comes with it. Punctuation without a space joins its
-    // neighbors, as in a domain name, unless their script writes no spaces.
+    // neighbors, unless their script writes no spaces. Next to other scripts
+    // that holds only for its own full-width punctuation.
     fn boundaries(&self) -> std::collections::BTreeMap<usize, &str> {
         self.gaps
             .iter()
@@ -242,7 +256,9 @@ impl Wording {
                 let (left, right) = self.body.split_at(at);
                 let before = left.chars().rev().find(|&c| !is_combining_mark(c))?;
                 let after = right.chars().next()?;
-                (!Self::spaceless(before) && !Self::spaceless(after)).then_some((at, gap.as_str()))
+                let (before, after) = (Self::spaceless(before), Self::spaceless(after));
+                let free = before && after || !gap.is_ascii() && (before || after);
+                (!free).then_some((at, gap.as_str()))
             })
             .collect()
     }

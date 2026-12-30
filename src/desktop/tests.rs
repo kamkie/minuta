@@ -2749,6 +2749,27 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
         w.render_frame(cx);
         assert_eq!(w.find_all(note).len(), 1);
         assert!(w.find_all(details).is_empty());
+        // Evidence alone shows no empty note bar, even during an update.
+        entity.update(cx, |v, cx| {
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "{}\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
+                crate::store::NOTE_MARKER,
+                crate::store::DETAIL_MARKER
+            );
+            cx.notify();
+        });
+        for writing in [false, true] {
+            entity.update(cx, |v, cx| {
+                v.session.drafts.writing = writing;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all(note).is_empty());
+            assert_eq!(w.find_all(details).len(), 1);
+        }
+        w.click(details, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
     });
 }
 

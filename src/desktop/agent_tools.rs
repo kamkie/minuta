@@ -107,7 +107,7 @@ fn fingerprint(value: &impl Serialize) -> u64 {
 #[derive(Clone, Copy, PartialEq)]
 struct Mark {
     content: u64,
-    // The attributed speaker of a caption, None while it has no single one.
+    // The attributed speaker of a caption, None while it has none.
     speaker: Option<u64>,
 }
 
