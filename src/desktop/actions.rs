@@ -1090,6 +1090,7 @@ impl Desktop {
         self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        self.limit_editor();
         self.end_talk(true, cx);
         for h in &mut self.hints {
             if !h.hidden && !h.pinned {

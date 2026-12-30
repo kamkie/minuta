@@ -206,6 +206,9 @@ pub(super) struct Engine {
     notes: Ledger,
     hints: Ledger,
     receipts: Receipts,
+    // Names from the last board call, valid within its turn.
+    refs: board::Refs,
+    refs_turn: (String, String),
     // Caption versions the agent has already received.
     delivered: BTreeMap<u64, u64>,
     /// Another agent corrects the captions, so the board agent has to hear
@@ -364,6 +367,11 @@ impl Engine {
         ensure_ids(m.topics);
         self.observe(m);
         let mut out = Outcome::default();
+        let turn = (call.thread_id.clone(), call.turn_id.clone());
+        if self.refs_turn != turn {
+            self.refs = Default::default();
+            self.refs_turn = turn;
+        }
         // An isolated thread calls the same tools without a namespace.
         let known = match call.namespace.as_deref() {
             None | Some(NAMESPACE) => spec::name(&call.tool),
@@ -499,6 +507,7 @@ impl Engine {
             Ok(results) => results,
             Err(reply) => return reply,
         };
+        self.refs = refs;
         if accepted(&results) > 0 {
             *m.topics = current;
             // Cards follow their topic across a merge.
@@ -607,7 +616,10 @@ impl Engine {
     }
 
     fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
-        let results = self.batch(args, self.hints.rev, |engine, base, op: cues::HintOp| {
+        let results = self.batch(args, self.hints.rev, |engine, base, mut op: Value| {
+            engine.refs.resolve(&mut op)?;
+            let op = cues::HintOp::deserialize(op)
+                .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             cues::apply(m, &engine.hints, base, op)
         });
         let results = match results {

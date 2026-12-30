@@ -76,7 +76,7 @@ pub(super) enum Control {
         input: Vec<Value>,
         context: Option<BTreeMap<String, Context>>,
         /// Captions in the input.
-        turns: Versions,
+        turns: Vec<Value>,
         reply: oneshot::Sender<bool>,
     },
     Stop,
@@ -94,8 +94,9 @@ struct Watched {
     sources: Vec<PathBuf>,
     // Captions the thread contains.
     shown: Versions,
-    // Captions the running turn received, at its start or later.
-    asked: Versions,
+    // Captions the running turn received, at its start or later. The model
+    // matches them with its messages by position, so they keep that order.
+    asked: Vec<Value>,
     // Captions that an accepted update answered.
     covered: Versions,
     // A steered message replaces the whole application context.
@@ -160,7 +161,7 @@ impl Watch {
     }
 
     /// The running turn accepted more input.
-    pub(super) fn joined(&self, turns: Versions) {
+    pub(super) fn joined(&self, turns: Vec<Value>) {
         let mut state = self.lock();
         state.asked.extend(turns);
         state.steered = true;
@@ -268,6 +269,9 @@ struct State {
     invalid: bool,
     sequence: u64,
     terminal: Option<String>,
+    // A scripted session counts reconnections instead of launching Codex.
+    #[cfg(test)]
+    reconnections: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -493,13 +497,6 @@ fn guidance(all: &Value) -> Value {
     kept
 }
 
-/// Replace IDs that this reply only announced by the ones Minuta assigned.
-fn resolve(op: &mut Value, refs: &BTreeMap<String, String>) {
-    if let Some(id) = op["topic_id"].as_str().and_then(|id| refs.get(id)) {
-        op["topic_id"] = json!(id);
-    }
-}
-
 impl State {
     fn connection(&mut self) -> Option<&mut Connection> {
         self.session.as_mut()?.connection.as_mut()
@@ -684,17 +681,15 @@ impl Agent {
             // Only new captions join the turn. Corrections made meanwhile wait
             // for the next batch, which marks them as corrections.
             let all = spoken(delta.get("document"));
-            let has = |set: &Versions, t: &Value| {
+            let asked = |t: &Value| state.asked.iter().any(|a| a["turn_id"] == t["turn_id"]);
+            let shown = |t: &Value| {
                 t["turn_id"]
                     .as_u64()
-                    .is_some_and(|id| set.contains_key(&id))
+                    .is_some_and(|id| state.shown.contains_key(&id))
             };
-            let (mut cited, rest) = all
+            let turns = all
                 .into_iter()
-                .partition::<Vec<_>, _>(|t| has(&state.asked, t));
-            let turns = rest
-                .into_iter()
-                .filter(|t| !has(&state.shown, t))
+                .filter(|t| !asked(t) && !shown(t))
                 .collect::<Vec<_>>();
             let mut message = String::new();
             let words = request["voice_request"].as_str().unwrap_or_default();
@@ -717,6 +712,7 @@ impl Agent {
                     &lines(&turns),
                 );
             }
+            let mut cited = state.asked.iter().collect::<Vec<_>>();
             cited.extend(&turns);
             let context = state_context(
                 &delta,
@@ -729,7 +725,7 @@ impl Agent {
                 .send(Control::Steer {
                     input: text(message),
                     context: Some(context),
-                    turns: versions(&turns),
+                    turns: turns.into_iter().cloned().collect(),
                     reply: sender,
                 })
                 .is_err()
@@ -774,6 +770,11 @@ impl Agent {
             let message = crate::i18n::tr("Private meeting", "Spotkanie prywatne");
             state.terminal = Some(message.into());
             return Err(refused(message));
+        }
+        #[cfg(test)]
+        if let Some(count) = &mut state.reconnections {
+            *count += 1;
+            return Err(transport(astra_codex::disconnected()));
         }
         self.watch.doing(Some(Activity::Connecting));
         let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
@@ -949,9 +950,9 @@ impl Agent {
         let pass = connection.gate.open(&connection.thread);
         pass.grant.bind(turn);
         let thread = connection.thread.clone();
-        let mut refs = BTreeMap::new();
         let mut results = Map::new();
         let mut own = Versions::new();
+        // Hints may name topics of the board operations, so those come first.
         // Quotes refer to the captions as sent, so corrections come last.
         for (field, tool, revision) in [
             ("board_ops", "board_apply", "board_rev"),
@@ -967,9 +968,6 @@ impl Agent {
                 // Strict output spells out absent fields as null.
                 if let Some(op) = op.as_object_mut() {
                     op.retain(|_, v| !v.is_null());
-                }
-                if tool == "hint" {
-                    resolve(op, &refs);
                 }
             }
             let (sender, answer) = oneshot::channel();
@@ -993,12 +991,6 @@ impl Agent {
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
-            for row in receipt["results"].as_array().into_iter().flatten() {
-                let id = row["question_id"].as_str().or(row["topic_id"].as_str());
-                if let (Some(name), Some(id)) = (row["ref"].as_str(), id) {
-                    refs.insert(name.to_owned(), id.to_owned());
-                }
-            }
             let shown = if receipt["results"].is_array() {
                 receipt["results"].clone()
             } else {
@@ -1073,16 +1065,8 @@ impl Agent {
             section(
                 &mut message,
                 "Recording resumed",
-                "The same meeting continues. Minuta starts a new live note, so build it from what you know about the earlier part.",
+                "The same meeting continues. Minuta starts a new live note. Build it from the transcript so far, whose wording replaces what this thread holds, because captions may have been corrected between the recordings.",
             );
-            let known = all
-                .iter()
-                .copied()
-                .filter(|t| before(t))
-                .collect::<Vec<_>>();
-            let mut watched = self.watch.lock();
-            watched.shown.extend(versions(&known));
-            watched.covered.extend(versions(&known));
         }
         // The board cursor moves on after a skipped turn. This does not.
         let last = extra.turns.last().and_then(|t| t["index"].as_u64());
@@ -1168,6 +1152,17 @@ impl Agent {
             id,
             json!({"kind":"astra_agent","request_id":state.sequence,"turns":cited.len(),"ok":result.is_ok()}),
         );
+        let result = {
+            let mut watched = self.watch.lock();
+            if watched.cancelled && matches!(result, Err(notes::Failure::Transient(_))) {
+                // A connection lost while the user stops the turn is no reason
+                // to repeat it. The next batch brings its captions again.
+                watched.activity = None;
+                watched.skipped = true;
+                return Ok(done(None));
+            }
+            result
+        };
         let (ended, charge) = result.inspect_err(|_| self.watch.doing(None))?;
         // The message is part of the thread, whatever became of the turn.
         state.seeded = true;
@@ -1200,7 +1195,7 @@ impl Agent {
         watched.skipped = false;
         watched.steered = false;
         watched.cancelled = false;
-        watched.asked = versions(cited);
+        watched.asked = cited.iter().map(|t| (*t).clone()).collect();
         watched.settings.clone_from(settings);
     }
 
@@ -1226,6 +1221,7 @@ impl Agent {
             // Nothing can stop or join the turn any more.
             let watched = &mut *self.watch.lock();
             let asked = std::mem::take(&mut watched.asked);
+            let asked = versions(&asked.iter().collect::<Vec<_>>());
             watched.shown.extend(&asked);
             (asked, watched.cancelled)
         };
@@ -1272,12 +1268,13 @@ impl Agent {
         let material: Value = serde_json::from_str(material).map_err(|e| e.to_string())?;
         let delta = &material["state"];
         let mut retried = false;
+        // An earlier Skip says nothing about this update.
+        self.watch.lock().cancelled = false;
         loop {
             let result = self.reconcile_once(&mut state, app, dir, id, delta).await;
             self.watch.doing(None);
             match result {
-                Err(error) if retry_final(&error, retried) => retried = true,
-                // The user prefers the note as it is.
+                // The user prefers the note as it is, however the turn ended.
                 Err(error) if self.watch.lock().cancelled => {
                     let note = self.shared.finished().map_err(|_| error)?;
                     self.shared.notify(
@@ -1289,6 +1286,7 @@ impl Agent {
                     );
                     return Ok(note);
                 }
+                Err(error) if retry_final(&error, retried) => retried = true,
                 other => break other?,
             }
         }
@@ -1433,6 +1431,11 @@ impl Agent {
     }
 
     #[cfg(test)]
+    pub async fn reconnections(&self) -> usize {
+        self.state.lock().await.reconnections.unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub async fn attach(
         &self,
         reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1440,6 +1443,7 @@ impl Agent {
         cwd: &Path,
     ) -> Result<(), notes::Failure> {
         let mut state = self.state.lock().await;
+        state.reconnections = Some(0);
         let gate = Arc::new(Gate::default());
         let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
         let result = self.start(&mut state, rpc, events, gate, cwd).await;

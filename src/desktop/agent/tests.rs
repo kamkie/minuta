@@ -1725,78 +1725,409 @@ fn agent_link_and_stop_both_reach_the_saved_meeting() {
 
 #[gpui_kit::test]
 fn agent_skipping_the_final_update_keeps_the_note(cx: &mut gpui_kit::TestAppContext) {
+    for lost in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("t1").await;
+            let ops = json!({"note_ops":note("40 trays.")});
+            server.answer("t1", &text_update(ops), 100).await;
+            let p = server.begin("t2").await;
+            assert!(message(&p).starts_with("### Recording stopped"));
+            assert!(message(&p).contains("### Corrected captions"));
+            server
+                .item("started", "t2", json!({"type":"commandExecution"}))
+                .await;
+            if lost {
+                // The connection breaks before the turn is known to have ended.
+                assert_eq!(server.receive().await.unwrap()["method"], "turn/interrupt");
+                return;
+            }
+            server.respond("turn/interrupt", json!({})).await;
+            server.finish("t2", "interrupted").await;
+            // No second attempt.
+            server.respond("thread/name/set", json!({})).await;
+            server.begin("t3").await;
+            server.answer("t3", "Done.", 300).await;
+            server.respond("thread/settings/update", json!({})).await;
+            while server.receive().await.is_some() {}
+        });
+        spin(&f);
+        update_now(&f, cx);
+        f.until(cx, idle);
+        let mut skipped = false;
+        let mut notice = false;
+        act(&f, cx, |v, _, cx| {
+            hear_salmon(v, cx);
+            v.recording = false;
+            v.end_after = true;
+            v.session.finishing = true;
+            // The user changed this caption, so the agent has to hear about it.
+            let mut rows = (*v.turns).clone();
+            rows[1].display_text = "Who brings the sushi rice?".into();
+            rows[1].manual_edit = Some("Who brings the sushi rice?".into());
+            let text = v
+                .transcript
+                .replace("Who brings the rice?", "Who brings the sushi rice?");
+            store::recover_transcript(&dir, &text).unwrap();
+            store::save_turns(&dir, &rows).unwrap();
+            v.update_captions(text, rows, cx);
+        });
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut finished = false;
+            act(&f, cx, |v, w, cx| {
+                v.automate(Duration::ZERO, w, cx);
+                if !skipped
+                    && v.agent().is_some_and(|a| {
+                        a.activity()
+                            .is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+                    })
+                {
+                    v.click(A::SkipTurn, w, cx);
+                    skipped = true;
+                }
+                notice |= v.message.starts_with("The final update was skipped.");
+                finished = !v.session.finishing && v.pending == 0;
+            });
+            if finished {
+                break;
+            }
+            assert!(std::time::Instant::now() < limit, "Stop did not finish");
+            f.poll(cx);
+        }
+        // Only the handover looks for the thread again, never a second attempt.
+        assert_eq!(f.rt.block_on(agent.reconnections()), usize::from(lost));
+        drop(agent);
+        f.rt.block_on(script).unwrap();
+        assert!(skipped && notice);
+        let note = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            note.contains("40 trays.") && !note.contains("Live transcript"),
+            "{note}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn agent_skip_with_a_lost_connection_repeats_nothing(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("t1").await;
+        server
+            .item("started", "t1", json!({"type":"commandExecution"}))
+            .await;
+        assert_eq!(server.receive().await.unwrap()["method"], "turn/interrupt");
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, |v| {
+        v.agent()
+            .unwrap()
+            .activity()
+            .is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+    });
+    act(&f, cx, |v, w, cx| v.click(A::SkipTurn, w, cx));
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        assert!(v.message.is_empty(), "{}", v.message);
+        assert!(v.session.retry_analysis_at.is_none());
+        assert!(!v.session.failed.contains(&"memory"));
+        untouched(v);
+    });
+    assert_eq!(f.rt.block_on(agent.reconnections()), 0);
+    f.rt.block_on(script).unwrap();
+    end(&f, cx, agent);
+}
+
+/// Captions can change while no session is there to hear about it.
+#[gpui_kit::test]
+fn agent_resumed_thread_learns_edits_made_between_recordings(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
     let mut server = attach(&f, &agent, context.path());
     let script = f.rt.spawn(async move {
         server.persist().await;
         server.begin("t1").await;
-        let ops = json!({"note_ops":note("40 trays.")});
-        server.answer("t1", &text_update(ops), 100).await;
-        let p = server.begin("t2").await;
-        assert!(message(&p).starts_with("### Recording stopped"));
-        assert!(message(&p).contains("### Corrected captions"));
         server
-            .item("started", "t2", json!({"type":"commandExecution"}))
+            .answer(
+                "t1",
+                &text_update(json!({"note_ops":note("40 trays.")})),
+                100,
+            )
             .await;
-        server.respond("turn/interrupt", json!({})).await;
-        server.finish("t2", "interrupted").await;
-        // No second attempt.
-        server.respond("thread/name/set", json!({})).await;
-        server.begin("t3").await;
-        server.answer("t3", "Done.", 300).await;
-        server.respond("thread/settings/update", json!({})).await;
         while server.receive().await.is_some() {}
     });
     spin(&f);
     update_now(&f, cx);
     f.until(cx, idle);
-    let mut skipped = false;
-    let mut notice = false;
-    act(&f, cx, |v, _, cx| {
-        hear_salmon(v, cx);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+
+    let mut agent = None;
+    act(&f, cx, |v, w, cx| {
         v.recording = false;
-        v.end_after = true;
-        v.session.finishing = true;
-        // The user changed this caption, so the agent has to hear about it.
         let mut rows = (*v.turns).clone();
-        rows[1].display_text = "Who brings the sushi rice?".into();
-        rows[1].manual_edit = Some("Who brings the sushi rice?".into());
+        rows[0].display_text = "We ordered 45 trays of salmon".into();
+        rows[0].manual_edit = Some("We ordered 45 trays of salmon".into());
         let text = v
             .transcript
-            .replace("Who brings the rice?", "Who brings the sushi rice?");
+            .replace("40 trays of salmn", "45 trays of salmon");
         store::recover_transcript(&dir, &text).unwrap();
         store::save_turns(&dir, &rows).unwrap();
         v.update_captions(text, rows, cx);
-    });
-    let limit = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut finished = false;
-        act(&f, cx, |v, w, cx| {
-            v.automate(Duration::ZERO, w, cx);
-            if !skipped
-                && v.agent().is_some_and(|a| {
-                    a.activity()
-                        .is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
-                })
-            {
-                v.click(A::SkipTurn, w, cx);
-                skipped = true;
-            }
-            notice |= v.message.starts_with("The final update was skipped.");
-            finished = !v.session.finishing && v.pending == 0;
+        v.session.codex_thread = Some(store::CodexThread {
+            id: "a".into(),
+            cwd: context.path().to_owned(),
+            title: "Minuta · Review".into(),
         });
-        if finished {
-            break;
-        }
-        assert!(std::time::Instant::now() < limit, "Stop did not finish");
-        f.poll(cx);
-    }
-    drop(agent);
+        v.recording = true;
+        v.begin_session();
+        v.start_agent(w, cx);
+        say(v, LATER, 40_000, cx);
+        agent = v.agent().cloned();
+    });
+    let agent = agent.unwrap();
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.respond("config/read", json!({"config":{}})).await;
+        let request = server.receive().await.unwrap();
+        assert_eq!(request["method"], "thread/resume");
+        let cwd = &request["params"]["cwd"];
+        server
+            .send(json!({"id":request["id"],"result":started(cwd)}))
+            .await;
+        server
+            .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
+            .await;
+        let p = server.begin("t2").await;
+        let text = message(&p);
+        assert!(text.starts_with("### Recording resumed"), "{text}");
+        let (earlier, new) = text
+            .split_once("### Live transcript 00:14–00:14\n")
+            .unwrap();
+        assert!(
+            earlier.contains(
+                "### Transcript so far 00:01–00:09\n[00:01] Ada · We ordered 45 trays of salmon\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(new, "[00:14] Ben · The van arrives at noon\n");
+        assert_eq!(state(&p)["captions"].as_array().unwrap().len(), 4);
+        server.answer("t2", &text_update(json!({})), 200).await;
+        // Once is enough.
+        let p = server.begin("t3").await;
+        assert_eq!(
+            message(&p),
+            "### Live transcript 00:20–00:20\n[00:20] Ada · Good\n"
+        );
+        server.answer("t3", &text_update(json!({})), 300).await;
+        while server.receive().await.is_some() {}
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert!(v.message.is_empty(), "{}", v.message);
+        say(v, "[00:20] Ada · Good", 60_000, cx);
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
-    assert!(skipped && notice);
-    let note = std::fs::read_to_string(dir.join("summary.md")).unwrap();
-    assert!(
-        note.contains("40 trays.") && !note.contains("Live transcript"),
-        "{note}"
-    );
+}
+
+/// The model finds the ID of a caption by its position in the messages.
+#[gpui_kit::test]
+fn agent_steering_keeps_the_order_of_the_captions_sent(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("t1").await;
+        server.answer("t1", &update(json!({})), 100).await;
+        server.begin("t2").await;
+        server
+            .item("started", "t2", json!({"type":"commandExecution"}))
+            .await;
+        server.respond("turn/interrupt", json!({})).await;
+        server.finish("t2", "interrupted").await;
+
+        // An uncovered caption comes before an older one that was corrected.
+        let p = server.begin("t3").await;
+        let sent = json!([[4, "00:14"], [1, "00:01"], [5, "00:20"]]);
+        assert_eq!(state(&p)["captions"], sent);
+        let order = message(&p)
+            .lines()
+            .filter(|l| l.starts_with('['))
+            .map(|l| &l[1..6])
+            .collect::<Vec<_>>();
+        assert_eq!(json!(order), json!(["00:14", "00:01", "00:20"]));
+        let quotes = state(&p)["quote_text"].clone();
+        assert_eq!(quotes, json!({"1":"We ordered 40 trays of salmn"}));
+        server
+            .item("started", "t3", json!({"type":"commandExecution"}))
+            .await;
+        let mut request = server.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/steer");
+        let p = request["params"].take();
+        assert_eq!(
+            state(&p)["captions"],
+            json!([[4, "00:14"], [1, "00:01"], [5, "00:20"], [6, "00:30"]])
+        );
+        assert_eq!(state(&p)["quote_text"], quotes);
+        server
+            .send(json!({"id":request["id"],"result":{"turnId":"t3"}}))
+            .await;
+        server.answer("t3", &update(json!({})), 200).await;
+        while server.receive().await.is_some() {}
+    });
+    let reading = |v: &Desktop| {
+        v.agent()
+            .unwrap()
+            .activity()
+            .is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+    };
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| say(v, LATER, 40_000, cx));
+    update_now(&f, cx);
+    f.until(cx, reading);
+    act(&f, cx, |v, w, cx| v.click(A::SkipTurn, w, cx));
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        hear_salmon(v, cx);
+        say(v, "[00:20] Ada · Good", 60_000, cx);
+    });
+    update_now(&f, cx);
+    f.until(cx, reading);
+    act(&f, cx, |v, w, cx| {
+        say(v, "[00:30] Ada · Bye", 70_000, cx);
+        v.session.urgent = false;
+        v.click(A::Hint, w, cx);
+        v.preempt_agent(w, cx);
+    });
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+/// A refused name means nothing anywhere else in the same update.
+#[gpui_kit::test]
+fn agent_refused_refs_reach_no_hint(cx: &mut gpui_kit::TestAppContext) {
+    let show = |topic: &str, targets: Value, intent: &str| {
+        json!({"op":"show","kind":"suggest","text":format!("Check {intent}"),"why":"Open","intent":intent,
+            "topic_id":topic,"subject":null,"requested":true,"request_turn_id":null,"qa":null,
+            "importance":null,"merge_targets":targets})
+    };
+    let topic = |title: &str, name: &str| json!({"op":"create_topic","title":title,"summary":null,"ref":name});
+    let first = json!({"board_ops":[topic("Budget", "new-1"), topic("Venue", "new-2")]});
+    // The existing topic, a repeated name and a name whose item was refused.
+    let second = json!({
+        "board_ops":[topic("Food", "item-1"), topic("Rice", "new-1"), topic("Van", "new-1"),
+            topic(" ", "new-3"), topic("Drinks", "new-4")],
+        "hint_ops":[show("item-1", Value::Null, "food"), show("new-1", Value::Null, "rice"),
+            show("new-3", Value::Null, "blank"), show("new-4", json!(["item-1"]), "merge"),
+            show("new-4", Value::Null, "drinks")]
+    });
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("t1").await;
+        server.answer("t1", &text_update(first), 100).await;
+        let p = server.begin("t2").await;
+        assert_eq!(state(&p)["topics"][0]["topic_id"], "item-1");
+        server.answer("t2", &text_update(second), 200).await;
+        let p = server.begin("t3").await;
+        let results = state(&p)["last_results"].clone();
+        let codes = |field: &str| {
+            results[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["code"].clone())
+                .collect::<Value>()
+        };
+        assert_eq!(codes("board_ops")[0], "reserved_ref", "{results}");
+        assert_eq!(codes("board_ops")[2], "duplicate_ref", "{results}");
+        assert_eq!(
+            codes("hint_ops"),
+            json!([
+                "unclear_ref",
+                "unclear_ref",
+                "unclear_ref",
+                "unclear_ref",
+                null
+            ]),
+            "{results}"
+        );
+        // The next update may use the topic by its real ID again.
+        let hint = json!({"hint_ops":[show("item-1", Value::Null, "budget")]});
+        server.answer("t3", &text_update(hint), 300).await;
+        let p = server.begin("t4").await;
+        assert_eq!(
+            state(&p)["last_results"]["hint_ops"][0]["status"],
+            "ok",
+            "{}",
+            state(&p)
+        );
+        server.answer("t4", &text_update(json!({})), 400).await;
+        while server.receive().await.is_some() {}
+    });
+    spin(&f);
+    for (i, line) in [
+        "[00:14] Ben · One",
+        "[00:20] Ben · Two",
+        "[00:30] Ben · Three",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        update_hint(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, cx| {
+            say(v, line, 40_000 + i as u64 * 10_000, cx)
+        });
+    }
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+fn update_hint(f: &Fixture, cx: &mut gpui_kit::TestAppContext) {
+    act(f, cx, |v, w, cx| {
+        v.session.hint_requested = true;
+        v.request("memory", w, cx).unwrap();
+    });
+}
+
+#[gpui_kit::test]
+fn agent_audio_time_runs_from_the_stop_button(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+    let until = |v: &Desktop| {
+        let agent = v.session.drafts.agent.as_ref().unwrap();
+        agent.editor.as_ref().unwrap().until
+    };
+    let mut limit = None;
+    act(&f, cx, |v, w, cx| {
+        assert!(until(v).is_none());
+        v.click(A::Stop, w, cx);
+        assert!(v.session.stopping && !v.session.finishing, "Stop is saving");
+        limit = until(v);
+    });
+    let left = limit.unwrap() - std::time::Instant::now();
+    assert!(left <= Duration::from_secs(45) && left > Duration::from_secs(30));
+    // Saving takes its time from the same limit.
+    f.until(cx, |v| v.session.finishing && v.busy.is_none());
+    act(&f, cx, |v, w, cx| {
+        v.drive_editor(w, cx);
+        assert_eq!(until(v), limit);
+    });
+    f.until(cx, |v| v.pending == 0);
+    end(&f, cx, agent);
 }

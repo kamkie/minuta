@@ -41,7 +41,8 @@ struct Editor {
     next: u64,
     failures: u8,
     off: bool,
-    // Stop waits for the last corrections, but not for long.
+    // Stop waits for the last corrections, but not for long. Saving the
+    // recording counts, because the user waits for that too.
     until: Option<Instant>,
 }
 
@@ -255,6 +256,14 @@ impl Desktop {
             && ms < self.session.listening_due + 10_000
             && !self.session.urgent
             && !self.session.hint_requested
+    }
+
+    /// The user pressed Stop. The audio lane has a fixed time left.
+    pub(super) fn limit_editor(&mut self) {
+        let agent = self.session.drafts.agent.as_mut();
+        if let Some(editor) = agent.and_then(|a| a.editor.as_mut()) {
+            editor.until = Some(Instant::now() + EDITOR_DRAIN);
+        }
     }
 
     /// Send new captions with their clips to the isolated audio lane. Returns

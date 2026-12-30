@@ -65,11 +65,12 @@ pub(super) enum BoardOp {
     },
 }
 
-/// Names that the operations of one call give to their new items.
-#[derive(Default)]
+/// Names that the board operations of one call give to their new items. Later
+/// calls of the same turn may use them too.
+#[derive(Clone, Default)]
 pub(super) struct Refs {
     known: std::collections::BTreeMap<String, String>,
-    // Names whose item was refused. They could mean two things.
+    // Names whose item was refused, or could mean two things.
     unclear: std::collections::BTreeSet<String>,
 }
 
@@ -95,7 +96,7 @@ impl Refs {
         for (key, value) in fields {
             if key.ends_with("_id") {
                 swap(value)?;
-            } else if key.ends_with("_ids") {
+            } else if key.ends_with("_ids") || key == "merge_targets" {
                 value
                     .as_array_mut()
                     .into_iter()
@@ -106,7 +107,8 @@ impl Refs {
         Ok(())
     }
 
-    /// Refuse a name that already means something else.
+    /// Refuse a name that already means something else. It stays unusable
+    /// until its item exists.
     pub fn reserve(&mut self, name: &str, board: &MeetingTopics) -> Result<(), Reject> {
         let taken = topic(board, name).is_ok()
             || question(board, name).is_some()
@@ -115,10 +117,10 @@ impl Refs {
                 .iter()
                 .flat_map(|t| &t.related)
                 .any(|h| h.entry_id == name);
-        if !taken && !self.known.contains_key(name) && !self.unclear.contains(name) {
+        let first = self.unclear.insert(name.to_owned());
+        if !taken && first && !self.known.contains_key(name) {
             return Ok(());
         }
-        self.unclear.insert(name.to_owned());
         Err(if taken {
             Reject::invalid("reserved_ref", "This ref is the ID of an existing item.")
         } else {
@@ -128,6 +130,7 @@ impl Refs {
 
     pub fn name(&mut self, name: &str, id: &str) {
         self.known.insert(name.to_owned(), id.to_owned());
+        self.unclear.remove(name);
     }
 }
 

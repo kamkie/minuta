@@ -190,13 +190,13 @@ Change these options between recordings:
 
 - **Context folder** is where the thread starts. Astra reads the folder's `AGENTS.md` and useful files before the first captions. Without a choice it uses the meeting's own folder.
 - **Web search** is off by default. When it is on, search queries based on the meeting go to the web.
-- **Live audio corrections** use a second, temporary Codex session that receives speech clips and corrects captions. With **Text only** no audio is sent, and Astra corrects captions from their context. If the last clips are not checked within 45 seconds of Stop, Minuta keeps their recognized wording and tells you how many captions were left.
+- **Live audio corrections** use a second, temporary Codex session that receives speech clips and corrects captions. With **Text only** no audio is sent, and Astra corrects captions from their context. If the last clips are not checked within 45 seconds of pressing Stop, including the time to save the recording, Minuta keeps their recognized wording and tells you how many captions were left.
 
 During the recording Live notes show what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
 At Stop Minuta saves the note, then tells the thread where the meeting files are. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 
-Resuming the recording continues the same thread. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
+Resuming the recording continues the same thread. Minuta sends it the current transcript once, so it learns about corrections made in between. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
 
 Astra cannot edit files during the meeting. On Windows this mode does not limit reading to the chosen folder and does not block network access by commands. Choose a folder whose instructions you trust.
 
