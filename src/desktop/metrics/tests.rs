@@ -317,8 +317,7 @@ fn docked_minimum_window_keeps_both_panes_and_their_divider(cx: &mut TestAppCont
             entity.update(cx, |v, cx| {
                 meeting(v, cx);
                 crate::i18n::set_ui_language(language);
-                v.ui.hidden = false;
-                v.ui.panels = vec![Page::Audio];
+                v.ui.show(Page::Audio);
                 v.ui.metrics_collapsed = false;
                 v.prefs.hint_share = 0.55;
                 v.ui.layout_revision += 1;
@@ -480,6 +479,162 @@ fn metrics_sit_above_the_panes_in_every_layout(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn rail_labels_fit_both_languages_and_collapse_on_short_windows(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let order = [
+        "rail/Panel(Ask)",
+        "rail/HideTranscript",
+        "rail/HideHints",
+        "rail/HideNotes",
+        "rail/Toggle(Metrics)",
+        "rail/Panel(Audio)",
+        "rail/Panel(Models)",
+        "rail/Bill",
+        "rail/Panel(Language)",
+        "rail/Panel(Prompts)",
+        "rail/Panel(Keys)",
+    ];
+    let mut assets = std::collections::BTreeSet::new();
+    for (language, names) in [
+        (
+            "en",
+            [
+                "Audio",
+                "Models",
+                "Costs",
+                "Languages",
+                "Prompts",
+                "Accounts",
+            ],
+        ),
+        (
+            "pl",
+            ["Audio", "Modele", "Koszty", "Języki", "Prompty", "Konta"],
+        ),
+    ] {
+        for height in [900., 600., 580., 579., 440., 360.] {
+            f.resize(cx, 960., height);
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    meeting(v, cx);
+                    crate::i18n::set_ui_language(language);
+                });
+                w.render_frame(cx);
+                let mut bottom = px(0.);
+                for id in order {
+                    let b = at(w, id);
+                    assert!(
+                        b.top() >= bottom && b.bottom() <= px(height),
+                        "{language} {height} {id}: {b:?} vs {bottom:?}"
+                    );
+                    assert!(b.left() >= px(920.) && b.right() <= px(960.));
+                    assert!(w.find(id).label().is_some_and(|s| !s.is_empty()));
+                    bottom = b.bottom();
+                }
+                assert_eq!(w.find("audio-count").label(), Some("2"));
+                assert!(inside(&at(w, "audio-count"), &at(w, "rail/Panel(Audio)")));
+                for (i, page) in [
+                    Page::Audio,
+                    Page::Models,
+                    Page::Costs,
+                    Page::Language,
+                    Page::Prompts,
+                    Page::Keys,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let id = format!("rail-label-{page:?}");
+                    if height < 580. {
+                        assert!(w.find_all(id).is_empty());
+                        continue;
+                    }
+                    let node = w.find(id);
+                    assert_eq!(node.label(), Some(names[i]));
+                    assert!(inside(&node.bounds(), &at(w, order[i + 5])));
+                    let (_, bytes, length) = resources::rail_label(page);
+                    assets.insert(bytes);
+                    let doc =
+                        roxmltree::Document::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
+                    let root = doc.root_element();
+                    assert!(root.has_tag_name("svg"));
+                    assert_eq!(
+                        root.attribute("height").unwrap().parse::<f32>().unwrap(),
+                        length
+                    );
+                    assert_eq!(node.bounds().size.height, px(length));
+                    let path = root.first_element_child().unwrap();
+                    assert!(
+                        path.has_tag_name("path") && path.attribute("d").unwrap().starts_with('M')
+                    );
+                    assert!(path.attribute("transform").unwrap().ends_with("rotate(90)"));
+                }
+                crate::i18n::set_ui_language("en");
+            });
+        }
+    }
+    assert_eq!(assets.len(), 11);
+}
+
+#[gpui_kit::test]
+fn hidden_transcript_releases_all_space_with_or_without_metrics(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for (width, height) in [(1440., 900.), (960., 740.), (600., 600.)] {
+        f.resize(cx, width, height);
+        for metrics in [false, true] {
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    meeting(v, cx);
+                    v.prefs.metrics = metrics;
+                    v.ui.no_transcript = false;
+                    v.ui.no_notes = false;
+                    v.ui.no_hints = false;
+                });
+                w.render_frame(cx);
+                w.click("rail/HideTranscript", cx);
+                for (hints, notes) in [(true, true), (false, true), (true, false)] {
+                    entity.update(cx, |v, cx| {
+                        v.ui.no_hints = !hints;
+                        v.ui.no_notes = !notes;
+                        cx.notify();
+                    });
+                    for _ in 0..3 {
+                        w.render_frame(cx);
+                    }
+                    assert!(w.find_all("live-transcript").is_empty());
+                    assert_eq!(!w.find_all("live-hints").is_empty(), hints);
+                    assert_eq!(!w.find_all("live-notes").is_empty(), notes);
+                    let first = at(w, if hints { "live-hints" } else { "live-notes" });
+                    let last = at(w, if notes { "live-notes" } else { "live-hints" });
+                    assert!(
+                        first.left() < px(20.) && last.right() > px(width - 60.),
+                        "{width} {first:?} {last:?}"
+                    );
+                    if hints && notes {
+                        if width > 720. {
+                            assert!(first.right() <= last.left());
+                            assert!(
+                                first.size.width > px(width * 0.4)
+                                    && last.size.width > px(width * 0.4)
+                            );
+                        } else {
+                            assert!(first.bottom() < at(w, "divider-Live").top());
+                            assert!(at(w, "divider-Live").bottom() <= last.top());
+                        }
+                    }
+                    assert_eq!(!w.find_all("metrics-panel").is_empty(), metrics);
+                    if metrics {
+                        let panel = at(w, "metrics-panel");
+                        assert!(panel.bottom() <= first.top());
+                        assert!(panel.left() <= first.left() && panel.right() >= first.right());
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 900.);
@@ -529,7 +684,7 @@ fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
             w.render_frame(cx);
         }
 
-        w.click("toolbar/Toggle(Metrics)", cx);
+        w.click("rail/Toggle(Metrics)", cx);
         w.render_frame(cx);
         assert!(!entity.read(cx).prefs.metrics);
         assert!(w.find_all("metrics-panel").is_empty());

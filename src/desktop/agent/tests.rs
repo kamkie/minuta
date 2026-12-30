@@ -2861,10 +2861,18 @@ fn live_answer_can_be_stopped_without_using_audio_drain_time(cx: &mut gpui_kit::
         });
         // One control stays reachable whichever panels are open.
         for metrics in [Some(false), Some(true), None] {
-            for (no_hints, no_notes) in [(false, false), (true, false), (true, true)] {
+            for (no_transcript, no_hints, no_notes) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (true, true, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
                 entity.update(cx, |v, cx| {
                     v.prefs.metrics = metrics.is_some();
                     v.ui.metrics_collapsed = metrics == Some(true);
+                    v.ui.no_transcript = no_transcript;
                     v.ui.no_hints = no_hints;
                     v.ui.no_notes = no_notes;
                     cx.notify();

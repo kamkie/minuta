@@ -125,6 +125,7 @@ pub(super) enum UiAction {
     Modal(Page),
     Close,
     Zoom,
+    HideTranscript,
     HideHints,
     HideNotes,
     Fold,
@@ -938,7 +939,8 @@ impl Desktop {
         self.meter["voiceChoices"] = Value::Null;
         self.meter["voiceRevision"] = Value::Null;
         self.ui.start_notes();
-        self.page = self.ui.panels.last().copied().unwrap_or(Page::Setup);
+        self.ui.no_transcript = !self.ui.transcript_visible(self.analysis_enabled());
+        self.page = self.ui.current_panel().unwrap_or(Page::Setup);
         self.generation += 1;
         self.streams.clear();
         for h in &self.hints {

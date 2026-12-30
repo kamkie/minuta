@@ -1379,38 +1379,43 @@ impl Desktop {
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
+        let transcript_visible = self.ui.transcript_visible(self.analysis_enabled());
         let a = self.analysis_enabled() && !self.ui.no_hints;
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
-        let wide = width >= 1200. && a && n && !self.ui.folded;
+        let stacked = narrow && transcript_visible && (a || n);
+        let columns =
+            a && n && !self.ui.folded && (width >= 1200. || !transcript_visible && !narrow);
         let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 89. } else { 107. };
         if let Some(warning) = self.audio_warning(cx) {
             head = head.child(warning);
             header_height += 22.;
         }
-        // METRICS sits on top of the pane next to the transcript.
-        let side_width = if wide {
-            width * 0.263
-        } else if narrow || !(a || n) {
-            width
+        // Metrics belongs to the first visible pane after the transcript,
+        // or to the transcript itself when it is the only pane.
+        let side_share = if columns && transcript_visible {
+            0.263
+        } else if columns || transcript_visible && !narrow && (a || n) {
+            0.5
         } else {
-            width / 2.
+            1.
         };
+        let side_width = width * side_share;
         let body = (h - header_height).max(1.);
         // The panes keep their minimum height and some travel for the divider.
-        let panes = if a && n && !self.ui.folded && !wide {
+        let panes = if a && n && !self.ui.folded && !columns {
             222. + 16.
         } else {
             112.
         };
-        let most = if narrow && (a || n) { 0.75 } else { 1. };
+        let most = if stacked { 0.75 } else { 1. };
         let room = body * most - panes - 2.;
         let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
             Some((panel, height)) => (Some(panel), height + 2.),
             None => (None, 0.),
         };
-        let share = if !narrow {
+        let share = if !stacked {
             1.
         } else if metrics.is_some() {
             ((metrics_height + panes) / body).clamp(0.65, most.max(0.65))
@@ -1427,37 +1432,38 @@ impl Desktop {
             .bg(edge)
             .gap(px(2.))
             .when(narrow, |d| d.flex_col());
-        let transcript = self
-            .turns(
+        let transcript = || {
+            self.turns(
                 true,
-                if wide {
-                    width * 0.424
-                } else if narrow || !(a || n) {
-                    width
-                } else {
-                    width * 0.5
-                },
-                // Without hints and live notes nothing else can hold the control.
+                if columns { width * 0.424 } else { side_width },
                 (!a && !n).then(|| self.header_stop(cx)).flatten(),
                 cx,
             )
             .id("live-transcript")
-            .test_support();
+            .test_support()
+        };
         let stack = || column().gap(px(2.)).bg(edge);
-        if wide {
+        if transcript_visible && (a || n) {
+            panes = panes.child(transcript());
+        }
+        if columns {
             panes = panes
-                .child(transcript)
                 .child(
                     stack()
-                        .w(relative(0.263))
+                        .w(relative(side_share))
                         .children(metrics)
                         .child(self.advice(side_width, cx).flex_1()),
                 )
-                .child(self.live_notes(cx).w(relative(0.313)));
+                .child(
+                    self.live_notes(cx)
+                        .when(transcript_visible, |d| d.w(relative(0.313)))
+                        .when(!transcript_visible, |d| d.flex_1()),
+                );
         } else if a || n {
             let mut side = stack()
-                .when(narrow, |d| d.h(relative(share)))
-                .when(!narrow, |d| d.w(relative(0.5)))
+                .when(stacked, |d| d.h(relative(share)))
+                .when(!narrow, |d| d.w(relative(side_share)))
+                .when(!transcript_visible, |d| d.flex_1())
                 .children(metrics);
             let total = (body * share - metrics_height).max(1.);
             let hints = || self.advice(side_width, cx);
@@ -1483,14 +1489,9 @@ impl Desktop {
                 }
                 side = side.child(rest);
             }
-            panes = panes.child(transcript).child(side);
+            panes = panes.child(side);
         } else {
-            panes = panes.child(
-                stack()
-                    .flex_1()
-                    .children(metrics)
-                    .child(transcript.flex_1()),
-            );
+            panes = panes.child(stack().flex_1().children(metrics).child(transcript()));
         }
         column()
             .flex_1()

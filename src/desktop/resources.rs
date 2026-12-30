@@ -21,7 +21,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
     GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
-    SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
+    FileText, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
 ]);
@@ -32,6 +32,59 @@ pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
         .load(path)
         .expect("embedded icons")
         .expect("registered Lucide icon")
+}
+
+/// Segoe UI Semibold, 12 px. Each path is rotated clockwise within a 16 px stripe.
+/// Keep the intrinsic length with the asset so GPUI can lay it out before painting.
+pub(super) fn rail_label(page: super::Page) -> (&'static str, &'static [u8], f32) {
+    use super::Page;
+    let polish = crate::i18n::current() == crate::i18n::Language::Polish;
+    match (page, polish) {
+        (Page::Audio, _) => ("Audio", include_bytes!("../../icons/rail/audio.svg"), 34.),
+        (Page::Models, false) => ("Models", include_bytes!("../../icons/rail/models.svg"), 42.),
+        (Page::Costs, false) => ("Costs", include_bytes!("../../icons/rail/costs.svg"), 31.),
+        (Page::Language, false) => (
+            "Languages",
+            include_bytes!("../../icons/rail/languages.svg"),
+            60.,
+        ),
+        (Page::Prompts, false) => (
+            "Prompts",
+            include_bytes!("../../icons/rail/prompts.svg"),
+            47.,
+        ),
+        (Page::Keys, false) => (
+            "Accounts",
+            include_bytes!("../../icons/rail/accounts.svg"),
+            52.,
+        ),
+        (Page::Models, true) => (
+            "Modele",
+            include_bytes!("../../icons/rail/models-pl.svg"),
+            43.,
+        ),
+        (Page::Costs, true) => (
+            "Koszty",
+            include_bytes!("../../icons/rail/costs-pl.svg"),
+            37.,
+        ),
+        (Page::Language, true) => (
+            "Języki",
+            include_bytes!("../../icons/rail/languages-pl.svg"),
+            34.,
+        ),
+        (Page::Prompts, true) => (
+            "Prompty",
+            include_bytes!("../../icons/rail/prompts-pl.svg"),
+            48.,
+        ),
+        (Page::Keys, true) => (
+            "Konta",
+            include_bytes!("../../icons/rail/accounts-pl.svg"),
+            33.,
+        ),
+        _ => unreachable!("not a settings tab: {page:?}"),
+    }
 }
 
 pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {

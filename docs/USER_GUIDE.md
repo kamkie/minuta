@@ -33,7 +33,7 @@ In a rollout review, someone says “I’ll be on call.” You still need to dec
 - **Live transcript** shows who said what. The **Now** line is provisional. Select a speaker to correct a name.
 - **Hints** can suggest “What error rate should trigger a rollback?” Click the countdown to hold a suggestion. **Dismiss** hides it. You can still find the open issue under **Topics**.
 - **Live notes → Topics** shows what is known and what is missing. Expand **Discussion history** and select a time to check the source. Use **My notes** for your own text.
-- **Ask a question** lets you explore an idea privately. Try “What still needs an owner?” Select **Steer** instead to guide future suggestions, for example “Watch for unassigned tasks.” A private question can still go to your configured provider.
+- Select **Questions** at the top of the right toolbar to explore an idea privately. Try “What still needs an owner?” Select **Steer** instead to guide future suggestions, for example “Watch for unassigned tasks.” A private question can still go to your configured provider.
 
 For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeting-goal-and-topics), [voice input](MEETING_TOOLS.md#hold-for-command) and [hint settings](MEETING_TOOLS.md#control-when-suggestions-appear).
 

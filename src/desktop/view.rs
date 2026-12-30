@@ -2,6 +2,7 @@ use super::*;
 use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
 /// One height for every button in the recording bar.
 pub(super) const DECK_BUTTON: f32 = 28.;
+pub(super) const RAIL_WIDTH: f32 = 40.;
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
@@ -320,73 +321,160 @@ impl Desktop {
         }
         d
     }
-    fn rail(&self, cx: &Context<Self>) -> Div {
+    fn rail(&self, height: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
+        let analysis = self.analysis_enabled();
+        let top = if self.recording {
+            let mut items = vec![];
+            if analysis {
+                items.push((
+                    A::Panel(Page::Ask),
+                    Glyph::MessageSquareText,
+                    "Questions",
+                    self.ui.visible(Page::Ask),
+                ));
+            }
+            items.push((
+                A::HideTranscript,
+                Glyph::FileText,
+                "Live transcript",
+                self.ui.transcript_visible(analysis),
+            ));
+            if analysis {
+                items.push((A::HideHints, Glyph::Lightbulb, "Hints", !self.ui.no_hints));
+            }
+            items.push((
+                A::HideNotes,
+                Glyph::NotebookPen,
+                "Live notes",
+                !self.ui.no_notes,
+            ));
+            items.push((
+                A::Toggle(Flag::Metrics),
+                Glyph::Activity,
+                "Metrics",
+                self.prefs.metrics,
+            ));
+            items
+        } else {
+            vec![(
+                A::Panel(Page::Topics),
+                Glyph::ClipboardCheck,
+                "Meeting goal and topics",
+                self.ui.visible(Page::Topics),
+            )]
+        };
+        let tabs = [
+            (Page::Audio, Glyph::Mic),
+            (Page::Models, Glyph::Layers),
+            (Page::Costs, Glyph::ChartColumn),
+            (Page::Language, Glyph::BookOpen),
+            (Page::Prompts, Glyph::SquareTerminal),
+            (Page::Keys, Glyph::KeyRound),
+        ]
+        .map(|(page, glyph)| (page, glyph, resources::rail_label(page)));
+        // Reserve room for the localized paths, padding and divider. Share the
+        // remaining height across all buttons, leaving surplus as a spacer.
+        let lengths: f32 = tabs.iter().map(|(_, _, (_, _, length))| length).sum();
+        let count = (top.len() + tabs.len()) as f32;
+        let room = height - 13.;
+        let labels = height >= 580. && room >= lengths + 27. * count;
+        let step = ((room - if labels { lengths } else { 0. }) / count)
+            .floor()
+            .clamp(1., 40.);
+        let gap = if step >= 34. { 3. } else { 2. };
+        let button = step - gap;
+        let color = |active| {
+            if active {
+                c.primary
+            } else {
+                c.muted_foreground
+            }
+        };
         let mut rail = column()
-            .w(px(44.))
+            .w(px(RAIL_WIDTH))
             .flex_shrink_0()
             .bg(c.sidebar)
             .border_l_1()
             .border_color(c.border)
             .items_center()
-            .py_3()
-            .gap_1p5();
-        for (name, page, label) in [
-            (Glyph::NotebookPen, Page::Notes, "Live notes"),
-            (Glyph::MessageSquareText, Page::Ask, "Questions"),
-            (Glyph::Lightbulb, Page::Hints, "Hint"),
-            (
-                Glyph::ClipboardCheck,
-                Page::Topics,
-                "Meeting goal and topics",
-            ),
-            (Glyph::Layers, Page::Models, "Models and account"),
-            (Glyph::BookOpen, Page::Language, "Languages and vocabulary"),
-            (Glyph::SquareTerminal, Page::Prompts, "Prompts"),
-            (Glyph::Mic, Page::Audio, "Audio"),
-            (Glyph::ChartColumn, Page::Costs, "Costs and response times"),
-            (Glyph::KeyRound, Page::Keys, "Accounts"),
-        ] {
-            let key = match page {
-                Page::Hints => A::HideHints,
-                Page::Notes => A::HideNotes,
-                Page::Costs if self.meter["costs"].is_object() => A::Bill,
-                _ => A::Panel(page),
-            };
-            if page == Page::Notes && !self.recording
-                || matches!(page, Page::Ask | Page::Hints)
-                    && !(self.recording && self.analysis_enabled())
-                || page == Page::Topics && self.recording
-            {
-                continue;
-            }
-            if page == Page::Models && self.recording {
-                rail = rail
-                    .child(div().flex_1())
-                    .child(div().w(px(24.)).h(px(1.)).bg(c.border));
-            }
-            let active = match page {
-                Page::Hints => !self.ui.no_hints,
-                Page::Notes => !self.ui.no_notes,
-                _ => self.ui.visible(page),
-            };
+            .py(px(6.));
+        for (action, glyph, label, active) in top {
             rail = rail.child(
-                self.control_in("rail/", key, t(label), active, true, cx)
-                    .size(px(36.))
+                self.control_in("rail/", action, t(label), active, true, cx)
+                    .w(px(35.))
+                    .h(px(button))
+                    .mb(px(gap))
                     .p_0()
-                    .child(icon(name, 20., cx).text_color(if active {
-                        c.primary
-                    } else {
-                        c.muted_foreground
-                    })),
+                    .child(icon(glyph, 20., cx).text_color(color(active))),
+            );
+        }
+        rail = rail
+            .child(div().flex_1())
+            .child(div().w(px(26.)).h(px(1.)).bg(c.border));
+        for (page, glyph, (label, data, length)) in tabs {
+            let active = self.ui.visible(page);
+            let action = if page == Page::Costs
+                && self.meter["costs"].is_object()
+                && (!active || self.ui.bill)
+            {
+                A::Bill
+            } else {
+                A::Panel(page)
+            };
+            let mut content = column().items_center().gap(px(3.)).child(
+                row()
+                    .relative()
+                    .justify_center()
+                    .w(px(32.))
+                    .h(px(18.))
+                    .child(icon(glyph, 18., cx).text_color(color(active)))
+                    .when(page == Page::Audio, |d| {
+                        let count = self.audio_routes().iter().flatten().count().to_string();
+                        d.child(
+                            row()
+                                .id("audio-count")
+                                .test_support()
+                                .aria_label(count.clone())
+                                .absolute()
+                                .right_0()
+                                .top(px(if button < 27. { -2. } else { -3. }))
+                                .size(px(13.))
+                                .rounded_full()
+                                .justify_center()
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .bg(c.primary)
+                                .text_color(c.primary_foreground)
+                                .child(count),
+                        )
+                    }),
+            );
+            if labels {
+                content = content.child(
+                    div()
+                        .id(format!("rail-label-{page:?}"))
+                        .test_support()
+                        .aria_label(label)
+                        .w(px(16.))
+                        .h(px(length))
+                        .child(svg().data(data).size_full().text_color(color(active))),
+                );
+            }
+            rail = rail.child(
+                self.control_in("rail/", action, panels::name(page), active, true, cx)
+                    .w(px(35.))
+                    .h(px(button + if labels { length } else { 0. }))
+                    .mt(px(gap))
+                    .p_0()
+                    .child(content),
             );
         }
         rail
     }
-    fn toolbar(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn toolbar(&self, width: f32, visible: bool, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let small = width <= 680.;
-        let visible = self.sidebar && self.ui.sidebar(self.ui.width + width + 51.) > 0.;
         let mut bar = row()
             .gap(px(if small { 3. } else { 9. }))
             .h(px(34.))
@@ -424,6 +512,9 @@ impl Desktop {
         }
         bar = bar.child(
             div()
+                .id("toolbar-title")
+                .test_support()
+                .aria_label(title.clone())
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -436,70 +527,6 @@ impl Desktop {
                 })
                 .child(title),
         );
-        for (id, glyph, title, on) in [
-            (
-                A::Panel(Page::Ask),
-                Glyph::MessageSquareText,
-                if self.ui.visible(Page::Ask) {
-                    "Hide questions"
-                } else {
-                    "Ask a question"
-                },
-                self.ui.visible(Page::Ask),
-            ),
-            (
-                A::Toggle(Flag::Metrics),
-                Glyph::Activity,
-                "Metrics",
-                self.prefs.metrics,
-            ),
-            (
-                A::Panel(Page::Prompts),
-                Glyph::SquareTerminal,
-                "Prompts",
-                self.ui.visible(Page::Prompts),
-            ),
-            (
-                A::Panel(Page::Audio),
-                Glyph::Mic,
-                "Audio",
-                self.ui.visible(Page::Audio),
-            ),
-            (
-                A::Settings,
-                Glyph::SlidersHorizontal,
-                "Settings",
-                self.ui.docked() && self.ui.panels.iter().any(|p| *p != Page::Ask),
-            ),
-        ] {
-            if !self.recording && !matches!(glyph, Glyph::Mic | Glyph::SlidersHorizontal)
-                || glyph == Glyph::MessageSquareText && !self.analysis_enabled()
-            {
-                continue;
-            }
-            let show = if self.recording {
-                width > 830. || (width > 620. && glyph != Glyph::Activity)
-            } else {
-                width > 440.
-            };
-            bar = bar.child(
-                self.control_in("toolbar/", id, t(title), on, self.busy.is_none(), cx)
-                    .px(px(if small { 5. } else { 9. }))
-                    .child(icon(glyph, 17., cx).when(on, |icon| icon.text_color(c.primary)))
-                    .when(show, |d| d.child(t(title)))
-                    .when(glyph == Glyph::Mic && width > 550., |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .bg(c.secondary)
-                                .child(self.audio_routes().iter().flatten().count().to_string()),
-                        )
-                    }),
-            );
-        }
         let mut themes = row().border_1().border_color(c.border).rounded_lg().p_1();
         for (id, glyph, name, active) in [
             (
@@ -1018,7 +1045,7 @@ impl Render for Desktop {
             0.
         };
         let dock = if self.ui.docked() { self.ui.width } else { 0. };
-        let available = (width - 44. - side - dock).max(1.);
+        let available = (width - RAIL_WIDTH - side - dock).max(1.);
         let pad = if self.recording {
             10.
         } else if dock > 0. {
@@ -1046,7 +1073,7 @@ impl Render for Desktop {
                 div()
                     .id("toolbar")
                     .px(px(pad))
-                    .child(self.toolbar(inner, cx)),
+                    .child(self.toolbar(inner, side > 0., cx)),
             );
         if !self.recording && self.ui.modal.is_none() {
             body = body.child(self.status(cx).mx(px(pad)));
@@ -1104,7 +1131,7 @@ impl Render for Desktop {
                 .id("rail")
                 .items_stretch()
                 .flex_shrink_0()
-                .child(self.rail(cx)),
+                .child(self.rail(h, cx)),
         );
         screen
     }
