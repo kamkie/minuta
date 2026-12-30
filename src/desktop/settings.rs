@@ -723,7 +723,13 @@ impl Desktop {
                 self.persist(cx)?;
             }
             A::NoteTime(arg) => {
-                self.prefs.auto_notes = arg != "0";
+                let on = arg != "0";
+                if on && !self.prefs.auto_notes {
+                    // Speech analyzed without notes stays out of their queue.
+                    let drafts = &mut self.session.drafts;
+                    drafts.noted.extend(&drafts.covered);
+                }
+                self.prefs.auto_notes = on;
                 self.persist(cx)?;
             }
             A::LangMode(ref arg) | A::TermMode(ref arg) => {

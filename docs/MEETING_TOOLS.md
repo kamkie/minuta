@@ -1,6 +1,6 @@
 # Meeting tools
 
-[First meeting](USER_GUIDE.md) · [Hints](#hints-and-notes) · [Topics](#meeting-goal-and-topics) · [Questions](#ask-a-question) · [Voice](#hold-to-talk) · [Corrections](#review-a-transcript) · [Astra](#astra-meeting-notes)
+[First meeting](USER_GUIDE.md) · [Hints](#hints-and-notes) · [Topics](#meeting-goal-and-topics) · [Questions](#ask-a-question) · [Voice](#hold-for-command) · [Corrections](#review-a-transcript) · [Astra](#astra-meeting-notes)
 
 [Saved meetings](#history-and-follow-ups) · [Automatic audio checks](#automatic-audio-checks) · [Meeting data](DATA_AND_COSTS.md)
 
@@ -77,7 +77,7 @@ Topics keep their insertion order across status changes and private follow-ups. 
 
 Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
 
-With **Hold to talk** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
+With **Hold for command** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
 
 A completed topic merge retires suggestions targeting the merged topics. Without a title, Minuta combines the titles of the source and destination. Undo restores the previous title. Expired hints are labeled separately from outstanding questions.
 
@@ -93,9 +93,9 @@ During recording, type a direction such as “Watch for commitments without an o
 
 Hints and questions use the same meeting context. A private question can stream while live analysis continues. **Use the latest question and answer in hints** controls whether that exchange informs future hints. Minuta keeps the local board and transcript when it refreshes model context after a correction, a change in private context or a long conversation.
 
-## Hold to talk
+## Hold for command
 
-During recording, hold **Hold to talk** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
+During recording, hold **Hold for command** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
 
 Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
 
@@ -163,7 +163,7 @@ With a final summary, the **Note** tab starts with a 30-second **TL;DR** and a c
 
 ## History and follow-ups
 
-Select **Copy path** beside **Pause** during recording or beside **Meeting files** afterwards to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows, look for the two overlapping sheets.
+Select the two overlapping sheets before the title during recording, or **Copy path** beside **Meeting files** afterwards, to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows the saved meeting shows just the icon.
 
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 
@@ -180,7 +180,7 @@ With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes,
   - **Delta updates + resegment** is off by default and applies from the next recording. Astra receives new speech and edits individual captions, topics, questions, hints and note sections, leaving everything else as it was. Your own edits stay protected. With this on, the live session does not propose a meeting goal, save dictated notes or mark action results. Turn it off to return to full note updates.
 - **Astra Agent** uses a Codex thread for the meeting and your private questions. You can keep it in Codex Desktop. See [Astra Agent](#astra-agent).
 
-During live analysis, **Caught up** means the queue is empty or fewer than eight turns have waited less than 15 seconds. Otherwise the recording header shows how long the oldest turn has waited and how many turns are pending. The indicator turns amber at 30 seconds and red at one minute. In **2-lane audio**, a separate **Audio** delay appears at 15 seconds. The indicators use local timestamps and make no extra model calls.
+During live analysis, the [Metrics panel](DATA_AND_COSTS.md#read-the-cost-bar) shows how far each background session is behind. See [Follow the analysis lag](#follow-the-analysis-lag).
 
 Astra Agent and Astra Live with delta updates can use `attribute` to reassign remote speech to a known voice or a name heard in the meeting. They can also split a caption into two to four verbatim parts. If the wrong speaker interrupted a sentence, Astra can fix the speaker and join the captions in one update. Manual edits and verified names take priority. **Undo** after Stop restores the earlier labels and splits.
 
@@ -188,6 +188,18 @@ Older profiles retain these modes until you select a new assistant.
 
 - **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Expand **Working note** or **Details** below Topics in Live notes to read it. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
 - **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
+
+### Follow the analysis lag
+
+Open **Metrics** to see one label for every active session, for example **Agent: 17s · 2t**. It shows how long the oldest unprocessed turn has waited and how many turns are pending. **Caught up** means the queue is empty or fewer than eight turns have waited less than 15 seconds. The indicators use local timestamps and make no extra model calls.
+
+- **Agent** or **Astra Live** is the main Astra session.
+- **Audio** is the separate session that corrects captions from the recording, in **2-lane audio** or a live Astra audio pass. It disappears if that session stops.
+- **Topics** and **Notes** appear when a live analysis model updates the board. Both usually arrive in the same request, so they differ only when an update skipped live notes.
+- **Draft** is the periodic text draft. It runs every four minutes.
+- **Repair** covers uncertain clips checked in the background.
+
+A label turns amber at 30 seconds and red at one minute. Audio passes and drafts wait for their own schedule first. The folded panel keeps the label that is furthest behind.
 
 ### Astra Agent
 
@@ -204,7 +216,7 @@ You can change the following settings between recordings.
 
 Meetings without a saved thread use the profile's question model after Stop. If Codex reports a permanent thread failure, Minuta keeps the link and retries the same question with that model. Further questions use the profile until you reopen the meeting. You can choose the fallback model in **Models and account → Assistant** when using a temporary session or when the open meeting needs a fallback.
 
-During the recording Live notes show what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
+During the recording the **Metrics** panel shows what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. With Metrics hidden, the button moves to the header of the hints, live notes or transcript. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
 At Stop Minuta saves the note. For persistent sessions it also leaves a message in the thread that says where the meeting files are. This uses no quota. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 

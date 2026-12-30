@@ -104,7 +104,7 @@ fn intentional_speech_keeps_reply_and_retroactive_actions_separate(cx: &mut Test
             assert!(v.hints[1].hidden);
         });
         w.render_frame(cx);
-        assert_eq!(w.find_all("hold-talk").len(),1);
+        assert_eq!(w.find("hold-talk").label(),Some("Hold for command"));
         assert_eq!(w.find_all("hold-ask").len(),1);
     });
 }
@@ -363,6 +363,9 @@ impl Fixture {
             f.settle(cx);
         }
         f
+    }
+    pub(super) fn resize(&self, cx: &mut TestAppContext, width: f32, height: f32) {
+        cx.simulate_window_resize(self.handle, size(px(width), px(height)));
     }
     fn settle(&self, cx: &mut TestAppContext) {
         for _ in 0..250 {
@@ -986,7 +989,10 @@ fn live_copy_path_in_both_languages(cx: &mut TestAppContext) {
                 w.render_frame(cx);
                 let copy = w.find("CopyMeetingPath");
                 assert_eq!(copy.label(), Some(super::t("Copy meeting path")));
-                assert!(copy.bounds().right() <= w.find("Pause").bounds().left());
+                // It sits before the title in the bar above the recording controls.
+                assert!(copy.bounds().bottom() <= w.find("energy-graph").bounds().top());
+                assert!(copy.bounds().left() >= w.find("Sidebar").bounds().right());
+                assert!(copy.bounds().right() < px(width / 3.));
                 w.click("CopyMeetingPath", cx);
                 assert_eq!(
                     cx.read_from_clipboard().and_then(|v| v.text()),
@@ -3134,7 +3140,7 @@ fn stop_reload_rechecks_answers_written_during_the_read(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
+fn plan_metrics_fit_the_saved_cost_bar(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     for (width, language) in [
         (400., "pl"),
@@ -3152,10 +3158,7 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
         cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
-                v.recording = true;
                 v.sidebar = false;
-                v.prefs.metrics = true;
-                v.begin_session();
                 crate::i18n::set_ui_language(language);
                 v.meter["ms"] = serde_json::json!(60_000);
                 v.meter["costs"] = serde_json::json!({"audio_usd":0.05,"tasks":[
@@ -3167,13 +3170,6 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
             });
             w.render_frame(cx);
             let bar = w.find("Bill").bounds();
-            let meters = w.find("audio-meters").bounds();
-            if width >= 1084. {
-                assert!(meters.right() <= bar.left() && meters.size.width >= px(400.), "{width} {meters:?} {bar:?}");
-                assert!(meters.top() < bar.bottom() && meters.bottom() > bar.top());
-            } else {
-                assert!(meters.bottom() <= bar.top());
-            }
             assert!(w.find_all(("bill-metric",4usize)).is_empty());
             assert!(bar.size.width <= px(width));
             if width >= 1600. {
@@ -3194,10 +3190,10 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
             }
             let layout = |w: &gpui_kit::Window| {
                 let cells = [0usize,1,2,3].map(|i| (w.find(("bill-metric",i)).bounds(),w.find(("bill-value",i)).bounds()));
-                (w.find("Bill").bounds(),w.find("audio-meters").bounds(),cells)
+                (w.find("Bill").bounds(),cells)
             };
             let before = layout(w);
-            for (i, (_,value)) in before.2.iter().enumerate() {
+            for (i, (_,value)) in before.1.iter().enumerate() {
                 let min = [100.,100.,48.,114.][i];
                 assert!(value.size.width >= px(min),"{width} {language} {i} {value:?}");
             }
@@ -3209,16 +3205,6 @@ fn plan_metrics_fit_the_live_cost_bar(cx: &mut TestAppContext) {
                 entity.update(cx, |v,cx| {v.meter["costs"]=cost;cx.notify();});
                 w.render_frame(cx);
                 assert_eq!(layout(w), before, "{width} {language}");
-            }
-            for connected in [true, false, true] {
-                entity.update(cx, |v,cx| {
-                    v.prefs.audio[0].enabled = true;
-                    v.devices.active = [connected.then(|| "desk".into()), Some("output".into())];
-                    cx.notify();
-                });
-                w.render_frame(cx);
-                assert_eq!(w.find_all("audio-warning").is_empty(),connected);
-                assert_eq!(layout(w),before,"device change {width} {language}");
             }
         });
     }
@@ -4317,14 +4303,7 @@ fn conversation_content_is_model_classified() {
     let quality = include_str!("../quality.rs");
     let store = include_str!("../store.rs");
     for (file, source) in [
-        (
-            "live lag",
-            region(
-                include_str!("meeting.rs"),
-                "fn lag_color(",
-                "fn astra_progress(",
-            ),
-        ),
+        ("live metrics", include_str!("metrics.rs")),
         (
             "lag labels",
             region(

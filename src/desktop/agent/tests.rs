@@ -541,6 +541,7 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
     });
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
+            v.prefs.metrics = true;
             v.ui.no_hints = true;
             v.ui.no_notes = true;
             cx.notify()
@@ -565,7 +566,7 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
     });
     f.run(cx, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(w.find("analysis-lag").label(), Some("Caught up"));
+        assert_eq!(w.find("analysis-lag").label(), Some("Agent: Caught up"));
     });
     stop(&f, cx);
     f.rt.block_on(script).unwrap();
@@ -872,10 +873,11 @@ fn audio_edit_during_main_batch_invalidates_note_without_aging_lag(
             v.finish_delta(TALK,&before);
             assert!(v.session.drafts.updated_ms.is_none());
             v.meter["ms"] = json!(312_000);
+            v.prefs.metrics = true;
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("analysis-lag").label(),Some("Caught up"));
+        assert_eq!(w.find("analysis-lag").label(),Some("Agent: Caught up"));
     });
     end(&f, cx, agent);
 }
@@ -886,21 +888,22 @@ fn agent_lag_tracks_accepted_turns_and_separate_audio(cx: &mut gpui_kit::TestApp
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             crate::i18n::set_ui_language("en");
+            v.prefs.metrics = true;
             v.meter["ms"] = json!(36_000);
             v.delta_batch().unwrap();
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("analysis-lag").label(), Some("35s behind · 3 turns"));
-        assert_eq!(w.find("audio-lag").label(), Some("Audio 35s behind"));
+        assert_eq!(w.find("analysis-lag").label(), Some("Agent: 35s · 3t"));
+        assert_eq!(w.find("audio-lag").label(), Some("Audio: 35s"));
         entity.update(cx, |v, cx| {
             v.finish_delta(&v.transcript.clone(), &v.turns.clone());
             v.meter["ms"] = json!(76_000);
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("analysis-lag").label(), Some("Caught up"));
-        assert_eq!(w.find("audio-lag").label(), Some("Audio 1m 15s behind"));
+        assert_eq!(w.find("analysis-lag").label(), Some("Agent: Caught up"));
+        assert_eq!(w.find("audio-lag").label(), Some("Audio: 1m 15s"));
         entity.update(cx, |v, cx| {
             v.session
                 .drafts
@@ -916,7 +919,15 @@ fn agent_lag_tracks_accepted_turns_and_separate_audio(cx: &mut gpui_kit::TestApp
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("analysis-lag").label(), Some("Nadąża"));
+        assert_eq!(w.find("analysis-lag").label(), Some("Agent: Nadąża"));
+        assert_eq!(w.find("audio-lag").label(), Some("Audio: Nadąża"));
+        // A stopped audio session has no lag to report.
+        entity.update(cx, |v, cx| {
+            let agent = v.session.drafts.agent.as_mut().unwrap();
+            agent.editor.as_mut().unwrap().off = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
         assert!(w.find_all("audio-lag").is_empty());
         crate::i18n::set_ui_language("en");
     });
@@ -2843,15 +2854,36 @@ fn live_answer_can_be_stopped_without_using_audio_drain_time(cx: &mut gpui_kit::
             .until
     };
     f.run(cx, |entity, w, cx| {
-        entity.update(cx, |v, cx| {
+        entity.update(cx, |v, _| {
             v.limit_editor();
             assert!(deadline(v).is_none());
-            v.ui.no_hints = true;
-            v.ui.no_notes = true;
-            cx.notify();
+            assert!(!v.prefs.metrics);
         });
-        w.render_frame(cx);
-        assert_eq!(w.find("StopAnswer").label(), Some(t("Stop answer")));
+        // One control stays reachable whichever panels are open.
+        for metrics in [Some(false), Some(true), None] {
+            for (no_hints, no_notes) in [(false, false), (true, false), (true, true)] {
+                entity.update(cx, |v, cx| {
+                    v.prefs.metrics = metrics.is_some();
+                    v.ui.metrics_collapsed = metrics == Some(true);
+                    v.ui.no_hints = no_hints;
+                    v.ui.no_notes = no_notes;
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let stop = w.find("StopAnswer");
+                assert_eq!(stop.label(), Some(t("Stop answer")));
+                let home = match (metrics.is_some(), no_hints, no_notes) {
+                    (true, ..) => "metrics-panel",
+                    (_, true, true) => "live-transcript",
+                    (_, true, _) => "live-notes",
+                    _ => "live-hints",
+                };
+                let home = w.find(home).bounds();
+                let stop = stop.bounds();
+                assert!(stop.left() >= home.left() && stop.right() <= home.right());
+                assert!(stop.top() >= home.top() && stop.bottom() <= home.bottom());
+            }
+        }
         w.click("StopAnswer", cx);
     });
     f.until(cx, idle);

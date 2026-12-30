@@ -18,6 +18,14 @@ pub struct Background {
 }
 
 impl Background {
+    /// Starts of the clips being checked now.
+    pub fn running(&self) -> impl Iterator<Item = u64> + '_ {
+        self.jobs
+            .values()
+            .filter(|j| !j.handle.is_finished())
+            .map(|j| j.span.start)
+    }
+
     // WAV headers are checkpointed every five seconds. Leave a second of
     // margin and verify that the complete interval is readable in the worker.
     pub fn candidate<'a>(
@@ -28,13 +36,7 @@ impl Background {
         now: u64,
         offset: u64,
     ) -> Option<&'a TranscriptTurn> {
-        if self
-            .jobs
-            .values()
-            .filter(|j| !j.handle.is_finished())
-            .count()
-            >= 2
-        {
+        if self.running().count() >= 2 {
             return None;
         }
         rows.iter().zip(lines).find_map(|(row, line)| {
@@ -793,6 +795,29 @@ mod tests {
         let clip = row(1, "Check").read_clip(dir.path(), true).unwrap();
         assert_eq!(clip.pcm, vec![321; 24_000]);
         writer.finalize().unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_checks_report_where_their_clips_start() {
+        let mut lane = Background::default();
+        for (id, done) in [(4, false), (2, true), (7, false)] {
+            let handle = if done {
+                tokio::spawn(async { Ok(None) })
+            } else {
+                tokio::spawn(std::future::pending())
+            };
+            while done && !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let span = TurnSpan {
+                start: id * 1000,
+                end: id * 1000 + 500,
+                source: 1,
+            };
+            let raw = String::new();
+            lane.jobs.insert(id, Job { raw, span, handle });
+        }
+        assert_eq!(lane.running().collect::<Vec<_>>(), [4000, 7000]);
     }
 
     #[test]

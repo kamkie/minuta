@@ -412,6 +412,14 @@ impl Desktop {
         } else {
             self.id.as_deref().map(stamp).unwrap_or_else(today)
         };
+        if self.recording && self.id.is_some() {
+            bar = bar.child(
+                self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
+                    .px_1p5()
+                    .flex_shrink_0()
+                    .child(icon(Glyph::Copy, 16., cx)),
+            );
+        }
         bar = bar.child(
             div()
                 .flex_1()
@@ -639,8 +647,6 @@ impl Desktop {
                 t("Ready to record")
             } else if self.paused {
                 t("Paused")
-            } else if self.waiting_for_mic() {
-                t("Waiting for mic signal")
             } else {
                 t("Recording")
             }
@@ -657,11 +663,18 @@ impl Desktop {
                         c.success
                     }),
             )
-            .child(
-                div()
-                    .text_size(px(if width < 400. { 11. } else { 13. }))
-                    .child(label),
-            );
+            // The narrowest bar leaves its room to the graph. Pause and Resume
+            // still tell the state.
+            .when(!live || width > 430. || self.busy.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(if width < 400. { 11. } else { 13. }))
+                        .child(label),
+                )
+            })
+            .id("deck-status")
+            .test_support()
+            .aria_label(label);
         let clock = div()
             .text_size(px(if narrow { 17. } else { 22. }))
             .font_family("Consolas")
@@ -676,47 +689,17 @@ impl Desktop {
             .border_color(c.border)
             .bg(c.primary.opacity(0.08));
         let wave_h = if live {
-            if tight { 32. } else { 36. }
+            if tight { 37. } else { 47. }
         } else {
             (height * 0.09).clamp(54., 95.)
         };
-        let mut wave = row().h(px(wave_h)).justify_between().min_w_0();
-        for (i, p) in self.peaks.iter().enumerate() {
-            let x = i as f32;
-            let env = (x * std::f32::consts::PI / 92.).sin();
-            let value = if live {
-                *p
-            } else {
-                env * (0.12 + 0.88 * (x * 0.133 + 0.7).sin().powi(4))
-                    * (0.34 + 0.64 * (x * 1.7).cos().abs())
-            };
-            let mix = (x * 0.065).sin().powi(2);
-            let color = c.primary.blend(c.success.opacity(mix));
-            wave = wave.child(
-                div()
-                    .rounded_full()
-                    .w(relative(0.00576))
-                    .min_w(px(2.))
-                    .bg(color)
-                    .opacity(if live { 0.97 } else { 0.58 + 0.42 * env })
-                    .h(px(
-                        (wave_h * value * 0.94).max(1.) + if live { 2. } else { 3.5 }
-                    )),
-            );
-        }
         let available = self.busy.is_none();
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
             let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
             if self.analysis_enabled() && !self.paused {
-                actions = actions.child(self.talk_button(talk::Destination::Command, cx));
-            }
-            if self.id.is_some() {
-                actions = actions.child(
-                    self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
-                        .child(icon(Glyph::Copy, 16., cx))
-                        .when(width >= 1000., |b| b.child(t("Copy path"))),
-                );
+                let compact = width < 900.;
+                actions = actions.child(self.talk_control(talk::Destination::Command, compact, cx));
             }
             for (id, text) in [(A::Pause, pause), (A::Stop, t("Stop"))] {
                 let stop = id == A::Stop;
@@ -744,25 +727,9 @@ impl Desktop {
                         .flex_1()
                         .overflow_hidden(),
                 );
-            } else if self.waiting_for_mic() {
-                deck = deck.child(
-                    row()
-                        .id("waiting-for-mic")
-                        .test_support()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(c.danger)
-                        .child(icon(Glyph::Mic, 14., cx))
-                        .child(div().truncate().child(t(
-                            "No microphone signal yet. Check that your microphone is on.",
-                        ))),
-                );
-            } else if width > 430. {
-                deck = deck.child(wave.flex_1());
             } else {
-                deck = deck.child(div().flex_1());
+                let legend = !narrow && width > 500.;
+                deck = deck.child(self.energy_graph(wave_h, legend, cx).flex_1());
             }
             deck.child(actions)
         } else {
@@ -776,7 +743,7 @@ impl Desktop {
                         .child(status)
                         .child(clock),
                 )
-                .child(wave.w_full().mt_2().mb_4())
+                .child(self.energy_graph(wave_h, false, cx).mt_2().mb_4())
                 .child(
                     row().justify_center().child(
                         self.control(

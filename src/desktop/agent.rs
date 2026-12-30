@@ -313,6 +313,14 @@ impl Desktop {
         );
     }
 
+    /// The separate audio session of the agent is at work.
+    pub(super) fn audio_lane(&self) -> bool {
+        let agent = self.session.drafts.agent.as_ref();
+        agent
+            .and_then(|a| a.editor.as_ref())
+            .is_some_and(|e| !e.off)
+    }
+
     pub(super) fn audio_pending(&self, row: &store::TranscriptTurn) -> bool {
         self.session
             .drafts

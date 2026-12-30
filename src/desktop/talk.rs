@@ -177,6 +177,15 @@ impl Desktop {
         destination: Destination,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.talk_control(destination, false, cx)
+    }
+    /// The recording bar drops the text of its command button when space is short.
+    pub(super) fn talk_control(
+        &self,
+        destination: Destination,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let active = self
             .session
             .talk
@@ -192,7 +201,7 @@ impl Desktop {
                 tr("Hold to ask", "Przytrzymaj, by zapytać")
             }
         } else {
-            tr("Hold to talk", "Przytrzymaj i mów")
+            tr("Hold for command", "Polecenie głosowe")
         };
         let c = cx.theme().colors;
         row()
@@ -217,7 +226,14 @@ impl Desktop {
             .text_color(if active { c.success } else { c.primary })
             .text_xs()
             .child(view::icon(Glyph::Mic, 14., cx))
-            .child(label)
+            .when(!compact, |d| d.child(label))
+            .when(destination == Destination::Command, |d| {
+                let tip = tr(
+                    "Hold and speak a private command for the assistant",
+                    "Przytrzymaj i wypowiedz prywatne polecenie dla asystenta",
+                );
+                d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+            })
             .when(!ready && !active, |d| d.opacity(0.55))
             .on_mouse_up_out(
                 MouseButton::Left,

@@ -372,9 +372,9 @@ mod tests {
     fn speech_and_steering_are_independent_events() {
         let start = json!({"first_new":0,"transcript":[{"turn_id":40,"index":0,"speaker":"Ja","text":"Earlier"}],
             "guidance":{"live_hints":true,"hint_mode":"auto","recent_evidence":[{"text":"Earlier"}],
-                "minuta":{"elapsed_ms":1,"ui_labels":["Hold to talk"],"models":[{"model":"test","last_ms":1}]}}});
+                "minuta":{"elapsed_ms":1,"ui_labels":["Hold for command"],"models":[{"model":"test","last_ms":1}]}}});
         let (state, seed) = batch(&start, None);
-        assert!(text(&seed).contains("Hold to talk"));
+        assert!(text(&seed).contains("Hold for command"));
         let mut current = start.clone();
         let words = "tak\nD[\"other direction\"] \"ok\"";
         current["transcript"] = json!([{"turn_id":51,"index":1,"speaker":"Rozmówcy","text":words,"time":"00:16","display_text":"visible"}]);

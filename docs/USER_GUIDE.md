@@ -35,7 +35,7 @@ In a rollout review, someone says “I’ll be on call.” You still need to dec
 - **Live notes → Topics** shows what is known and what is missing. Expand **Discussion history** and select a time to check the source. Use **My notes** for your own text.
 - **Ask a question** lets you explore an idea privately. Try “What still needs an owner?” Select **Steer** instead to guide future suggestions, for example “Watch for unassigned tasks.” A private question can still go to your configured provider.
 
-For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeting-goal-and-topics), [voice input](MEETING_TOOLS.md#hold-to-talk) and [hint settings](MEETING_TOOLS.md#control-when-suggestions-appear).
+For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeting-goal-and-topics), [voice input](MEETING_TOOLS.md#hold-for-command) and [hint settings](MEETING_TOOLS.md#control-when-suggestions-appear).
 
 ## Review a transcript
 

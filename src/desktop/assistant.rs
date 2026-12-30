@@ -1183,15 +1183,20 @@ impl Desktop {
         if !settings.model.starts_with("gpt-") || !live::speech_model(&settings.model) {
             return;
         }
-        let Some(row) = self.session.verification.candidate(
+        let next = self.session.verification.candidate(
             &self.session.audio_checks,
             &self.turns,
             &self.lines,
             now,
             offset,
-        ) else {
-            return;
-        };
+        );
+        self.session.verification_from = self
+            .session
+            .verification
+            .running()
+            .chain(next.and_then(|row| row.span).map(|span| span.start))
+            .min();
+        let Some(row) = next else { return };
         let app = self.backend.clone();
         let dir = app.root.join(&id);
         crate::quality::context::for_row(
@@ -1732,7 +1737,7 @@ impl Desktop {
             .filter(|line| actions::split_line(line).1 == "Ja")
             .count();
         json!({"microphone_active":count>0,"local_turn_count":count,
-            "ui_labels":[t("Open"), t("Covered"), t("All"), tr("Hold to talk","Przytrzymaj i mów"),
+            "ui_labels":[t("Open"), t("Covered"), t("All"), tr("Hold for command","Polecenie głosowe"),
                 tr("Hold to reply","Przytrzymaj, by odpowiedzieć"),tr("Hold to ask","Przytrzymaj, by zapytać"),
                 tr("Note added","Dodano notatkę"),tr("No command recognized.","Nie rozpoznano polecenia."),t("Questions"),t("My notes")],
             "recent_status":self.session.recent_status.filter(|(at,_)| self.ms().saturating_sub(*at)<30_000).map(|(_,text)|text)
@@ -2793,10 +2798,12 @@ impl Desktop {
         // Delta records processed turns on delivery. Targeted replays never
         // advance the live queue.
         if !rechecking && self.session.drafts.delta.is_none() {
-            self.session
-                .drafts
-                .covered
-                .extend(sent.rows.iter().take(sent.cursor.len()).map(|r| r.turn_id));
+            let ids = sent.rows.iter().take(sent.cursor.len()).map(|r| r.turn_id);
+            let drafts = &mut self.session.drafts;
+            drafts.covered.extend(ids.clone());
+            if self.session.update_highlights {
+                drafts.noted.extend(ids);
+            }
         }
         if self.auto_audio_repair() && (self.recording || self.session.pending_repair) {
             crate::quality::merge_audio_checks(&mut self.session.audio_checks, audio_checks);
@@ -3003,6 +3010,7 @@ mod tests {
                 v.captions(String::new(), cx);
                 v.recording = true;
                 v.begin_session();
+                v.prefs.metrics = true;
                 v.prefs.analysis = true;
                 v.prefs.auto_notes = false;
                 v.prefs.automatic = false;
@@ -3013,9 +3021,9 @@ mod tests {
             w.render_frame(cx);
             assert!(w.find_all("analysis-lag").is_empty());
             for (ms, expected) in [
-                (14_999, "Caught up"),
-                (15_000, "15s behind · 1 turn"),
-                (29_999, "29s behind · 1 turn"),
+                (14_999, "Topics: Caught up"),
+                (15_000, "Topics: 15s · 1t"),
+                (29_999, "Topics: 29s · 1t"),
             ] {
                 entity.update(cx, |v, cx| {
                     v.prefs.auto_notes = true;
@@ -3025,6 +3033,58 @@ mod tests {
                 w.render_frame(cx);
                 assert_eq!(w.find("analysis-lag").label(), Some(expected));
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn topics_and_notes_report_the_updates_they_took_part_in(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language("en");
+                v.captions(String::new(), cx);
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.prefs.automatic = true;
+                v.prefs.auto_notes = true;
+                v.prefs.auto_repair = false;
+                v.meter["ms"] = json!(60_000);
+                let mut update = |v: &mut super::Desktop, text: &str, notes| {
+                    v.captions(text.into(), cx);
+                    let sent = super::Sent {
+                        mode: "memory",
+                        tag: Default::default(),
+                        rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(),
+                        goal: String::new(),
+                        before: vec![],
+                        active: vec![],
+                        first: 0,
+                        cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                        more: false,
+                    };
+                    v.session.update_highlights = notes;
+                    let data = json!({"phase":"listening","changes":[],"hints":[]});
+                    v.complete_memory(sent, data.to_string(), None, cx);
+                    v.lanes(cx).iter().map(|l| l.label()).collect::<Vec<_>>()
+                };
+                let one = "[00:05] Ada · First";
+                let two = format!("{one}\n[00:25] Ada · Second");
+                assert_eq!(
+                    update(v, one, true),
+                    ["Topics: Caught up", "Notes: Caught up"]
+                );
+                // This request left before live notes were switched on.
+                assert_eq!(
+                    update(v, &two, false),
+                    ["Topics: Caught up", "Notes: 35s · 1t"]
+                );
+                assert_eq!(
+                    update(v, &two, true),
+                    ["Topics: Caught up", "Notes: Caught up"]
+                );
+            });
         });
     }
 
@@ -3040,7 +3100,7 @@ mod tests {
                 v.begin_session();
                 v.prefs.analysis = true;
                 v.prefs.automatic = true;
-                v.prefs.metrics = false;
+                v.prefs.metrics = true;
                 v.meter["ms"] = json!(80_000);
                 v.captions(
                     "[00:00] Ja (muted) · Private\n[00:01] Ja → Minuta · Command".into(),
@@ -3049,22 +3109,19 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            assert_eq!(w.find("analysis-lag").label(), Some("Caught up"));
-            for metrics in [false, true] {
+            assert_eq!(w.find("analysis-lag").label(), Some("Topics: Caught up"));
+            for collapsed in [false, true] {
                 entity.update(cx, |v, cx| {
                     let text = (5..13)
                         .map(|s| format!("[00:{s:02}] Ada · Turn {s}"))
                         .collect::<Vec<_>>()
                         .join("\n");
                     v.captions(text, cx);
-                    v.prefs.metrics = metrics;
+                    v.ui.metrics_collapsed = collapsed;
                     cx.notify();
                 });
                 w.render_frame(cx);
-                assert_eq!(
-                    w.find("analysis-lag").label(),
-                    Some("1m 15s behind · 8 turns")
-                );
+                assert_eq!(w.find("analysis-lag").label(), Some("Topics: 1m 15s · 8t"));
                 assert!(w.find_all("audio-lag").is_empty());
             }
         });
@@ -3082,7 +3139,7 @@ mod tests {
                 v.recording = true;
                 v.begin_session();
                 v.prefs.analysis = true;
-                v.prefs.metrics = false;
+                v.prefs.metrics = true;
                 v.ui.no_hints = true;
                 v.ui.no_notes = true;
                 v.captions(first.into(), cx);
