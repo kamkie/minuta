@@ -1069,6 +1069,25 @@ pub(crate) fn filtered_mic(stereo: &[i16]) -> Vec<i16> {
     pcm
 }
 
+/// Pass finished frames through the live writer to get its WAV and packets.
+#[cfg(test)]
+pub fn record_frames(
+    path: &Path,
+    frames: &[[f32; 2]],
+    tx: SyncSender<Packet>,
+) -> Result<(), String> {
+    let mix = Shared::default();
+    {
+        let mut state = mix.lock().unwrap();
+        state.enabled = [true; 2];
+        state.previous = Duration::from_millis(frames.len() as u64 * 1000 / u64::from(RATE));
+        state.pending = frames.to_vec().into();
+        state.done = true;
+    }
+    let wav = hound::WavWriter::create(path, SPEC).map_err(write_error)?;
+    save(wav, &mix, tx, &echo_control(false)).map_err(write_error)
+}
+
 #[cfg(test)]
 pub fn replay_packets(path: &Path) -> Vec<Packet> {
     let samples = crate::recording::replay(path)

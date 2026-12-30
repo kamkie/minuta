@@ -2358,3 +2358,332 @@ async fn private_command_keeps_only_complete_short_pcm_even_if_initial_recogniti
         }
     }
 }
+
+/// Computer speech from the first sample: 500 ms at each level, then a pause.
+fn spoken(levels: &[i16]) -> Vec<[f32; 2]> {
+    levels
+        .iter()
+        .flat_map(|&level| {
+            let voice = f32::from(level) / f32::from(i16::MAX);
+            std::iter::repeat_n([0., voice], 12_000).chain(std::iter::repeat_n([0.; 2], 24_000))
+        })
+        .collect()
+}
+
+fn assert_wav(path: &std::path::Path, frames: &[[f32; 2]]) {
+    let wav = hound::WavReader::open(path).unwrap();
+    let saved = wav.into_samples::<i16>().map(|s| s.unwrap());
+    let expected = frames
+        .iter()
+        .flatten()
+        .map(|s| (s * f32::from(i16::MAX)).round() as i16);
+    assert!(saved.eq(expected), "the recording changed");
+}
+
+struct Take {
+    dir: tempfile::TempDir,
+    feed: Feed,
+    settings: Settings,
+}
+impl Take {
+    fn new(model: &str) -> Self {
+        let settings = Settings {
+            model: model.into(),
+            adaptive: true,
+            voices: false,
+            ..config()
+        };
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            feed: Feed::default(),
+            settings,
+        }
+    }
+    /// Record in full before the recognizer is ready, stop, and finish.
+    async fn record(
+        &self,
+        frames: &[[f32; 2]],
+        lane: Lane,
+        engine: Option<crate::cohere::Engine>,
+    ) -> Duration {
+        let (additions, receiver) = mpsc::unbounded_channel();
+        additions.send(vec![(1, lane)]).ok().unwrap();
+        self.feed.lock().unwrap().connected = [false, true];
+        let (tx, rx) = std::sync::mpsc::sync_channel(240);
+        let (_updates, settings) = tokio::sync::watch::channel(self.settings.clone());
+        let worker = tokio::spawn(run(
+            receiver,
+            rx,
+            self.feed.clone(),
+            self.dir.path().to_owned(),
+            settings,
+            Default::default(),
+            engine,
+        ));
+        crate::audio::record_frames(&self.wav(), frames, tx).unwrap();
+        let stopped = Instant::now();
+        timeout(Duration::from_secs(20), worker)
+            .await
+            .expect("Stop must not hang")
+            .unwrap();
+        assert_wav(&self.wav(), frames);
+        let c = self.feed.lock().unwrap();
+        assert_eq!((c.connected, c.starting), ([false; 2], [false; 2]));
+        stopped.elapsed()
+    }
+    fn wav(&self) -> PathBuf {
+        self.dir.path().join("audio.wav")
+    }
+    fn heard(&self) -> Vec<(u64, String)> {
+        let c = self.feed.lock().unwrap();
+        c.lines.iter().map(|(k, v)| (k.0, v.clone())).collect()
+    }
+}
+
+/// All three phrases in order, the first from the very first packet. Later ones
+/// may include up to 400 ms of the preceding pause.
+fn assert_phrases(heard: &[(u64, String)]) {
+    let texts: Vec<_> = heard.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["Phrase 3.", "Phrase 6.", "Phrase 9."]);
+    for ((ms, _), spoken) in heard.iter().zip([0, 1500, 3000]) {
+        assert!((spoken.max(400) - 400..=spoken).contains(ms), "{heard:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speech_before_a_slow_local_model_is_transcribed_from_the_first_packet() {
+    let take = Take::new(crate::cohere::ID);
+    let load = vec![(Duration::from_millis(400), true)];
+    let (engine, running) = crate::cohere::mock::engine(&take.feed, take.dir.path(), load);
+    // Stop also arrives before the model does.
+    let took = take
+        .record(&spoken(&[3000, 6000, 9000]), Lane::Local, Some(engine))
+        .await;
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert_phrases(&take.heard());
+    assert_eq!(take.feed.lock().unwrap().warning(), None);
+    assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_local_model_keeps_the_recording_and_says_what_to_do() {
+    let take = Take::new(crate::cohere::ID);
+    let load = vec![(Duration::from_millis(20), false)];
+    let (engine, _) = crate::cohere::mock::engine(&take.feed, take.dir.path(), load);
+    timeout(Duration::from_secs(2), async {
+        while take.feed.lock().unwrap().error.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let notice = take.feed.lock().unwrap().warning().unwrap();
+    assert!(notice.contains("Audio recording continues") && notice.contains("cohere.ps1"));
+    take.record(&spoken(&[3000]), Lane::Local, Some(engine))
+        .await;
+    assert!(take.heard().is_empty());
+    assert!(take.feed.lock().unwrap().warning().is_some());
+
+    // One failed load does not cost the phrase that was waiting for it.
+    let take = Take::new(crate::cohere::ID);
+    let loads = vec![
+        (Duration::from_millis(100), false),
+        (Duration::from_millis(20), true),
+    ];
+    let (engine, _) = crate::cohere::mock::engine(&take.feed, take.dir.path(), loads);
+    take.record(&spoken(&[3000, 6000, 9000]), Lane::Local, Some(engine))
+        .await;
+    assert_phrases(&take.heard());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_abandons_a_model_that_never_loads() {
+    let running = |n: &Arc<std::sync::atomic::AtomicUsize>| {
+        let n = n.clone();
+        async move {
+            timeout(Duration::from_secs(2), async {
+                while n.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the load must end with the recording")
+        }
+    };
+    let never = || vec![(Duration::from_secs(3600), true)];
+    // Nothing was said, so nothing waits for the model.
+    let take = Take::new(crate::cohere::ID);
+    let (engine, loads) = crate::cohere::mock::engine(&take.feed, take.dir.path(), never());
+    let took = take.record(&spoken(&[0]), Lane::Local, Some(engine)).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    running(&loads).await;
+
+    // A phrase is waiting. The limit after Stop ends the wait and the load.
+    let feed = Feed::default();
+    let (engine, loads) = crate::cohere::mock::engine(&feed, take.dir.path(), never());
+    let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+    for n in 0..30 {
+        let pcm = vec![if n < 10 { 3000 } else { 0 }; 1200];
+        let packet = Packet {
+            source: 1,
+            ms: n * 50,
+            pcm,
+        };
+        tx.send(packet).await.unwrap();
+    }
+    drop(tx);
+    let mut jobs = tokio::task::JoinSet::new();
+    let (lane, dir) = (feed.clone(), take.dir.path().to_owned());
+    jobs.spawn(async move {
+        let _ = crate::cohere::stream(1, &mut rx, &lane, &dir, engine, true).await;
+    });
+    drain(jobs, Duration::from_millis(100), &feed).await;
+    assert!(feed.lock().unwrap().warning().is_some());
+    running(&loads).await;
+}
+
+/// A provider that names each committed clip by its loudest sample.
+async fn provider() -> (String, tokio::task::JoinHandle<usize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let (mut peak, mut commits) = (0, 0);
+        while let Some(Ok(message)) = ws.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if let Some(audio) = v["audio"].as_str() {
+                for sample in STANDARD.decode(audio).unwrap().as_chunks::<2>().0 {
+                    peak = peak.max(i16::from_le_bytes(*sample));
+                }
+            } else {
+                assert_eq!(v["type"], "input_audio_buffer.commit");
+                commits += 1;
+                let (id, text) = (commits.to_string(), format!("Phrase {}.", peak / 1000));
+                peak = 0;
+                for event in [
+                    json!({"type":"input_audio_buffer.committed","item_id":id}),
+                    json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":text}),
+                ] {
+                    ws.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        commits
+    });
+    (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speech_before_a_slow_connection_is_sent_in_order_after_a_retry() {
+    let take = Take::new("gpt-live-transcribe");
+    let (address, server) = provider().await;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = attempts.clone();
+    // The first handshake times out while the meeting has already started.
+    let dial: Dial = Arc::new(move |_, source| {
+        assert_eq!(source, 1);
+        let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        let address = address.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if first {
+                return Err(LaneError::transient("OpenAI is not responding."));
+            }
+            Ok(connect_async(address).await.unwrap().0)
+        })
+    });
+    let since = std::time::Instant::now();
+    take.record(
+        &spoken(&[3000, 6000, 9000]),
+        Lane::Remote(dial, since),
+        None,
+    )
+    .await;
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_phrases(&take.heard());
+    // The connection notice goes away once nothing is missing.
+    assert_eq!(take.feed.lock().unwrap().warning(), None);
+    assert_eq!(server.await.unwrap(), 3);
+    crate::diagnostics::flush();
+    let log = std::fs::read_to_string(take.dir.path().join("app.log")).unwrap();
+    let row: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(row["event"]["kind"], "recognizer_ready");
+    assert_eq!(row["event"]["ok"], true);
+    assert!(row["event"]["recognizer_ready_ms"].as_u64().unwrap() >= 300);
+    assert!(!log.contains("Phrase"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_connection_keeps_the_recording_and_says_what_to_do() {
+    let take = Take::new("gpt-live-transcribe");
+    let dial: Dial = Arc::new(|_, _| {
+        Box::pin(async { Err(LaneError::http(401, "OpenAI Realtime • HTTP 401".into())) })
+    });
+    let lane = Lane::Remote(dial, std::time::Instant::now());
+    let took = take.record(&spoken(&[3000]), lane, None).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(take.heard().is_empty());
+    let notice = take.feed.lock().unwrap().warning().unwrap();
+    assert!(notice.contains("HTTP 401. Audio recording continues without live text."));
+}
+
+#[tokio::test]
+async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
+    let take = Take::new("gpt-live-transcribe");
+    let (open, gate) = tokio::sync::watch::channel(());
+    let dial: Dial = Arc::new(move |_, _| {
+        let mut gate = gate.clone();
+        Box::pin(async move {
+            let _ = gate.changed().await;
+            Err("closed".into())
+        })
+    });
+    let (additions, receiver) = mpsc::unbounded_channel();
+    additions
+        .send(vec![(0, Lane::Remote(dial, std::time::Instant::now()))])
+        .ok()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(LANE_PACKETS);
+    let send = |n: usize| {
+        let packet = Packet {
+            source: 0,
+            ms: n as u64 * 50,
+            pcm: vec![0; 1200],
+        };
+        tx.try_send(packet).unwrap();
+    };
+    (0..LANE_PACKETS).for_each(send);
+    let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+    let worker = tokio::spawn(run(
+        receiver,
+        rx,
+        take.feed.clone(),
+        take.dir.path().to_owned(),
+        settings,
+        Default::default(),
+        None,
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(take.feed.lock().unwrap().warning(), None);
+    send(LANE_PACKETS);
+    timeout(Duration::from_secs(2), async {
+        while take.feed.lock().unwrap().error.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let notice = take.feed.lock().unwrap().warning().unwrap();
+    assert!(notice.contains("may have a gap"));
+    drop((tx, open));
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -1034,14 +1034,23 @@ impl Desktop {
             voice: self.prefs.voice_commands,
         };
         let resume = self.id.clone();
-        self.busy = Some(tr("Connecting…", "Łączenie…"));
+        self.busy = Some(tr("Starting…", "Uruchamianie…"));
+        let clicked = Instant::now();
         self.task(
             w,
             cx,
             |b| async move {
                 let devices = crate::audio::devices();
-                let ids = devices::choices(&priorities, &devices);
-                let id = crate::start(&b, title, cfg, ids, teams, pair, resume).await?;
+                let recording = crate::Recording {
+                    title,
+                    settings: cfg,
+                    ids: devices::choices(&priorities, &devices),
+                    teams,
+                    pair,
+                    resume,
+                    clicked,
+                };
+                let id = crate::start(&b, recording)?;
                 if rolling {
                     crate::start_rolling(&b, &id);
                 }

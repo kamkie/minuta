@@ -112,17 +112,26 @@ fn parse(frame: Option<std::result::Result<Message, Error>>) -> LaneResult<Optio
     Ok(Some(v))
 }
 
-pub async fn connect(s: &Settings) -> LaneResult<Socket> {
-    let config = setup(s)?;
-    let mut req = ENDPOINT
-        .into_client_request()
-        .map_err(|_| crate::i18n::tr("Invalid Gemini address.", "Błąd adresu Gemini."))?;
+fn api_key(s: &Settings) -> Result<HeaderValue> {
     let mut key =
         HeaderValue::from_str(live::provider_key("gemini", &s.account)?.trim()).map_err(|_| {
             crate::i18n::tr("Invalid Gemini key format.", "Błędny format klucza Gemini.")
         })?;
     key.set_sensitive(true);
-    req.headers_mut().insert("x-goog-api-key", key);
+    Ok(key)
+}
+
+pub fn check(s: &Settings) -> Result<()> {
+    setup(s)?;
+    api_key(s).map(|_| ())
+}
+
+pub async fn connect(s: &Settings) -> LaneResult<Socket> {
+    let config = setup(s)?;
+    let mut req = ENDPOINT
+        .into_client_request()
+        .map_err(|_| crate::i18n::tr("Invalid Gemini address.", "Błąd adresu Gemini."))?;
+    req.headers_mut().insert("x-goog-api-key", api_key(s)?);
     timeout(Duration::from_secs(15), async {
         let (mut ws, _) = connect_async(req).await.map_err(|err| match err {
             Error::Http(r) => LaneError::http(

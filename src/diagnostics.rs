@@ -219,6 +219,23 @@ pub fn timing(root: &Path, kind: &'static str, start: std::time::Instant, count:
     }
 }
 
+/// Time from the Start click, or from enabling a channel, until speech can be
+/// recognized. A shared local model reports no source.
+pub fn recognizer(dir: &Path, source: Option<usize>, since: std::time::Instant, ok: bool) {
+    phase(
+        dir,
+        json!({"kind":"recognizer_ready","source":source,"ok":ok,
+            "recognizer_ready_ms":since.elapsed().as_millis() as u64}),
+    );
+}
+
+/// Record a meeting phase. Only the fields known to `metadata` reach the log.
+pub fn phase(dir: &Path, event: Value) {
+    if let Some(row) = metadata(&event) {
+        let _ = queue(dir, row);
+    }
+}
+
 #[cfg(test)]
 pub fn flush() {
     let (tx, rx) = mpsc::channel();
@@ -315,6 +332,11 @@ fn metadata(event: &Value) -> Option<Value> {
             | "hint_cleared"
             | "hint_expired"
             | "astra_live"
+            | "astra_agent"
+            | "agent_audio"
+            | "agent_steer"
+            | "recording_start"
+            | "recognizer_ready"
             | "model_usage"
             | "request_started"
             | "request_finished"
@@ -355,6 +377,12 @@ fn metadata(event: &Value) -> Option<Value> {
         "reply_bytes",
         "delta_fields",
         "addressed",
+        "source",
+        "devices_ms",
+        "check_ms",
+        "recorder_open_ms",
+        "start_capture_ms",
+        "recognizer_ready_ms",
     ] {
         if let Some(n) = event[field].as_u64() {
             out[field] = json!(n);
@@ -373,6 +401,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "finishing",
         "analysis",
         "priority",
+        "resumed",
     ] {
         if let Some(b) = event[field].as_bool() {
             out[field] = json!(b);
@@ -533,6 +562,54 @@ mod tests {
             raw["text"] = json!("PRIVATE");
             assert_eq!(metadata(&raw), Some(event));
         }
+    }
+
+    #[test]
+    fn agent_and_start_phases_reach_the_log_without_spoken_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = [
+            json!({"kind":"astra_agent","request_id":4,"turns":3,"ok":true}),
+            json!({"kind":"agent_audio","turns":2,"ok":false}),
+            json!({"kind":"agent_steer","request_id":7,"ms":1200}),
+            json!({"kind":"recording_start","resumed":false,"devices_ms":40,"check_ms":3,
+                "recorder_open_ms":90,"start_capture_ms":133}),
+            json!({"kind":"recognizer_ready","source":1,"ok":true,"recognizer_ready_ms":1650}),
+        ];
+        for event in &events {
+            let mut raw = event.clone();
+            for field in [
+                "text",
+                "transcript",
+                "title",
+                "error",
+                "guidance",
+                "reason",
+                "mode",
+            ] {
+                raw[field] = json!("PRIVATE");
+            }
+            // Known names with the wrong type carry nothing either.
+            raw["revision"] = json!("PRIVATE");
+            raw["manual"] = json!({"text":"PRIVATE"});
+            phase(dir.path(), raw);
+        }
+        phase(dir.path(), json!({"kind":"PRIVATE","ms":1}));
+        recognizer(dir.path(), None, std::time::Instant::now(), false);
+        flush();
+        let log = fs::read_to_string(dir.path().join("app.log")).unwrap();
+        assert!(!log.contains("PRIVATE"));
+        let rows: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].clone())
+            .collect();
+        assert_eq!(rows[..events.len()], events);
+        let shared = &rows[events.len()];
+        assert_eq!(rows.len(), events.len() + 1);
+        assert_eq!(
+            (&shared["ok"], &shared["source"]),
+            (&json!(false), &Value::Null)
+        );
+        assert!(shared["recognizer_ready_ms"].is_u64());
     }
 
     #[test]

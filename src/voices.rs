@@ -938,7 +938,7 @@ mod tests {
             "keywords":[],"context":"","voices":true
         }))
         .unwrap();
-        let lanes = live::open(&settings, false, true).await.unwrap();
+        let lanes = live::open(&settings, false, true, std::time::Instant::now()).unwrap();
         let (_settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = mpsc::unbounded_channel();
         additions.send(lanes).unwrap();

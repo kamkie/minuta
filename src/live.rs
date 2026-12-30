@@ -1,6 +1,6 @@
 use crate::{audio::Packet, store::Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -16,12 +16,22 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type Feed = Arc<Mutex<Captions>>;
-pub type Lanes = Vec<(usize, Option<Socket>)>;
+/// Opens one provider session for a source.
+pub type Dial =
+    Arc<dyn Fn(Settings, usize) -> BoxFuture<'static, LaneResult<Socket>> + Send + Sync>;
+pub enum Lane {
+    Local,
+    /// Connects while its audio already queues. Counts from the given moment.
+    Remote(Dial, std::time::Instant),
+}
+pub type Lanes = Vec<(usize, Lane)>;
+/// 90 seconds of 50 ms packets, about 4.3 MB for each source.
+const LANE_PACKETS: usize = 1800;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 pub const MUTED: &str = "Ja (muted)";
 pub const COMMAND: &str = "Ja → Minuta";
@@ -357,6 +367,15 @@ async fn send(ws: &mut Socket, v: Value) -> LaneResult<()> {
         ))
     })
 }
+fn authorization(s: &Settings) -> Result<HeaderValue> {
+    let mut auth: HeaderValue = format!("Bearer {}", key(&s.account)?.trim())
+        .parse()
+        .map_err(|_| {
+            crate::i18n::tr("Invalid OpenAI key format.", "Błędny format klucza OpenAI.")
+        })?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
 async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
         return crate::gemini::connect(s).await;
@@ -365,13 +384,7 @@ async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     let mut req = ENDPOINT
         .into_client_request()
         .map_err(|_| crate::i18n::tr("Invalid API address.", "Błąd adresu API."))?;
-    let mut auth = format!("Bearer {}", key(&s.account)?.trim())
-        .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-        .map_err(|_| {
-            crate::i18n::tr("Invalid OpenAI key format.", "Błędny format klucza OpenAI.")
-        })?;
-    auth.set_sensitive(true);
-    req.headers_mut().insert("Authorization", auth);
+    req.headers_mut().insert("Authorization", authorization(s)?);
     let handshake = async {
         let (mut ws, _) = connect_async(req).await.map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(r) => LaneError::http(
@@ -411,31 +424,37 @@ async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
         })?
 }
 
-pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
-    if crate::cohere::local(&s.model) {
-        if s.model == crate::cohere::ID {
-            crate::cohere::check()?;
-        } else {
-            crate::whisper::check()?;
-        }
-        return Ok([mic, system]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, active)| active.then_some((i, None)))
-            .collect());
+/// Check the configuration and prepare a lane for each enabled source. Nothing
+/// here waits for a provider or a model, so capture can start right away.
+pub fn open(s: &Settings, mic: bool, system: bool, since: std::time::Instant) -> Result<Lanes> {
+    // Switching devices within a connected channel needs no new lane.
+    if !mic && !system {
+        return Ok(vec![]);
     }
-    let lane = |source, enabled| async move {
-        if enabled {
-            connect(s, source).await.map(Some)
-        } else {
-            Ok(None)
-        }
-    };
-    let (a, b) = tokio::try_join!(lane(0, mic), lane(1, system)).map_err(|e| e.message)?;
-    Ok([a, b]
+    let local = crate::cohere::local(&s.model);
+    if s.model == crate::cohere::ID {
+        crate::cohere::check()?;
+    } else if local {
+        crate::whisper::check()?;
+    } else if s.model.starts_with("gemini-") {
+        crate::gemini::check(s)?;
+    } else {
+        session(s, 0)?;
+        authorization(s)?;
+    }
+    let dial: Dial = Arc::new(|s, source| Box::pin(async move { connect(&s, source).await }));
+    Ok([mic, system]
         .into_iter()
         .enumerate()
-        .filter_map(|(i, w)| w.map(|w| (i, Some(w))))
+        .filter(|(_, enabled)| *enabled)
+        .map(|(i, _)| {
+            let lane = if local {
+                Lane::Local
+            } else {
+                Lane::Remote(dial.clone(), since)
+            };
+            (i, lane)
+        })
         .collect())
 }
 
@@ -527,6 +546,8 @@ pub struct Captions {
     pub assigned: Option<String>,
     participants: BTreeSet<String>,
     pub connected: [bool; 2],
+    /// Sources whose recognizer is still loading or connecting.
+    pub starting: [bool; 2],
     pub prefix: String,
     pub offset_ms: u64,
     pub sent_ms: [u64; 2],
@@ -1943,6 +1964,28 @@ async fn stream(
     }
 }
 
+// The recording never depends on the recognizer. Say so along with the reason.
+fn lane_notice(source: usize, message: &str, retrying: bool, stopped: bool) -> String {
+    let next = if stopped {
+        crate::i18n::tr("The audio is saved.", "Dźwięk jest zapisany.")
+    } else if retrying {
+        crate::i18n::tr(
+            "Audio recording continues. Reconnecting…",
+            "Nagrywanie trwa. Łączę ponownie…",
+        )
+    } else {
+        crate::i18n::tr(
+            "Audio recording continues without live text. Check the account and speech model.",
+            "Nagrywanie trwa bez tekstu na żywo. Sprawdź konto i model mowy.",
+        )
+    };
+    format!(
+        "{} • {}. {next}",
+        LABELS[source],
+        message.trim_end_matches('.')
+    )
+}
+
 async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
     mut connect_once: impl FnMut() -> F,
     stop: &mut tokio::sync::watch::Receiver<()>,
@@ -1950,9 +1993,14 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
     source: usize,
     backoff: &mut Duration,
 ) -> Option<T> {
+    let mut shown = None;
     loop {
         let delay = *backoff;
-        *backoff = (delay * 2).min(Duration::from_secs(8));
+        *backoff = if delay.is_zero() {
+            Duration::from_millis(500)
+        } else {
+            (delay * 2).min(Duration::from_secs(8))
+        };
         // Stop skips backoff but lets a final connection drain queued audio.
         // The worker's shutdown deadline bounds the handshake and drain together.
         let last_attempt = tokio::select! {
@@ -1961,10 +2009,18 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
             _ = tokio::time::sleep(delay) => false,
         };
         match connect_once().await {
-            Ok(next) => return Some(next),
+            Ok(next) => {
+                let mut c = feed.lock().unwrap();
+                if shown.is_some() && c.error == shown {
+                    c.error = None;
+                }
+                return Some(next);
+            }
             Err(e) => {
-                feed.lock().unwrap().error = Some(format!("{} • {}", LABELS[source], e.message));
-                if last_attempt || stop.has_changed().is_err() || !e.retry {
+                // An attempt already under way at Stop still gets the final one.
+                shown = Some(lane_notice(source, &e.message, e.retry, last_attempt));
+                feed.lock().unwrap().error.clone_from(&shown);
+                if last_attempt || !e.retry {
                     return None;
                 }
             }
@@ -1995,25 +2051,33 @@ pub async fn run(
     let mut jobs = tokio::task::JoinSet::new();
     'receive: loop {
         while let Ok(lanes) = additions.try_recv() {
-            for (i, socket) in lanes {
-                // Allow a live session to drain and reconnect without dropping queued audio.
-                let (tx, mut packets) =
-                    mpsc::channel(if settings.borrow().model.starts_with("gemini-") {
-                        600
-                    } else {
-                        240
-                    });
+            for (i, lane) in lanes {
+                // Audio queues here in order while a model loads, a session
+                // connects or reconnects.
+                let (tx, mut packets) = mpsc::channel(LANE_PACKETS);
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
                 let activity = activity.clone();
                 let engine = engine.clone();
                 let mut stop = stopping.clone();
                 jobs.spawn(async move {
-                    if let Some(mut ws) = socket {
+                    if let Lane::Remote(dial, since) = lane {
                         let gemini = s.borrow().model.starts_with("gemini-");
-                        let mut delay = Duration::from_millis(500);
-                        let mut final_attempt = false;
-                        loop {
+                        let mut delay = Duration::ZERO;
+                        let first = reconnect(
+                            || dial(s.borrow_and_update().clone(), i),
+                            &mut stop,
+                            &f,
+                            i,
+                            &mut delay,
+                        )
+                        .await;
+                        crate::diagnostics::recognizer(&dir, Some(i), since, first.is_some());
+                        f.lock().unwrap().starting[i] = false;
+                        let mut session = first;
+                        delay = Duration::from_millis(500);
+                        let mut final_attempt = packets.is_closed();
+                        while let Some(ws) = session.take() {
                             let started = Instant::now();
                             let result = if gemini {
                                 crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone())
@@ -2064,10 +2128,7 @@ pub async fn run(
                                 delay = Duration::from_millis(500);
                             }
                             let Some(next) = reconnect(
-                                || {
-                                    let latest = s.borrow_and_update().clone();
-                                    async move { connect(&latest, i).await }
-                                },
+                                || dial(s.borrow_and_update().clone(), i),
                                 &mut stop,
                                 &f,
                                 i,
@@ -2078,7 +2139,7 @@ pub async fn run(
                                 break;
                             };
                             final_attempt = packets.is_closed();
-                            ws = next;
+                            session = Some(next);
                             crate::diagnostics::connection(&dir, i, true, started.elapsed(), false);
                             f.lock().unwrap().error = Some(
                                 crate::i18n::tr(
@@ -2100,7 +2161,9 @@ pub async fn run(
                     {
                         f.lock().unwrap().error = Some(e);
                     }
-                    f.lock().unwrap().connected[i] = false;
+                    let mut c = f.lock().unwrap();
+                    c.connected[i] = false;
+                    c.starting[i] = false;
                 });
             }
         }
@@ -2151,10 +2214,17 @@ pub async fn run(
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
                         feed.lock().unwrap().error = Some(
-                            crate::i18n::tr(
-                                "Slow connection. The transcript may have a gap.",
-                                "Sieć nie nadąża. W transkrypcji może być luka.",
-                            )
+                            if offline {
+                                crate::i18n::tr(
+                                    "Transcription cannot keep up. The transcript may have a gap. Audio recording continues.",
+                                    "Transkrypcja nie nadąża. W tekście może być luka. Nagrywanie trwa.",
+                                )
+                            } else {
+                                crate::i18n::tr(
+                                    "Slow connection. The transcript may have a gap. Audio recording continues.",
+                                    "Sieć nie nadąża. W transkrypcji może być luka. Nagrywanie trwa.",
+                                )
+                            }
                             .into(),
                         );
                     }
@@ -2178,24 +2248,26 @@ pub async fn run(
             worker.finish(&feed, &dir).await;
         }
     };
-    let transcription_feed = feed.clone();
-    let finish_text = timeout(
-        Duration::from_secs(if offline { 60 } else { 15 }),
-        async move {
-            // Drop the lanes on timeout even if the speaker worker is still draining.
-            let mut jobs = jobs;
-            while let Some(result) = jobs.join_next().await {
-                if result.is_err() {
-                    transcription_feed.lock().unwrap().error = Some(
-                        crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.")
-                            .into(),
-                    );
-                }
+    // A local model may still be loading. A remote lane may still be connecting.
+    let limit = Duration::from_secs(if offline { 60 } else { 15 });
+    tokio::join!(drain(jobs, limit, &feed), finish_voices);
+}
+
+// Let the lanes read what was recorded before Stop, within a limit. Lanes that
+// miss it are dropped here even if the speaker worker is still busy.
+async fn drain(mut jobs: tokio::task::JoinSet<()>, limit: Duration, feed: &Feed) {
+    let finished = timeout(limit, async {
+        while let Some(result) = jobs.join_next().await {
+            if result.is_err() {
+                feed.lock().unwrap().error = Some(
+                    crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.").into(),
+                );
             }
-        },
-    );
-    let (result, ()) = tokio::join!(finish_text, finish_voices);
-    if result.is_err() {
+        }
+    })
+    .await;
+    jobs.shutdown().await;
+    if finished.is_err() {
         feed.lock().unwrap().error = Some(
             crate::i18n::tr(
                 "The end of the transcript was not received.",

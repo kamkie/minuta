@@ -120,8 +120,9 @@ fn history(app: &App) -> Result<Vec<Meeting>> {
     result
 }
 
-fn startup_ready(app: &App) {
-    diagnostics::timing(&app.root, "startup_ready", app.launched, None);
+/// Record a startup milestone, counted from launch.
+fn startup(app: &App, phase: &'static str) {
+    diagnostics::timing(&app.root, phase, app.launched, None);
 }
 
 fn spending(app: &App) -> Result<Vec<serde_json::Value>> {
@@ -393,37 +394,31 @@ fn account_status() -> serde_json::Value {
     serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"cohere":cohere::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
 }
 
-async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
+fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
     let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
-    let (connected, config) = {
-        let slot = app.recording.lock().unwrap();
-        let s = slot
-            .as_ref()
-            .filter(|s| s.meeting.id == id)
-            .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
-        (
-            s.feed.lock().unwrap().connected,
-            s.settings.borrow().clone(),
-        )
-    };
-    let lanes = live::open(&config, mic && !connected[0], system && !connected[1]).await?;
     let mut slot = app.recording.lock().unwrap();
     let s = slot
         .as_mut()
         .filter(|s| s.meeting.id == id)
         .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
+    let connected = s.feed.lock().unwrap().connected;
+    let config = s.settings.borrow().clone();
+    let lanes = live::open(
+        &config,
+        mic && !connected[0],
+        system && !connected[1],
+        Instant::now(),
+    )?;
     s.recorder.select(ids)?;
     let mut c = s.feed.lock().unwrap();
-    let mut lanes = lanes;
-    lanes.retain(|(i, _)| !c.connected[*i]);
-    let mut enabled = c.connected;
-    for (i, _) in &lanes {
-        enabled[*i] = true;
+    for (i, lane) in &lanes {
+        c.connected[*i] = true;
+        c.starting[*i] = matches!(lane, live::Lane::Remote(..));
     }
+    drop(c);
     s.additions
         .send(lanes)
         .map_err(|_| crate::i18n::tr("Transcription finished.", "Zakończono transkrypcję."))?;
-    c.connected = enabled;
     Ok(s.recorder.routes())
 }
 
@@ -630,15 +625,29 @@ fn default_meeting_title(start: chrono::NaiveDateTime) -> String {
         .to_string()
 }
 
-async fn start(
-    app: &App,
+struct Recording {
     title: String,
     settings: live::Settings,
     ids: audio::Choices,
     teams: teams::Options,
     pair: Option<String>,
     resume: Option<String>,
-) -> Result<String> {
+    clicked: Instant,
+}
+
+/// Begin capture. The recognizer loads or connects afterwards while its audio
+/// waits in order, so the opening words are neither lost nor delayed.
+fn start(app: &App, recording: Recording) -> Result<String> {
+    let Recording {
+        title,
+        settings,
+        ids,
+        teams,
+        pair,
+        resume,
+        clicked,
+    } = recording;
+    let entered = Instant::now();
     {
         let probe = app.probe.lock().unwrap();
         if probe.is_some() {
@@ -655,7 +664,7 @@ async fn start(
         }
         *busy = true;
     }
-    let result = async {
+    let result = (|| {
         let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
         if !mic && !system {
             return Err(audio::no_source());
@@ -696,16 +705,13 @@ async fn start(
         if let Some(name) = pair {
             feed.lock().unwrap().set_pair(name.trim())?;
         }
-        let lanes = live::open(&settings, mic, system).await?;
-        let engine = if settings.model == cohere::ID {
-            Some(cohere::Engine::start().await?)
-        } else {
-            None
-        };
+        // Report a missing runtime, model or key before anything is recorded.
+        let lanes = live::open(&settings, mic, system, clicked)?;
+        let checked = Instant::now();
         let (tx, rx) = std::sync::mpsc::sync_channel(240);
         let (recorder, audio_file) = {
-            // A follow-up may have finished during connection. Snapshot its bill
-            // under the same lock as update_bill, then activate the new segment.
+            // A follow-up may still be finishing. Snapshot its bill under the
+            // same lock as update_bill, then activate the new segment.
             let mut slot = app.billing.lock().unwrap();
             let (path, report) = if resuming {
                 let mut report = costs::Report::load_for_update(&dir)?;
@@ -716,7 +722,17 @@ async fn start(
                 (dir.join("audio.wav"), costs::Report::new(&settings.model))
             };
             let recorder = match Recorder::start(&path, ids, tx, app.echo.clone()) {
-                Ok(r) => r,
+                Ok(r) => {
+                    diagnostics::phase(
+                        &dir,
+                        serde_json::json!({"kind":"recording_start","resumed":resuming,
+                            "devices_ms":(entered - clicked).as_millis() as u64,
+                            "check_ms":(checked - entered).as_millis() as u64,
+                            "recorder_open_ms":checked.elapsed().as_millis() as u64,
+                            "start_capture_ms":clicked.elapsed().as_millis() as u64}),
+                    );
+                    r
+                }
                 Err(e) => {
                     if !resuming {
                         let _ = fs::remove_dir(&dir);
@@ -733,14 +749,26 @@ async fn start(
                 path.file_name().unwrap().to_string_lossy().into_owned(),
             )
         };
+        let engine = (settings.model == cohere::ID).then(|| {
+            // Set before the load, which clears it.
+            feed.lock().unwrap().starting = [mic, system];
+            cohere::Engine::launch(&feed, &dir, clicked)
+        });
         let preload = app.preload.lock().unwrap().take();
         if settings.voices && system && !settings.model.starts_with("gemini") {
             feed.lock().unwrap().preload = preload;
         }
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
-        feed.lock().unwrap().audio_file.clone_from(&audio_file);
-        feed.lock().unwrap().connected = [mic, system];
+        {
+            let mut c = feed.lock().unwrap();
+            c.audio_file.clone_from(&audio_file);
+            c.connected = [mic, system];
+            if !cohere::local(&settings.borrow().model) {
+                c.starting = [mic, system];
+            }
+        }
+        // The lanes are ready before the worker takes the first packet.
         additions
             .send(lanes)
             .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
@@ -765,8 +793,7 @@ async fn start(
             worker,
         });
         Ok(id)
-    }
-    .await;
+    })();
     *app.processing.lock().unwrap() = false;
     result
 }
@@ -817,7 +844,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         .map(|from| serde_json::json!({"from":from}));
     let changed = revision != c.revision || voice_revision != c.voices.revision;
     Some(serde_json::json!({
-        "costs":report, "muted":c.mute.state,
+        "costs":report, "muted":c.mute.state,"starting":c.starting.contains(&true),
         "speaker":c.panel.last().map(|row|&row.name),
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
