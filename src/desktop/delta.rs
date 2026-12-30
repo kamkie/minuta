@@ -17,6 +17,9 @@ pub(super) struct DeltaLive {
     pub engine: Engine,
     // Captions the current batch covers, including the agent's corrections.
     covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
+    // Skip defers these captions to a future update without leaving a job
+    // running. Do not count the intervening silence as processing time.
+    pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
 }
@@ -126,6 +129,7 @@ impl Desktop {
             topics: &mut self.topics,
             transcript: &self.transcript,
             rows: &self.turns,
+            voice_choices: &self.meter["voiceChoices"],
             notes: None,
             hints: &mut self.hints,
             run: None,
@@ -171,6 +175,7 @@ impl Desktop {
                 topics: &mut topics,
                 transcript: &self.transcript,
                 rows: &self.turns,
+                voice_choices: &self.meter["voiceChoices"],
                 notes: self.session.update_highlights.then_some(manual.as_str()),
                 hints: &mut cards,
                 run: run.as_mut(),
@@ -272,12 +277,18 @@ impl Desktop {
         let Some((lines, covered)) = delta.covered.take() else {
             return;
         };
-        delta
-            .engine
-            .deliver(&lines.join("\n"), &covered[..end.min(covered.len())]);
-        // The agent has read these captions, but the note doesn't cover them.
+        let delivered = &covered[..end.min(covered.len())];
+        delta.engine.deliver(&lines.join("\n"), delivered);
+        let ids = delivered.iter().map(|r| r.turn_id);
         if skipped {
+            delta.skipped.extend(ids);
             return;
+        }
+        // A concurrent audio edit can invalidate the note snapshot even
+        // though the main lane has finished processing these physical turns.
+        for id in ids {
+            delta.skipped.remove(&id);
+            self.session.drafts.covered.insert(id);
         }
         if self.turns.len() < end
             || covered.len() < end
@@ -293,10 +304,6 @@ impl Desktop {
         if speech != crate::notes::speech(&lines[..end].join("\n"), &covered[..end]) {
             return;
         }
-        self.session
-            .drafts
-            .covered
-            .extend(covered[..end].iter().map(|r| r.turn_id));
         let note = &delta.engine.note;
         self.session.drafts.updated_ms = Some(now);
         self.session.drafts.title = titled(note);

@@ -1402,7 +1402,13 @@ impl Desktop {
             if let Some(span) = row.span {
                 now = now.max(span.end);
             }
-            if !self.session.drafts.covered.contains(&row.turn_id) {
+            let drafts = &self.session.drafts;
+            if !drafts.covered.contains(&row.turn_id)
+                && !drafts
+                    .delta
+                    .as_ref()
+                    .is_some_and(|d| d.skipped.contains(&row.turn_id))
+            {
                 pending += 1;
                 oldest = oldest.or_else(|| caption_ms(row, line));
             }
@@ -1421,10 +1427,17 @@ impl Desktop {
                 .truncate()
                 .min_w_0()
         };
+        let delay = seconds(oldest);
+        // Short batching intervals are normal unless speech is queuing rapidly.
+        let pending = if delay < 15 && pending < 8 {
+            0
+        } else {
+            pending
+        };
         row()
             .gap_2()
             .min_w_0()
-            .child(tag("analysis-lag", seconds(oldest), Some(pending)))
+            .child(tag("analysis-lag", delay, Some(pending)))
             .when(seconds(audio) >= 15, |d| {
                 d.child(tag("audio-lag", seconds(audio), None))
             })
@@ -1483,7 +1496,9 @@ impl Desktop {
         let mut header_height = if h <= 700. { 99. } else { 117. };
         let warning = self.audio_status();
         let show_astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
-        let show_lag = self.recording && self.analysis_enabled();
+        let show_lag = self.recording
+            && self.analysis_enabled()
+            && (self.prefs.auto_notes || self.prefs.automatic || show_astra);
         if self.prefs.metrics {
             let inner = width - 20.;
             let mut meters = row().gap_2().h(px(30.)).min_w_0();

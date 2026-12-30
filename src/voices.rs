@@ -388,6 +388,12 @@ fn revise(c: &mut crate::live::Captions, previous: &Rescore, current: &Rescore) 
     changed
 }
 
+#[cfg(test)]
+pub(crate) fn rescore_twice(c: &mut crate::live::Captions, frames: Vec<i8>) -> bool {
+    let scores = Rescore(0, frames);
+    revise(c, &scores, &scores)
+}
+
 fn apply_update(
     feed: &Feed,
     dir: &Path,

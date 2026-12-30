@@ -567,7 +567,11 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     }
     let mut next = new.clone();
+    // Pairing and Teams matches are derived on read. A wording edit must
+    // not make their temporary protection permanent in the raw timeline.
+    next.speaker_locked = row.speaker_locked;
     if !new.attributes(row) {
+        next.attribution.clone_from(&row.attribution);
         next.dialogue.clone_from(&row.dialogue);
     }
     if !next.dialogue.is_empty() {
@@ -642,6 +646,9 @@ impl Captions {
                 {
                     row.lock_speaker();
                 } else {
+                    if source == 1 && self.matches.contains_key(&(start, 1)) {
+                        row.speaker_locked = true;
+                    }
                     for (i, part) in row.dialogue.iter_mut().enumerate() {
                         self.resolve_part(row.turn_id, i, part);
                     }
@@ -1197,16 +1204,18 @@ impl Captions {
         if self.split(ms) {
             return None;
         }
+        let attributed = self
+            .turns
+            .get(&(ms, 1))
+            .and_then(|row| row.attribution.as_ref());
+        let direct = self.matches.get(&(ms, 1));
+        if attributed.is_some() && direct.is_some() {
+            return direct;
+        }
         self.manual_turn_voice(ms)
-            .or_else(|| self.matches.get(&(ms, 1)))
+            .or(direct)
             .or_else(|| self.bound_name(ms))
-            .or_else(|| {
-                self.turns
-                    .get(&(ms, 1))?
-                    .attribution
-                    .as_ref()
-                    .map(|a| &a.speaker)
-            })
+            .or_else(|| attributed.map(|a| &a.speaker))
             .or_else(|| self.tentative.get(&ms))
     }
 

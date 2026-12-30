@@ -302,14 +302,39 @@ fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a s
     crate::desktop::actions::split_line(line).1
 }
 
-fn remote_label(name: &str) -> Result<String, Reject> {
+fn remote_label(m: &Meeting, name: &str) -> Result<String, Reject> {
     if name.chars().any(char::is_control) {
         return Err(Reject::invalid("invalid_speaker", ""));
     }
     let name = name.trim();
-    if crate::live::unattributed(name)
-        || (crate::speakers::number(name).is_none() && store::validate_speaker(name).is_err())
-    {
+    // Voice numbers are meeting IDs. Accept the short menu spelling and
+    // reuse the label already in the transcript, including its locale.
+    let number = crate::speakers::number;
+    if let Some(id) = number(name).or_else(|| number(&format!("{name} (?)"))) {
+        let mut labels = m
+            .transcript
+            .lines()
+            .map(|line| crate::desktop::actions::split_line(line).1)
+            .chain(
+                m.rows
+                    .iter()
+                    .flat_map(|r| r.dialogue.iter().map(|p| p.speaker.as_str())),
+            );
+        if let Some(label) = labels.find(|label| number(label) == Some(id)) {
+            return Ok(label.to_owned());
+        }
+        if m.voice_choices
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|v| v[0].as_u64() == Some(id)))
+        {
+            return Ok(format!("{} {id} (?)", crate::i18n::tr("Speaker", "Mówca")));
+        }
+        return Err(Reject::invalid(
+            "unknown_voice",
+            "Use a voice from this meeting.",
+        ));
+    }
+    if crate::live::unattributed(name) || store::validate_speaker(name).is_err() {
         return Err(Reject::invalid(
             "invalid_speaker",
             "Use a numbered voice or a remote name.",
@@ -319,6 +344,7 @@ fn remote_label(name: &str) -> Result<String, Reject> {
 }
 
 fn split_parts(
+    m: &Meeting,
     row: &TranscriptTurn,
     span: store::TurnSpan,
     parts: Vec<Part>,
@@ -359,7 +385,7 @@ fn split_parts(
             / text.len() as u128;
         dialogue.push(SpeakerPart {
             start: span.start + elapsed as u64,
-            speaker: remote_label(&part.speaker)?,
+            speaker: remote_label(m, &part.speaker)?,
             text: rest[..rest.len() - next.len()].to_owned(),
         });
         rest = next;
@@ -406,19 +432,24 @@ fn attribute(
         || row.speaker_locked
         || row.named_split()
         || row.resegment.is_some()
-        || !(crate::speakers::automatic_label(current) || crate::live::unattributed(current))
+        || !(crate::speakers::automatic_label(current)
+            || crate::live::unattributed(current)
+            || row
+                .attribution
+                .as_ref()
+                .is_some_and(|a| a.speaker == current))
     {
         return Err(Reject::locked(
             "protected_speaker",
-            "Only provisional remote speakers can change.",
+            "Only provisional or agent-assigned remote speakers can change.",
         ));
     }
     if reason.trim().is_empty() {
         return Err(Reject::invalid("missing_reason", ""));
     }
     let (label, dialogue) = match (speaker, parts) {
-        (Some(name), None) => (remote_label(&name)?, vec![]),
-        (None, Some(parts)) => ("Rozmówcy".to_owned(), split_parts(row, span, parts)?),
+        (Some(name), None) => (remote_label(m, &name)?, vec![]),
+        (None, Some(parts)) => ("Rozmówcy".to_owned(), split_parts(m, row, span, parts)?),
         _ => {
             return Err(Reject::invalid(
                 "invalid_params",
@@ -660,7 +691,7 @@ pub(super) fn apply(
                 "Replace whole words with 1-6 different words on one line and give a reason.",
             )
         })?;
-    let next = if let Some(segment) = &row.resegment {
+    let mut next = if let Some(segment) = &row.resegment {
         let mut next = row.clone();
         next.remember_segment();
         next.resegment = Some(Resegmentation {
@@ -682,6 +713,15 @@ pub(super) fn apply(
         return Err(Reject::locked("saving", "Captions are being saved."));
     }
     let text = next.visible().to_owned();
+    if row.attribution.is_some() && !row.dialogue.is_empty() {
+        next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {text}"));
+        if next.dialogue.is_empty() {
+            return Err(Reject::locked(
+                "speaker_boundary",
+                "Correct one speaker at a time.",
+            ));
+        }
+    }
     rows[at] = next;
     Ok(json!({"turn_id":turn_id,"text":text}) as Value)
 }

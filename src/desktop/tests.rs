@@ -4343,11 +4343,23 @@ fn conversation_content_is_model_classified() {
             ),
         ),
         (
-            "delayed split",
+            "live speaker assignments",
+            include_str!("../live/attribution.rs"),
+        ),
+        (
+            "voice alignment jobs",
             region(
-                include_str!("../live/attribution.rs"),
-                "pub(crate) fn apply_split(",
-                "pub(super) fn split(",
+                include_str!("../voices/turns.rs"),
+                "fn next_job(",
+                "fn compare_turns(",
+            ),
+        ),
+        (
+            "voice rescore",
+            region(
+                include_str!("../voices.rs"),
+                "fn revise(",
+                "fn apply_update(",
             ),
         ),
         (

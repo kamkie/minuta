@@ -2790,8 +2790,8 @@ impl Desktop {
             self.message = e;
             return;
         }
-        // Delta accepts coverage separately, after checking the snapshot and
-        // whether this turn was skipped. A targeted replay never advances it.
+        // Delta records processed turns on delivery. Targeted replays never
+        // advance the live queue.
         if !rechecking && self.session.drafts.delta.is_none() {
             self.session
                 .drafts
@@ -2994,6 +2994,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn lag_only_shows_for_scheduled_live_analysis(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language("en");
+                v.captions(String::new(), cx);
+                v.recording = true;
+                v.begin_session();
+                v.prefs.analysis = true;
+                v.prefs.auto_notes = false;
+                v.prefs.automatic = false;
+                v.captions("[00:00] Ada · Hello".into(), cx);
+                v.meter["ms"] = json!(312_000);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all("analysis-lag").is_empty());
+            for (ms, expected) in [
+                (14_999, "Caught up"),
+                (15_000, "15s behind · 1 turn"),
+                (29_999, "29s behind · 1 turn"),
+            ] {
+                entity.update(cx, |v, cx| {
+                    v.prefs.auto_notes = true;
+                    v.meter["ms"] = json!(ms);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("analysis-lag").label(), Some(expected));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
     fn recording_lag_excludes_muted_and_command_turns(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::test::TestWindowExt;
         let f = crate::desktop::tests::Fixture::new(cx, true);
@@ -3004,6 +3039,7 @@ mod tests {
                 v.recording = true;
                 v.begin_session();
                 v.prefs.analysis = true;
+                v.prefs.automatic = true;
                 v.prefs.metrics = false;
                 v.meter["ms"] = json!(80_000);
                 v.captions(

@@ -180,6 +180,7 @@ pub(super) struct Meeting<'a> {
     pub topics: &'a mut MeetingTopics,
     pub transcript: &'a str,
     pub rows: &'a [TranscriptTurn],
+    pub voice_choices: &'a Value,
     /// The user's own notes, or None with automatic live notes turned off.
     pub notes: Option<&'a str>,
     pub hints: &'a mut Vec<Hint>,

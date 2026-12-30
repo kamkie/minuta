@@ -783,8 +783,11 @@ impl TranscriptTurn {
     }
 
     pub fn attributes(&self, old: &Self) -> bool {
+        // A wording correction can carry resolved names from the UI. Keep
+        // the raw voice numbers unless the patch actually changes the split.
         self.attribution.is_some()
-            && (self.attribution != old.attribution || self.dialogue != old.dialogue)
+            && (self.attribution != old.attribution
+                || self.visible() == old.visible() && self.dialogue != old.dialogue)
     }
 
     /// Apply a staged label only when this patch changes attribution. A later
@@ -962,6 +965,7 @@ impl TranscriptTurn {
         }
         if self.parts(line).is_empty() {
             self.dialogue.clear();
+            self.attribution = None;
         }
     }
 

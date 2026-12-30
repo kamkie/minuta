@@ -28,6 +28,7 @@ impl Captions {
         }
         self.turns.get(&(start, 1)).is_none_or(|row| {
             row.manual_edit.is_none()
+                && row.attribution.is_none()
                 && row.dialogue.iter().enumerate().all(|(i, part)| {
                     speakers::automatic_label(&part.speaker)
                         && !self.identities.parts.contains_key(&(row.turn_id, i))
@@ -124,8 +125,7 @@ impl Captions {
                 && !local.contains(name.as_str())
                 && validate_speaker(name).is_ok()
                 && !speakers::automatic_label(name)
-                && let Some(&(end, _)) = self.spans.get(&(ms, src))
-                && let Some(id) = self.voices.number(ms, end)
+                && let Some(id) = self.turn_voice_number(ms)
                 && let Some(row) = self.turns.get(&(ms, src))
             {
                 votes
@@ -217,14 +217,25 @@ impl Captions {
             .map(String::as_str)
     }
 
-    pub(super) fn manual_turn_voice(&self, ms: u64) -> Option<&String> {
+    // Both name resolution and Teams evidence follow the corrected voice.
+    fn turn_voice_number(&self, ms: u64) -> Option<u64> {
+        if let Some(edit) = self
+            .turns
+            .get(&(ms, 1))
+            .and_then(|r| r.attribution.as_ref())
+        {
+            return speakers::number(&edit.speaker);
+        }
         let &(end, _) = self.spans.get(&(ms, 1))?;
-        self.identities.manual.get(&self.voices.number(ms, end)?)
+        self.voices.number(ms, end)
+    }
+
+    pub(super) fn manual_turn_voice(&self, ms: u64) -> Option<&String> {
+        self.identities.manual.get(&self.turn_voice_number(ms)?)
     }
 
     pub(super) fn bound_name(&self, ms: u64) -> Option<&String> {
-        let &(end, _) = self.spans.get(&(ms, 1))?;
-        self.identities.known.get(&self.voices.number(ms, end)?)
+        self.identities.known.get(&self.turn_voice_number(ms)?)
     }
 
     pub fn voice_choices(&self) -> Vec<(u64, Option<&String>)> {
