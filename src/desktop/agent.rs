@@ -152,6 +152,7 @@ impl Desktop {
                 ..self.agent_options()
             },
             editor: None,
+            previous: BTreeSet::new(),
             schema: agent_tools::update(),
         };
         Some(Listener::agent(config, vec![], self.bill_sink(id.to_owned())).0)
@@ -180,7 +181,6 @@ impl Desktop {
 
     fn needs_editor(&self) -> bool {
         self.prefs.agent_audio == AgentAudio::Ephemeral
-            || self.prefs.agent_persist && self.prefs.agent_audio == AgentAudio::Single
     }
 
     pub(super) fn agent_settings_enabled(&self) -> bool {
@@ -262,6 +262,12 @@ impl Desktop {
         }
         let Some(id) = self.id.clone() else { return };
         let audio = self.needs_editor();
+        // Earlier recordings of this meeting have had their review.
+        let previous = self
+            .turns
+            .iter()
+            .map(|r| r.turn_id)
+            .collect::<BTreeSet<_>>();
         let config = AgentConfig {
             kind: if self.prefs.agent_persist {
                 AgentKind::Persisted
@@ -274,6 +280,7 @@ impl Desktop {
             schema: agent_tools::update(),
             editor: Some(agent_tools::editor()),
             thread: self.session.codex_thread.clone(),
+            previous: previous.clone(),
         };
         let summary = store::folder(&self.backend.root, &id)
             .and_then(|dir| store::saved_summary(&dir))
@@ -286,8 +293,7 @@ impl Desktop {
         self.session.drafts.delta = Some(live);
         self.session.drafts.agent = Some(AgentLive {
             editor: audio.then(|| Editor {
-                // Earlier recordings of this meeting have had their review.
-                seen: self.turns.iter().map(|r| r.turn_id).collect(),
+                seen: previous,
                 ..Default::default()
             }),
             ..Default::default()
@@ -463,7 +469,6 @@ impl Desktop {
             return false;
         };
         self.sync_editor();
-        let serial = self.prefs.agent_audio == AgentAudio::Single;
         let enabled = self.needs_editor();
         let Some(lane) = agent.editor().cloned() else {
             return false;
@@ -511,9 +516,7 @@ impl Desktop {
         if editor.running {
             return true;
         }
-        if !finishing
-            && (ms < editor.next || serial && (agent.running() || !self.streams.is_empty()))
-        {
+        if !finishing && ms < editor.next {
             return false;
         }
         let turns = assistant::turns(&self.transcript, &self.turns, 0);
@@ -560,7 +563,6 @@ impl Desktop {
             |b| async move {
                 let dir = store::folder(&b.root, &id)?;
                 let pending = std::sync::atomic::AtomicBool::new(false);
-                let _serial = if serial { Some(agent.reserve_lane().await) } else { None };
                 let heard = lane.correct(&b, &dir, &id, batch, &pending).await;
                 Ok((heard, pending.into_inner()))
             },
@@ -804,12 +806,15 @@ impl Desktop {
             AgentAudio::Single => "single",
         };
         let saved = self.prefs.agent_persist;
-        let subtitle = t(if !saved {
-            "Temporary session. Nothing saved in Codex Desktop."
-        } else if audio == "single" {
-            "Saved as text. Audio is checked separately, one session at a time."
-        } else {
-            "Saved in Codex Desktop (~/.codex)."
+        let subtitle = t(match (audio, saved) {
+            ("single", true) => {
+                "One session hears speech and updates everything. Codex Desktop keeps the clips."
+            }
+            ("single", false) => {
+                "One session hears speech and updates everything. Nothing saved in Codex Desktop."
+            }
+            (_, true) => "Saved in Codex Desktop (~/.codex).",
+            (_, false) => "Temporary session. Nothing saved in Codex Desktop.",
         });
         let instructions = dir.is_some_and(|dir| {
             self.agent().map_or_else(

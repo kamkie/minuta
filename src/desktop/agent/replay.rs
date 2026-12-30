@@ -97,12 +97,12 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
     println!("rollout              {}", path.display());
     println!("rollout size         {} bytes", history.len());
     println!("rollout entries      {:?}", entries(&history));
-    assert!(
-        !history.contains("data:audio")
-            && !history.contains("inputAudio")
-            && !history.contains("localAudio"),
-        "the saved thread contains audio"
-    );
+    let audible = ["data:audio", "input_audio", "inputAudio", "localAudio"]
+        .iter()
+        .any(|kind| history.contains(kind));
+    println!("audio in history     {audible}");
+    // Only the thread that hears the meeting itself keeps the clips.
+    assert_eq!(audible, audio == AgentAudio::Single);
 }
 
 const ORIENTATION: Duration = Duration::from_millis(200);

@@ -927,7 +927,7 @@ impl Delta {
         (Self::with(shared, tools, (ROLE, GUIDE)), receiver)
     }
 
-    /// The isolated audio lane next to a persisted agent. It only edits captions.
+    /// The isolated audio lane next to an agent. It only edits captions.
     pub(super) fn editor(shared: Arc<Shared>, tools: Vec<ToolSpec>) -> Self {
         Self::with(shared, tools, (EDITOR_ROLE, EDITOR_GUIDE))
     }
@@ -957,6 +957,14 @@ impl Delta {
         if let Some(gate) = gate {
             gate.shut();
         }
+    }
+
+    /// End the session after its running turn and return the turns it heard.
+    /// The next batch opens a new one.
+    pub(super) async fn release(&self) -> BTreeSet<u64> {
+        let mut state = self.state.lock().await;
+        state.session = None;
+        state.heard.clone()
     }
 
     /// Correct one batch of captions from its audio. Returns the turns heard.
