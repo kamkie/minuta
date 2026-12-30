@@ -567,6 +567,7 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     }
     let mut next = new.clone();
+    next.inherit_evidence(row);
     // Pairing and Teams matches are derived on read. A wording edit must
     // not make their temporary protection permanent in the raw timeline.
     next.speaker_locked = row.speaker_locked;

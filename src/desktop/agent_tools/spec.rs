@@ -63,7 +63,7 @@ fn board() -> Value {
         "board_rev",
         json!({
             "op":choice(json!(["create_topic","update_topic","split_topic","merge_topics","add_fact","open_question","update_question","revise_source"]),
-                "create_topic: title. update_topic: topic_id and title, status or summary. split_topic: source_topic_id, new_title, move_entry_ids. merge_topics: source_topic_ids, target_topic_id. add_fact: topic_id, kind, text, turn_id, quote. open_question: topic_id, text, intent, turn_ids. update_question: question_id, state, and for any state except open answer_turn_id with answer_quote. revise_source: after a caption correction, name topic_id, turn_id, an exact quote from the corrected visible caption and either question_id or entry_id. Set text to replace the item or null to retract it."),
+                "create_topic: title. update_topic: topic_id and title, status or summary. split_topic: source_topic_id, new_title, move_entry_ids. merge_topics: source_topic_ids, target_topic_id. add_fact: topic_id, kind, text, turn_id, quote. open_question: topic_id, text, intent, turn_ids. update_question: question_id, state, and for any state except open answer_turn_id with answer_quote. revise_source: after a caption correction, name topic_id, turn_id, an exact quote from the corrected visible caption and either question_id or entry_id. Set reanchor=true for a still valid item, text to replace its wording, or retract=true to remove it."),
             "topic_id":text("Existing topic ID."),
             "title":text("Descriptive subject title, up to 180 characters."),
             "summary":text("Current account of the topic, up to 600 characters. Empty removes it."),
@@ -76,6 +76,8 @@ fn board() -> Value {
             "target_topic_id":text("Topic that keeps its ID."),
             "combined_title":text("New title for the merged topic."),
             "entry_id":text("Fact on the revised source turn."),
+            "reanchor":{"type":"boolean","description":"Move the quote to the corrected source and preserve the item and its progress."},
+            "retract":{"type":"boolean","description":"Remove an item invalidated by corrected speech."},
             "replaces_entry_id":text("Fact this one revises. It keeps its ID."),
             "kind":choice(json!(["decision","action","observation","issue","proposal"]), "Fact kind. A decision needs evidence of agreement."),
             "text":text("The fact or the question, up to 480 characters."),
@@ -252,6 +254,13 @@ pub(in crate::desktop) fn update() -> Value {
         "answer":{"anyOf":[text("Markdown reply to the private user, if any."),{"type":"null"}]},
         "answer_topic_id":{"anyOf":[text("Existing topic ID for the private answer, if relevant."),{"type":"null"}]},
         "summary_line":text("One plain sentence for the reader of this thread."),
+        "command_ops":{"type":"array","maxItems":super::MAX_OPS,"description":"Explicit private commands only. Otherwise empty.",
+            "items":{"anyOf":[
+                operation(&Value::Null,"dismiss_hints",&[],&[]),
+                operation(&Value::Null,"undo_merge",&[],&[]),
+                operation(&json!({"text":text("Personal task requested by the user.")}),"add_task",&["text"],&[]),
+                operation(&json!({"text":text("Text to append to My notes.")}),"add_personal_note",&["text"],&[])
+            ]}},
         "board_ops":list(&board(), &|p| vec![
             operation(p, "create_topic", &["title"], &["summary","ref"]),
             operation(p, "update_topic", &["topic_id"], &["title","status","summary"]),
@@ -260,7 +269,7 @@ pub(in crate::desktop) fn update() -> Value {
             operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline"]),
             operation(p, "open_question", &["topic_id","text","intent","turn_ids"], &["known","gaps","ref"]),
             operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent"]),
-            operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text"]),
+            operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text","reanchor","retract"]),
         ]),
         "note_ops":list(&note(), &|p| vec![
             operation(p, "set_title", &["title"], &[]),

@@ -173,7 +173,7 @@ impl Desktop {
     fn agent_options(&self) -> AgentOptions {
         AgentOptions {
             web_search: self.prefs.agent_web_search,
-            fast: self.prefs.agent_fast,
+            fast: self.agent().map_or(self.prefs.agent_fast, Agent::fast_mode),
             audio: self.prefs.agent_audio,
         }
     }
@@ -187,11 +187,21 @@ impl Desktop {
         self.idle() || self.recording && self.agent().is_some() && !self.session.stopping
     }
 
-    pub(super) fn refresh_agent_options(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_agent_options(
+        &mut self,
+        fast: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(agent), Some(id)) = (self.agent().cloned(), self.id.clone()) else {
             return;
         };
-        agent.configure(self.agent_options());
+        let mut options = self.agent_options();
+        // An unrelated lane change should not retry a refused tier.
+        if let Some(fast) = fast {
+            options.fast = fast;
+        }
+        agent.configure(options);
         let generation = self.generation;
         self.task(
             w,
@@ -208,6 +218,14 @@ impl Desktop {
                     v.sync_editor();
                     if let Err(error) = result {
                         v.message = error;
+                    } else if let Some(notice) = v
+                        .session
+                        .drafts
+                        .listener
+                        .as_ref()
+                        .and_then(Listener::notice)
+                    {
+                        v.message = notice;
                     }
                 }
             },
@@ -227,7 +245,7 @@ impl Desktop {
         }
         if enabled && live.editor.is_none() {
             live.editor = Some(Editor {
-                seen: self.turns.iter().map(|r| r.turn_id).collect(),
+                seen: self.session.drafts.covered.clone(),
                 ..Default::default()
             });
         } else if !enabled {
@@ -289,7 +307,17 @@ impl Desktop {
                 let dir = store::folder(&b.root, &id)?;
                 agent.open(&b, &dir, &id).await.map_err(|e| e.message())
             },
-            |_, _, _, _| {},
+            |v, _, _, _| {
+                if let Some(notice) = v
+                    .session
+                    .drafts
+                    .listener
+                    .as_ref()
+                    .and_then(Listener::notice)
+                {
+                    v.message = notice;
+                }
+            },
         );
     }
 
@@ -720,13 +748,13 @@ impl Desktop {
                 self.prefs.agent_web_search =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
-                self.refresh_agent_options(w, cx);
+                self.refresh_agent_options(None, w, cx);
             }
             A::AgentAudio(arg) if self.agent_settings_enabled() => {
                 self.prefs.agent_audio =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
-                self.refresh_agent_options(w, cx);
+                self.refresh_agent_options(None, w, cx);
             }
             A::SkipTurn | A::StopAnswer => {
                 if self
@@ -830,7 +858,12 @@ impl Desktop {
                         )
                     }),
             )
-            .child(self.toggle(Flag::AgentFast, t("Fast mode"), self.prefs.agent_fast, cx))
+            .child(self.toggle(
+                Flag::AgentFast,
+                t("Fast mode"),
+                self.agent_options().fast,
+                cx,
+            ))
             .child(t("Web search"))
             .child(self.segments(
                 A::AgentSearch,

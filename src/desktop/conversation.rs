@@ -348,14 +348,22 @@ fn update_question(
 
 /// Keep topic-level evidence in step with an atomic source revision. Shared
 /// quotes still support other items and must stay in the timeline.
-pub(super) fn revise_source(item: &mut Topic, turn: &Value, old: &str, replacement: Option<&str>) {
+pub(super) fn revise_source(
+    item: &mut Topic,
+    turn: &Value,
+    old: &str,
+    replacement: Option<&str>,
+    changed: bool,
+) {
     let matches = |v: &Value| v["turn_id"] == turn["turn_id"] && v["quote"] == old;
     let shared = item.questions.iter().any(|q| q.sources.iter().any(matches))
         || item
             .related
             .iter()
             .any(|h| turn["turn_id"] == h.turn_id && h.quote == old);
-    item.fields.remove("summary");
+    if changed {
+        item.fields.remove("summary");
+    }
     if !shared {
         for key in ["question", "asked", "evidence"] {
             if item.fields.get(key).is_some_and(matches) {
@@ -366,6 +374,9 @@ pub(super) fn revise_source(item: &mut Topic, turn: &Value, old: &str, replaceme
                 }
                 if key == "evidence" {
                     item.quote = replacement.unwrap_or_default().into();
+                    if !changed {
+                        continue;
+                    }
                     item.detail.clear();
                     item.fields.remove("intent");
                     for field in ["known", "gaps"] {

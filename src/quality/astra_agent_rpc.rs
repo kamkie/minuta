@@ -205,6 +205,7 @@ pub struct ThreadOptions<'a> {
 #[derive(Debug, PartialEq)]
 pub struct Thread {
     pub id: String,
+    pub service_tier: Option<String>,
     pub instruction_sources: Vec<PathBuf>,
 }
 
@@ -523,6 +524,11 @@ impl Rpc {
                     return Err(Fault::Protocol("invalid agent session"));
                 }
                 let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
+                // Enable the tier selector even when starting at the default
+                // tier. settings/update cannot change feature flags later.
+                // A nested features table replaces the launch-time overrides
+                // on Codex 0.180, re-enabling apps and plugins.
+                params["config"]["features.fast_mode"] = json!(true);
                 params["serviceTier"] = json!(fast.then_some("fast"));
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {
@@ -836,5 +842,6 @@ fn verify_thread(
     Ok(Thread {
         id,
         instruction_sources,
+        service_tier: response["serviceTier"].as_str().map(str::to_owned),
     })
 }

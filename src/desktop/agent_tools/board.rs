@@ -60,6 +60,10 @@ pub(super) enum BoardOp {
         question_id: Option<String>,
         entry_id: Option<String>,
         text: Option<String>,
+        #[serde(default)]
+        reanchor: bool,
+        #[serde(default)]
+        retract: bool,
     },
     UpdateQuestion {
         question_id: String,
@@ -638,7 +642,20 @@ pub(super) fn apply(
             question_id,
             entry_id,
             text,
+            reanchor,
+            retract,
         } => {
+            if [reanchor, retract, text.is_some()]
+                .into_iter()
+                .filter(|v| *v)
+                .count()
+                != 1
+            {
+                return Err(Reject::invalid(
+                    "revision_required",
+                    "Choose reanchor, replacement text or explicit retraction.",
+                ));
+            }
             let at = topic(board, &topic_id)?;
             guard_open(&board.topics[at])?;
             let turn = evidence(m, turns, turn_id, None)?;
@@ -677,6 +694,7 @@ pub(super) fn apply(
                 }
                 Ok(())
             };
+            let mut changed = retract;
             let old = match (&question_id, &entry_id) {
                 (Some(key), None) => {
                     ledger.fresh(&question_item(key), base)?;
@@ -698,25 +716,31 @@ pub(super) fn apply(
                         if h.kind != Kind::Question || h.text != q.text {
                             return true;
                         }
+                        if retract {
+                            return false;
+                        }
                         if let Some(replacement) = &text {
                             h.text.clone_from(replacement);
-                            if h.turn_id == turn_id {
-                                h.quote = quote.into();
-                            }
-                            true
-                        } else {
-                            false
                         }
+                        if h.turn_id == turn_id {
+                            h.quote = quote.into();
+                        }
+                        true
                     });
-                    if let Some(text) = &text {
-                        source["quote"] = json!(quote);
-                        q.text = text.clone();
-                        q.state = AnswerState::Open;
-                        q.answer = None;
-                        q.gaps.clear();
-                        q.known.clear();
-                    } else {
+                    if retract {
                         item.questions.remove(n);
+                    } else {
+                        source["quote"] = json!(quote);
+                        if let Some(text) = &text
+                            && q.text != *text
+                        {
+                            changed = true;
+                            q.text.clone_from(text);
+                            q.state = AnswerState::Open;
+                            q.answer = None;
+                            q.gaps.clear();
+                            q.known.clear();
+                        }
                     }
                     old
                 }
@@ -732,11 +756,14 @@ pub(super) fn apply(
                     let fact = &mut item.related[n];
                     revised(&fact.quote)?;
                     let old = fact.quote.clone();
-                    if let Some(text) = &text {
-                        fact.text = text.clone();
-                        fact.quote = quote.to_owned();
-                    } else {
+                    if retract {
                         item.related.remove(n);
+                    } else {
+                        if let Some(text) = &text {
+                            changed = fact.text != *text;
+                            fact.text.clone_from(text);
+                        }
+                        fact.quote = quote.to_owned();
                     }
                     old
                 }
@@ -747,9 +774,9 @@ pub(super) fn apply(
                     ));
                 }
             };
-            conversation::revise_source(item, turn, &old, text.as_ref().map(|_| quote));
+            conversation::revise_source(item, turn, &old, (!retract).then_some(quote), changed);
             Ok(
-                json!({"topic_id":id,"question_id":question_id,"entry_id":entry_id,"retracted":text.is_none()}),
+                json!({"topic_id":id,"question_id":question_id,"entry_id":entry_id,"retracted":retract,"reanchored":!changed}),
             )
         }
         BoardOp::UpdateQuestion {

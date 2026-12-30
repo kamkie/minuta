@@ -372,7 +372,7 @@ impl Desktop {
             )
             .into());
         }
-        row.remember_segment();
+        row.remember_evidence();
         if edited != *text {
             row.manual_edit = Some(edited.clone());
         }
@@ -528,6 +528,12 @@ mod tests {
                     .1
                     .starts_with("gpt-6.3-astra")
             );
+            v.update(cx, |v, cx| {
+                let mut row = v.turns[0].clone();
+                row.edit_wording("New wording".into());
+                v.update_captions("[00:02] Ja · New wording".into(), vec![row], cx);
+                assert!(v.session.reinterpret_error.is_none());
+            });
         });
     }
 }

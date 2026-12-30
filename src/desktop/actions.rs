@@ -648,6 +648,16 @@ impl Desktop {
                 }
             }
         }
+        if let Some((id, _)) = &self.session.reinterpret_error {
+            let before = self.turns.iter().position(|r| r.turn_id == *id);
+            let after = rows.iter().find(|r| r.turn_id == *id);
+            if before.is_none_or(|i| after.is_none_or(|r| r.visible() != self.turns[i].visible())) {
+                self.session.reinterpret_error = None;
+                if let Some(i) = before {
+                    self.list.remeasure_items(i..i + 1);
+                }
+            }
+        }
         if let Some(id) = self.session.turn_menu {
             // The other audio channel may insert an earlier turn while a paid
             // retry is in flight. Track the selected utterance across that move.
@@ -758,6 +768,7 @@ impl Desktop {
             if !revise || !update.attributes(&rows[i]) {
                 update.dialogue.clone_from(&rows[i].dialogue);
             }
+            update.inherit_evidence(&rows[i]);
             update.reconcile_dialogue(&lines[i]);
             rows[i] = update.clone();
             accepted.push(update);
@@ -2334,6 +2345,7 @@ impl Desktop {
                         .into();
                     } else {
                         let text = q.text.clone();
+                        self.session.editing_command = None;
                         self.reply = None;
                         self.session.ask_topic = Some(board::topic_key(&self.topics.topics[n]));
                         self.set("question", text, w, cx);
@@ -2754,7 +2766,12 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
-            Flag::AgentFast if self.agent_settings_enabled() => &mut self.prefs.agent_fast,
+            Flag::AgentFast if self.agent_settings_enabled() => {
+                if let Some(agent) = self.agent() {
+                    self.prefs.agent_fast = agent.fast_mode();
+                }
+                &mut self.prefs.agent_fast
+            }
             Flag::AgentPersist if idle && !self.private_meeting() => &mut self.prefs.agent_persist,
             Flag::AstraDelta if idle => &mut self.prefs.astra_live_delta,
             Flag::Listen => &mut self.prefs.listen,
@@ -2764,7 +2781,7 @@ impl Desktop {
         *flag = !*flag;
         if arg == Flag::AgentFast {
             self.persist(cx)?;
-            self.refresh_agent_options(w, cx);
+            self.refresh_agent_options(Some(self.prefs.agent_fast), w, cx);
             return Ok(());
         }
         if arg == Flag::UseQa && !self.prefs.use_qa {

@@ -98,11 +98,11 @@ impl Desktop {
                     continue;
                 }
                 // The turn may have ended while this call was queued.
-                let _ = view.update(cx, |v, cx| {
+                let _ = view.update_in(cx, |v, w, cx| {
                     let command = request.private_command;
                     request.apply(|call| {
                         if v.generation == generation {
-                            v.apply_delta_call(call, command, cx)
+                            v.apply_delta_call(call, command, Some(w), cx)
                         } else {
                             closed()
                         }
@@ -161,7 +161,7 @@ impl Desktop {
 
     #[cfg(test)]
     pub(super) fn delta_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
-        self.apply_delta_call(call, false, cx)
+        self.apply_delta_call(call, false, None, cx)
     }
 
     /// Apply one call completely or leave the meeting unchanged.
@@ -169,6 +169,7 @@ impl Desktop {
         &mut self,
         call: &ToolCall,
         command: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Value {
         if command
@@ -178,6 +179,10 @@ impl Desktop {
                 || !self.session.voice_pending)
         {
             return closed();
+        }
+        if command && call.tool == "private_command" {
+            let Some(w) = window else { return closed() };
+            return self.execute_command_ops(&call.arguments, w, cx);
         }
         if command && call.tool == "command_state" {
             let Some(mut delta) = self.orientation() else {

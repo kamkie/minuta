@@ -132,7 +132,7 @@ impl Peer {
 }
 
 pub(super) fn update(fields: Value) -> String {
-    let mut all = json!({"summary_line":"Noted.","answer":null,"answer_topic_id":null,"transcript_ops":[],"board_ops":[],"note_ops":[],"hint_ops":[]});
+    let mut all = json!({"summary_line":"Noted.","command_ops":[],"answer":null,"answer_topic_id":null,"transcript_ops":[],"board_ops":[],"note_ops":[],"hint_ops":[]});
     for (key, value) in fields.as_object().unwrap() {
         all[key] = value.clone();
     }
@@ -1289,6 +1289,7 @@ fn agent_applies_nothing_from_a_reply_outside_the_schema(cx: &mut gpui_kit::Test
         missing.to_string(),
         changed(&|all| all["note_ops"] = json!({"op":"set_tldr"})),
         changed(&|all| all["summary_line"] = json!(1)),
+        changed(&|all| all["command_ops"] = json!([{"op":"add_task","text":"Unsolicited"}])),
         changed(&|all| all["memory_ops"] = json!([])),
         // One malformed operation makes the whole reply unreliable.
         changed(&|all| all["board_ops"][0]["owner"] = json!("Ada")),
@@ -3168,6 +3169,7 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
         server.answer("first", &update(json!({})), 100).await;
         let p = server.respond("thread/settings/update", json!({})).await;
         assert_eq!(p, json!({"threadId":"a","serviceTier":"fast"}));
+        server.send(json!({"method":"thread/settings/updated","params":{"threadId":"a","threadSettings":{"serviceTier":"priority"}}})).await;
         let p = server.begin("changing-search").await;
         assert_eq!(p["outputSchema"], agent_tools::update());
         wait_web.await.unwrap();
@@ -3223,8 +3225,11 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
         assert_eq!(p["threadId"], "a");
         assert_eq!(p["config"]["web_search"], "live");
         assert_eq!(p["serviceTier"], "fast");
+        assert_eq!(p["config"]["features.fast_mode"], true);
+        let mut response = started(&p["cwd"]);
+        response["serviceTier"] = json!("priority");
         resumed
-            .send(json!({"id":req["id"],"result":started(&p["cwd"])}))
+            .send(json!({"id":req["id"],"result":response}))
             .await;
         resumed
             .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
@@ -3237,6 +3242,7 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
         )
         .unwrap();
         assert_eq!(settings["capabilities"]["web_search"], "live");
+        assert_eq!(settings["capabilities"]["fast"], true);
         assert_eq!(state(&p)["captions"], json!([[5, "00:45"]]));
         resumed.answer("second", &update(json!({})), 300).await;
         assert!(resumed.receive().await.is_none());
@@ -3248,4 +3254,185 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
     assert_eq!(task(&dir, "memory")["input"], 300);
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn private_command_actions_run_once_and_topic_ask_cannot_mutate(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::talk::Destination;
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script=f.rt.spawn(async move {
+        server.persist().await;
+        let p=server.begin("setup").await;
+        let fields=json!({
+            "board_ops":[
+                {"op":"create_topic","title":"Order","summary":null,"ref":"a"},
+                {"op":"create_topic","title":"Transport","summary":null,"ref":"b"},
+                {"op":"open_question","topic_id":"a","text":"Who brings the rice?","intent":"delivery","turn_ids":[2],"known":null,"gaps":null,"ref":null},
+                {"op":"merge_topics","target_topic_id":"a","source_topic_ids":["b"],"combined_title":null}
+            ]
+        });
+        server.answer("setup",&update(fields),100).await;
+        let private=server.begin("commands").await;
+        assert_eq!(p["outputSchema"],private["outputSchema"]);
+        let ops=json!([{"op":"undo_merge"},{"op":"dismiss_hints"},{"op":"add_personal_note","text":"My private note"},{"op":"add_task","text":"Book a van"}]);
+        server.answer("commands",&update(json!({"command_ops":ops,"answer":"Ready."})),200).await;
+        let ask=server.begin("ask").await;
+        assert!(message(&ask).starts_with("### Private question"));
+        assert_eq!(ask["outputSchema"],p["outputSchema"]);
+        server.answer("ask",&update(json!({"command_ops":ops,"answer":"Unexpected."})),300).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert_eq!(v.topics.topics.len(), 1);
+        assert_eq!(v.topics.topics[0].questions.len(), 1);
+        let hint = crate::desktop::assistant::hint_from(
+            &json!({"kind":"ask","text":"Check the delivery time","why":"Time is open"}),
+        )
+        .unwrap();
+        v.hints.push(hint);
+        assert!(v.hints.iter().any(|h| !h.hidden));
+        v.dispatch_voice(
+            3500,
+            Destination::Command,
+            "Undo the merge, clear hints, add a note and a task.".into(),
+            v.voice_target(cx),
+            w,
+            cx,
+        )
+        .unwrap();
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        let result = &v.session.command_feedback.as_ref().unwrap().1;
+        assert_eq!(v.topics.topics.len(), 2, "{result}");
+        assert!(v.hints.iter().all(|h| h.hidden), "{result}");
+        assert_eq!(v.action_count(), 1, "{result}");
+        assert!(v.get("manual", cx).ends_with("My private note"), "{result}");
+        assert!(result.contains("Ready."));
+        v.click(A::EditVoice(0), w, cx);
+        assert_eq!(v.session.editing_command, Some(0));
+        v.set("question", "", w, cx);
+        let at = v
+            .topics
+            .topics
+            .iter()
+            .position(|t| !t.questions.is_empty())
+            .unwrap();
+        v.click(A::AskPrivately(at, 0), w, cx);
+        assert!(v.session.editing_command.is_none());
+        assert_eq!(v.get("question", cx), "Who brings the rice?");
+        v.click(A::Ask, w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert_eq!(v.action_count(), 1);
+        assert_eq!(v.get("manual", cx).matches("My private note").count(), 1);
+        assert_eq!(v.session.voice_entries.len(), 1);
+    });
+    assert_eq!(task(&dir, "voice")["plan_calls"], 1);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn enabling_audio_during_recording_retains_noncontiguous_pending_turns(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, .. }, agent) = record(cx, AgentAudio::Off);
+    act(&f, cx, |v, w, cx| {
+        v.session.drafts.covered.extend([1, 3]);
+        v.click(A::AgentAudio("ephemeral".into()), w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        assert!(v.audio_lane());
+        assert!(!v.audio_pending(&v.turns[0]));
+        assert!(v.audio_pending(&v.turns[1]));
+        assert!(!v.audio_pending(&v.turns[2]));
+    });
+    end(&f, cx, agent);
+}
+
+#[gpui_kit::test]
+fn fast_mode_uses_confirmed_tiers_and_recovers_from_a_dead_transport(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::Flag;
+    for case in ["ignored", "refused", "disconnected", "downgrade"] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+        if matches!(case, "ignored" | "downgrade") {
+            agent.configure(crate::quality::AgentOptions {
+                fast: true,
+                audio: AgentAudio::Off,
+                web_search: WebSearch::Disabled,
+            });
+        }
+        let mut server = attach(&f, &agent, context.path());
+        let script=f.rt.spawn(async move {
+            if case=="downgrade" {
+                server.respond("config/read",json!({"config":{}})).await;
+                let req=server.receive().await.unwrap();
+                let mut response=started(&req["params"]["cwd"]);
+                response["serviceTier"]=json!("fast");
+                server.send(json!({"id":req["id"],"result":response})).await;
+                server.respond("mcpServerStatus/list",json!({"data":[],"nextCursor":null})).await;
+                server.respond("thread/name/set",json!({})).await;
+            }else{
+                let p=server.persist().await;
+                assert_eq!(p["config"]["features.fast_mode"],true);
+                assert_eq!(p["serviceTier"]=="fast",case=="ignored");
+            }
+            if case!="ignored" {
+                let req=server.receive().await.unwrap();
+                assert_eq!(req["method"],"thread/settings/update");
+                if case=="disconnected"{return;}
+                server.send(json!({"id":req["id"],"error":{"code":-32600,"message":"tier unavailable"}})).await;
+            }
+            let p=server.begin("board").await;
+            let settings:Value=serde_json::from_str(p["additionalContext"]["minuta_settings"]["value"].as_str().unwrap()).unwrap();
+            assert_eq!(settings["capabilities"]["fast"],case=="downgrade");
+            server.answer("board",&update(json!({})),100).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        f.until(cx, |_| agent.thread().is_some());
+        if case != "ignored" {
+            act(&f, cx, |v, w, cx| {
+                v.click(A::Toggle(Flag::AgentFast), w, cx)
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, _, _| assert!(!v.message.is_empty(), "{case}"));
+        } else {
+            act(&f, cx, |v, _, _| {
+                assert!(
+                    v.session
+                        .drafts
+                        .listener
+                        .as_ref()
+                        .unwrap()
+                        .notice()
+                        .is_some()
+                )
+            });
+        }
+        if case == "disconnected" {
+            f.run(cx, |v, _, cx| {
+                assert!(
+                    f.rt.block_on(agent.open(&v.read(cx).backend, &dir, ID))
+                        .is_err()
+                )
+            });
+            assert_eq!(f.rt.block_on(agent.reconnections()), 1);
+        } else {
+            assert_eq!(agent.fast_mode(), case == "downgrade");
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
 }

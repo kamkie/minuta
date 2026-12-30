@@ -504,12 +504,21 @@ struct Mix {
 
 impl Mix {
     fn hold(&mut self, now: Instant) -> Result<PrivateAudio, String> {
+        if self
+            .private
+            .back()
+            .and_then(|p| p.end)
+            .is_some_and(|end| end > frames(self.elapsed(now)))
+        {
+            return Err(crate::i18n::tr(
+                "Finishing the previous voice command",
+                "Kończę poprzednie polecenie głosowe",
+            )
+            .into());
+        }
         if self.started.is_none()
             || !self.enabled[0]
-            || self
-                .private
-                .back()
-                .is_some_and(|p| p.end.is_none_or(|end| end > frames(self.elapsed(now))))
+            || self.private.back().is_some_and(|p| p.end.is_none())
         {
             return Err(crate::i18n::tr(
                 "Select an active microphone first.",
@@ -1217,7 +1226,13 @@ mod tests {
         mix.pause(false, start);
         let mut audio = mix.hold(start).unwrap();
         mix.release(start + Duration::from_millis(125) + COMMAND_TAIL);
-        assert!(mix.hold(start + Duration::from_millis(250)).is_err());
+        assert_eq!(
+            mix.hold(start + Duration::from_millis(250)).err().unwrap(),
+            crate::i18n::tr(
+                "Finishing the previous voice command",
+                "Kończę poprzednie polecenie głosowe"
+            )
+        );
         let mut public = vec![[0.4, 0.2]; 12000];
         mix.separate(0, &mut public);
         assert_eq!(public[..9600], vec![[0., 0.2]; 9600]);

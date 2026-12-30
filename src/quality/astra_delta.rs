@@ -460,6 +460,30 @@ impl Connection {
         }
     }
 
+    // Codex acknowledges the request with {} and reports the actual tier
+    // separately. Preserve late usage while waiting at the turn boundary.
+    pub async fn set_fast(&mut self, fast: bool) -> Result<bool, rpc::Fault> {
+        while let Ok(event) = self.events.try_recv() {
+            self.meter(&event);
+        }
+        self.rpc.set_fast(&self.thread, fast).await?;
+        timeout(Duration::from_secs(3), async {
+            while let Some(event) = self.events.recv().await {
+                self.meter(&event);
+                if event.method == "thread/settings/updated"
+                    && event.params["threadId"] == self.thread
+                {
+                    return Ok(super::astra_agent::fast_tier(
+                        event.params["threadSettings"]["serviceTier"].as_str(),
+                    ));
+                }
+            }
+            Err(rpc::Fault::Disconnected)
+        })
+        .await
+        .unwrap_or(Err(rpc::Fault::Timeout))
+    }
+
     pub fn turn_id(&self) -> Option<&str> {
         self.turn.as_deref()
     }
