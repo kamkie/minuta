@@ -87,8 +87,13 @@ pub enum Content {
 /// Handlers must be non-blocking and yield to the runtime so the deadline
 /// can cancel their future while the reader continues to serve requests.
 pub trait ToolHandler: Send + Sync + 'static {
-    /// See a notification in wire order, before any later tool call runs.
+    /// See a notification in wire order, before any later tool call is
+    /// admitted. The response to turn/start arrives here as "turn/start".
     fn observe(&self, _method: &str, _params: &Value) {}
+    /// Accept or refuse a call in wire order. The call itself runs later.
+    fn admit(&self, _call: &ToolCall) -> std::result::Result<(), String> {
+        Ok(())
+    }
     fn call(
         &self,
         call: ToolCall,

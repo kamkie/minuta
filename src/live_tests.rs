@@ -1869,3 +1869,38 @@ fn failed_live_correction_leaves_the_feed_unchanged() {
     c.correct_words(dir, &[row]).unwrap();
     assert_eq!(c.transcript(), "[00:01] Ada · Rice");
 }
+
+#[test]
+fn live_correction_saved_without_its_rows_is_taken_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = Captions::resume("[00:01] Ada · Riice".into(), 5000);
+    let mut c = feed.lock().unwrap();
+    c.insert(1000, 1, "Delivry on Friday");
+    let mut rows = c.turns();
+    rows[0].display_text = "Rice".into();
+    rows[1].display_text = "Delivery on Friday".into();
+
+    // Only the rows fail to save, with and without an earlier transcript.
+    let blocker = dir.join("turns.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &rows).is_err());
+    assert!(!dir.join("transcript.txt").exists());
+    std::fs::remove_dir(&blocker).unwrap();
+    c.flush(dir).unwrap();
+    let text = c.transcript();
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &rows).is_err());
+    assert_eq!(c.transcript(), text);
+
+    let doc = crate::store::document(dir).unwrap();
+    assert_eq!(doc.transcript, text);
+    assert!(text.contains("Riice") && text.contains("Delivry"));
+    assert!(doc.turns.iter().all(|r| r.manual_edit.is_none()));
+
+    std::fs::remove_dir(&blocker).unwrap();
+    c.correct_words(dir, &rows).unwrap();
+    let doc = crate::store::document(dir).unwrap();
+    assert!(doc.transcript.contains("Rice") && doc.transcript.contains("Delivery"));
+    assert!(doc.turns.iter().all(|r| r.manual_edit.is_none()));
+}

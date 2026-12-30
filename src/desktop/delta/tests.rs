@@ -615,9 +615,6 @@ async fn delta_calls_are_bound_to_the_running_turn() {
     let mut s = Session::new();
     let (connect, mut peer) = attach(&s.listener);
     tokio::join!(connect, peer.open());
-    let refused = |reply: &Value| {
-        assert_eq!(reply["result"]["success"], false, "{reply}");
-    };
     let server = async {
         peer.turn("t1").await;
         // Another turn, then another thread.
@@ -660,6 +657,125 @@ async fn delta_calls_are_bound_to_the_running_turn() {
     let (result, ()) = tokio::join!(s.update(), server);
     assert!(result.is_err());
     assert!(s.calls.try_recv().is_err(), "a refused call was queued");
+}
+
+fn refused(reply: &Value) {
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+}
+
+#[tokio::test]
+async fn delta_calls_wait_for_the_server_to_announce_the_turn() {
+    let mut s = Session::new();
+    let (connect, mut peer) = attach(&s.listener);
+    tokio::join!(connect, peer.open());
+    let server = async {
+        let start = peer.receive().await.unwrap();
+        assert_eq!(start["method"], "turn/start");
+        // Nothing has named the turn yet. A call must not do so itself.
+        peer.request("t0", "note_patch", retitle()).await;
+        refused(&peer.receive().await.unwrap());
+        // The order on the wire counts, even when both arrive together.
+        peer.request("t1", "note_patch", retitle()).await;
+        peer.send(json!({"id":start["id"],"result":{"turn":{"id":"t1"}}}))
+            .await;
+        refused(&peer.receive().await.unwrap());
+        // The response to turn/start is enough.
+        peer.request("t0", "note_patch", retitle()).await;
+        refused(&peer.receive().await.unwrap());
+        peer.call("t1", "note_patch", retitle()).await;
+        peer.send(json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"t1"}}}))
+            .await;
+        peer.usage("t1", [100, 0, 10], [100, 0, 10]).await;
+        peer.finish("t1", "completed").await;
+    };
+    let meeting = async {
+        let request = timeout(WAIT, s.calls.recv()).await.unwrap().unwrap();
+        request.apply(|call| json!({"call":call.call_id}));
+    };
+    let update = s.listener.clone();
+    let request = Session::request(&update);
+    let update = update.update(&s.app, &s.dir, crate::desktop::tests::ID, &request);
+    let (result, (), ()) = tokio::join!(update, server, meeting);
+    assert!(result.is_ok());
+    assert!(s.calls.try_recv().is_err(), "a refused call was queued");
+}
+
+#[tokio::test]
+async fn delta_terminal_error_revokes_queued_calls_before_it_is_handled() {
+    let mut s = Session::new();
+    let (connect, mut peer) = attach(&s.listener);
+    tokio::join!(connect, peer.open());
+    let error = |retry: bool| {
+        json!({"method":"error","params":{"threadId":"a","turnId":"t1","willRetry":retry,
+            "error":{"message":"overloaded","codexErrorInfo":null}}})
+    };
+    let listener = s.listener.clone();
+    let request = Session::request(&listener);
+    let mut update = Box::pin(listener.update(&s.app, &s.dir, crate::desktop::tests::ID, &request));
+    let server = async {
+        peer.turn("t1").await;
+        // The server retries by itself, so the turn goes on.
+        peer.send(error(true)).await;
+        peer.request("t1", "note_patch", retitle()).await;
+        timeout(WAIT, s.calls.recv()).await.unwrap().unwrap()
+    };
+    let queued = tokio::select! {
+        _ = &mut update => panic!("the turn has not finished"),
+        queued = server => queued,
+    };
+    assert!(!queued.abandoned());
+    // Nothing polls the update from here on. Only the reader sees the error.
+    peer.send(error(false)).await;
+    peer.request("t1", "note_patch", retitle()).await;
+    refused(&peer.receive().await.unwrap());
+    assert!(queued.abandoned());
+    queued.apply(|call| panic!("late {} changed the meeting", call.tool));
+    assert!(s.calls.try_recv().is_err(), "a refused call was queued");
+}
+
+#[tokio::test]
+async fn delta_usage_spanning_the_end_of_a_turn_is_billed() {
+    let late = || tokio::time::sleep(Duration::from_millis(150));
+    // A refused interrupt, with reports before and after the turn ended.
+    let s = Session::new();
+    let (connect, mut peer) = attach(&s.listener);
+    tokio::join!(connect, peer.open());
+    let server = async {
+        peer.turn("t1").await;
+        peer.send(reroute()).await;
+        let request = peer.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/interrupt");
+        peer.send(json!({"id":request["id"],"error":{"code":-32600,"message":"no active turn"}}))
+            .await;
+        peer.usage("t1", [500, 200, 10], [500, 200, 10]).await;
+        peer.finish("t1", "completed").await;
+        late().await;
+        peer.usage("t1", [700, 300, 20], [200, 100, 10]).await;
+        late().await;
+        peer.usage("t1", [900, 400, 30], [200, 100, 10]).await;
+        while peer.receive().await.is_some() {}
+    };
+    let (result, ()) = tokio::join!(s.update(), server);
+    assert!(result.is_err());
+    assert_eq!(s.billed().await, ("memory", 900, 400, 30));
+    assert_eq!(s.bills.bills.lock().unwrap().len(), 1);
+
+    // A successful turn followed by the end of the session.
+    let mut s = Session::new();
+    let (connect, mut peer) = attach(&s.listener);
+    tokio::join!(connect, peer.open());
+    let server = async {
+        peer.turn("t1").await;
+        peer.usage("t1", [500, 200, 10], [500, 200, 10]).await;
+        peer.finish("t1", "completed").await;
+    };
+    let (result, ()) = tokio::join!(s.update(), server);
+    assert_eq!(result.ok().unwrap().charge.input, 500);
+    s.listener = Default::default();
+    late().await;
+    peer.usage("t1", [900, 400, 30], [400, 200, 20]).await;
+    assert_eq!(s.billed().await, ("memory", 400, 200, 20));
+    assert!(peer.receive().await.is_none());
 }
 
 #[tokio::test]
@@ -987,6 +1103,22 @@ async fn delta_stop_keeps_a_note_edited_during_the_recording() {
     }
     let export = std::fs::read_to_string(s.dir.join("Minuta.md")).unwrap();
     assert!(export.contains("My own words"));
+
+    // Clearing the note is an edit as well.
+    s.listener = start(&s);
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(save_final(&s, NOTE).await.text, "");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    let name = "summary.generated-3.md";
+    assert_eq!(std::fs::read_to_string(s.dir.join(name)).unwrap(), NOTE);
+    assert!(s.listener.notice().unwrap().contains(name));
+
+    // Without a note at the start there is nothing to protect.
+    s.listener = start(&s);
+    std::fs::write(&file, "\n").unwrap();
+    assert_eq!(save_final(&s, NOTE).await.text, NOTE);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), NOTE);
+    assert!(s.listener.notice().is_none());
 }
 
 /// Needs the Codex ChatGPT login. No turn starts, so no quota is used.

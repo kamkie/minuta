@@ -422,12 +422,20 @@ impl Engine {
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
             let result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
-            // Equal wording or a shared intent can address an existing item
-            // that the operation did not name.
+            // Equal wording or a shared intent can change or displace an
+            // existing item that the operation did not name.
             let before = board::items(&current).collect::<BTreeMap<_, _>>();
-            for (key, hash) in board::items(&next) {
-                if before.get(&key).is_some_and(|old| *old != hash) {
-                    engine.board.fresh(&key, base)?;
+            let after = board::items(&next).collect::<BTreeMap<_, _>>();
+            for (key, hash) in &before {
+                let kept = match after.get(key) {
+                    Some(now) => now == hash,
+                    // A split or merge moves a fact without changing it.
+                    None => after
+                        .iter()
+                        .any(|(new, now)| now == hash && !before.contains_key(new)),
+                };
+                if !kept {
+                    engine.board.fresh(key, base)?;
                 }
             }
             current = next;

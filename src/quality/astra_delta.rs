@@ -28,7 +28,7 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 // Leave time for the tail of a stopped turn to report its usage.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(1);
-// An ended turn can still owe its first usage report.
+// Usage reports can follow the end of their turn.
 const USAGE_GRACE: Duration = Duration::from_millis(500);
 // Pauses between attempts to save usage after the session has closed.
 const BILL_RETRIES: [Duration; 4] = [
@@ -72,10 +72,15 @@ impl Grant {
         self.hold().open = false;
     }
 
-    /// The first message that names the turn fixes its identity.
+    /// Fix the turn's identity. Only the server's own start messages do this,
+    /// never a tool call. Returns whether the grant belongs to this turn.
+    fn bind(&self, turn: &str) -> bool {
+        self.hold().turn.get_or_insert_with(|| turn.to_owned()) == turn
+    }
+
     fn admits(&self, turn: &str) -> bool {
-        let mut hold = self.hold();
-        hold.open && hold.turn.get_or_insert_with(|| turn.to_owned()) == turn
+        let hold = self.hold();
+        hold.open && hold.turn.as_deref() == Some(turn)
     }
 }
 
@@ -119,13 +124,16 @@ impl Gate {
     fn observe(&self, method: &str, p: &Value) {
         let access = self.access();
         let Some(grant) = &access.grant else { return };
-        if !p["threadId"].is_null() && p["threadId"] != grant.thread.as_str() {
+        let ours = p["threadId"] == grant.thread.as_str();
+        if !ours && !p["threadId"].is_null() {
             return;
         }
         let revoked = match (method, p["turn"]["id"].as_str()) {
-            ("turn/started", Some(turn)) if !access.ended.contains(turn) => !grant.admits(turn),
+            ("turn/start" | "turn/started", Some(turn)) if ours && !access.ended.contains(turn) => {
+                !grant.bind(turn)
+            }
             ("turn/completed", Some(turn)) => grant.hold().turn.as_deref() == Some(turn),
-            _ => forbidden(method, p),
+            _ => failed(method, p) || forbidden(method, p),
         };
         if revoked {
             grant.revoke();
@@ -147,6 +155,11 @@ impl Drop for Pass {
         access.ended.extend(turn);
         access.grant = None;
     }
+}
+
+// The server gave up on the turn and will not retry it.
+fn failed(method: &str, p: &Value) -> bool {
+    method == "error" && p["willRetry"] != true
 }
 
 // Another model or a tool outside the catalog ends the turn.
@@ -195,6 +208,8 @@ impl ToolRequest {
     }
 }
 
+const NOT_RUNNING: &str = "This turn is not running";
+
 struct Bridge {
     calls: mpsc::UnboundedSender<ToolRequest>,
     gate: Arc<Gate>,
@@ -205,11 +220,18 @@ impl ToolHandler for Bridge {
         self.gate.observe(method, params);
     }
 
+    fn admit(&self, call: &ToolCall) -> Result<(), String> {
+        match self.gate.admit(&call.thread_id, &call.turn_id) {
+            Some(_) => Ok(()),
+            None => Err(NOT_RUNNING.into()),
+        }
+    }
+
     async fn call(&self, call: ToolCall) -> Result<Vec<Content>, String> {
         let grant = self
             .gate
             .admit(&call.thread_id, &call.turn_id)
-            .ok_or("This turn has ended")?;
+            .ok_or(NOT_RUNNING)?;
         let (reply, response) = oneshot::channel();
         self.calls
             .send(ToolRequest { call, grant, reply })
@@ -298,8 +320,8 @@ struct Connection {
     // A request can be cancelled at any await. These survive in the state.
     started: bool,
     turn: Option<String>,
-    // The latest turn has not reported any usage yet.
-    unmetered: bool,
+    // Usage of the latest turn can still arrive.
+    tail: bool,
     unbilled: Option<Charge>,
     _cwd: tempfile::TempDir,
 }
@@ -319,7 +341,6 @@ impl Connection {
         if next.input == 0 && next.output == 0 {
             return;
         }
-        self.unmetered = false;
         self.unbilled = Some(match self.unbilled.take() {
             None => next,
             Some(sum) => Charge {
@@ -344,7 +365,7 @@ impl Connection {
             return Err(astra_codex::unavailable());
         }
         match event.method.as_str() {
-            "error" if p["willRetry"] != true => Err(astra_codex::failure(&p["error"])),
+            method if failed(method, p) => Err(astra_codex::failure(&p["error"])),
             "turn/started" if ours => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_owned);
                 Ok(false)
@@ -362,7 +383,7 @@ impl Connection {
 
     async fn turn(&mut self, input: Vec<Value>) -> Result<(), Fault> {
         self.started = true;
-        self.unmetered = true;
+        self.tail = true;
         self.turn = None;
         let pass = self.gate.open(&self.thread);
         let started = self
@@ -378,10 +399,11 @@ impl Connection {
         if matches!(started, Err(rpc::Fault::Server(_))) {
             // Nothing runs, so there is nothing to interrupt or bill.
             self.started = false;
-            self.unmetered = false;
+            self.tail = false;
         }
         let id = started.map_err(fault)?;
-        let known = pass.grant.hold().turn.get_or_insert_with(|| id.clone()) == &id;
+        // The reader bound this turn before it passed the response on.
+        let known = pass.grant.hold().turn.as_deref() == Some(&id);
         self.turn = Some(id);
         if !known {
             return Err(astra_codex::unavailable());
@@ -424,22 +446,14 @@ impl Connection {
     async fn settle(&mut self) -> bool {
         let _ = timeout(SETTLE_TIMEOUT, async {
             let mut interrupted = false;
-            while self.started || self.unmetered {
-                if self.started
-                    && !interrupted
-                    && let Some(turn) = self.turn.clone()
-                {
+            while self.started {
+                if !interrupted && let Some(turn) = self.turn.clone() {
                     interrupted = true;
                     // A refused interrupt says nothing about pending usage.
                     let _ =
                         timeout(INTERRUPT_TIMEOUT, self.rpc.interrupt(&self.thread, &turn)).await;
                 }
-                let wait = if self.started {
-                    SETTLE_TIMEOUT
-                } else {
-                    USAGE_GRACE
-                };
-                let Ok(Some(event)) = timeout(wait, self.events.recv()).await else {
+                let Some(event) = self.events.recv().await else {
                     break;
                 };
                 let _ = self.accept(&event);
@@ -448,7 +462,17 @@ impl Connection {
         .await;
         let ended = !self.started;
         self.started = false;
-        self.unmetered = false;
+        // An earlier report does not mean that the last one has arrived. The
+        // flag stays set if this wait is cancelled, so closing waits again.
+        if self.tail && ended {
+            let _ = timeout(USAGE_GRACE, async {
+                while let Some(event) = self.events.recv().await {
+                    self.meter(&event);
+                }
+            })
+            .await;
+        }
+        self.tail = false;
         while let Ok(event) = self.events.try_recv() {
             self.meter(&event);
         }
@@ -558,7 +582,7 @@ impl State {
                 mode: "memory",
                 started: false,
                 turn: None,
-                unmetered: false,
+                tail: false,
                 unbilled: None,
                 _cwd: cwd,
             }),
@@ -698,9 +722,12 @@ impl Delta {
         *self.shared.note.lock().unwrap() = (title.to_owned(), text);
     }
 
-    /// Somebody changed the saved note since this session started.
+    /// Somebody changed the saved note since this session started. Clearing it
+    /// is a change too.
     pub fn conflicts(&self, saved: &[u8]) -> bool {
-        !saved.trim_ascii().is_empty() && saved != self.shared.summary
+        let blank = |note: &[u8]| note.trim_ascii().is_empty();
+        let start = &self.shared.summary;
+        saved != start && !(blank(saved) && blank(start))
     }
 
     /// Keep usage that the caller could not record.

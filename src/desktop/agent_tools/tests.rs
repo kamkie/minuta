@@ -962,6 +962,44 @@ fn delta_additions_that_match_an_existing_item_respect_its_revision() {
 }
 
 #[test]
+fn delta_stale_question_cannot_replace_a_revised_fact() {
+    let mut live = Live::new(TALK);
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Party"},
+        {"op":"create_topic","title":"Food"}
+    ]));
+    let ids = [0, 1].map(|n: usize| {
+        let id = reply["results"][n]["topic_id"].as_str().unwrap();
+        id.to_owned()
+    });
+    let entry = live.fact(&ids[0], 2, "rice", "Rice is planned");
+    let base = live.rev("board_rev");
+    let revised = "Rice needs an owner";
+    let reply = live.board(
+        json!([{"op":"add_fact","topic_id":ids[0],"replaces_entry_id":entry,
+        "kind":"issue","text":revised,"turn_id":2,"quote":"Who brings the rice?"}]),
+    );
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let before = json!(live.topics);
+    let ask = json!([{"op":"open_question","topic_id":ids[0],"text":revised,
+        "intent":"rice-owner","turn_ids":[2]}]);
+    let reply = live.call(spec::BOARD, json!({"base_rev":base,"ops":ask}));
+    assert_eq!(statuses(&reply), ["stale"], "{reply}");
+    assert_eq!(json!(live.topics), before);
+    assert_eq!(live.topic(&ids[0]).related[0].text, revised);
+
+    // Moving the same fact changes nothing in it, so it is no conflict.
+    let reply = live.call(
+        spec::BOARD,
+        json!({"base_rev":base,"ops":[
+            {"op":"merge_topics","source_topic_ids":[ids[0]],"target_topic_id":ids[1]}
+        ]}),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.topic(&ids[1]).related[0].text, revised);
+}
+
+#[test]
 fn delta_undo_after_merge_and_split_keeps_every_entry_once() {
     let mut live = Live::new(TALK);
     let made = live.board(json!([

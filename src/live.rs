@@ -802,9 +802,19 @@ impl Captions {
             self.prefix_before = Some(prefix.clone());
         }
         self.revision += 1;
+        let saved = crate::store::transcript_path(dir).map(|path| (std::fs::read(&path), path));
         self.checkpoint(dir);
         self.flush(dir).inspect_err(|_| {
             // The caller reports a failure, so the wording must not appear later.
+            // The text can be saved without its rows. Reopening would then read
+            // the correction as a manual edit.
+            let _ = match saved {
+                Ok((Ok(text), path)) => crate::store::replace(&path, text),
+                Ok((Err(e), path)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::remove_file(path).map_err(|e| e.to_string())
+                }
+                _ => Ok(()),
+            };
             self.turns = turns;
             (self.prefix, self.prefix_turns) = prefix;
             if first {
