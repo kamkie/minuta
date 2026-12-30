@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::oneshot;
 
 /// One candidate in the original model order, with the first decisive ranking rule.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct HintDecision {
     pub index: usize,
     pub reason: &'static str,
@@ -79,7 +79,7 @@ impl HintDecision {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HintTiming {
     request_id: u64,
     first_change_ms: u64,

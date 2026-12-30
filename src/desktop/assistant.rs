@@ -2196,6 +2196,15 @@ impl Desktop {
                         crate::chatgpt::status(&v.backend.root, profile);
                 }
                 v.complete(sent, reply, w, cx);
+                if let Some(notice) = v
+                    .session
+                    .drafts
+                    .listener
+                    .as_ref()
+                    .and_then(crate::quality::Listener::notice)
+                {
+                    v.message = notice;
+                }
                 if let Some(queued) = v.take_queued(mode) {
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {

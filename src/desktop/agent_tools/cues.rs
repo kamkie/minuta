@@ -232,6 +232,12 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> 
             importance,
             merge_targets,
         } => {
+            if !m.recording {
+                return Err(Reject::locked(
+                    "recording_stopped",
+                    "New hints need an active recording. Resolving existing ones still works.",
+                ));
+            }
             let topic = topic_id
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -272,7 +278,6 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> 
             let at =
                 record(m.topics, &hint_id).ok_or_else(|| Reject::invalid("unknown_hint", ""))?;
             let id = address(at);
-            ledger.fresh(&id, base)?;
             let row = &opportunities::history(m.topics)[at];
             match opportunities::stage(row) {
                 Some(Stage::Addressed) => {
@@ -281,7 +286,7 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> 
                 Some(Stage::Dismissed) => {
                     return Err(Reject::locked("dismissed", "The user dismissed this hint."));
                 }
-                _ => {}
+                _ => ledger.fresh(&id, base)?,
             }
             let mut hint = m
                 .hints

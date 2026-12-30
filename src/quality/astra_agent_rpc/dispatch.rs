@@ -164,6 +164,7 @@ async fn read(
                             state.started(&params);
                         }
                     }
+                    handler.observe(&method, &params);
                     let _ = events.send(Event { method, params, usage_delta });
                 }
             }

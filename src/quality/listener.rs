@@ -246,9 +246,10 @@ impl Listener {
     /// each request after applying it to the meeting it owns.
     pub fn delta(
         tools: Vec<super::ToolSpec>,
+        summary: Vec<u8>,
         bill: Bill,
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ToolRequest>) {
-        let (delta, calls) = Delta::new(tools, bill);
+        let (delta, calls) = Delta::new(tools, summary, bill);
         (
             Self(Default::default(), Default::default(), Some(delta)),
             calls,
@@ -257,6 +258,16 @@ impl Listener {
 
     pub fn is_delta(&self) -> bool {
         self.2.is_some()
+    }
+
+    /// The tool session, which keeps unsaved usage and detects note conflicts.
+    pub fn session(&self) -> Option<&Delta> {
+        self.2.as_ref()
+    }
+
+    /// A problem to show once, such as usage that could not be saved.
+    pub fn notice(&self) -> Option<String> {
+        self.2.as_ref().and_then(Delta::notice)
     }
 
     /// Keep the locally rendered note available to the final save.

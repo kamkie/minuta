@@ -894,6 +894,26 @@ fn update_bill(
     report.save(dir)
 }
 
+/// Like update_bill, but a report that cannot be saved stays unchanged. The
+/// caller keeps the charge and records it again later.
+fn bill_once(
+    app: &App,
+    dir: &std::path::Path,
+    id: &str,
+    change: impl FnOnce(&mut costs::Report) -> Result<()>,
+) -> Result<()> {
+    let mut slot = app.billing.lock().unwrap();
+    let Some((_, active)) = slot.as_mut().filter(|(meeting, _)| meeting == id) else {
+        drop(slot);
+        return update_bill(app, dir, id, change);
+    };
+    let mut next = active.clone();
+    change(&mut next)?;
+    next.save(dir)?;
+    *active = next;
+    Ok(())
+}
+
 fn record_timing(
     app: &App,
     id: String,
@@ -1032,6 +1052,23 @@ async fn assist(
             }
             let suggested_title = notes::take_title(&mut seed);
             let _guard = app.billing.lock().unwrap();
+            if let Some(session) = listener.session() {
+                let saved = store::saved_summary(&dir)?;
+                if session.conflicts(&saved) {
+                    // The edited note stays in place, next to the new one.
+                    let name = store::keep_generated(&dir, &seed)?;
+                    store::export(&dir)?;
+                    session.notify(localized_format!(
+                        crate::i18n::current(),
+                        "The saved note changed during recording and was kept. The new note is in {name}.",
+                        "Zapisana notatka zmieniła się podczas nagrywania i została zachowana. Nowa notatka jest w {name}."
+                    ));
+                    return Ok(AssistReply {
+                        text: String::from_utf8_lossy(&saved).into_owned(),
+                        suggested_title,
+                    });
+                }
+            }
             store::replace(&dir.join("summary.md"), &seed)?;
             store::export(&dir)?;
             return Ok(AssistReply {
@@ -1198,10 +1235,21 @@ async fn assist(
             "input_tokens":reply.charge.input,"cached_tokens":reply.charge.cached,"output_tokens":reply.charge.output
         }),
     );
-    update_bill(app, &dir, &id, |report| {
-        report.record(mode, request.model.trim(), reply.charge, reply.plan);
-        Ok(())
-    })?;
+    if let Some(session) = request.extra.listener.as_ref().and_then(|l| l.session()) {
+        // The tools have already applied this update, so it cannot fail here.
+        let charge = reply.charge.clone();
+        if let Err(error) = bill_once(app, &dir, &id, |report| {
+            report.record(mode, request.model.trim(), charge, reply.plan);
+            Ok(())
+        }) {
+            session.owe("memory", reply.charge, error);
+        }
+    } else {
+        update_bill(app, &dir, &id, |report| {
+            report.record(mode, request.model.trim(), reply.charge, reply.plan);
+            Ok(())
+        })?;
+    }
     save_answer?;
     let response = reply.text.map(|text| AssistReply {
         text,

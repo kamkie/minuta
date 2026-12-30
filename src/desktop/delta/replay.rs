@@ -34,7 +34,7 @@ fn source() -> PathBuf {
 }
 
 /// Copy audio and recognition into `dir`, without earlier corrections, topics,
-/// notes or costs. The original is only read.
+/// notes, costs or the user's personal text. The original is only read.
 fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
     let mut meeting = store::read(from).unwrap();
     let doc = store::document(from).unwrap();
@@ -89,6 +89,9 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         }
     }
     meeting.id = ID.into();
+    meeting.title.clear();
+    meeting.manual.clear();
+    meeting.context.clear();
     store::save(dir, &meeting).unwrap();
     std::fs::write(dir.join("quality.json"), archive.to_string()).unwrap();
     store::recover_transcript(dir, &result.text.join("\n")).unwrap();
@@ -160,6 +163,11 @@ fn replay(
                 v.session.drafts.listener = Some(Default::default());
             }
             listener = v.session.drafts.listener.clone();
+            // The fields that either mode puts into its requests.
+            assert_eq!(
+                (v.get("manual", cx), v.get("context", cx)),
+                Default::default()
+            );
         })
     });
 
@@ -306,9 +314,12 @@ fn replay(
         doc.summary.chars().take(1_500).collect::<String>()
     );
     assert_eq!(state(from), before, "the original meeting changed");
-    assert!(!doc.summary.trim().is_empty());
+    let content = doc.summary.replace(store::NOTE_MARKER, "");
+    assert!(!content.trim().is_empty(), "the note has no content");
     (requests, doc)
 }
+
+const PRIVATE: &str = "Sentinel";
 
 /// The harness itself, with a scripted server and a synthetic meeting.
 #[gpui_kit::test]
@@ -340,15 +351,24 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
     let meeting = store::Meeting {
         private_meeting: false,
         id: ID.into(),
-        title: "Stock".into(),
+        title: format!("{PRIVATE} title"),
         language: "en".into(),
         duration: 60_000,
-        context: String::new(),
-        manual: String::new(),
+        context: format!("{PRIVATE} context"),
+        manual: format!("{PRIVATE} manual"),
     };
     store::save(from.path(), &meeting).unwrap();
     store::recover_transcript(from.path(), &lines.join("\n")).unwrap();
     store::save_turns(from.path(), &rows).unwrap();
+
+    // Both modes read their requests from this copy.
+    let copied = tempfile::tempdir().unwrap();
+    copy(from.path(), copied.path(), u64::MAX);
+    for file in std::fs::read_dir(copied.path()).unwrap() {
+        let file = file.unwrap().path();
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        assert!(!text.contains(PRIVATE), "{} is not clean", file.display());
+    }
 
     let (requests, doc) = replay(cx, from.path(), true, 45_000, |f, listener| {
         let (connect, mut peer) = attach(listener);
@@ -364,6 +384,7 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
                 let id = format!("t{turn}");
                 peer.send(json!({"id":request["id"],"result":{"turn":{"id":id}}}))
                     .await;
+                assert!(!request.to_string().contains(PRIVATE), "{request}");
                 let text = request["params"]["input"][0]["text"].as_str().unwrap();
                 let batch: serde_json::Value = serde_json::from_str(text).unwrap();
                 // Each caption arrives once, in order, as it was recognized.

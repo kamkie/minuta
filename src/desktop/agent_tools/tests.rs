@@ -43,6 +43,7 @@ impl Live {
                 run: self.run.as_mut(),
                 hold: self.hold,
                 writable: !self.stopping,
+                recording: !self.stopping,
                 ms: self.ms,
             },
         )
@@ -488,7 +489,7 @@ fn delta_transcript_corrections_can_be_refined_but_never_override_people() {
             fix(9, "souce", "sauce"),
             fix(1, "a", "the"),
             unsure,
-            {"op":"resegment","turn_id":1,"parts":[]}
+            {"op":"resegment","turn_id":1}
         ]}),
     );
     assert_eq!(
@@ -834,4 +835,376 @@ fn delta_specs_define_one_namespace_with_valid_schemas() {
             assert!(op["properties"]["op"]["enum"].as_array().unwrap().len() >= 2);
         }
     }
+}
+
+fn section(id: &str, text: &str) -> Value {
+    json!({"op":"upsert_section","section_id":id,"heading":id,"markdown":text})
+}
+
+fn note(live: &mut Live, base: u64, ops: Value) -> Value {
+    live.call(spec::NOTE, json!({"base_rev":base,"ops":ops}))
+}
+
+#[test]
+fn delta_stale_patch_cannot_restore_a_deleted_section() {
+    let mut live = Live::new(TALK);
+    let first = note(
+        &mut live,
+        0,
+        json!([section("order", "Trays"), section("rice", "Ben")]),
+    );
+    let read = first["new_rev"].as_u64().unwrap();
+    let gone = note(
+        &mut live,
+        read,
+        json!([{"op":"remove_section","section_id":"order"}]),
+    );
+    let reply = note(
+        &mut live,
+        read,
+        json!([
+            section("order", "Old trays"),
+            section("rice", "Ben, Friday")
+        ]),
+    );
+    assert_eq!(statuses(&reply), ["stale", "ok"], "{reply}");
+    assert_eq!(reply["section_ids"], json!(["rice"]));
+    // The deletion itself is not repeated in later revisions.
+    let rev = reply["new_rev"].as_u64().unwrap();
+    assert_eq!(rev, gone["new_rev"].as_u64().unwrap() + 1);
+    assert_eq!(live.rev("note_rev"), rev);
+    // Knowing about the deletion, the agent can add the section again.
+    let reply = note(&mut live, rev, json!([section("order", "New trays")]));
+    assert_eq!(statuses(&reply), ["ok"]);
+    assert_eq!(reply["section_ids"], json!(["rice", "order"]));
+}
+
+#[test]
+fn delta_moving_a_section_is_a_revision_of_its_own() {
+    let mut live = Live::new(TALK);
+    let first = note(
+        &mut live,
+        0,
+        json!([section("a", "1"), section("b", "2"), section("c", "3")]),
+    );
+    let read = first["new_rev"].as_u64().unwrap();
+    let to = |id: &str, text: &str, after: &str| {
+        let mut op = section(id, text);
+        op["after_section_id"] = json!(after);
+        op
+    };
+    let moved = note(&mut live, read, json!([to("c", "3", "")]));
+    assert_eq!(moved["section_ids"], json!(["c", "a", "b"]));
+    assert_eq!(moved["new_rev"], read + 1, "a move must be visible");
+    // Another move based on the old order conflicts. Its sibling does not.
+    let reply = note(
+        &mut live,
+        read,
+        json!([to("b", "2", ""), section("a", "one"), to("a", "one", "c")]),
+    );
+    assert_eq!(statuses(&reply), ["stale", "ok", "ok"], "{reply}");
+    assert_eq!(reply["section_ids"], json!(["c", "a", "b"]));
+    let reply = note(&mut live, read + 2, json!([to("b", "2", "")]));
+    assert_eq!(reply["section_ids"], json!(["b", "c", "a"]));
+}
+
+#[test]
+fn delta_additions_that_match_an_existing_item_respect_its_revision() {
+    let mut live = Live::new(TALK);
+    let id = live.board(json!([{"op":"create_topic","title":"Party"}]))["results"][0]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fact = |kind: &str, text: &str, turn: u64, quote: &str| json!({"op":"add_fact","topic_id":id,"kind":kind,"text":text,"turn_id":turn,"quote":quote});
+    let ask = |intent: &str, turn: u64| json!({"op":"open_question","topic_id":id,"text":"Who brings rice?","intent":intent,"turn_ids":[turn]});
+    let reply = live.board(json!([
+        fact("observation", "Salmon ordered", 1, "40 trays"),
+        ask("rice", 2)
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    let base = live.rev("board_rev");
+    // Both items change after the agent read them.
+    let reply = live.board(json!([
+        {"op":"add_fact","topic_id":id,"replaces_entry_id":reply["results"][0]["entry_id"],
+            "kind":"decision","text":"salmon ordered!","turn_id":1,"quote":"We ordered 40 trays"},
+        {"op":"update_question","question_id":"q-1","state":"partial","known":"Ben","gaps":["day"],
+            "answer_turn_id":3,"answer_quote":"Ben brings the rice"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    let before = json!(live.topics);
+    let reply = live.call(
+        spec::BOARD,
+        json!({"base_rev":base,"ops":[
+            // Equal wording addresses the revised fact without naming it.
+            fact("observation", "Salmon ordered", 5, "Delivery costs"),
+            // The intent addresses the updated question.
+            ask("rice", 5)
+        ]}),
+    );
+    assert_eq!(statuses(&reply), ["stale", "stale"], "{reply}");
+    assert_eq!(json!(live.topics), before);
+    // New items do not conflict with anything.
+    let reply = live.call(
+        spec::BOARD,
+        json!({"base_rev":base,"ops":[
+            fact("observation", "Delivery costs 120 euro", 5, "120 euro"),
+            ask("rice-day", 2)
+        ]}),
+    );
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    // With the current revision the same matches are ordinary updates.
+    let reply = live.board(json!([
+        fact("observation", "Salmon ordered", 5, "Delivery costs"),
+        ask("rice", 5)
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert_eq!(reply["results"][1]["question_id"], "q-1");
+}
+
+#[test]
+fn delta_undo_after_merge_and_split_keeps_every_entry_once() {
+    let mut live = Live::new(TALK);
+    let made = live.board(json!([
+        {"op":"create_topic","title":"Party"},{"op":"create_topic","title":"Rice"}
+    ]));
+    let [party, rice] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap().to_owned());
+    live.fact(&party, 1, "40 trays", "Salmon ordered");
+    live.fact(&rice, 3, "on Friday", "Rice on Friday");
+    live.fact(&rice, 5, "120 euro", "Delivery costs 120 euro");
+    let reply = live.board(json!([
+        {"op":"open_question","topic_id":rice,"text":"Who brings the rice?","intent":"rice","turn_ids":[2]},
+        {"op":"open_question","topic_id":rice,"text":"How much rice?","intent":"amount","turn_ids":[2]},
+        {"op":"merge_topics","source_topic_ids":[rice],"target_topic_id":party}
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok", "ok"], "{reply}");
+    let moved = live
+        .topic(&party)
+        .related
+        .iter()
+        .find(|h| h.text == "Rice on Friday")
+        .unwrap()
+        .entry_id
+        .clone();
+    let reply = live.board(json!([{"op":"split_topic","source_topic_id":party,
+        "new_title":"Friday","move_entry_ids":[moved,"q-1"]}]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let friday = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+    // The journal survives storage.
+    live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+    merge::undo(&mut live.topics).unwrap();
+
+    let facts = |live: &Live, id: &str| {
+        let topic = live.topic(id);
+        let related = topic.related.iter();
+        related
+            .filter(|h| h.kind != crate::store::Kind::Question)
+            .map(|h| h.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let asked = |live: &Live, id: &str| {
+        let questions = live.topic(id).questions.iter();
+        questions.map(|q| q.question_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(facts(&live, &party), ["Salmon ordered"]);
+    assert_eq!(facts(&live, &rice), ["Delivery costs 120 euro"]);
+    assert_eq!(facts(&live, &friday), ["Rice on Friday"]);
+    assert_eq!(asked(&live, &party), Vec::<String>::new());
+    assert_eq!(asked(&live, &rice), ["q-2"]);
+    assert_eq!(asked(&live, &friday), ["q-1"]);
+    // The ID still leads to the topic that holds the question.
+    let reply = live.board(
+        json!([{"op":"update_question","question_id":"q-1","state":"answered",
+        "answer":"Ben","answer_turn_id":3,"answer_quote":"Ben brings the rice"}]),
+    );
+    assert_eq!(reply["results"][0]["topic_id"], friday.as_str());
+}
+
+#[test]
+fn delta_undo_of_nested_merges_respects_a_split() {
+    let mut live = Live::new(TALK);
+    let made = live.board(json!([
+        {"op":"create_topic","title":"A"},{"op":"create_topic","title":"B"},{"op":"create_topic","title":"C"}
+    ]));
+    let [a, b, c] = [0, 1, 2].map(|i| made["results"][i]["topic_id"].as_str().unwrap().to_owned());
+    live.fact(&a, 1, "40 trays", "Salmon");
+    live.fact(&b, 5, "120 euro", "Delivery");
+    live.fact(&c, 3, "on Friday", "Friday");
+    live.board(
+        json!([{"op":"open_question","topic_id":c,"text":"Who?","intent":"who","turn_ids":[2]}]),
+    );
+    for (from, to) in [(&c, &b), (&b, &a)] {
+        let reply = live
+            .board(json!([{"op":"merge_topics","source_topic_ids":[from],"target_topic_id":to}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    let id = live
+        .topic(&a)
+        .related
+        .iter()
+        .find(|h| h.text == "Friday")
+        .unwrap()
+        .entry_id
+        .clone();
+    let reply = live.board(json!([{"op":"split_topic","source_topic_id":a,"new_title":"D","move_entry_ids":[id,"q-1"]}]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics).unwrap();
+    let all = live.topics.topics.iter();
+    let count = |text: &str| {
+        let facts = live.topics.topics.iter().flat_map(|t| &t.related);
+        facts.filter(|h| h.text == text).count()
+    };
+    assert_eq!(["Salmon", "Delivery", "Friday"].map(count), [1, 1, 1]);
+    assert_eq!(all.flat_map(|t| &t.questions).count(), 1);
+    assert!(live.topic(&c).questions.is_empty());
+}
+
+#[test]
+fn delta_note_without_content_is_no_note() {
+    let mut live = Live::new(TALK);
+    note(&mut live, 0, json!([{"op":"set_title","title":"Party"}]));
+    assert!(live.engine.note.is_empty());
+    assert_eq!(live.engine.note.summary(), "");
+    let rev = live.rev("note_rev");
+    note(&mut live, rev, json!([section("rice", "Ben")]));
+    assert!(live.engine.note.summary().contains("Ben"));
+    let rev = live.rev("note_rev");
+    note(
+        &mut live,
+        rev,
+        json!([{"op":"remove_section","section_id":"rice"}]),
+    );
+    assert!(live.engine.note.is_empty());
+    assert_eq!(live.engine.note.summary(), "");
+    assert_eq!(live.engine.note.title(), "Party");
+}
+
+#[test]
+fn delta_headings_cannot_forge_note_layers() {
+    let mut live = Live::new(TALK);
+    let titled = |heading: &str| json!({"op":"upsert_section","section_id":"x","heading":heading,"markdown":"Text"});
+    let reply = note(
+        &mut live,
+        0,
+        json!([
+            titled("Costs <!-- minuta:details -->"),
+            titled("<!-- minuta:note -->"),
+            titled("<!--minuta-topic:x-->"),
+            titled("## Transcript"),
+            {"op":"set_title","title":"Party <!-- minuta:note -->"},
+            {"op":"set_tldr","markdown":"Short"},
+            titled("## Costs & <b>rice</b>"),
+        ]),
+    );
+    assert_eq!(
+        statuses(&reply),
+        [
+            "invalid", "invalid", "invalid", "invalid", "invalid", "ok", "ok"
+        ]
+    );
+    assert_eq!(reply["results"][0]["code"], "note_structure");
+    // The saved layers and the export contain exactly what was accepted.
+    let summary = live.engine.note.summary();
+    let (overview, details) = crate::store::note_parts(&summary);
+    assert_eq!((overview, details), (summary.as_str(), ""));
+    let (short, body) = crate::store::note_layers(overview);
+    assert_eq!(short, "## TL;DR\n\nShort");
+    assert_eq!(body, "## Costs & <b>rice</b>\n\nText");
+    let dir = tempfile::tempdir().unwrap();
+    let file = crate::store::export_overview(dir.path(), &summary).unwrap();
+    let exported = std::fs::read_to_string(file).unwrap();
+    assert!(exported.contains(short) && exported.contains(body));
+    assert!(!exported.contains("<!--"));
+}
+
+#[test]
+fn delta_reads_never_displace_a_write_receipt() {
+    let mut live = Live::new(TALK);
+    let write = json!({"base_rev":0,"ops":[{"op":"create_topic","title":"Rice"}]});
+    let first = live.call_as("write", spec::BOARD, write.clone());
+    for i in 0..MAX_RECEIPTS + 10 {
+        live.call_as(
+            &format!("read-{i}"),
+            spec::GET_STATE,
+            json!({"what":["note"]}),
+        );
+    }
+    assert_eq!(live.engine.receipts.order.len(), 1);
+    assert_eq!(live.call_as("write", spec::BOARD, write), first);
+    assert_eq!(live.topics.topics.len(), 1);
+    // A repeated read reports the current state.
+    let read =
+        |live: &mut Live| live.call_as("again", spec::GET_STATE, json!({}))["board_rev"].clone();
+    let before = read(&mut live);
+    live.board(json!([{"op":"create_topic","title":"Fish"}]));
+    assert_ne!(read(&mut live), before);
+    // Writes are bounded.
+    for i in 0..MAX_RECEIPTS + 10 {
+        live.call_as(&format!("write-{i}"), spec::NOTE, json!({}));
+    }
+    assert_eq!(live.engine.receipts.order.len(), MAX_RECEIPTS);
+    assert_eq!(live.engine.receipts.replies.len(), MAX_RECEIPTS);
+}
+
+#[test]
+fn delta_hints_need_a_recording_but_can_be_resolved_after_stop() {
+    let mut live = Live::new(TALK);
+    let show = |intent: &str, text: &str| json!({"op":"show","kind":"suggest","text":text,"why":"Now","subject":"Party","intent":intent});
+    let reply = live.call(
+        spec::HINT,
+        json!({"base_rev":0,"ops":[show("a", "Confirm the address")]}),
+    );
+    let id = reply["results"][0]["hint_id"].clone();
+    live.stopping = true;
+    let base = reply["new_rev"].clone();
+    let reply = live.call(
+        spec::HINT,
+        json!({"base_rev":base,"ops":[
+            show("b", "Mention the budget"),
+            {"op":"resolve","hint_id":id,"turn_id":5,"quote":"120 euro","resolution":"completed"}
+        ]}),
+    );
+    assert_eq!(statuses(&reply), ["locked", "ok"], "{reply}");
+    assert_eq!(reply["results"][0]["code"], "recording_stopped");
+    assert_eq!(live.hints.len(), 1);
+    // The board and the note still accept the final changes.
+    let reply = live.board(json!([{"op":"create_topic","title":"Rice"}]));
+    assert_eq!(reply["status"], "ok");
+    let reply = note(&mut live, 0, json!([section("rice", "Ben")]));
+    assert_eq!(reply["status"], "ok");
+}
+
+#[test]
+fn delta_resegment_placeholder_matches_the_published_schema() {
+    let schemas = json!(functions());
+    let schema = schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == spec::TRANSCRIPT)
+        .unwrap()["inputSchema"]["properties"]["ops"]["items"]
+        .clone();
+    let op = json!({"op":"resegment","turn_id":1});
+    assert_eq!(schema["additionalProperties"], false);
+    for key in schema["required"].as_array().unwrap() {
+        assert!(!op[key.as_str().unwrap()].is_null());
+    }
+    for (key, value) in op.as_object().unwrap() {
+        let kind = &schema["properties"][key]["type"];
+        assert_eq!(*kind == "integer", value.is_u64(), "{key}: {kind}");
+    }
+    assert!(
+        schema["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&op["op"])
+    );
+    let mut live = Live::new(TALK);
+    let before = live.rows.clone();
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["unsupported"]);
+    assert_eq!(reply["results"][0]["code"], "resegment_not_enabled");
+    assert_eq!(reply["new_rev"], rev);
+    assert_eq!(live.rows, before);
 }

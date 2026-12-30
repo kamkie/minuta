@@ -7,7 +7,7 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct HintRun {
     pub reviewing: bool,
     pub qa: Option<(usize, String)>,

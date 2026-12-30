@@ -1,11 +1,14 @@
 //! The live note as addressable sections. Rust owns its layout, so a patch to
 //! one section leaves the others byte for byte as they were.
 use super::{Op, Reject, Status, checked, fingerprint, line};
-use crate::store::{DETAIL_MARKER, NOTE_MARKER};
+use crate::store::{NOTE_MARKER, transcript_heading};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const TLDR: &str = "## TL;DR";
+// Starts every marker that separates the layers of a saved note.
+const RESERVED: &str = "<!-- minuta:";
+const COMMENT: &str = "<!--";
 const MAX_SECTIONS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,20 +46,50 @@ pub(super) enum NoteOp {
 }
 
 impl NoteOp {
-    /// Ledger key of the part this operation overwrites.
-    pub fn target(&self) -> String {
+    /// Ledger keys of the parts this operation overwrites.
+    pub fn targets(&self, note: &Note) -> Vec<String> {
         match self {
-            Self::SetTitle { .. } => "title".into(),
-            Self::SetTldr { .. } => "tldr".into(),
-            Self::UpsertSection { section_id, .. } | Self::RemoveSection { section_id } => {
-                key(section_id)
+            Self::SetTitle { .. } => vec!["title".into()],
+            Self::SetTldr { .. } => vec!["tldr".into()],
+            Self::RemoveSection { section_id } => vec![key(section_id)],
+            Self::UpsertSection {
+                section_id,
+                after_section_id,
+                ..
+            } => {
+                let mut keys = vec![key(section_id)];
+                // Moving an existing section overrides the current order.
+                if let Some(after) = after_section_id.as_deref().map(str::trim)
+                    && let Some(at) = note.position(section_id)
+                    && at
+                        .checked_sub(1)
+                        .map_or("", |i| note.sections[i].id.as_str())
+                        != after
+                {
+                    keys.push(ORDER.into());
+                }
+                keys
             }
         }
     }
 }
 
+const ORDER: &str = "order";
+
 fn key(id: &str) -> String {
     format!("section:{}", id.trim())
+}
+
+// Titles and section headings become Markdown headings of the saved note.
+fn heading(text: &str, limit: usize, field: &'static str) -> Result<String, Reject> {
+    let text = line(text.trim_start_matches('#'), limit, field)?;
+    if text.contains(COMMENT) || transcript_heading(&format!("## {text}\n")).is_some() {
+        return Err(Reject::invalid(
+            "note_structure",
+            "Use plain words. HTML comments and the transcript heading are reserved.",
+        ));
+    }
+    Ok(text)
 }
 
 // The markers and top-level headings delimit the layers of a saved note. Code
@@ -64,7 +97,7 @@ fn key(id: &str) -> String {
 fn body(text: &str, limit: usize) -> Result<String, Reject> {
     let text = checked(text, limit, "markdown")?.replace("\r\n", "\n");
     let mut fenced = false;
-    let mut breaks = text.contains(NOTE_MARKER) || text.contains(DETAIL_MARKER);
+    let mut breaks = text.contains(RESERVED);
     for row in text.lines() {
         let row = row.trim_start();
         if row.starts_with("```") || row.starts_with("~~~") {
@@ -86,6 +119,11 @@ impl Note {
         &self.title
     }
 
+    fn position(&self, id: &str) -> Option<usize> {
+        self.sections.iter().position(|s| s.id == id.trim())
+    }
+
+    /// A title alone is not a note.
     pub fn is_empty(&self) -> bool {
         self.tldr.is_empty() && self.sections.is_empty()
     }
@@ -102,8 +140,12 @@ impl Note {
         format!("# {}\n\n{}", self.title, self.summary())
     }
 
-    /// The layers kept in summary.md. An export adds the meeting title itself.
+    /// The layers kept in summary.md, or nothing without content. An export
+    /// adds the meeting title itself.
     pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
         let mut parts = Vec::new();
         if !self.tldr.is_empty() {
             parts.push(format!("{TLDR}\n\n{}", self.tldr));
@@ -146,12 +188,16 @@ impl Note {
                     .iter()
                     .map(|s| (key(&s.id), fingerprint(&(&s.heading, &s.markdown)))),
             )
+            .chain(
+                (!self.sections.is_empty())
+                    .then(|| (ORDER.into(), fingerprint(&self.section_ids()))),
+            )
     }
 
     pub(super) fn apply(&mut self, op: NoteOp) -> Op {
         match op {
             NoteOp::SetTitle { title } => {
-                self.title = line(&title, 100, "title")?;
+                self.title = heading(&title, 100, "title")?;
                 Ok(json!({}))
             }
             NoteOp::SetTldr { markdown } => {
@@ -178,11 +224,11 @@ impl Note {
                 }
                 let section = Section {
                     id: id.to_owned(),
-                    heading: line(heading.trim_start_matches('#'), 120, "heading")?,
+                    heading: self::heading(&heading, 120, "heading")?,
                     markdown: body(&markdown, 8_000)?,
                 };
                 let mut sections = self.sections.clone();
-                let old = sections.iter().position(|s| s.id == id);
+                let old = self.position(id);
                 if let Some(i) = old {
                     sections.remove(i);
                 }

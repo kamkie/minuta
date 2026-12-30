@@ -42,13 +42,24 @@ impl Desktop {
     pub(super) fn start_delta(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let app = self.backend.clone();
+        let summary = store::folder(&app.root, &id)
+            .and_then(|dir| store::saved_summary(&dir))
+            .unwrap_or_default();
         let (listener, mut calls) = Listener::delta(
             agent_tools::functions(),
+            summary,
             Box::new(move |mode, charge| {
                 let dir = store::folder(&app.root, &id)?;
-                crate::update_bill(&app, &dir, &id, |report| {
+                crate::bill_once(&app, &dir, &id, |report| {
                     report.record(mode, "gpt-6.3-astra", charge, true);
                     Ok(())
+                })
+                .inspect_err(|error| {
+                    crate::diagnostics::log_event(
+                        &app,
+                        &id,
+                        json!({"kind":"billing_failed","mode":mode,"error":error}),
+                    );
                 })
             }),
         );
@@ -71,14 +82,16 @@ impl Desktop {
                 if request.abandoned() {
                     continue;
                 }
-                let reply = view.update(cx, |v, cx| {
-                    if v.generation == generation {
-                        v.delta_call(&request.call, cx)
-                    } else {
-                        closed()
-                    }
+                // The turn may have ended while this call was queued.
+                let _ = view.update(cx, |v, cx| {
+                    request.apply(|call| {
+                        if v.generation == generation {
+                            v.delta_call(call, cx)
+                        } else {
+                            closed()
+                        }
+                    });
                 });
-                request.respond(reply.unwrap_or_else(|_| closed()));
             }
         })
         .detach();
@@ -96,6 +109,7 @@ impl Desktop {
             run: None,
             hold: false,
             writable: false,
+            recording: false,
             ms: 0,
         });
         let edited = delta.engine.edited(&self.transcript, &self.turns);
@@ -115,7 +129,7 @@ impl Desktop {
         let mut engine = delta.engine.clone();
         let mut topics = self.topics.clone();
         let mut cards = self.hints.clone();
-        let mut run = self.session.hint_run.take();
+        let mut run = self.session.hint_run.clone();
         let out = engine.call(
             &mut Meeting {
                 topics: &mut topics,
@@ -126,11 +140,11 @@ impl Desktop {
                 run: run.as_mut(),
                 hold,
                 writable,
+                recording: writable && self.recording,
                 ms,
             },
             call,
         );
-        self.session.hint_run = run;
         if out.board {
             let queued = cards
                 .iter()
@@ -146,6 +160,8 @@ impl Desktop {
                 delta.queued.extend(queued);
             }
         }
+        // Ranking state follows the cards, so a failed save can be retried.
+        self.session.hint_run = run;
         if !out.corrections.is_empty() {
             let ids = out
                 .corrections
@@ -179,7 +195,9 @@ impl Desktop {
                 listener.publish_note(engine.note.title(), text.clone());
             }
             self.session.drafts.title = titled(&engine.note);
-            if let Some(draft) = &mut self.session.drafts.ready {
+            if text.is_empty() {
+                self.session.drafts.ready = None;
+            } else if let Some(draft) = &mut self.session.drafts.ready {
                 draft.text = text;
             }
         }
@@ -226,13 +244,11 @@ impl Desktop {
         }
         let note = &delta.engine.note;
         self.session.drafts.updated_ms = Some(now);
-        if !note.is_empty() {
-            self.session.drafts.title = titled(note);
-            self.session.drafts.ready = Some(crate::notes::Draft {
-                speech,
-                text: note.summary(),
-            });
-        }
+        self.session.drafts.title = titled(note);
+        self.session.drafts.ready = (!note.is_empty()).then(|| crate::notes::Draft {
+            speech,
+            text: note.summary(),
+        });
     }
 
     pub(super) fn reveal_queued_hints(&mut self) {

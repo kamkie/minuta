@@ -16,10 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, MutexGuard, PoisonError, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::{
@@ -30,6 +27,16 @@ use tokio::{
 const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 // Leave time for the tail of a stopped turn to report its usage.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(1);
+// An ended turn can still owe its first usage report.
+const USAGE_GRACE: Duration = Duration::from_millis(500);
+// Pauses between attempts to save usage after the session has closed.
+const BILL_RETRIES: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::ZERO,
+];
 // Stop saves the recording before the meeting accepts further changes.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const ROLE: &str = "You are Minuta's live meeting assistant.";
@@ -43,36 +50,169 @@ Use hint only when guidance.live_hints is true. Show a timely, actionable cue in
 recovered_transcript means a new session continues an earlier one. Call get_state before patching, including its note view. edited_turns lists captions changed by the user or another reviewer. Revise facts, answers and note sections that relied on their earlier wording.
 Finish with the single word done."#;
 
+/// Permission for one turn's calls to change the meeting. The owner of the
+/// meeting holds the lock while it applies a call. Revoking therefore finds
+/// that call either finished or not started.
+struct Grant {
+    thread: String,
+    hold: std::sync::Mutex<Hold>,
+}
+
+struct Hold {
+    open: bool,
+    turn: Option<String>,
+}
+
+impl Grant {
+    fn hold(&self) -> MutexGuard<'_, Hold> {
+        self.hold.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn revoke(&self) {
+        self.hold().open = false;
+    }
+
+    /// The first message that names the turn fixes its identity.
+    fn admits(&self, turn: &str) -> bool {
+        let mut hold = self.hold();
+        hold.open && hold.turn.get_or_insert_with(|| turn.to_owned()) == turn
+    }
+}
+
+#[derive(Default)]
+struct Access {
+    grant: Option<Arc<Grant>>,
+    ended: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Gate(std::sync::Mutex<Access>);
+
+impl Gate {
+    fn access(&self) -> MutexGuard<'_, Access> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(self: &Arc<Self>, thread: &str) -> Pass {
+        let grant = Arc::new(Grant {
+            thread: thread.to_owned(),
+            hold: std::sync::Mutex::new(Hold {
+                open: true,
+                turn: None,
+            }),
+        });
+        self.access().grant = Some(grant.clone());
+        Pass {
+            gate: self.clone(),
+            grant,
+        }
+    }
+
+    fn admit(&self, thread: &str, turn: &str) -> Option<Arc<Grant>> {
+        let access = self.access();
+        access
+            .grant
+            .clone()
+            .filter(|g| g.thread == thread && !access.ended.contains(turn) && g.admits(turn))
+    }
+
+    fn observe(&self, method: &str, p: &Value) {
+        let access = self.access();
+        let Some(grant) = &access.grant else { return };
+        if !p["threadId"].is_null() && p["threadId"] != grant.thread.as_str() {
+            return;
+        }
+        let revoked = match (method, p["turn"]["id"].as_str()) {
+            ("turn/started", Some(turn)) if !access.ended.contains(turn) => !grant.admits(turn),
+            ("turn/completed", Some(turn)) => grant.hold().turn.as_deref() == Some(turn),
+            _ => forbidden(method, p),
+        };
+        if revoked {
+            grant.revoke();
+        }
+    }
+}
+
+/// Revokes the turn's grant however its future ends, including cancellation.
+struct Pass {
+    gate: Arc<Gate>,
+    grant: Arc<Grant>,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.grant.revoke();
+        let turn = self.grant.hold().turn.clone();
+        let mut access = self.gate.access();
+        access.ended.extend(turn);
+        access.grant = None;
+    }
+}
+
+// Another model or a tool outside the catalog ends the turn.
+fn forbidden(method: &str, p: &Value) -> bool {
+    match method {
+        "model/rerouted" => true,
+        "item/started" | "item/completed" => matches!(
+            p["item"]["type"].as_str(),
+            Some(
+                "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "webSearch"
+                    | "collabAgentToolCall"
+                    | "imageGeneration"
+            )
+        ),
+        _ => false,
+    }
+}
+
 /// One tool call waiting for the thread that owns the meeting.
 pub struct ToolRequest {
-    pub call: ToolCall,
+    call: ToolCall,
+    grant: Arc<Grant>,
     reply: oneshot::Sender<Value>,
 }
 
 impl ToolRequest {
-    /// The agent stopped waiting. Applying the call now would duplicate a retry.
+    /// The turn ended or the agent stopped waiting for this call.
     pub fn abandoned(&self) -> bool {
-        self.reply.is_closed()
+        self.reply.is_closed() || !self.grant.hold().open
     }
-    pub fn respond(self, reply: Value) {
+
+    /// Run the call only while its turn can still change the meeting. The turn
+    /// cannot be revoked halfway through.
+    pub fn apply(self, run: impl FnOnce(&ToolCall) -> Value) {
+        let hold = self.grant.hold();
+        let reply = if hold.open && !self.reply.is_closed() {
+            run(&self.call)
+        } else {
+            json!({"status":"error","code":"turn_ended","message":"This turn has ended."})
+        };
+        drop(hold);
         let _ = self.reply.send(reply);
     }
 }
 
 struct Bridge {
     calls: mpsc::UnboundedSender<ToolRequest>,
-    // Closed between turns, so a rejected or stopped turn cannot write late.
-    open: Arc<AtomicBool>,
+    gate: Arc<Gate>,
 }
 
 impl ToolHandler for Bridge {
+    fn observe(&self, method: &str, params: &Value) {
+        self.gate.observe(method, params);
+    }
+
     async fn call(&self, call: ToolCall) -> Result<Vec<Content>, String> {
-        if !self.open.load(Ordering::Acquire) {
-            return Err("This turn has ended".into());
-        }
+        let grant = self
+            .gate
+            .admit(&call.thread_id, &call.turn_id)
+            .ok_or("This turn has ended")?;
         let (reply, response) = oneshot::channel();
         self.calls
-            .send(ToolRequest { call, reply })
+            .send(ToolRequest { call, grant, reply })
             .map_err(|_| "The meeting is closed")?;
         let reply = response.await.map_err(|_| "The meeting is closed")?;
         Ok(vec![Content::Text {
@@ -88,7 +228,36 @@ struct Shared {
     tools: Vec<ToolSpec>,
     calls: mpsc::UnboundedSender<ToolRequest>,
     bill: Bill,
+    // Usage stays here until it has been saved.
+    owed: std::sync::Mutex<Vec<(&'static str, Charge)>>,
+    // A problem to show once, without failing work that succeeded.
+    notice: std::sync::Mutex<Option<String>>,
     note: std::sync::Mutex<(String, String)>,
+    // The saved note this session started from.
+    summary: Vec<u8>,
+}
+
+impl Shared {
+    fn owe(&self, mode: &'static str, charge: Charge) {
+        self.owed.lock().unwrap().push((mode, charge));
+    }
+
+    fn notify(&self, message: String) {
+        *self.notice.lock().unwrap() = Some(message);
+    }
+
+    /// Record outstanding usage in order. What cannot be saved stays owed.
+    fn settle(&self) -> bool {
+        let mut owed = self.owed.lock().unwrap();
+        while let Some((mode, charge)) = owed.first().cloned() {
+            if let Err(error) = (self.bill)(mode, charge) {
+                self.notify(error);
+                return false;
+            }
+            owed.remove(0);
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -102,7 +271,7 @@ struct State {
 }
 
 #[derive(Clone)]
-pub(super) struct Delta {
+pub struct Delta {
     state: Arc<Mutex<State>>,
     shared: Arc<Shared>,
 }
@@ -123,12 +292,14 @@ struct Connection {
     rpc: Rpc,
     events: Events,
     thread: String,
-    open: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     shared: Arc<Shared>,
     mode: &'static str,
     // A request can be cancelled at any await. These survive in the state.
     started: bool,
     turn: Option<String>,
+    // The latest turn has not reported any usage yet.
+    unmetered: bool,
     unbilled: Option<Charge>,
     _cwd: tempfile::TempDir,
 }
@@ -148,6 +319,7 @@ impl Connection {
         if next.input == 0 && next.output == 0 {
             return;
         }
+        self.unmetered = false;
         self.unbilled = Some(match self.unbilled.take() {
             None => next,
             Some(sum) => Charge {
@@ -167,28 +339,15 @@ impl Connection {
         if !ours && !p["threadId"].is_null() {
             return Ok(false);
         }
+        // The isolated thread offers no other tools and no other model.
+        if forbidden(&event.method, p) {
+            return Err(astra_codex::unavailable());
+        }
         match event.method.as_str() {
-            "model/rerouted" => Err(astra_codex::unavailable()),
             "error" if p["willRetry"] != true => Err(astra_codex::failure(&p["error"])),
             "turn/started" if ours => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_owned);
                 Ok(false)
-            }
-            // The isolated thread offers no other tools.
-            "item/started" | "item/completed"
-                if matches!(
-                    p["item"]["type"].as_str(),
-                    Some(
-                        "commandExecution"
-                            | "fileChange"
-                            | "mcpToolCall"
-                            | "webSearch"
-                            | "collabAgentToolCall"
-                            | "imageGeneration"
-                    )
-                ) =>
-            {
-                Err(astra_codex::unavailable())
             }
             "turn/completed" if ours && self.turn.as_deref() == p["turn"]["id"].as_str() => {
                 self.started = false;
@@ -203,9 +362,10 @@ impl Connection {
 
     async fn turn(&mut self, input: Vec<Value>) -> Result<(), Fault> {
         self.started = true;
+        self.unmetered = true;
         self.turn = None;
-        self.open.store(true, Ordering::Release);
-        let id = self
+        let pass = self.gate.open(&self.thread);
+        let started = self
             .rpc
             .start_turn(Turn {
                 thread_id: self.thread.clone(),
@@ -214,9 +374,18 @@ impl Connection {
                 additional_context: None,
                 output_schema: None,
             })
-            .await
-            .map_err(fault)?;
+            .await;
+        if matches!(started, Err(rpc::Fault::Server(_))) {
+            // Nothing runs, so there is nothing to interrupt or bill.
+            self.started = false;
+            self.unmetered = false;
+        }
+        let id = started.map_err(fault)?;
+        let known = pass.grant.hold().turn.get_or_insert_with(|| id.clone()) == &id;
         self.turn = Some(id);
+        if !known {
+            return Err(astra_codex::unavailable());
+        }
         loop {
             let event = self
                 .events
@@ -235,14 +404,14 @@ impl Connection {
         input: Vec<Value>,
         limit: Duration,
     ) -> Result<Charge, Fault> {
-        if self.started {
-            self.settle().await;
+        // Without proof that the last turn ended, its calls could still arrive.
+        if self.started && !self.settle().await {
+            return Err(astra_codex::disconnected());
         }
         self.mode = mode;
         let result = timeout(limit, self.turn(input))
             .await
             .unwrap_or_else(|_| Err(astra_codex::deadline()));
-        self.open.store(false, Ordering::Release);
         result?;
         Ok(self
             .unbilled
@@ -250,42 +419,56 @@ impl Connection {
             .unwrap_or_else(|| crate::pricing::price(MODEL, &Value::Null)))
     }
 
-    /// Interrupt an unfinished turn and record everything it consumed.
-    async fn settle(&mut self) {
-        self.open.store(false, Ordering::Release);
-        if self.started {
-            let _ = timeout(SETTLE_TIMEOUT, async {
-                let mut interrupted = false;
-                loop {
-                    if !interrupted && let Some(turn) = self.turn.clone() {
-                        interrupted = true;
-                        if self.rpc.interrupt(&self.thread, &turn).await.is_err() {
-                            break;
-                        }
-                    }
-                    let Some(event) = self.events.recv().await else {
-                        break;
-                    };
-                    let _ = self.accept(&event);
-                    if !self.started {
-                        break;
-                    }
+    /// Interrupt an unfinished turn and record everything it consumed. Returns
+    /// whether the turn is known to have ended.
+    async fn settle(&mut self) -> bool {
+        let _ = timeout(SETTLE_TIMEOUT, async {
+            let mut interrupted = false;
+            while self.started || self.unmetered {
+                if self.started
+                    && !interrupted
+                    && let Some(turn) = self.turn.clone()
+                {
+                    interrupted = true;
+                    // A refused interrupt says nothing about pending usage.
+                    let _ =
+                        timeout(INTERRUPT_TIMEOUT, self.rpc.interrupt(&self.thread, &turn)).await;
                 }
-            })
-            .await;
-            self.started = false;
-        }
+                let wait = if self.started {
+                    SETTLE_TIMEOUT
+                } else {
+                    USAGE_GRACE
+                };
+                let Ok(Some(event)) = timeout(wait, self.events.recv()).await else {
+                    break;
+                };
+                let _ = self.accept(&event);
+            }
+        })
+        .await;
+        let ended = !self.started;
+        self.started = false;
+        self.unmetered = false;
         while let Ok(event) = self.events.try_recv() {
             self.meter(&event);
         }
         if let Some(charge) = self.unbilled.take() {
-            let _ = (self.shared.bill)(self.mode, charge);
+            self.shared.owe(self.mode, charge);
         }
+        self.shared.settle();
+        ended
     }
 
     async fn close(mut self) {
         self.settle().await;
+        let shared = self.shared.clone();
         let _ = self.rpc.shutdown().await;
+        for delay in BILL_RETRIES {
+            if shared.settle() {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -313,10 +496,10 @@ impl State {
         }
         let result = async {
             let cwd = tempfile::tempdir().map_err(|_| astra_codex::unavailable())?;
-            let open = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(Gate::default());
             let bridge = Bridge {
                 calls: shared.calls.clone(),
-                open: open.clone(),
+                gate: gate.clone(),
             };
             let (rpc, events) = Rpc::launch(
                 cwd.path(),
@@ -327,7 +510,7 @@ impl State {
             )
             .await
             .map_err(fault)?;
-            self.start(rpc, events, open, cwd, shared).await
+            self.start(rpc, events, gate, cwd, shared).await
         }
         .await;
         result.map_err(|e| self.failed(e))
@@ -337,7 +520,7 @@ impl State {
         &mut self,
         rpc: Rpc,
         events: Events,
-        open: Arc<AtomicBool>,
+        gate: Arc<Gate>,
         cwd: tempfile::TempDir,
         shared: &Arc<Shared>,
     ) -> Result<(), Fault> {
@@ -370,11 +553,12 @@ impl State {
                 rpc,
                 events,
                 thread,
-                open,
+                gate,
                 shared: shared.clone(),
                 mode: "memory",
                 started: false,
                 turn: None,
+                unmetered: false,
                 unbilled: None,
                 _cwd: cwd,
             }),
@@ -487,7 +671,11 @@ const GUIDANCE: &[&str] = &[
 ];
 
 impl Delta {
-    pub fn new(tools: Vec<ToolSpec>, bill: Bill) -> (Self, mpsc::UnboundedReceiver<ToolRequest>) {
+    pub fn new(
+        tools: Vec<ToolSpec>,
+        summary: Vec<u8>,
+        bill: Bill,
+    ) -> (Self, mpsc::UnboundedReceiver<ToolRequest>) {
         let (calls, receiver) = mpsc::unbounded_channel();
         (
             Self {
@@ -496,7 +684,10 @@ impl Delta {
                     tools,
                     calls,
                     bill,
+                    owed: Default::default(),
+                    notice: Default::default(),
                     note: Default::default(),
+                    summary,
                 }),
             },
             receiver,
@@ -505,6 +696,25 @@ impl Delta {
 
     pub fn publish_note(&self, title: &str, text: String) {
         *self.shared.note.lock().unwrap() = (title.to_owned(), text);
+    }
+
+    /// Somebody changed the saved note since this session started.
+    pub fn conflicts(&self, saved: &[u8]) -> bool {
+        !saved.trim_ascii().is_empty() && saved != self.shared.summary
+    }
+
+    /// Keep usage that the caller could not record.
+    pub fn owe(&self, mode: &'static str, charge: Charge, error: String) {
+        self.shared.owe(mode, charge);
+        self.shared.notify(error);
+    }
+
+    pub fn notify(&self, message: String) {
+        self.shared.notify(message);
+    }
+
+    pub fn notice(&self) -> Option<String> {
+        self.shared.notice.lock().unwrap().take()
     }
 
     async fn acquire(&self, explicit: bool) -> tokio::sync::MutexGuard<'_, State> {
@@ -525,6 +735,7 @@ impl Delta {
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
         let mut state = self.acquire(extra.explicit_live_request).await;
+        self.shared.settle();
         let restart = state.session.is_none() && needs_seed(state.sequence, &extra.turns);
         state.connect(&self.shared).await?;
         let (wav, map) = clips(app, dir, id, &extra.turns, &state.heard, pending).await?;
@@ -582,7 +793,9 @@ impl Delta {
                 other => break other?,
             }
         };
-        (self.shared.bill)("final", charge)?;
+        // A finished note is worth saving even if its usage has to wait.
+        self.shared.owe("final", charge);
+        self.shared.settle();
         let (title, text) = self.shared.note.lock().unwrap().clone();
         if text.trim().is_empty() {
             return Err(crate::i18n::tr("Empty note.", "Pusta notatka.").into());
@@ -607,14 +820,14 @@ impl Delta {
         writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<(), notes::Failure> {
         let mut state = self.state.lock().await;
-        let open = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
         let bridge = Bridge {
             calls: self.shared.calls.clone(),
-            open: open.clone(),
+            gate: gate.clone(),
         };
         let (rpc, events) = Rpc::connect(reader, writer, bridge, TOOL_TIMEOUT);
         let cwd = tempfile::tempdir().unwrap();
-        let result = state.start(rpc, events, open, cwd, &self.shared).await;
+        let result = state.start(rpc, events, gate, cwd, &self.shared).await;
         result.map_err(|e| state.failed(e))
     }
 }

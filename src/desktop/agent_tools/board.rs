@@ -137,16 +137,24 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
             t.fields.get("manual"),
             t.fields.get("summary"),
         ));
-        let facts = t.related.iter().map(|h| {
-            (
-                fact_item(&id, &h.entry_id),
-                fingerprint(&(&h.text, h.kind, &h.owner, &h.deadline)),
-            )
-        });
+        let facts = t
+            .related
+            .iter()
+            .filter(|h| h.kind != Kind::Question)
+            .map(|h| {
+                (
+                    fact_item(&id, &h.entry_id),
+                    fingerprint(&(&h.text, h.kind, &h.owner, &h.deadline, h.turn_id, &h.quote)),
+                )
+            });
+        // Positions move when a late caption arrives. The cited words do not.
+        let cited = |proof: &Value| json!([proof["turn_id"], proof["quote"]]);
         let questions = t.questions.iter().map(|q| {
+            let sources = q.sources.iter().map(cited).collect::<Vec<_>>();
+            let answer = q.answer.as_ref().map(cited);
             (
                 question_item(&q.question_id),
-                fingerprint(&(&q.text, q.state, &q.known, &q.gaps)),
+                fingerprint(&(&q.text, q.state, &q.known, &q.gaps, sources, answer)),
             )
         });
         std::iter::once((topic_item(&id), meta))
@@ -706,6 +714,7 @@ fn split(
         .partition(|q| ids.contains(&q.question_id));
     item.questions = kept;
     let mut stay = Vec::new();
+    let mut moved = Vec::new();
     for (i, h) in std::mem::take(&mut item.related).into_iter().enumerate() {
         // The board also lists a question among the topic's entries.
         let asked = h.kind == Kind::Question && gone.iter().any(|q| q.text == h.text);
@@ -718,6 +727,7 @@ fn split(
             let id = tasks::task_id(item, &h, i);
             target.fields.entry("task_origins").or_insert(json!({}))[&h.entry_id] = json!(id);
         }
+        moved.push(h.entry_id.clone());
         target.related.push(h);
     }
     item.related = stay;
@@ -767,7 +777,14 @@ fn split(
     conversation::sync_questions(&mut target);
     let to = topic_key(&target);
     let (count, left) = (fact_count(&target), fact_count(item));
+    let asked = target
+        .questions
+        .iter()
+        .map(merge::asked)
+        .collect::<Vec<_>>();
     board.topics.push(target);
+    // Undoing an earlier merge must leave these entries here.
+    merge::moved_out(&mut board.memory, &from, &moved, &asked);
     Ok(
         json!({"topic_id":to,"source_topic_id":from,"moved":ids.len(),
         "fact_count":count,"source_fact_count":left}),

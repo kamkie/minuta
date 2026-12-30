@@ -20,6 +20,51 @@ pub(super) fn destination<'a>(memory: &'a Value, mut id: &'a str) -> &'a str {
     }
     id
 }
+/// Record entries that a split moved out of a merge's destination. Undo leaves
+/// them in the new topic instead of restoring a second copy.
+pub(super) fn moved_out(memory: &mut Value, topic: &str, facts: &[String], questions: &[Value]) {
+    for entry in memory
+        .get_mut("merges")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|e| e["to"] == topic)
+    {
+        let journaled = |id: &str| {
+            entry["facts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row[1] == id)
+        };
+        let gone = facts
+            .iter()
+            .filter(|id| journaled(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let gone = gone.iter().map(|id| json!(id)).collect::<Vec<_>>();
+        for (key, ids) in [(MOVED_FACTS, &gone[..]), (MOVED_QUESTIONS, questions)] {
+            if ids.is_empty() {
+                continue;
+            }
+            if !entry[key].is_array() {
+                entry[key] = json!([]);
+            }
+            let list = entry[key].as_array_mut().unwrap();
+            list.extend_from_slice(ids);
+        }
+    }
+}
+const MOVED_FACTS: &str = "moved_facts";
+const MOVED_QUESTIONS: &str = "moved_questions";
+/// Identity of a moved question. One merged before IDs existed has only text.
+pub(super) fn asked(q: &store::SpokenQuestion) -> Value {
+    json!([q.question_id, q.text])
+}
+fn listed(list: &Value, id: &str) -> bool {
+    !id.is_empty() && list.as_array().into_iter().flatten().any(|v| v == id)
+}
+
 fn journal(board: &MeetingTopics) -> &[Value] {
     board.memory["merges"]
         .as_array()
@@ -90,6 +135,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut facts = Vec::new();
     let mut questions = Vec::new();
     let mut aliases = Vec::new();
+    let mut adopted = Vec::new();
     let mut evidence = Vec::new();
     let mut counter = dest
         .fields
@@ -130,6 +176,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             // The folded question stays reachable by its own ID.
             if same.question_id.is_empty() {
                 same.question_id.clone_from(&q.question_id);
+                adopted.push(q.question_id.clone());
             } else if !q.question_id.is_empty() && q.question_id != same.question_id {
                 aliases.push((q.question_id.clone(), same.question_id.clone()));
             }
@@ -241,13 +288,13 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
-        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"reopened":reopened,"status":old_status,"progress":old_progress
+        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
     Ok(())
 }
 
-fn undo(board: &mut MeetingTopics) -> Result<()> {
+pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let entry = board
         .memory
         .get_mut("merges")
@@ -267,8 +314,11 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
     {
         dest.title = previous.to_owned();
     }
+    let mut gone = Vec::new();
     for key in entry["facts"].as_array().into_iter().flatten() {
-        if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
+        if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
+            gone.extend(key[0].as_u64().map(|n| n as usize));
+        } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
             let mut fact = dest.related.remove(i);
             if let Some(map) = dest
                 .fields
@@ -288,7 +338,9 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
     }
     for q in entry["questions"].as_array().into_iter().flatten() {
         if let Some(pos) = dest.questions.iter().position(|v| {
-            if v.intent.is_empty() {
+            if let Some(id) = q["question_id"].as_str().filter(|id| !id.is_empty()) {
+                v.question_id == id
+            } else if v.intent.is_empty() {
                 q["text"] == v.text
             } else {
                 q["intent"] == v.intent
@@ -299,6 +351,37 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
                 *old = current;
             }
         }
+    }
+    // An unnumbered question lent the source's ID gets its own one later.
+    for q in &mut dest.questions {
+        if listed(&entry["adopted"], &q.question_id) {
+            q.question_id.clear();
+        }
+    }
+    let left = |q: &store::SpokenQuestion| {
+        entry[MOVED_QUESTIONS]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row[0] == q.question_id || q.question_id.is_empty() && row[1] == q.text)
+    };
+    let (elsewhere, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut source.questions)
+        .into_iter()
+        .partition(left);
+    source.questions = rest;
+    let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
+    let mut facts = Vec::new();
+    let mut kept = Vec::new();
+    for (i, h) in std::mem::take(&mut source.related).into_iter().enumerate() {
+        if gone.contains(&i) {
+            facts.push(h.entry_id);
+        } else {
+            kept.push(h);
+        }
+    }
+    source.related = kept;
+    if !gone.is_empty() || !elsewhere.is_empty() {
+        conversation::sync_questions(&mut source);
     }
     if let Some(rows) = dest
         .fields
@@ -327,6 +410,8 @@ fn undo(board: &mut MeetingTopics) -> Result<()> {
     conversation::sync_questions(dest);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
+    // An older merge into this topic refers to the same entries by its IDs.
+    moved_out(&mut board.memory, &from, &facts, &elsewhere);
     for prior in entry["completed"].as_array().into_iter().flatten() {
         if let Some(i) = prior["index"].as_u64()
             && let Some(h) = board.memory["history"].get_mut(i as usize)

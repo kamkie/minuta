@@ -35,7 +35,9 @@ pub(super) use spec::functions;
 pub(super) use transcript::revisable;
 
 const MAX_OPS: usize = 40;
-const MAX_RECEIPTS: usize = 512;
+// A retry repeats a call of the same turn. This covers dozens of the largest
+// turns, so a receipt outlives every retry. Reads are repeated instead.
+const MAX_RECEIPTS: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,28 +109,30 @@ fn fingerprint(value: &impl Serialize) -> u64 {
 #[derive(Clone, Default)]
 struct Ledger {
     rev: u64,
-    items: BTreeMap<String, (u64, u64)>,
+    // Content and the revision of its last change. Removed items keep the
+    // revision of their removal, so a stale write cannot bring them back.
+    items: BTreeMap<String, (Option<u64>, u64)>,
 }
 
 impl Ledger {
     fn observe(&mut self, items: impl Iterator<Item = (String, u64)>) {
         let next = self.rev + 1;
+        let mut current = items.collect::<BTreeMap<_, _>>();
         let mut changed = false;
-        let mut current = BTreeMap::new();
-        for (key, hash) in items {
-            let rev = match self.items.get(&key) {
-                Some((old, rev)) if *old == hash => *rev,
-                _ => {
-                    changed = true;
-                    next
-                }
-            };
-            current.insert(key, (hash, rev));
+        for (key, item) in &mut self.items {
+            let hash = current.remove(key);
+            if item.0 != hash {
+                *item = (hash, next);
+                changed = true;
+            }
         }
-        if changed || current.len() != self.items.len() {
+        for (key, hash) in current {
+            self.items.insert(key, (Some(hash), next));
+            changed = true;
+        }
+        if changed {
             self.rev = next;
         }
-        self.items = current;
     }
 
     /// An operation conflicts only when its own target moved since base_rev.
@@ -158,9 +162,13 @@ pub(super) struct Meeting<'a> {
     pub hold: bool,
     /// Captions accept corrections.
     pub writable: bool,
+    /// New cards help only while the meeting is being recorded.
+    pub recording: bool,
     pub ms: u64,
 }
 
+/// Effects for the caller to apply. Each kind has its own field, so another
+/// operation, such as a speaker overlay, can add one independently.
 #[derive(Default)]
 pub(super) struct Outcome {
     pub reply: Value,
@@ -337,7 +345,10 @@ impl Engine {
         if let Some(name) = known {
             *self.calls.entry(name).or_default() += 1;
         }
-        self.receipts.insert(id, out.reply.clone());
+        // Reads change nothing and must not displace a write's receipt.
+        if known != Some(spec::GET_STATE) {
+            self.receipts.insert(id, out.reply.clone());
+        }
         out
     }
 
@@ -411,6 +422,14 @@ impl Engine {
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
             let result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
+            // Equal wording or a shared intent can address an existing item
+            // that the operation did not name.
+            let before = board::items(&current).collect::<BTreeMap<_, _>>();
+            for (key, hash) in board::items(&next) {
+                if before.get(&key).is_some_and(|old| *old != hash) {
+                    engine.board.fresh(&key, base)?;
+                }
+            }
             current = next;
             Ok(result)
         });
@@ -468,7 +487,9 @@ impl Engine {
 
     fn note_patch(&mut self, args: &Value, out: &mut Outcome) -> Value {
         let results = self.batch(args, self.notes.rev, |engine, base, op: note::NoteOp| {
-            engine.notes.fresh(&op.target(), base)?;
+            for key in op.targets(&engine.note) {
+                engine.notes.fresh(&key, base)?;
+            }
             engine.note.apply(op)
         });
         let results = match results {
