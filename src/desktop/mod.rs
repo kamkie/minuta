@@ -576,7 +576,7 @@ impl Desktop {
             message,
             meter: json!({}),
             meter_width: [0.; 2],
-            peaks: [[0.; metrics::BARS]; 2],
+            peaks: [[0.; metrics::SAMPLES]; 2],
             last_signal: [0; 2],
             sampling: false,
             generation: 0,

@@ -147,7 +147,8 @@ fn correction_marker(
     let trigger = Button::new(("original", id as usize))
         .ghost()
         .small()
-        .size(px(22.))
+        .w(px(16.))
+        .h(px(22.))
         .p_0()
         .child(icon(glyph, 16., cx).text_color(cx.theme().primary))
         .accessibility_label(tip.clone())
@@ -720,6 +721,10 @@ impl Desktop {
         let generation = self.generation;
         let selected = self.session.correction;
         let open_turn = self.session.turn_menu;
+        // Drafts and final rows share the same columns, even as corrections arrive.
+        let speaker_width = px(if width < 420. { 68. } else { 96. });
+        let speaker_cell = move || div().w(speaker_width).max_w(relative(0.35)).flex_shrink_0();
+        let marker_cell = || div().w(px(16.)).flex_shrink_0();
         let transcript = list(self.list.clone(), move |i, _, cx| {
             let mut slot = column().w_full().flex_shrink_0();
             if let Some(entries) = private.get(&i) {
@@ -820,7 +825,7 @@ impl Desktop {
                             .min_h(px(25.))
                             .child(
                                 div()
-                                    .w(px(42.))
+                                    .w(px(46.))
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(draft_color)
@@ -828,10 +833,9 @@ impl Desktop {
                                     .child(t("Now")),
                             )
                             .child(
-                                div()
+                                speaker_cell()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(draft_color)
-                                    .max_w(relative(0.35))
                                     .truncate()
                                     .child(if speaker == "Ja" {
                                         local_name.clone()
@@ -839,6 +843,7 @@ impl Desktop {
                                         lang.speaker(speaker).to_owned()
                                     }),
                             )
+                            .child(marker_cell())
                             .child(
                                 div()
                                     .id(("draft-text", index))
@@ -877,7 +882,10 @@ impl Desktop {
                 .line_height(px(22.))
                 .w_full()
                 .when(Some(i) == evidence, |d| {
-                    d.bg(c.secondary).border_l_2().border_color(c.primary)
+                    d.bg(c.secondary)
+                        .border_l_2()
+                        .pl(px(4.))
+                        .border_color(c.primary)
                 });
             if let Some(turn) = turns.get(i)
                 && let Some(span) = turn.span
@@ -887,27 +895,13 @@ impl Desktop {
             } else if !stamp.is_empty() {
                 r = r.child(
                     div()
-                        .w(px(44.))
+                        .w(px(48.))
                         .flex_shrink_0()
                         .font_family("Consolas")
                         .text_color(c.muted_foreground)
                         .text_xs()
                         .child(stamp.to_owned()),
                 );
-            }
-            if let Some(turn) = turns.get(i)
-                && (turn.resegment.is_some()
-                    || turn.correction.is_some()
-                    || turn.manual_edit.is_some())
-            {
-                r = r.child(correction_marker(
-                    turn,
-                    &turns,
-                    generation,
-                    selected,
-                    weak.clone(),
-                    cx,
-                ));
             }
             let dialogue = turns.get(i).and_then(|row| row.dialogue_text(line, "\n"));
             // A split turn names its speakers in the text, so its menu goes below.
@@ -937,6 +931,9 @@ impl Desktop {
                         .text_color(voice_color(mic, cx))
                         .font_weight(FontWeight::BOLD)
                 }
+                .id(("speaker-label", i))
+                .test_support()
+                .when(!split, |d| d.w(speaker_width))
                 .truncate()
                 .child(name.clone());
                 if let Some(turn) = turns.get(i).filter(|_| editable) {
@@ -948,7 +945,11 @@ impl Desktop {
                         .small()
                         .h(px(22.))
                         .px_0()
-                        .max_w(px(width * 0.35))
+                        .max_w(if split {
+                            px(width * 0.35)
+                        } else {
+                            speaker_width
+                        })
                         .accessibility_label(name)
                         .child(if split { person } else { person.underline() });
                     let menu = gpui_kit::component::popover::Popover::new(format!(
@@ -994,11 +995,19 @@ impl Desktop {
                     if split {
                         edit_whole = Some(row().child(menu));
                     } else {
-                        r = r.child(menu);
+                        r = r.child(speaker_cell().child(menu));
                     }
                 } else {
-                    r = r.child(person.max_w(relative(0.35)));
+                    r = r.child(speaker_cell().child(person));
                 }
+            }
+            let marker = turns.get(i).filter(|turn| {
+                turn.resegment.is_some() || turn.correction.is_some() || turn.manual_edit.is_some()
+            });
+            if marker.is_some() || !split && !speaker.is_empty() {
+                r = r.child(marker_cell().children(marker.map(|turn| {
+                    correction_marker(turn, &turns, generation, selected, weak.clone(), cx)
+                })));
             }
             let body = dialogue
                 .map(|s| lang.transcript(&s))
@@ -1006,6 +1015,8 @@ impl Desktop {
             slot.child(
                 r.child(
                     div()
+                        .id(("caption-body", i))
+                        .test_support()
                         .min_w_0()
                         .flex_1()
                         .child(

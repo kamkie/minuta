@@ -853,6 +853,7 @@ impl Desktop {
 
         self.last_analysis.clear();
         self.meter = json!({});
+        self.ui.bill = false;
         self.reset_levels();
         self.update_captions(String::new(), vec![], cx);
         self.list.set_follow_mode(FollowMode::Tail);

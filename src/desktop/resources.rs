@@ -34,44 +34,45 @@ pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
         .expect("registered Lucide icon")
 }
 
-/// Segoe UI Semibold, 12 px. Each path is rotated clockwise within a 16 px stripe.
+/// Inter SemiBold, 11.25 px (SIL Open Font License 1.1).
+/// Each path is rotated clockwise within a 16 px stripe.
 /// Keep the intrinsic length with the asset so GPUI can lay it out before painting.
 pub(super) fn rail_label(page: super::Page) -> (&'static str, &'static [u8], f32) {
     use super::Page;
     let polish = crate::i18n::current() == crate::i18n::Language::Polish;
     match (page, polish) {
-        (Page::Audio, _) => ("Audio", include_bytes!("../../icons/rail/audio.svg"), 34.),
-        (Page::Models, false) => ("Models", include_bytes!("../../icons/rail/models.svg"), 42.),
-        (Page::Costs, false) => ("Costs", include_bytes!("../../icons/rail/costs.svg"), 31.),
+        (Page::Audio, _) => ("Audio", include_bytes!("../../icons/rail/audio.svg"), 33.),
+        (Page::Models, false) => ("Models", include_bytes!("../../icons/rail/models.svg"), 41.),
+        (Page::Costs, false) => ("Costs", include_bytes!("../../icons/rail/costs.svg"), 33.),
         (Page::Language, false) => (
             "Languages",
             include_bytes!("../../icons/rail/languages.svg"),
-            60.,
+            61.,
         ),
         (Page::Prompts, false) => (
             "Prompts",
             include_bytes!("../../icons/rail/prompts.svg"),
-            47.,
+            48.,
         ),
         (Page::Keys, false) => (
             "Accounts",
             include_bytes!("../../icons/rail/accounts.svg"),
-            52.,
+            54.,
         ),
         (Page::Models, true) => (
             "Modele",
             include_bytes!("../../icons/rail/models-pl.svg"),
-            43.,
+            42.,
         ),
         (Page::Costs, true) => (
             "Koszty",
             include_bytes!("../../icons/rail/costs-pl.svg"),
-            37.,
+            39.,
         ),
         (Page::Language, true) => (
             "Języki",
             include_bytes!("../../icons/rail/languages-pl.svg"),
-            34.,
+            37.,
         ),
         (Page::Prompts, true) => (
             "Prompty",
@@ -81,7 +82,7 @@ pub(super) fn rail_label(page: super::Page) -> (&'static str, &'static [u8], f32
         (Page::Keys, true) => (
             "Konta",
             include_bytes!("../../icons/rail/accounts-pl.svg"),
-            33.,
+            34.,
         ),
         _ => unreachable!("not a settings tab: {page:?}"),
     }
@@ -337,9 +338,7 @@ pub(super) fn t(key: &str) -> &str {
         "Meetings folder" => "Folder spotkań",
         "Updates" => "Aktualizacje",
         "Meeting list" => "Lista spotkań",
-        "Ask a question" => "Napisz pytanie",
         "Metrics" => "Metryki",
-        "Settings" => "Ustawienia",
         "Light theme" => "Jasny motyw",
         "Dark theme" => "Ciemny motyw",
         "Meeting title" => "Tytuł spotkania",
@@ -747,7 +746,6 @@ pub(super) fn t(key: &str) -> &str {
         }
         "Show second panel" => "Pokaż z powrotem drugi panel",
         "Preparing an answer…" => "Przygotowuję odpowiedź…",
-        "Hide questions" => "Schowaj pytania",
         "no key" => "brak klucza",
         "Key for " => "Klucz ",
         "Saved in Windows." => "Zapisano w Windows.",

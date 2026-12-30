@@ -363,7 +363,7 @@ impl Desktop {
                     A::Fold,
                     t(if self.ui.folded { "Expand" } else { "Collapse" }),
                     false,
-                    true,
+                    self.ui.can_toggle_pane(&A::Fold, ai),
                     cx,
                 )
                 .p_0()

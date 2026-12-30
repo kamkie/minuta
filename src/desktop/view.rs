@@ -400,8 +400,9 @@ impl Desktop {
             .items_center()
             .py(px(6.));
         for (action, glyph, label, active) in top {
+            let enabled = self.ui.can_toggle_pane(&action, analysis);
             rail = rail.child(
-                self.control_in("rail/", action, t(label), active, true, cx)
+                self.control_in("rail/", action, t(label), active, enabled, cx)
                     .w(px(35.))
                     .h(px(button))
                     .mb(px(gap))

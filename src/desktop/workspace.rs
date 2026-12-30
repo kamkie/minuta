@@ -167,6 +167,7 @@ pub(super) struct Workspace {
     pub reviews: BTreeMap<String, super::astra_review::ReviewState>,
     pub meeting: Option<Page>,
     pub settings: Option<Page>,
+    pub last_panel: Option<Page>,
     /// Instruction files found for the chosen context folder.
     pub agent_sources: Vec<PathBuf>,
     pub hidden: bool,
@@ -223,9 +224,21 @@ impl Workspace {
         !self.hidden && (self.meeting.is_some() || self.settings.is_some())
     }
     pub fn current_panel(&self) -> Option<Page> {
-        self.settings
-            .filter(|p| self.visible(*p))
-            .or(self.meeting.filter(|p| self.visible(*p)))
+        [self.last_panel, self.meeting, self.settings]
+            .into_iter()
+            .flatten()
+            .find(|p| self.visible(*p))
+    }
+    pub fn can_toggle_pane(&self, action: &A, analysis: bool) -> bool {
+        let transcript = self.transcript_visible(analysis);
+        let hints = analysis && !self.no_hints;
+        let notes = !self.no_notes;
+        match action {
+            A::HideTranscript => hints || notes,
+            A::HideHints => transcript || notes,
+            A::HideNotes | A::Fold => transcript || hints,
+            _ => true,
+        }
     }
     pub fn transcript_visible(&self, analysis: bool) -> bool {
         // A new private meeting may have disabled the last visible pane (Hints).
@@ -276,10 +289,12 @@ impl Workspace {
         self.zoom = false;
         self.hidden = false;
         *self.slot(p) = Some(p);
+        self.last_panel = Some(p);
     }
     pub fn remove(&mut self, p: Page) {
         if self.slot(p).take_if(|open| *open == p).is_some() {
             self.zoom = false;
+            self.last_panel = self.meeting.or(self.settings);
             self.menu.clear();
         }
     }
@@ -333,16 +348,7 @@ impl Desktop {
             } else if self.session.rename {
                 self.session.rename = false;
             } else if let Some(p) = self.ui.current_panel() {
-                // Escape follows activation order, independently of dock position.
-                self.close_panel(
-                    if self.ui.visible(self.page) {
-                        self.page
-                    } else {
-                        p
-                    },
-                    w,
-                    cx,
-                );
+                self.close_panel(p, w, cx);
             } else {
                 return;
             }
@@ -488,13 +494,27 @@ impl Desktop {
             self.close_panel(p, w, cx);
             return;
         }
-        if let Some(other) = *self.ui.slot(p)
+        if self.ui.hidden {
+            for other in [self.ui.meeting, self.ui.settings].into_iter().flatten() {
+                self.close_panel(other, w, cx);
+            }
+        } else if let Some(other) = *self.ui.slot(p)
             && other != p
         {
             self.close_panel(other, w, cx);
         }
         self.ui.show(p);
         self.navigate(p, w, cx);
+    }
+    fn reveal_evidence(&mut self, index: usize) {
+        if self.recording {
+            self.ui.no_transcript = false;
+            self.session.resume_tail = false;
+            self.list.set_follow_mode(FollowMode::Normal);
+        } else {
+            self.session.tab = Tab::Full;
+        }
+        self.list.scroll_to_reveal_item(index);
     }
     pub(super) fn menu_action(
         &mut self,
@@ -504,10 +524,16 @@ impl Desktop {
     ) -> Result<()> {
         let idle = self.idle();
         match action {
-            A::Settings => self.select_panel(self.ui.settings.unwrap_or(Page::Models), w, cx),
+            A::Settings => {
+                if !self.ui.visible(Page::Models) {
+                    self.select_panel(Page::Models, w, cx);
+                }
+            }
             A::Panel(p) => {
                 if p == Page::Costs && self.ui.bill {
-                    self.ui.remove(p);
+                    if self.meter["costs"].is_object() {
+                        self.ui.remove(p);
+                    }
                     self.ui.bill = false;
                 }
                 self.select_panel(p, w, cx);
@@ -533,32 +559,25 @@ impl Desktop {
                     self.ui.zoom = !self.ui.zoom;
                 }
             }
+            A::HideTranscript | A::HideHints | A::HideNotes | A::Fold
+                if !self.ui.can_toggle_pane(&action, self.analysis_enabled()) => {}
             A::Fold if self.analysis_enabled() && !self.ui.no_hints => {
                 self.ui.folded = !self.ui.folded
             }
-            A::HideTranscript | A::HideHints | A::HideNotes | A::Fold => {
-                let analysis = self.analysis_enabled();
-                let transcript = self.ui.transcript_visible(analysis);
-                let hints = analysis && !self.ui.no_hints;
-                let notes = !self.ui.no_notes;
-                match action {
-                    A::HideTranscript if hints || notes => {
-                        self.ui.no_transcript = transcript;
-                        if transcript {
-                            self.close_turn_menu();
-                        }
-                    }
-                    A::HideHints if transcript || notes => {
-                        self.ui.no_hints = hints;
-                        self.ui.folded = false;
-                        self.hover = false;
-                    }
-                    A::HideNotes | A::Fold if transcript || hints => {
-                        self.ui.no_notes = notes;
-                        self.ui.folded = false;
-                    }
-                    _ => {}
+            A::HideTranscript => {
+                self.ui.no_transcript = !self.ui.no_transcript;
+                if self.ui.no_transcript {
+                    self.close_turn_menu();
                 }
+            }
+            A::HideHints => {
+                self.ui.no_hints = !self.ui.no_hints;
+                self.ui.folded = false;
+                self.hover = false;
+            }
+            A::HideNotes | A::Fold => {
+                self.ui.no_notes = !self.ui.no_notes;
+                self.ui.folded = false;
             }
             A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
             A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
@@ -846,12 +865,7 @@ impl Desktop {
             }
             A::TurnEvidence(id) => {
                 if let Some(index) = store::TranscriptTurn::presentation_index(&self.turns, id) {
-                    if self.recording {
-                        self.ui.no_transcript = false;
-                    } else {
-                        self.session.tab = Tab::Full;
-                    }
-                    self.list.scroll_to_reveal_item(index);
+                    self.reveal_evidence(index);
                 }
             }
             A::Evidence(i) => {
@@ -866,10 +880,7 @@ impl Desktop {
                         .and_then(|v| v["turn_id"].as_u64())
                         .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
                     {
-                        if self.recording {
-                            self.ui.no_transcript = false;
-                        }
-                        self.list.scroll_to_reveal_item(n);
+                        self.reveal_evidence(n);
                     }
                 }
             }
