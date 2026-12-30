@@ -8,9 +8,9 @@ use crate::quality::{Listener, ToolCall};
 use store::TranscriptTurn;
 
 #[cfg(test)]
-mod replay;
+pub(super) mod replay;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Default)]
 pub(super) struct DeltaLive {
@@ -39,32 +39,44 @@ impl Desktop {
         override_mode().unwrap_or(self.prefs.astra_live_delta)
     }
 
+    /// Records plan usage of a session that patches this meeting.
+    pub(super) fn bill_sink(&self, id: String) -> crate::quality::Bill {
+        let app = self.backend.clone();
+        Box::new(move |mode, charge| {
+            let dir = store::folder(&app.root, &id)?;
+            crate::bill_once(&app, &dir, &id, |report| {
+                report.record(mode, "gpt-6.3-astra", charge, true);
+                Ok(())
+            })
+            .inspect_err(|error| {
+                crate::diagnostics::log_event(
+                    &app,
+                    &id,
+                    json!({"kind":"billing_failed","mode":mode,"error":error}),
+                );
+            })
+        })
+    }
+
     pub(super) fn start_delta(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
-        let app = self.backend.clone();
-        let summary = store::folder(&app.root, &id)
+        let summary = store::folder(&self.backend.root, &id)
             .and_then(|dir| store::saved_summary(&dir))
             .unwrap_or_default();
-        let (listener, mut calls) = Listener::delta(
-            agent_tools::functions(),
-            summary,
-            Box::new(move |mode, charge| {
-                let dir = store::folder(&app.root, &id)?;
-                crate::bill_once(&app, &dir, &id, |report| {
-                    report.record(mode, "gpt-6.3-astra", charge, true);
-                    Ok(())
-                })
-                .inspect_err(|error| {
-                    crate::diagnostics::log_event(
-                        &app,
-                        &id,
-                        json!({"kind":"billing_failed","mode":mode,"error":error}),
-                    );
-                })
-            }),
-        );
+        let (listener, calls) =
+            Listener::delta(agent_tools::functions(), summary, self.bill_sink(id));
         self.session.drafts.listener = Some(listener);
         self.session.drafts.delta = Some(Default::default());
+        self.serve_tools(calls, w, cx);
+    }
+
+    /// Answer the calls of a session until it closes.
+    pub(super) fn serve_tools(
+        &mut self,
+        mut calls: tokio::sync::mpsc::UnboundedReceiver<crate::quality::ToolRequest>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.generation;
         cx.spawn_in(w, async move |view, cx| {
             while let Some(request) = calls.recv().await {
@@ -99,8 +111,9 @@ impl Desktop {
 
     /// Orientation for the next batch, taken with the captions it will cover.
     pub(super) fn delta_batch(&mut self) -> Option<Value> {
+        let agent = self.agent().is_some();
         let mut delta = self.session.drafts.delta.take()?;
-        let state = delta.engine.header(&mut Meeting {
+        let mut meeting = Meeting {
             topics: &mut self.topics,
             transcript: &self.transcript,
             rows: &self.turns,
@@ -111,11 +124,29 @@ impl Desktop {
             writable: false,
             recording: false,
             ms: 0,
-        });
+        };
+        let state = if agent {
+            delta.engine.briefing(&mut meeting)
+        } else {
+            delta.engine.header(&mut meeting)
+        };
         let edited = delta.engine.edited(&self.transcript, &self.turns);
         delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
         self.session.drafts.delta = Some(delta);
-        Some(json!({"state":state,"edited_turns":edited}))
+        let mut batch = json!({"state":state,"edited_turns":edited});
+        if agent {
+            // Stays local. The session sends the captions its thread lacks.
+            batch["document"] = json!(assistant::turns(&self.transcript, &self.turns, 0));
+        }
+        Some(batch)
+    }
+
+    /// Current caption revision, for an agent that only edits captions.
+    pub(super) fn transcript_revision(&mut self) -> Option<u64> {
+        let covered = self.session.drafts.delta.as_mut()?.covered.take();
+        let batch = self.delta_batch();
+        self.session.drafts.delta.as_mut()?.covered = covered;
+        batch?["state"]["transcript_rev"].as_u64()
     }
 
     /// Apply one call completely or leave the meeting unchanged.
@@ -172,12 +203,13 @@ impl Desktop {
                 return self.unsaved(error, cx);
             }
             // The note already reflects the agent's own corrections.
-            if let Some((lines, rows)) = self
-                .session
-                .drafts
-                .delta
-                .as_mut()
-                .and_then(|d| d.covered.as_mut())
+            if !engine.separate_editor
+                && let Some((lines, rows)) = self
+                    .session
+                    .drafts
+                    .delta
+                    .as_mut()
+                    .and_then(|d| d.covered.as_mut())
             {
                 for (line, row) in self.lines.iter().zip(self.turns.iter()) {
                     if ids.contains(&row.turn_id)
@@ -217,6 +249,9 @@ impl Desktop {
     /// The batch is complete. Accept the note as covering its captions unless
     /// somebody else changed them meanwhile.
     pub(super) fn finish_delta(&mut self, snapshot: &str, rows: &[TranscriptTurn]) {
+        let skipped = self
+            .agent()
+            .is_some_and(crate::quality::Agent::take_skipped);
         let now = self.ms();
         let end = rows.len();
         let Some(delta) = &mut self.session.drafts.delta else {
@@ -228,6 +263,10 @@ impl Desktop {
         delta
             .engine
             .deliver(&lines.join("\n"), &covered[..end.min(covered.len())]);
+        // The agent has read these captions, but the note doesn't cover them.
+        if skipped {
+            return;
+        }
         if self.turns.len() < end
             || covered.len() < end
             || snapshot.lines().count() < end

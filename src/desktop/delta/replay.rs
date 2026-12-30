@@ -1,12 +1,13 @@
 //! Opt-in comparison of full snapshots and tool patches on a saved meeting.
-//! Both modes run through the same Desktop scheduler on a disposable copy.
+//! Every mode runs through the same Desktop scheduler on a disposable copy.
 use super::{override_mode, tests::attach};
 use crate::{
     desktop::{
         A, Mode,
+        agent::AgentAudio,
         tests::{Fixture, ID},
     },
-    quality::Listener,
+    quality::{Listener, WebSearch},
     store::{self, TranscriptTurn},
 };
 use serde_json::json;
@@ -16,6 +17,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::desktop) enum Lane {
+    Baseline,
+    Delta,
+    Agent {
+        context: PathBuf,
+        audio: AgentAudio,
+        search: WebSearch,
+    },
+}
+
+pub(in crate::desktop) struct Outcome {
+    pub requests: usize,
+    pub doc: store::Document,
+    pub meeting: store::Meeting,
+    /// The copy, removed with this value unless the caller keeps it.
+    pub files: tempfile::TempDir,
+}
+
 struct Source {
     text: Vec<String>,
     rows: Vec<TranscriptTurn>,
@@ -23,7 +42,7 @@ struct Source {
     duration: u64,
 }
 
-fn source() -> PathBuf {
+pub(in crate::desktop) fn source() -> PathBuf {
     if let Some(dir) = std::env::var_os("MINUTA_SUSHI_DIR") {
         return dir.into();
     }
@@ -120,21 +139,29 @@ fn state(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
 #[gpui_kit::test]
 #[ignore]
 fn astra_live_delta_sushi_replay(cx: &mut gpui_kit::TestAppContext) {
-    let limit = std::env::var("MINUTA_REPLAY_MS")
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .unwrap_or(u64::MAX);
-    let delta = override_mode().unwrap_or(false);
-    replay(cx, &source(), delta, limit, |_, _| {});
+    let lane = if override_mode().unwrap_or(false) {
+        Lane::Delta
+    } else {
+        Lane::Baseline
+    };
+    replay(cx, &source(), lane, limit(), |_, _| {});
 }
 
-fn replay(
+/// How much of the recording to replay.
+pub(in crate::desktop) fn limit() -> u64 {
+    std::env::var("MINUTA_REPLAY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+pub(in crate::desktop) fn replay(
     cx: &mut gpui_kit::TestAppContext,
     from: &Path,
-    delta: bool,
+    lane: Lane,
     limit: u64,
     connect: impl FnOnce(&Fixture, &Listener),
-) -> (usize, store::Document) {
+) -> Outcome {
     let before = state(from);
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
@@ -153,17 +180,30 @@ fn replay(
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.prefs.account = "personal".into();
-            v.prefs.astra_live_delta = delta;
+            v.prefs.astra_live_delta = matches!(lane, Lane::Delta);
             v.session.mode = Some(Mode::Device);
             v.set("final_model", "gpt-6.3-astra", w, cx);
-            v.click(A::AstraNotes("session".into()), w, cx);
+            let notes = match &lane {
+                Lane::Agent {
+                    context,
+                    audio,
+                    search,
+                } => {
+                    v.prefs.agent_context_dir = Some(context.clone());
+                    v.prefs.agent_audio = *audio;
+                    v.prefs.agent_web_search = *search;
+                    "agent"
+                }
+                _ => "session",
+            };
+            v.click(A::AstraNotes(notes.into()), w, cx);
             v.update_captions(String::new(), vec![], cx);
             v.recording = true;
             v.begin_session();
-            if v.delta_live() {
-                v.start_delta(w, cx);
-            } else {
-                v.session.drafts.listener = Some(Default::default());
+            match &lane {
+                Lane::Agent { .. } => v.start_agent(w, cx),
+                Lane::Delta => v.start_delta(w, cx),
+                Lane::Baseline => v.session.drafts.listener = Some(Default::default()),
             }
             listener = v.session.drafts.listener.clone();
             // The fields that either mode puts into its requests.
@@ -176,12 +216,17 @@ fn replay(
 
     // Requests take their real time. Silence between them is skipped.
     connect(&f, &listener.take().unwrap());
+    f.poll(cx);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| v.open_agent(w, cx))
+    });
     let wall = Instant::now();
     let end = talk.duration;
     let mut now = 0u64;
     let mut busy = Duration::ZERO;
     let mut requests = 0;
     let mut was_busy = false;
+    let mut waiting = false;
     let mut shown = 0;
     let mut calls = BTreeMap::new();
     let mut rejected = BTreeMap::new();
@@ -191,6 +236,8 @@ fn replay(
         last = Instant::now();
         if was_busy {
             busy += step;
+        }
+        if waiting {
             now += step.as_millis() as u64;
         } else {
             now += 500;
@@ -203,6 +250,7 @@ fn replay(
             talk.ends.iter().take_while(|t| **t + 1_000 <= now).count()
         };
         let mut running = false;
+        waiting = false;
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
                 v.meter["ms"] = json!(now);
@@ -218,6 +266,8 @@ fn replay(
                 let idle = v.streams.is_empty();
                 v.automate(Duration::from_millis(500), w, cx);
                 running = !v.streams.is_empty();
+                // Orientation and audio corrections of an agent take time too.
+                waiting = running || v.agent().is_some() && v.pending > 0;
                 requests += usize::from(idle && running);
                 if let Some(delta) = &v.session.drafts.delta {
                     calls.clone_from(&delta.engine.calls);
@@ -242,13 +292,18 @@ fn replay(
         })
     });
     let stop = Instant::now();
+    let mut saved = None;
     f.finish_within(cx, Duration::from_secs(600), |v| {
+        if !v.session.finishing {
+            saved.get_or_insert_with(|| stop.elapsed());
+        }
         if let Some(delta) = &v.session.drafts.delta {
             calls.clone_from(&delta.engine.calls);
             rejected.clone_from(&delta.engine.rejected);
         }
     });
-    let stop = stop.elapsed();
+    let whole = stop.elapsed();
+    let stop = saved.unwrap_or(whole);
 
     let topics = store::topics(&dir).unwrap();
     let doc = store::document(&dir).unwrap();
@@ -284,7 +339,11 @@ fn replay(
         })
         .max()
         .unwrap_or_default();
-    let mode = if delta { "delta" } else { "baseline" };
+    let mode = match lane {
+        Lane::Baseline => "baseline",
+        Lane::Delta => "delta",
+        Lane::Agent { .. } => "agent",
+    };
     println!("mode                 {mode}");
     println!("meeting              {:.1} min", end as f64 / 60_000.);
     println!("replay wall time     {:.1} s", wall.elapsed().as_secs_f64());
@@ -294,6 +353,10 @@ fn replay(
         busy.as_secs_f64() * 1e5 / end.max(1) as f64
     );
     println!("Stop wait            {:.0} ms", stop.as_secs_f64() * 1e3);
+    println!(
+        "after the note       {:.0} ms",
+        (whole - stop).as_secs_f64() * 1e3
+    );
     println!("tool calls           {calls:?}");
     println!("rejected operations  {rejected:?}");
     println!(
@@ -310,6 +373,15 @@ fn replay(
         sum("cached"),
         sum("output")
     );
+    // A lane that never ran is missing here.
+    let tasks = costs["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| (t["mode"].as_str(), t["calls"].as_u64()))
+        .filter_map(|(mode, calls)| Some((mode?, calls?)))
+        .collect::<BTreeMap<_, _>>();
+    println!("requests by task     {tasks:?}");
     println!("API equivalent       ${usd:.4}");
     println!("last message         {seen:?}");
     println!(
@@ -319,14 +391,18 @@ fn replay(
     assert_eq!(state(from), before, "the original meeting changed");
     let content = doc.summary.replace(store::NOTE_MARKER, "");
     assert!(!content.trim().is_empty(), "the note has no content");
-    (requests, doc)
+    Outcome {
+        requests,
+        doc,
+        meeting: store::read(&dir).unwrap(),
+        files: f.into_files(),
+    }
 }
 
-const PRIVATE: &str = "Sentinel";
+pub(in crate::desktop) const PRIVATE: &str = "Sentinel";
 
-/// The harness itself, with a scripted server and a synthetic meeting.
-#[gpui_kit::test]
-fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::TestAppContext) {
+/// A one-minute meeting whose personal text must not reach a request.
+pub(in crate::desktop) fn sample() -> tempfile::TempDir {
     let from = tempfile::tempdir().unwrap();
     let mut rows = Vec::new();
     let mut lines = Vec::new();
@@ -359,10 +435,18 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
         duration: 60_000,
         context: format!("{PRIVATE} context"),
         manual: format!("{PRIVATE} manual"),
+        ..Default::default()
     };
     store::save(from.path(), &meeting).unwrap();
     store::recover_transcript(from.path(), &lines.join("\n")).unwrap();
     store::save_turns(from.path(), &rows).unwrap();
+    from
+}
+
+/// The harness itself, with a scripted server and a synthetic meeting.
+#[gpui_kit::test]
+fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::TestAppContext) {
+    let from = sample();
 
     // Both modes read their requests from this copy.
     let copied = tempfile::tempdir().unwrap();
@@ -373,10 +457,15 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
         assert!(!text.contains(PRIVATE), "{} is not clean", file.display());
     }
 
-    let (requests, doc) = replay(cx, from.path(), true, 45_000, |f, listener| {
-        let (connect, mut peer) = attach(listener);
-        f.rt.spawn(connect);
-        f.rt.spawn(async move {
+    let Outcome { requests, doc, .. } = replay(
+        cx,
+        from.path(),
+        Lane::Delta,
+        45_000,
+        |f, listener| {
+            let (connect, mut peer) = attach(listener);
+            f.rt.spawn(connect);
+            f.rt.spawn(async move {
             peer.open().await;
             let mut heard = 0;
             let mut rev = json!(0);
@@ -407,7 +496,8 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
                 peer.finish(&id, "completed").await;
             }
         });
-    });
+        },
+    );
     assert!((2..=5).contains(&requests), "{requests} live requests");
     assert_eq!(doc.turns.len(), 9);
     assert!(doc.turns.iter().all(|r| r.correction.is_none()));

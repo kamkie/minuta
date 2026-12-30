@@ -1,0 +1,168 @@
+//! Opt-in replay of a saved meeting through a persisted Codex thread.
+use super::AgentAudio;
+use crate::{
+    desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, replay, sample, source},
+    quality::WebSearch,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// A choice from the environment. A typo must not start a paid run.
+fn choice<T: Default + serde::de::DeserializeOwned>(name: &str, allowed: &[&str]) -> T {
+    let Ok(value) = std::env::var(name) else {
+        return T::default();
+    };
+    assert!(
+        allowed.contains(&value.as_str()),
+        "{name} is one of {allowed:?}"
+    );
+    serde_json::from_value(json!(value)).unwrap()
+}
+
+/// The history file of a thread, which Codex Desktop reads too.
+fn rollout(dir: &Path, id: &str) -> Option<PathBuf> {
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if entry.file_name().to_string_lossy().contains(id) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// What the history holds, by the kind of its entries.
+fn entries(history: &str) -> BTreeMap<String, usize> {
+    let mut kinds = BTreeMap::new();
+    for line in history.lines() {
+        let Ok(line) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = line["payload"]["type"].as_str().or(line["type"].as_str());
+        *kinds.entry(kind.unwrap_or("other").to_owned()).or_default() += 1;
+    }
+    kinds
+}
+
+/// Uses the local Codex ChatGPT plan. The thread stays in Codex Desktop, and
+/// the copied meeting stays on disk because the thread refers to it.
+#[gpui_kit::test]
+#[ignore]
+fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
+    let audio = choice::<AgentAudio>("MINUTA_AGENT_AUDIO", &["off", "ephemeral"]);
+    let search = choice::<WebSearch>("MINUTA_AGENT_WEB_SEARCH", &["disabled", "cached", "live"]);
+    // The copied meeting folder already holds the whole transcript. An agent
+    // started there could read ahead, so the default folder is empty.
+    let context = std::env::var_os("MINUTA_AGENT_CONTEXT_DIR")
+        .map_or_else(|| tempfile::tempdir().unwrap().keep(), PathBuf::from);
+    assert!(context.is_dir(), "{} is not a folder", context.display());
+    println!("context folder       {}", context.display());
+    println!("audio, web search    {audio:?}, {search:?}");
+    let lane = Lane::Agent {
+        context,
+        audio,
+        search,
+    };
+    let Outcome { meeting, files, .. } = replay(cx, &source(), lane, limit(), |_, _| {});
+    println!("meeting copy         {}", files.keep().display());
+    let thread = meeting.codex_thread().expect("the thread was not saved");
+    println!("codex_thread_id      {}", thread.id);
+    println!("thread title         {:?}", thread.title);
+    let home = std::env::var_os("CODEX_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(".codex"),
+        PathBuf::from,
+    );
+    let path = rollout(&home.join("sessions"), &thread.id).expect("the thread has no history file");
+    let history = std::fs::read_to_string(&path).unwrap();
+    println!("rollout              {}", path.display());
+    println!("rollout size         {} bytes", history.len());
+    println!("rollout entries      {:?}", entries(&history));
+    assert!(
+        !history.contains("data:audio"),
+        "the saved thread contains audio"
+    );
+}
+
+/// The harness itself, with a scripted server and a synthetic meeting.
+#[gpui_kit::test]
+fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::TestAppContext) {
+    let from = sample();
+    let context = tempfile::tempdir().unwrap();
+    let cwd = context.path().to_owned();
+    let lane = Lane::Agent {
+        context: cwd.clone(),
+        audio: AgentAudio::Off,
+        search: WebSearch::Disabled,
+    };
+    let result = replay(cx, from.path(), lane, 45_000, |f, listener| {
+        let mut server = super::tests::attach(f, listener.as_agent().unwrap(), &cwd);
+        f.rt.spawn(async move {
+            server.persist().await;
+            let mut heard = 0;
+            let mut turn = 0;
+            while let Some(request) = server.receive().await {
+                assert!(!request.to_string().contains(PRIVATE), "{request}");
+                let id = &request["id"];
+                if request["method"] != "turn/start" {
+                    server.send(json!({"id":id,"result":{}})).await;
+                    continue;
+                }
+                turn += 1;
+                let name = format!("t{turn}");
+                server
+                    .send(json!({"id":id,"result":{"turn":{"id":name}}}))
+                    .await;
+                let p = &request["params"];
+                let text = p["input"][0]["text"].as_str().unwrap();
+                let reply = if p.get("outputSchema").is_some() {
+                    // Captions arrive once, in the order they were heard.
+                    for line in text.lines().filter(|l| l.contains("Item ")) {
+                        assert!(line.contains(&format!("Item {heard} is redy")), "{line}");
+                        heard += 1;
+                    }
+                    super::tests::update(json!({"transcript_ops":[],"note_ops":[
+                        {"op":"upsert_section","section_id":"stock","heading":"Stock",
+                            "markdown":format!("- {heard} items"),"after_section_id":null}
+                    ]}))
+                } else {
+                    "Ready.".into()
+                };
+                server.answer(&name, &reply, turn * 100).await;
+            }
+        });
+    });
+    assert!(
+        (2..=5).contains(&result.requests),
+        "{} requests",
+        result.requests
+    );
+    assert_eq!(result.meeting.codex_thread().unwrap().id, "a");
+    assert!(
+        result.doc.summary.ends_with("## Stock\n\n- 9 items"),
+        "{}",
+        result.doc.summary
+    );
+}
+
+#[test]
+fn history_is_found_by_thread_id_and_counted_by_kind() {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("2026/12/30");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(day.join("rollout-other.jsonl"), "").unwrap();
+    let file = day.join("rollout-2026-abc.jsonl");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(rollout(home.path(), "abc"), Some(file));
+    assert_eq!(rollout(home.path(), "missing"), None);
+    let kinds = entries(
+        "{\"type\":\"turn_context\"}\n{\"type\":\"x\",\"payload\":{\"type\":\"message\"}}\nbroken",
+    );
+    assert_eq!(json!(kinds), json!({"message":1,"turn_context":1}));
+}

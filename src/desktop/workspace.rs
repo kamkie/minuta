@@ -104,6 +104,8 @@ pub(super) struct MeetingSession {
     pub pending_astra: Option<crate::quality::AstraBackend>,
     pub pending_speakers: bool,
     pub drafts: drafts::Drafts,
+    pub codex_thread: Option<store::CodexThread>,
+    pub handing_off: bool,
     pub rolling_audio: bool,
     pub audio_checks: crate::quality::AudioChecks,
     pub verification: crate::quality::Background,
@@ -161,6 +163,8 @@ pub(super) struct MeetingSession {
 pub(super) struct Workspace {
     pub reviews: BTreeMap<String, super::astra_review::ReviewState>,
     pub panels: Vec<Page>,
+    /// Instruction files found for the chosen context folder.
+    pub agent_sources: Vec<PathBuf>,
     pub hidden: bool,
     pub modal: Option<Page>,
     pub zoom: bool,

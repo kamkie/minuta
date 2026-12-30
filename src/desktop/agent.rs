@@ -1,0 +1,680 @@
+//! Astra Agent in the window: settings, the isolated audio lane, urgent
+//! requests during a turn and the handover to Codex Desktop. Board, note and
+//! hint updates arrive like those of the tool session, see delta.rs.
+use super::{
+    view::{column, row},
+    *,
+};
+use crate::quality::{Activity, Agent, AgentConfig, Listener, WebSearch};
+use std::collections::BTreeSet;
+use store::CodexThread;
+
+#[cfg(test)]
+mod replay;
+#[cfg(test)]
+mod tests;
+
+const EDITOR_CAPTIONS: usize = 24;
+const EDITOR_CONTEXT: usize = 4;
+// Speech can be recorded but not readable yet.
+const EDITOR_ATTEMPTS: u8 = 4;
+const EDITOR_FAILURES: u8 = 3;
+const EDITOR_DRAIN: Duration = Duration::from_secs(45);
+
+/// How live speech corrections are made next to a persisted agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AgentAudio {
+    /// One text-only thread. The agent corrects captions from their context.
+    Off,
+    /// A second, isolated session hears the clips and leaves no history.
+    #[default]
+    #[serde(other)]
+    Ephemeral,
+}
+
+#[derive(Default)]
+struct Editor {
+    seen: BTreeSet<u64>,
+    attempts: BTreeMap<u64, u8>,
+    running: bool,
+    next: u64,
+    failures: u8,
+    off: bool,
+    // Stop waits for the last corrections, but not for long.
+    until: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct AgentLive {
+    steering: bool,
+    // The server would not add input to the turn of this request.
+    refused: Option<u64>,
+    editor: Option<Editor>,
+}
+
+/// Instruction files Codex finds from the repository root down to the folder.
+pub(super) fn instructions(dir: &Path) -> Vec<PathBuf> {
+    let root = dir.ancestors().find(|d| d.join(".git").exists());
+    let mut files = dir
+        .ancestors()
+        .take_while(|d| root.map_or(*d == dir, |root| d.starts_with(root)))
+        .map(|d| d.join("AGENTS.md"))
+        .filter(|file| file.is_file())
+        .collect::<Vec<_>>();
+    files.reverse();
+    files
+}
+
+fn label(activity: Activity) -> &'static str {
+    match activity {
+        Activity::Connecting => tr("Connecting to Codex", "Łączę z Codex"),
+        Activity::Orienting => tr("Reading the context folder", "Czytam folder kontekstu"),
+        Activity::Thinking => tr("Analyzing", "Analizuję"),
+        Activity::Reading => tr("Reading files", "Czytam pliki"),
+        Activity::Searching => tr("Searching the web", "Przeszukuję sieć"),
+        Activity::Writing => tr("Writing the update", "Piszę aktualizację"),
+        Activity::Applying => tr("Updating notes", "Aktualizuję notatki"),
+        Activity::Closing => tr("Preparing the Codex thread", "Przygotowuję wątek Codex"),
+    }
+}
+
+impl Desktop {
+    pub(super) fn agent(&self) -> Option<&Agent> {
+        self.session.drafts.listener.as_ref()?.as_agent()
+    }
+
+    /// Whether the next recording starts a persisted agent.
+    pub(super) fn agent_mode(&self, cx: &App) -> bool {
+        self.live_drafts(cx) && self.draft_mode() == "agent" && !self.private_meeting()
+    }
+
+    /// Problems that would stop the agent after the recording has begun.
+    pub(super) fn check_agent(&self) -> Result<()> {
+        match &self.prefs.agent_context_dir {
+            Some(dir) if !dir.is_dir() => Err(localized_format!(
+                crate::i18n::current(),
+                "Context folder not found: {}. Choose another one or clear it.",
+                "Nie znaleziono folderu kontekstu: {}. Wybierz inny lub usuń wybór.",
+                dir.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn start_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.private_meeting() {
+            return;
+        }
+        let Some(id) = self.id.clone() else { return };
+        let audio = self.prefs.agent_audio == AgentAudio::Ephemeral;
+        let config = AgentConfig {
+            context_dir: self.prefs.agent_context_dir.clone(),
+            web_search: self.prefs.agent_web_search,
+            name: crate::quality::thread_name(&self.get("title", cx), &id),
+            schema: agent_tools::update(!audio),
+            editor: audio.then(agent_tools::editor),
+            thread: self.session.codex_thread.clone(),
+        };
+        let summary = store::folder(&self.backend.root, &id)
+            .and_then(|dir| store::saved_summary(&dir))
+            .unwrap_or_default();
+        let (listener, calls) = Listener::agent(config, summary, self.bill_sink(id));
+        self.serve_tools(calls, w, cx);
+        self.session.drafts.listener = Some(listener);
+        let mut live = delta::DeltaLive::default();
+        live.engine.separate_editor = audio;
+        self.session.drafts.delta = Some(live);
+        self.session.drafts.agent = Some(AgentLive {
+            editor: audio.then(|| Editor {
+                // Earlier recordings of this meeting have had their review.
+                seen: self.turns.iter().map(|r| r.turn_id).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    /// Open the thread right away, so it has a name and knows its folder
+    /// before the first captions arrive.
+    pub(super) fn open_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(agent), Some(id)) = (self.agent().cloned(), self.id.clone()) else {
+            return;
+        };
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                agent.open(&b, &dir, &id).await.map_err(|e| e.message())
+            },
+            |_, _, _, _| {},
+        );
+    }
+
+    /// Add an urgent request to the running turn instead of waiting for it.
+    pub(super) fn preempt_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let s = &self.session;
+        let urgent = s.hint_requested || self.prefs.automatic && (s.urgent || s.qa_due.is_some());
+        let request = s.active.get("memory").map(|tag| tag.request_id);
+        let Some(live) = &s.drafts.agent else { return };
+        if !urgent || live.steering || live.refused == request && request.is_some() {
+            return;
+        }
+        let Some(agent) = self.agent().filter(|a| a.running()).cloned() else {
+            return;
+        };
+        let requested = s.hint_requested || !s.priority.is_empty();
+        let kept = (
+            s.hint_requested,
+            s.voice_hint.clone(),
+            s.priority.clone(),
+            s.urgent || s.deferred_question,
+            s.qa_due,
+        );
+        let previous = self.session.hint_run.take();
+        let Some(mut guidance) = self.guidance(kept.2.clone(), requested, cx) else {
+            self.session.hint_run = previous;
+            return;
+        };
+        guidance["live_hints"] = json!(true);
+        let interim = guidance["interim"].as_str().unwrap_or_default().to_owned();
+        let now = self.ms();
+        if let Some(run) = &mut self.session.hint_run {
+            run.timing = crate::diagnostics::HintTiming::start(
+                request.unwrap_or_default(),
+                now,
+                None,
+                self.session.latest_change_ms,
+            );
+        }
+        let batch = self.delta_batch().unwrap_or_default();
+        self.log_fields(json!({"kind":"agent_steer","request_id":request}));
+        if let Some(live) = &mut self.session.drafts.agent {
+            live.steering = true;
+        }
+        let generation = self.generation;
+        self.task(
+            w,
+            cx,
+            |_| async move { Ok(agent.steer(batch, guidance, interim).await) },
+            move |v, accepted, _, _| {
+                if v.generation != generation {
+                    return;
+                }
+                let accepted = accepted.unwrap_or_default();
+                let running = v.streams.contains_key("memory");
+                if let Some(live) = &mut v.session.drafts.agent {
+                    live.steering = false;
+                    live.refused = request.filter(|_| !accepted);
+                }
+                if accepted {
+                    v.session.queued.remove("memory");
+                    return;
+                }
+                // The next batch answers it.
+                if running {
+                    v.session.hint_run = previous;
+                }
+                v.session.hint_requested |= kept.0;
+                v.session.voice_hint = kept.1;
+                v.session.priority = kept.2;
+                v.session.urgent |= kept.3;
+                v.session.qa_due = v.session.qa_due.or(kept.4);
+            },
+        );
+    }
+
+    /// A short wait lets corrected captions join the batch being collected.
+    pub(super) fn editor_busy(&self, ms: u64) -> bool {
+        let editor = self.session.drafts.agent.as_ref();
+        editor
+            .and_then(|a| a.editor.as_ref())
+            .is_some_and(|e| e.running)
+            && ms < self.session.listening_due + 10_000
+            && !self.session.urgent
+            && !self.session.hint_requested
+    }
+
+    /// Send new captions with their clips to the isolated audio lane. Returns
+    /// whether Stop should wait for it.
+    pub(super) fn drive_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ms = self.ms();
+        let finishing = self.session.finishing;
+        let Some(agent) = self.agent().cloned() else {
+            return false;
+        };
+        let Some(lane) = agent.editor().cloned() else {
+            return false;
+        };
+        let Some(editor) = self
+            .session
+            .drafts
+            .agent
+            .as_mut()
+            .and_then(|a| a.editor.as_mut())
+        else {
+            return false;
+        };
+        if editor.off {
+            return false;
+        }
+        if finishing
+            && *editor
+                .until
+                .get_or_insert_with(|| Instant::now() + EDITOR_DRAIN)
+                < Instant::now()
+        {
+            editor.off = true;
+            return false;
+        }
+        if editor.running {
+            return true;
+        }
+        if !finishing && ms < editor.next {
+            return false;
+        }
+        let turns = assistant::turns(&self.transcript, &self.turns, 0);
+        let open = |t: &Value| {
+            t["hidden"] != true
+                && t["muted"] != true
+                && t["display_text"].is_null()
+                && t["turn_id"]
+                    .as_u64()
+                    .is_some_and(|id| !editor.seen.contains(&id))
+        };
+        let Some(first) = turns.iter().position(open) else {
+            return false;
+        };
+        let new = turns[first..]
+            .iter()
+            .filter(|t| open(t))
+            .take(EDITOR_CAPTIONS)
+            .filter_map(|t| t["turn_id"].as_u64())
+            .collect::<Vec<_>>();
+        let last = turns
+            .iter()
+            .rposition(|t| t["turn_id"].as_u64() == new.last().copied())
+            .unwrap_or(first);
+        let shown = turns[first.saturating_sub(EDITOR_CONTEXT)..=last]
+            .iter()
+            .filter(|t| t["hidden"] != true)
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(revision) = self.transcript_revision() else {
+            return false;
+        };
+        let batch = json!({"transcript_rev":revision,"first_new":first,"turns":shown,
+            "terms":actions::entries(&self.get("words", cx)),"context":self.get("context", cx)});
+        let Some(id) = self.id.clone() else {
+            return false;
+        };
+        if let Some(editor) = self
+            .session
+            .drafts
+            .agent
+            .as_mut()
+            .and_then(|a| a.editor.as_mut())
+        {
+            editor.running = true;
+        }
+        let generation = self.generation;
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                let pending = std::sync::atomic::AtomicBool::new(false);
+                let heard = lane.correct(&b, &dir, &id, batch, &pending).await;
+                Ok((heard, pending.into_inner()))
+            },
+            move |v, result, _, _| {
+                if v.generation != generation {
+                    return;
+                }
+                let now = v.ms();
+                let pace = v.prefs.pace(8_000);
+                let Some(editor) = v
+                    .session
+                    .drafts
+                    .agent
+                    .as_mut()
+                    .and_then(|a| a.editor.as_mut())
+                else {
+                    return;
+                };
+                editor.running = false;
+                editor.next = now + pace;
+                let (heard, pending) =
+                    result.unwrap_or_else(|e| (Err(crate::notes::Failure::Other(e)), false));
+                match heard {
+                    Ok(heard) => {
+                        editor.failures = 0;
+                        for id in new {
+                            let tries = editor.attempts.entry(id).or_default();
+                            *tries += 1;
+                            if !pending || heard.contains(&id) || *tries >= EDITOR_ATTEMPTS {
+                                editor.seen.insert(id);
+                                editor.attempts.remove(&id);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        editor.failures += 1;
+                        editor.next = now + 15_000 * u64::from(editor.failures);
+                        if editor.failures >= EDITOR_FAILURES
+                            || !matches!(error, crate::notes::Failure::Transient(_))
+                        {
+                            editor.off = true;
+                            v.message = localized_format!(
+                                crate::i18n::current(),
+                                "Live audio corrections stopped. Astra Agent continues from text. {}",
+                                "Korekty z nagrania zatrzymane. Astra Agent działa dalej na podstawie tekstu. {}",
+                                error.message()
+                            );
+                        }
+                    }
+                }
+            },
+        );
+        true
+    }
+
+    /// The meeting is saved. End the live role of the thread in the background.
+    pub(super) fn hand_off(&mut self, agent: Agent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id.clone() else { return };
+        self.session.handing_off = true;
+        let title = self.get("title", cx);
+        let generation = self.generation;
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                let result = agent.hand_off(&b, &dir, &id, &title).await;
+                // The link is saved even if the closing message failed.
+                let saved = store::read(&dir)?.codex_thread();
+                Ok((result.err().map(|e| e.message()), saved))
+            },
+            move |v, result, _, _| {
+                if v.generation != generation {
+                    return;
+                }
+                v.session.handing_off = false;
+                if let Ok((problem, thread)) = result {
+                    v.session.codex_thread = thread;
+                    if let Some(problem) = problem {
+                        v.message = localized_format!(
+                            crate::i18n::current(),
+                            "The note is saved. The Codex thread was not fully prepared. {problem}",
+                            "Notatka jest zapisana. Nie udało się w pełni przygotować wątku Codex. {problem}"
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// What the agent does now, or None between turns.
+    pub(super) fn agent_activity(&self) -> Option<String> {
+        let agent = self.agent()?;
+        let show = |name: &str, seconds: u64| format!("{name} · {seconds} s");
+        if let Some((activity, elapsed)) = agent.activity() {
+            return Some(show(label(activity), elapsed.as_secs()));
+        }
+        let waiting = self.streams.get("memory")?;
+        Some(show(
+            tr("Queued", "W kolejce"),
+            waiting.started.elapsed().as_secs(),
+        ))
+    }
+
+    pub(super) fn refresh_sources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ui.agent_sources.clear();
+        // A disconnected network folder must not block the window.
+        if let Some(dir) = self.prefs.agent_context_dir.clone() {
+            self.task(
+                w,
+                cx,
+                |_| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let files = instructions(&dir);
+                        (dir, files)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                },
+                |v, found, _, _| {
+                    if let Ok((dir, files)) = found
+                        && v.prefs.agent_context_dir.as_ref() == Some(&dir)
+                    {
+                        v.ui.agent_sources = files;
+                    }
+                },
+            );
+        }
+    }
+
+    pub(super) fn set_context_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.idle() {
+            return Ok(());
+        }
+        self.prefs.agent_context_dir = dir;
+        self.persist(cx)?;
+        self.refresh_sources(w, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn choose_context_dir(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let Ok(Ok(Some(folders))) = picker.await else {
+                return;
+            };
+            let _ = view.update_in(cx, |v, w, cx| {
+                if let Err(e) = v.set_context_dir(folders.into_iter().next(), w, cx) {
+                    v.message = e;
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn agent_command(
+        &mut self,
+        action: A,
+        idle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.ui.menu.clear();
+        match action {
+            A::AgentFolder if idle => self.choose_context_dir(w, cx),
+            A::AgentFolderClear if idle => self.set_context_dir(None, w, cx)?,
+            A::AgentSearch(arg) if idle => {
+                self.prefs.agent_web_search =
+                    serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
+                self.persist(cx)?;
+            }
+            A::AgentAudio(arg) if idle => {
+                self.prefs.agent_audio =
+                    serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
+                self.persist(cx)?;
+            }
+            A::SkipTurn => {
+                if self.agent().is_some_and(Agent::skip) {
+                    self.log("agent_skip");
+                }
+            }
+            A::OpenThread => {
+                if let Some(thread) = &self.session.codex_thread {
+                    cx.open_url(&format!("codex://threads/{}", thread.id));
+                }
+            }
+            A::CopyThread => {
+                if let Some(thread) = &self.session.codex_thread {
+                    cx.write_to_clipboard(ClipboardItem::new_string(thread.id.clone()));
+                    self.ui.confirm(t("Codex thread ID copied"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn sources(&self) -> String {
+        let live = self.agent().and_then(Agent::thread).map(|(_, files)| files);
+        let files = live.as_ref().unwrap_or(&self.ui.agent_sources);
+        if files.is_empty() {
+            return t("No AGENTS.md in this folder").into();
+        }
+        let names = files
+            .iter()
+            .map(|file| {
+                let parent = file.parent().and_then(Path::file_name);
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                parent.map_or(name.to_string(), |p| {
+                    format!("{}/{name}", p.to_string_lossy())
+                })
+            })
+            .collect::<Vec<_>>();
+        format!("{}: {}", t("Instructions"), names.join(", "))
+    }
+
+    pub(super) fn agent_settings(&self, cx: &Context<Self>) -> Div {
+        let idle = self.idle();
+        let dir = self.prefs.agent_context_dir.as_ref();
+        let folder = dir.map_or_else(
+            || t("The meeting's own folder").to_owned(),
+            |dir| dir.display().to_string(),
+        );
+        let search = match self.prefs.agent_web_search {
+            WebSearch::Disabled => "disabled",
+            WebSearch::Cached => "cached",
+            WebSearch::Live => "live",
+        };
+        let audio = match self.prefs.agent_audio {
+            AgentAudio::Off => "off",
+            AgentAudio::Ephemeral => "ephemeral",
+        };
+        column()
+            .gap_1p5()
+            .child(t("Context folder"))
+            .child(
+                row()
+                    .gap_1p5()
+                    .child(
+                        self.small(folder.clone())
+                            .id("agent-folder")
+                            .test_support()
+                            .aria_label(folder)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        self.control(A::AgentFolder, t("Choose folder"), false, idle, cx)
+                            .child(t("Choose folder")),
+                    )
+                    .when(dir.is_some(), |d| {
+                        d.child(
+                            self.control(A::AgentFolderClear, t("Clear"), false, idle, cx)
+                                .child(t("Clear")),
+                        )
+                    }),
+            )
+            .when(dir.is_some(), |d| {
+                let sources = self.sources();
+                d.child(
+                    self.small(sources.clone())
+                        .id("agent-sources")
+                        .test_support()
+                        .aria_label(sources),
+                )
+            })
+            .child(t("Web search"))
+            .child(self.menu(
+                A::AgentSearch,
+                search,
+                vec![
+                    ("disabled", tr("Off", "Wyłączone").into()),
+                    ("cached", tr("Cached pages", "Strony z pamięci").into()),
+                    ("live", tr("Live", "Na żywo").into()),
+                ],
+                cx,
+            ))
+            .when(search != "disabled", |d| {
+                d.child(self.small(t(
+                    "Astra sends search queries based on the meeting to the web.",
+                )))
+            })
+            .child(t("Live audio corrections"))
+            .child(self.menu(
+                A::AgentAudio,
+                audio,
+                vec![
+                    ("ephemeral", t("From audio, in a separate session").into()),
+                    ("off", t("Text only").into()),
+                ],
+                cx,
+            ))
+            .child(self.small(t(if audio == "off" {
+                "One thread follows the captions and corrects them from context. No audio is sent."
+            } else {
+                "A temporary Codex session receives speech clips and corrects captions. The saved thread stays text-only."
+            })))
+            .child(
+                self.small(t(
+                    "The thread stays in Codex history on this PC (~/.codex) and in Codex Desktop. Deleting the meeting in Minuta leaves it there.",
+                ))
+                .id("agent-disclosure")
+                .test_support(),
+            )
+            .child(self.small(t(
+                "Astra cannot edit files during the meeting. On Windows this mode doesn't limit reading to the chosen folder and doesn't block network access by commands.",
+            )))
+            .child(self.small(t(
+                "Uses the ChatGPT plan signed in to Codex. Unavailable in private meetings.",
+            )))
+    }
+
+    /// Continue the saved meeting in Codex Desktop.
+    pub(super) fn thread_controls(&self, cx: &Context<Self>) -> Option<Div> {
+        let CodexThread { id, .. } = self.session.codex_thread.as_ref()?;
+        let ready = !self.session.handing_off;
+        let text = format!("{} · {id}", t("Codex thread"));
+        Some(
+            row()
+                .gap_1p5()
+                .mt_1p5()
+                .child(
+                    self.small(text.clone())
+                        .id("codex-thread")
+                        .test_support()
+                        .aria_label(text)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    self.control(A::CopyThread, t("Copy thread ID"), false, true, cx)
+                        .child(t("Copy thread ID")),
+                )
+                .child(
+                    self.control(A::OpenThread, t("Open in Codex"), false, ready, cx)
+                        .child(t("Open in Codex")),
+                ),
+        )
+    }
+}

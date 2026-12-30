@@ -18,6 +18,7 @@ The following transfers depend on your [settings](SETUP.md#meeting-mode).
 | Full notes | Goal and topic memory, full transcript with times and speakers, title, languages, context, vocabulary, working and manual notes, and selected questions and answers |
 | Audio repair and Astra review | Selected speech, vocabulary and relevant context. [Astra options](MEETING_TOOLS.md#astra-transcription) explain which account is used and which turns are eligible. |
 | Astra Live and audio drafts | Speech clips and meeting context go to OpenAI through the local Codex login when you select an audio option. |
+| Astra Agent | Captions, topics, the note and meeting context go to OpenAI through the local Codex login, with anything Astra reads from the context folder or other files on this PC. Speech clips go to a separate temporary session unless you choose **Text only**. Web search, off by default, sends queries based on the meeting. |
 | Update check | An HTTPS request to GitHub identifying the app version |
 
 With automatic analysis on, edits to **My notes** can be sent as personal context. [Reference files](MEETING_TOOLS.md#meeting-goal-and-topics) can supply matching excerpts, filenames and line numbers. Check the account and recording mode before sharing sensitive material.
@@ -29,6 +30,8 @@ With automatic analysis on, edits to **My notes** can be sent as personal contex
 When you stop, Minuta compresses the new segment to lossless FLAC (`audio.flac` for the first segment). Keep room for both files during conversion. Minuta compares every decoded sample with the WAV before removing it. If conversion fails, Minuta keeps the WAV and shows a warning. Earlier WAV recordings remain unchanged and work alongside new FLAC segments.
 
 Open **Meeting files** with or without a summary. The folder can contain the recording, original and corrected transcript, personal notes, private questions, usage, logs and a full Markdown export. Meeting events can include the wording of suggested hints and commands.
+
+[Astra Agent](MEETING_TOOLS.md#astra-agent) also leaves a text-only thread in the Codex history on this PC (`~/.codex`), visible in Codex Desktop. It contains the captions and Astra's answers. Deleting the meeting in Minuta does not delete the thread. Archive or delete it in Codex.
 
 With a final summary, **Export note** saves a shorter account and **Full export** opens the same folder. Review the file before sharing. The full `Minuta.md` includes your notes and selected Q&A.
 

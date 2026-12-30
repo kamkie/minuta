@@ -292,6 +292,25 @@ fn rename_meeting(app: &App, id: String, title: String) -> Result<()> {
     store::rename_meeting(&dir, &title)
 }
 
+/// Remember the persisted Codex thread of a meeting. An active recording saves
+/// its own copy of the meeting at Stop, so that copy needs the link as well.
+fn link_codex(app: &App, id: &str, thread: &store::CodexThread) -> Result<()> {
+    if let Some(session) = app
+        .recording
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|s| s.meeting.id == id)
+    {
+        session.meeting.set_codex_thread(thread);
+    }
+    let dir = store::folder(&app.root, id)?;
+    let _guard = app.billing.lock().unwrap();
+    let mut meeting = store::read(&dir)?;
+    meeting.set_codex_thread(thread);
+    store::save(&dir, &meeting)
+}
+
 fn set_note_selection(
     app: &App,
     id: String,
@@ -524,6 +543,7 @@ fn resume_preserves_the_archive_and_appends_timestamped_captions() {
         duration: 59_800,
         language: "pl, en".into(),
         manual: "Moje notatki".into(),
+        ..Default::default()
     };
     store::save(&dir, &meeting).unwrap();
     let prefix = "[00:05] Ewa · poprzednia rozmowa\r\n";
@@ -638,6 +658,7 @@ async fn start(
                 context: settings.context.clone(),
                 manual: String::new(),
                 duration: 0,
+                ..Default::default()
             };
             (meeting, live::Feed::default())
         };
@@ -1283,7 +1304,8 @@ async fn assist(
             report.record(mode, request.model.trim(), charge, reply.plan);
             Ok(())
         }) {
-            session.owe("memory", reply.charge, error);
+            session.owe("memory", reply.charge);
+            session.notify(error);
         }
     } else {
         update_bill(app, &dir, &id, |report| {

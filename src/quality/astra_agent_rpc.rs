@@ -134,12 +134,15 @@ impl Default for LaunchOptions {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebSearch {
-    Disabled,
     Cached,
     Live,
+    // Settings from a newer build may name a mode this one does not know.
+    #[default]
+    #[serde(other)]
+    Disabled,
 }
 
 #[derive(Serialize)]

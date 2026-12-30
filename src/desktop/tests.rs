@@ -336,6 +336,7 @@ impl Fixture {
                 duration: 8200,
                 context: "Agenda".into(),
                 manual: "Draft".into(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -418,6 +419,10 @@ impl Fixture {
             }
             self.poll(cx);
         }
+    }
+    /// The files outlive the window, for example to be read by a Codex thread.
+    pub(super) fn into_files(self) -> tempfile::TempDir {
+        self._temp
     }
     pub(super) fn finish(&self, cx: &mut TestAppContext) {
         self.finish_within(cx, std::time::Duration::from_secs(20), |_| {});
@@ -4160,6 +4165,8 @@ fn conversation_content_is_model_classified() {
                                     | "am"
                                     | "pm"
                                     | "_model"
+                                    | "_id"
+                                    | "_ids"
                                     | "\\r\\n"
                                     | "memory"
                                     | "hint"
@@ -4182,6 +4189,8 @@ fn conversation_content_is_model_classified() {
         ("actions", include_str!("actions.rs")),
         ("workspace", include_str!("workspace.rs")),
         ("delta", include_str!("delta.rs")),
+        ("agent mode", include_str!("agent.rs")),
+        ("agent thread", include_str!("../quality/astra_agent.rs")),
         ("agent tools", include_str!("agent_tools.rs")),
         (
             "transcript schema",

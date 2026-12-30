@@ -65,6 +65,24 @@ pub(super) enum BoardOp {
     },
 }
 
+/// Replace names announced by earlier operations of the same call. An ID that
+/// already belongs to the board is never a name.
+pub(super) fn resolve(op: &mut Value, refs: &std::collections::BTreeMap<String, String>) {
+    let swap = |value: &mut Value| {
+        if let Some(id) = value.as_str().and_then(|name| refs.get(name)) {
+            *value = json!(id);
+        }
+    };
+    let Some(op) = op.as_object_mut() else { return };
+    for (key, value) in op {
+        if key.ends_with("_id") {
+            swap(value);
+        } else if key.ends_with("_ids") {
+            value.as_array_mut().into_iter().flatten().for_each(swap);
+        }
+    }
+}
+
 pub(super) fn fact_count(topic: &Topic) -> usize {
     topic
         .related

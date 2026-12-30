@@ -9,9 +9,10 @@ use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
+mod astra_agent;
 #[expect(
     dead_code,
-    reason = "Persisted threads, steering and approvals have no production caller yet"
+    reason = "Codex threads are never deleted or seeded with items by Minuta"
 )]
 mod astra_agent_rpc;
 mod astra_api;
@@ -19,10 +20,10 @@ mod astra_codex;
 mod astra_delta;
 mod listener;
 pub use astra::{reinterpret_astra, rolling::Rolling};
-pub use astra_agent_rpc::{Function, NamespaceTool, ToolCall, ToolSpec};
+pub use astra_agent::{Activity, Agent, Config as AgentConfig, thread_name};
+pub use astra_agent_rpc::{Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;
-#[cfg(test)]
-pub use astra_delta::ToolRequest;
+pub use astra_delta::{Bill, ToolRequest};
 pub use listener::Listener;
 mod proposal;
 pub use proposal::{Review, prepare_review};

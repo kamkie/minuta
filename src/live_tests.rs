@@ -1270,6 +1270,7 @@ async fn local_socket_partial_before_stop_and_final_after_stop() {
         language: "pl, en".into(),
         manual: "Notatka".into(),
         duration: 4900,
+        ..Default::default()
     };
     crate::store::save(&dir, &m).unwrap();
     let mut bill = crate::costs::Report::new("gpt-live-transcribe");
@@ -1850,6 +1851,7 @@ fn live_corrections_of_a_resumed_meeting_survive_stop_and_reopen() {
             duration: 14_000,
             context: String::new(),
             manual: String::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2063,6 +2065,7 @@ fn joined_speaker_rename_and_trimmed_hidden_line_survive_reload() {
             duration: 4000,
             context: String::new(),
             manual: String::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2160,6 +2163,7 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
             duration: 1800,
             context: String::new(),
             manual: String::new(),
+            ..Default::default()
         },
     )
     .unwrap();

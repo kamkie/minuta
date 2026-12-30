@@ -31,7 +31,7 @@ mod transcript;
 pub(super) use board::ensure_ids;
 pub(super) use note::Note;
 use spec::NAMESPACE;
-pub(super) use spec::functions;
+pub(super) use spec::{editor, functions, update};
 pub(super) use transcript::revisable;
 
 const MAX_OPS: usize = 40;
@@ -208,6 +208,9 @@ pub(super) struct Engine {
     receipts: Receipts,
     // Caption versions the agent has already received.
     delivered: BTreeMap<u64, u64>,
+    /// Another agent corrects the captions, so the board agent has to hear
+    /// about its changes.
+    pub separate_editor: bool,
     pub note: Note,
     /// Accepted calls and rejected operations, for logs and replays.
     pub calls: BTreeMap<&'static str, usize>,
@@ -285,6 +288,38 @@ impl Engine {
             .into_iter()
             .map(|h| h["hint_id"].clone())
             .collect();
+        state
+    }
+
+    /// Orientation for an agent that has no get_state tool. IDs come with the
+    /// titles they belong to, facts and section text stay out.
+    pub fn briefing(&mut self, m: &mut Meeting) -> Value {
+        let mut state = self.header(m);
+        for (row, topic) in state["topics"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .zip(&m.topics.topics)
+        {
+            row["title"] = json!(topic.title);
+            row["status"] = json!(topic.status);
+        }
+        let questions = m.topics.topics.iter().flat_map(|t| {
+            t.questions
+                .iter()
+                .filter(|q| q.pending())
+                .map(|q| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}))
+        });
+        state["open_questions"] = questions.collect();
+        state["hints"] = cues::active(m.topics, m.hints)
+            .into_iter()
+            .map(|h| json!({"hint_id":h["hint_id"],"text":h["text"]}))
+            .collect();
+        state["note"] = self.note.state(false);
+        if let Some(state) = state.as_object_mut() {
+            state.remove("open_question_ids");
+            state.remove("active_hint_ids");
+        }
         state
     }
 
@@ -418,10 +453,17 @@ impl Engine {
     fn board_apply(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let turns = turns(m.transcript, m.rows, 0);
         let mut current = m.topics.clone();
-        let results = self.batch(args, self.board.rev, |engine, base, op| {
+        // A structured update cannot wait for new IDs. It names a new item with
+        // ref and uses that name in later operations.
+        let mut refs = BTreeMap::new();
+        let results = self.batch(args, self.board.rev, |engine, base, mut op: Value| {
+            let name = op["ref"].as_str().map(str::to_owned);
+            board::resolve(&mut op, &refs);
+            let op = board::BoardOp::deserialize(op)
+                .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
-            let result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
+            let mut result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
             // Equal wording or a shared intent can change or displace an
             // existing item that the operation did not name.
             let before = board::items(&current).collect::<BTreeMap<_, _>>();
@@ -439,6 +481,15 @@ impl Engine {
                 }
             }
             current = next;
+            if let Some(name) = name {
+                let id = result["question_id"]
+                    .as_str()
+                    .or(result["topic_id"].as_str());
+                if let Some(id) = id {
+                    refs.insert(name.clone(), id.to_owned());
+                }
+                result["ref"] = json!(name);
+            }
             Ok(result)
         });
         let results = match results {
@@ -538,10 +589,11 @@ impl Engine {
             );
             // The agent knows its own wording.
             for (row, line) in rows.iter().zip(m.transcript.lines()) {
-                if out
-                    .transcript_changes
-                    .iter()
-                    .any(|r| r.turn_id == row.turn_id)
+                if !self.separate_editor
+                    && out
+                        .transcript_changes
+                        .iter()
+                        .any(|r| r.turn_id == row.turn_id)
                     && let Some(seen) = self.delivered.get_mut(&row.turn_id)
                 {
                     *seen = transcript::hash(row, line);

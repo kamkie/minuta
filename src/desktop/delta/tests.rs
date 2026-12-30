@@ -30,14 +30,14 @@ const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:09] Ada · Ben brings the rice on Friday";
 const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n\n## Order\n\n- 40 trays of salmon";
 
-pub(super) struct Peer {
-    stream: BufReader<DuplexStream>,
-    calls: u64,
+pub(in crate::desktop) struct Peer {
+    pub(in crate::desktop) stream: BufReader<DuplexStream>,
+    pub(in crate::desktop) calls: u64,
 }
 
 impl Peer {
     /// None once the client has closed its side.
-    pub(super) async fn receive(&mut self) -> Option<Value> {
+    pub(in crate::desktop) async fn receive(&mut self) -> Option<Value> {
         let mut line = String::new();
         let n = timeout(WAIT, self.stream.read_line(&mut line))
             .await
@@ -46,7 +46,7 @@ impl Peer {
         (n > 0).then(|| serde_json::from_str(&line).unwrap())
     }
 
-    pub(super) async fn send(&mut self, message: Value) {
+    pub(in crate::desktop) async fn send(&mut self, message: Value) {
         self.stream
             .get_mut()
             .write_all(format!("{message}\n").as_bytes())
@@ -54,7 +54,7 @@ impl Peer {
             .unwrap();
     }
 
-    async fn respond(&mut self, method: &str, result: Value) -> Value {
+    pub(in crate::desktop) async fn respond(&mut self, method: &str, result: Value) -> Value {
         let mut request = self.receive().await.expect("client closed");
         assert_eq!(request["method"], method, "{request}");
         self.send(json!({"id":request["id"],"result":result})).await;
@@ -62,7 +62,7 @@ impl Peer {
     }
 
     /// Answer the account and isolated thread checks.
-    pub(super) async fn open(&mut self) {
+    pub(in crate::desktop) async fn open(&mut self) {
         self.respond(
             "account/read",
             json!({"account":{"type":"chatgpt","email":"a@example.com"}}),
@@ -90,7 +90,7 @@ impl Peer {
     }
 
     /// Accept a turn and return the batch it carries.
-    async fn turn(&mut self, id: &str) -> Value {
+    pub(in crate::desktop) async fn turn(&mut self, id: &str) -> Value {
         let p = self.respond("turn/start", json!({"turn":{"id":id}})).await;
         assert_eq!(p["threadId"], "a");
         assert_eq!(p["effort"], "low");
@@ -99,7 +99,12 @@ impl Peer {
         p["input"][0]["text"].clone()
     }
 
-    async fn request(&mut self, turn: &str, tool: &str, arguments: Value) -> String {
+    pub(in crate::desktop) async fn request(
+        &mut self,
+        turn: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> String {
         self.calls += 1;
         let id = format!("call-{}", self.calls);
         self.send(json!({"method":"item/tool/call","id":id,"params":{
@@ -109,7 +114,12 @@ impl Peer {
         id
     }
 
-    pub(super) async fn call(&mut self, turn: &str, tool: &str, arguments: Value) -> Value {
+    pub(in crate::desktop) async fn call(
+        &mut self,
+        turn: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Value {
         let id = self.request(turn, tool, arguments).await;
         let reply = self.receive().await.unwrap();
         assert_eq!(reply["id"], id.as_str(), "{reply}");
@@ -122,7 +132,7 @@ impl Peer {
         .unwrap()
     }
 
-    pub(super) async fn usage(&mut self, turn: &str, total: [u64; 3], last: [u64; 3]) {
+    pub(in crate::desktop) async fn usage(&mut self, turn: &str, total: [u64; 3], last: [u64; 3]) {
         let count = |[input, cached, output]: [u64; 3]| {
             json!({"totalTokens":input + output,"inputTokens":input,
                 "cachedInputTokens":cached,"outputTokens":output,"reasoningOutputTokens":0})
@@ -133,7 +143,7 @@ impl Peer {
         .await;
     }
 
-    pub(super) async fn finish(&mut self, turn: &str, status: &str) {
+    pub(in crate::desktop) async fn finish(&mut self, turn: &str, status: &str) {
         self.send(json!({"method":"turn/completed","params":{
             "threadId":"a","turn":{"id":turn,"status":status,"error":null}
         }}))
@@ -383,6 +393,7 @@ impl Session {
                 duration: 12_000,
                 context: String::new(),
                 manual: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1113,7 +1124,7 @@ fn delta_removing_the_last_section_clears_the_ready_note(cx: &mut gpui_kit::Test
             peer.usage("t1", [100, 0, 10], [100, 0, 10]).await;
             peer.finish("t1", "completed").await;
         };
-        tokio::join!(listener.session().unwrap().reconcile("{}", false), server).0
+        tokio::join!(listener.reconcile_tools("{}"), server).0
     });
     assert!(result.is_err());
 }
