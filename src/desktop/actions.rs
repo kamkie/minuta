@@ -308,6 +308,18 @@ impl Intent {
     }
 }
 
+/// A recording the interface has checked. Devices are chosen off its thread.
+pub(super) struct StartRequest {
+    title: String,
+    settings: live::Settings,
+    priorities: devices::Priorities,
+    teams: crate::teams::Options,
+    pair: Option<String>,
+    resume: Option<String>,
+    pub clicked: Instant,
+    pub prepared: Instant,
+}
+
 impl Desktop {
     fn route_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.session.talk.is_some()
@@ -991,10 +1003,13 @@ impl Desktop {
         self.session.drafts.next_after(self.ms());
     }
 
-    fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        if self.recording || self.busy.is_some() || !self.streams.is_empty() {
-            return Ok(());
-        }
+    /// Check and save everything a recording depends on.
+    pub(super) fn prepare_start(
+        &mut self,
+        clicked: Instant,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<StartRequest> {
         self.prefs.sync_audio(&self.devices.inventory);
         if self.prefs.audio.iter().all(|p| !p.enabled) {
             if !self.ui.visible(Page::Audio) {
@@ -1008,8 +1023,7 @@ impl Desktop {
             }
             return Err(reason);
         }
-        let agent = self.agent_mode(cx);
-        if agent {
+        if self.agent_mode(cx) {
             self.check_agent()?;
         }
         self.persist(cx)?;
@@ -1017,38 +1031,51 @@ impl Desktop {
             self.prefs.echo_suppression,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let priorities = self.prefs.audio.clone();
-        let cfg = self.config(cx);
-        let listen = self.live_drafts(cx) && self.draft_mode() == "session";
-        let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
-            && cfg.model == "gpt-live-transcribe")
-            || (self.live_drafts(cx) && self.draft_mode() == "audio");
-        if !crate::cohere::local(&cfg.model) && !live::speech_model(&cfg.model) {
+        let settings = self.config(cx);
+        if !crate::cohere::local(&settings.model) && !live::speech_model(&settings.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
         }
-        let title = self.get("title", cx);
         let pair = self.get("pair", cx);
-        let pair = self.ui.pair.then_some(pair);
-        let teams = crate::teams::Options {
-            names: self.prefs.teams,
-            voice: self.prefs.voice_commands,
-        };
-        let resume = self.id.clone();
+        Ok(StartRequest {
+            title: self.get("title", cx),
+            settings,
+            priorities: self.prefs.audio.clone(),
+            teams: crate::teams::Options {
+                names: self.prefs.teams,
+                voice: self.prefs.voice_commands,
+            },
+            pair: self.ui.pair.then_some(pair),
+            resume: self.id.clone(),
+            clicked,
+            prepared: Instant::now(),
+        })
+    }
+
+    fn start(&mut self, clicked: Instant, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.recording || self.busy.is_some() || !self.streams.is_empty() {
+            return Ok(());
+        }
+        let request = self.prepare_start(clicked, w, cx)?;
+        let agent = self.agent_mode(cx);
+        let listen = self.live_drafts(cx) && self.draft_mode() == "session";
+        let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+            && request.settings.model == "gpt-live-transcribe")
+            || (self.live_drafts(cx) && self.draft_mode() == "audio");
         self.busy = Some(tr("Starting…", "Uruchamianie…"));
-        let clicked = Instant::now();
         self.task(
             w,
             cx,
             |b| async move {
                 let devices = crate::audio::devices();
                 let recording = crate::Recording {
-                    title,
-                    settings: cfg,
-                    ids: devices::choices(&priorities, &devices),
-                    teams,
-                    pair,
-                    resume,
-                    clicked,
+                    title: request.title,
+                    settings: request.settings,
+                    ids: devices::choices(&request.priorities, &devices),
+                    teams: request.teams,
+                    pair: request.pair,
+                    resume: request.resume,
+                    clicked: request.clicked,
+                    prepared: request.prepared,
                 };
                 let id = crate::start(&b, recording)?;
                 if rolling {
@@ -1894,6 +1921,8 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Before anything is saved or checked for this action.
+        let clicked = Instant::now();
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
         if matches!(action, A::Start | A::MeetingMode(_) | A::Profile(_))
@@ -1995,7 +2024,7 @@ impl Desktop {
             }
             A::Start if idle => {
                 self.navigate(Page::Setup, w, cx);
-                self.start(w, cx)?;
+                self.start(clicked, w, cx)?;
             }
             A::Pause if self.recording && self.busy.is_none() => {
                 self.end_talk(true, cx);

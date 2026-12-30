@@ -2380,6 +2380,17 @@ fn assert_wav(path: &std::path::Path, frames: &[[f32; 2]]) {
     assert!(saved.eq(expected), "the recording changed");
 }
 
+type Opener = tokio::sync::watch::Sender<bool>;
+fn gate() -> (Opener, tokio::sync::watch::Receiver<bool>) {
+    tokio::sync::watch::channel(false)
+}
+async fn passed(gate: &mut tokio::sync::watch::Receiver<bool>) {
+    timeout(Duration::from_secs(20), gate.wait_for(|open| *open))
+        .await
+        .expect("the test never got there")
+        .unwrap();
+}
+
 struct Take {
     dir: tempfile::TempDir,
     feed: Feed,
@@ -2399,13 +2410,16 @@ impl Take {
             settings,
         }
     }
-    /// Record in full before the recognizer is ready, stop, and finish.
+    /// Record and stop. `begin` passes before the first packet, `stopped` opens
+    /// once the last one is out and the recording has ended.
     async fn record(
         &self,
         frames: &[[f32; 2]],
         lane: Lane,
         engine: Option<crate::cohere::Engine>,
-    ) -> Duration {
+        begin: Option<tokio::sync::watch::Receiver<bool>>,
+        stopped: Option<Opener>,
+    ) {
         let (additions, receiver) = mpsc::unbounded_channel();
         additions.send(vec![(1, lane)]).ok().unwrap();
         self.feed.lock().unwrap().connected = [false, true];
@@ -2420,16 +2434,25 @@ impl Take {
             Default::default(),
             engine,
         ));
-        crate::audio::record_frames(&self.wav(), frames, tx).unwrap();
-        let stopped = Instant::now();
-        timeout(Duration::from_secs(20), worker)
+        if let Some(mut begin) = begin {
+            passed(&mut begin).await;
+        }
+        let (path, audio) = (self.wav(), frames.to_vec());
+        tokio::task::spawn_blocking(move || crate::audio::record_frames(&path, &audio, tx))
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(stopped) = stopped {
+            stopped.send_replace(true);
+        }
+        // Above the 15 s limit for remote lanes and far below the local one.
+        timeout(Duration::from_secs(25), worker)
             .await
             .expect("Stop must not hang")
             .unwrap();
         assert_wav(&self.wav(), frames);
         let c = self.feed.lock().unwrap();
         assert_eq!((c.connected, c.starting), ([false; 2], [false; 2]));
-        stopped.elapsed()
     }
     fn wav(&self) -> PathBuf {
         self.dir.path().join("audio.wav")
@@ -2453,13 +2476,13 @@ fn assert_phrases(heard: &[(u64, String)]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn speech_before_a_slow_local_model_is_transcribed_from_the_first_packet() {
     let take = Take::new(crate::cohere::ID);
-    let load = vec![(Duration::from_millis(400), true)];
+    // The model is ready only after Stop.
+    let (stopped, ready) = gate();
+    let load = vec![(Some(ready), true)];
     let (engine, running) = crate::cohere::mock::engine(&take.feed, take.dir.path(), load);
-    // Stop also arrives before the model does.
-    let took = take
-        .record(&spoken(&[3000, 6000, 9000]), Lane::Local, Some(engine))
+    let frames = spoken(&[3000, 6000, 9000]);
+    take.record(&frames, Lane::Local, Some(engine), None, Some(stopped))
         .await;
-    assert!(took >= Duration::from_millis(200), "{took:?}");
     assert_phrases(&take.heard());
     assert_eq!(take.feed.lock().unwrap().warning(), None);
     assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2468,10 +2491,10 @@ async fn speech_before_a_slow_local_model_is_transcribed_from_the_first_packet()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_local_model_keeps_the_recording_and_says_what_to_do() {
     let take = Take::new(crate::cohere::ID);
-    let load = vec![(Duration::from_millis(20), false)];
+    let load = vec![(None, false)];
     let (engine, _) = crate::cohere::mock::engine(&take.feed, take.dir.path(), load);
-    timeout(Duration::from_secs(2), async {
-        while take.feed.lock().unwrap().error.is_none() {
+    timeout(Duration::from_secs(20), async {
+        while take.feed.lock().unwrap().warning().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2479,48 +2502,45 @@ async fn failed_local_model_keeps_the_recording_and_says_what_to_do() {
     .unwrap();
     let notice = take.feed.lock().unwrap().warning().unwrap();
     assert!(notice.contains("Audio recording continues") && notice.contains("cohere.ps1"));
-    take.record(&spoken(&[3000]), Lane::Local, Some(engine))
+    take.record(&spoken(&[3000]), Lane::Local, Some(engine), None, None)
         .await;
     assert!(take.heard().is_empty());
     assert!(take.feed.lock().unwrap().warning().is_some());
 
     // One failed load does not cost the phrase that was waiting for it.
     let take = Take::new(crate::cohere::ID);
-    let loads = vec![
-        (Duration::from_millis(100), false),
-        (Duration::from_millis(20), true),
-    ];
+    let (stopped, ready) = gate();
+    let loads = vec![(Some(ready), false), (None, true)];
     let (engine, _) = crate::cohere::mock::engine(&take.feed, take.dir.path(), loads);
-    take.record(&spoken(&[3000, 6000, 9000]), Lane::Local, Some(engine))
+    let frames = spoken(&[3000, 6000, 9000]);
+    take.record(&frames, Lane::Local, Some(engine), None, Some(stopped))
         .await;
     assert_phrases(&take.heard());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_abandons_a_model_that_never_loads() {
-    let running = |n: &Arc<std::sync::atomic::AtomicUsize>| {
-        let n = n.clone();
-        async move {
-            timeout(Duration::from_secs(2), async {
-                while n.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the load must end with the recording")
-        }
-    };
-    let never = || vec![(Duration::from_secs(3600), true)];
+    async fn ended(loads: &std::sync::atomic::AtomicUsize) {
+        timeout(Duration::from_secs(20), async {
+            while loads.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the load must end with the recording")
+    }
+    let (_never, closed) = gate();
+    let load = || vec![(Some(closed.clone()), true)];
     // Nothing was said, so nothing waits for the model.
     let take = Take::new(crate::cohere::ID);
-    let (engine, loads) = crate::cohere::mock::engine(&take.feed, take.dir.path(), never());
-    let took = take.record(&spoken(&[0]), Lane::Local, Some(engine)).await;
-    assert!(took < Duration::from_secs(2), "{took:?}");
-    running(&loads).await;
+    let (engine, loads) = crate::cohere::mock::engine(&take.feed, take.dir.path(), load());
+    let (tx, rx) = (spoken(&[0]), Some(engine));
+    take.record(&tx, Lane::Local, rx, None, None).await;
+    ended(&loads).await;
 
     // A phrase is waiting. The limit after Stop ends the wait and the load.
     let feed = Feed::default();
-    let (engine, loads) = crate::cohere::mock::engine(&feed, take.dir.path(), never());
+    let (engine, loads) = crate::cohere::mock::engine(&feed, take.dir.path(), load());
     let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
     for n in 0..30 {
         let pcm = vec![if n < 10 { 3000 } else { 0 }; 1200];
@@ -2539,7 +2559,7 @@ async fn stop_abandons_a_model_that_never_loads() {
     });
     drain(jobs, Duration::from_millis(100), &feed).await;
     assert!(feed.lock().unwrap().warning().is_some());
-    running(&loads).await;
+    ended(&loads).await;
 }
 
 /// A provider that names each committed clip by its loudest sample.
@@ -2579,33 +2599,55 @@ async fn provider() -> (String, tokio::task::JoinHandle<usize>) {
     (address, server)
 }
 
+/// Dial results in order. The last one repeats. The gate opens with the first
+/// call, and each result waits for the other gate if there is one.
+fn dialer(
+    results: Vec<LaneResult<String>>,
+    wait: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (
+    Dial,
+    tokio::sync::watch::Receiver<bool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (called, first) = gate();
+    let count = calls.clone();
+    let results = Arc::new(results);
+    let dial: Dial = Arc::new(move |_, _| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        called.send_replace(true);
+        let (results, wait) = (results.clone(), wait.clone());
+        Box::pin(async move {
+            if let Some(mut wait) = wait {
+                let _ = wait.wait_for(|open| *open).await;
+            }
+            match &results[n.min(results.len() - 1)] {
+                Ok(address) => Ok(connect_async(address).await.unwrap().0),
+                Err(e) => Err(LaneError {
+                    message: e.message.clone(),
+                    retry: e.retry,
+                }),
+            }
+        })
+    });
+    (dial, first, calls)
+}
+fn remote(dial: Dial) -> Lane {
+    Lane::Remote(dial, std::time::Instant::now())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn speech_before_a_slow_connection_is_sent_in_order_after_a_retry() {
     let take = Take::new("gpt-live-transcribe");
     let (address, server) = provider().await;
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = attempts.clone();
-    // The first handshake times out while the meeting has already started.
-    let dial: Dial = Arc::new(move |_, source| {
-        assert_eq!(source, 1);
-        let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-        let address = address.clone();
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if first {
-                return Err(LaneError::transient("OpenAI is not responding."));
-            }
-            Ok(connect_async(address).await.unwrap().0)
-        })
-    });
-    let since = std::time::Instant::now();
-    take.record(
-        &spoken(&[3000, 6000, 9000]),
-        Lane::Remote(dial, since),
-        None,
-    )
-    .await;
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The first handshake times out after the meeting has already ended.
+    let (stopped, ready) = gate();
+    let timeouts = Err(LaneError::transient("OpenAI is not responding."));
+    let (dial, dialed, calls) = dialer(vec![timeouts, Ok(address)], Some(ready));
+    let frames = spoken(&[3000, 6000, 9000]);
+    take.record(&frames, remote(dial), None, Some(dialed), Some(stopped))
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_phrases(&take.heard());
     // The connection notice goes away once nothing is missing.
     assert_eq!(take.feed.lock().unwrap().warning(), None);
@@ -2615,50 +2657,90 @@ async fn speech_before_a_slow_connection_is_sent_in_order_after_a_retry() {
     let row: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(row["event"]["kind"], "recognizer_ready");
     assert_eq!(row["event"]["ok"], true);
-    assert!(row["event"]["recognizer_ready_ms"].as_u64().unwrap() >= 300);
+    assert!(row["event"]["recognizer_ready_ms"].is_u64());
     assert!(!log.contains("Phrase"));
+}
+
+// One thread and no await in between: the recording is over before the lane
+// task runs for the first time.
+#[tokio::test]
+async fn stop_before_the_first_connection_attempt_still_retries_and_transcribes() {
+    let take = Take::new("gpt-live-transcribe");
+    let (address, server) = provider().await;
+    let timeouts = Err(LaneError::transient("OpenAI is not responding."));
+    let (dial, dialed, calls) = dialer(vec![timeouts, Ok(address)], None);
+    let (additions, receiver) = mpsc::unbounded_channel();
+    additions.send(vec![(1, remote(dial))]).ok().unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(240);
+    let frames = spoken(&[3000, 6000, 9000]);
+    crate::audio::record_frames(&take.wav(), &frames, tx).unwrap();
+    assert!(!*dialed.borrow());
+    let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+    let (feed, dir) = (take.feed.clone(), take.dir.path().to_owned());
+    timeout(
+        Duration::from_secs(25),
+        run(receiver, rx, feed, dir, settings, Default::default(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_phrases(&take.heard());
+    assert_eq!(take.feed.lock().unwrap().warning(), None);
+    assert_wav(&take.wav(), &frames);
+    assert_eq!(server.await.unwrap(), 3);
+
+    // Without a connection there is one more attempt and then an honest notice.
+    let feed = Feed::default();
+    let (shutdown, mut stop) = tokio::sync::watch::channel(());
+    drop(shutdown);
+    let mut attempts = 0;
+    let mut delay = Duration::ZERO;
+    let offline = reconnect(
+        || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(LaneError::transient("offline")))
+        },
+        &mut stop,
+        &feed,
+        1,
+        &mut delay,
+    );
+    assert_eq!(offline.await, None);
+    assert_eq!(attempts, 2);
+    let notice = feed.lock().unwrap().recognition_warning(false).unwrap();
+    assert!(notice.contains("offline. Some speech may be missing"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_connection_keeps_the_recording_and_says_what_to_do() {
     let take = Take::new("gpt-live-transcribe");
-    let dial: Dial = Arc::new(|_, _| {
-        Box::pin(async { Err(LaneError::http(401, "OpenAI Realtime • HTTP 401".into())) })
-    });
-    let lane = Lane::Remote(dial, std::time::Instant::now());
-    let took = take.record(&spoken(&[3000]), lane, None).await;
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    let refused = || LaneError::http(401, "OpenAI Realtime • HTTP 401".into());
+    let (dial, dialed, calls) = dialer(vec![Err(refused())], None);
+    take.record(&spoken(&[3000]), remote(dial), None, Some(dialed), None)
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(take.heard().is_empty());
-    let notice = take.feed.lock().unwrap().warning().unwrap();
+    let c = take.feed.lock().unwrap();
+    let notice = c.warning().unwrap();
     assert!(notice.contains("HTTP 401. Audio recording continues without live text."));
+    let saved = c.recognition_warning(false).unwrap();
+    assert!(saved.contains("HTTP 401") && saved.contains("The audio is saved."));
 }
 
 #[tokio::test]
-async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
+async fn one_source_recovering_keeps_the_other_failure_until_stop() {
     let take = Take::new("gpt-live-transcribe");
-    let (open, gate) = tokio::sync::watch::channel(());
-    let dial: Dial = Arc::new(move |_, _| {
-        let mut gate = gate.clone();
-        Box::pin(async move {
-            let _ = gate.changed().await;
-            Err("closed".into())
-        })
-    });
+    let (address, server) = provider().await;
+    let refused = LaneError::http(401, "HTTP 401".into());
+    let (mic, _, _) = dialer(vec![Err(refused)], None);
+    let (recover, ready) = gate();
+    let timeouts = LaneError::transient("OpenAI is not responding.");
+    let (system, _, calls) = dialer(vec![Err(timeouts), Ok(address)], Some(ready));
     let (additions, receiver) = mpsc::unbounded_channel();
-    additions
-        .send(vec![(0, Lane::Remote(dial, std::time::Instant::now()))])
-        .ok()
-        .unwrap();
-    let (tx, rx) = std::sync::mpsc::sync_channel(LANE_PACKETS);
-    let send = |n: usize| {
-        let packet = Packet {
-            source: 0,
-            ms: n as u64 * 50,
-            pcm: vec![0; 1200],
-        };
-        tx.try_send(packet).unwrap();
-    };
-    (0..LANE_PACKETS).for_each(send);
+    let lanes = vec![(0, remote(mic)), (1, remote(system))];
+    additions.send(lanes).ok().unwrap();
+    take.feed.lock().unwrap().starting = [true; 2];
+    let (tx, rx) = std::sync::mpsc::sync_channel(240);
     let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
     let worker = tokio::spawn(run(
         receiver,
@@ -2669,11 +2751,78 @@ async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
         Default::default(),
         None,
     ));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(take.feed.lock().unwrap().warning(), None);
-    send(LANE_PACKETS);
-    timeout(Duration::from_secs(2), async {
-        while take.feed.lock().unwrap().error.is_none() {
+    let until = async |done: &dyn Fn(&Captions) -> bool| {
+        timeout(Duration::from_secs(20), async {
+            while !done(&take.feed.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let says = |c: &Captions, text: &str| c.warning().is_some_and(|w| w.contains(text));
+    until(&|c| says(c, "HTTP 401")).await;
+    recover.send_replace(true);
+    // Both problems are visible while the second source retries.
+    until(&|c| says(c, "not responding") && says(c, "HTTP 401")).await;
+    until(&|c| !c.starting[1]).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let warning = take.feed.lock().unwrap().warning().unwrap();
+    assert!(warning.contains("Ja • HTTP 401") && !warning.contains("not responding"));
+    // A gap reported for one source survives a later reconnection as well.
+    take.feed.lock().unwrap().health[1].gap = Some("Slow connection.");
+    drop(tx);
+    timeout(Duration::from_secs(25), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    let feed = &take.feed;
+    let (_shutdown, mut stop) = tokio::sync::watch::channel(());
+    let mut delay = Duration::ZERO;
+    let connected = reconnect(
+        || std::future::ready(Ok(())),
+        &mut stop,
+        feed,
+        1,
+        &mut delay,
+    );
+    assert!(connected.await.is_some());
+    let saved = feed.lock().unwrap().recognition_warning(false).unwrap();
+    assert!(saved.contains("Ja • HTTP 401") && saved.contains("Rozmówcy • Slow connection."));
+}
+
+#[tokio::test]
+async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
+    let take = Take::new("gpt-live-transcribe");
+    let (open, closed) = gate();
+    let (dial, _, _) = dialer(vec![Err("closed".into())], Some(closed));
+    let (additions, receiver) = mpsc::unbounded_channel();
+    additions.send(vec![(0, remote(dial))]).ok().unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(LANE_PACKETS);
+    let packet = |n: usize| Packet {
+        source: 0,
+        ms: n as u64 * 50,
+        pcm: vec![0; 1200],
+    };
+    (0..LANE_PACKETS).for_each(|n| tx.try_send(packet(n)).unwrap());
+    let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+    let worker = tokio::spawn(run(
+        receiver,
+        rx,
+        take.feed.clone(),
+        take.dir.path().to_owned(),
+        settings,
+        Default::default(),
+        None,
+    ));
+    timeout(Duration::from_secs(20), async {
+        // Room for one more means the lane has taken all 1,800 packets.
+        while tx.try_send(packet(LANE_PACKETS)).is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(take.feed.lock().unwrap().warning(), None);
+        while take.feed.lock().unwrap().warning().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2682,8 +2831,107 @@ async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
     let notice = take.feed.lock().unwrap().warning().unwrap();
     assert!(notice.contains("may have a gap"));
     drop((tx, open));
-    timeout(Duration::from_secs(5), worker)
+    timeout(Duration::from_secs(20), worker)
         .await
         .unwrap()
         .unwrap();
+    // The gap is still reported next to the failed connection.
+    let saved = take
+        .feed
+        .lock()
+        .unwrap()
+        .recognition_warning(false)
+        .unwrap();
+    assert!(saved.contains("closed") && saved.contains("may have a gap"));
+}
+
+// Ten seconds of queued speech reach the provider at once. Its answers come
+// only afterwards, on a clock that has nothing to do with the recording.
+#[tokio::test]
+async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech() {
+    const SPOKEN: [(u64, u64); 3] = [(500, 1500), (4000, 5000), (8000, 9000)];
+    for (interims, split, click) in [
+        (true, false, false),
+        (false, false, true),
+        (true, true, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut ends = 0;
+            while ends < SPOKEN.len() + usize::from(click) {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                ends += usize::from(text.contains("audioStreamEnd"));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut send = async |kind: &str, text: &str| {
+                let event = json!({"serverContent":{kind:{"text":text}}}).to_string();
+                ws.send(Message::Text(event.into())).await.unwrap();
+            };
+            for text in ["First.", "Second.", "Third."] {
+                if interims {
+                    send("interimInputTranscription", text.trim_end_matches('.')).await;
+                }
+                send("inputTranscription", text).await;
+            }
+            if split {
+                send("inputTranscription", "More.").await;
+            }
+            let _ = ws.close(None).await;
+        });
+        let take = Take::new("gemini-transcribe-live-1");
+        {
+            let mut c = take.feed.lock().unwrap();
+            let read = std::time::Instant::now();
+            for (n, ms) in [3000, 4500, 6000].into_iter().enumerate() {
+                c.mute
+                    .observe(ms, Some((read + Duration::from_millis(n as u64), true)));
+            }
+            c.mute
+                .observe(6050, Some((read + Duration::from_millis(5), false)));
+        }
+        for (ms, text) in [(2000, "Question?"), (7000, "Answer?")] {
+            complete(&take.feed, take.dir.path(), 1, ms, text).unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+        for ms in (0..10_000).step_by(50) {
+            let loud = SPOKEN.iter().any(|&(a, b)| (a..b).contains(&ms)) || click && ms == 2500;
+            let packet = Packet {
+                source: 0,
+                ms,
+                pcm: vec![if loud { 3000 } else { 0 }; 1200],
+            };
+            tx.try_send(packet).unwrap();
+        }
+        drop(tx);
+        let (ws, _) = connect_async(address).await.unwrap();
+        let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+        let dir = take.dir.path();
+        timeout(
+            Duration::from_secs(20),
+            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        let c = take.feed.lock().unwrap();
+        let mut expected = vec![
+            "[00:00] Ja · First.",
+            "[00:02] Rozmówcy · Question?",
+            "[00:04] Ja (muted) · Second.",
+            "[00:07] Rozmówcy · Answer?",
+            "[00:08] Ja · Third.",
+        ];
+        if split {
+            expected.push("[00:08] Ja · More.");
+        }
+        assert_eq!(c.transcript().lines().collect::<Vec<_>>(), expected);
+        for (start, end) in SPOKEN {
+            assert_eq!(c.spans[&(start, 0)].0, end, "{interims} {split} {click}");
+        }
+        assert!(c.preview().is_empty());
+    }
 }

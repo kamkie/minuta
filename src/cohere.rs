@@ -567,12 +567,12 @@ pub(crate) mod mock {
         }
     }
 
-    /// Each entry is one load: its delay and whether it succeeds. The last one
-    /// repeats. The counter tells how many loads are still running.
+    /// Each entry is one load: a gate to wait for and whether it succeeds. The
+    /// last one repeats. The counter tells how many loads are still running.
     pub fn engine(
         feed: &Feed,
         dir: &Path,
-        loads: Vec<(Duration, bool)>,
+        loads: Vec<(Option<watch::Receiver<bool>>, bool)>,
     ) -> (Engine, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Running(Arc<AtomicUsize>);
@@ -585,12 +585,14 @@ pub(crate) mod mock {
         let (count, attempt) = (running.clone(), AtomicUsize::new(0));
         let starter: Starter = Arc::new(move || {
             let n = attempt.fetch_add(1, Ordering::SeqCst).min(loads.len() - 1);
-            let (delay, ok) = loads[n];
+            let (gate, ok) = loads[n].clone();
             count.fetch_add(1, Ordering::SeqCst);
             let guard = Running(count.clone());
             Box::pin(async move {
                 let _guard = guard;
-                tokio::time::sleep(delay).await;
+                if let Some(mut gate) = gate {
+                    let _ = gate.wait_for(|open| *open).await;
+                }
                 if ok { Ok(worker()) } else { Err(failed()) }
             })
         });

@@ -78,6 +78,9 @@ const APP_ID: &str = "io.github.kamkie.minuta";
 struct Preferences {
     #[serde(skip)]
     temporary: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    slow_disk: Duration,
     light: Option<bool>,
     polish: bool,
     teams: bool,
@@ -125,6 +128,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             temporary: false,
+            #[cfg(test)]
+            slow_disk: Duration::ZERO,
             light: None,
             polish: false,
             teams: true,
@@ -228,6 +233,8 @@ impl Preferences {
         }
     }
     fn save(&self, root: &Path) -> Result<()> {
+        #[cfg(test)]
+        std::thread::sleep(self.slow_disk);
         if self.temporary {
             return Ok(());
         }

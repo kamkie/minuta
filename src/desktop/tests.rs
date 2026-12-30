@@ -1011,6 +1011,27 @@ fn meeting_list_loads_apart_from_startup_and_ignores_late_results(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn start_time_includes_saving_the_settings(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = false;
+            v.accounts = serde_json::json!({"whisper":true});
+            v.set("speech", "whisper", w, cx);
+            v.prefs.slow_disk = Duration::from_millis(80);
+            // Stops before devices are opened.
+            let clicked = Instant::now();
+            let request = v.prepare_start(clicked, w, cx).unwrap();
+            assert_eq!(request.clicked, clicked);
+            assert!(request.prepared - request.clicked >= Duration::from_millis(80));
+            assert!(request.prepared <= Instant::now());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn recording_says_that_transcription_is_starting(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -1054,6 +1075,7 @@ async fn capture_starts_before_the_local_model() {
             pair: None,
             resume: None,
             clicked,
+            prepared: clicked,
         };
         let id = crate::start(&app, recording).unwrap();
         assert_eq!(crate::meter(&app, 0, 0).unwrap()["starting"], true);
@@ -2946,6 +2968,7 @@ async fn record_and_resume_loopback() {
             pair: None,
             resume: resume.clone(),
             clicked: std::time::Instant::now(),
+            prepared: std::time::Instant::now(),
         };
         let id = crate::start(&app, recording).unwrap();
         tokio::time::sleep(Duration::from_millis(360)).await;

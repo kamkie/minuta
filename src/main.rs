@@ -633,6 +633,8 @@ struct Recording {
     pair: Option<String>,
     resume: Option<String>,
     clicked: Instant,
+    /// When the interface had checked and saved the settings.
+    prepared: Instant,
 }
 
 /// Begin capture. The recognizer loads or connects afterwards while its audio
@@ -646,6 +648,7 @@ fn start(app: &App, recording: Recording) -> Result<String> {
         pair,
         resume,
         clicked,
+        prepared,
     } = recording;
     let entered = Instant::now();
     {
@@ -726,7 +729,8 @@ fn start(app: &App, recording: Recording) -> Result<String> {
                     diagnostics::phase(
                         &dir,
                         serde_json::json!({"kind":"recording_start","resumed":resuming,
-                            "devices_ms":(entered - clicked).as_millis() as u64,
+                            "prepare_ms":(prepared - clicked).as_millis() as u64,
+                            "devices_ms":(entered - prepared).as_millis() as u64,
                             "check_ms":(checked - entered).as_millis() as u64,
                             "recorder_open_ms":checked.elapsed().as_millis() as u64,
                             "start_capture_ms":clicked.elapsed().as_millis() as u64}),
@@ -947,7 +951,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
             streamed
                 .err()
                 .map(|_| crate::i18n::tr("Transcript save interrupted.", "Przerwano zapis transkrypcji.").to_string()),
-            c.error.clone(),
+            c.recognition_warning(false),
             rolling_error.clone(),
         ]
         .into_iter()

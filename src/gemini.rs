@@ -7,7 +7,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::VecDeque, path::Path, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout},
@@ -161,12 +161,35 @@ pub async fn connect(s: &Settings) -> LaneResult<Socket> {
     })?
 }
 
+// Late answers arrive this long after a provider had time to hear the audio.
+const GRACE: Duration = Duration::from_secs(2);
+// A shorter sound is a click. It rarely gets an answer.
+const CLICK_FRAMES: usize = 2;
+
+/// One stretch of speech on the recording clock. Answers carry no offsets, and
+/// queued audio is sent much faster than it was spoken. The packet read last can
+/// therefore be far ahead of the words being answered.
+struct Turn {
+    start: u64,
+    end: u64,
+    voiced: usize,
+    /// Set once the stretch is complete. No answer is expected afterwards.
+    expires: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Audio {
     bytes: Vec<u8>,
     active: bool,
     latest: u64,
-    start: Option<u64>,
+    // Oldest first. Only the last one can still grow, while turn_frames > 0.
+    turns: VecDeque<Turn>,
+    // The front turn has a preview and awaits its final.
+    answering: bool,
+    // End of the last answered turn while queued audio is still being worked off.
+    tail: Option<(u64, Instant)>,
+    // When a provider working at speaking speed has heard everything sent.
+    heard: Option<Instant>,
     interim: bool,
     finalized: bool,
     quiet_frames: usize,
@@ -198,8 +221,24 @@ impl Audio {
         self.final_grace_frames = self.final_grace_frames.saturating_sub(1);
         let voiced = self.detector.speech(&p.pcm, self.turn_frames > 0);
         self.quiet_frames = if voiced { 0 } else { self.quiet_frames + 1 };
+        let length = p.pcm.len() as u64 / 24;
+        let now = Instant::now();
+        self.heard = Some(self.heard.map_or(now, |t| t.max(now)) + Duration::from_millis(length));
         if voiced || self.turn_frames > 0 {
+            if self.turn_frames == 0 {
+                self.close();
+                self.turns.push_back(Turn {
+                    start: p.ms,
+                    end: p.ms + length,
+                    voiced: 0,
+                    expires: None,
+                });
+            }
             self.turn_frames += 1;
+        }
+        if voiced && let Some(turn) = self.turns.back_mut() {
+            turn.end = p.ms + length;
+            turn.voiced += 1;
         }
         self.latest = self.latest.max(p.ms);
         // Integrate over 1.5 source samples per output sample. Each 50 ms
@@ -215,6 +254,39 @@ impl Audio {
                     .extend_from_slice(&((value / 3) as i16).to_le_bytes());
             }
         }
+    }
+
+    fn close(&mut self) {
+        let expires = self.heard.unwrap_or_else(Instant::now) + GRACE;
+        if let Some(turn) = self.turns.back_mut() {
+            turn.expires.get_or_insert(expires);
+        }
+    }
+
+    /// Whether the provider may still be busy with audio that waited in the queue.
+    fn behind(&self, now: Instant) -> bool {
+        self.heard
+            .is_some_and(|t| t > now + Duration::from_millis(500))
+    }
+
+    /// Drop turns that will not be answered, then locate the next answer.
+    fn answered(&mut self, now: Instant) -> Option<(u64, u64)> {
+        while !self.answering
+            && let Some(turn) = self.turns.front()
+            && let Some(expires) = turn.expires
+            && (now >= expires || self.turns.len() > 1 && turn.voiced <= CLICK_FRAMES)
+        {
+            self.turns.pop_front();
+        }
+        if let Some(turn) = self.turns.front() {
+            // An open turn is answered up to the audio sent so far.
+            let end = turn.expires.map_or(self.latest + 50, |_| turn.end);
+            return Some((turn.start, end));
+        }
+        // The provider split a finished turn into several answers.
+        self.tail
+            .filter(|&(_, until)| now < until)
+            .map(|(end, _)| (end.saturating_sub(50), end))
     }
 
     // Hybrid VAD. Keep the server's automatic speech detection and request a
@@ -257,46 +329,65 @@ impl Audio {
             };
             self.active = false;
             self.turn_frames = 0;
+            self.close();
         }
         Ok(())
     }
 
     fn receive(&mut self, v: &Value, feed: &Feed, dir: &Path, source: usize) -> LaneResult<()> {
         let content = &v["serverContent"];
+        let now = Instant::now();
         // Live transcripts lack timestamp offsets. Anchor each segment to the
-        // recording clock at its first hypothesis, excluding recording pauses.
+        // oldest unanswered speech, excluding recording pauses.
         if let Some(text) = content["interimInputTranscription"]["text"].as_str() {
-            let start = *self.start.get_or_insert(self.latest);
             self.interim = !text.trim().is_empty();
-            if self.interim && self.final_grace_frames == 0 && self.turn_frames == 0 && self.active
-            {
-                self.turn_frames = 1;
-                self.quiet_frames = 0;
+            let mut span = self.answered(now);
+            if self.interim && span.is_none() {
+                // The provider heard speech below the local threshold.
+                let open = self.final_grace_frames == 0 && self.turn_frames == 0 && self.active;
+                if open {
+                    self.turn_frames = 1;
+                    self.quiet_frames = 0;
+                }
+                self.turns.push_back(Turn {
+                    start: self.latest,
+                    end: self.latest + 50,
+                    voiced: 0,
+                    expires: (!open).then_some(now + GRACE),
+                });
+                span = self.answered(now);
             }
+            self.answering |= self.interim && !self.turns.is_empty();
             self.finalized = false;
-            live::gemini_partial(feed, source, text, start, self.latest + 50);
+            let (start, end) = span.unwrap_or((self.latest, self.latest + 50));
+            live::gemini_partial(feed, source, text, start, end);
         }
         if let Some(final_text) = content.get("inputTranscription") {
-            let ms = live::gemini_timestamp(
-                &feed.lock().unwrap(),
-                source,
-                self.start.take().unwrap_or(self.latest),
-            );
+            let (start, end) = self
+                .answered(now)
+                .unwrap_or((self.latest, self.latest + 50));
+            let ms = live::gemini_timestamp(&feed.lock().unwrap(), source, start);
+            let end = end.max(ms + 50);
+            self.answering = false;
+            if let Some(turn) = self.turns.pop_front() {
+                if turn.expires.is_none() {
+                    // Any speech that follows is a turn of its own.
+                    self.turn_frames = 0;
+                }
+                self.tail = turn
+                    .expires
+                    .filter(|_| self.behind(now))
+                    .map(|until| (turn.end, until));
+            }
             // Buffered finals may arrive together while capture is paused.
             // Each source needs distinct millisecond keys in the shared feed.
             self.latest = self.latest.max(ms.saturating_add(1));
-            feed.lock()
-                .unwrap()
-                .spans
-                .insert((ms, source), (self.latest + 50, 0));
+            feed.lock().unwrap().spans.insert((ms, source), (end, 0));
             self.interim = false;
             self.final_grace_frames = 0;
-            self.finalized = true;
-            self.turn_frames = 0;
+            self.finalized = self.turn_frames == 0;
             let text = final_text["text"].as_str().unwrap_or_default();
-            if text.trim().is_empty()
-                && live::recover_gemini_preview(feed, dir, source, ms, self.latest + 50)
-            {
+            if text.trim().is_empty() && live::recover_gemini_preview(feed, dir, source, ms, end) {
                 crate::diagnostics::speech(dir, "speech_recovered", source, self.latest, true);
                 return Ok(());
             }
@@ -334,11 +425,19 @@ async fn drain(
     source: usize,
 ) -> LaneResult<()> {
     audio.end(ws, feed, source).await?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut quiet = Instant::now() + Duration::from_secs(2);
+    let now = Instant::now();
+    let mut quiet = now + Duration::from_secs(2);
+    // Queued audio may have been sent moments ago. Give its answers more time,
+    // within the limit after Stop.
+    let queued = audio.behind(now);
+    let last = audio.turns.back().and_then(|t| t.expires).unwrap_or(now);
+    let deadline = (now + Duration::from_secs(6)).max(last.min(now + Duration::from_secs(12)));
     loop {
+        let owed = queued && audio.turns.iter().any(|t| t.voiced > CLICK_FRAMES);
         let until = if audio.interim {
             deadline
+        } else if owed {
+            quiet.max(last).min(deadline)
         } else {
             quiet.min(deadline)
         };

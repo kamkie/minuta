@@ -378,6 +378,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "delta_fields",
         "addressed",
         "source",
+        "prepare_ms",
         "devices_ms",
         "check_ms",
         "recorder_open_ms",
@@ -571,8 +572,8 @@ mod tests {
             json!({"kind":"astra_agent","request_id":4,"turns":3,"ok":true}),
             json!({"kind":"agent_audio","turns":2,"ok":false}),
             json!({"kind":"agent_steer","request_id":7,"ms":1200}),
-            json!({"kind":"recording_start","resumed":false,"devices_ms":40,"check_ms":3,
-                "recorder_open_ms":90,"start_capture_ms":133}),
+            json!({"kind":"recording_start","resumed":false,"prepare_ms":12,"devices_ms":40,"check_ms":3,
+                "recorder_open_ms":90,"start_capture_ms":145}),
             json!({"kind":"recognizer_ready","source":1,"ok":true,"recognizer_ready_ms":1650}),
         ];
         for event in &events {

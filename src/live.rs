@@ -517,6 +517,45 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 
 mod attribution;
 
+/// What one source's transcript lacks. Another source failing or recovering
+/// never changes it.
+#[derive(Default)]
+struct Health {
+    /// The reason and whether another attempt follows. Cleared on connection.
+    failure: Option<(String, bool)>,
+    /// Speech that may be missing. Stays until the recording has been saved.
+    gap: Option<&'static str>,
+}
+impl Health {
+    fn notice(&self, source: usize, recording: bool) -> Option<String> {
+        let mut parts = vec![];
+        if let Some((reason, retrying)) = &self.failure {
+            parts.push(format!("{}.", reason.trim_end_matches('.')));
+            parts.push(
+                if !recording {
+                    crate::i18n::tr(
+                        "Some speech may be missing from the transcript. The audio is saved.",
+                        "W transkrypcji może brakować wypowiedzi. Dźwięk jest zapisany.",
+                    )
+                } else if *retrying {
+                    crate::i18n::tr(
+                        "Audio recording continues. Reconnecting…",
+                        "Nagrywanie trwa. Łączę ponownie…",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "Audio recording continues without live text. Check the account and speech model.",
+                        "Nagrywanie trwa bez tekstu na żywo. Sprawdź konto i model mowy.",
+                    )
+                }
+                .into(),
+            );
+        }
+        parts.extend(self.gap.map(str::to_owned));
+        (!parts.is_empty()).then(|| format!("{} • {}", LABELS[source], parts.join(" ")))
+    }
+}
+
 #[derive(Default)]
 pub struct Captions {
     pub preload: Option<crate::voices::Preload>,
@@ -548,6 +587,7 @@ pub struct Captions {
     pub connected: [bool; 2],
     /// Sources whose recognizer is still loading or connecting.
     pub starting: [bool; 2],
+    health: [Health; 2],
     pub prefix: String,
     pub offset_ms: u64,
     pub sent_ms: [u64; 2],
@@ -1197,8 +1237,29 @@ impl Captions {
     pub fn warning(&self) -> Option<String> {
         self.write_error
             .clone()
-            .or_else(|| self.error.clone())
+            .or_else(|| self.recognition_warning(true))
             .or_else(|| self.astra_warning.clone())
+    }
+
+    /// Every recognizer problem at once, so that none hides another.
+    pub fn recognition_warning(&self, recording: bool) -> Option<String> {
+        let lanes = self.health.iter().enumerate();
+        let notices: Vec<_> = self
+            .error
+            .clone()
+            .into_iter()
+            .chain(lanes.filter_map(|(i, health)| health.notice(i, recording)))
+            .collect();
+        (!notices.is_empty()).then(|| notices.join(" "))
+    }
+
+    // Keep an earlier problem next to one found while finishing.
+    fn unfinished(&mut self, message: &str) {
+        self.error = Some(
+            self.error
+                .take()
+                .map_or_else(|| message.into(), |prior| format!("{prior} {message}")),
+        );
     }
 
     pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {
@@ -1964,28 +2025,6 @@ async fn stream(
     }
 }
 
-// The recording never depends on the recognizer. Say so along with the reason.
-fn lane_notice(source: usize, message: &str, retrying: bool, stopped: bool) -> String {
-    let next = if stopped {
-        crate::i18n::tr("The audio is saved.", "Dźwięk jest zapisany.")
-    } else if retrying {
-        crate::i18n::tr(
-            "Audio recording continues. Reconnecting…",
-            "Nagrywanie trwa. Łączę ponownie…",
-        )
-    } else {
-        crate::i18n::tr(
-            "Audio recording continues without live text. Check the account and speech model.",
-            "Nagrywanie trwa bez tekstu na żywo. Sprawdź konto i model mowy.",
-        )
-    };
-    format!(
-        "{} • {}. {next}",
-        LABELS[source],
-        message.trim_end_matches('.')
-    )
-}
-
 async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
     mut connect_once: impl FnMut() -> F,
     stop: &mut tokio::sync::watch::Receiver<()>,
@@ -1993,7 +2032,6 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
     source: usize,
     backoff: &mut Duration,
 ) -> Option<T> {
-    let mut shown = None;
     loop {
         let delay = *backoff;
         *backoff = if delay.is_zero() {
@@ -2003,24 +2041,24 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
         };
         // Stop skips backoff but lets a final connection drain queued audio.
         // The worker's shutdown deadline bounds the handshake and drain together.
-        let last_attempt = tokio::select! {
-            biased;
-            _ = stop.changed() => true,
-            _ = tokio::time::sleep(delay) => false,
-        };
-        match connect_once().await {
+        // The opening attempt is never the last one, even if Stop came before it.
+        let last_attempt = !delay.is_zero()
+            && tokio::select! {
+                biased;
+                _ = stop.changed() => true,
+                _ = tokio::time::sleep(delay) => false,
+            };
+        let result = connect_once().await;
+        let health = &mut feed.lock().unwrap().health[source];
+        match result {
             Ok(next) => {
-                let mut c = feed.lock().unwrap();
-                if shown.is_some() && c.error == shown {
-                    c.error = None;
-                }
+                health.failure = None;
                 return Some(next);
             }
             Err(e) => {
-                // An attempt already under way at Stop still gets the final one.
-                shown = Some(lane_notice(source, &e.message, e.retry, last_attempt));
-                feed.lock().unwrap().error.clone_from(&shown);
-                if last_attempt || !e.retry {
+                let retrying = e.retry && !last_attempt;
+                health.failure = Some((e.message, retrying));
+                if !retrying {
                     return None;
                 }
             }
@@ -2116,12 +2154,12 @@ pub async fn run(
                                     c.draft_starts.clear();
                                     c.open_remote = None;
                                 }
-                                c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
-                            if !e.retry
+                            let last = !e.retry
                                 || final_attempt
-                                || (packets.is_closed() && packets.is_empty())
-                            {
+                                || (packets.is_closed() && packets.is_empty());
+                            f.lock().unwrap().health[i].failure = Some((e.message, !last));
+                            if last {
                                 break;
                             }
                             if started.elapsed() > Duration::from_secs(30) {
@@ -2141,13 +2179,10 @@ pub async fn run(
                             final_attempt = packets.is_closed();
                             session = Some(next);
                             crate::diagnostics::connection(&dir, i, true, started.elapsed(), false);
-                            f.lock().unwrap().error = Some(
-                                crate::i18n::tr(
-                                    "Reconnected. The transcript may have a gap.",
-                                    "Połączono ponownie. W zapisie może być przerwa.",
-                                )
-                                .into(),
-                            );
+                            f.lock().unwrap().health[i].gap = Some(crate::i18n::tr(
+                                "Reconnected. The transcript may have a gap.",
+                                "Połączono ponownie. W zapisie może być przerwa.",
+                            ));
                         }
                     } else if let Some(engine) = engine {
                         let adaptive = s.borrow().adaptive;
@@ -2210,23 +2245,21 @@ pub async fn run(
                             })
                             .offer(&p);
                     }
-                    if let Some(tx) = &senders[p.source]
+                    let source = p.source;
+                    if let Some(tx) = &senders[source]
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
-                        feed.lock().unwrap().error = Some(
-                            if offline {
-                                crate::i18n::tr(
-                                    "Transcription cannot keep up. The transcript may have a gap. Audio recording continues.",
-                                    "Transkrypcja nie nadąża. W tekście może być luka. Nagrywanie trwa.",
-                                )
-                            } else {
-                                crate::i18n::tr(
-                                    "Slow connection. The transcript may have a gap. Audio recording continues.",
-                                    "Sieć nie nadąża. W transkrypcji może być luka. Nagrywanie trwa.",
-                                )
-                            }
-                            .into(),
-                        );
+                        feed.lock().unwrap().health[source].gap = Some(if offline {
+                            crate::i18n::tr(
+                                "Transcription could not keep up. The transcript may have a gap.",
+                                "Transkrypcja nie nadążała. W tekście może być luka.",
+                            )
+                        } else {
+                            crate::i18n::tr(
+                                "Slow connection. The transcript may have a gap.",
+                                "Sieć nie nadążała. W transkrypcji może być luka.",
+                            )
+                        });
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -2259,22 +2292,20 @@ async fn drain(mut jobs: tokio::task::JoinSet<()>, limit: Duration, feed: &Feed)
     let finished = timeout(limit, async {
         while let Some(result) = jobs.join_next().await {
             if result.is_err() {
-                feed.lock().unwrap().error = Some(
-                    crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.").into(),
-                );
+                feed.lock().unwrap().unfinished(crate::i18n::tr(
+                    "Transcription interrupted.",
+                    "Przerwano transkrypcję.",
+                ));
             }
         }
     })
     .await;
     jobs.shutdown().await;
     if finished.is_err() {
-        feed.lock().unwrap().error = Some(
-            crate::i18n::tr(
-                "The end of the transcript was not received.",
-                "Nie otrzymano końcówki transkrypcji.",
-            )
-            .into(),
-        );
+        feed.lock().unwrap().unfinished(crate::i18n::tr(
+            "The end of the transcript was not received.",
+            "Nie otrzymano końcówki transkrypcji.",
+        ));
     }
 }
 
