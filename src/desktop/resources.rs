@@ -410,38 +410,43 @@ pub(super) fn t(key: &str) -> &str {
         "One-on-one" => "Rozmowa 1:1",
         "Remote speaker" => "Rozmówca z komputera",
         "Detect from Teams" => "Wykryj z Teams",
-        "Update only what changed (experimental)" => "Aktualizuj tylko zmiany (eksperymentalne)",
-        "Astra edits individual captions, topics, hints and note sections. When off, each update rewrites the whole note." => {
-            "Astra poprawia pojedyncze napisy, tematy, podpowiedzi i sekcje notatki. Po wyłączeniu każda aktualizacja pisze całą notatkę od nowa."
+        "Assistant" => "Asystent",
+        "After Stop" => "Po zatrzymaniu",
+        "One temporary audio session for captions, topics, hints and notes." => {
+            "Jedna tymczasowa sesja audio do napisów, tematów, podpowiedzi i notatek."
         }
+        "Codex follows the meeting with folder context, web search and Q&A." => {
+            "Codex śledzi spotkanie, korzysta z folderu i sieci oraz odpowiada na pytania."
+        }
+        "Terra tracks topics and hints live. Astra writes the note after Stop." => {
+            "Terra śledzi tematy i podpowiada na żywo. Astra pisze notatkę po zatrzymaniu."
+        }
+        "Saved mode · Live drafts from text" => "Zapisany tryb · Szkice na żywo z tekstu",
+        "Saved mode · Live drafts with Codex audio" => {
+            "Zapisany tryb · Szkice na żywo z audio przez Codex"
+        }
+        "Delta updates + resegment" => "Aktualizacje przyrostowe i korekta podziału wypowiedzi",
+        "Speakers" => "Mówcy",
         "Context folder" => "Folder kontekstu",
-        "The meeting's own folder" => "Folder tego spotkania",
-        "Choose folder" => "Wybierz folder",
+        "Choose" => "Wybierz",
         "Clear" => "Wyczyść",
-        "No AGENTS.md in this folder" => "Brak AGENTS.md w tym folderze",
-        "Instructions" => "Instrukcje",
         "Web search" => "Wyszukiwanie w sieci",
-        "Astra sends search queries based on the meeting to the web." => {
-            "Astra wysyła do sieci zapytania oparte na treści spotkania."
+        "Cached" => "Z pamięci",
+        "Read-only access can extend beyond this folder." => {
+            "Dostęp tylko do odczytu może obejmować też inne foldery."
         }
-        "Live audio corrections" => "Korekty z nagrania na żywo",
-        "From audio, in a separate session" => "Z nagrania, w osobnej sesji",
+        "Live audio & resegment" => "Audio na żywo i korekta podziału wypowiedzi",
         "Text only" => "Tylko tekst",
-        "One thread follows the captions and corrects them from context. No audio is sent." => {
-            "Jeden wątek śledzi napisy i poprawia je na podstawie kontekstu. Dźwięk nie jest wysyłany."
+        "2-lane audio" => "Audio osobno",
+        "1-session audio" => "Audio w sesji",
+        "Keep in Codex Desktop" => "Zachowaj w Codex Desktop",
+        "Temporary session. Nothing saved in Codex Desktop." => {
+            "Sesja tymczasowa bez zapisu w Codex Desktop."
         }
-        "A temporary Codex session receives speech clips and corrects captions. The saved thread stays text-only." => {
-            "Tymczasowa sesja Codex dostaje fragmenty mowy i poprawia napisy. Zapisany wątek zawiera tylko tekst."
+        "Saved in ~/.codex with audio. History can grow quickly." => {
+            "Zapis z audio w ~/.codex. Historia może szybko rosnąć."
         }
-        "The thread stays in Codex history on this PC (~/.codex) and in Codex Desktop. Deleting the meeting in Minuta leaves it there." => {
-            "Wątek zostaje w historii Codex na tym komputerze (~/.codex) i w Codex Desktop. Usunięcie spotkania w Minucie go nie usuwa."
-        }
-        "Astra cannot edit files during the meeting. On Windows this mode doesn't limit reading to the chosen folder and doesn't block network access by commands." => {
-            "Podczas spotkania Astra nie może zmieniać plików. W systemie Windows ten tryb nie ogranicza odczytu do wybranego folderu ani nie blokuje poleceniom dostępu do sieci."
-        }
-        "Uses the ChatGPT plan signed in to Codex. Unavailable in private meetings." => {
-            "Korzysta z planu ChatGPT zalogowanego w Codex. Niedostępne w spotkaniach prywatnych."
-        }
+        "Saved in Codex Desktop (~/.codex)." => "Zapis w Codex Desktop (~/.codex).",
         "Codex thread" => "Wątek Codex",
         "Copy thread ID" => "Kopiuj ID wątku",
         "Codex thread ID copied" => "Skopiowano ID wątku Codex",

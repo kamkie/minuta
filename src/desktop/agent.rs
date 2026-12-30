@@ -5,7 +5,7 @@ use super::{
     view::{column, row},
     *,
 };
-use crate::quality::{Activity, Agent, AgentConfig, Listener, WebSearch};
+use crate::quality::{Activity, Agent, AgentConfig, AgentKind, Listener, WebSearch};
 use std::collections::BTreeSet;
 use store::CodexThread;
 
@@ -21,12 +21,14 @@ const EDITOR_ATTEMPTS: u8 = 4;
 const EDITOR_FAILURES: u8 = 3;
 const EDITOR_DRAIN: Duration = Duration::from_secs(45);
 
-/// How live speech corrections are made next to a persisted agent.
+/// How live speech corrections are made in Astra Agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum AgentAudio {
     /// One text-only thread. The agent corrects captions from their context.
     Off,
+    /// The main thread receives the clips directly.
+    Single,
     /// A second, isolated session hears the clips and leaves no history.
     #[default]
     #[serde(other)]
@@ -95,9 +97,47 @@ impl Desktop {
         self.session.drafts.listener.as_ref()?.as_agent()
     }
 
-    /// Whether the next recording starts a persisted agent.
+    /// Whether the next recording starts an agent.
     pub(super) fn agent_mode(&self, cx: &App) -> bool {
         self.live_drafts(cx) && self.draft_mode() == "agent" && !self.private_meeting()
+    }
+
+    pub(super) fn agent_questions(&self) -> bool {
+        self.analysis_enabled()
+            && if self.recording {
+                self.agent().is_some()
+            } else {
+                self.session.codex_thread.is_some()
+            }
+    }
+
+    pub(super) fn question_model(&self, cx: &App) -> String {
+        if self.agent_questions() {
+            "gpt-6.3-astra".into()
+        } else {
+            self.get("ask_model", cx)
+        }
+    }
+
+    pub(super) fn question_listener(&self, id: &str) -> Option<Listener> {
+        if !self.agent_questions() {
+            return None;
+        }
+        if self.recording {
+            return self.session.drafts.listener.clone();
+        }
+        let thread = self.session.codex_thread.clone()?;
+        let config = AgentConfig {
+            kind: AgentKind::Followup,
+            context_dir: thread.cwd.is_absolute().then(|| thread.cwd.clone()),
+            name: thread.title.clone(),
+            thread: Some(thread),
+            web_search: self.prefs.agent_web_search,
+            single_audio: false,
+            editor: None,
+            schema: Value::Null,
+        };
+        Some(Listener::agent(config, vec![], self.bill_sink(id.to_owned())).0)
     }
 
     /// Problems that would stop the agent after the recording has begun.
@@ -120,6 +160,12 @@ impl Desktop {
         let Some(id) = self.id.clone() else { return };
         let audio = self.prefs.agent_audio == AgentAudio::Ephemeral;
         let config = AgentConfig {
+            kind: if self.prefs.agent_persist {
+                AgentKind::Persisted
+            } else {
+                AgentKind::Ephemeral
+            },
+            single_audio: self.prefs.agent_audio == AgentAudio::Single,
             context_dir: self.prefs.agent_context_dir.clone(),
             web_search: self.prefs.agent_web_search,
             name: crate::quality::thread_name(&self.get("title", cx), &id),
@@ -578,31 +624,17 @@ impl Desktop {
         Ok(())
     }
 
-    fn sources(&self) -> String {
-        let live = self.agent().and_then(Agent::thread).map(|(_, files)| files);
-        let files = live.as_ref().unwrap_or(&self.ui.agent_sources);
-        if files.is_empty() {
-            return t("No AGENTS.md in this folder").into();
-        }
-        let names = files
-            .iter()
-            .map(|file| {
-                let parent = file.parent().and_then(Path::file_name);
-                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                parent.map_or(name.to_string(), |p| {
-                    format!("{}/{name}", p.to_string_lossy())
-                })
-            })
-            .collect::<Vec<_>>();
-        format!("{}: {}", t("Instructions"), names.join(", "))
-    }
-
     pub(super) fn agent_settings(&self, cx: &Context<Self>) -> Div {
         let idle = self.idle();
-        let dir = self.prefs.agent_context_dir.as_ref();
+        let dir = self.prefs.agent_context_dir.as_deref();
         let folder = dir.map_or_else(
-            || t("The meeting's own folder").to_owned(),
-            |dir| dir.display().to_string(),
+            || t("None").to_owned(),
+            |d| {
+                d.file_name()
+                    .unwrap_or(d.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            },
         );
         let search = match self.prefs.agent_web_search {
             WebSearch::Disabled => "disabled",
@@ -612,7 +644,20 @@ impl Desktop {
         let audio = match self.prefs.agent_audio {
             AgentAudio::Off => "off",
             AgentAudio::Ephemeral => "ephemeral",
+            AgentAudio::Single => "single",
         };
+        let saved = self.prefs.agent_persist;
+        let subtitle = t(if !saved {
+            "Temporary session. Nothing saved in Codex Desktop."
+        } else if audio == "single" {
+            "Saved in ~/.codex with audio. History can grow quickly."
+        } else {
+            "Saved in Codex Desktop (~/.codex)."
+        });
+        let instructions = self
+            .agent()
+            .and_then(Agent::instruction_count)
+            .unwrap_or(self.ui.agent_sources.len());
         column()
             .gap_1p5()
             .child(t("Context folder"))
@@ -620,83 +665,77 @@ impl Desktop {
                 row()
                     .gap_1p5()
                     .child(
-                        self.small(folder.clone())
+                        self.small(folder)
                             .id("agent-folder")
                             .test_support()
-                            .aria_label(folder)
+                            .aria_label(
+                                dir.map_or_else(|| t("None").into(), |d| d.display().to_string()),
+                            )
                             .flex_1()
                             .min_w_0()
                             .truncate(),
                     )
+                    .when(dir.is_some() && instructions > 0, |d| {
+                        d.child(
+                            self.small("✓ AGENTS.md")
+                                .id("agent-sources")
+                                .test_support()
+                                .aria_label("✓ AGENTS.md"),
+                        )
+                    })
                     .child(
-                        self.control(A::AgentFolder, t("Choose folder"), false, idle, cx)
-                            .child(t("Choose folder")),
+                        self.control(A::AgentFolder, t("Choose"), false, idle, cx)
+                            .label(t("Choose")),
                     )
                     .when(dir.is_some(), |d| {
                         d.child(
                             self.control(A::AgentFolderClear, t("Clear"), false, idle, cx)
-                                .child(t("Clear")),
+                                .label(t("Clear")),
                         )
                     }),
             )
-            .when(dir.is_some(), |d| {
-                let sources = self.sources();
-                d.child(
-                    self.small(sources.clone())
-                        .id("agent-sources")
-                        .test_support()
-                        .aria_label(sources),
-                )
-            })
             .child(t("Web search"))
-            .child(self.menu(
+            .child(self.segments(
                 A::AgentSearch,
                 search,
-                vec![
-                    ("disabled", tr("Off", "Wyłączone").into()),
-                    ("cached", tr("Cached pages", "Strony z pamięci").into()),
-                    ("live", tr("Live", "Na żywo").into()),
+                [
+                    ("disabled", t("Off")),
+                    ("cached", t("Cached")),
+                    ("live", t("Live")),
                 ],
+                idle,
                 cx,
             ))
-            .when(search != "disabled", |d| {
-                d.child(self.small(t(
-                    "Astra sends search queries based on the meeting to the web.",
-                )))
+            .when(dir.is_some() || search != "disabled", |d| {
+                d.child(self.small(t("Read-only access can extend beyond this folder.")))
             })
-            .child(t("Live audio corrections"))
-            .child(self.menu(
+            .child(t("Live audio & resegment"))
+            .child(self.segments(
                 A::AgentAudio,
                 audio,
-                vec![
-                    ("ephemeral", t("From audio, in a separate session").into()),
-                    ("off", t("Text only").into()),
+                [
+                    ("off", t("Text only")),
+                    ("ephemeral", t("2-lane audio")),
+                    ("single", t("1-session audio")),
                 ],
+                idle,
                 cx,
             ))
-            .child(self.small(t(if audio == "off" {
-                "One thread follows the captions and corrects them from context. No audio is sent."
-            } else {
-                "A temporary Codex session receives speech clips and corrects captions. The saved thread stays text-only."
-            })))
+            .child(self.toggle(Flag::AgentPersist, t("Keep in Codex Desktop"), saved, cx))
             .child(
-                self.small(t(
-                    "The thread stays in Codex history on this PC (~/.codex) and in Codex Desktop. Deleting the meeting in Minuta leaves it there.",
-                ))
-                .id("agent-disclosure")
-                .test_support(),
+                self.small(subtitle)
+                    .id("agent-disclosure")
+                    .test_support()
+                    .aria_label(subtitle),
             )
-            .child(self.small(t(
-                "Astra cannot edit files during the meeting. On Windows this mode doesn't limit reading to the chosen folder and doesn't block network access by commands.",
-            )))
-            .child(self.small(t(
-                "Uses the ChatGPT plan signed in to Codex. Unavailable in private meetings.",
-            )))
     }
 
     /// Continue the saved meeting in Codex Desktop.
     pub(super) fn thread_controls(&self, cx: &Context<Self>) -> Option<Div> {
         let CodexThread { id, .. } = self.session.codex_thread.as_ref()?;
+        if self.private_meeting() {
+            return None;
+        }
         let ready = !self.session.handing_off;
         let text = format!("{} · {id}", t("Codex thread"));
         Some(

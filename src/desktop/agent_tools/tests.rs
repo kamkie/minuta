@@ -408,7 +408,7 @@ fn delta_note_patches_sections_without_touching_the_rest() {
     );
     assert_eq!(reply["status"], "ok", "{reply}");
     assert_eq!(reply["section_ids"], json!(["order", "cost", "rice"]));
-    let expected = "# Party plan\n\n## TL;DR\n\nFish is ordered.\n\n<!-- minuta:note -->\n\n## Order\n\n- 40 trays\n\n### Detail\nCold\n\n## Costs\n\n```\n# 120\n```\n\n## Rice\n\n- Ben";
+    let expected = "# Party plan\n\n## TL;DR\n\nFish is ordered.\n\n<!-- minuta:note -->\n\n### Order\n\n- 40 trays\n\n### Detail\nCold\n\n### Costs\n\n```\n# 120\n```\n\n### Rice\n\n- Ben";
     assert_eq!(live.engine.note.render(), expected);
     let summary = live.engine.note.summary();
     let (overview, details) = crate::store::note_parts(&summary);
@@ -436,7 +436,7 @@ fn delta_note_patches_sections_without_touching_the_rest() {
     assert_eq!(reply["section_ids"], json!(["rice", "order"]));
     assert_eq!(
         live.engine.note.render(),
-        "# Party plan\n\n## TL;DR\n\nFish is ordered.\n\n<!-- minuta:note -->\n\n## Rice\n\n- Ben, Friday\n\n## Order\n\n- 40 trays\n\n### Detail\nCold"
+        "# Party plan\n\n## TL;DR\n\nFish is ordered.\n\n<!-- minuta:note -->\n\n### Rice\n\n- Ben, Friday\n\n### Order\n\n- 40 trays\n\n### Detail\nCold"
     );
     // A new caption leaves the note revision and its sections writable.
     live.transcript.push_str("\n[00:20] Ada · One more thing");
@@ -839,6 +839,73 @@ fn note(live: &mut Live, base: u64, ops: Value) -> Value {
 }
 
 #[test]
+fn three_note_layers_round_trip_with_independent_order_and_tombstones() {
+    let mut live = Live::new(TALK);
+    let first = note(
+        &mut live,
+        0,
+        json!([
+            {"op":"set_tldr","markdown":"The order is confirmed."},
+            section("order", "40 trays."),
+            {"op":"upsert_section","layer":"details","section_id":"order","heading":"Order","markdown":"#### Evidence\n00:01 · Ada confirmed the quantity."},
+            section("rice", "Ben brings rice."),
+            {"op":"upsert_section","layer":"details","section_id":"rice","heading":"Rice","markdown":"00:09 · Ada said Friday."}
+        ]),
+    );
+    assert_eq!(first["status"], "ok", "{first}");
+    let summary = live.engine.note.summary();
+    let (overview, details) = crate::store::note_parts(&summary);
+    let (short, body) = crate::store::note_layers(overview);
+    assert_eq!(short, "## TL;DR\n\nThe order is confirmed.");
+    assert_eq!(
+        body,
+        "### order\n\n40 trays.\n\n### rice\n\nBen brings rice."
+    );
+    assert_eq!(
+        details,
+        "### Order\n\n#### Evidence\n00:01 · Ada confirmed the quantity.\n\n### Rice\n\n00:09 · Ada said Friday."
+    );
+    let base = first["new_rev"].as_u64().unwrap();
+    let moved = note(
+        &mut live,
+        base,
+        json!([
+            {"op":"upsert_section","layer":"details","section_id":"rice","heading":"Rice","markdown":"00:09 · Ada said Friday.","after_section_id":""}
+        ]),
+    );
+    assert_eq!(moved["section_ids"], json!(["order", "rice"]));
+    assert_eq!(moved["detail_section_ids"], json!(["rice", "order"]));
+    let next = note(
+        &mut live,
+        base,
+        json!([
+            {"op":"upsert_section","layer":"note","section_id":"rice","heading":"Rice","markdown":"Ben brings rice.","after_section_id":""},
+            {"op":"upsert_section","layer":"details","section_id":"order","heading":"Order","markdown":"old","after_section_id":""}
+        ]),
+    );
+    assert_eq!(statuses(&next), ["ok", "stale"]);
+    let rev = next["new_rev"].as_u64().unwrap();
+    note(
+        &mut live,
+        rev,
+        json!([{"op":"remove_section","layer":"details","section_id":"order"}]),
+    );
+    let reply = note(
+        &mut live,
+        rev,
+        json!([
+            section("order", "41 trays."),
+            {"op":"upsert_section","layer":"details","section_id":"order","heading":"Order","markdown":"old"}
+        ]),
+    );
+    assert_eq!(statuses(&reply), ["ok", "stale"]);
+    let state = live.call(spec::GET_STATE, json!({"what":["note"]}));
+    assert_eq!(state["note"]["sections"][1]["layer"], "note");
+    assert_eq!(state["note"]["sections"][2]["layer"], "details");
+    assert_eq!(state["note"]["sections"][2]["section_id"], "rice");
+}
+
+#[test]
 fn delta_stale_patch_cannot_restore_a_deleted_section() {
     let mut live = Live::new(TALK);
     let first = note(
@@ -1140,7 +1207,7 @@ fn delta_headings_cannot_forge_note_layers() {
     assert_eq!((overview, details), (summary.as_str(), ""));
     let (short, body) = crate::store::note_layers(overview);
     assert_eq!(short, "## TL;DR\n\nShort");
-    assert_eq!(body, "## Costs & <b>rice</b>\n\nText");
+    assert_eq!(body, "### Costs & <b>rice</b>\n\nText");
     let dir = tempfile::tempdir().unwrap();
     let file = crate::store::export_overview(dir.path(), &summary).unwrap();
     let exported = std::fs::read_to_string(file).unwrap();

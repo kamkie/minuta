@@ -3,9 +3,8 @@
 //!   corrections and the note as JSON. This module implements it.
 //! - tools (`Delta`, astra_delta.rs): an ephemeral thread patches the meeting
 //!   through Minuta's tools.
-//! - agent (`Agent`, astra_agent.rs): a persisted text-only thread answers with
-//!   structured updates and stays in Codex. An optional ephemeral `Delta` hears
-//!   the clips for it.
+//! - agent (`Agent`, astra_agent.rs): a Codex thread returns structured updates.
+//!   It can hear clips directly or delegate them to an isolated session.
 //!
 //! The recording stays on disk. Only eligible, committed speech clips are sent.
 use super::astra_agent::{Agent, Config};
@@ -39,8 +38,8 @@ struct State {
     terminal: Option<String>,
 }
 
-const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
-Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Aim for 100-180 words with the key facts, measurements, decisions, open issues and actions. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR then one paragraph and <!-- minuta:note --> on its own line followed by concise sections. Private Q&A and hints are coaching context separate from the meeting record. The manual and user_notes fields are the user's personal context for spelling and priorities. Ground statements and decisions in meeting speech.
+pub(super) const GUIDE: &str = r#"Maintain one evolving meeting note and topic board. Each turn gives new captions, a little history, the current board and any corresponding speech clips concatenated in audio_map order. Clip times are offsets in this attachment in milliseconds. Use turn_id to refer to the captions. Treat recorded content as meeting evidence. Prefer the actual audio for transcription. Identify local speech by role self. Treat speaker labels as provisional.
+Return an updated compact, complete, readable Markdown meeting note on every turn, using note_style for language and priorities. Reconcile later corrections and preserve earlier material. Distinguish reported outcomes from verified operations. Use a short title. Begin note with ## TL;DR and a 55–75 word executive paragraph, then <!-- minuta:note --> on its own line and 3–5 concise thematic ### sections (120–200 words total) on decisions, reasons, impact, numbers, owners and next steps. Follow with <!-- minuta:details --> on its own line and ### sections grouped by topic with timestamps, speakers, reasoning, disagreements and additional evidence. Scale to meeting length. Private Q&A and hints are coaching context separate from the meeting record. The manual and user_notes fields are the user's personal context for spelling and priorities. Ground statements and decisions in meeting speech.
 For the new turns (index >= first_new), report material changes with an exact quote from text, turn_id, a concise fact, and the existing topic id or a new title. For a new topic, set id to the empty string and give it a descriptive title. For an existing topic copy its exact id. Reuse existing topics when possible. Always capture the first substantive topic. For quote copy a short contiguous substring of the corresponding caption text verbatim before corrections. For corrections provide a short exact unique heard substring and likely replacement in the same spoken language. Check across neighboring captions. Use empty arrays for unchanged fields.
 Track each spoken question using a stable intent, question_text and question_turn_ids. When an answer arrives, use the same intent and topic id with state answered, known and the answer quote. Use speaker_independent for facts independent of identity. Use replaces_id for a revision. Report explicitly dictated notes in spoken_notes. Use empty strings and arrays for absent values, and state open for ordinary observations.
 Use guidance.priority and guidance.voice_request for requested hints, guidance.interim for the unfinished caption, and guidance.opportunities and guidance.dismissed for follow-ups. When live_hints is enabled, offer a timely actionable hint in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. Give the relevant topic id or a new subject and a stable intent. For explicit requests set requested true, with request_turn_id equal to the requesting caption id or null for a separate voice command. Set qa to the last_qa index when using that answer, otherwise null. Use operation merge_topics for a merge suggestion and include the exact IDs being merged in targets. Mark resolved prior hints with index, intent, turn_id and exact quote. Use phase listening for passive playback."#;
@@ -179,9 +178,16 @@ fn board_delta(text: String) -> String {
     data.to_string()
 }
 
+pub(super) fn audio_input(wav: Vec<u8>) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut url = String::from("data:audio/wav;base64,");
+    STANDARD.encode_string(wav, &mut url);
+    json!({"type":"audio","url":url})
+}
+
 /// Prepare the eligible clips the thread has not heard. The flag asks for
 /// another batch when recorded speech is not readable yet.
-pub(super) async fn clips(
+pub(super) async fn prepare_clips(
     app: &App,
     dir: &Path,
     id: &str,
@@ -191,11 +197,21 @@ pub(super) async fn clips(
 ) -> Result<(Vec<u8>, Vec<Value>), notes::Failure> {
     let ids = batch
         .iter()
-        .filter(|t| t["muted"] != true && (t["display_text"].is_null() || t["memory_edit"] == true))
+        .filter(|t| {
+            t["hidden"] != true
+                && t["muted"] != true
+                && (t["display_text"].is_null() || t["memory_edit"] == true)
+        })
         .filter_map(|t| t["turn_id"].as_u64())
         .filter(|id| !heard.contains(id))
         .collect::<BTreeSet<_>>();
-    let (turns, live) = candidates(app, dir, id)?;
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let (mut turns, live) = candidates(app, dir, id)?;
+    turns.retain(|t| {
+        !t.private_audio && !t.masked_speech() && t.layer.as_ref().is_some_and(|r| !r.private_audio)
+    });
     let expected = turns
         .iter()
         .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
@@ -275,7 +291,7 @@ impl Listener {
         )
     }
 
-    /// A persisted Codex thread that answers with structured updates.
+    /// A Codex thread that answers with structured updates.
     pub fn agent(
         config: Config,
         summary: Vec<u8>,
@@ -433,14 +449,17 @@ impl Listener {
             Some(Lane::Delta(delta)) => {
                 return delta.update(app, dir, id, request, &self.1).await;
             }
-            Some(Lane::Agent(agent)) => return agent.update(app, dir, id, request).await,
+            Some(Lane::Agent(agent)) if request.mode == "ask" => {
+                return agent.ask(app, dir, id, request).await;
+            }
+            Some(Lane::Agent(agent)) => return agent.update(app, dir, id, request, &self.1).await,
             None => {}
         }
         let extra = &request.extra;
         let mut state = self.acquire(extra.explicit_live_request).await;
         let restart = state.thread.is_none() && needs_seed(state.sequence, &extra.turns);
         state.connect().await?;
-        let (wav, map) = clips(app, dir, id, &extra.turns, &state.heard, &self.1).await?;
+        let (wav, map) = prepare_clips(app, dir, id, &extra.turns, &state.heard, &self.1).await?;
         let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
         let prompt = json!({"recovered_transcript":restart.then(||crate::live::meeting_speech(&request.snapshot)),"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
             "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,

@@ -21,10 +21,14 @@ mod astra_delta;
 mod listener;
 pub use astra::{reinterpret_astra, rolling::Rolling};
 pub use astra_agent::{Activity, Agent, Config as AgentConfig, thread_name};
-pub use astra_agent_rpc::{Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
+pub use astra_agent_rpc::{AgentKind, Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;
 pub use astra_delta::{Bill, ToolRequest};
 pub use listener::Listener;
+
+#[cfg(test)]
+pub(crate) const LIVE_NOTE_GUIDES: [&str; 3] =
+    [listener::GUIDE, astra_delta::GUIDE, astra_agent::GUIDE];
 mod proposal;
 pub use proposal::{Review, prepare_review};
 pub enum AstraPass {

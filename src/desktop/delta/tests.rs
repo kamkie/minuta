@@ -28,7 +28,7 @@ const WAIT: Duration = Duration::from_secs(10);
 const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday";
-const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n\n## Order\n\n- 40 trays of salmon";
+const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n\n### Order\n\n- 40 trays of salmon";
 
 pub(in crate::desktop) struct Peer {
     pub(in crate::desktop) stream: BufReader<DuplexStream>,

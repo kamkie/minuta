@@ -171,32 +171,38 @@ Reopen a meeting to read notes, the transcript, or saved questions. **Follow up*
 
 ## Astra meeting notes
 
-To change **when the note is written**, use this section. To check **what was said**, see [Astra transcription](#astra-transcription). Both audio options and text analysis can use online services. [Check what leaves the PC](DATA_AND_COSTS.md#what-leaves-the-pc).
+To change **when the note is written**, use this section. To check **what was said**, see [Astra transcription](#astra-transcription). Audio options and text analysis can use online services. [Check what leaves the PC](DATA_AND_COSTS.md#what-leaves-the-pc).
 
-With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes, open **Models and account → Astra meeting notes**. Each account remembers its choice.
+With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes, open **Models and account → Assistant**. Each account remembers its choice.
 
-- **After Stop** is the default for every account. Astra starts the final note after Stop. Speaker labels can finish in parallel.
-- **Astra Live · one session** uses your local Codex ChatGPT login. Minuta sends batches of eligible speech clips, captions and meeting context to OpenAI. One ephemeral Astra thread checks wording, updates topics and hints, and maintains a readable note in Live notes. At Stop Minuta finishes any outstanding turns and saves the note. An edit that invalidates the note can require another update on that thread. The live option consumes extra plan usage. Questions and voice commands use their existing routes.
-  - **Update only what changed (experimental)** is off by default and applies from the next recording. Astra receives new speech and edits individual captions, topics, questions, hints and note sections, leaving everything else as it was. Your own edits stay protected. With this on, the live session does not propose a meeting goal, save dictated notes or mark action results. Turn it off to return to full note updates.
-- **Astra Agent · Experimental** follows the meeting in a Codex thread that you can continue in Codex Desktop. See [Astra Agent](#astra-agent).
-- **Live drafts · text** is optional. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **After Stop** is the default for every account. Your live analysis model tracks topics and hints. Astra writes the note after Stop. Speaker labels can finish in parallel.
+- **Astra Live** uses your local Codex ChatGPT login. Minuta sends batches of eligible speech clips, captions and meeting context to OpenAI. One ephemeral Astra thread checks wording, updates topics and hints, and maintains a readable note in Live notes. At Stop Minuta finishes any outstanding turns and saves the note. An edit that invalidates the note can require another update on that thread. The live option consumes extra plan usage. Questions and voice commands use their existing routes.
+  - **Delta updates + resegment** is off by default and applies from the next recording. Astra receives new speech and edits individual captions, topics, questions, hints and note sections, leaving everything else as it was. Your own edits stay protected. With this on, the live session does not propose a meeting goal, save dictated notes or mark action results. Turn it off to return to full note updates.
+- **Astra Agent** uses a Codex thread for the meeting and your private questions. You can keep it in Codex Desktop. See [Astra Agent](#astra-agent).
+
+Older profiles retain these modes until you select a new assistant.
+
+- **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
 - **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
 
 ### Astra Agent
 
 This experimental mode uses the ChatGPT plan signed in to Codex on this PC. It is unavailable in private meetings. Astra receives new captions and updates topics, questions, hints and the note in small steps. Your own edits stay protected.
 
-Change these options between recordings:
+You can change the following settings between recordings.
 
 - **Context folder** is where the thread starts. Astra reads the folder's `AGENTS.md` and useful files before the first captions. Without a choice it uses the meeting's own folder.
 - **Web search** is off by default. When it is on, search queries based on the meeting go to the web.
-- **Live audio corrections** use a second, temporary Codex session that receives speech clips and corrects captions. With **Text only** no audio is sent, and Astra corrects captions from their context. If the last clips are not checked within 45 seconds of pressing Stop, including the time to save the recording, Minuta keeps their recognized wording and tells you how many captions were left.
+- **Text only** corrects captions from context. **2-lane audio** (default) sends eligible speech clips to a second, temporary session. It has up to 45 seconds after Stop to finish corrections. **1-session audio** is experimental. The main thread receives the clips and corrects captions directly.
+- **Keep in Codex Desktop** is on by default. Saved threads include private questions and answers. With **1-session audio** they also include audio, which can make the history large. Turn this off to use a temporary thread.
+
+**Ask** waits for the current update and answers in the same thread without changing the note or topics. After Stop, questions resume the saved thread. If Codex Desktop has it open, ask there or close it first. Meetings without a saved thread use the profile's question model after Stop.
 
 During the recording Live notes show what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
-At Stop Minuta saves the note, then tells the thread where the meeting files are. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
+At Stop Minuta saves the note. For persistent sessions it also tells the thread where the meeting files are. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 
-Resuming the recording continues the same thread. Minuta sends it the current transcript once, so it learns about corrections made in between. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
+Resuming the recording with persistence enabled continues the saved thread. Minuta sends it the current transcript once, so it learns about corrections made in between. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
 
 Astra cannot edit files during the meeting. On Windows this mode does not limit reading to the chosen folder and does not block network access by commands. Choose a folder whose instructions you trust.
 

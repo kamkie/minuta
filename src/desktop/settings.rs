@@ -279,6 +279,9 @@ impl Desktop {
         }
         let mut missing = Vec::new();
         for field in MODELS {
+            if !self.uses_model(field, cx) {
+                continue;
+            }
             if field != "speech"
                 && (!self.analysis_enabled() || field == "final_model" && !p.final_notes)
             {

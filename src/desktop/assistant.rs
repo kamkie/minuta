@@ -711,6 +711,7 @@ impl Desktop {
     }
     pub(super) fn can_ask(&self) -> bool {
         !self.session.queued.contains_key("ask")
+            && !self.session.handing_off
             && !self.streams.contains_key("final")
             && self.busy.is_none()
             && !self.session.finishing
@@ -723,7 +724,7 @@ impl Desktop {
             reply: self.reply,
             topic_id: self.session.ask_topic.clone(),
             account: self.prefs.account.clone(),
-            model: self.get("ask_model", cx),
+            model: self.question_model(cx),
         }
     }
     // The pointer can stay in the list while its last timed item is pinned or replaced.
@@ -1550,7 +1551,14 @@ impl Desktop {
         let live_session = (self.recording || self.session.finishing)
             && (mode == "memory" || mode == "final")
             && self.session.drafts.listener.is_some();
-        let model = if live_session {
+        let model = if mode == "ask" && self.agent_questions() {
+            extra.listener = self.question_listener(&id);
+            if self.recording {
+                extra.turns = turns(&sent.snapshot, &sent.rows, 0);
+            }
+            extra.meeting_context = self.get("context", cx);
+            self.question_model(cx)
+        } else if live_session {
             extra.listener = self.session.drafts.listener.clone();
             extra.delta = self.delta_batch();
             extra.explicit_live_request = explicit_live_request;
@@ -1570,7 +1578,7 @@ impl Desktop {
         if mode == "memory" && crate::notes::provider(&model) == "gemini" {
             extra.gemini_cache = Some(self.session.gemini_cache.clone());
         }
-        if !live_session
+        if extra.listener.is_none()
             && (self.recording || self.session.finishing)
             && matches!(mode, "memory" | "ask")
             && crate::notes::provider(&model) == "openai"
@@ -1658,7 +1666,7 @@ impl Desktop {
         if draft.account.is_empty()
             || draft.model.is_empty()
             || self.prefs.account != draft.account
-            || self.get("ask_model", cx) != draft.model
+            || self.question_model(cx) != draft.model
         {
             return Err(t("Choose an account and a model for questions.").into());
         }

@@ -1312,7 +1312,16 @@ async fn assist(
             report.record(mode, request.model.trim(), charge, reply.plan);
             Ok(())
         }) {
-            session.owe("memory", reply.charge);
+            session.owe(
+                if after {
+                    "followup"
+                } else if asking {
+                    "ask"
+                } else {
+                    "memory"
+                },
+                reply.charge,
+            );
             session.notify(error);
         }
     } else {

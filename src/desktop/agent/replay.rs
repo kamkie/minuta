@@ -1,4 +1,4 @@
-//! Opt-in replay of a saved meeting through a persisted Codex thread.
+//! Opt-in replay of a saved meeting through an Astra Agent thread.
 use super::AgentAudio;
 use crate::{
     desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, overlap, replay, sample, source},
@@ -58,7 +58,12 @@ fn entries(history: &str) -> BTreeMap<String, usize> {
 #[gpui_kit::test]
 #[ignore]
 fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
-    let audio = choice::<AgentAudio>("MINUTA_AGENT_AUDIO", &["off", "ephemeral"]);
+    let audio = choice::<AgentAudio>("MINUTA_AGENT_AUDIO", &["off", "ephemeral", "single"]);
+    let persist = match std::env::var("MINUTA_AGENT_PERSIST").as_deref() {
+        Ok("0") => false,
+        Ok("1") | Err(std::env::VarError::NotPresent) => true,
+        _ => panic!("MINUTA_AGENT_PERSIST must be 1 or 0"),
+    };
     let search = choice::<WebSearch>("MINUTA_AGENT_WEB_SEARCH", &["disabled", "cached", "live"]);
     // The copied meeting folder already holds the whole transcript. An agent
     // started there could read ahead, so the default folder is empty.
@@ -70,10 +75,16 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
     let lane = Lane::Agent {
         context,
         audio,
+        persist,
         search,
     };
     let Outcome { meeting, files, .. } = replay(cx, &source(), lane, limit(), |_, _| {});
     println!("meeting copy         {}", files.keep().display());
+    if !persist {
+        assert!(meeting.codex_thread_id.is_none());
+        println!("ephemeral session    no thread saved");
+        return;
+    }
     let thread = meeting.codex_thread().expect("the thread was not saved");
     println!("codex_thread_id      {}", thread.id);
     println!("thread title         {:?}", thread.title);
@@ -86,10 +97,12 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
     println!("rollout              {}", path.display());
     println!("rollout size         {} bytes", history.len());
     println!("rollout entries      {:?}", entries(&history));
-    assert!(
-        !history.contains("data:audio"),
-        "the saved thread contains audio"
-    );
+    if audio != AgentAudio::Single {
+        assert!(
+            !history.contains("data:audio"),
+            "the saved thread contains audio"
+        );
+    }
 }
 
 const ORIENTATION: Duration = Duration::from_millis(200);
@@ -112,6 +125,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
     let lane = Lane::Agent {
         context: cwd.clone(),
         audio: AgentAudio::Off,
+        persist: true,
         search: WebSearch::Disabled,
     };
     let result = replay(cx, from.path(), lane, 45_000, |f, listener| {
@@ -144,7 +158,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
                         heard += 1;
                     }
                     super::tests::update(json!({"transcript_ops":[],"note_ops":[
-                        {"op":"upsert_section","section_id":"stock","heading":"Stock",
+                        {"op":"upsert_section","layer":"note","section_id":"stock","heading":"Stock",
                             "markdown":format!("- {heard} items"),"after_section_id":null}
                     ]}))
                 } else {
@@ -166,7 +180,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
     // The orientation turn is work too, but not a live update.
     assert!(result.active >= result.busy + ORIENTATION / 2);
     assert!(
-        result.doc.summary.ends_with("## Stock\n\n- 9 items"),
+        result.doc.summary.ends_with("### Stock\n\n- 9 items"),
         "{}",
         result.doc.summary
     );

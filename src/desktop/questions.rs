@@ -185,7 +185,7 @@ impl Desktop {
                         format!(
                             "{} · {}",
                             profile(&self.prefs.account),
-                            self.get("ask_model", cx)
+                            self.question_model(cx)
                         ),
                         cx,
                     )),

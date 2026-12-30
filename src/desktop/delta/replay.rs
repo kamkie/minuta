@@ -23,6 +23,7 @@ pub(in crate::desktop) enum Lane {
     Agent {
         context: PathBuf,
         audio: AgentAudio,
+        persist: bool,
         search: WebSearch,
     },
 }
@@ -211,10 +212,12 @@ pub(in crate::desktop) fn replay(
                 Lane::Agent {
                     context,
                     audio,
+                    persist,
                     search,
                 } => {
                     v.prefs.agent_context_dir = Some(context.clone());
                     v.prefs.agent_audio = *audio;
+                    v.prefs.agent_persist = *persist;
                     v.prefs.agent_web_search = *search;
                     "agent"
                 }
@@ -534,7 +537,7 @@ fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::Tes
     assert_eq!(doc.turns.len(), 9);
     assert!(doc.turns.iter().all(|r| r.correction.is_none()));
     assert!(
-        doc.summary.ends_with("## Stock\n\n- 9 items"),
+        doc.summary.ends_with("### Stock\n\n- 9 items"),
         "{}",
         doc.summary
     );

@@ -102,12 +102,13 @@ fn note() -> Value {
         "note_rev",
         json!({
             "op":choice(json!(["set_title","set_tldr","upsert_section","remove_section"]),
-                "set_title: title. set_tldr: markdown. upsert_section: section_id, heading, markdown. remove_section: section_id."),
+                "set_title: title. set_tldr: markdown. upsert_section: layer, section_id, heading, markdown. remove_section: layer, section_id."),
             "title":text("Short meeting title, up to 100 characters."),
             "markdown":text("Body text only. Headings start at ###."),
-            "section_id":text("Stable slug you choose for the section."),
+            "layer":choice(json!(["note","details"]), "note for the concise overview, details for supporting discussion. Defaults to note."),
+            "section_id":text("Stable slug within this layer."),
             "heading":text("Section heading without #."),
-            "after_section_id":text("Place the section after this one. Empty puts it first. Omit to keep its place or append.")
+            "after_section_id":text("Place the section after this one in the same layer. Empty puts it first. Omit to keep its place or append.")
         }),
     )
 }
@@ -255,8 +256,8 @@ pub(in crate::desktop) fn update(captions: bool) -> Value {
         "note_ops":list(&note(), &|p| vec![
             operation(p, "set_title", &["title"], &[]),
             operation(p, "set_tldr", &["markdown"], &[]),
-            operation(p, "upsert_section", &["section_id","heading","markdown"], &["after_section_id"]),
-            operation(p, "remove_section", &["section_id"], &[]),
+            operation(p, "upsert_section", &["layer","section_id","heading","markdown"], &["after_section_id"]),
+            operation(p, "remove_section", &["layer","section_id"], &[]),
         ]),
         "hint_ops":list(&hint(), &|p| vec![
             operation(p, "show", &["kind","text","why","intent"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),

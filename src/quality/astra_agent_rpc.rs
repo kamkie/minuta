@@ -174,8 +174,16 @@ pub enum NamespaceTool {
     Function(Function),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum AgentKind {
+    Persisted,
+    Ephemeral,
+    Followup,
+}
+
 pub enum ThreadMode<'a> {
-    Persisted {
+    Agent {
+        kind: AgentKind,
         allowed_mcp: &'a [&'a str],
         web_search: WebSearch,
     },
@@ -231,6 +239,29 @@ pub struct Turn {
     pub additional_context: Option<BTreeMap<String, Context>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+}
+
+impl ThreadMode<'_> {
+    fn approval(&self) -> Approval {
+        match self {
+            Self::Agent {
+                kind: AgentKind::Followup,
+                ..
+            } => Approval::OnRequest,
+            _ => Approval::Never,
+        }
+    }
+
+    fn ephemeral(&self) -> bool {
+        matches!(
+            self,
+            Self::IsolatedEphemeral { .. }
+                | Self::Agent {
+                    kind: AgentKind::Ephemeral,
+                    ..
+                }
+        )
+    }
 }
 
 impl Rpc {
@@ -460,7 +491,7 @@ impl Rpc {
         let cwd = normalize_cwd(options.cwd)?;
         let mut params = json!({
             "model":options.model, "modelProvider":"openai", "cwd":cwd,
-            "sandbox":"read-only", "approvalPolicy":Approval::Never, "approvalsReviewer":"user",
+            "sandbox":"read-only", "approvalPolicy":options.mode.approval(), "approvalsReviewer":"user",
             "useSearchMcp":false, "config":{"notify":[]}, "developerInstructions":options.instructions
         });
         if let Some(roots) = options.runtime_workspace_roots {
@@ -479,18 +510,26 @@ impl Rpc {
             "thread/start"
         };
         let policy = match &options.mode {
-            ThreadMode::Persisted {
+            ThreadMode::Agent {
+                kind,
                 allowed_mcp,
                 web_search,
             } => {
+                if options.mode.ephemeral() && resume.is_some()
+                    || *kind == AgentKind::Followup && resume.is_none()
+                {
+                    return Err(Fault::Protocol("invalid agent session"));
+                }
                 let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {
                     params["config"]["mcp_servers"] = Value::Object(disabled.clone());
                 }
                 if resume.is_none() {
-                    params["ephemeral"] = json!(false);
-                    params["historyMode"] = json!("paginated");
+                    params["ephemeral"] = json!(options.mode.ephemeral());
+                    if !options.mode.ephemeral() {
+                        params["historyMode"] = json!("paginated");
+                    }
                     params["serviceName"] = json!("minuta_astra_agent");
                 }
                 Some((*allowed_mcp, disabled))
@@ -759,14 +798,14 @@ fn verify_thread(
     let isolated = matches!(options.mode, ThreadMode::IsolatedEphemeral { .. });
     let effective = normalize_cwd(Path::new(nonempty(&response["cwd"], "cwd")?))?;
     if expected.is_some_and(|expected| id != expected)
-        || response["thread"]["ephemeral"] != isolated
-        || (isolated && response["isolatedDynamicTools"] != true)
+        || response["thread"]["ephemeral"] != options.mode.ephemeral()
+        || (response["isolatedDynamicTools"] == true) != isolated
         || response["model"] != options.model
         || response["modelProvider"] != "openai"
         || !same_cwd(&effective, cwd)
         || response["sandbox"]["type"] != "readOnly"
         || response["sandbox"]["networkAccess"] != false
-        || response["approvalPolicy"] != "never"
+        || response["approvalPolicy"] != json!(options.mode.approval())
         || response["approvalsReviewer"] != "user"
     {
         return Err(Fault::Protocol("effective thread settings"));

@@ -105,7 +105,8 @@ fn options(cwd: &Path) -> ThreadOptions<'_> {
         cwd,
         runtime_workspace_roots: None,
         instructions: "Use the supplied context.",
-        mode: ThreadMode::Persisted {
+        mode: ThreadMode::Agent {
+            kind: AgentKind::Persisted,
             allowed_mcp: &[],
             web_search: WebSearch::Disabled,
         },
@@ -151,7 +152,8 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
     let roots = [cwd.join("docs")];
     let mut options = options(&cwd);
     options.runtime_workspace_roots = Some(&roots);
-    options.mode = ThreadMode::Persisted {
+    options.mode = ThreadMode::Agent {
+        kind: AgentKind::Persisted,
         allowed_mcp: &["allowed"],
         web_search: WebSearch::Cached,
     };
@@ -278,7 +280,8 @@ async fn resume_rename_update_inject_and_delete() {
     let (rpc, _, mut peer, _) = connect(WAIT);
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
-    options.mode = ThreadMode::Persisted {
+    options.mode = ThreadMode::Agent {
+        kind: AgentKind::Persisted,
         allowed_mcp: &[],
         web_search: WebSearch::Live,
     };
@@ -741,7 +744,8 @@ async fn slow_allowed_server_does_not_delay_disabled_server_checks_on_start_or_r
     let (rpc, _, mut peer, _) = connect(WAIT);
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
-    options.mode = ThreadMode::Persisted {
+    options.mode = ThreadMode::Agent {
+        kind: AgentKind::Persisted,
         allowed_mcp: &["slow"],
         web_search: WebSearch::Disabled,
     };
@@ -1128,4 +1132,30 @@ async fn shutdown_is_bounded_even_if_the_peer_stops_reading() {
         rpc.shutdown_with_timeout(Duration::from_millis(40)).await,
         Err(Fault::Timeout)
     );
+}
+
+#[tokio::test]
+#[ignore = "installed Codex CLI and ChatGPT login, zero model turns"]
+async fn ephemeral_agent_handshake() {
+    let cwd = std::env::current_dir().unwrap();
+    let (rpc, _events) = Rpc::launch(&cwd, Handler(Default::default()), LaunchOptions::default())
+        .await
+        .unwrap();
+    let thread = rpc
+        .start_thread(
+            &ThreadOptions {
+                model: crate::quality::astra_api::MODEL,
+                mode: ThreadMode::Agent {
+                    kind: AgentKind::Ephemeral,
+                    allowed_mcp: &[],
+                    web_search: WebSearch::Cached,
+                },
+                ..options(&cwd)
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rpc.unsubscribe(&thread.id).await.unwrap();
+    rpc.shutdown().await.unwrap();
 }
