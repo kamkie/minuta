@@ -32,15 +32,13 @@ impl<'a> Citations<'a> {
         if quote.trim().is_empty() {
             return TranscriptTurn::presentation_index(self.rows, id);
         }
-        if source.visible().contains(quote) {
-            return Some(i);
-        }
+        let here = source.visible().contains(quote);
         let current = source.resegment.as_ref().map(|s| &s.group);
         let prior = source
             .prior_groups
             .iter()
             .filter_map(|(&k, ids)| source.prior_evidence.get(k)?.contains(quote).then_some(ids));
-        if current.is_none() && prior.clone().next().is_none() {
+        if current.is_none() && (here || prior.clone().next().is_none()) {
             // Ordinary wording corrections still link to the physical turn.
             return Some(i);
         }
@@ -58,8 +56,25 @@ impl<'a> Citations<'a> {
                     (row.resegment.as_ref()?.group == *ids).then_some(row)
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // A correction can remove every literal match. A complete join
+            // still identifies the caption unless Undo restored other sources.
+            let mut visible = group.iter().filter(|row| !row.hidden());
+            if let Some(only) = visible.next()
+                && visible.next().is_none()
+                && prior.clone().flatten().all(|member| ids.contains(member))
+            {
+                return self.positions.get(&only.turn_id).copied();
+            }
             if let Some(target) = agent_tools::moved_quote(&group, source, quote) {
+                // Identical words can move out while another occurrence
+                // moves in. We don't know which version the citation used.
+                if here && target != id {
+                    return None;
+                }
                 return self.positions.get(&target).copied();
+            }
+            if here {
+                return Some(i);
             }
             if group
                 .iter()
