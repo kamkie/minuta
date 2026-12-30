@@ -2385,18 +2385,85 @@ fn timeline_citations_keep_corrected_quotes_on_the_only_visible_caption() {
     }
 }
 
+fn repeated_agreement(first: &str) -> Live {
+    let mut live = aligned(&[first, "Agreed. Ship", "it. Agreed."]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(
+        &[1, 2, 3],
+        &[&format!("{first} Agreed."), "Ship it. Agreed."],
+    );
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    live
+}
+
 #[test]
 fn timeline_citations_leave_conflicting_occurrences_unlinked() {
     use crate::desktop::citations::Citations;
-    let mut live = aligned(&["Yes.", "Agreed. Ship", "it. Agreed."]);
-    let rev = live.rev("transcript_rev");
-    let op = boundary(&[1, 2, 3], &["Yes. Agreed.", "Ship it. Agreed."]);
-    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let live = repeated_agreement("Yes.");
     let targets = Citations::new(&live.rows);
     assert_eq!(targets.resolve(2, "Agreed."), None);
     assert_eq!(targets.resolve(2, "Ship"), Some(1));
     assert_eq!(targets.resolve(3, "Agreed."), Some(1));
+}
+
+fn check_edited_agreement(rows: &[TranscriptTurn]) {
+    let targets = crate::desktop::citations::Citations::new(rows);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(3, "it"), Some(1));
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+}
+
+#[test]
+fn timeline_citations_after_editing_another_caption() {
+    let mut live = repeated_agreement("Yes.");
+    live.rows[0].edit_wording("Yes, Bob. Agreed.".into());
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_editing_the_cited_caption() {
+    let mut live = repeated_agreement("Yes.");
+    live.rows[1].edit_wording("Ship it now. Agreed.".into());
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_astra_corrects_a_join() {
+    let mut live = repeated_agreement("Yse.");
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":1,"heard":"Yse","likely":"Yes",
+        "reason":"Spelling","confidence":0.99});
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.rows[0].visible(), "Yes. Agreed.");
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_undo_of_a_repeated_quote() {
+    let mut live = repeated_agreement("Yes.");
+    for row in &mut live.rows {
+        row.unjoin();
+    }
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(2, "it."), Some(2));
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+}
+
+#[test]
+fn timeline_citations_keep_unique_destinations_after_a_later_edit() {
+    let mut live = aligned(&["Due", "Friday. Budget", "ten"]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Due Friday.", "Budget ten"]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    live.rows[0].edit_wording("Due by Friday.".into());
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Friday."), Some(0));
+    assert_eq!(targets.resolve(2, "Budget"), Some(1));
+    assert_eq!(targets.resolve(3, "ten"), Some(1));
 }
 
 #[test]
