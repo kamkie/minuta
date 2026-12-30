@@ -3785,7 +3785,7 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
         };
         let heard = (4_000, "Add a task to book a van".to_owned());
         let (entries, feedback, tasks) = speak("Add a tusk");
-        assert_eq!(entries, [heard.clone()]);
+        assert_eq!(entries, std::slice::from_ref(&heard));
         assert_eq!(feedback.0, heard.1);
         assert_eq!(tasks, 1);
         let (entries, feedback, _) = speak("");
