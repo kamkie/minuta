@@ -2355,6 +2355,51 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
 }
 
 #[test]
+fn timeline_citations_keep_corrected_quotes_on_the_only_visible_caption() {
+    use crate::desktop::citations::Citations;
+    for correct_first in [true, false] {
+        let mut live = aligned(&["Ship Fridy", "after lunch"]);
+        let rev = live.rev("transcript_rev");
+        let ops = if correct_first {
+            json!([
+                {"op":"correct","turn_id":1,"heard":"Fridy","likely":"Friday",
+                    "reason":"Spelling","confidence":0.99},
+                boundary(&[1, 2], &["Ship Friday after lunch"])
+            ])
+        } else {
+            json!([boundary(&[1, 2], &["Ship Fridy after lunch"])])
+        };
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":ops}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        if !correct_first {
+            live.rows[0].edit_wording("Ship Friday after lunch".into());
+        }
+        assert!(live.rows[1].hidden());
+        assert_eq!(live.rows[0].visible(), "Ship Friday after lunch");
+        let targets = Citations::new(&live.rows);
+        assert_eq!(targets.resolve(1, "Ship Fridy"), Some(0), "{correct_first}");
+        assert_eq!(targets.resolve(1, "unrelated"), None);
+        if !correct_first {
+            assert_eq!(targets.resolve(1, "Ship Fridy after lunch"), Some(0));
+        }
+    }
+}
+
+#[test]
+fn timeline_citations_leave_conflicting_occurrences_unlinked() {
+    use crate::desktop::citations::Citations;
+    let mut live = aligned(&["Yes.", "Agreed. Ship", "it. Agreed."]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Yes. Agreed.", "Ship it. Agreed."]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(3, "Agreed."), Some(1));
+}
+
+#[test]
 fn timeline_citations_disambiguate_by_position_or_stay_unlinked() {
     use crate::desktop::citations::Citations;
     let mut live = aligned(&["Wait", "go", "go again", "go"]);

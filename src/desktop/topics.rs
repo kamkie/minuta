@@ -935,6 +935,7 @@ impl Desktop {
             // contribute to several visible captions and vice versa.
             let mut proofs = BTreeMap::<usize, Proof>::new();
             let mut legacy = vec![];
+            let mut unlinked_revisions = BTreeMap::<&str, Vec<&str>>::new();
             let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 if let Some(index) = sources.resolve(fact.turn_id, &fact.quote) {
@@ -1054,19 +1055,21 @@ impl Desktop {
                 let Some(quote) = r["quote"].as_str().or_else(|| r["text"].as_str()) else {
                     continue;
                 };
-                if let Some(index) = sources.proof(r) {
+                let revisions = if let Some(index) = sources.proof(r) {
                     let proof = proofs.entry(index).or_insert_with(|| Proof {
                         scope: format!("topic-{n}/proof-{}/", i + 1),
                         ..Default::default()
                     });
                     proof.quotes.push(quote);
-                    if let Some(revisions) = r["revisions"].as_array() {
-                        proof
-                            .revisions
-                            .extend(revisions.iter().filter_map(Value::as_str));
+                    &mut proof.revisions
+                } else {
+                    if !legacy.contains(&quote) {
+                        legacy.push(quote);
                     }
-                } else if !legacy.contains(&quote) {
-                    legacy.push(quote);
+                    unlinked_revisions.entry(quote).or_default()
+                };
+                if let Some(previous) = r["revisions"].as_array() {
+                    revisions.extend(previous.iter().filter_map(Value::as_str));
                 }
             }
             if !item.quote.is_empty()
@@ -1174,7 +1177,19 @@ impl Desktop {
                             );
                         }
                     }
-                    for quote in legacy {
+                    for (i, quote) in legacy.into_iter().enumerate() {
+                        if let Some(revisions) =
+                            unlinked_revisions.get(quote).filter(|r| !r.is_empty())
+                        {
+                            let text = revisions.join(" · ");
+                            log = log.child(
+                                self.small(text.clone())
+                                    .id(format!("topic-{n}/revisions-{i}"))
+                                    .aria_label(text)
+                                    .test_support()
+                                    .whitespace_normal(),
+                            );
+                        }
                         log = log.child(self.small(quote.to_owned()));
                     }
                     card = card.child(log);
