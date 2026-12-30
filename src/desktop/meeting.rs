@@ -796,6 +796,7 @@ impl Desktop {
                     .gap_1()
                     .children(preview.lines().enumerate().map(|(index, line)| {
                         let (speaker, words) = line.split_once(" · ").unwrap_or(("", line));
+                        let draft_color = voice_color(live::local(speaker), cx);
                         div()
                             .id(("draft", index))
                             .aria_label(if speaker == "Ja" {
@@ -813,7 +814,7 @@ impl Desktop {
                             .bg(c.secondary)
                             .rounded(px(5.))
                             .border_l_2()
-                            .border_color(c.primary)
+                            .border_color(draft_color)
                             .px_1p5()
                             .py_0p5()
                             .min_h(px(25.))
@@ -822,14 +823,14 @@ impl Desktop {
                                     .w(px(42.))
                                     .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(c.primary)
+                                    .text_color(draft_color)
                                     .font_family("Consolas")
                                     .child(t("Now")),
                             )
                             .child(
                                 div()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(c.primary)
+                                    .text_color(draft_color)
                                     .max_w(relative(0.35))
                                     .truncate()
                                     .child(if speaker == "Ja" {
@@ -1382,13 +1383,8 @@ impl Desktop {
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
         let wide = width >= 1200. && a && n && !self.ui.folded;
-        let mut head = column()
-            .flex_shrink_0()
-            .px_2p5()
-            .mt_2p5()
-            .pb(px(6.))
-            .child(self.deck(width, h, cx));
-        let mut header_height = if h <= 700. { 105. } else { 123. };
+        let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
+        let mut header_height = if h <= 700. { 89. } else { 107. };
         if let Some(warning) = self.audio_warning(cx) {
             head = head.child(warning);
             header_height += 22.;

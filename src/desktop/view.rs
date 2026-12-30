@@ -688,13 +688,14 @@ impl Desktop {
             .flex()
             .flex_shrink_0()
             .text_color(c.foreground)
-            .border_1()
-            .border_color(c.border)
             .map(|d| {
                 if live {
-                    d.rounded_md().bg(c.popover)
+                    d.border_t_1().border_color(c.border).bg(c.background)
                 } else {
-                    d.rounded(px(21.)).bg(c.primary.opacity(0.08))
+                    d.border_1()
+                        .border_color(c.border)
+                        .rounded(px(21.))
+                        .bg(c.primary.opacity(0.08))
                 }
             });
         let wave_h = if live {

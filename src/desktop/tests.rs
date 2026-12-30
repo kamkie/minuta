@@ -2693,6 +2693,23 @@ fn live_interleaved_turns(cx: &mut TestAppContext) {
             w.find(("draft", 0usize)).label(),
             w.find(("draft", 1usize)).label()
         );
+        let colors = [
+            super::meeting::voice_color(true, cx),
+            super::meeting::voice_color(false, cx),
+        ];
+        let scale = w.scale_factor();
+        for (i, expected) in colors.into_iter().enumerate() {
+            let bounds = w.find(("draft", i)).bounds();
+            assert!(
+                w.painted_quads().iter().any(|q| {
+                    let b = q.bounds.map(|v| px(f64::from(v) as f32 / scale));
+                    (b.origin.x - bounds.origin.x).abs() <= px(1.)
+                        && (b.origin.y - bounds.origin.y).abs() <= px(1.)
+                        && q.border_color == expected
+                }),
+                "draft {i} should match channel color"
+            );
+        }
     });
 }
 
