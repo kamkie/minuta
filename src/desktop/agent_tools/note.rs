@@ -197,7 +197,7 @@ impl Note {
         parts.join("\n\n")
     }
 
-    pub(super) fn state(&self, full: bool) -> Value {
+    pub(in crate::desktop) fn state(&self, full: bool) -> Value {
         let sections = [Layer::Note, Layer::Details]
             .into_iter()
             .flat_map(|layer| self.sections(layer).iter().map(move |s| (layer, s)))

@@ -1080,7 +1080,8 @@ impl Desktop {
             }
             // A partial caption can enrich a request, but only committed speech
             // and explicit events (including pending drafts) schedule work.
-            let due = self.session.qa_due.is_some()
+            // Agent Q&A already lives on this thread. Fold it into the next batch.
+            let due = self.agent().is_none() && self.session.qa_due.is_some()
                 || self.session.hint_requested
                 || self.session.urgent
                 || self.session.hint_due.is_some_and(|at| ms >= at)
@@ -1186,7 +1187,7 @@ impl Desktop {
             && !self.session.urgent
             && !self.session.deferred_question
             && !self.session.hint_requested
-            && self.session.qa_due.is_none()
+            && (self.agent().is_some() || self.session.qa_due.is_none())
             && !self.session.direction_pending
             && self.session.retry_analysis_at.is_none()
             && !self.follow_up_ready()

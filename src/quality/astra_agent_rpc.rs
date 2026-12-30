@@ -186,6 +186,7 @@ pub enum ThreadMode<'a> {
         kind: AgentKind,
         allowed_mcp: &'a [&'a str],
         web_search: WebSearch,
+        fast: bool,
     },
     IsolatedEphemeral {
         base_instructions: String,
@@ -514,6 +515,7 @@ impl Rpc {
                 kind,
                 allowed_mcp,
                 web_search,
+                fast,
             } => {
                 if options.mode.ephemeral() && resume.is_some()
                     || *kind == AgentKind::Followup && resume.is_none()
@@ -521,6 +523,7 @@ impl Rpc {
                     return Err(Fault::Protocol("invalid agent session"));
                 }
                 let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
+                params["serviceTier"] = json!(fast.then_some("fast"));
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {
                     params["config"]["mcp_servers"] = Value::Object(disabled.clone());
@@ -605,6 +608,17 @@ impl Rpc {
     pub async fn set_name(&self, id: &str, name: &str) -> Result<()> {
         self.call("thread/name/set", json!({"threadId":id,"name":name}))
             .await?;
+        Ok(())
+    }
+
+    pub async fn set_fast(&self, id: &str, fast: bool) -> Result<()> {
+        self.call(
+            "thread/settings/update",
+            json!({
+                "threadId": id, "serviceTier": fast.then_some("fast")
+            }),
+        )
+        .await?;
         Ok(())
     }
 

@@ -209,6 +209,7 @@ fn forbidden(method: &str, p: &Value) -> bool {
 
 /// One tool call waiting for the thread that owns the meeting.
 pub struct ToolRequest {
+    pub private_command: bool,
     pub(super) call: ToolCall,
     pub(super) grant: Arc<Grant>,
     pub(super) reply: oneshot::Sender<Value>,
@@ -260,7 +261,12 @@ impl ToolHandler for Bridge {
             .ok_or(NOT_RUNNING)?;
         let (reply, response) = oneshot::channel();
         self.calls
-            .send(ToolRequest { call, grant, reply })
+            .send(ToolRequest {
+                call,
+                grant,
+                reply,
+                private_command: false,
+            })
             .map_err(|_| "The meeting is closed")?;
         let reply = response.await.map_err(|_| "The meeting is closed")?;
         Ok(vec![Content::Text {
@@ -585,7 +591,7 @@ impl Connection {
             .watch
             .as_ref()
             .filter(|_| self.mode != "followup")
-            .map(|watch| watch.begin(self.mode == "ask"));
+            .map(|watch| watch.begin(self.mode == "ask" || self.mode == "voice"));
         loop {
             tokio::select! {
                 event = self.events.recv() => {

@@ -161,6 +161,17 @@ impl Desktop {
                 },
             ));
         }
+        if let Some((words, result)) = &self.session.command_feedback {
+            answers = answers.child(
+                column()
+                    .id("command-result")
+                    .test_support()
+                    .gap_1()
+                    .child(self.small(tr("Private command", "Polecenie prywatne")))
+                    .child(words.clone())
+                    .child(div().whitespace_normal().child(result.clone())),
+            );
+        }
         let mut d = column()
             .flex_1()
             .gap_1p5()
@@ -310,6 +321,39 @@ impl Desktop {
                 true
             });
         let image = self.session.image.is_some();
+        if self.session.editing_command.is_some() {
+            let run = tr("Run edited command", "Wykonaj poprawione polecenie");
+            return d
+                .child(self.small(tr(
+                    "Private command · Enter runs · Esc detaches",
+                    "Polecenie prywatne · Enter wykonuje · Esc odłącza",
+                )))
+                .child(editor)
+                .child(
+                    row()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(self.button(
+                            A::Reply(None),
+                            tr("Switch to question", "Zmień na pytanie"),
+                            cx,
+                        ))
+                        .child(
+                            self.control(
+                                A::Ask,
+                                run,
+                                false,
+                                self.can_ask()
+                                    && !image
+                                    && !self.session.voice_pending
+                                    && !self.get("question", cx).trim().is_empty(),
+                                cx,
+                            )
+                            .primary()
+                            .label(run),
+                        ),
+                );
+        }
         d.child(editor)
             .child(
                 self.small(

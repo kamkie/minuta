@@ -126,6 +126,7 @@ impl Desktop {
     }
     pub(super) fn toggle(&self, id: Flag, label: &str, on: bool, cx: &Context<Self>) -> Switch {
         let enabled = match id {
+            Flag::AgentFast => self.agent_settings_enabled(),
             Flag::Analysis | Flag::AutoRepair | Flag::AstraDelta | Flag::AgentPersist => {
                 self.idle()
             }
@@ -326,14 +327,6 @@ impl Desktop {
         let analysis = self.analysis_enabled();
         let top = if self.recording {
             let mut items = vec![];
-            if analysis {
-                items.push((
-                    A::Panel(Page::Ask),
-                    Glyph::MessageSquareText,
-                    "Questions",
-                    self.ui.visible(Page::Ask),
-                ));
-            }
             items.push((
                 A::HideTranscript,
                 Glyph::FileText,
@@ -355,6 +348,14 @@ impl Desktop {
                 "Metrics",
                 self.prefs.metrics,
             ));
+            if analysis {
+                items.push((
+                    A::Panel(Page::Ask),
+                    Glyph::MessageSquareText,
+                    "Questions",
+                    self.ui.visible(Page::Ask),
+                ));
+            }
             items
         } else {
             vec![(
@@ -1053,6 +1054,7 @@ impl Render for Desktop {
         let c = cx.theme().colors;
         let width = f32::from(w.viewport_size().width);
         let h = f32::from(w.viewport_size().height);
+        self.refresh_lanes(cx);
         self.ui.width = Workspace::width(width, self.prefs.panel_width);
         let side = if self.sidebar {
             self.ui.sidebar(width)

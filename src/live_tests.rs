@@ -2316,3 +2316,45 @@ fn live_correction_saved_without_its_rows_is_taken_back() {
     assert!(doc.transcript.contains("Rice") && doc.transcript.contains("Delivery"));
     assert!(doc.turns.iter().all(|r| r.manual_edit.is_none()));
 }
+
+#[tokio::test]
+async fn private_command_keeps_only_complete_short_pcm_even_if_initial_recognition_fails() {
+    for (samples, retain, incomplete, expected) in [
+        (4800, true, false, true),
+        (4800, false, false, false),
+        (4800, true, true, false),
+        (720001, true, false, false),
+    ] {
+        let (sender, packets) = tokio::sync::mpsc::channel(2);
+        sender
+            .send(crate::audio::Packet {
+                source: 0,
+                ms: 0,
+                pcm: vec![31; samples],
+            })
+            .await
+            .unwrap();
+        sender
+            .send(crate::audio::Packet {
+                source: 0,
+                ms: 200,
+                pcm: vec![47; 1200],
+            })
+            .await
+            .unwrap();
+        drop(sender);
+        let audio = crate::audio::PrivateAudio {
+            packets,
+            incomplete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(incomplete)),
+        };
+        let mut settings = config();
+        settings.model = crate::cohere::ID.into();
+        let feed = Feed::default();
+        let (result, clip) = dictate(audio, settings, &feed, None, retain).await;
+        assert!(result.is_err());
+        assert_eq!(clip.is_some(), expected);
+        if let Some(clip) = clip {
+            assert_eq!(clip, [vec![31; samples], vec![47; 1200]].concat());
+        }
+    }
+}

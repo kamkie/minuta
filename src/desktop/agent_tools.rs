@@ -343,6 +343,47 @@ impl Engine {
                 .map(|q| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}))
         });
         state["open_questions"] = questions.collect();
+        let revised = m
+            .rows
+            .iter()
+            .zip(m.transcript.lines())
+            .filter(|(r, line)| {
+                !r.hidden()
+                    && !r.private_audio
+                    && !crate::live::muted_line(line)
+                    && (r.raw_text != r.visible() || !r.prior_evidence.is_empty())
+            })
+            .map(|(r, _)| (r.turn_id, r))
+            .collect::<BTreeMap<_, _>>();
+        let mut sources = Vec::new();
+        for topic in &m.topics.topics {
+            for q in topic.questions.iter().filter(|q| q.pending()) {
+                for proof in &q.sources {
+                    if let Some(row) = proof["turn_id"].as_u64().and_then(|id| revised.get(&id))
+                        && proof["quote"]
+                            .as_str()
+                            .is_some_and(|s| !row.visible().contains(s))
+                    {
+                        sources.push(json!({"topic_id":topic_key(topic),"question_id":q.question_id,"turn_id":row.turn_id,"caption":row.visible(),"text":q.text}));
+                    }
+                }
+            }
+            for fact in topic
+                .related
+                .iter()
+                .filter(|h| h.kind != crate::store::Kind::Question)
+            {
+                if let Some(row) = revised
+                    .get(&fact.turn_id)
+                    .filter(|r| !r.visible().contains(&fact.quote))
+                {
+                    sources.push(json!({"topic_id":topic_key(topic),"entry_id":fact.entry_id,"turn_id":fact.turn_id,"caption":row.visible(),"text":fact.text}));
+                }
+            }
+        }
+        if !sources.is_empty() {
+            state["revised_sources"] = json!(sources);
+        }
         state["hints"] = cues::active(m.topics, m.hints)
             .into_iter()
             .map(|h| json!({"hint_id":h["hint_id"],"text":h["text"]}))

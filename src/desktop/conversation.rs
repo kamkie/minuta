@@ -346,6 +346,55 @@ fn update_question(
     true
 }
 
+/// Keep topic-level evidence in step with an atomic source revision. Shared
+/// quotes still support other items and must stay in the timeline.
+pub(super) fn revise_source(item: &mut Topic, turn: &Value, old: &str, replacement: Option<&str>) {
+    let matches = |v: &Value| v["turn_id"] == turn["turn_id"] && v["quote"] == old;
+    let shared = item.questions.iter().any(|q| q.sources.iter().any(matches))
+        || item
+            .related
+            .iter()
+            .any(|h| turn["turn_id"] == h.turn_id && h.quote == old);
+    item.fields.remove("summary");
+    if !shared {
+        for key in ["question", "asked", "evidence"] {
+            if item.fields.get(key).is_some_and(matches) {
+                if let Some(quote) = replacement {
+                    item.fields.insert(key.into(), evidence(turn, quote));
+                } else {
+                    item.fields.remove(key);
+                }
+                if key == "evidence" {
+                    item.quote = replacement.unwrap_or_default().into();
+                    item.detail.clear();
+                    item.fields.remove("intent");
+                    for field in ["known", "gaps"] {
+                        item.fields.remove(field);
+                    }
+                }
+            }
+        }
+        if let Some(history) = item
+            .fields
+            .get_mut("timeline")
+            .and_then(Value::as_array_mut)
+        {
+            history.retain_mut(|v| {
+                if !matches(v) {
+                    return true;
+                }
+                if let Some(quote) = replacement {
+                    v["quote"] = json!(quote);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+    sync_questions(item);
+}
+
 pub(super) fn sync_questions(item: &mut Topic) {
     if item.fields.get("manual") == Some(&Value::Bool(true)) {
         return;
@@ -893,7 +942,8 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
         v["index"].as_u64().map(|n| n as usize)
     };
     let Some(i) = index.filter(|&i| {
-        rows.get(i).is_some_and(|r| r.supports(quote))
+        rows.get(i)
+            .is_some_and(|r| r.supports(quote) || r.visible().contains(quote))
             && lines.get(i).is_some_and(|l| {
                 let (time, speaker, _) = actions::split_line(l);
                 !crate::live::muted_line(l)
@@ -1006,8 +1056,11 @@ pub(super) fn reconcile_turns(
         }
     }
     state.highlights.retain(|h| {
-        rows.iter()
-            .any(|r| !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.supports(&h.quote))
+        rows.iter().any(|r| {
+            !muted.contains(&r.turn_id)
+                && r.turn_id == h.turn_id
+                && (r.supports(&h.quote) || r.visible().contains(&h.quote))
+        })
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
@@ -1031,7 +1084,9 @@ pub(super) fn reconcile_turns(
         }
         topic.related.retain(|h| {
             rows.iter().any(|r| {
-                !muted.contains(&r.turn_id) && r.turn_id == h.turn_id && r.supports(&h.quote)
+                !muted.contains(&r.turn_id)
+                    && r.turn_id == h.turn_id
+                    && (r.supports(&h.quote) || r.visible().contains(&h.quote))
             })
         });
         if let Some(rows_history) = topic

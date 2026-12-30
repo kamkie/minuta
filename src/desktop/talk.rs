@@ -357,28 +357,41 @@ impl Desktop {
             feed: feed.clone(),
             release: Some(tx),
         });
+        let correction = (destination == Destination::Command
+            && self.agent().is_some()
+            && self.prefs.agent_audio != agent::AgentAudio::Off)
+            .then(|| self.id.clone())
+            .flatten();
         let worker = feed.clone();
         let generation = self.generation;
         self.message.clear();
         self.task(
             w, cx,
-            move |_| async move {
-                let listen = live::dictate(audio, settings, &worker, engine);
+            move |b| async move {
+                let listen = live::dictate(audio, settings.clone(), &worker, engine,correction.is_some());
                 tokio::pin!(listen);
-                let result = tokio::select! {
+                let (result,clip) = tokio::select! {
                     result = &mut listen => {
                         // Even a failed connection must keep the microphone isolated until release.
-                        let _ = rx.await;
+                        if rx.await.is_err(){return Ok(Ok(String::new()));}
                         result
                     },
                     released = &mut rx => match released {
-                        Err(_) => Ok(String::new()),
+                        Err(_) => (Ok(String::new()),None),
                         Ok(()) => tokio::time::timeout(Duration::from_secs(60),listen)
-                            .await.unwrap_or_else(|_| Err(tr("Voice input timed out.", "Upłynął czas rozpoznawania mowy.").into()))
+                            .await.unwrap_or_else(|_| (Err(tr("Voice input timed out.", "Upłynął czas rozpoznawania mowy.").into()),None))
                     }
                 };
                 let ms = worker.lock().unwrap().sent_ms[0];
                 meeting.lock().unwrap().sent_ms[0] += ms;
+                if let (Some(id),Some(pcm))=(correction,clip) {
+                    let dir=store::folder(&b.root,&id)?;
+                    let provisional=result.as_deref().unwrap_or_default();
+                    let reading=crate::quality::read_clip(&pcm,&settings,Some(provisional),|charge|{
+                        crate::update_bill(&b,&dir,&id,|report|{report.astra(charge,true);Ok(())})
+                    }).await;
+                    return Ok(reading.or(result));
+                }
                 Ok(result)
             },
             move |v, result, w, cx| {
@@ -406,7 +419,8 @@ impl Desktop {
         };
         if talk.holding {
             if let Some(s) = self.backend.recording.lock().unwrap().as_ref() {
-                s.recorder.release();
+                s.recorder
+                    .release(!cancel && talk.destination == Destination::Command);
             }
             talk.holding = false;
             if !cancel && let Some(tx) = talk.release.take() {
@@ -417,6 +431,32 @@ impl Desktop {
             self.session.talk = None;
         }
         cx.notify();
+    }
+
+    pub(super) fn run_edited_command(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let words = self.get("question", cx).trim().to_owned();
+        if self.session.voice_pending
+            || !self.can_ask()
+            || words.is_empty()
+            || self.session.image.is_some()
+        {
+            return Ok(());
+        }
+        self.dispatch_voice(
+            self.ms(),
+            Destination::Command,
+            words,
+            self.voice_target(cx),
+            w,
+            cx,
+        )?;
+        self.session.editing_command = None;
+        self.set("question", "", w, cx);
+        Ok(())
     }
 
     pub(super) fn interpret_turn(
@@ -437,6 +477,40 @@ impl Desktop {
             return Ok(());
         };
         let command_ms = self.ms();
+        if let Some(agent) = self.agent().cloned().filter(|_| self.recording) {
+            if self.paused || self.session.stopping || !self.can_ask() {
+                return Err(tr(
+                    "Voice commands unavailable.",
+                    "Polecenia głosowe są niedostępne.",
+                )
+                .into());
+            }
+            let generation = self.generation;
+            self.session.voice_pending = true;
+            self.session.command_feedback = Some((
+                text.clone(),
+                tr("Running command…", "Wykonuję polecenie…").into(),
+            ));
+            if !self.ui.visible(Page::Ask) {
+                self.select_panel(Page::Ask, w, cx);
+            }
+            let words = text.clone();
+            self.task(w,cx,move |b| async move {
+                let dir=store::folder(&b.root,&id)?;
+                agent.command(&b,&dir,&id,words).await.map_err(crate::notes::Failure::message)
+            },move |v,result,_,_| {
+                if generation!=v.generation {return;}
+                v.session.voice_pending=false;
+                let feedback=match result {
+                    Ok((answer,receipts))=>command_result(answer,&receipts),
+                    Err(error)=>error
+                };
+                v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"action":"astra_agent"}));
+                v.session.command_feedback=Some((text,feedback));
+                v.ui.answer_scroll.scroll_to_bottom();
+            });
+            return Ok(());
+        }
         let model = self.get("memory_model", cx);
         let generation = self.generation;
         let account = target.account.clone();
@@ -750,4 +824,36 @@ impl Desktop {
             UseTurn::Command => self.interpret_turn(text, self.voice_target(cx), w, cx),
         }
     }
+}
+
+fn command_result(answer: Option<String>, receipts: &Value) -> String {
+    let mut lines = Vec::new();
+    let mut rejected = 0;
+    for (field, label) in [
+        ("note_ops", tr("Working note", "Notatka robocza")),
+        ("board_ops", tr("Topics", "Tematy")),
+        ("hint_ops", tr("Hints", "Podpowiedzi")),
+    ] {
+        if let Some(rows) = receipts[field].as_array() {
+            let ok = rows.iter().filter(|row| row["status"] == "ok").count();
+            rejected += rows.len() - ok;
+            if ok > 0 {
+                lines.push(format!("{label} · {ok} {}", tr("applied", "zastosowano")));
+            }
+        } else if !receipts[field].is_null() {
+            rejected += 1;
+        }
+    }
+    if rejected > 0 {
+        lines.push(format!(
+            "{} · {rejected}",
+            tr("Changes rejected", "Odrzucone zmiany")
+        ));
+    } else if let Some(answer) = answer.filter(|a| !a.trim().is_empty()) {
+        lines.push(answer);
+    }
+    if lines.is_empty() {
+        lines.push(tr("No changes applied.", "Nie wprowadzono zmian.").into());
+    }
+    lines.join("\n")
 }

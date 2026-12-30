@@ -537,6 +537,7 @@ pub(super) fn t(key: &str) -> &str {
         "Context folder" => "Folder kontekstu",
         "Choose" => "Wybierz",
         "Clear" => "Wyczyść",
+        "Fast mode" => "Tryb szybki",
         "Web search" => "Wyszukiwanie w sieci",
         "Stop answer" => "Przerwij odpowiedź",
         "Questions after Stop · fallback model" => "Pytania po zatrzymaniu · model zapasowy",
@@ -559,8 +560,8 @@ pub(super) fn t(key: &str) -> &str {
         "Temporary session. Nothing saved in Codex Desktop." => {
             "Sesja tymczasowa bez zapisu w Codex Desktop."
         }
-        "Saved in ~/.codex with audio. History can grow quickly." => {
-            "Zapis z audio w ~/.codex. Historia może szybko rosnąć."
+        "Saved as text. Audio is checked separately, one session at a time." => {
+            "Zapis tekstowy. Audio jest sprawdzane osobno, po jednej sesji naraz."
         }
         "Saved in Codex Desktop (~/.codex)." => "Zapis w Codex Desktop (~/.codex).",
         "Codex thread" => "Wątek Codex",

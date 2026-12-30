@@ -53,6 +53,14 @@ pub(super) enum BoardOp {
         known: Option<String>,
         gaps: Option<Vec<String>>,
     },
+    ReviseSource {
+        topic_id: String,
+        turn_id: u64,
+        quote: String,
+        question_id: Option<String>,
+        entry_id: Option<String>,
+        text: Option<String>,
+    },
     UpdateQuestion {
         question_id: String,
         state: AnswerState,
@@ -622,6 +630,127 @@ pub(super) fn apply(
             }
             anchor(item, Kind::Question, turn, quote);
             Ok(reply)
+        }
+        BoardOp::ReviseSource {
+            topic_id,
+            turn_id,
+            quote,
+            question_id,
+            entry_id,
+            text,
+        } => {
+            let at = topic(board, &topic_id)?;
+            guard_open(&board.topics[at])?;
+            let turn = evidence(m, turns, turn_id, None)?;
+            let row = m
+                .rows
+                .iter()
+                .find(|r| r.turn_id == turn_id)
+                .ok_or_else(rejected)?;
+            let quote = quote.trim();
+            if row.hidden()
+                || row.private_audio
+                || quote.is_empty()
+                || quote.chars().count() > 600
+                || !row.visible().contains(quote)
+            {
+                return Err(Reject::invalid(
+                    "revised_quote_required",
+                    "Quote the current visible caption.",
+                ));
+            }
+            let text = text.map(|t| checked(&t, 480, "text")).transpose()?;
+            if text
+                .as_deref()
+                .is_some_and(|t| conversation::removed(&board.memory, t))
+            {
+                return Err(Reject::locked("removed_by_user", ""));
+            }
+            let item = &mut board.topics[at];
+            let id = topic_key(item);
+            let revised = |old: &str| {
+                if old.is_empty() || row.visible().contains(old) || !row.supports(old) {
+                    return Err(Reject::invalid(
+                        "source_unchanged",
+                        "The original quote still stands or is not from this turn.",
+                    ));
+                }
+                Ok(())
+            };
+            let old = match (&question_id, &entry_id) {
+                (Some(key), None) => {
+                    ledger.fresh(&question_item(key), base)?;
+                    let n = item
+                        .questions
+                        .iter()
+                        .position(|q| q.question_id == *key && q.pending())
+                        .ok_or_else(|| Reject::invalid("unknown_open_question", ""))?;
+                    let q = &mut item.questions[n];
+                    let source = q
+                        .sources
+                        .iter_mut()
+                        .find(|s| s["turn_id"] == turn_id)
+                        .ok_or_else(rejected)?;
+                    let old = source["quote"].as_str().ok_or_else(rejected)?.to_owned();
+                    revised(&old)?;
+                    // Keep the board entry that mirrors the spoken question in sync.
+                    item.related.retain_mut(|h| {
+                        if h.kind != Kind::Question || h.text != q.text {
+                            return true;
+                        }
+                        if let Some(replacement) = &text {
+                            h.text.clone_from(replacement);
+                            if h.turn_id == turn_id {
+                                h.quote = quote.into();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if let Some(text) = &text {
+                        source["quote"] = json!(quote);
+                        q.text = text.clone();
+                        q.state = AnswerState::Open;
+                        q.answer = None;
+                        q.gaps.clear();
+                        q.known.clear();
+                    } else {
+                        item.questions.remove(n);
+                    }
+                    old
+                }
+                (None, Some(key)) => {
+                    ledger.fresh(&fact_item(&id, key), base)?;
+                    let n = item
+                        .related
+                        .iter()
+                        .position(|h| {
+                            h.entry_id == *key && h.turn_id == turn_id && h.kind != Kind::Question
+                        })
+                        .ok_or_else(rejected)?;
+                    let fact = &mut item.related[n];
+                    revised(&fact.quote)?;
+                    let old = fact.quote.clone();
+                    if let Some(text) = &text {
+                        fact.text = text.clone();
+                        fact.quote = quote.to_owned();
+                    } else {
+                        item.related.remove(n);
+                    }
+                    old
+                }
+                _ => {
+                    return Err(Reject::invalid(
+                        "one_target_required",
+                        "Supply question_id or entry_id.",
+                    ));
+                }
+            };
+            conversation::revise_source(item, turn, &old, text.as_ref().map(|_| quote));
+            Ok(
+                json!({"topic_id":id,"question_id":question_id,"entry_id":entry_id,"retracted":text.is_none()}),
+            )
         }
         BoardOp::UpdateQuestion {
             question_id,

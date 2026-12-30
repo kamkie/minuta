@@ -20,19 +20,8 @@ const EDITOR_ATTEMPTS: u8 = 4;
 const EDITOR_FAILURES: u8 = 3;
 const EDITOR_DRAIN: Duration = Duration::from_secs(45);
 
-/// How live speech corrections are made in Astra Agent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum AgentAudio {
-    /// One text-only thread. The agent corrects captions from their context.
-    Off,
-    /// The main thread receives the clips directly.
-    Single,
-    /// A second, isolated session hears the clips and leaves no history.
-    #[default]
-    #[serde(other)]
-    Ephemeral,
-}
+pub(super) use crate::quality::AgentAudio;
+use crate::quality::AgentOptions;
 
 #[derive(Default)]
 struct Editor {
@@ -158,10 +147,12 @@ impl Desktop {
             context_dir: thread.cwd.is_absolute().then(|| thread.cwd.clone()),
             name: thread.title.clone(),
             thread: Some(thread),
-            web_search: self.prefs.agent_web_search,
-            single_audio: false,
+            options: AgentOptions {
+                audio: AgentAudio::Off,
+                ..self.agent_options()
+            },
             editor: None,
-            schema: Value::Null,
+            schema: agent_tools::update(),
         };
         Some(Listener::agent(config, vec![], self.bill_sink(id.to_owned())).0)
     }
@@ -179,24 +170,91 @@ impl Desktop {
         }
     }
 
+    fn agent_options(&self) -> AgentOptions {
+        AgentOptions {
+            web_search: self.prefs.agent_web_search,
+            fast: self.prefs.agent_fast,
+            audio: self.prefs.agent_audio,
+        }
+    }
+
+    fn needs_editor(&self) -> bool {
+        self.prefs.agent_audio == AgentAudio::Ephemeral
+            || self.prefs.agent_persist && self.prefs.agent_audio == AgentAudio::Single
+    }
+
+    pub(super) fn agent_settings_enabled(&self) -> bool {
+        self.idle() || self.recording && self.agent().is_some() && !self.session.stopping
+    }
+
+    pub(super) fn refresh_agent_options(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(agent), Some(id)) = (self.agent().cloned(), self.id.clone()) else {
+            return;
+        };
+        agent.configure(self.agent_options());
+        let generation = self.generation;
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                agent
+                    .refresh_options(&b, &dir, &id)
+                    .await
+                    .map_err(|e| e.message())
+            },
+            move |v, result, _, _| {
+                if v.generation == generation {
+                    v.sync_editor();
+                    if let Err(error) = result {
+                        v.message = error;
+                    }
+                }
+            },
+        );
+    }
+
+    fn sync_editor(&mut self) {
+        if self.agent().is_some_and(Agent::running) {
+            return;
+        }
+        let enabled = self.needs_editor();
+        let Some(live) = self.session.drafts.agent.as_mut() else {
+            return;
+        };
+        if live.editor.as_ref().is_some_and(|e| e.running) {
+            return;
+        }
+        if enabled && live.editor.is_none() {
+            live.editor = Some(Editor {
+                seen: self.turns.iter().map(|r| r.turn_id).collect(),
+                ..Default::default()
+            });
+        } else if !enabled {
+            live.editor = None;
+        }
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.engine.separate_editor = enabled;
+        }
+    }
+
     pub(super) fn start_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.private_meeting() {
             return;
         }
         let Some(id) = self.id.clone() else { return };
-        let audio = self.prefs.agent_audio == AgentAudio::Ephemeral;
+        let audio = self.needs_editor();
         let config = AgentConfig {
             kind: if self.prefs.agent_persist {
                 AgentKind::Persisted
             } else {
                 AgentKind::Ephemeral
             },
-            single_audio: self.prefs.agent_audio == AgentAudio::Single,
             context_dir: self.prefs.agent_context_dir.clone(),
-            web_search: self.prefs.agent_web_search,
+            options: self.agent_options(),
             name: crate::quality::thread_name(&self.get("title", cx), &id),
-            schema: agent_tools::update(!audio),
-            editor: audio.then(agent_tools::editor),
+            schema: agent_tools::update(),
+            editor: Some(agent_tools::editor()),
             thread: self.session.codex_thread.clone(),
         };
         let summary = store::folder(&self.backend.root, &id)
@@ -238,10 +296,10 @@ impl Desktop {
     /// Add an urgent request to the running turn instead of waiting for it.
     pub(super) fn preempt_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let s = &self.session;
-        let urgent = s.hint_requested || self.prefs.automatic && (s.urgent || s.qa_due.is_some());
         let request = s.active.get("memory").map(|tag| tag.request_id);
         let Some(live) = &s.drafts.agent else { return };
-        if !urgent || live.steering || live.refused == request && request.is_some() {
+        // Automatic Q&A refreshes and newly heard questions belong to a normal batch.
+        if !s.hint_requested || live.steering || live.refused == request && request.is_some() {
             return;
         }
         let Some(agent) = self
@@ -251,7 +309,6 @@ impl Desktop {
         else {
             return;
         };
-        let requested = s.hint_requested || !s.priority.is_empty();
         let kept = (
             s.hint_requested,
             s.voice_hint.clone(),
@@ -260,7 +317,7 @@ impl Desktop {
             s.qa_due,
         );
         let previous = self.session.hint_run.take();
-        let Some(mut guidance) = self.guidance(kept.2.clone(), requested, cx) else {
+        let Some(mut guidance) = self.guidance(kept.2.clone(), true, cx) else {
             self.session.hint_run = previous;
             return;
         };
@@ -377,6 +434,9 @@ impl Desktop {
         let Some(agent) = self.agent().cloned() else {
             return false;
         };
+        self.sync_editor();
+        let serial = self.prefs.agent_audio == AgentAudio::Single;
+        let enabled = self.needs_editor();
         let Some(lane) = agent.editor().cloned() else {
             return false;
         };
@@ -389,7 +449,7 @@ impl Desktop {
         else {
             return false;
         };
-        if editor.off {
+        if editor.off || !enabled {
             // Stop waits until a turn cut short has settled.
             return editor.running;
         }
@@ -423,7 +483,9 @@ impl Desktop {
         if editor.running {
             return true;
         }
-        if !finishing && ms < editor.next {
+        if !finishing
+            && (ms < editor.next || serial && (agent.running() || !self.streams.is_empty()))
+        {
             return false;
         }
         let turns = assistant::turns(&self.transcript, &self.turns, 0);
@@ -470,6 +532,7 @@ impl Desktop {
             |b| async move {
                 let dir = store::folder(&b.root, &id)?;
                 let pending = std::sync::atomic::AtomicBool::new(false);
+                let _serial = if serial { Some(agent.reserve_lane().await) } else { None };
                 let heard = lane.correct(&b, &dir, &id, batch, &pending).await;
                 Ok((heard, pending.into_inner()))
             },
@@ -653,15 +716,17 @@ impl Desktop {
         match action {
             A::AgentFolder if idle => self.choose_context_dir(w, cx),
             A::AgentFolderClear if idle => self.set_context_dir(None, w, cx)?,
-            A::AgentSearch(arg) if idle => {
+            A::AgentSearch(arg) if self.agent_settings_enabled() => {
                 self.prefs.agent_web_search =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
+                self.refresh_agent_options(w, cx);
             }
-            A::AgentAudio(arg) if idle => {
+            A::AgentAudio(arg) if self.agent_settings_enabled() => {
                 self.prefs.agent_audio =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
+                self.refresh_agent_options(w, cx);
             }
             A::SkipTurn | A::StopAnswer => {
                 if self
@@ -689,6 +754,7 @@ impl Desktop {
 
     pub(super) fn agent_settings(&self, cx: &Context<Self>) -> Div {
         let idle = self.idle();
+        let enabled = self.agent_settings_enabled();
         let dir = self.prefs.agent_context_dir.as_deref();
         let folder = dir.map_or_else(
             || t("None").to_owned(),
@@ -713,7 +779,7 @@ impl Desktop {
         let subtitle = t(if !saved {
             "Temporary session. Nothing saved in Codex Desktop."
         } else if audio == "single" {
-            "Saved in ~/.codex with audio. History can grow quickly."
+            "Saved as text. Audio is checked separately, one session at a time."
         } else {
             "Saved in Codex Desktop (~/.codex)."
         });
@@ -764,6 +830,7 @@ impl Desktop {
                         )
                     }),
             )
+            .child(self.toggle(Flag::AgentFast, t("Fast mode"), self.prefs.agent_fast, cx))
             .child(t("Web search"))
             .child(self.segments(
                 A::AgentSearch,
@@ -773,7 +840,7 @@ impl Desktop {
                     ("cached", t("Cached")),
                     ("live", t("Live")),
                 ],
-                idle,
+                enabled,
                 cx,
             ))
             .when(dir.is_some() || search != "disabled", |d| {
@@ -792,7 +859,7 @@ impl Desktop {
                     ("ephemeral", t("2-lane audio")),
                     ("single", t("1-session audio")),
                 ],
-                idle,
+                enabled,
                 cx,
             ))
             .child(self.toggle(Flag::AgentPersist, t("Keep in Codex Desktop"), saved, cx))
