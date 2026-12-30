@@ -480,13 +480,7 @@ impl Desktop {
             .gap(px(if small { 3. } else { 9. }))
             .h(px(34.))
             .flex_shrink_0()
-            .child(
-                self.control(A::Sidebar, t("Meeting list"), visible, true, cx)
-                    .px_1p5()
-                    .child(
-                        icon(Glyph::PanelLeft, 17., cx).when(visible, |i| i.text_color(c.primary)),
-                    ),
-            );
+            .child(self.sidebar_button(visible, cx));
         let title = if self.recording {
             let title = self.meeting_heading(cx);
             let goal = self.get("goal", cx);
@@ -501,15 +495,10 @@ impl Desktop {
         } else if small {
             String::new()
         } else {
-            self.id.as_deref().map(stamp).unwrap_or_else(today)
+            today()
         };
         if self.recording && self.id.is_some() {
-            bar = bar.child(
-                self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
-                    .px_1p5()
-                    .flex_shrink_0()
-                    .child(icon(Glyph::Copy, 16., cx)),
-            );
+            bar = bar.child(self.copy_path(cx));
         }
         bar = bar.child(
             div()
@@ -528,7 +517,29 @@ impl Desktop {
                 })
                 .child(title),
         );
-        let mut themes = row().border_1().border_color(c.border).rounded_lg().p_1();
+        bar.child(self.theme_switch(true, cx))
+    }
+    pub(super) fn sidebar_button(&self, visible: bool, cx: &Context<Self>) -> Button {
+        let c = cx.theme().colors;
+        self.control(A::Sidebar, t("Meeting list"), visible, true, cx)
+            .px_1p5()
+            .child(icon(Glyph::PanelLeft, 17., cx).when(visible, |i| i.text_color(c.primary)))
+    }
+    pub(super) fn copy_path(&self, cx: &Context<Self>) -> Button {
+        self.control(A::CopyMeetingPath, t("Copy meeting path"), false, true, cx)
+            .px_1p5()
+            .flex_shrink_0()
+            .child(icon(Glyph::Copy, 16., cx))
+    }
+    /// Both themes, or only the other one where space is short.
+    pub(super) fn theme_switch(&self, both: bool, cx: &Context<Self>) -> Div {
+        let c = cx.theme().colors;
+        let mut themes = row()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(c.border)
+            .rounded_lg()
+            .p_1();
         for (id, glyph, name, active) in [
             (
                 A::Theme(true),
@@ -542,7 +553,10 @@ impl Desktop {
                 "Dark theme",
                 cx.theme().is_dark(),
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter(|(.., active)| both || !active)
+        {
             themes = themes.child(
                 self.control(id, t(name), active, true, cx)
                     .size(px(25.))
@@ -554,7 +568,7 @@ impl Desktop {
                     })),
             );
         }
-        bar.child(themes)
+        themes
     }
 
     pub(super) fn split(
@@ -1065,17 +1079,18 @@ impl Render for Desktop {
         let mut body = column()
             .w(px(content))
             .h_full()
-            .pt(px(if self.recording {
+            .pt(px(if self.recording || self.id.is_some() {
                 if h <= 700. { 6. } else { 10. }
             } else {
                 24.
             }))
-            .child(
-                div()
-                    .id("toolbar")
-                    .px(px(pad))
-                    .child(self.toolbar(inner, side > 0., cx)),
-            );
+            .child(div().id("toolbar").px(px(pad)).child(
+                if !self.recording && self.id.is_some() {
+                    self.saved_header(inner, side > 0., cx).into_any_element()
+                } else {
+                    self.toolbar(inner, side > 0., cx).into_any_element()
+                },
+            ));
         if !self.recording && self.ui.modal.is_none() {
             body = body.child(self.status(cx).mx(px(pad)));
         }

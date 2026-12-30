@@ -2710,7 +2710,9 @@ fn single_session_audio_filters_and_deduplicates_clips_with_or_without_history(
                 v.question_model(cx),
                 if persist { "gpt-6.3-astra" } else { "fallback" }
             );
-            assert_eq!(v.thread_controls(cx).is_some(), persist);
+            assert_eq!(v.thread_controls(true, cx).is_some(), persist);
+            // Stop leaves the saved title in place instead of opening its editor.
+            assert!(!v.session.rename);
         });
     }
 }

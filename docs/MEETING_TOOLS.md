@@ -151,7 +151,9 @@ With the local speaker runtime installed, select **Improve speaker attribution**
 
 Select **Stop** to save. The status bar shows the current step and elapsed time while Minuta saves the audio, checks the transcript and prepares any requested notes. If you try to close Minuta early, a red warning explains what is still running. Dismissing that warning leaves the progress indicator visible. Wait until processing finishes before closing Minuta.
 
-While notes are being prepared, the heading shows the title from the meeting list. If you left it blank, Minuta shows the meeting date and time until a summary title is available. A title you entered takes priority. Rename it in history with the pencil button. **Save** updates both the list and the Markdown heading.
+While notes are being prepared, the heading shows the title from the meeting list. If you left it blank, Minuta shows the meeting date and time until a summary title is available. A title you entered takes priority. Click the title above a saved meeting to rename it in place. **Save** or Enter updates both the list and the Markdown heading, and **Cancel** or Esc keeps the old title. The sparkles button suggests a title from the note.
+
+The start time and recorded length follow the title, for example `2026-12-30 19:56 · 6m 59s`. In narrow windows, point at the title to see them.
 
 The saved meeting opens on **Note** for a quick overview. **Details** contains supporting evidence, personal notes, selected questions and answers, and usage costs. **Topics** opens the board with filters for status, actions and spoken questions. With no final summary the app opens the board if available, then falls back to personal notes. Use **Questions** for private exchanges, **Transcript** for the timeline, **Hint history** for earlier suggestions and **Quality** for diagnostics.
 
@@ -165,7 +167,7 @@ With a final summary, the **Note** tab starts with a 30-second **TL;DR** and a c
 
 ## History and follow-ups
 
-Select the two overlapping sheets before the title during recording, or **Copy path** beside **Meeting files** afterwards, to copy the full folder path of the open meeting. The last part of the path is the meeting ID. In narrow windows the saved meeting shows just the icon.
+Select the two overlapping sheets before the title during recording, or in the saved meeting, to copy the full folder path. The last part of the path is the meeting ID. The folder icon on the right opens **Meeting files**.
 
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 
@@ -182,7 +184,7 @@ With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes,
   - **Delta updates + resegment** is off by default and applies from the next recording. Astra receives new speech and edits individual captions, topics, questions, hints and note sections, leaving everything else as it was. Your own edits stay protected. With this on, the live session does not propose a meeting goal, save dictated notes or mark action results. Turn it off to return to full note updates.
 - **Astra Agent** uses a Codex thread for the meeting and your private questions. You can keep it in Codex Desktop. See [Astra Agent](#astra-agent).
 
-During live analysis, the [Metrics panel](DATA_AND_COSTS.md#read-the-cost-bar) shows how far each background session is behind. See [Follow the analysis lag](#follow-the-analysis-lag).
+During live analysis, the [Metrics panel](DATA_AND_COSTS.md#read-the-meeting-costs) shows how far each background session is behind. See [Follow the analysis lag](#follow-the-analysis-lag).
 
 Astra Agent and Astra Live with delta updates can use `attribute` to reassign remote speech to a known voice or a name heard in the meeting. They can also split a caption into two to four verbatim parts. If the wrong speaker interrupted a sentence, Astra can fix the speaker and join the captions in one update. Manual edits and verified names take priority. **Undo** after Stop restores the earlier labels and splits.
 
@@ -220,7 +222,7 @@ Meetings without a saved thread use the profile's question model after Stop. If 
 
 During the recording the **Metrics** panel shows what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. With Metrics hidden, the button moves to the header of the hints, live notes or transcript. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
-At Stop Minuta saves the note. For persistent sessions it also leaves a message in the thread that says where the meeting files are. This uses no quota. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
+At Stop Minuta saves the note. For persistent sessions it also leaves a message in the thread that says where the meeting files are. This uses no quota. **Open in Codex** above the saved meeting continues the conversation in Codex Desktop. Narrow windows shorten it to **Codex**. The icon beside it copies the thread ID, which you can read in the tooltip. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 
 Resuming the recording with persistence enabled continues the saved thread. Minuta sends it the current transcript once, so it learns about corrections made in between. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
 

@@ -74,7 +74,7 @@ The [replay guide](REPLAYS.md) covers optional device checks, recorded meetings 
 
 ## Diagnostics
 
-Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy path** to locate its files. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
+Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy meeting path**, the icon before its title, to locate its files. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
 
 For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_setup` and `startup_ready` times both start when Minuta enters its main function. They mark native setup and the point when the interface unlocks. Account checks and audio device detection run in parallel. The meeting list loads in the background. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
 

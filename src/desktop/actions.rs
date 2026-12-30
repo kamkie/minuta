@@ -1964,6 +1964,7 @@ impl Desktop {
                 crate::rename_meeting(&self.backend, id, title.clone())?;
                 self.set("title", title, w, cx);
                 self.session.rename = false;
+                w.focus(&self.focus, cx);
                 self.refresh(w, cx);
             }
             A::Start if idle => {

@@ -42,11 +42,11 @@ For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeti
 1. Select **Stop** and wait for saving and any requested analysis to finish. The status bar shows progress.
 2. Open **Note** for the short summary, **Details** for supporting material or **Topics** for outstanding questions. If you skipped the summary, start with your topics or personal notes.
 3. Find the time of the disputed wording in **Transcript**. Open **Quality → All**, locate that time, choose **Edit text** and **Save**. **Undo change** reverses the last edit. With analysis enabled, choose **Regenerate notes** for a summary based on the correction.
-4. Choose **Meeting files** to find `Minuta.md`, including personal notes and selected questions and answers. This works even without a summary. If you have a final summary, **Note → Export note** saves a shorter Markdown file. Review the file before sharing.
+4. Choose **Meeting files** (the folder icon above the note) to find `Minuta.md`, including personal notes and selected questions and answers. This works even without a summary. If you have a final summary, **Note → Export note** saves a shorter Markdown file. Review the file before sharing.
 
 ### History and follow-ups
 
-Reopen the meeting from the list to read it or ask a follow-up. **Resume** adds a new recording segment to the same meeting. **Copy path** gives you the folder location. To check a speaker or compare a Teams transcript, see [review tools](MEETING_TOOLS.md#review-a-transcript).
+Reopen the meeting from the list to read it or ask a follow-up. **Resume** adds a new recording segment to the same meeting. The two overlapping sheets before the title copy the folder path. To check a speaker or compare a Teams transcript, see [review tools](MEETING_TOOLS.md#review-a-transcript).
 
 ## If something looks wrong
 
@@ -57,6 +57,6 @@ Reopen the meeting from the list to read it or ask a follow-up. **Resume** adds 
 | I see “Others” instead of names | Open the desktop Teams transcript and run [Test Teams](SETUP.md#teams-speakers), or [set up local speakers](SETUP.md#local-speaker-detection-experimental). |
 | Captions work but hints are quiet | Check the mode, analysis account and **Prompts**. Try **Get hint**. A topic can update without a new suggestion. |
 | The note still uses an old name | Wait for speaker processing, check the label and regenerate the note. |
-| I see a cost while using a plan | [Read the cost bar](DATA_AND_COSTS.md#read-the-cost-bar) to distinguish estimates from API charges. |
+| I see a cost while using a plan | [Read the meeting costs](DATA_AND_COSTS.md#read-the-meeting-costs) to distinguish estimates from API charges. |
 
 [Update Minuta](SETUP.md#updates) · [Find saved files](DATA_AND_COSTS.md#saved-files) · [Report an issue](https://github.com/kamkie/minuta/issues)

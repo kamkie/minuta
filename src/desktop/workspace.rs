@@ -346,7 +346,7 @@ impl Desktop {
                 self.ui.preview_goal = None;
                 w.focus(&self.focus, cx);
             } else if self.session.rename {
-                self.session.rename = false;
+                self.click(A::CancelTitle, w, cx);
             } else if let Some(p) = self.ui.current_panel() {
                 self.close_panel(p, w, cx);
             } else {
@@ -621,8 +621,12 @@ impl Desktop {
             A::EditTitle if idle => {
                 self.set("title_edit", self.meeting_heading(cx), w, cx);
                 self.session.rename = true;
+                self.fields["title_edit"].update(cx, |field, cx| field.focus(w, cx));
             }
-            A::CancelTitle => self.session.rename = false,
+            A::CancelTitle => {
+                self.session.rename = false;
+                w.focus(&self.focus, cx);
+            }
             A::SuggestTitle => {
                 let mut list = vec![self.session.suggested.clone()];
                 list.extend(
