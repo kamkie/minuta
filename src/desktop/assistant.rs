@@ -1038,6 +1038,9 @@ impl Desktop {
                     title = self.meeting_heading(cx);
                 }
                 self.set("title", title, w, cx);
+                if self.message.is_empty() && !self.session.stop_failed {
+                    self.ui.confirm(t("Meeting saved"));
+                }
                 if let Some(agent) = agent {
                     self.hand_off(agent, w, cx);
                 }

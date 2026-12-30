@@ -48,6 +48,19 @@ fn started(id: &str, ms: u64) -> String {
     })
 }
 
+/// Lines of the note that could serve as a title. The layer markers are not text.
+pub(super) fn title_ideas(summary: &str) -> Vec<String> {
+    summary
+        .replace(store::NOTE_MARKER, "\n")
+        .replace(store::DETAIL_MARKER, "\n")
+        .lines()
+        .map(|l| l.trim_matches([' ', '-', '*', '_', '.']))
+        .filter(|s| !s.starts_with('#') && (8..=90).contains(&s.chars().count()))
+        .take(4)
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Desktop {
     pub(super) fn saved_header(
         &self,
@@ -56,8 +69,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let editing = self.session.rename;
-        let thread = self.thread_controls(true, cx).is_some();
-        let fit = Fit::new(width, thread, editing);
+        let thread = self.saved_thread();
+        let fit = Fit::new(width, thread.is_some(), editing);
         let bar = row()
             .id("saved-header")
             .test_support()
@@ -67,7 +80,7 @@ impl Desktop {
             .child(self.sidebar_button(sidebar, cx))
             .child(self.copy_path(cx));
         let bar = if editing {
-            bar.child(self.title_editor(cx))
+            bar.child(self.title_editor(width, cx))
         } else {
             bar.child(self.saved_title(width, fit, cx))
         };
@@ -79,7 +92,7 @@ impl Desktop {
                     .px_1p5()
                     .child(icon(Glyph::Folder, 16., cx)),
             )
-            .children(self.thread_controls(fit.codex, cx))
+            .children(thread.map(|t| self.thread_controls(t, fit.codex, cx)))
             .child(self.resume_button(fit.resume, cx))
         })
         .child(self.theme_switch(fit.themes, cx))
@@ -137,7 +150,7 @@ impl Desktop {
             })
     }
 
-    fn title_editor(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn title_editor(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
         row()
             .id("title-editor")
             .test_support()
@@ -166,14 +179,23 @@ impl Desktop {
             )
             .child(
                 self.button(A::Rename, t("Save"), cx)
+                    .disabled(!self.idle())
                     .primary()
                     .rounded_md()
                     .h(px(DECK_BUTTON)),
             )
             .child(
-                self.button(A::CancelTitle, t("Cancel"), cx)
+                self.control(A::CancelTitle, t("Cancel"), false, true, cx)
                     .rounded_md()
-                    .h(px(DECK_BUTTON)),
+                    .h(px(DECK_BUTTON))
+                    // A narrow header leaves the space to the title.
+                    .map(|b| {
+                        if width < 480. {
+                            b.px_1p5().child(icon(Glyph::X, 16., cx))
+                        } else {
+                            b.child(t("Cancel"))
+                        }
+                    }),
             )
     }
 
@@ -188,16 +210,21 @@ impl Desktop {
             .when(label, |b| b.child(t("Resume")))
     }
 
+    /// The Codex thread to offer. A private meeting stays out of Codex.
+    pub(super) fn saved_thread(&self) -> Option<&CodexThread> {
+        self.session
+            .codex_thread
+            .as_ref()
+            .filter(|_| !self.private_meeting())
+    }
+
     /// Continue the saved meeting in Codex Desktop.
-    pub(super) fn thread_controls(
+    fn thread_controls(
         &self,
+        CodexThread { id, .. }: &CodexThread,
         full: bool,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let CodexThread { id, .. } = self.session.codex_thread.as_ref()?;
-        if self.private_meeting() {
-            return None;
-        }
+    ) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
         let ready = !self.session.handing_off;
         let thread = format!("{} · {id}", t("Codex thread"));
@@ -207,29 +234,27 @@ impl Desktop {
                 .rounded_none()
                 .h_full()
         };
-        Some(
-            row()
-                .id("codex-thread")
-                .test_support()
-                .aria_label(thread.clone())
-                .h(px(DECK_BUTTON))
-                .flex_shrink_0()
-                .rounded_md()
-                .border_1()
-                .border_color(c.border)
-                .overflow_hidden()
-                .child(
-                    half(A::OpenThread, "Open in Codex", ready)
-                        .px_2()
-                        .child(if full { t("Open in Codex") } else { "Codex" }),
-                )
-                .child(div().w(px(1.)).h_full().bg(c.border))
-                .child(
-                    half(A::CopyThread, "Copy thread ID", true)
-                        .px_1p5()
-                        .child(icon(Glyph::Copy, 14., cx)),
-                ),
-        )
+        row()
+            .id("codex-thread")
+            .test_support()
+            .aria_label(thread.clone())
+            .h(px(DECK_BUTTON))
+            .flex_shrink_0()
+            .rounded_md()
+            .border_1()
+            .border_color(c.border)
+            .overflow_hidden()
+            .child(
+                half(A::OpenThread, "Open in Codex", ready)
+                    .px_2()
+                    .child(if full { t("Open in Codex") } else { "Codex" }),
+            )
+            .child(div().w(px(1.)).h_full().bg(c.border))
+            .child(
+                half(A::CopyThread, "Copy thread ID", true)
+                    .px_1p5()
+                    .child(icon(Glyph::Copy, 14., cx)),
+            )
     }
 
     /// The total, with the four cost buckets on hover and the full costs on click.

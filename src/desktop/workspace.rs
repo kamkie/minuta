@@ -66,6 +66,8 @@ pub(super) struct MeetingSession {
     pub manual_save_failed: bool,
     pub inspect_pending: bool,
     pub rename: bool,
+    /// Stop reported an error, even if the message is gone by now.
+    pub stop_failed: bool,
     pub suggested: String,
     pub image: Option<Vec<u8>>,
     pub files: Vec<documents::Reference>,
@@ -300,6 +302,12 @@ impl Workspace {
     }
 }
 impl Desktop {
+    /// Leave the title editor. Notices about other work stay on screen.
+    fn cancel_rename(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.session.rename = false;
+        w.focus(&self.focus, cx);
+        cx.notify();
+    }
     pub(super) fn hotkey(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if key == "escape" {
@@ -309,10 +317,21 @@ impl Desktop {
                 w.prevent_default();
                 return;
             }
-            if self.session.tab == Tab::Quality
-                && self.progress.is_some()
+            let inspecting = self.session.tab == Tab::Quality && self.progress.is_some();
+            if self.session.rename
                 && self.ui.modal.is_none()
+                && (inspecting
+                    || self.fields["title_edit"]
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(w))
             {
+                self.cancel_rename(w, cx);
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+            if inspecting && self.ui.modal.is_none() {
                 return;
             }
             if self.session.turn_menu.is_some() {
@@ -346,7 +365,7 @@ impl Desktop {
                 self.ui.preview_goal = None;
                 w.focus(&self.focus, cx);
             } else if self.session.rename {
-                self.click(A::CancelTitle, w, cx);
+                self.cancel_rename(w, cx);
             } else if let Some(p) = self.ui.current_panel() {
                 self.close_panel(p, w, cx);
             } else {
@@ -388,6 +407,12 @@ impl Desktop {
             } else if focused("topic") {
                 A::Topic
             } else if focused("title_edit") {
+                if !self.idle() {
+                    // Keep the draft and any notice until Save works again.
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 A::Rename
             } else if focused("language_search") {
                 A::LanguageAdd("")
@@ -623,19 +648,10 @@ impl Desktop {
                 self.session.rename = true;
                 self.fields["title_edit"].update(cx, |field, cx| field.focus(w, cx));
             }
-            A::CancelTitle => {
-                self.session.rename = false;
-                w.focus(&self.focus, cx);
-            }
+            A::CancelTitle => self.cancel_rename(w, cx),
             A::SuggestTitle => {
                 let mut list = vec![self.session.suggested.clone()];
-                list.extend(
-                    self.summary
-                        .lines()
-                        .map(|l| l.trim_matches([' ', '-', '*', '_', '.']).to_owned())
-                        .filter(|s| !s.starts_with('#') && (8..=90).contains(&s.chars().count()))
-                        .take(4),
-                );
+                list.extend(saved::title_ideas(&self.summary));
                 list.retain(|s| !s.is_empty());
                 if !list.is_empty() {
                     let next = list

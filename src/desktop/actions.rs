@@ -1107,6 +1107,7 @@ impl Desktop {
         self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        self.session.stop_failed = false;
         self.limit_editor();
         self.end_talk(true, cx);
         for h in &mut self.hints {
@@ -1117,6 +1118,7 @@ impl Desktop {
         }
         if let Err(e) = self.save_topics(cx) {
             self.message = e;
+            self.session.stop_failed = true;
         }
         self.ui.work_started = Some(Instant::now());
         self.ui.work_seconds = 0;
@@ -1141,6 +1143,9 @@ impl Desktop {
                 v.saved_transcript();
                 v.ui.pair = false;
                 v.meter["preview"] = Value::Null;
+                v.session.stop_failed |= r
+                    .as_ref()
+                    .map_or(true, |s| s["error"].as_str().is_some_and(|e| !e.is_empty()));
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
                     let reuse=v.mode().reuse_live_track(&status);

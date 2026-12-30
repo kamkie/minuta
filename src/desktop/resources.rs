@@ -371,6 +371,7 @@ pub(super) fn t(key: &str) -> &str {
         "Save" => "Zapisz",
         "Meeting files" => "Pliki spotkania",
         "Copy meeting path" => "Kopiuj ścieżkę do folderu spotkania",
+        "Meeting saved" => "Spotkanie zapisane",
         "Meeting path copied" => "Skopiowano ścieżkę do folderu spotkania",
         "Resume" => "Wznów",
         "Final note" => "Notatka końcowa",

@@ -91,6 +91,11 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
         (760., 600., false, true),
         (680., 700., false, false),
         (680., 700., true, false),
+        // Headers of 480 px and 400 px, on both sides of each step.
+        (560., 700., false, false),
+        (559., 700., false, false),
+        (480., 700., false, false),
+        (479., 700., false, false),
     ] {
         f.resize(cx, width, height);
         f.run(cx, |entity, w, cx| {
@@ -128,6 +133,15 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
                     ],
                     &case,
                 );
+                let header = at(w, "saved-header").size.width;
+                if (480. ..=560.).contains(&width) {
+                    assert_eq!(header, px(width - 80.), "{case}");
+                }
+                if !dock {
+                    assert_eq!(both, if header >= px(400.) { 2 } else { 1 }, "{case}");
+                    let resume = at(w, "Start").size.width;
+                    assert_eq!(resume > px(40.), header >= px(480.), "{case} {resume:?}");
+                }
                 let title = at(w, "toolbar-title");
                 assert!(title.size.width >= px(75.), "{case} {title:?}");
                 assert_eq!(w.find("toolbar-title").label(), Some(TITLE));
@@ -361,4 +375,216 @@ fn the_cost_pill_toggles_the_full_costs(cx: &mut TestAppContext) {
         assert_eq!(w.find("bill-total").label(), Some("$2.28"));
         assert!(w.find_all("bill-cache").is_empty());
     });
+}
+
+#[gpui_kit::test]
+fn a_docked_title_editor_stays_in_its_row(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [760., 900., 1400.] {
+        f.resize(cx, width, 700.);
+        f.run(cx, |entity, w, cx| {
+            for language in ["en", "pl"] {
+                entity.update(cx, |v, cx| {
+                    crate::i18n::set_ui_language(language);
+                    meeting(v, w, cx);
+                    v.ui.show(Page::Costs);
+                    v.click(A::EditTitle, w, cx);
+                });
+                w.render_frame(cx);
+                w.render_frame(cx);
+                let case = format!("{width} {language}");
+                check_rows(
+                    w,
+                    &[
+                        "Sidebar",
+                        "CopyMeetingPath",
+                        "title_edit",
+                        "SuggestTitle",
+                        "Rename",
+                        "CancelTitle",
+                    ],
+                    &case,
+                );
+                let field = at(w, "title_edit");
+                assert!(field.size.width >= px(110.), "{case} {field:?}");
+                w.press("escape", cx);
+                w.render_frame(cx);
+                // Esc closes the editor before the dock.
+                assert!(!entity.read(cx).session.rename);
+                assert!(entity.read(cx).ui.visible(Page::Costs));
+            }
+            crate::i18n::set_ui_language("en");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn overflow_tabs_open_beside_a_large_partial_cost(cx: &mut TestAppContext) {
+    /// The tab, the overflow button and the cost sit side by side.
+    fn check(w: &Window, tab: &'static str, width: f32) -> Bounds<Pixels> {
+        let row = at(w, "saved-tab-row");
+        let [tab, menu, pill] = [tab, "more", "Bill"].map(|id| at(w, id));
+        for item in [&tab, &menu, &pill] {
+            assert!(inside(item, &row), "{width} {item:?} {row:?}");
+        }
+        assert!(tab.right() <= menu.left(), "{width} {tab:?} {menu:?}");
+        assert!(menu.right() <= pill.left(), "{width} {menu:?} {pill:?}");
+        pill
+    }
+    let f = Fixture::new(cx, true);
+    // The strip scrolls to the chosen tab at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for width in [900., 680., 480.] {
+        f.resize(cx, width, 700.);
+        let mut pill = Bounds::default();
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language("pl");
+                meeting(v, w, cx);
+                v.meter["costs"] = json!({"audio_usd":1234.56,"partial_audio":true,
+                    "tasks":[{"mode":"memory","input":1000,"cached":1000}]});
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("bill-total").label(), Some("≥ $1234.56"));
+            pill = check(w, "Tab(Brief)", width);
+        });
+        // To the hint history, six tabs away, and back to the note.
+        for (key, tab, id) in [
+            ("down", Tab::History, "Tab(History)"),
+            ("up", Tab::Brief, "Tab(Brief)"),
+        ] {
+            f.run(cx, |_, w, cx| w.click("more", cx));
+            // The menu takes the focus between events and starts on the open tab.
+            for key in [key; 6].into_iter().chain(["enter"]) {
+                f.run(cx, |_, w, cx| w.press(key, cx));
+            }
+            f.run(cx, |entity, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(entity.read(cx).session.tab, tab, "{width}");
+                assert_eq!(check(w, id, width), pill, "{width}");
+            });
+        }
+    }
+    crate::i18n::set_ui_language("en");
+}
+
+#[gpui_kit::test]
+fn a_rename_waits_for_the_inspection(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 900.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, w, cx);
+            v.click(A::EditTitle, w, cx);
+            v.set("title_edit", "Draft name", w, cx);
+            // Opening Quality starts reading the transcript.
+            v.click(A::Tab(Tab::Quality), w, cx);
+            assert!(v.busy.is_some() && v.progress.is_some());
+            v.message = "Unrelated error".into();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("Rename").disabled(), Some(true));
+        w.click("Rename", cx);
+        let field = entity.read(cx).fields["title_edit"].clone();
+        field.update(cx, |field, cx| field.focus(w, cx));
+        w.render_frame(cx);
+        w.press("enter", cx);
+        let v = entity.read(cx);
+        assert!(v.session.rename);
+        assert_eq!(v.get("title_edit", cx), "Draft name");
+        assert_eq!(v.message, "Unrelated error");
+
+        // Esc works with and without focus in the field and keeps the error.
+        for focused in [true, false] {
+            entity.update(cx, |v, cx| {
+                v.session.rename = true;
+                if focused {
+                    v.fields["title_edit"].update(cx, |field, cx| field.focus(w, cx));
+                } else {
+                    w.focus(&v.focus, cx);
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.press("escape", cx);
+            w.render_frame(cx);
+            let v = entity.read(cx);
+            assert!(!v.session.rename && v.busy.is_some(), "{focused}");
+            assert!(v.focus.is_focused(w), "{focused}");
+            assert_eq!(v.message, "Unrelated error");
+            assert_eq!(w.find("toolbar-title").label(), Some(TITLE));
+            assert_eq!(w.find_all("meeting-notice").len(), 1);
+        }
+    });
+    // Afterwards the title can be saved again.
+    f.until(cx, |v| v.idle());
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| v.click(A::EditTitle, w, cx));
+        w.render_frame(cx);
+        assert_ne!(w.find("Rename").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn stop_confirms_only_a_clean_save(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for (language, error, notice) in [
+        ("en", "", Some("Meeting saved")),
+        ("pl", "", Some("Spotkanie zapisane")),
+        ("en", "Transcript repair failed", None),
+    ] {
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language(language);
+                v.prefs.analysis = false;
+                v.ui.notice = None;
+                v.message = error.into();
+                v.session.finishing = true;
+                v.automate(Duration::ZERO, w, cx);
+                assert!(!v.session.finishing);
+                assert_eq!(v.ui.notice, notice);
+                assert_eq!(v.message, error);
+                crate::i18n::set_ui_language("en");
+            });
+        });
+    }
+    // Nothing is being recorded, so Stop itself fails here.
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.message.clear();
+            v.recording = true;
+            v.click(A::Stop, w, cx);
+        })
+    });
+    f.until(cx, |v| !v.recording);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            assert!(!v.message.is_empty());
+            v.click(A::Dismiss, w, cx);
+        })
+    });
+    f.finish(cx);
+    f.run(cx, |entity, _, cx| {
+        assert_eq!(entity.read(cx).ui.notice, None);
+    });
+}
+
+#[test]
+fn title_ideas_skip_the_layer_markers() {
+    let own_lines = format!(
+        "## TL;DR\n\nThe migration moves to Friday.\n\n{}\n\n### Release\n\n- **Schema ships first**\n\n{}\n\n### Logs\n- Ada checks the logs",
+        store::NOTE_MARKER,
+        store::DETAIL_MARKER
+    );
+    assert_eq!(
+        title_ideas(&own_lines),
+        [
+            "The migration moves to Friday",
+            "Schema ships first",
+            "Ada checks the logs"
+        ]
+    );
+    let inline = format!("Release plan {} Schema first", store::NOTE_MARKER);
+    assert_eq!(title_ideas(&inline), ["Release plan", "Schema first"]);
+    assert!(title_ideas(store::DETAIL_MARKER).is_empty());
 }
