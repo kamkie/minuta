@@ -119,7 +119,7 @@ Ask Minuta a question, request a hint, dictate a personal note or ask it to add 
 
 **Me** is ordinary microphone speech. **Me (muted)** marks speech captured entirely during confirmed mute. **Me → Minuta** marks a recognized command. Both remain in the recording, transcript and Markdown export. Other participants did not hear them. Click a microphone label to correct it without running a command.
 
-If Teams is minimized, the control is unreadable or the turn crosses a mute transition, Minuta can label speech as ordinary and skip the command. With analysis off, confirmed muted turns keep their muted label.
+If Teams is minimized, the control is unreadable or the turn crosses a mute transition, Minuta can label speech as ordinary and skip the command. With analysis off, confirmed muted turns keep their muted label. Gemini does not report when words were spoken. If a caption could come from either side of a mute, most often after a slow connection, Minuta marks it **Me (muted)** and leaves it out of the analysis. Click the label to correct it.
 
 ## Review a transcript
 

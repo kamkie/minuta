@@ -32,13 +32,12 @@ impl<'a> Citations<'a> {
         if quote.trim().is_empty() {
             return TranscriptTurn::presentation_index(self.rows, id);
         }
-        let here = source.visible().contains(quote);
         let current = source.resegment.as_ref().map(|s| &s.group);
         let prior = source
             .prior_groups
             .iter()
             .filter_map(|(&k, ids)| source.prior_evidence.get(k)?.contains(quote).then_some(ids));
-        if current.is_none() && (here || prior.clone().next().is_none()) {
+        if current.is_none() && prior.clone().next().is_none() {
             // Ordinary wording corrections still link to the physical turn.
             return Some(i);
         }
@@ -68,13 +67,10 @@ impl<'a> Citations<'a> {
             if let Some(target) = agent_tools::moved_quote(&group, source, quote) {
                 // Identical words can move out while another occurrence
                 // moves in. We don't know which version the citation used.
-                if here && target != id {
+                if target != id && source.visible().contains(quote) {
                     return None;
                 }
                 return self.positions.get(&target).copied();
-            }
-            if here {
-                return Some(i);
             }
             if group
                 .iter()
@@ -86,7 +82,7 @@ impl<'a> Citations<'a> {
             }
         }
         // A later correction or Undo may have changed the word stream.
-        // Accept only one visible match within the recorded contributors.
+        // Even a match on the cited row must be unique among contributors.
         let mut target = None;
         let quote = quote.to_lowercase();
         for ids in current.into_iter().chain(prior) {
