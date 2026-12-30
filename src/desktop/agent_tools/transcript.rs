@@ -4,9 +4,10 @@ use super::{Ledger, Meeting, Op, Reject, conversation, fingerprint};
 use crate::store::{Correction, Resegmentation, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum TranscriptOp {
     Correct {
         turn_id: u64,
@@ -46,6 +47,7 @@ pub(super) fn hash(row: &TranscriptTurn, line: &str) -> u64 {
         &row.audio_file,
         row.span,
         row.private_audio,
+        row.mixed_voices,
         label,
     ))
 }
@@ -117,10 +119,48 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
     next
 }
 
-fn alphanumeric(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .filter(|c| c.is_alphanumeric())
+// Compare the full Unicode stream, including marks and symbols. Only spacing
+// and sentence punctuation at a cut can vary. A separator next to a number
+// belongs to that number even when the caption ends there.
+#[derive(Default)]
+struct Wording {
+    body: String,
+    gaps: std::collections::BTreeMap<usize, String>,
+    cuts: Vec<usize>,
+}
+
+impl Wording {
+    fn from_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Self {
+        let mut out = Self::default();
+        for text in rows.filter(|s| !s.is_empty()) {
+            let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
+            let mut digit = false;
+            while let Some(c) = chars.next() {
+                let punctuation = matches!(
+                    c,
+                    '.' | ',' | ':' | ';' | '?' | '!' | '…' | '。' | '，' | '！' | '？'
+                );
+                if c.is_whitespace()
+                    || punctuation && !digit && !chars.peek().is_some_and(|c| c.is_numeric())
+                {
+                    out.gaps.entry(out.body.len()).or_default().push(c);
+                } else {
+                    out.body.push(c);
+                }
+                digit = c.is_numeric();
+            }
+            out.cuts.push(out.body.len());
+        }
+        out
+    }
+
+    fn conserved(mut self, mut other: Self) -> bool {
+        for at in self.cuts.iter().chain(&other.cuts) {
+            self.gaps.remove(at);
+            other.gaps.remove(at);
+        }
+        self.body == other.body && self.gaps == other.gaps
+    }
 }
 
 fn resegment(
@@ -198,6 +238,12 @@ fn resegment(
             return Err(Reject::locked("dialogue", ""));
         }
         let speaker = crate::desktop::actions::split_line(line).1;
+        if row.mixed_voices || speaker == "Rozmówcy" || speaker == "Others" {
+            return Err(Reject::locked(
+                "unattributed",
+                "Wait for a single speaker label.",
+            ));
+        }
         let span = row
             .span
             .filter(|s| s.start < s.end && s.source <= 1)
@@ -214,29 +260,22 @@ fn resegment(
         }
     }
     let mut text = vec![String::new(); ids.len()];
-    let mut previous = None;
     let mut remaining = ids.iter().copied().enumerate();
     for part in output {
-        let Some((at, id)) = remaining
-            .find(|&(_, id)| id == part.turn_id)
-            .filter(|&(_, id)| previous.is_none_or(|last| last < id))
-        else {
+        let Some((at, _)) = remaining.find(|&(_, id)| id == part.turn_id) else {
             return Err(Reject::invalid(
                 "output_order",
-                "Use each input ID at most once in increasing order.",
+                "Use each input ID at most once in transcript order.",
             ));
         };
-        previous = Some(id);
         if part.text.chars().any(char::is_control) {
             return Err(Reject::invalid("single_line", ""));
         }
         text[at] = part.text.trim().to_owned();
     }
     if text.iter().all(String::is_empty)
-        || !targets
-            .iter()
-            .flat_map(|&i| alphanumeric(rows[i].visible()))
-            .eq(text.iter().flat_map(|s| alphanumeric(s)))
+        || !Wording::from_rows(targets.iter().map(|&i| rows[i].visible()))
+            .conserved(Wording::from_rows(text.iter().map(String::as_str)))
     {
         return Err(Reject::invalid(
             "wording_changed",
@@ -256,6 +295,7 @@ fn resegment(
         } else {
             row.visible().to_owned()
         };
+        row.remember_segment();
         row.resegment = Some(Resegmentation {
             group: group.clone(),
             text: next,
@@ -337,6 +377,7 @@ pub(super) fn apply(
         })?;
     let next = if let Some(segment) = &row.resegment {
         let mut next = row.clone();
+        next.remember_segment();
         next.resegment = Some(Resegmentation {
             group: segment.group.clone(),
             text: update.display_text,

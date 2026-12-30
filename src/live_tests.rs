@@ -316,6 +316,29 @@ async fn nemotron_before_stop() {
 }
 
 #[test]
+fn joined_rows_skip_delayed_speaker_split() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Captions::default();
+    c.spans.insert((0, 1), (2000, 0));
+    let text = "One two. Three four.";
+    c.insert(0, 1, text);
+    let row = c.turns.get_mut(&(0, 1)).unwrap();
+    let id = row.turn_id;
+    row.resegment = Some(crate::store::Resegmentation {
+        group: vec![id, 2],
+        text: text.into(),
+    });
+    let parts = crate::quality::dialogue::speaker_parts(
+        text,
+        vec![(0, 1), (250, 1), (1000, 2), (1400, 2)],
+        0,
+    );
+    assert_eq!(parts.len(), 2);
+    assert!(!c.apply_split(temp.path(), 0, 2000, id, text, parts));
+    assert!(c.turns()[0].dialogue.is_empty());
+}
+
+#[test]
 fn delayed_splits_check_revision_and_respect_per_turn_edits() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path();
@@ -1853,6 +1876,146 @@ fn live_corrections_of_a_resumed_meeting_survive_stop_and_reopen() {
 }
 
 #[test]
+fn joined_manual_and_audio_edits_restore_physical_speech_at_stop() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store,
+    };
+    for manual in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut c = joined_pair(dir);
+        let mut row = c.turns()[1].clone();
+        row.resegment.as_mut().unwrap().text = "alpha gamma".into();
+        row.manual_edit = manual.then(|| "alpha gamma".into());
+        row.correction = Some(store::Correction {
+            heard: "beta".into(),
+            likely: "alpha gamma".into(),
+            confidence: 1.,
+            vocabulary: false,
+            reason: "repair".into(),
+            source: "reinterpret".into(),
+        });
+        c.correct_words(dir, &[row]).unwrap();
+        let mut settings = config();
+        settings.model = "whisper".into();
+        capture(dir, &c, "audio.wav", &settings).unwrap();
+        let raw = "[00:00] Ada · alpha\n[00:03] Ada · beta";
+        assert_eq!(
+            std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+            raw.as_bytes()
+        );
+        let text = c.transcript();
+        assert!(text.ends_with("alpha gamma"));
+        let mut archive = Archive::load(dir, &text, 4000, "en").unwrap();
+        let before = archive.clone();
+        archive.edit(Action::Undo).unwrap();
+        archive.commit(dir, &before, &text).unwrap();
+        let doc = store::document(dir).unwrap();
+        assert_eq!(doc.transcript, raw);
+        assert!(
+            doc.turns.iter().all(|r| r.resegment.is_none()
+                && r.correction.is_none()
+                && r.manual_edit.is_none())
+        );
+    }
+}
+
+fn joined_pair(dir: &std::path::Path) -> Captions {
+    let mut c = Captions {
+        audio_file: "audio.wav".into(),
+        ..Default::default()
+    };
+    for (ms, text) in [(0, "alpha"), (3000, "beta")] {
+        c.spans.insert((ms, 1), (ms + 800, 600));
+        c.insert(ms, 1, text);
+        c.matches.insert((ms, 1), "Ada".into());
+    }
+    let mut rows = c.turns();
+    for (row, text) in rows.iter_mut().zip(["", "alpha beta"]) {
+        row.resegment = Some(crate::store::Resegmentation {
+            group: vec![1, 2],
+            text: text.into(),
+        });
+    }
+    c.correct_words(dir, &rows).unwrap();
+    assert!(c.turns()[0].hidden());
+    c
+}
+
+#[test]
+fn joined_pair_dissolves_on_diarization_or_late_interruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut c = joined_pair(dir);
+    c.matches.clear();
+    c.voices
+        .extend(4000, vec![(0, 800, 1), (3000, 3800, 2)])
+        .unwrap();
+    let text = c.transcript();
+    assert!(
+        text.contains("1 (?) · alpha") && text.contains("2 (?) · beta"),
+        "{text}"
+    );
+    assert!(c.turns().iter().all(|r| r.resegment.is_none()));
+    c.checkpoint(dir);
+    assert!(c.turns.values().all(|r| r.resegment.is_none()));
+    let mut c = joined_pair(dir);
+    c.insert(1500, 0, "interrupt");
+    assert_eq!(
+        c.transcript(),
+        "[00:00] Ada · alpha\n[00:01] Ja · interrupt\n[00:03] Ada · beta"
+    );
+    assert!(c.turns.values().all(|r| r.resegment.is_none()));
+}
+
+#[test]
+fn joined_speaker_rename_and_trimmed_hidden_line_survive_reload() {
+    use crate::{quality, store};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut c = joined_pair(dir);
+    c.correct(dir, 1, c.transcript().lines().nth(1).unwrap(), "Ben")
+        .unwrap();
+    let text = c.transcript();
+    assert_eq!(text, "[00:00] Ben · \n[00:03] Ben · alpha beta");
+    let mut settings = config();
+    settings.model = "whisper".into();
+    quality::capture(dir, &c, "audio.wav", &settings).unwrap();
+    store::save(
+        dir,
+        &store::Meeting {
+            private_meeting: false,
+            id: "20250102030405006".into(),
+            title: String::new(),
+            language: "en".into(),
+            duration: 4000,
+            context: String::new(),
+            manual: String::new(),
+        },
+    )
+    .unwrap();
+    let trimmed = text.replace(" · \n", " ·\n");
+    std::fs::write(dir.join("transcript.txt"), &trimmed).unwrap();
+    let doc = store::export(dir).unwrap();
+    assert!(doc.turns[0].hidden() && doc.turns[0].manual_edit.is_none());
+    let renamed = store::correct_saved(dir, 1, trimmed.lines().nth(1).unwrap(), "Eva").unwrap();
+    quality::remember_speaker(dir, &trimmed, 1, &renamed).unwrap();
+    assert_eq!(renamed, "[00:00] Eva ·\n[00:03] Eva · alpha beta");
+    assert!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .contains("Eva · alpha beta")
+    );
+    let mut archive = quality::Archive::load(dir, &renamed, 4000, "en").unwrap();
+    archive.edit(quality::Action::Undo).unwrap();
+    assert_eq!(
+        archive.replay_document().0,
+        "[00:00] Eva · alpha\n[00:03] Eva · beta"
+    );
+}
+
+#[test]
 fn resegment_live_stop_export_audio_and_atomic_undo() {
     use crate::{
         quality::{Action, Archive, capture},
@@ -1958,7 +2121,11 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
     archive.commit(dir, &saved, &text).unwrap();
     let restored = store::document(dir).unwrap();
     assert_eq!(restored.transcript, original);
-    assert_eq!(restored.turns, before);
+    let mut expected = before;
+    expected[1]
+        .prior_evidence
+        .push("dalsza krawędź, ta od nas".into());
+    assert_eq!(restored.turns, expected);
     assert_eq!(
         std::fs::read(dir.join("transcript-original.txt")).unwrap(),
         original.as_bytes()

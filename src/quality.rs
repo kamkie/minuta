@@ -251,14 +251,16 @@ impl Turn {
     }
 
     fn parts(&self) -> Option<(&str, &str)> {
-        self.line.split_once("] ")?.1.split_once(" · ")
+        store::TranscriptTurn::split_body(self.line.split_once("] ")?.1)
     }
     // A live correction changes only the words and keeps the recognized text.
     fn corrected_to(&self, row: &store::TranscriptTurn, line: &str) -> bool {
-        let label = |s: &str| s.len() - store::TranscriptTurn::words(s).len();
+        fn label(s: &str) -> &str {
+            store::TranscriptTurn::split_body(s).map_or(s, |(label, _)| label)
+        }
         row.manual_edit.is_none()
             && row.visible() == store::TranscriptTurn::words(line)
-            && self.line[..label(&self.line)] == line[..label(line)]
+            && label(&self.line) == label(line)
             && self
                 .layer
                 .as_ref()
@@ -686,7 +688,6 @@ impl Sheet {
                     && ids.iter().all(|id| {
                         self.turns.iter().filter_map(|t| t.layer.as_ref()).any(|r| {
                             r.turn_id == *id
-                                && r.manual_edit.is_none()
                                 && r.resegment.as_ref().is_some_and(|s| s.group == **ids)
                         })
                     })
@@ -696,7 +697,7 @@ impl Sheet {
             if let Some(row) = &mut t.layer
                 && group.contains(&row.turn_id)
             {
-                row.resegment = None;
+                row.unjoin();
                 let words = row.visible().to_owned();
                 t.line = t.format_line(t.speaker(), &words);
             }
@@ -1133,7 +1134,7 @@ impl Archive {
                     .cloned()
             } else {
                 let mut old = row.clone();
-                old.resegment = None;
+                old.unjoin();
                 if row.manual_edit.is_none()
                     && row
                         .correction
@@ -1232,19 +1233,24 @@ impl Archive {
 pub fn remember_speaker(dir: &Path, original: &str, index: usize, updated: &str) -> Result<()> {
     let m = store::read(dir)?;
     let mut archive = Archive::load(dir, original, m.duration, &m.language)?;
-    let turn = archive
+    let mut found = false;
+    for (i, (turn, line)) in archive
         .sheet
         .turns
         .iter_mut()
         .filter(|t| !t.line.is_empty())
-        .nth(index)
-        .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
-    turn.line = updated
-        .lines()
-        .nth(index)
-        .ok_or(crate::i18n::tr("No correction.", "Brak korekty."))?
-        .to_owned();
-    turn.manual = true;
+        .zip(updated.lines())
+        .enumerate()
+    {
+        found |= i == index;
+        if i == index || turn.line != line {
+            turn.line = line.to_owned();
+            turn.manual = true;
+        }
+    }
+    if !found {
+        return Err(crate::i18n::tr("No turn.", "Brak wypowiedzi.").into());
+    }
     archive.undo = None;
     archive.save(dir)
 }
@@ -1321,18 +1327,19 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     archive.model = settings.model.clone();
     archive.undo = archive.before_live_corrections(c);
     if let Some(earlier) = &archive.undo {
-        // A resumed transcript can contain both CRLF and LF. Preserve the
-        // physical labels and original separators byte for byte.
-        let mut original = String::new();
-        for (line, turn) in text
-            .split_inclusive('\n')
-            .zip(earlier.turns.iter().filter(|t| !t.line.is_empty()))
-        {
-            let body = line.trim_end_matches(['\r', '\n']);
-            original.push_str(&body[..body.len() - store::TranscriptTurn::words(body).len()]);
-            original.push_str(turn.text());
-            original.push_str(&line[body.len()..]);
-        }
+        let rows = earlier
+            .turns
+            .iter()
+            .zip(&archive.sheet.turns)
+            .filter_map(|(old, current)| {
+                let row = current.layer.as_ref()?;
+                if row.resegment.is_some() {
+                    Some(row)
+                } else {
+                    old.layer.as_ref()
+                }
+            });
+        let original = store::physical_text(&text, rows);
         store::keep_original(dir, &original)?;
     }
     archive.save(dir)
@@ -1539,14 +1546,50 @@ impl Archive {
         match action {
             Action::ApplyReview(review) => review.apply(self)?,
             Action::Undo => {
-                self.sheet = self.undo.take().ok_or(crate::i18n::tr(
+                let mut earlier = self.undo.take().ok_or(crate::i18n::tr(
                     "Nothing to undo.",
                     "Brak zmian do cofnięcia.",
                 ))?;
+                // Undo changes presentation, not the history of previously
+                // cited readings. Carry those back by stable physical ID.
+                let previous = self
+                    .sheet
+                    .turns
+                    .iter_mut()
+                    .filter_map(|t| t.layer.as_mut())
+                    .map(|r| {
+                        r.remember_segment();
+                        (r.turn_id, &r.prior_evidence)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                for row in earlier.turns.iter_mut().filter_map(|t| t.layer.as_mut()) {
+                    if let Some(history) = previous.get(&row.turn_id) {
+                        for text in *history {
+                            if !row.prior_evidence.contains(text) {
+                                row.prior_evidence.push(text.clone());
+                            }
+                        }
+                    }
+                }
+                self.sheet = earlier;
             }
             Action::Channel { name } => {
                 store::validate_speaker(name.trim())?;
+                let pinned: std::collections::BTreeSet<_> = self
+                    .sheet
+                    .turns
+                    .iter()
+                    .filter(|t| t.manual)
+                    .filter_map(|t| t.layer.as_ref()?.resegment.as_ref())
+                    .flat_map(|s| s.group.iter().copied())
+                    .collect();
                 for t in &mut self.sheet.turns {
+                    if t.layer
+                        .as_ref()
+                        .is_some_and(|r| pinned.contains(&r.turn_id))
+                    {
+                        continue;
+                    }
                     if t.source == 1 && !t.manual {
                         t.remote = Some(name.trim().to_owned());
                     }
@@ -1569,7 +1612,20 @@ impl Archive {
                     if !t.named_split()
                         && (t.speaker() == "Rozmówcy" || t.speaker().ends_with(" (?)"))
                     {
-                        t.rename(name.trim());
+                        if let Some(group) = t
+                            .layer
+                            .as_ref()
+                            .and_then(|r| r.resegment.as_ref())
+                            .map(|s| s.group.clone())
+                        {
+                            for member in self.sheet.turns.iter_mut().filter(|m| {
+                                m.layer.as_ref().is_some_and(|r| group.contains(&r.turn_id))
+                            }) {
+                                member.rename(name.trim());
+                            }
+                        } else {
+                            t.rename(name.trim());
+                        }
                     }
                 }
             }
@@ -1581,6 +1637,7 @@ impl Archive {
                     .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
                 let text = clean(&text)?;
                 if let Some(row) = &mut t.layer {
+                    row.remember_segment();
                     row.manual_edit = Some(text.clone());
                 }
                 t.line = t.format_line(t.speaker(), &text);
@@ -1942,7 +1999,7 @@ impl Archive {
                                     })
                             })
                     });
-        if !spelling_only && (self.undo.is_some() || before.undo.as_ref() != Some(&self.sheet)) {
+        if !spelling_only && (self.undo.is_some() || before.undo.is_none()) {
             self.undo = Some(before.sheet.clone());
         }
         let prior_view = store::dialogue(old, &current.turns);
@@ -2000,7 +2057,11 @@ impl Archive {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
-        store::keep_original(dir, old)?;
+        if current.turns.iter().any(|r| r.resegment.is_some()) {
+            store::keep_original(dir, &store::physical_text(old, current.turns.iter()))?;
+        } else {
+            store::keep_original(dir, old)?;
+        }
         store::replace(&path, &new)?;
         if let Some((_, md)) = &markdown
             && let Err(e) = store::replace(&export, md)
@@ -2653,6 +2714,36 @@ mod tests {
         assert!(!acceptable(&t, &keys.join(", "), &[], &keys));
         assert!(!acceptable(&t, &keys[4..14].join(" "), &[], &keys));
     }
+    #[test]
+    fn quality_speaker_edits_keep_joined_ownership_together() {
+        let mut archive = Archive::default();
+        for (i, text) in ["", "alpha beta"].into_iter().enumerate() {
+            let mut row = store::TranscriptTurn::new(i as u64 + 1, ["alpha", "beta"][i]);
+            row.resegment = Some(store::Resegmentation {
+                group: vec![1, 2],
+                text: text.into(),
+            });
+            archive.sheet.turns.push(Turn {
+                source: 1,
+                start: i as u64 * 1000,
+                line: format!("[00:0{i}] Speaker 1 (?) · {text}"),
+                layer: Some(row),
+                ..Default::default()
+            });
+        }
+        archive
+            .edit(Action::Speakers {
+                matches: vec![(1, "Ada".into())],
+            })
+            .unwrap();
+        assert!(archive.sheet.turns.iter().all(|t| t.speaker() == "Ada"));
+        archive.sheet.turns[1].manual = false;
+        archive
+            .edit(Action::Channel { name: "Ben".into() })
+            .unwrap();
+        assert!(archive.sheet.turns.iter().all(|t| t.speaker() == "Ada"));
+    }
+
     #[test]
     fn review_gaps_do_not_shift_speaker_edits() {
         let mut archive = Archive::default();

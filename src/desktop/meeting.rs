@@ -107,6 +107,7 @@ fn time_range(
 
 fn correction_marker(
     turn: &store::TranscriptTurn,
+    rows: &[store::TranscriptTurn],
     generation: u64,
     selected: Option<u64>,
     view: WeakEntity<Desktop>,
@@ -128,7 +129,7 @@ fn correction_marker(
         ),
         _ => (t("Transcript repair"), Glyph::SpellCheck, None, None),
     };
-    let original = turn.raw_text.clone();
+    let original = turn.original_wording(rows);
     let displayed = turn.visible().to_owned();
     let mut tip = vec![label.to_string()];
     if let Some(text) = &change {
@@ -690,7 +691,8 @@ impl Desktop {
             .session
             .selected
             .and_then(|i| self.topics.topics.get(i))
-            .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64());
+            .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64())
+            .and_then(|id| store::TranscriptTurn::presentation_index(&turns, id));
         let local_draft = self.meter["local_draft"] == true;
         let stable =
             [0, 1].map(|i: usize| self.meter["stable"][i].as_u64().unwrap_or_default() as usize);
@@ -878,10 +880,9 @@ impl Desktop {
                 .pb_2()
                 .line_height(px(22.))
                 .w_full()
-                .when(
-                    turns.get(i).is_some_and(|r| Some(r.turn_id) == evidence),
-                    |d| d.bg(c.secondary).border_l_2().border_color(c.primary),
-                );
+                .when(Some(i) == evidence, |d| {
+                    d.bg(c.secondary).border_l_2().border_color(c.primary)
+                });
             if let Some(turn) = turns.get(i)
                 && let Some(span) = turn.span
                 && let Some(group) = overlaps.get(i).copied().flatten()
@@ -905,6 +906,7 @@ impl Desktop {
             {
                 r = r.child(correction_marker(
                     turn,
+                    &turns,
                     generation,
                     selected,
                     weak.clone(),

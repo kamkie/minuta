@@ -231,8 +231,7 @@ fn replace_label(
         "Missing timestamp.",
         "Brak czasu wypowiedzi.",
     ))?;
-    let (old, _) = rest
-        .split_once(" · ")
+    let (old, _) = TranscriptTurn::split_body(rest)
         .filter(|(old, _)| {
             (!raw || crate::live::local(old) == crate::live::local(name)) && stamp.starts_with('[')
         })
@@ -288,12 +287,33 @@ pub fn transcript_heading(markdown: &str) -> Option<TranscriptSection> {
     })
 }
 
+pub fn relabel_group(
+    text: &mut String,
+    rows: &[TranscriptTurn],
+    index: usize,
+    expected: &str,
+    name: &str,
+) -> Result<Vec<usize>> {
+    relabel(text, index, expected, name)?;
+    let mut members = vec![index];
+    if let Some(s) = rows.get(index).and_then(|r| r.resegment.as_ref()) {
+        for (i, row) in rows.iter().enumerate() {
+            if i != index && s.group.contains(&row.turn_id) {
+                let line = text.lines().nth(i).unwrap_or_default().to_owned();
+                relabel(text, i, &line, name)?;
+                members.push(i);
+            }
+        }
+    }
+    Ok(members)
+}
+
 pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Result<String> {
     let path = transcript_path(dir)?;
     let old = fs::read_to_string(&path).map_err(message)?;
     let mut new = old.clone();
-    relabel(&mut new, index, expected, name)?;
     let rows = load_turns(dir, &old)?;
+    let members = relabel_group(&mut new, &rows, index, expected, name)?;
     let mut next = rows.clone();
     let clear = next.get_mut(index).is_some_and(|row| {
         let changed = !row.dialogue.is_empty();
@@ -313,7 +333,7 @@ pub fn correct_saved(dir: &Path, index: usize, expected: &str, name: &str) -> Re
                 "Wypowiedź w Minuta.md różni się od transkrypcji. Oba pliki pozostały bez zmian.",
             );
             let expanded = dialogue(&old, &rows);
-            if expanded != old {
+            if expanded != old || members.len() > 1 {
                 if turns.replace("\r\n", "\n")
                     != format!(
                         "{}\n",
@@ -651,6 +671,12 @@ pub struct Resegmentation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptTurn {
+    // Archive exact earlier readings for existing citations. New evidence
+    // still comes from the current transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_voices: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resegment: Option<Resegmentation>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -681,6 +707,8 @@ impl TranscriptTurn {
         Self {
             turn_id,
             span: None,
+            prior_evidence: Vec::new(),
+            mixed_voices: false,
             resegment: None,
             audio_file: String::new(),
             private_audio: false,
@@ -700,7 +728,58 @@ impl TranscriptTurn {
             .map_or_else(|| self.supports(quote), |s| s.contains(quote))
     }
     pub fn supports(&self, quote: &str) -> bool {
-        self.raw_text.contains(quote) || self.evidence_text().contains(quote)
+        self.raw_text.contains(quote)
+            || self.evidence_text().contains(quote)
+            || self.prior_evidence.iter().any(|text| text.contains(quote))
+    }
+
+    pub fn remember_segment(&mut self) {
+        if let Some(s) = &self.resegment
+            && !s.text.is_empty()
+            && s.text != self.raw_text
+            && !self.prior_evidence.contains(&s.text)
+        {
+            self.prior_evidence.push(s.text.clone());
+        }
+    }
+
+    pub fn unjoin(&mut self) {
+        if self.resegment.is_none() {
+            return;
+        }
+        self.remember_segment();
+        self.resegment = None;
+        self.manual_edit = None;
+        // A group audio reading lives in the overlay. Physical readings
+        // from before the join still describe display_text.
+        if self
+            .correction
+            .as_ref()
+            .is_some_and(|c| c.source == "reinterpret" && c.likely != self.display_text)
+        {
+            self.correction = None;
+        }
+    }
+
+    pub fn original_wording(&self, rows: &[Self]) -> String {
+        let Some(s) = &self.resegment else {
+            return self.raw_text.clone();
+        };
+        rows.iter()
+            .filter(|r| s.group.contains(&r.turn_id))
+            .map(|r| r.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn presentation_index(rows: &[Self], id: u64) -> Option<usize> {
+        let i = rows.iter().position(|r| r.turn_id == id)?;
+        if !rows[i].hidden() {
+            return Some(i);
+        }
+        let group = &rows[i].resegment.as_ref()?.group;
+        rows.iter()
+            .position(|r| group.contains(&r.turn_id) && !r.hidden())
     }
     pub fn automatically_repaired(&self) -> bool {
         self.correction
@@ -839,8 +918,12 @@ impl TranscriptTurn {
                 .join(separator)
         })
     }
+    pub fn split_body(body: &str) -> Option<(&str, &str)> {
+        body.split_once(" · ")
+            .or_else(|| body.strip_suffix(" ·").map(|label| (label, "")))
+    }
     pub fn words(line: &str) -> &str {
-        line.split_once(" · ").map_or(line, |(_, s)| s)
+        Self::split_body(line).map_or(line, |(_, s)| s)
     }
     pub fn legacy(text: &str) -> Vec<Self> {
         text.lines()
@@ -898,6 +981,7 @@ pub fn load_turns(dir: &Path, text: &str) -> Result<Vec<TranscriptTurn>> {
     for (row, line) in turns.iter_mut().zip(text.lines()) {
         let words = TranscriptTurn::words(line);
         if row.visible() != words {
+            row.remember_segment();
             row.manual_edit = Some(words.to_owned());
         }
         row.reconcile_dialogue(line);
@@ -973,7 +1057,25 @@ pub fn keep_generated(dir: &Path, text: &str) -> Result<String> {
     Err(crate::i18n::tr("No available backup filename.", "Brak wolnej nazwy kopii.").into())
 }
 
-/// Keep the first transcript of a meeting before its wording changes.
+/// Preserve labels and line endings, including mixed CRLF/LF after resume.
+pub fn physical_text<'a>(text: &str, rows: impl Iterator<Item = &'a TranscriptTurn>) -> String {
+    let mut out = String::new();
+    for (line, row) in text.split_inclusive('\n').zip(rows) {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some((label, _)) = TranscriptTurn::split_body(body) {
+            out.push_str(label);
+            out.push_str(" · ");
+        }
+        out.push_str(if row.resegment.is_some() {
+            &row.raw_text
+        } else {
+            row.visible()
+        });
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
 pub fn keep_original(dir: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     match fs::File::create_new(dir.join("transcript-original.txt")) {

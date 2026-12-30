@@ -121,7 +121,7 @@ fn transcript() -> Value {
             "turn_ids":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":4,
                 "description":"Adjacent visible captions in order, same speaker and channel."},
             "rows":{"type":"array","minItems":1,"maxItems":4,
-                "description":"Complete new wording by input ID in increasing order. Omit an emptied ID or give it empty text.",
+                "description":"Complete new wording by input ID in transcript order. Omit an emptied ID or give it empty text.",
                 "items":{"type":"object","properties":{"turn_id":number("Input ID."),"text":text("One line.")},
                     "required":["turn_id","text"],"additionalProperties":false}},
             "turn_id":number("Turn to correct."),

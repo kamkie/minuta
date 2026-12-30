@@ -218,7 +218,7 @@ pub(super) fn entries(s: &str) -> Vec<String> {
 
 pub(super) fn split_line(s: &str) -> (&str, &str, &str) {
     if let Some((stamp, body)) = s.strip_prefix('[').and_then(|s| s.split_once("] "))
-        && let Some((speaker, text)) = body.split_once(" · ")
+        && let Some((speaker, text)) = store::TranscriptTurn::split_body(body)
     {
         (stamp, speaker, text)
     } else {
@@ -729,7 +729,7 @@ impl Desktop {
             }) else {
                 continue;
             };
-            let Some((label, _)) = lines[i].split_once(" · ") else {
+            let Some((label, _)) = store::TranscriptTurn::split_body(&lines[i]) else {
                 continue;
             };
             lines[i] = format!("{label} · {}", update.visible());

@@ -1391,6 +1391,148 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
 }
 
 #[test]
+fn delta_resegment_preserves_facts_questions_and_answers_after_changes() {
+    use crate::{
+        quality::{Action, Archive},
+        store,
+    };
+    for action in ["correct", "resegment", "undo"] {
+        let mut live = aligned(&["Who brings", "rice? Ada", "brings rice"]);
+        let original = live.transcript.clone();
+        let join = boundary(&[1, 2, 3], &["Who brings rice?", "Ada brings rice"]);
+        let rev = live.rev("transcript_rev");
+        let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+        assert_eq!(statuses(&result), ["ok"], "{result}");
+        let topic =
+            live.board(json!([{"op":"create_topic","title":"Order"}]))["results"][0]["topic_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let fact = live.fact(&topic, 2, "Ada brings rice", "Rice delivery");
+        let question = live.board(
+            json!([{"op":"open_question","topic_id":topic,"text":"Who brings rice?",
+            "intent":"delivery","turn_ids":[1]}]),
+        );
+        let id = &question["results"][0]["question_id"];
+        let answer = live.board(
+            json!([{"op":"update_question","question_id":id,"state":"answered",
+            "answer":"Ada","answer_turn_id":2,"answer_quote":"Ada brings rice"}]),
+        );
+        assert_eq!(statuses(&answer), ["ok"], "{answer}");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        store::save_topics(dir, &live.topics).unwrap();
+        if action != "undo" {
+            let ops = if action == "correct" {
+                json!([{"op":"correct","turn_id":1,"heard":"rice","likely":"fish","reason":"Audio","confidence":0.99},
+                    {"op":"correct","turn_id":2,"heard":"rice","likely":"fish","reason":"Audio","confidence":0.99}])
+            } else {
+                json!([boundary(&[1, 2], &["Who", "brings rice? Ada brings rice"])])
+            };
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":ops}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+        }
+        std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+        store::save_turns(dir, &live.rows).unwrap();
+        if action == "undo" {
+            // Reopen an interrupted recording before capture made quality.json.
+            let mut archive = Archive::load(dir, &live.transcript, 3000, "en").unwrap();
+            let before = archive.clone();
+            archive.edit(Action::Undo).unwrap();
+            archive.commit(dir, &before, &live.transcript).unwrap();
+            assert_eq!(
+                std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+                original.as_bytes()
+            );
+            assert_eq!(store::document(dir).unwrap().transcript, original);
+        }
+        let doc = store::document(dir).unwrap();
+        let mut topics = store::topics(dir).unwrap();
+        conversation::reconcile_turns(&mut topics, &doc.transcript, &doc.turns);
+        let item = &topics.topics[0];
+        assert!(item.related.iter().any(|r| r.entry_id == fact), "{action}");
+        assert_eq!(item.questions.len(), 1, "{action}");
+        assert_eq!(
+            item.questions[0].answer.as_ref().unwrap()["quote"],
+            "Ada brings rice",
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn delta_resegment_protects_symbols_combining_marks_and_internal_boundaries() {
+    for (before, after) in [
+        ("1.5", "15"),
+        ("-5", "5"),
+        ("10%", "10"),
+        ("C#", "C"),
+        ("$3", "3"),
+        ("now here", "nowhere"),
+        ("nowhere", "now here"),
+        ("ku\u{30a}n\u{30c}", "kun"),
+        ("क्या", "कया"),
+        ("1,500", "1500"),
+        ("12:45", "1245"),
+        ("a,b c", "ab c"),
+    ] {
+        let mut live = aligned(&[before, "end"]);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &[&format!("{after} end")]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(
+            reply["results"][0]["code"], "wording_changed",
+            "{before} -> {after}: {reply}"
+        );
+    }
+    let mut live = aligned(&["ku\u{30a}n\u{30c}", "běží"]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2], &["Kůň běží"]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+#[test]
+fn delta_resegment_uses_visible_order_and_rejects_stray_fields() {
+    let mut live = aligned(&["A B", "C"]);
+    live.rows[0].turn_id = 7;
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[7, 2], &["A", "B C"]);
+    let mut stray = op.clone();
+    stray["bogus"] = json!(true);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[stray,op]}));
+    assert_eq!(statuses(&reply), ["invalid", "ok"], "{reply}");
+    assert_eq!(live.rows[1].visible(), "B C");
+    let mut observer = Engine::default();
+    observer.deliver(&live.transcript, &live.rows);
+    let op = boundary(&[7, 2], &["", "A B C"]);
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let edits = observer.edited(&live.transcript, &live.rows);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["turn_id"], 2);
+    assert_eq!(TranscriptTurn::presentation_index(&live.rows, 7), Some(1));
+}
+
+#[test]
+fn delta_resegment_requires_attribution() {
+    for label in ["Rozmówcy", "Others", "Ada"] {
+        let mut live = aligned(&["A", "B"]);
+        live.transcript = live.transcript.replace("Ada", label);
+        live.rows[0].mixed_voices = label == "Ada";
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &["A B"]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(
+            reply["results"][0]["code"], "unattributed",
+            "{label}: {reply}"
+        );
+    }
+}
+
+#[test]
 fn delta_resegment_tracks_hidden_sources_across_later_joins() {
     let mut live = aligned(&["A", "B", "C", "D"]);
     for op in [

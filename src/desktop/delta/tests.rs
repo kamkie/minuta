@@ -977,6 +977,7 @@ fn delta_resegment_rolls_back_and_retries_the_same_call(cx: &mut gpui_kit::TestA
     {
         let mut c = feed.lock().unwrap();
         c.audio_file = "audio.wav".into();
+        c.set_pair("Ada").unwrap();
         c.spans.insert((0, 1), (900, 700));
         c.spans.insert((1000, 1), (1800, 700));
     }

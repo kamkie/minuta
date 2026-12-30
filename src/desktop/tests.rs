@@ -2714,6 +2714,12 @@ fn joined_caption_renders_once_live_and_saved(cx: &mut TestAppContext) {
             assert!(w.find_all(("original", 1usize)).is_empty());
             assert!(w.find_all(("speaker", 0usize)).is_empty());
             assert_eq!(w.find_all(("original", 2usize)).len(), 1);
+            assert!(
+                w.find(("original", 2usize))
+                    .label()
+                    .unwrap()
+                    .contains("A B")
+            );
             assert_eq!(w.find_all(("speaker", 1usize)).len(), 1);
         }
     });

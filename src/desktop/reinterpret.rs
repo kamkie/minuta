@@ -348,6 +348,7 @@ impl Desktop {
             )
             .into());
         }
+        row.remember_segment();
         if edited != *text {
             row.manual_edit = Some(edited.clone());
         }

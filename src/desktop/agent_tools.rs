@@ -295,9 +295,11 @@ impl Engine {
             .zip(transcript.lines())
             .zip(current)
             .filter(|((row, line), _)| {
-                self.delivered
-                    .get(&row.turn_id)
-                    .is_some_and(|hash| *hash != transcript::hash(row, line))
+                !row.hidden()
+                    && self
+                        .delivered
+                        .get(&row.turn_id)
+                        .is_some_and(|hash| *hash != transcript::hash(row, line))
             })
             .map(|(_, turn)| turn)
             .collect()
