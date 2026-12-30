@@ -788,10 +788,11 @@ impl TranscriptTurn {
     }
 
     /// A voice can acquire a display name after Astra assigned its number.
-    /// Only a binding on the turn itself supersedes that assignment.
+    /// Only a binding on the turn itself supersedes that assignment; part-level
+    /// voice names keep the split attribution undoable.
     pub fn active_attribution(&self, displayed: &str) -> Option<&Attribution> {
         self.attribution.as_ref().filter(|edit| {
-            !self.speaker_locked
+            (!self.speaker_locked || !self.dialogue.is_empty())
                 && (edit.speaker == displayed || crate::speakers::number(&edit.speaker).is_some())
         })
     }

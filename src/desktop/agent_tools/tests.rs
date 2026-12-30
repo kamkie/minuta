@@ -1558,6 +1558,57 @@ fn naming_an_attributed_voice_keeps_recovery_original_and_stop_undo() {
 }
 
 #[test]
+fn naming_a_voice_in_an_attributed_split_keeps_recovery_original_and_stop_undo() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "First half Second half").unwrap();
+    crate::live::complete(&feed, dir, 1, 1000, "Other").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.audio_file = "audio.wav".into();
+    c.spans.insert((0, 1), (1000, 1000));
+    c.spans.insert((1000, 1), (2000, 1000));
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    let reply = patch_captions(
+        &mut c,
+        dir,
+        json!([split_turn(1, "First half", "Second half")]),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    c.name_voice(dir, 2, "Bob").unwrap();
+    let text = c.transcript();
+    assert_eq!(
+        text,
+        "[00:00] Rozmówcy · First half Second half\n[00:01] Bob · Other"
+    );
+    assert_eq!(c.turns()[0].dialogue[1].speaker, "Bob");
+    let original = "[00:00] Speaker 1 (?) · First half Second half\n[00:01] Bob · Other";
+    let mut recovered = Archive::load(dir, &text, 2000, "en").unwrap();
+    recovered.edit(Action::Undo).unwrap();
+    assert_eq!(recovered.replay_document().0, original);
+    let settings = serde_json::from_value(json!({"account":"test","model":"whisper","languages":["en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+    capture(dir, &c, "audio.wav", &settings).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+        original.as_bytes()
+    );
+    let mut archive = Archive::load(dir, &text, 2000, "en").unwrap();
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &before, &text).unwrap();
+    let doc = store::document(dir).unwrap();
+    assert_eq!(doc.transcript, original);
+    assert!(doc.turns[0].attribution.is_none());
+    assert!(doc.turns[0].dialogue.is_empty());
+}
+
+#[test]
 fn naming_the_attributed_voice_preserves_a_join() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
