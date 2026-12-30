@@ -2250,6 +2250,7 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
     expected[1]
         .prior_evidence
         .push("dalsza krawędź, ta od nas".into());
+    expected[1].prior_groups.insert(0, vec![1, 2, 3]);
     assert_eq!(restored.turns, expected);
     assert_eq!(
         std::fs::read(dir.join("transcript-original.txt")).unwrap(),

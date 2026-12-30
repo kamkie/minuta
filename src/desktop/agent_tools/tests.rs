@@ -2300,6 +2300,81 @@ fn delta_resegment_respects_word_and_number_boundaries_at_cuts() {
 }
 
 #[test]
+fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
+    use crate::{
+        desktop::citations::Citations,
+        quality::{Action, Archive},
+        store,
+    };
+    let mut live = aligned(&["Review", "Friday. Ship", "on Monday", "on Monday"]);
+    let before = live.rows.clone();
+    let delayed = json!({"turn_id":2,"index":1,"time":"00:01","speaker":"Ada","quote":"Friday."});
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Review friday.", "Ship on Monday"]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let joined = json!({"turn_id":2,"index":1,"time":"00:01","speaker":"Ada","quote":"on Monday"});
+    let timeline = json!([delayed, joined]);
+    live.topics = serde_json::from_value(json!({"topics":[{
+        "title":"Release","status":"open","timeline":timeline
+    }]}))
+    .unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(live.topics.topics[0].fields["timeline"], timeline);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save_topics(dir, &live.topics).unwrap();
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    let rows = store::document(dir).unwrap().turns;
+    let targets = Citations::new(&rows);
+    assert_eq!(targets.proof(&delayed), Some(0));
+    assert_eq!(targets.proof(&joined), Some(1));
+    assert_eq!(targets.resolve(3, "Monday"), Some(1));
+    assert_eq!(targets.resolve(2, "Friday. Ship"), Some(0));
+    assert_eq!(targets.resolve(2, "Review"), None);
+    let mut archive = Archive::load(dir, &live.transcript, 4000, "en").unwrap();
+    let saved = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &saved, &live.transcript).unwrap();
+    let doc = store::document(dir).unwrap();
+    let mut topics = store::topics(dir).unwrap();
+    conversation::reconcile_turns(&mut topics, &doc.transcript, &doc.turns);
+    assert_eq!(topics.topics[0].fields["timeline"], timeline);
+    let targets = Citations::new(&doc.turns);
+    assert_eq!(targets.proof(&delayed), Some(1));
+    assert_eq!(targets.proof(&joined), Some(2));
+    assert_eq!(targets.resolve(2, "Ship on Monday"), Some(1));
+    assert_eq!(targets.resolve(1, "friday."), Some(1));
+    for (row, old) in doc.turns.iter().zip(&before) {
+        assert_eq!(
+            (row.turn_id, row.span, row.visible()),
+            (old.turn_id, old.span, old.visible())
+        );
+    }
+}
+
+#[test]
+fn timeline_citations_disambiguate_by_position_or_stay_unlinked() {
+    use crate::desktop::citations::Citations;
+    let mut live = aligned(&["Wait", "go", "go again", "go"]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Wait go", "", "go again"]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "go"), Some(0));
+    assert_eq!(targets.resolve(3, "go"), Some(2));
+    assert_eq!(targets.resolve(7, "go"), None);
+    live.rows[0].edit_wording("Please go".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+    live.rows[0].edit_wording("Please wait".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+    live.rows[2].edit_wording("again".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+}
+
+#[test]
 fn delta_resegment_preserves_facts_questions_and_answers_after_changes() {
     use crate::{
         quality::{Action, Archive},

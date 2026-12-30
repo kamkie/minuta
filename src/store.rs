@@ -1,6 +1,7 @@
 use crate::i18n::{self, Language};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -759,6 +760,10 @@ pub struct TranscriptTurn {
     // still comes from the current transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_evidence: Vec<String>,
+    // Index into prior_evidence -> physical contributors to that reading.
+    // A quote made on a joined caption can outlive the join (Undo).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_groups: BTreeMap<usize, Vec<u64>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mixed_voices: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -796,6 +801,7 @@ impl TranscriptTurn {
             turn_id,
             span: None,
             prior_evidence: Vec::new(),
+            prior_groups: BTreeMap::new(),
             mixed_voices: false,
             attribution: None,
             speaker_locked: false,
@@ -869,20 +875,41 @@ impl TranscriptTurn {
             || self.prior_evidence.iter().any(|text| text.contains(quote))
     }
 
+    fn archive_reading(
+        history: &mut Vec<String>,
+        groups: &mut BTreeMap<usize, Vec<u64>>,
+        text: &str,
+        group: Option<&[u64]>,
+    ) {
+        let i = history
+            .iter()
+            .position(|old| old == text)
+            .unwrap_or_else(|| {
+                history.push(text.to_owned());
+                history.len() - 1
+            });
+        if let Some(ids) = group {
+            groups.entry(i).or_insert_with(|| ids.to_vec());
+        }
+    }
+
     // A revised source quotes what the user saw. Earlier evidence can
     // instead refer to the audio reading behind that presentation.
-    fn archive_readings(&self, history: &mut Vec<String>) {
+    fn archive_readings(&self, history: &mut Vec<String>, groups: &mut BTreeMap<usize, Vec<u64>>) {
+        let group = self.resegment.as_ref().map(|s| s.group.as_slice());
         for text in [self.visible(), self.evidence_text()] {
-            if !text.is_empty() && text != self.raw_text && !history.iter().any(|old| old == text) {
-                history.push(text.to_owned());
+            if !text.is_empty() && text != self.raw_text {
+                Self::archive_reading(history, groups, text, group);
             }
         }
     }
 
     pub fn remember_evidence(&mut self) {
         let mut history = std::mem::take(&mut self.prior_evidence);
-        self.archive_readings(&mut history);
+        let mut groups = std::mem::take(&mut self.prior_groups);
+        self.archive_readings(&mut history, &mut groups);
         self.prior_evidence = history;
+        self.prior_groups = groups;
     }
 
     pub fn edit_wording(&mut self, text: String) {
@@ -896,12 +923,15 @@ impl TranscriptTurn {
     /// prepared against an earlier snapshot of the same physical turn.
     pub fn inherit_evidence(&mut self, old: &Self) {
         if self.visible() != old.visible() {
-            old.archive_readings(&mut self.prior_evidence);
+            old.archive_readings(&mut self.prior_evidence, &mut self.prior_groups);
         }
-        for text in &old.prior_evidence {
-            if !self.prior_evidence.contains(text) {
-                self.prior_evidence.push(text.clone());
-            }
+        for (i, text) in old.prior_evidence.iter().enumerate() {
+            Self::archive_reading(
+                &mut self.prior_evidence,
+                &mut self.prior_groups,
+                text,
+                old.prior_groups.get(&i).map(Vec::as_slice),
+            );
         }
     }
 

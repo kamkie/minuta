@@ -1,6 +1,15 @@
 use super::settings::norm;
 use super::view::{clock, column, heading, left_row, row};
 use super::*;
+
+#[derive(Default)]
+struct Proof<'a> {
+    scope: String,
+    quotes: Vec<&'a str>,
+    revisions: Vec<&'a str>,
+    facts: Vec<&'a str>,
+}
+
 impl Desktop {
     pub(super) fn topics_view(&self, cx: &Context<Self>) -> Div {
         column()
@@ -377,6 +386,7 @@ impl Desktop {
 
     fn topic_opportunities(
         &self,
+        sources: &citations::Citations,
         key: &str,
         expanded: bool,
         open: bool,
@@ -458,8 +468,7 @@ impl Desktop {
                 );
             if let Some(quote) = r["resolution"]["quote"].as_str() {
                 line = line.child(div().child(quote.to_owned()));
-                if let Some(turn) = r["resolution"]["turn_id"].as_u64()
-                    && let Some(n) = self.turns.iter().position(|t| t.turn_id == turn)
+                if let Some(n) = sources.proof(&r["resolution"])
                     && let Some(raw) = self.lines.get(n)
                 {
                     let (time, speaker, _) = actions::split_line(raw);
@@ -468,7 +477,7 @@ impl Desktop {
                         row().child(
                             self.control_in(
                                 &format!("resolution-{i}/"),
-                                A::TurnEvidence(turn),
+                                A::TurnEvidence(self.turns[n].turn_id),
                                 title.clone(),
                                 false,
                                 true,
@@ -594,11 +603,12 @@ impl Desktop {
         if self.session.topic_filter == 4 && questions == 0 {
             return d.child(self.small(tr("No spoken questions yet.", "Brak pytań z rozmowy.")));
         }
+        let sources = citations::Citations::new(&self.turns);
         if self.session.topic_filter == 0 {
             if let Some(q) = threads.get("") {
                 d = d.child(self.private_thread("", q, cx));
             }
-            d = d.child(self.topic_opportunities("", false, true, cx));
+            d = d.child(self.topic_opportunities(&sources, "", false, true, cx));
         }
         if let Some(notes) = self.topics.memory["spoken_notes"]
             .as_array()
@@ -616,15 +626,11 @@ impl Desktop {
                 }
             }
         }
-        let sources = self
-            .turns
-            .iter()
-            .zip(self.lines.iter())
-            .map(|(turn, line)| {
-                let (time, speaker, _) = actions::split_line(line);
-                (turn.turn_id, (time, speaker))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let location = |v: &Value| {
+            let i = sources.proof(v)?;
+            let (time, speaker, _) = actions::split_line(self.lines.get(i)?);
+            Some((self.turns[i].turn_id, time, speaker))
+        };
         for (n, item) in self.topics.topics.iter().enumerate() {
             let group = &item.status;
             let questions_only = self.session.topic_filter == 4;
@@ -768,11 +774,7 @@ impl Desktop {
             let open = conversation::open(item);
             if matches!(group, Covered)
                 && item.fields.get("manual") != Some(&Value::Bool(true))
-                && let Some(id) = item
-                    .fields
-                    .get("evidence")
-                    .and_then(|v| v["turn_id"].as_u64())
-                && let Some(&(time, speaker)) = sources.get(&id)
+                && let Some((id, time, speaker)) = item.fields.get("evidence").and_then(location)
             {
                 let label = format!("{} · {time}", crate::i18n::current().speaker(speaker));
                 details = details.child(
@@ -840,16 +842,8 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some(first) = q.sources.first()
-                    && let Some(id) = first["turn_id"].as_u64()
-                    && let Some(&(time, speaker)) = sources.get(&id)
-                {
-                    let end = q
-                        .sources
-                        .last()
-                        .and_then(|v| v["turn_id"].as_u64())
-                        .and_then(|i| sources.get(&i))
-                        .map(|(at, _)| *at);
+                if let Some((id, time, speaker)) = q.sources.first().and_then(location) {
+                    let end = q.sources.last().and_then(location).map(|(_, at, _)| at);
                     let span = match end {
                         Some(end) if end != time => format!("{time}–{end}"),
                         _ => time.to_string(),
@@ -937,12 +931,22 @@ impl Desktop {
                     shown.push(hint_key(gap));
                 }
             }
-            let mut proofs = BTreeMap::new();
+            // Group after resolving each quote. One physical turn can now
+            // contribute to several visible captions and vice versa.
+            let mut proofs = BTreeMap::<usize, Proof>::new();
+            let mut legacy = vec![];
             let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
-                proofs
-                    .entry(fact.turn_id)
-                    .or_insert_with(|| (fact.quote.clone(), format!("topic-{n}/fact-{i}/")));
+                if let Some(index) = sources.resolve(fact.turn_id, &fact.quote) {
+                    let proof = proofs.entry(index).or_insert_with(|| Proof {
+                        scope: format!("topic-{n}/fact-{i}/"),
+                        ..Default::default()
+                    });
+                    proof.quotes.push(&fact.quote);
+                    proof.facts.push(&fact.text);
+                } else if !legacy.contains(&fact.quote.as_str()) {
+                    legacy.push(fact.quote.as_str());
+                }
                 if conversation::duplicates_note(&fact.text, &manual)
                     || shown.contains(&hint_key(&fact.text))
                     || (fact.kind == store::Kind::Question
@@ -1031,8 +1035,7 @@ impl Desktop {
             if let Some(indices) = threads.get(&key) {
                 details = details.child(self.private_thread(&key, indices, cx));
             }
-            details = details.child(self.topic_opportunities(&key, expanded, open, cx));
-            let mut legacy = vec![];
+            details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
             for (i, r) in ["question", "asked", "evidence", "timeline"]
                 .iter()
                 .filter_map(|k| item.fields.get(*k))
@@ -1051,18 +1054,25 @@ impl Desktop {
                 let Some(quote) = r["quote"].as_str().or_else(|| r["text"].as_str()) else {
                     continue;
                 };
-                if let Some(id) = r["turn_id"].as_u64()
-                    && sources.contains_key(&id)
-                {
-                    proofs.entry(id).or_insert_with(|| {
-                        (quote.to_owned(), format!("topic-{n}/proof-{}/", i + 1))
+                if let Some(index) = sources.proof(r) {
+                    let proof = proofs.entry(index).or_insert_with(|| Proof {
+                        scope: format!("topic-{n}/proof-{}/", i + 1),
+                        ..Default::default()
                     });
+                    proof.quotes.push(quote);
+                    if let Some(revisions) = r["revisions"].as_array() {
+                        proof
+                            .revisions
+                            .extend(revisions.iter().filter_map(Value::as_str));
+                    }
                 } else if !legacy.contains(&quote) {
                     legacy.push(quote);
                 }
             }
             if !item.quote.is_empty()
-                && !proofs.values().any(|(q, _)| q == &item.quote)
+                && !proofs
+                    .values()
+                    .any(|p| p.quotes.contains(&item.quote.as_str()))
                 && !legacy.contains(&item.quote.as_str())
             {
                 legacy.push(&item.quote);
@@ -1097,37 +1107,19 @@ impl Desktop {
                 );
                 if expanded {
                     let mut log = column().gap_1().pl_3().border_l_1().border_color(c.border);
-                    let mut ordered = proofs.into_iter().collect::<Vec<_>>();
-                    ordered.sort_by_key(|(id, _)| {
-                        self.turns
-                            .iter()
-                            .position(|t| t.turn_id == *id)
-                            .unwrap_or(usize::MAX)
-                    });
-                    for (id, (quote, scope)) in ordered {
-                        let Some(&(time, who)) = sources.get(&id) else {
-                            log = log.child(self.small(quote));
+                    for (index, proof) in proofs {
+                        let Some(line) = self.lines.get(index) else {
+                            log = log.child(self.small(proof.quotes.join(" · ")));
                             continue;
                         };
+                        let (time, who, _) = actions::split_line(line);
+                        let id = self.turns[index].turn_id;
                         let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
-                        let mut facts = Vec::new();
-                        for previous in item
-                            .fields
-                            .get("timeline")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter(|v| v["turn_id"] == id)
-                            .filter_map(|v| v["revisions"].as_array())
-                            .flatten()
-                            .filter_map(Value::as_str)
-                        {
-                            facts.push(previous);
-                        }
-                        for fact in item.related.iter().filter(|h| h.turn_id == id) {
-                            if !facts.contains(&fact.text.as_str()) {
-                                facts.push(fact.text.as_str());
+                        let mut facts = proof.revisions;
+                        for fact in proof.facts {
+                            if !facts.contains(&fact) {
+                                facts.push(fact);
                             }
                         }
                         let line = if facts.is_empty() {
@@ -1155,7 +1147,7 @@ impl Desktop {
                                 .child(self.small(line).flex_1().min_w_0().whitespace_normal())
                                 .child(
                                     self.control_in(
-                                        &scope,
+                                        &proof.scope,
                                         A::TurnEvidence(id),
                                         format!("{} {time}", t("Show in transcript")),
                                         false,
@@ -1168,9 +1160,7 @@ impl Desktop {
                                 ),
                         );
                         if reveal {
-                            let raw = store::TranscriptTurn::presentation_index(&self.turns, id)
-                                .map(|i| self.turns[i].visible())
-                                .unwrap_or(&quote);
+                            let raw = self.turns[index].visible();
                             log = log.child(
                                 div()
                                     .id(format!("quote-{n}-{id}"))
