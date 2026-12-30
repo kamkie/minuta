@@ -449,9 +449,6 @@ impl Listener {
             Some(Lane::Delta(delta)) => {
                 return delta.update(app, dir, id, request, &self.1).await;
             }
-            Some(Lane::Agent(agent)) if request.mode == "ask" => {
-                return agent.ask(app, dir, id, request).await;
-            }
             Some(Lane::Agent(agent)) => return agent.update(app, dir, id, request, &self.1).await,
             None => {}
         }

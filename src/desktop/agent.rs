@@ -92,7 +92,34 @@ fn unheard(turn: &Value, seen: &BTreeSet<u64>) -> bool {
             .is_some_and(|id| !seen.contains(&id))
 }
 
+/// Only a permanent failure of the saved Codex session changes the route.
+/// A writer conflict, timeout or local save failure keeps the same target.
+pub(super) async fn use_question_fallback(
+    request: &mut crate::Request,
+    model: String,
+    effort: String,
+) -> bool {
+    let Some(agent) = request.extra.listener.as_ref().and_then(Listener::as_agent) else {
+        return false;
+    };
+    if !agent.followup_unavailable().await {
+        return false;
+    }
+    request.extra.listener = None;
+    request.extra.effort = effort;
+    request.model = model;
+    true
+}
+
 impl Desktop {
+    pub(super) fn use_profile_questions(&mut self, cx: &App) {
+        self.session.followup_unavailable = true;
+        let model = self.question_model(cx);
+        if let Some(Some(queued)) = self.session.queued.get_mut("ask") {
+            queued.model = model;
+        }
+    }
+
     pub(super) fn agent(&self) -> Option<&Agent> {
         self.session.drafts.listener.as_ref()?.as_agent()
     }
@@ -107,7 +134,7 @@ impl Desktop {
             && if self.recording {
                 self.agent().is_some()
             } else {
-                self.session.codex_thread.is_some()
+                self.session.codex_thread.is_some() && !self.session.followup_unavailable
             }
     }
 
@@ -218,7 +245,11 @@ impl Desktop {
         if !urgent || live.steering || live.refused == request && request.is_some() {
             return;
         }
-        let Some(agent) = self.agent().filter(|a| a.running()).cloned() else {
+        let Some(agent) = self
+            .agent()
+            .filter(|a| a.running() && !a.answering())
+            .cloned()
+        else {
             return;
         };
         let requested = s.hint_requested || !s.priority.is_empty();
@@ -304,8 +335,12 @@ impl Desktop {
             && !self.session.hint_requested
     }
 
-    /// The user pressed Stop. The audio lane has a fixed time left.
+    /// When a question is still queued or running, drive_editor starts the
+    /// drain clock once the answer has settled.
     pub(super) fn limit_editor(&mut self) {
+        if self.streams.contains_key("ask") {
+            return;
+        }
         let agent = self.session.drafts.agent.as_mut();
         if let Some(editor) = agent.and_then(|a| a.editor.as_mut()) {
             editor.until = Some(Instant::now() + EDITOR_DRAIN);
@@ -511,6 +546,9 @@ impl Desktop {
         let agent = self.agent()?;
         let show = |name: &str, seconds: u64| format!("{name} · {seconds} s");
         if let Some((activity, elapsed)) = agent.activity() {
+            if agent.answering() {
+                return Some(show(t("Preparing an answer…"), elapsed.as_secs()));
+            }
             return Some(show(label(activity), elapsed.as_secs()));
         }
         let waiting = self.streams.get("memory")?;
@@ -603,8 +641,11 @@ impl Desktop {
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
             }
-            A::SkipTurn => {
-                if self.agent().is_some_and(Agent::skip) {
+            A::SkipTurn | A::StopAnswer => {
+                if self
+                    .agent()
+                    .is_some_and(|agent| agent.skip(matches!(action, A::StopAnswer)))
+                {
                     self.log("agent_skip");
                 }
             }
@@ -654,10 +695,17 @@ impl Desktop {
         } else {
             "Saved in Codex Desktop (~/.codex)."
         });
-        let instructions = self
-            .agent()
-            .and_then(Agent::instruction_count)
-            .unwrap_or(self.ui.agent_sources.len());
+        let instructions = dir.is_some_and(|dir| {
+            self.agent().map_or_else(
+                || {
+                    self.ui
+                        .agent_sources
+                        .iter()
+                        .any(|file| file == &dir.join("AGENTS.md"))
+                },
+                |agent| agent.has_folder_instructions(dir),
+            )
+        });
         column()
             .gap_1p5()
             .child(t("Context folder"))
@@ -675,7 +723,7 @@ impl Desktop {
                             .min_w_0()
                             .truncate(),
                     )
-                    .when(dir.is_some() && instructions > 0, |d| {
+                    .when(instructions, |d| {
                         d.child(
                             self.small("✓ AGENTS.md")
                                 .id("agent-sources")
@@ -699,7 +747,7 @@ impl Desktop {
                 A::AgentSearch,
                 search,
                 [
-                    ("disabled", t("Off")),
+                    ("disabled", tr("Off", "Wyłączone")),
                     ("cached", t("Cached")),
                     ("live", t("Live")),
                 ],
@@ -707,7 +755,11 @@ impl Desktop {
                 cx,
             ))
             .when(dir.is_some() || search != "disabled", |d| {
-                d.child(self.small(t("Read-only access can extend beyond this folder.")))
+                d.child(self.small(t(if search != "disabled" {
+                    "Read-only. Web queries use meeting content."
+                } else {
+                    "Read-only access can extend beyond this folder."
+                })))
             })
             .child(t("Live audio & resegment"))
             .child(self.segments(

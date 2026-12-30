@@ -97,6 +97,8 @@ struct Watched {
     activity: Option<(Activity, Instant)>,
     controls: Option<mpsc::UnboundedSender<Control>>,
     orienting: bool,
+    answering: bool,
+    answer_cancelled: bool,
     link: Option<CodexThread>,
     sources: Vec<PathBuf>,
     // Captions the thread contains.
@@ -175,9 +177,12 @@ impl Watch {
         state.steered = true;
     }
 
-    pub(super) fn begin(self: &Arc<Self>) -> Running {
+    pub(super) fn begin(self: &Arc<Self>, answering: bool) -> Running {
         let (sender, controls) = mpsc::unbounded_channel();
-        self.lock().controls = Some(sender);
+        let mut state = self.lock();
+        state.controls = Some(sender);
+        state.answering = answering;
+        state.answer_cancelled = false;
         Running {
             watch: self.clone(),
             controls,
@@ -240,7 +245,9 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.watch.lock().controls = None;
+        let mut state = self.watch.lock();
+        state.controls = None;
+        state.answering = false;
     }
 }
 
@@ -265,7 +272,7 @@ pub struct Config {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
-    // Once dispatched, a clip is never attached a second time, even on retry.
+    // Once dispatched, a clip is never repeated on the same thread.
     heard: BTreeSet<u64>,
     thread: Option<String>,
     // Only the known thread will do. A new one would lose the meeting.
@@ -657,9 +664,18 @@ impl Agent {
         state.activity.map(|(kind, at)| (kind, at.elapsed()))
     }
 
-    pub fn instruction_count(&self) -> Option<usize> {
-        let state = self.watch.lock();
-        (!state.sources.is_empty()).then_some(state.sources.len())
+    pub fn has_folder_instructions(&self, dir: &Path) -> bool {
+        self.watch.lock().sources.iter().any(|file| {
+            file.starts_with(dir) && file.file_name() == Some(std::ffi::OsStr::new("AGENTS.md"))
+        })
+    }
+
+    pub async fn followup_unavailable(&self) -> bool {
+        self.config.kind == AgentKind::Followup && self.state.lock().await.terminal.is_some()
+    }
+
+    pub fn answering(&self) -> bool {
+        self.watch.lock().answering
     }
 
     /// The persisted thread and the instruction files Codex loaded for it.
@@ -669,7 +685,7 @@ impl Agent {
         Some((state.link.clone()?, state.sources.clone()))
     }
 
-    /// A turn is running and can be steered or stopped.
+    /// A turn is running and can be stopped.
     pub fn running(&self) -> bool {
         self.watch.lock().controls.is_some()
     }
@@ -680,13 +696,20 @@ impl Agent {
     }
 
     /// Stop the running turn. What it had already said stays in the thread.
-    pub fn skip(&self) -> bool {
+    pub fn skip(&self, answer: bool) -> bool {
         let mut state = self.watch.lock();
+        if state.answering != answer {
+            return false;
+        }
         let sent = state
             .controls
             .as_ref()
             .is_some_and(|c| c.send(Control::Stop).is_ok());
-        state.cancelled |= sent;
+        if state.answering {
+            state.answer_cancelled |= sent;
+        } else {
+            state.cancelled |= sent;
+        }
         sent
     }
 
@@ -699,8 +722,8 @@ impl Agent {
             let Some(controls) = &state.controls else {
                 return false;
             };
-            if state.cancelled {
-                // The user stopped this turn, so its reply is discarded.
+            if state.answering || state.cancelled {
+                // Private answers cannot accept a board update.
                 return false;
             }
             if state.orienting {
@@ -900,6 +923,7 @@ impl Agent {
             state.earlier = false;
             state.oriented = false;
             state.seeded = false;
+            state.heard.clear();
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
@@ -1092,16 +1116,39 @@ impl Agent {
         dir: &Path,
         id: &str,
         request: &crate::Request,
+        transcript: &str,
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
-        let mut input = text(format!("### Private question\n{}", request.question));
+        let followup = self.config.kind == AgentKind::Followup;
+        let mut message = format!("### Private question\n{}", request.question);
+        let topics: Vec<_> = extra
+            .topics
+            .iter()
+            .filter_map(|topic| {
+                let id = topic.fields.get("id")?.as_str()?;
+                Some(json!({"id":id,"title":topic.title}))
+            })
+            .collect();
+        if !topics.is_empty() {
+            message.push_str("\n\nFor an existing topic append a separate final line <!--minuta-topic:ID--> using its exact id from topics.");
+        }
+        if followup {
+            section(
+                &mut message,
+                "Current meeting files",
+                &format!(
+                    "The current transcript, My notes and these saved files supersede earlier thread text. The supplied transcript may be an excerpt.\n{}",
+                    meeting_files(dir, None)
+                ),
+            );
+        }
+        let mut input = text(message);
         if let Some(image) = &extra.image {
             notes::validate_jpeg(image)?;
             input.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{image}")}));
         }
-        let mut state = self.acquire(true).await;
+        let mut state = self.acquire(!followup).await;
         self.connect(&mut state, app, dir, id).await?;
-        let followup = self.config.kind == AgentKind::Followup;
         let mode = if followup { "followup" } else { "ask" };
         let turns = extra
             .turns
@@ -1115,6 +1162,9 @@ impl Agent {
             json!({}),
             &state.settings,
             filled([
+                ("topics", json!(topics)),
+                ("current_transcript", json!(followup.then_some(transcript))),
+                ("manual", json!(extra.manual)),
                 ("latest_captions", json!(lines(&outstanding.fresh))),
                 ("corrected_captions", json!(lines(&outstanding.edited))),
                 ("unreviewed_captions", json!(lines(&outstanding.late))),
@@ -1136,7 +1186,7 @@ impl Agent {
                     input,
                     context: Some(context),
                     schema: false,
-                    limit: FINAL_LIMIT,
+                    limit: if followup { FINAL_LIMIT } else { LIVE_LIMIT },
                 },
             )
             .await;
@@ -1147,6 +1197,9 @@ impl Agent {
         let (ended, charge) = result?;
         let mut reply = done(charge);
         reply.text = match ended {
+            _ if self.watch.lock().answer_cancelled => {
+                Err(crate::i18n::tr("Answer stopped.", "Przerwano odpowiedź.").into())
+            }
             Ended::Reply(_, answer) if !answer.trim().is_empty() => Ok(answer),
             _ => Err(crate::i18n::tr(
                 "Astra did not return an answer.",
@@ -1173,7 +1226,7 @@ impl Agent {
         let empty = Value::Null;
         let delta = extra.delta.as_ref().unwrap_or(&empty);
         let all = spoken(delta.get("document"));
-        let (wav, map) = if self.config.single_audio {
+        let (wav, mut map) = if self.config.single_audio {
             prepare_clips(app, dir, id, &extra.turns, &state.heard, pending).await?
         } else {
             Default::default()
@@ -1256,6 +1309,13 @@ impl Agent {
         let mut input = text(message);
         let mut signals = json!({"guidance":guidance(&extra.guidance)});
         if !map.is_empty() {
+            // A clip may arrive in a later batch than its caption.
+            for clip in &mut map {
+                if let Some(turn) = extra.turns.iter().find(|t| t["turn_id"] == clip["turn_id"]) {
+                    clip["time"] = turn["time"].clone();
+                    clip["text"] = turn.get("display_text").unwrap_or(&turn["text"]).clone();
+                }
+            }
             state
                 .heard
                 .extend(map.iter().filter_map(|clip| clip["turn_id"].as_u64()));
@@ -1439,6 +1499,29 @@ impl Agent {
         self.shared.finished()
     }
 
+    /// Full caption coverage does not guarantee a complete meeting note.
+    pub fn missing_layers(delta: &Value) -> String {
+        let mut message = String::new();
+        let note = &delta["state"]["note"];
+        let has = |layer: &str| {
+            note["sections"]
+                .as_array()
+                .is_some_and(|sections| sections.iter().any(|s| s["layer"] == layer))
+        };
+        if note["has_tldr"] != true {
+            message.push_str("Add the missing executive paragraph with set_tldr.\n");
+        }
+        if !has("note") {
+            message.push_str(
+                "Populate the missing Overview with concise thematic sections in layer note.\n",
+            );
+        }
+        if !has("details") {
+            message.push_str("Populate the missing Details with timestamped supporting evidence in layer details.\n");
+        }
+        message
+    }
+
     async fn reconcile_once(
         &self,
         state: &mut State,
@@ -1451,6 +1534,7 @@ impl Agent {
         let mut message = String::from(
             "### Recording stopped\nPatch the board and the meeting note so both match the final corrected transcript. Leave correct sections alone. Return the whole note if Minuta's note is empty. Show no more hints.\n",
         );
+        message.push_str(&Self::missing_layers(delta));
         if std::mem::take(&mut state.invalid) {
             section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
@@ -1614,28 +1698,33 @@ fn closing_message(dir: &Path, generated: Option<&str>) -> Option<String> {
     if note.trim_ascii().is_empty() && generated.is_none() {
         return None;
     }
+    let files = meeting_files(dir, generated);
+    Some(format!(
+        "### Meeting finished\nMinuta saved the final note and closed the live session. The user may continue in this thread from Codex Desktop, where changes to files need their approval.\n\nReply in readable Markdown, not JSON, in the language of the note. Summarize the outcome in a few sentences, list the open questions, and suggest the next steps that fit this folder's instructions. Don't start on them and don't open the files now.\n\nFiles:\n{files}"
+    ))
+}
+
+fn meeting_files(dir: &Path, generated: Option<&str>) -> String {
     // A recovered transcript has its own file name.
-    let transcript = store::transcript_path(dir).ok()?;
+    let transcript = store::transcript_path(dir).ok();
     let summary = if generated.is_some() {
         " (the user's own version, which takes precedence)"
     } else {
         ""
     };
-    let files = [
+    [
         (Some(dir.join("Minuta.md")), ""),
         (Some(dir.join("summary.md")), summary),
         (
             generated.map(|name| dir.join(name)),
             " (the note from this recording, saved separately)",
         ),
-        (Some(transcript), ""),
+        (transcript, ""),
+        (Some(dir.join("meeting.json")), " (My notes)"),
         (Some(dir.join("topics.json")), ""),
     ]
     .into_iter()
     .filter_map(|(path, label)| Some((path.filter(|p| p.is_file())?, label)))
     .map(|(path, label)| format!("- `{}`{label}\n", path.display()))
-    .collect::<String>();
-    Some(format!(
-        "### Meeting finished\nMinuta saved the final note and closed the live session. The user may continue in this thread from Codex Desktop, where changes to files need their approval.\n\nReply in readable Markdown, not JSON, in the language of the note. Summarize the outcome in a few sentences, list the open questions, and suggest the next steps that fit this folder's instructions. Don't start on them and don't open the files now.\n\nFiles:\n{files}"
-    ))
+    .collect::<String>()
 }

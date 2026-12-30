@@ -431,6 +431,15 @@ pub(super) fn t(key: &str) -> &str {
         "Choose" => "Wybierz",
         "Clear" => "Wyczyść",
         "Web search" => "Wyszukiwanie w sieci",
+        "Stop answer" => "Przerwij odpowiedź",
+        "Questions after Stop · fallback model" => "Pytania po zatrzymaniu · model zapasowy",
+        "Voice commands" => "Polecenia głosowe",
+        "Read-only. Web queries use meeting content." => {
+            "Tylko odczyt. Wyszukiwanie w sieci korzysta z treści spotkania."
+        }
+        "Codex thread unavailable. Using the profile’s question model." => {
+            "Wątek Codex niedostępny. Pytania obsługuje model z profilu."
+        }
         "Cached" => "Z pamięci",
         "Read-only access can extend beyond this folder." => {
             "Dostęp tylko do odczytu może obejmować też inne foldery."

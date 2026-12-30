@@ -193,10 +193,12 @@ You can change the following settings between recordings.
 
 - **Context folder** is where the thread starts. Astra reads the folder's `AGENTS.md` and useful files before the first captions. Without a choice it uses the meeting's own folder.
 - **Web search** is off by default. When it is on, search queries based on the meeting go to the web.
-- **Text only** corrects captions from context. **2-lane audio** (default) sends eligible speech clips to a second, temporary session. It has up to 45 seconds after Stop to finish corrections. **1-session audio** is experimental. The main thread receives the clips and corrects captions directly.
+- **Text only** corrects captions from context. **2-lane audio** (default) sends eligible speech clips to a second, temporary session. It has up to 45 seconds after Stop to finish corrections. If a question is pending, that window starts after the answer finishes or you cancel it. **1-session audio** is experimental. The main thread receives the clips and corrects captions directly.
 - **Keep in Codex Desktop** is on by default. Saved threads include private questions and answers. With **1-session audio** they also include audio, which can make the history large. Turn this off to use a temporary thread.
 
-**Ask** waits for the current update and answers in the same thread without changing the note or topics. After Stop, questions resume the saved thread. If Codex Desktop has it open, ask there or close it first. Meetings without a saved thread use the profile's question model after Stop.
+**Ask** waits for the current update and answers in the same thread without changing the note or topics. Use **Stop answer** to cancel a live answer. After Stop, questions resume the saved thread with the latest transcript excerpt and **My notes**. If Codex Desktop has it open, ask there or close it first.
+
+Meetings without a saved thread use the profile's question model after Stop. If Codex reports a permanent thread failure, Minuta keeps the link and retries the same question with that model. Further questions use the profile until you reopen the meeting. You can choose the fallback model in **Models and account → Assistant** when using a temporary session or when the open meeting needs a fallback.
 
 During the recording Live notes show what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 

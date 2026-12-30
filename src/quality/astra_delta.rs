@@ -584,8 +584,8 @@ impl Connection {
         let mut running = self
             .watch
             .as_ref()
-            .filter(|_| self.mode != "ask" && self.mode != "followup")
-            .map(Watch::begin);
+            .filter(|_| self.mode != "followup")
+            .map(|watch| watch.begin(self.mode == "ask"));
         loop {
             tokio::select! {
                 event = self.events.recv() => {

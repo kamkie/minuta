@@ -1002,8 +1002,8 @@ struct AssistReply {
 async fn assist(
     app: &App,
     id: String,
-    mut request: Request,
-    on_delta: ReplyStream<String>,
+    request: &mut Request,
+    on_delta: &ReplyStream<String>,
 ) -> std::result::Result<AssistReply, notes::Failure> {
     let dir = store::folder(&app.root, &id)?;
     if store::read(&dir)?.private_meeting {
@@ -1075,7 +1075,13 @@ async fn assist(
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
         if let Some(listener) = &request.extra.listener {
-            if !doc.transcript.is_empty() || seed.is_empty() {
+            let incomplete = listener.as_agent().is_some()
+                && request
+                    .extra
+                    .delta
+                    .as_ref()
+                    .is_some_and(|delta| !quality::Agent::missing_layers(delta).is_empty());
+            if !doc.transcript.is_empty() || seed.is_empty() || incomplete {
                 let current = store::document(&dir)?;
                 let mut material = serde_json::json!({
                     "speech":notes::speech(&current.transcript,&current.turns),
@@ -1224,7 +1230,7 @@ async fn assist(
         }
         let entry = store::Question {
             merge_topics: None,
-            request_id: request.request_id.take(),
+            request_id: request.request_id.clone(),
             at: chrono::Local::now().to_rfc3339(),
             model: request.model.trim().into(),
             question: request.question.clone(),
@@ -1257,7 +1263,11 @@ async fn assist(
     };
     let task = request.mode.as_str();
     let mut reply = if let Some(listener) = &request.extra.listener {
-        listener.update(app, &dir, &id, &request).await?
+        if asking && let Some(agent) = listener.as_agent() {
+            agent.ask(app, &dir, &id, request, text).await?
+        } else {
+            listener.update(app, &dir, &id, request).await?
+        }
     } else {
         notes::ask(
             &key,
@@ -1305,23 +1315,16 @@ async fn assist(
     );
     if reply.billed {
         // Counting it again would report a request that never happened.
-    } else if let Some(session) = request.extra.listener.as_ref().and_then(|l| l.session()) {
+    } else if !after
+        && let Some(session) = request.extra.listener.as_ref().and_then(|l| l.session())
+    {
         // The tools have already applied this update, so it cannot fail here.
         let charge = reply.charge.clone();
         if let Err(error) = bill_once(app, &dir, &id, |report| {
             report.record(mode, request.model.trim(), charge, reply.plan);
             Ok(())
         }) {
-            session.owe(
-                if after {
-                    "followup"
-                } else if asking {
-                    "ask"
-                } else {
-                    "memory"
-                },
-                reply.charge,
-            );
+            session.owe(if asking { "ask" } else { "memory" }, reply.charge);
             session.notify(error);
         }
     } else {

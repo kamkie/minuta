@@ -1496,16 +1496,21 @@ impl Desktop {
                 .h(px(22.))
                 .truncate()
                 .text_color(c.primary);
-            head = if self.agent().is_some_and(crate::quality::Agent::running) {
+            head = if let Some(agent) = self.agent().filter(|a| a.running()) {
+                let (action, label, short) = if agent.answering() {
+                    (A::StopAnswer, t("Stop answer"), t("Stop answer"))
+                } else {
+                    (A::SkipTurn, t("Skip this update"), t("Skip"))
+                };
                 head.child(
                     row()
                         .gap_1p5()
                         .h(px(22.))
                         .child(progress.flex_1().min_w_0())
                         .child(
-                            self.control(A::SkipTurn, t("Skip this update"), false, true, cx)
+                            self.control(action, label, false, true, cx)
                                 .h(px(22.))
-                                .child(t("Skip")),
+                                .child(short),
                         ),
                 )
             } else {

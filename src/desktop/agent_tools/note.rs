@@ -65,8 +65,7 @@ pub(super) enum NoteOp {
         after_section_id: Option<String>,
     },
     RemoveSection {
-        #[serde(default)]
-        layer: Layer,
+        layer: Option<Layer>,
         section_id: String,
     },
 }
@@ -77,7 +76,9 @@ impl NoteOp {
         match self {
             Self::SetTitle { .. } => vec!["title".into()],
             Self::SetTldr { .. } => vec!["tldr".into()],
-            Self::RemoveSection { layer, section_id } => vec![layer.key(section_id)],
+            Self::RemoveSection { layer, section_id } => {
+                vec![layer.unwrap_or_default().key(section_id)]
+            }
             Self::UpsertSection {
                 layer,
                 section_id,
@@ -296,6 +297,16 @@ impl Note {
             }
             NoteOp::RemoveSection { layer, section_id } => {
                 let id = section_id.trim();
+                if layer.is_none()
+                    && self.overview.iter().any(|s| s.id == id)
+                    && self.details.iter().any(|s| s.id == id)
+                {
+                    return Err(Reject::invalid(
+                        "ambiguous_layer",
+                        "Specify the layer for this section_id.",
+                    ));
+                }
+                let layer = layer.unwrap_or_default();
                 let sections = self.sections_mut(layer);
                 let at = sections
                     .iter()

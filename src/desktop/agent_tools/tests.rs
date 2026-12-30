@@ -866,6 +866,13 @@ fn three_note_layers_round_trip_with_independent_order_and_tombstones() {
         "### Order\n\n#### Evidence\n00:01 · Ada confirmed the quantity.\n\n### Rice\n\n00:09 · Ada said Friday."
     );
     let base = first["new_rev"].as_u64().unwrap();
+    let ambiguous = note(
+        &mut live,
+        base,
+        json!([{"op":"remove_section","section_id":"order"}]),
+    );
+    assert_eq!(ambiguous["results"][0]["code"], "ambiguous_layer");
+    assert_eq!(live.engine.note.summary(), summary);
     let moved = note(
         &mut live,
         base,
@@ -1745,4 +1752,19 @@ fn agent_refs_never_take_over_an_existing_id() {
     // A name is free again in the next call.
     let reply = live.board(json!([{"op":"create_topic","title":"Travel","ref":"new-1"}]));
     assert_eq!(reply["status"], "ok", "{reply}");
+}
+
+#[test]
+fn details_alone_cannot_export_an_empty_overview() {
+    let mut live = Live::new(TALK);
+    note(
+        &mut live,
+        0,
+        json!([{"op":"upsert_section","layer":"details","section_id":"a","heading":"A","markdown":"00:01 · Ada"}]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let summary = live.engine.note.summary();
+    assert!(crate::store::note_parts(&summary).1.contains("00:01"));
+    assert!(crate::store::export_overview(dir.path(), &summary).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

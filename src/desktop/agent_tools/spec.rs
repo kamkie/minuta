@@ -104,8 +104,8 @@ fn note() -> Value {
             "op":choice(json!(["set_title","set_tldr","upsert_section","remove_section"]),
                 "set_title: title. set_tldr: markdown. upsert_section: layer, section_id, heading, markdown. remove_section: layer, section_id."),
             "title":text("Short meeting title, up to 100 characters."),
-            "markdown":text("Body text only. Headings start at ###."),
-            "layer":choice(json!(["note","details"]), "note for the concise overview, details for supporting discussion. Defaults to note."),
+            "markdown":text("Body text only. Headings start at ####."),
+            "layer":choice(json!(["note","details"]), "note for the concise overview, details for supporting discussion. Specify the layer on removal. Upserts default to note."),
             "section_id":text("Stable slug within this layer."),
             "heading":text("Section heading without #."),
             "after_section_id":text("Place the section after this one in the same layer. Empty puts it first. Omit to keep its place or append.")

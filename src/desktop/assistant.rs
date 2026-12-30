@@ -2104,6 +2104,11 @@ impl Desktop {
         let local_save = mode == "final" && request.extra.listener.is_some();
         let model = request.model.clone();
         let after = request.after && mode == "ask";
+        let fallback = (after && request.extra.listener.is_some()).then(|| {
+            let model = self.get("ask_model", cx);
+            let effort = self.prefs.effort("ask_model", &model).to_owned();
+            (model, effort)
+        });
         let (tx, rx) = mpsc::channel();
         let tx = crate::ReplyStream::new(tx);
         let first_delta = tx.first.clone();
@@ -2171,7 +2176,20 @@ impl Desktop {
                     .await
                     .map_err(|e| e.to_string())?;
                 }
-                let reply = crate::assist(&b, id.clone(), request, tx).await;
+                let mut reply = crate::assist(&b, id.clone(), &mut request, &tx).await;
+                let mut switched = false;
+                if reply.is_err()
+                    && let Some((model, effort)) = fallback
+                    && agent::use_question_fallback(&mut request, model, effort).await
+                {
+                    switched = true;
+                    // Reuse the reservation so the answer still belongs to this question.
+                    reply = if request.model.trim().is_empty() {
+                        Err(t("Choose an account and a model for questions.").into())
+                    } else {
+                        crate::assist(&b, id.clone(), &mut request, &tx).await
+                    };
+                }
                 let questions = (mode == "ask" && !after)
                     .then(|| store::folder(&b.root, &id).and_then(|dir| store::questions(&dir)));
                 let elapsed = start.elapsed().as_millis() as u64;
@@ -2188,47 +2206,55 @@ impl Desktop {
                         &b,
                         id,
                         if after { "followup" } else { mode }.into(),
-                        model,
+                        request.model,
                         sample,
                     );
                 }
-                Ok((reply, questions))
+                Ok((reply, questions, switched))
             },
             move |v, r, w, cx| {
                 if !v.owns(&sent) {
                     return;
                 }
                 let current = sent.tag.snapshot_revision == v.session.revision;
-                let reply =
-                    r.map_err(crate::notes::Failure::from)
-                        .and_then(|(reply, questions)| {
-                            if current && let Some(questions) = questions {
-                                match questions {
-                                    Ok(rows) => {
-                                        if v.recording
-                                            && v.prefs.use_qa
-                                            && v.prefs.automatic
-                                            && reply.is_ok()
-                                            && let Some(draft) = &v.session.active_question
-                                            && draft.request_id.is_some()
-                                            && let Some(i) = rows.iter().position(|q| {
-                                                q.request_id == draft.request_id
-                                                    && q.answer.is_some()
-                                            })
-                                        {
-                                            v.session.qa_due = Some(i);
-                                        }
-                                        v.questions = rows;
-                                        v.ui.answer_scroll.scroll_to_bottom();
+                let reply = r.map_err(crate::notes::Failure::from).and_then(
+                    |(reply, questions, switched)| {
+                        if switched {
+                            v.use_profile_questions(cx);
+                            if reply.is_ok() {
+                                v.message = t(
+                                    "Codex thread unavailable. Using the profile’s question model.",
+                                )
+                                .into();
+                            }
+                        }
+                        if current && let Some(questions) = questions {
+                            match questions {
+                                Ok(rows) => {
+                                    if v.recording
+                                        && v.prefs.use_qa
+                                        && v.prefs.automatic
+                                        && reply.is_ok()
+                                        && let Some(draft) = &v.session.active_question
+                                        && draft.request_id.is_some()
+                                        && let Some(i) = rows.iter().position(|q| {
+                                            q.request_id == draft.request_id && q.answer.is_some()
+                                        })
+                                    {
+                                        v.session.qa_due = Some(i);
                                     }
-                                    Err(e) => {
-                                        v.session.questions_error = Some(e.clone());
-                                        v.message = e;
-                                    }
+                                    v.questions = rows;
+                                    v.ui.answer_scroll.scroll_to_bottom();
+                                }
+                                Err(e) => {
+                                    v.session.questions_error = Some(e.clone());
+                                    v.message = e;
                                 }
                             }
-                            reply
-                        });
+                        }
+                        reply
+                    },
+                );
                 if reply.is_err() && v.uses_plan() {
                     let profile = &v.prefs.account;
                     v.accounts["chatgpt"][profile] =

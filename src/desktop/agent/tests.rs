@@ -279,7 +279,8 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
             "note_ops":[
                 {"op":"set_title","title":"Party plan"},
                 {"op":"set_tldr","markdown":"The salmon is ordered."},
-                {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon","after_section_id":null}
+                {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon","after_section_id":null},
+                {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"00:01 · Ada confirmed the quantity.","after_section_id":null}
             ],
             "transcript_ops":[{"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon",
                 "reason":"glossary","confidence":0.99,"vocabulary":null}]
@@ -963,6 +964,9 @@ fn agent_controls_work_in_both_languages(cx: &mut gpui_kit::TestAppContext) {
             "Delta updates + resegment",
             "Open in Codex",
             "Skip this update",
+            "Stop answer",
+            "Questions after Stop · fallback model",
+            "Read-only. Web queries use meeting content.",
         ] {
             assert_ne!(t(line), line);
         }
@@ -994,6 +998,14 @@ fn task(dir: &Path, mode: &str) -> Value {
     let tasks = costs["tasks"].as_array().unwrap();
     let found = tasks.iter().find(|t| t["mode"] == mode);
     found.unwrap_or_else(|| panic!("{costs}")).clone()
+}
+
+fn complete_note() -> Value {
+    json!([
+        {"op":"set_tldr","markdown":"40 trays."},
+        {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"Salmon ordered.","after_section_id":null},
+        {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"00:01 · Ada confirmed the quantity.","after_section_id":null}
+    ])
 }
 
 fn note(text: &str) -> Value {
@@ -1247,7 +1259,7 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
             {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"40 trays ordered","turn_id":1,
                 "quote":"40 trays of salmn","replaces_entry_id":null,"owner":null,"deadline":null}
         ]);
-        server.answer("t2", &update(json!({"board_ops":fact,"note_ops":note("40 trays."),"transcript_ops":[]})), 200).await;
+        server.answer("t2", &update(json!({"board_ops":fact,"note_ops":complete_note(),"transcript_ops":[]})), 200).await;
         // Everything is covered, so Stop asks for no further update.
         server.respond("thread/name/set", json!({})).await;
         let p = server.begin("t3").await;
@@ -1445,7 +1457,7 @@ fn agent_stop_revokes_an_audio_lane_that_takes_too_long(cx: &mut gpui_kit::TestA
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         assert!(message(&p).contains("40 trays of salmn"), "{}", message(&p));
         server
-            .answer("t1", &update(json!({"note_ops":note("40 trays.")})), 100)
+            .answer("t1", &update(json!({"note_ops":complete_note()})), 100)
             .await;
         server.respond("thread/name/set", json!({})).await;
         server.begin("t2").await;
@@ -1649,7 +1661,7 @@ fn agent_handover_names_both_notes_after_a_conflict(cx: &mut gpui_kit::TestAppCo
             server
                 .answer(
                     "t1",
-                    &update(json!({"transcript_ops":[],"note_ops":note("40 trays.")})),
+                    &update(json!({"transcript_ops":[],"note_ops":complete_note()})),
                     100,
                 )
                 .await;
@@ -2150,13 +2162,31 @@ fn agent_audio_time_runs_from_the_stop_button(cx: &mut gpui_kit::TestAppContext)
 
 #[gpui_kit::test]
 fn assistant_modes_render_only_active_settings(cx: &mut gpui_kit::TestAppContext) {
-    let f = Fixture::new(cx, true);
+    let f = Fixture::new(cx, false);
     act(&f, cx, |v, w, cx| {
         v.prefs.account = "personal".into();
         v.session.mode = Some(Mode::Device);
         v.set("final_model", "gpt-6.3-astra", w, cx);
         v.ui.show(Page::Models);
     });
+    for (mode, label) in [
+        ("audio", "Saved mode · Live drafts with Codex audio"),
+        ("live", "Saved mode · Live drafts from text"),
+    ] {
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AstraNotes(mode.into()), w, cx);
+            v.prefs = Preferences::load(&v.backend.root).unwrap();
+            assert_eq!(v.draft_mode(), mode);
+        });
+        f.run(cx, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("assistant-mode-description").label(), Some(t(label)));
+            assert!(
+                w.find_all(format!("{:?}", A::AstraNotes(mode.into())))
+                    .is_empty()
+            );
+        });
+    }
     for mode in ["after", "session", "agent"] {
         act(&f, cx, |v, w, cx| {
             v.click(A::AstraNotes(mode.into()), w, cx)
@@ -2214,6 +2244,11 @@ fn assistant_modes_render_only_active_settings(cx: &mut gpui_kit::TestAppContext
                 );
             });
             w.render_frame(cx);
+            assert_eq!(
+                w.find_all(format!("{:?}", A::Picker("ask_model")))
+                    .is_empty(),
+                persisted
+            );
             assert_eq!(
                 w.find("agent-disclosure").label(),
                 Some(t(if persisted {
@@ -2283,7 +2318,11 @@ fn agent_queues_private_answers_without_covering_new_captions(cx: &mut gpui_kit:
             .unwrap()
             .unwrap()
     });
-    assert!(!agent.running() && !agent.skip());
+    assert!(agent.running() && agent.answering());
+    assert!(
+        !f.rt
+            .block_on(agent.steer(json!({}), json!({}), String::new()))
+    );
     finish.send(()).unwrap();
     f.until(cx, idle);
     act(&f, cx, |v, _, _| {
@@ -2336,7 +2375,8 @@ fn agent_followup_resumes_only_the_saved_thread_and_keeps_writer_conflicts_recov
     let app = app.unwrap();
     let dir = store::folder(&app.root, ID).unwrap();
     crate::link_codex(&app, ID, &thread).unwrap();
-    for busy in [true, false] {
+    for (busy, billing_error) in [(true, false), (false, false), (false, true)] {
+        let costs = dir.join("costs.json");
         let mut listener = None;
         act(&f, cx, |v, _, _| listener = v.question_listener(ID));
         let listener = listener.unwrap();
@@ -2360,24 +2400,40 @@ fn agent_followup_resumes_only_the_saved_thread_and_keeps_writer_conflicts_recov
                 server.respond("mcpServerStatus/list",json!({"data":[],"nextCursor":null})).await;
                 let p=server.begin("ask").await;
                 assert!(message(&p).contains("Who brings rice?"));
-                server.answer("ask","Ben.",500).await;
+                assert!(message(&p).contains("<!--minuta-topic:ID-->"));
+                assert!(message(&p).contains("supersede earlier thread text"));
+                assert!(message(&p).contains("meeting.json"));
+                let material: Value = serde_json::from_str(p["additionalContext"]["minuta_material"]["value"].as_str().unwrap()).unwrap();
+                assert_eq!(material["manual"], "Updated after Stop");
+                let transcript = material["current_transcript"].as_str().unwrap();
+                assert!(transcript.ends_with(LATER) && transcript.len() <= 48_000);
+                assert!(transcript.contains("salmon") && !transcript.contains("salmn"));
+                assert_eq!(material["topics"],json!([{"id":"food","title":"Catering"}]));
+                if billing_error {
+                    // Simulate a file error after the initial cost report check.
+                    std::fs::write(costs,"corrupt report").unwrap();
+                }
+                server.answer("ask","Ben.\n<!--minuta-topic:food-->",500).await;
             }
             assert!(server.receive().await.is_none());
         });
         let result = f.rt.block_on(agent.attach(reader, writer, context.path()));
+        assert!(!f.rt.block_on(agent.followup_unavailable()));
         if busy {
             assert!(result.unwrap_err().message().contains("Codex Desktop"));
         } else {
             result.unwrap();
-            let request = crate::Request {
+            let mut request = crate::Request {
                 mode: "ask".into(),
                 after: true,
                 model: "gpt-6.3-astra".into(),
                 account: "personal".into(),
                 question: "Who brings rice?".into(),
-                snapshot: TALK.into(),
-                request_id: Some("followup".into()),
+                snapshot: format!("{}\n{}\n{LATER}", "[00:00] Ada · Earlier\n".repeat(3000),TALK.replace("salmn","salmon")),
+                request_id: Some(format!("followup-{billing_error}")),
                 extra: crate::notes::Extra {
+                    manual: "Updated after Stop".into(),
+                    topics: vec![serde_json::from_value(json!({"id":"food","title":"Catering","status":"open","detail":"not needed"})).unwrap()],
                     listener: Some(listener),
                     ..Default::default()
                 },
@@ -2389,12 +2445,24 @@ fn agent_followup_resumes_only_the_saved_thread_and_keeps_writer_conflicts_recov
             };
             let stream = crate::ReplyStream::new(std::sync::mpsc::channel().0);
             let answer =
-                f.rt.block_on(crate::assist(&app, ID.into(), request, stream))
-                    .unwrap();
-            assert_eq!(answer.text, "Ben.");
-            assert!(store::questions(&dir).unwrap().last().unwrap().after);
-            assert_eq!(task(&dir, "followup")["plan_calls"], 1);
-            assert_eq!(task(&dir, "followup")["input"], 100);
+                f.rt.block_on(crate::assist(&app, ID.into(), &mut request, &stream));
+            let rows = store::questions(&dir).unwrap();
+            let saved = rows.last().unwrap();
+            assert!(saved.after);
+            assert_eq!(saved.topic_id.as_deref(), Some("food"));
+            assert_eq!(saved.answer.as_deref(), Some("Ben."));
+            if billing_error {
+                assert!(answer.err().unwrap().message().contains("cost report"));
+                assert!(!f.rt.block_on(super::use_question_fallback(
+                    &mut request,
+                    "other".into(),
+                    "auto".into()
+                )));
+            } else {
+                assert_eq!(answer.unwrap().text, "Ben.");
+                assert_eq!(task(&dir, "followup")["plan_calls"], 1);
+                assert_eq!(task(&dir, "followup")["input"], 100);
+            }
         }
         f.rt.block_on(script).unwrap();
         assert_eq!(
@@ -2450,7 +2518,7 @@ fn single_session_audio_filters_and_deduplicates_clips_with_or_without_history(
             assert_eq!(p["input"].as_array().unwrap().len(),2);
             assert_eq!(p["input"][1]["type"],"audio");
             assert!(p["input"][1]["url"].as_str().unwrap().starts_with("data:audio/wav;base64,UklGR"));
-            assert_eq!(state(&p)["audio_map"],json!([{"turn_id":1,"start":0,"end":2000}]));
+            assert_eq!(state(&p)["audio_map"],json!([{"turn_id":1,"start":0,"end":2000,"time":"00:01","text":"We ordered 40 trays of salmn"}]));
             let note_ops=json!([
                 {"op":"set_tldr","markdown":"The order is confirmed."},
                 {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"40 trays.","after_section_id":null},
@@ -2515,4 +2583,280 @@ fn single_session_audio_filters_and_deduplicates_clips_with_or_without_history(
             assert_eq!(v.thread_controls(cx).is_some(), persist);
         });
     }
+}
+
+#[gpui_kit::test]
+fn fallback_and_voice_model_validation_matches_the_pickers(cx: &mut gpui_kit::TestAppContext) {
+    let f = Fixture::new(cx, false);
+    act(&f, cx, |v, w, cx| {
+        v.session.mode = Some(Mode::Device);
+        v.prefs.account = "personal".into();
+        v.accounts = json!({"cohere":true,"personal":["configured"]});
+        v.set("speech", crate::cohere::ID, w, cx);
+        v.set("final_model", "gpt-6.3-astra", w, cx);
+        v.set("ask_model", "", w, cx);
+        v.set("memory_model", "", w, cx);
+        v.click(A::AstraNotes("agent".into()), w, cx);
+        assert!(v.agent_mode(cx));
+        assert_eq!(v.needs(cx), None);
+        v.prefs.agent_persist = false;
+        assert_eq!(v.needs(cx).as_deref(), Some(t("Choose analysis models.")));
+        v.set("ask_model", "gpt-6.1-terra", w, cx);
+        assert_eq!(v.needs(cx), None);
+        v.prefs.voice_commands = true;
+        assert_eq!(v.needs(cx).as_deref(), Some(t("Choose analysis models.")));
+        v.ui.show(Page::Models);
+    });
+    f.run(cx, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find_all("Picker(\"memory_model\")").len(), 1);
+        assert_eq!(w.find_all("Picker(\"ask_model\")").len(), 1);
+        assert!(w.find_all("choose-CompactAt(\"\")").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn permanent_followup_fault_uses_profile_and_keeps_link(cx: &mut gpui_kit::TestAppContext) {
+    for fault in ["no rollout found for thread id a", "thread a is archived"] {
+        let f = Fixture::new(cx, true);
+        let cwd = tempfile::tempdir().unwrap();
+        let link = store::CodexThread {
+            id: "a".into(),
+            cwd: cwd.path().into(),
+            title: "Review".into(),
+        };
+        let mut listener = None;
+        act(&f, cx, |v, w, cx| {
+            v.session.mode = Some(Mode::Device);
+            v.prefs.account = "personal".into();
+            v.session.codex_thread = Some(link.clone());
+            v.set("final_model", "gpt-6.3-astra", w, cx);
+            v.set("ask_model", "other", w, cx);
+            v.click(A::AstraNotes("agent".into()), w, cx);
+            assert!(!v.uses_model("ask_model", cx));
+            listener = v.question_listener(ID);
+        });
+        let (client, stream) = duplex(1 << 20);
+        let (reader, writer) = split(client);
+        let mut server = peer(stream);
+        let script = f.rt.spawn(async move {
+            server.respond("config/read", json!({"config":{}})).await;
+            let request = server.receive().await.unwrap();
+            assert_eq!(request["method"], "thread/resume");
+            server
+                .send(json!({"id":request["id"],"error":{"code":-32600,"message":fault}}))
+                .await;
+            assert!(server.receive().await.is_none());
+        });
+        let agent = listener.as_ref().unwrap().as_agent().unwrap();
+        assert!(
+            f.rt.block_on(agent.attach(reader, writer, cwd.path()))
+                .is_err()
+        );
+        f.rt.block_on(script).unwrap();
+        let mut request = crate::Request {
+            mode: "ask".into(),
+            after: true,
+            model: "gpt-6.3-astra".into(),
+            account: "personal".into(),
+            question: "When?".into(),
+            snapshot: TALK.into(),
+            request_id: Some("same".into()),
+            extra: crate::notes::Extra {
+                listener,
+                ..Default::default()
+            },
+            glossary: vec![],
+            previous: String::new(),
+            prompt: String::new(),
+            reply_to: None,
+            topic_id: None,
+        };
+        assert!(f.rt.block_on(super::use_question_fallback(
+            &mut request,
+            "other".into(),
+            "auto".into()
+        )));
+        assert!(request.extra.listener.is_none());
+        assert_eq!(request.model, "other");
+        assert_eq!(request.request_id.as_deref(), Some("same"));
+        act(&f, cx, |v, _, cx| {
+            v.use_profile_questions(cx);
+            assert_eq!(v.session.codex_thread.as_ref(), Some(&link));
+            assert_eq!(v.question_model(cx), "other");
+            assert!(v.question_listener(ID).is_none());
+            assert!(v.uses_model("ask_model", cx));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn live_answer_can_be_stopped_without_using_audio_drain_time(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("answer").await;
+        let p = server.respond("turn/interrupt", json!({})).await;
+        assert_eq!(p["turnId"], "answer");
+        server.answer("answer", "Late reply.", 100).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        v.set("question", "When?", w, cx);
+        v.click(A::Ask, w, cx);
+    });
+    f.until(cx, |_| agent.answering());
+    assert!(
+        !f.rt
+            .block_on(agent.steer(json!({}), json!({}), String::new()))
+    );
+    let deadline = |v: &Desktop| {
+        v.session
+            .drafts
+            .agent
+            .as_ref()
+            .unwrap()
+            .editor
+            .as_ref()
+            .unwrap()
+            .until
+    };
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.limit_editor();
+            assert!(deadline(v).is_none());
+            v.ui.no_hints = true;
+            v.ui.no_notes = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("StopAnswer").label(), Some(t("Stop answer")));
+        w.click("StopAnswer", cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        assert_eq!(v.message, "Answer stopped.");
+        assert!(v.questions.last().unwrap().answer.is_none());
+        untouched(v);
+        v.limit_editor();
+        assert!(
+            deadline(v)
+                .unwrap()
+                .saturating_duration_since(std::time::Instant::now())
+                > Duration::from_secs(40)
+        );
+    });
+    assert_eq!(task(&dir, "ask")["input"], 100);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn stop_repairs_an_incomplete_note_even_when_all_captions_are_covered(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for missing in ["note", "details"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Off, false);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.respond("config/read", json!({"config":{}})).await;
+            let req = server.receive().await.unwrap();
+            let mut response = started(&req["params"]["cwd"]);
+            response["thread"]["ephemeral"] = json!(true);
+            server.send(json!({"id":req["id"],"result":response})).await;
+            server
+                .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
+                .await;
+            server.begin("initial").await;
+            let mut ops = complete_note();
+            ops.as_array_mut()
+                .unwrap()
+                .retain(|op| op["layer"] != missing);
+            server
+                .answer("initial", &text_update(json!({"note_ops":ops})), 100)
+                .await;
+            let p = server.begin("repair").await;
+            assert_eq!(state(&p)["captions"], json!([]));
+            assert_eq!(message(&p).contains("missing Overview"), missing == "note");
+            assert_eq!(
+                message(&p).contains("missing Details"),
+                missing == "details"
+            );
+            server
+                .answer(
+                    "repair",
+                    &text_update(json!({"note_ops":complete_note()})),
+                    200,
+                )
+                .await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        update_now(&f, cx);
+        f.until(cx, idle);
+        stop(&f, cx);
+        f.rt.block_on(script).unwrap();
+        let summary = store::document(&dir).unwrap().summary;
+        let (overview, details) = store::note_parts(&summary);
+        assert!(overview.contains("Salmon ordered.") && details.contains("00:01"));
+    }
+}
+
+#[gpui_kit::test]
+fn replacement_agent_replays_audio_and_ignores_global_instructions(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+    capture(&dir);
+    let mut first = attach(&f, &agent, context.path());
+    let initial = f.rt.spawn(async move {
+        first.persist().await;
+        let p = first
+            .respond("turn/start", json!({"turn":{"id":"first"}}))
+            .await;
+        assert_eq!(state(&p)["audio_map"].as_array().unwrap().len(), 3);
+        first.answer("first", &text_update(json!({})), 100).await;
+        assert!(first.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    assert!(agent.has_folder_instructions(context.path()));
+    let (client, stream) = duplex(1 << 20);
+    let (reader, writer) = split(client);
+    let mut server = peer(stream);
+    let outside = context.path().parent().unwrap().join(".codex/AGENTS.md");
+    let script=f.rt.spawn(async move {
+        server.respond("config/read",json!({"config":{}})).await;
+        let req=server.receive().await.unwrap();
+        assert_eq!(req["method"],"thread/resume");
+        server.send(json!({"id":req["id"],"error":{"code":-32600,"message":"no rollout found for thread id a"}})).await;
+        server.respond("config/read",json!({"config":{}})).await;
+        let req=server.receive().await.unwrap();
+        assert_eq!(req["method"],"thread/start");
+        let mut result=started(&req["params"]["cwd"]);
+        result["instructionSources"]=json!([outside]);
+        server.send(json!({"id":req["id"],"result":result})).await;
+        server.respond("mcpServerStatus/list",json!({"data":[],"nextCursor":null})).await;
+        server.respond("thread/name/set",json!({})).await;
+        let p=server.respond("turn/start",json!({"turn":{"id":"second"}})).await;
+        assert_eq!(state(&p)["audio_map"].as_array().unwrap().len(),3);
+        assert_eq!(p["input"][1]["type"],"audio");
+        server.answer("second",&text_update(json!({})),100).await;
+        assert!(server.receive().await.is_none());
+    });
+    f.rt.block_on(agent.attach(reader, writer, context.path()))
+        .unwrap();
+    assert!(!agent.has_folder_instructions(context.path()));
+    act(&f, cx, |v, w, cx| {
+        v.session.refresh_board = true;
+        v.request("memory", w, cx).unwrap();
+    });
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(initial).unwrap();
+    f.rt.block_on(script).unwrap();
 }

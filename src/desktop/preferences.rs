@@ -567,8 +567,15 @@ impl Desktop {
         if id == "speech" || !self.astra_notes(cx) {
             return true;
         }
+        if id == "memory_model" && self.prefs.voice_commands {
+            return true;
+        }
         match self.draft_mode() {
-            "agent" => false,
+            "agent" => {
+                id == "ask_model"
+                    && (!self.prefs.agent_persist
+                        || self.id.is_some() && !self.recording && !self.agent_questions())
+            }
             "session" => id == "ask_model",
             _ => true,
         }
@@ -590,27 +597,30 @@ impl Desktop {
         }
         if self.astra_notes(cx) {
             let mode = self.draft_mode();
-            d = d
-                .child(self.segments(
-                    A::AstraNotes,
-                    mode,
-                    [
-                        ("after", t("After Stop")),
-                        ("session", "Astra Live"),
-                        ("agent", "Astra Agent"),
-                    ],
-                    self.idle() && !self.prefs.account.is_empty(),
-                    cx,
-                ))
-                .child(self.small(t(match mode {
-                    "session" => {
-                        "One temporary audio session for captions, topics, hints and notes."
-                    }
-                    "agent" => "Codex follows the meeting with folder context, web search and Q&A.",
-                    "live" => "Saved mode · Live drafts from text",
-                    "audio" => "Saved mode · Live drafts with Codex audio",
-                    _ => "Terra tracks topics and hints live. Astra writes the note after Stop.",
-                })));
+            d = d.child(self.segments(
+                A::AstraNotes,
+                mode,
+                [
+                    ("after", t("After Stop")),
+                    ("session", "Astra Live"),
+                    ("agent", "Astra Agent"),
+                ],
+                self.idle() && !self.prefs.account.is_empty(),
+                cx,
+            ));
+            let description = t(match mode {
+                "session" => "One temporary audio session for captions, topics, hints and notes.",
+                "agent" => "Codex follows the meeting with folder context, web search and Q&A.",
+                "live" => "Saved mode · Live drafts from text",
+                "audio" => "Saved mode · Live drafts with Codex audio",
+                _ => "Terra tracks topics and hints live. Astra writes the note after Stop.",
+            });
+            d = d.child(
+                self.small(description)
+                    .id("assistant-mode-description")
+                    .test_support()
+                    .aria_label(description),
+            );
             if mode == "agent" {
                 d = d.child(self.agent_settings(cx));
             } else if mode == "session" {
@@ -633,7 +643,8 @@ impl Desktop {
             true,
             cx,
         ));
-        if self.uses_model("memory_model", cx) {
+        let live = self.astra_notes(cx) && matches!(self.draft_mode(), "session" | "agent");
+        if !live {
             d = d.child(t("Compact OpenAI context at"))
             .child(self.menu(A::CompactAt, &self.prefs.compact_at.to_string(),
                 ["32000","64000","96000","128000","192000","272000"].into_iter()
@@ -648,6 +659,11 @@ impl Desktop {
             if !self.uses_model(id, cx) {
                 continue;
             }
+            let title = match id {
+                "ask_model" if self.agent_mode(cx) => "Questions after Stop · fallback model",
+                "memory_model" if live => "Voice commands",
+                _ => title,
+            };
             let value = self.get(id, cx);
             let label = if value.is_empty() {
                 t("Choose a model").to_owned()
@@ -715,7 +731,7 @@ impl Desktop {
                 )));
             }
             d = d.child(header).child(controls);
-            if id == "memory_model" {
+            if id == "memory_model" && !live {
                 d=d.child(self.small(t("One request updates Topics, Hints and live notes. Edit their prompts in Prompts.")));
             }
         }

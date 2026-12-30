@@ -146,6 +146,12 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(q.text.clone()),
             );
+            if self.agent().is_some_and(crate::quality::Agent::answering) {
+                answers = answers.child(
+                    self.control_in("qa/", A::StopAnswer, t("Stop answer"), false, true, cx)
+                        .label(t("Stop answer")),
+                );
+            }
             answers = answers.child(TextView::markdown(
                 "pending",
                 if self.output("ask").is_empty() {

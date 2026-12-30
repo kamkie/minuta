@@ -53,6 +53,7 @@ pub(super) enum UiAction {
     AgentSearch(String),
     AgentAudio(String),
     SkipTurn,
+    StopAnswer,
     OpenThread,
     CopyThread,
     Add(usize),
@@ -2016,6 +2017,7 @@ impl Desktop {
             | A::AgentFolderClear
             | A::AgentSearch(_)
             | A::AgentAudio(_)
+            | A::StopAnswer
             | A::SkipTurn
             | A::OpenThread
             | A::CopyThread => self.agent_command(action, idle, w, cx)?,
