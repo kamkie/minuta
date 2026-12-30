@@ -354,8 +354,13 @@ fn teams_evidence_and_per_turn_names_follow_corrected_voice_ids() {
     c.matches.insert((1000, 1), "Jane".into());
     assert_eq!(c.speaker(1000, 1), "Jane");
     assert!(c.turns()[1].speaker_locked);
+    assert!(c.turns()[1].active_attribution("Jane").is_none());
+    c.set_pair("Anya").unwrap();
+    assert_eq!(c.speaker(1000, 1), "Anya");
+    assert!(c.turns()[1].active_attribution("Anya").is_none());
     c.corrections.insert(1000, "Sam".into());
     assert_eq!(c.speaker(1000, 1), "Sam");
+    assert!(c.turns()[1].active_attribution("Sam").is_none());
 }
 
 #[test]
@@ -537,6 +542,7 @@ fn short_teams_match_identifies_only_its_part_until_confirmed() {
     c.checkpoint(dir.path());
     let rows = c.turns();
     assert_eq!(rows[0].dialogue[1].speaker, "Bob");
+    assert!(rows[0].speaker_locked);
     assert!(rows[0].dialogue[3].speaker.ends_with(" 2 (?)"));
     let mut settings = config();
     settings.model = "whisper".into();

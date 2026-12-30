@@ -711,12 +711,8 @@ impl Sheet {
         for t in &mut earlier.turns {
             let Some(row) = &t.layer else { continue };
             let joined = group.is_some_and(|ids| ids.contains(&row.turn_id));
-            let attributed = row
-                .attribution
-                .as_ref()
-                .is_some_and(|a| a.speaker == t.speaker())
+            let attributed = row.active_attribution(t.speaker()).is_some()
                 && row.manual_edit.is_none()
-                && !row.speaker_locked
                 && (joined || row.resegment.is_none());
             if !joined && !attributed {
                 continue;
@@ -1180,11 +1176,7 @@ impl Archive {
             } else {
                 let mut old = row.clone();
                 old.unjoin();
-                if old
-                    .attribution
-                    .as_ref()
-                    .is_some_and(|a| a.speaker == t.speaker())
-                {
+                if old.active_attribution(t.speaker()).is_some() {
                     speaker = old.undo_attribution();
                 }
                 if row.manual_edit.is_none()

@@ -783,11 +783,17 @@ impl TranscriptTurn {
     }
 
     pub fn attributes(&self, old: &Self) -> bool {
-        // A wording correction can carry resolved names from the UI. Keep
-        // the raw voice numbers unless the patch actually changes the split.
         self.attribution.is_some()
-            && (self.attribution != old.attribution
-                || self.visible() == old.visible() && self.dialogue != old.dialogue)
+            && (self.attribution != old.attribution || self.dialogue != old.dialogue)
+    }
+
+    /// A voice can acquire a display name after Astra assigned its number.
+    /// Only a binding on the turn itself supersedes that assignment.
+    pub fn active_attribution(&self, displayed: &str) -> Option<&Attribution> {
+        self.attribution.as_ref().filter(|edit| {
+            !self.speaker_locked
+                && (edit.speaker == displayed || crate::speakers::number(&edit.speaker).is_some())
+        })
     }
 
     /// Apply a staged label only when this patch changes attribution. A later
@@ -1158,9 +1164,8 @@ pub fn physical_text<'a>(text: &str, rows: impl Iterator<Item = &'a TranscriptTu
     for (line, row) in text.split_inclusive('\n').zip(rows) {
         let body = line.trim_end_matches(['\r', '\n']);
         if let Some((label, _)) = TranscriptTurn::split_body(body) {
-            if let Some(edit) = &row.attribution
-                && let Some((stamp, name)) = label.split_once("] ")
-                && name == edit.speaker
+            if let Some((stamp, name)) = label.split_once("] ")
+                && let Some(edit) = row.active_attribution(name)
             {
                 out.push_str(stamp);
                 out.push_str("] ");

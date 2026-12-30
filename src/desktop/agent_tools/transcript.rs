@@ -430,7 +430,7 @@ fn attribute(
         || crate::live::local(current)
         || row.manual_edit.is_some()
         || row.speaker_locked
-        || row.named_split()
+        || row.named_split() && row.attribution.is_none()
         || row.resegment.is_some()
         || !(crate::speakers::automatic_label(current)
             || crate::live::unattributed(current)

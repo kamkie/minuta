@@ -176,10 +176,8 @@ impl Captions {
         }
     }
 
-    pub(super) fn resolve_part(&self, turn: u64, index: usize, part: &mut SpeakerPart) {
-        let Some(id) = speakers::number(&part.speaker) else {
-            return;
-        };
+    pub(super) fn part_name(&self, turn: u64, index: usize, part: &SpeakerPart) -> Option<&String> {
+        let id = speakers::number(&part.speaker)?;
         let evidence = self
             .identities
             .parts
@@ -192,15 +190,11 @@ impl Captions {
                         .any(|(&(_, src), n)| src == 0 && n == name)
             })
             .map(|(_, name)| name);
-        if let Some(name) = self
-            .identities
+        self.identities
             .manual
             .get(&id)
             .or(evidence)
             .or_else(|| self.identities.known.get(&id))
-        {
-            part.speaker.clone_from(name);
-        }
     }
 
     pub(super) fn manual_voice(&self, label: &str) -> Option<&str> {

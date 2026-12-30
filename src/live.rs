@@ -573,6 +573,12 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
     if !new.attributes(row) {
         next.attribution.clone_from(&row.attribution);
         next.dialogue.clone_from(&row.dialogue);
+    } else if new.speaker_locked {
+        // A locked split accepts only wording edits. Keep the staged texts
+        // and boundaries but retain the raw numbers behind the displayed names.
+        for (part, raw) in next.dialogue.iter_mut().zip(&row.dialogue) {
+            part.speaker.clone_from(&raw.speaker);
+        }
     }
     if !next.dialogue.is_empty() {
         next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {}", next.visible()));
@@ -650,7 +656,10 @@ impl Captions {
                         row.speaker_locked = true;
                     }
                     for (i, part) in row.dialogue.iter_mut().enumerate() {
-                        self.resolve_part(row.turn_id, i, part);
+                        if let Some(name) = self.part_name(row.turn_id, i, part) {
+                            part.speaker.clone_from(name);
+                            row.speaker_locked = true;
+                        }
                     }
                 }
                 row.audio_file.clone_from(&self.audio_file);
