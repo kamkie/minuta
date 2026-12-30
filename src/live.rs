@@ -63,8 +63,28 @@ pub struct MuteHistory {
     intervals: Vec<(u64, u64)>,
     labels: BTreeMap<u64, String>,
     pending: BTreeMap<u64, String>,
+    doubts: BTreeMap<u64, Doubt>,
+}
+/// Everything that one microphone caption may have come from, for a provider
+/// that does not say which speech it answers.
+pub struct Doubt {
+    pub ranges: Vec<(u64, u64)>,
+    /// Some of it waited in the queue and reached the provider faster than spoken.
+    pub queued: bool,
 }
 impl MuteHistory {
+    // Muted speech may be behind this caption, and so may ordinary speech.
+    fn uncertain(&self, start: u64) -> Option<&Doubt> {
+        let muted = |&(a, b): &(u64, u64)| {
+            let mut intervals = self.intervals.iter();
+            intervals.any(|&(from, through)| from < b && through.saturating_add(50) > a)
+        };
+        self.doubts
+            .get(&start)
+            .filter(|_| !self.labels.contains_key(&start))
+            .filter(|d| d.ranges.iter().any(muted))
+            .filter(|d| !d.ranges.iter().all(|&(a, b)| self.covers(a, b)))
+    }
     // Only extend the covered audio interval on a new UIA sample. Missing
     // samples, a paused clock or an unreadable control break continuity.
     fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
@@ -552,7 +572,8 @@ impl Health {
             );
         }
         parts.extend(self.gap.map(str::to_owned));
-        (!parts.is_empty()).then(|| format!("{} • {}", LABELS[source], parts.join(" ")))
+        let name = crate::i18n::current().speaker(LABELS[source]);
+        (!parts.is_empty()).then(|| format!("{name} • {}", parts.join(" ")))
     }
 }
 
@@ -604,6 +625,8 @@ pub struct Captions {
     draft_starts: HashMap<String, u64>,
     open_remote: Option<(u64, u64)>,
     gemini_preview: [Option<(u64, u64)>; 2],
+    /// For the next microphone caption from Gemini.
+    pub gemini_doubt: Option<Doubt>,
     pub revision: u64,
     write_error: Option<String>,
     pub error: Option<String>,
@@ -726,6 +749,7 @@ impl Captions {
                 }
                 row.audio_file.clone_from(&self.audio_file);
                 row.private_audio = self.private
+                    || source == 0 && self.mute.uncertain(start).is_some()
                     || source == 0
                         && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
                             self.mute
@@ -745,7 +769,11 @@ impl Captions {
             }))
             .collect()
     }
-    fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
+    pub(crate) fn observe_mute(
+        &mut self,
+        ms: u64,
+        sample: Option<(std::time::Instant, bool)>,
+    ) -> bool {
         self.mute.observe(ms, sample);
         if self.mute.pending.is_empty() {
             return false;
@@ -787,14 +815,29 @@ impl Captions {
         if let Some(label) = self.mute.labels.get(&start) {
             return label;
         }
-        if self
-            .spans
-            .get(&(start, 0))
-            .is_some_and(|&(end, _)| self.mute.covers(start, end))
-        {
+        // Words that may have been spoken while muted stay out of the analysis.
+        if self.spoken_muted(start) || self.mute.uncertain(start).is_some() {
             MUTED
         } else {
             LABELS[0]
+        }
+    }
+    fn spoken_muted(&self, start: u64) -> bool {
+        self.spans
+            .get(&(start, 0))
+            .is_some_and(|&(end, _)| self.mute.covers(start, end))
+    }
+    // Queued speech of unknown origin is private, but it is not a command.
+    fn may_command(&self, start: u64) -> bool {
+        !self.mute.labels.contains_key(&start)
+            && self.spoken_muted(start)
+            && self.mute.uncertain(start).is_none_or(|d| !d.queued)
+    }
+    fn take_doubt(&mut self, start: u64, source: usize) {
+        if source == 0
+            && let Some(doubt) = self.gemini_doubt.take()
+        {
+            self.mute.doubts.insert(start, doubt);
         }
     }
     pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
@@ -802,20 +845,14 @@ impl Captions {
             return None;
         }
         self.turns.iter().find_map(|(&(ms, source), row)| {
-            (source == 0
-                && !self.mute.labels.contains_key(&ms)
-                && !seen.contains(&row.turn_id)
-                && self.mic_label(ms) == MUTED)
+            (source == 0 && !seen.contains(&row.turn_id) && self.may_command(ms))
                 .then(|| (row.turn_id, row.raw_text.clone()))
         })
     }
     pub fn command_eligible(&self, id: u64) -> bool {
-        self.turns.iter().any(|(&(start, src), row)| {
-            src == 0
-                && row.turn_id == id
-                && !self.mute.labels.contains_key(&start)
-                && self.mic_label(start) == MUTED
-        })
+        self.turns
+            .iter()
+            .any(|(&(start, src), row)| src == 0 && row.turn_id == id && self.may_command(start))
     }
     pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
         let Some((&(start, _), _)) = self
@@ -825,7 +862,7 @@ impl Captions {
         else {
             return false;
         };
-        if self.mute.labels.contains_key(&start) || self.mic_label(start) != MUTED {
+        if !self.may_command(start) {
             return false;
         }
         self.mute.labels.insert(start, COMMAND.into());
@@ -1608,6 +1645,13 @@ pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
+pub fn unanswered(feed: &Feed, source: usize) {
+    feed.lock().unwrap().health[source].gap = Some(crate::i18n::tr(
+        "Gemini did not return all of the speech. The transcript may have a gap.",
+        "Gemini nie zwróciło tekstu całej wypowiedzi. W transkrypcji może być luka.",
+    ));
+}
+
 pub fn gemini_timestamp(c: &Captions, source: usize, mut ms: u64) -> u64 {
     while c.lines.contains_key(&(ms, source)) {
         ms += 1;
@@ -1625,6 +1669,7 @@ pub fn recover_gemini_preview(
     let mut c = feed.lock().unwrap();
     let start = gemini_timestamp(&c, source, start);
     c.gemini_preview[source] = None;
+    c.take_doubt(start, source);
     let Some(text) = c
         .partial
         .remove(&(source, String::new()))
@@ -1667,6 +1712,7 @@ pub fn complete_with_language(
     let mut c = feed.lock().unwrap();
     c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
+    c.take_doubt(ms, source);
     c.insert_language(ms, source, text.trim(), language);
     c.checkpoint(dir);
     Ok(())
