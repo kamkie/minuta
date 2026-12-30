@@ -9,6 +9,11 @@ use std::{fs, path::Path};
 
 const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
+#[expect(
+    dead_code,
+    reason = "The persisted agent transport has no production caller yet"
+)]
+mod astra_agent_rpc;
 mod astra_api;
 mod astra_codex;
 mod listener;

@@ -119,7 +119,7 @@ fn disconnected() -> Fault {
 
 // Launch the native executable directly, including npm's bundled Windows
 // runtime. This avoids shell wrappers and leaves a single child to stop.
-fn executable() -> Result<PathBuf> {
+pub(super) fn executable() -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
         for name in [
@@ -528,7 +528,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     }
 }
 
-fn usage_delta(total: &Value, previous: Option<&Value>) -> Value {
+pub(super) fn usage_delta(total: &Value, previous: Option<&Value>) -> Value {
     let mut usage = total.clone();
     if let Some(prior) = previous {
         for key in [
