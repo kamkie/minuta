@@ -697,6 +697,16 @@ impl HintRun {
             }
         }
     }
+    /// Outcome of cards shown one at a time through the agent tools.
+    pub fn published(&self) -> &'static str {
+        if self.timing.shown > 0 {
+            "shown"
+        } else if self.timing.proposed > 0 {
+            "filtered"
+        } else {
+            "silent"
+        }
+    }
     pub fn discard(&self, live: &mut [Hint]) {
         for i in &self.preview {
             if let Some(h) = live.iter_mut().find(|v| v.hint_id == *i)

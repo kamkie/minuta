@@ -990,19 +990,24 @@ async fn assist(
         if let Some(listener) = &request.extra.listener {
             if !doc.transcript.is_empty() || seed.is_empty() {
                 let current = store::document(&dir)?;
-                let material = serde_json::json!({
+                let mut material = serde_json::json!({
                     "speech":notes::speech(&current.transcript,&current.turns),
                     "terms":request.glossary,"note_style":request.extra.note_style,
                     "meeting_context":request.extra.meeting_context,"goal":request.extra.goal,
                     "user_notes":request.extra.manual
-                })
-                .to_string();
+                });
+                if listener.is_delta() {
+                    material["state"] = serde_json::json!(request.extra.delta);
+                    if !seed.is_empty() {
+                        material["unseen"] = serde_json::json!(doc.transcript);
+                    }
+                }
                 match listener
                     .reconcile(
                         app,
                         &dir,
                         &id,
-                        material,
+                        material.to_string(),
                         request.extra.explicit_live_request,
                     )
                     .await

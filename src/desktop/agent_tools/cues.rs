@@ -1,0 +1,331 @@
+//! Hint cards addressed by their row in the append-only hint history. Ranking,
+//! dismissal and lifetime rules stay in hints::HintRun.
+use super::{
+    Hint, Ledger, Meeting, Op, Reject, Stage, Status, board, checked, fingerprint, hints, line,
+    opportunities,
+};
+use crate::store::{MeetingTopics, TranscriptTurn};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Cue {
+    Reply,
+    Ask,
+    Clarify,
+    Revisit,
+    Challenge,
+    Suggest,
+    Remind,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Importance {
+    Low,
+    Normal,
+    High,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Resolution {
+    Answered,
+    Completed,
+    Attempted,
+    TestedPassed,
+    TestedFailed,
+    Rejected,
+    Superseded,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(super) enum HintOp {
+    Show {
+        kind: Cue,
+        text: String,
+        why: String,
+        topic_id: Option<String>,
+        subject: Option<String>,
+        intent: String,
+        requested: Option<bool>,
+        request_turn_id: Option<u64>,
+        qa: Option<u64>,
+        importance: Option<Importance>,
+        merge_targets: Option<Vec<String>>,
+    },
+    Resolve {
+        hint_id: String,
+        turn_id: u64,
+        quote: String,
+        resolution: Resolution,
+    },
+}
+
+// Followed by the one-based row number in the hint history.
+const ID_PREFIX: &str = "h-";
+
+pub(super) fn address(record: usize) -> String {
+    format!("{ID_PREFIX}{}", record + 1)
+}
+
+// A revised card continues in a later row. An older address leads to it.
+fn record(state: &MeetingTopics, id: &str) -> Option<usize> {
+    let rows = opportunities::history(state);
+    let mut at = id
+        .trim()
+        .strip_prefix(ID_PREFIX)?
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)?;
+    while opportunities::stage(rows.get(at)?) == Some(Stage::Revised) {
+        match rows
+            .iter()
+            .enumerate()
+            .skip(at + 1)
+            .find(|(_, row)| row["previous"] == at)
+        {
+            Some((next, _)) => at = next,
+            None => break,
+        }
+    }
+    Some(at)
+}
+
+/// Visible cards first, then the bounded queue of expired and drafted ones.
+pub(super) fn active(state: &MeetingTopics, hints: &[Hint]) -> Vec<Value> {
+    let rows = opportunities::history(state);
+    let entry = |at: usize, row: &Value, place: &str| {
+        json!({"hint_id":address(at),"state":place,"kind":row["kind"],"text":row["text"],
+            "intent":row["intent"],"topic_id":row["id"]})
+    };
+    let shown = hints
+        .iter()
+        .filter(|h| !h.hidden)
+        .filter_map(|h| {
+            let at = h.record?;
+            Some((
+                at,
+                entry(
+                    at,
+                    rows.get(at)?,
+                    if h.pinned { "pinned" } else { "visible" },
+                ),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let waiting = opportunities::pending(state)
+        .take(12)
+        .filter(|(at, _)| !shown.iter().any(|(n, _)| n == at))
+        .map(|(at, row)| entry(at, row, "waiting"))
+        .collect::<Vec<_>>();
+    shown.into_iter().map(|(_, v)| v).chain(waiting).collect()
+}
+
+pub(super) fn items(state: &MeetingTopics, hints: &[Hint]) -> impl Iterator<Item = (String, u64)> {
+    active(state, hints).into_iter().map(|row| {
+        let id = row["hint_id"].as_str().unwrap_or_default().to_owned();
+        (id, fingerprint(&row["text"]))
+    })
+}
+
+fn show(m: &mut Meeting, item: Value) -> Op {
+    let Some(run) = m.run.as_deref_mut() else {
+        return Err(Reject::locked(
+            "hints_off",
+            "Hints are off for this update.",
+        ));
+    };
+    let mut state = m.topics.clone();
+    let mut live = m.hints.clone();
+    let earlier = std::mem::take(&mut run.timing.decisions);
+    let (proposed, shown) = (run.timing.proposed, run.timing.shown);
+    run.publish_items(std::slice::from_ref(&item), &mut state, &mut live, m.ms);
+    let decision = run.timing.decisions.pop();
+    let count = run.timing.shown;
+    run.timing.decisions = earlier;
+    run.timing.proposed = proposed + 1;
+    run.timing.shown = shown;
+    let Some(mut decision) = decision else {
+        return Err(Reject::invalid("invalid_candidate", ""));
+    };
+    decision.index = proposed;
+    let (selected, reason, at) = (decision.selected(), decision.reason, decision.history);
+    // Leave a card in place while the user is reading it.
+    let displaced = m.hold
+        && m.hints.iter().filter(|h| !h.hidden).any(|h| {
+            !live
+                .iter()
+                .any(|n| n.hint_id == h.hint_id && !n.hidden && n.text == h.text)
+        });
+    if displaced {
+        decision.reason = "reading";
+    }
+    run.timing.decisions.push(decision);
+    let id = at.map(address);
+    if displaced {
+        let mut reject = Reject::locked("user_reading", "Send the update with a later batch.");
+        reject.hint_id = id;
+        return Err(reject);
+    }
+    if !selected {
+        let status = match reason {
+            "dismissed" => Status::Locked,
+            "dismissed_during_reply" => Status::Locked,
+            "update_pinned" => Status::Locked,
+            _ => Status::Invalid,
+        };
+        let mut reject = Reject::new(status, reason, "");
+        reject.hint_id = id;
+        return Err(reject);
+    }
+    run.timing.shown = shown + count;
+    let mut reply = json!({"hint_id":id});
+    let mut queued = false;
+    if let Some(at) = at
+        && let Some(h) = live.iter_mut().find(|h| h.record == Some(at))
+    {
+        let fresh = !m
+            .hints
+            .iter()
+            .any(|old| old.hint_id == h.hint_id && !old.hidden);
+        if m.hold && fresh {
+            h.hidden = true;
+            queued = true;
+        }
+        // Later calls in the same turn can revise or answer this card.
+        run.prior.retain(|(id, _)| *id != h.hint_id);
+        run.prior.push((h.hint_id, h.clone()));
+        if let Some(previous) = opportunities::history(&state)[at]["previous"].as_u64() {
+            reply["replaced_hint_id"] = json!(address(previous as usize));
+        }
+    }
+    if queued {
+        reply["queued"] = json!(true);
+    }
+    *m.topics = state;
+    *m.hints = live;
+    Ok(reply)
+}
+
+fn supported(row: &TranscriptTurn, quote: &str) -> bool {
+    row.manual_edit
+        .as_deref()
+        .unwrap_or(row.evidence_text())
+        .contains(quote)
+}
+
+pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> Op {
+    match op {
+        HintOp::Show {
+            kind,
+            text,
+            why,
+            topic_id,
+            subject,
+            intent,
+            requested,
+            request_turn_id,
+            qa,
+            importance,
+            merge_targets,
+        } => {
+            let topic = topic_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|id| board::topic(m.topics, id).map(|i| super::topic_key(&m.topics.topics[i])))
+                .transpose()?
+                .unwrap_or_default();
+            let mut item = json!({"kind":kind,"text":checked(&text, 600, "text")?,
+                "why":checked(&why, 600, "why")?,"topic":topic,
+                "subject":subject.unwrap_or_default(),"intent":line(&intent, 180, "intent")?,
+                "requested":requested.unwrap_or(false),"request_turn_id":request_turn_id,"qa":qa});
+            if let Some(level) = importance {
+                item["importance"] = json!(level);
+            }
+            if let Some(targets) = merge_targets.filter(|v| !v.is_empty()) {
+                let targets = targets
+                    .iter()
+                    .map(|id| {
+                        board::topic(m.topics, id).map(|i| super::topic_key(&m.topics.topics[i]))
+                    })
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                if targets.len() < 2 {
+                    return Err(Reject::invalid(
+                        "merge_targets",
+                        "Name at least two current topics.",
+                    ));
+                }
+                item["operation"] = json!("merge_topics");
+                item["targets"] = json!(targets);
+            }
+            show(m, item)
+        }
+        HintOp::Resolve {
+            hint_id,
+            turn_id,
+            quote,
+            resolution,
+        } => {
+            let at =
+                record(m.topics, &hint_id).ok_or_else(|| Reject::invalid("unknown_hint", ""))?;
+            let id = address(at);
+            ledger.fresh(&id, base)?;
+            let row = &opportunities::history(m.topics)[at];
+            match opportunities::stage(row) {
+                Some(Stage::Addressed) => {
+                    return Ok(json!({"hint_id":id,"already_resolved":true}));
+                }
+                Some(Stage::Dismissed) => {
+                    return Err(Reject::locked("dismissed", "The user dismissed this hint."));
+                }
+                _ => {}
+            }
+            let mut hint = m
+                .hints
+                .iter()
+                .find(|h| h.record == Some(at))
+                .cloned()
+                .or_else(|| super::hint_from(row))
+                .ok_or_else(|| Reject::invalid("unknown_hint", ""))?;
+            hint.record = Some(at);
+            if hint.pinned {
+                return Err(Reject::locked("pinned", "The user pinned this hint."));
+            }
+            let quote = quote.trim();
+            let source = m
+                .rows
+                .iter()
+                .position(|r| r.turn_id == turn_id)
+                .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+            if m.transcript
+                .lines()
+                .nth(source)
+                .is_none_or(crate::live::muted_line)
+            {
+                return Err(Reject::locked("muted_turn", ""));
+            }
+            if quote.is_empty() || quote.chars().count() > 600 || !supported(&m.rows[source], quote)
+            {
+                return Err(Reject::invalid(
+                    "quote_not_found",
+                    "Copy a contiguous substring of the turn's text field.",
+                ));
+            }
+            hints::remember_resolution(
+                m.topics,
+                &hint,
+                turn_id,
+                quote,
+                resolution == Resolution::Attempted,
+            );
+            m.topics.memory["history"][at]["resolution"]["kind"] = json!(resolution);
+            if let Some(h) = m.hints.iter_mut().find(|h| h.record == Some(at)) {
+                h.hidden = true;
+            }
+            Ok(json!({"hint_id":id}))
+        }
+    }
+}

@@ -1,0 +1,652 @@
+//! The five `minuta` tools through which an agent patches a live meeting.
+//!
+//! The engine is synchronous and owns no meeting data. A caller lends it the
+//! current state, applies the returned effects on its own thread and only then
+//! answers the agent. Nothing here can hold a lock across a remote call.
+use super::{
+    Hint, Stage,
+    assistant::{hint_from, turns},
+    board::topic_key,
+    conversation, hint_key, hints, merge, opportunities, tasks,
+};
+use crate::{
+    quality::ToolCall,
+    store::{MeetingTopics, TranscriptTurn},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    hash::Hasher,
+};
+
+mod board;
+mod cues;
+mod note;
+mod spec;
+#[cfg(test)]
+pub(super) mod tests;
+mod transcript;
+
+pub(super) use board::ensure_ids;
+pub(super) use note::Note;
+use spec::NAMESPACE;
+pub(super) use spec::functions;
+pub(super) use transcript::revisable;
+
+const MAX_OPS: usize = 40;
+const MAX_RECEIPTS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Stale,
+    Locked,
+    Invalid,
+    Unsupported,
+}
+
+struct Reject {
+    status: Status,
+    code: &'static str,
+    detail: String,
+    hint_id: Option<String>,
+}
+
+impl Reject {
+    fn new(status: Status, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+            hint_id: None,
+        }
+    }
+    fn invalid(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(Status::Invalid, code, detail)
+    }
+    fn locked(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(Status::Locked, code, detail)
+    }
+}
+
+/// Fields reported for one accepted operation, including any minted ID.
+type Op = Result<Value, Reject>;
+
+fn checked(text: &str, limit: usize, field: &'static str) -> Result<String, Reject> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > limit {
+        return Err(Reject::invalid(
+            "text_length",
+            format!("{field} needs 1-{limit} characters."),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+fn line(text: &str, limit: usize, field: &'static str) -> Result<String, Reject> {
+    let text = checked(text, limit, field)?;
+    if text.chars().any(char::is_control) {
+        return Err(Reject::invalid(
+            "single_line",
+            format!("{field} must be one line."),
+        ));
+    }
+    Ok(text)
+}
+
+fn fingerprint(value: &impl Serialize) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write(&serde_json::to_vec(value).unwrap_or_default());
+    hash.finish()
+}
+
+/// Revisions of one entity. Comparing content catches edits made by the user,
+/// speech recognition and other agents without hooks at every call site.
+#[derive(Clone, Default)]
+struct Ledger {
+    rev: u64,
+    items: BTreeMap<String, (u64, u64)>,
+}
+
+impl Ledger {
+    fn observe(&mut self, items: impl Iterator<Item = (String, u64)>) {
+        let next = self.rev + 1;
+        let mut changed = false;
+        let mut current = BTreeMap::new();
+        for (key, hash) in items {
+            let rev = match self.items.get(&key) {
+                Some((old, rev)) if *old == hash => *rev,
+                _ => {
+                    changed = true;
+                    next
+                }
+            };
+            current.insert(key, (hash, rev));
+        }
+        if changed || current.len() != self.items.len() {
+            self.rev = next;
+        }
+        self.items = current;
+    }
+
+    /// An operation conflicts only when its own target moved since base_rev.
+    fn fresh(&self, key: &str, base: u64) -> Result<(), Reject> {
+        match self.items.get(key) {
+            Some((_, rev)) if *rev > base => Err(Reject::new(
+                Status::Stale,
+                "target_changed",
+                format!("Changed at revision {rev}. Read it with get_state and retry."),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Current meeting state, lent for the duration of one call.
+pub(super) struct Meeting<'a> {
+    pub topics: &'a mut MeetingTopics,
+    pub transcript: &'a str,
+    pub rows: &'a [TranscriptTurn],
+    /// The user's own notes, or None with automatic live notes turned off.
+    pub notes: Option<&'a str>,
+    pub hints: &'a mut Vec<Hint>,
+    /// Ranking context of the current update. None keeps hints silent.
+    pub run: Option<&'a mut hints::HintRun>,
+    /// The user is reading a card.
+    pub hold: bool,
+    /// Captions accept corrections.
+    pub writable: bool,
+    pub ms: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub reply: Value,
+    /// Topics or hints changed and need saving.
+    pub board: bool,
+    pub note: bool,
+    /// Complete replacement rows for corrected turns.
+    pub corrections: Vec<TranscriptTurn>,
+}
+
+type CallId = (String, String, String);
+
+#[derive(Clone, Default)]
+struct Receipts {
+    replies: BTreeMap<CallId, Value>,
+    order: VecDeque<CallId>,
+}
+
+impl Receipts {
+    fn insert(&mut self, id: CallId, reply: Value) {
+        if self.replies.insert(id.clone(), reply).is_none() {
+            self.order.push_back(id);
+        }
+        if self.order.len() > MAX_RECEIPTS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.replies.remove(&old);
+        }
+    }
+}
+
+/// Clone before a call and discard the copy if its effects cannot be saved.
+#[derive(Clone, Default)]
+pub(super) struct Engine {
+    transcript: Ledger,
+    board: Ledger,
+    notes: Ledger,
+    hints: Ledger,
+    receipts: Receipts,
+    // Caption versions the agent has already received.
+    delivered: BTreeMap<u64, u64>,
+    pub note: Note,
+    /// Accepted calls and rejected operations, for logs and replays.
+    pub calls: BTreeMap<&'static str, usize>,
+    pub rejected: BTreeMap<&'static str, usize>,
+}
+
+#[derive(Deserialize)]
+struct Batch {
+    base_rev: u64,
+    ops: Vec<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum View {
+    Summary,
+    Topics,
+    Questions,
+    Note,
+    Turns,
+    Hints,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Query {
+    what: Option<Vec<View>>,
+    from_turn_id: Option<u64>,
+    limit: Option<usize>,
+    topic_id: Option<String>,
+}
+
+fn failure(code: &str, message: impl Into<String>) -> Value {
+    json!({"status":"error","code":code,"message":message.into()})
+}
+
+impl Engine {
+    fn observe(&mut self, m: &Meeting) {
+        self.transcript.observe(
+            m.rows
+                .iter()
+                .zip(m.transcript.lines())
+                .map(|(r, l)| (transcript::key(r.turn_id), transcript::hash(r, l))),
+        );
+        self.board.observe(board::items(m.topics));
+        self.hints.observe(cues::items(m.topics, m.hints));
+        self.notes.observe(self.note.items());
+    }
+
+    fn revisions(&self) -> Value {
+        json!({"transcript_rev":self.transcript.rev,"board_rev":self.board.rev,
+            "note_rev":self.notes.rev,"hint_rev":self.hints.rev})
+    }
+
+    /// Compact orientation for a new batch. Content stays behind get_state.
+    pub fn header(&mut self, m: &mut Meeting) -> Value {
+        ensure_ids(m.topics);
+        self.observe(m);
+        let mut state = self.revisions();
+        state["topics"] = m
+            .topics
+            .topics
+            .iter()
+            .map(|t| json!({"topic_id":topic_key(t),"fact_count":board::fact_count(t)}))
+            .collect();
+        state["open_question_ids"] = m
+            .topics
+            .topics
+            .iter()
+            .flat_map(|t| &t.questions)
+            .filter(|q| q.pending())
+            .map(|q| json!(q.question_id))
+            .collect();
+        state["active_hint_ids"] = cues::active(m.topics, m.hints)
+            .into_iter()
+            .map(|h| h["hint_id"].clone())
+            .collect();
+        state
+    }
+
+    /// Captions already delivered to the agent that somebody else changed.
+    pub fn edited(&self, transcript: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
+        let current = turns(transcript, rows, 0);
+        rows.iter()
+            .zip(transcript.lines())
+            .zip(current)
+            .filter(|((row, line), _)| {
+                self.delivered
+                    .get(&row.turn_id)
+                    .is_some_and(|hash| *hash != transcript::hash(row, line))
+            })
+            .map(|(_, turn)| turn)
+            .collect()
+    }
+
+    /// Record the captions of an accepted batch.
+    pub fn deliver(&mut self, transcript: &str, rows: &[TranscriptTurn]) {
+        for (row, line) in rows.iter().zip(transcript.lines()) {
+            self.delivered
+                .insert(row.turn_id, transcript::hash(row, line));
+        }
+    }
+
+    /// Execute one tool call. A replayed call returns its first receipt.
+    pub fn call(&mut self, m: &mut Meeting, call: &ToolCall) -> Outcome {
+        let id = (
+            call.thread_id.clone(),
+            call.turn_id.clone(),
+            call.call_id.clone(),
+        );
+        if let Some(reply) = self.receipts.replies.get(&id) {
+            return Outcome {
+                reply: reply.clone(),
+                ..Default::default()
+            };
+        }
+        ensure_ids(m.topics);
+        self.observe(m);
+        let mut out = Outcome::default();
+        // An isolated thread calls the same tools without a namespace.
+        let known = match call.namespace.as_deref() {
+            None | Some(NAMESPACE) => spec::name(&call.tool),
+            Some(_) => None,
+        };
+        out.reply = match known {
+            Some(spec::GET_STATE) => self.state(m, &call.arguments),
+            Some(spec::BOARD) => self.board_apply(m, &call.arguments, &mut out),
+            Some(spec::NOTE) => self.note_patch(&call.arguments, &mut out),
+            Some(spec::TRANSCRIPT) => self.transcript_patch(m, &call.arguments, &mut out),
+            Some(spec::HINT) => self.hint(m, &call.arguments, &mut out),
+            _ => failure("unknown_tool", "Use one of the minuta tools."),
+        };
+        if let Some(name) = known {
+            *self.calls.entry(name).or_default() += 1;
+        }
+        self.receipts.insert(id, out.reply.clone());
+        out
+    }
+
+    // One bad, stale or protected operation leaves its siblings intact.
+    fn batch<T: DeserializeOwned>(
+        &mut self,
+        args: &Value,
+        rev: u64,
+        mut apply: impl FnMut(&mut Self, u64, T) -> Op,
+    ) -> Result<Vec<Value>, Value> {
+        let batch = Batch::deserialize(args)
+            .map_err(|e| failure("invalid_params", format!("Expected base_rev and ops: {e}")))?;
+        if batch.ops.is_empty() || batch.ops.len() > MAX_OPS {
+            return Err(failure(
+                "op_count",
+                format!("Send 1-{MAX_OPS} operations in one call."),
+            ));
+        }
+        if batch.base_rev > rev {
+            return Err(failure(
+                "future_revision",
+                format!("The current revision is {rev}."),
+            ));
+        }
+        let mut results = Vec::new();
+        for (index, op) in batch.ops.into_iter().enumerate() {
+            let mut row = json!({"index":index,"op":op["op"]});
+            let result = T::deserialize(op)
+                .map_err(|e| Reject::invalid("invalid_params", e.to_string()))
+                .and_then(|op| apply(self, batch.base_rev, op));
+            match result {
+                Ok(fields) => {
+                    row["status"] = json!(Status::Ok);
+                    if let (Some(row), Value::Object(fields)) = (row.as_object_mut(), fields) {
+                        row.extend(fields);
+                    }
+                }
+                Err(error) => {
+                    *self.rejected.entry(error.code).or_default() += 1;
+                    row["status"] = json!(error.status);
+                    row["code"] = json!(error.code);
+                    if !error.detail.is_empty() {
+                        row["message"] = json!(error.detail);
+                    }
+                    if let Some(id) = error.hint_id {
+                        row["hint_id"] = json!(id);
+                    }
+                }
+            }
+            results.push(row);
+        }
+        Ok(results)
+    }
+
+    fn receipt(results: Vec<Value>, rev: u64) -> Value {
+        let accepted = accepted(&results);
+        let status = if accepted == results.len() {
+            "ok"
+        } else if accepted > 0 {
+            "partial"
+        } else {
+            "rejected"
+        };
+        json!({"status":status,"new_rev":rev,"results":results})
+    }
+
+    fn board_apply(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
+        let turns = turns(m.transcript, m.rows, 0);
+        let mut current = m.topics.clone();
+        let results = self.batch(args, self.board.rev, |engine, base, op| {
+            // A later check can fail after an earlier field was staged.
+            let mut next = current.clone();
+            let result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
+            current = next;
+            Ok(result)
+        });
+        let results = match results {
+            Ok(results) => results,
+            Err(reply) => return reply,
+        };
+        if accepted(&results) > 0 {
+            *m.topics = current;
+            // Cards follow their topic across a merge.
+            for h in m.hints.iter_mut() {
+                let row = h
+                    .record
+                    .and_then(|i| opportunities::history(m.topics).get(i));
+                let id = match row {
+                    Some(row) => {
+                        if row["completed_merge"] == true {
+                            h.hidden = true;
+                            h.pinned = false;
+                        }
+                        row["id"].as_str().map(str::to_owned)
+                    }
+                    None => Some(merge::canonical(m.topics, &h.topic).to_owned()),
+                };
+                if let Some(id) = id {
+                    h.topic = id;
+                }
+            }
+            out.board = true;
+            self.observe(m);
+        }
+        let mut reply = Self::receipt(results, self.board.rev);
+        let mut large = Vec::new();
+        reply["topics"] = m
+            .topics
+            .topics
+            .iter()
+            .map(|t| {
+                let count = board::fact_count(t);
+                if count > board::SPLIT_FACTS {
+                    large.push(topic_key(t));
+                }
+                json!({"topic_id":topic_key(t),"fact_count":count})
+            })
+            .collect();
+        if !large.is_empty() {
+            reply["split_recommended"] = json!(large);
+            reply["notice"] = json!(format!(
+                "These topics hold more than {} facts. Consider split_topic.",
+                board::SPLIT_FACTS
+            ));
+        }
+        reply
+    }
+
+    fn note_patch(&mut self, args: &Value, out: &mut Outcome) -> Value {
+        let results = self.batch(args, self.notes.rev, |engine, base, op: note::NoteOp| {
+            engine.notes.fresh(&op.target(), base)?;
+            engine.note.apply(op)
+        });
+        let results = match results {
+            Ok(results) => results,
+            Err(reply) => return reply,
+        };
+        out.note = accepted(&results) > 0;
+        self.notes.observe(self.note.items());
+        let mut reply = Self::receipt(results, self.notes.rev);
+        reply["section_ids"] = json!(self.note.section_ids());
+        reply
+    }
+
+    fn transcript_patch(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
+        let mut rows = m.rows.to_vec();
+        let results = self.batch(
+            args,
+            self.transcript.rev,
+            |engine, base, op: transcript::TranscriptOp| {
+                if let transcript::TranscriptOp::Correct { turn_id, .. } = &op {
+                    engine.transcript.fresh(&transcript::key(*turn_id), base)?;
+                }
+                transcript::apply(m, &mut rows, op)
+            },
+        );
+        let results = match results {
+            Ok(results) => results,
+            Err(reply) => return reply,
+        };
+        out.corrections = rows
+            .iter()
+            .zip(m.rows)
+            .filter(|(new, old)| new != old)
+            .map(|(new, _)| new.clone())
+            .collect();
+        if !out.corrections.is_empty() {
+            self.transcript.observe(
+                rows.iter()
+                    .zip(m.transcript.lines())
+                    .map(|(r, l)| (transcript::key(r.turn_id), transcript::hash(r, l))),
+            );
+            // The agent knows its own wording.
+            for (row, line) in rows.iter().zip(m.transcript.lines()) {
+                if out.corrections.iter().any(|r| r.turn_id == row.turn_id)
+                    && let Some(seen) = self.delivered.get_mut(&row.turn_id)
+                {
+                    *seen = transcript::hash(row, line);
+                }
+            }
+        }
+        Self::receipt(results, self.transcript.rev)
+    }
+
+    fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
+        let results = self.batch(args, self.hints.rev, |engine, base, op: cues::HintOp| {
+            cues::apply(m, &engine.hints, base, op)
+        });
+        let results = match results {
+            Ok(results) => results,
+            Err(reply) => return reply,
+        };
+        out.board = accepted(&results) > 0;
+        self.observe(m);
+        let mut reply = Self::receipt(results, self.hints.rev);
+        reply["active_hint_ids"] = cues::active(m.topics, m.hints)
+            .into_iter()
+            .map(|h| h["hint_id"].clone())
+            .collect();
+        reply
+    }
+
+    fn state(&self, m: &Meeting, args: &Value) -> Value {
+        let query = if args.is_null() {
+            Query::default()
+        } else {
+            match Query::deserialize(args) {
+                Ok(query) => query,
+                Err(e) => return failure("invalid_params", e.to_string()),
+            }
+        };
+        let only = match query.topic_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(id) => match board::topic(m.topics, id) {
+                Ok(at) => Some(at),
+                Err(error) => return failure(error.code, error.detail),
+            },
+            None => None,
+        };
+        let what = query.what.filter(|v| !v.is_empty()).unwrap_or_else(|| {
+            let mut views = vec![View::Summary];
+            if only.is_some() {
+                views = vec![View::Topics, View::Questions];
+            }
+            if query.from_turn_id.is_some() {
+                views.push(View::Turns);
+            }
+            views
+        });
+        let summary = what.contains(&View::Summary);
+        let wants = |view: View| summary || what.contains(&view);
+        let selected = m
+            .topics
+            .topics
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| only.is_none_or(|at| at == *i))
+            .map(|(_, t)| t);
+        let mut state = self.revisions();
+        state["status"] = json!("ok");
+        if wants(View::Topics) {
+            state["topics"] = selected
+                .clone()
+                .map(|t| {
+                    let mut row = json!({"topic_id":topic_key(t),"title":t.title,"status":t.status,
+                        "summary":t.fields.get("summary"),"fact_count":board::fact_count(t)});
+                    if t.fields.get("manual") == Some(&json!(true)) {
+                        row["set_by_user"] = json!(true);
+                    }
+                    if only.is_some() {
+                        row["facts"] = t
+                            .related
+                            .iter()
+                            .filter(|h| h.kind != crate::store::Kind::Question)
+                            .map(|h| {
+                                json!({"entry_id":h.entry_id,"kind":h.kind,"text":h.text,
+                                    "turn_id":h.turn_id,"owner":h.owner,"deadline":h.deadline})
+                            })
+                            .collect();
+                    }
+                    row
+                })
+                .collect();
+        }
+        if wants(View::Questions) {
+            state["open_questions"] = selected
+                .flat_map(|t| t.questions.iter().map(move |q| (t, q)))
+                .filter(|(_, q)| q.pending())
+                .map(|(t, q)| {
+                    let asked = q.sources.iter().filter_map(|s| s["turn_id"].as_u64());
+                    // Age in turns since the question was last asked.
+                    let age = asked
+                        .clone()
+                        .filter_map(|id| m.rows.iter().position(|r| r.turn_id == id))
+                        .max()
+                        .map(|at| m.rows.len() - 1 - at);
+                    json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text,
+                        "intent":q.intent,"state":q.state,"known":q.known,"gaps":q.gaps,
+                        "turn_ids":asked.collect::<Vec<_>>(),"age_turns":age})
+                })
+                .collect();
+        }
+        if wants(View::Note) {
+            state["note"] = self.note.state(what.contains(&View::Note));
+        }
+        if wants(View::Hints) {
+            state["hints"] = json!(cues::active(m.topics, m.hints));
+        }
+        if what.contains(&View::Turns) {
+            let limit = query.limit.unwrap_or(20).clamp(1, 100);
+            let start = match query.from_turn_id {
+                Some(id) => match m.rows.iter().position(|r| r.turn_id == id) {
+                    Some(at) => at,
+                    None => return failure("unknown_turn", ""),
+                },
+                None => m.rows.len().saturating_sub(limit),
+            };
+            state["turns"] = turns(m.transcript, m.rows, start)
+                .into_iter()
+                .take(limit)
+                .collect();
+            state["more_turns"] = json!(m.rows.len().saturating_sub(start) > limit);
+        }
+        state
+    }
+}
+
+fn accepted(results: &[Value]) -> usize {
+    results
+        .iter()
+        .filter(|r| r["status"] == json!(Status::Ok))
+        .count()
+}

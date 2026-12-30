@@ -12,6 +12,8 @@ pub(super) struct Drafts {
     pub updated_ms: Option<u64>,
     pub writing: bool,
     pub listener: Option<crate::quality::Listener>,
+    /// Tool-driven Astra Live. None uses full snapshots.
+    pub delta: Option<delta::DeltaLive>,
     pub title: Option<String>,
     next: u64,
     failures: u32,
@@ -20,6 +22,14 @@ pub(super) struct Drafts {
 }
 
 impl Drafts {
+    /// Text to show. A patched note stays visible while captions change.
+    pub(super) fn working(&self) -> Option<String> {
+        if let Some(delta) = &self.delta {
+            let note = &delta.engine.note;
+            return (!note.is_empty()).then(|| note.render());
+        }
+        self.ready.as_ref().map(|draft| draft.text.clone())
+    }
     pub(super) fn unavailable(&self) -> bool {
         self.next == u64::MAX
     }

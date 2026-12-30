@@ -71,6 +71,9 @@ pub enum AnswerState {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SpokenQuestion {
+    // Minted for the agent tools. Survives rewording, status changes and merges.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question_id: String,
     pub intent: String,
     pub text: String,
     pub sources: Vec<serde_json::Value>,

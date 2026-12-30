@@ -11,14 +11,18 @@ const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
 #[expect(
     dead_code,
-    reason = "The persisted agent transport has no production caller yet"
+    reason = "Persisted threads, steering and approvals have no production caller yet"
 )]
 mod astra_agent_rpc;
 mod astra_api;
 mod astra_codex;
+mod astra_delta;
 mod listener;
 pub use astra::{reinterpret_astra, rolling::Rolling};
+pub use astra_agent_rpc::{Function, NamespaceTool, ToolCall, ToolSpec};
 pub use astra_codex::review_login;
+#[cfg(test)]
+pub use astra_delta::ToolRequest;
 pub use listener::Listener;
 mod proposal;
 pub use proposal::{Review, prepare_review};

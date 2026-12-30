@@ -80,7 +80,7 @@ pub(super) fn suggest(state: &mut MeetingTopics, before: &[Topic], data: &Value)
     }
 }
 
-fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
+pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     let pos = index(board, from)
         .filter(|_| from != to && index(board, to).is_some())
         .ok_or_else(unavailable)?;
@@ -89,6 +89,7 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     let dest = &mut board.topics[at];
     let mut facts = Vec::new();
     let mut questions = Vec::new();
+    let mut aliases = Vec::new();
     let mut evidence = Vec::new();
     let mut counter = dest
         .fields
@@ -121,11 +122,17 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     }
     dest.fields.insert("next_entry".into(), json!(counter));
     for q in &source.questions {
-        if dest
+        if let Some(same) = dest
             .questions
-            .iter()
-            .any(|v| (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text)
+            .iter_mut()
+            .find(|v| (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text)
         {
+            // The folded question stays reachable by its own ID.
+            if same.question_id.is_empty() {
+                same.question_id.clone_from(&q.question_id);
+            } else if !q.question_id.is_empty() && q.question_id != same.question_id {
+                aliases.push((q.question_id.clone(), same.question_id.clone()));
+            }
             continue;
         }
         questions.push(json!(q));
@@ -163,6 +170,9 @@ fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     let reopened = json!(dest.status) != old_status;
     if !board.memory.is_object() {
         board.memory = json!({});
+    }
+    for (id, target) in aliases {
+        board.memory["question_aliases"][id] = json!(target);
     }
     // Only close a typed action when the last two distinct destinations
     // of that suggestion are being joined. Other hints stay independent.

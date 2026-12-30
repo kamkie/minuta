@@ -264,7 +264,7 @@ impl Rpc {
         Ok(account["email"].as_str().map(str::to_owned))
     }
 
-    fn connect(
+    pub(super) fn connect(
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
         handler: impl ToolHandler,

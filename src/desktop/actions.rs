@@ -15,6 +15,7 @@ pub(super) enum Flag {
     Metrics,
     UseQa,
     AutoRepair,
+    AstraDelta,
     Listen,
     Final,
 }
@@ -691,6 +692,15 @@ impl Desktop {
         changes: Vec<store::TranscriptTurn>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.apply_wording(changes, false, cx)
+    }
+    // Only the agent tools can replace an earlier correction of their own.
+    pub(super) fn apply_wording(
+        &mut self,
+        changes: Vec<store::TranscriptTurn>,
+        revise: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if changes.is_empty() || self.session.stopping {
             return Ok(());
         }
@@ -708,7 +718,7 @@ impl Desktop {
                             r.short_reference() && c.heard == r.display_text
                         }
                         Some(c) if c.source == "reinterpret" => true,
-                        _ => r.correction.is_none(),
+                        _ => r.correction.is_none() || revise && agent_tools::revisable(r),
                     }
             }) else {
                 continue;
@@ -1011,7 +1021,11 @@ impl Desktop {
                     v.begin_session();
                     v.session.rolling_audio = rolling;
                     if listen {
-                        v.session.drafts.listener = Some(Default::default());
+                        if v.delta_live() {
+                            v.start_delta(w, cx);
+                        } else {
+                            v.session.drafts.listener = Some(Default::default());
+                        }
                     }
                     if v.session.initial_words.is_none() {
                         v.session.initial_words = Some(
@@ -2679,6 +2693,7 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::AstraDelta if idle => &mut self.prefs.astra_live_delta,
             Flag::Listen => &mut self.prefs.listen,
             Flag::Final => &mut self.prefs.final_notes,
             _ => return Ok(()),

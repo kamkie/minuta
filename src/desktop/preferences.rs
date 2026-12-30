@@ -514,6 +514,18 @@ impl Desktop {
                     "audio"=>tr("Every 20 seconds, Codex sends settled recordings to OpenAI using its ChatGPT login. Astra drafts from text every 4 minutes using the notes account.","Co 20 sekund Codex wysyła zakończone wypowiedzi do OpenAI przez swoje konto ChatGPT. Co 4 minuty Astra tworzy szkic z tekstu przez konto notatek."),
                     _=>tr("Astra updates the draft from text every 4 minutes. Extra requests use your notes plan or API key. Speaker labels can finish after the note.","Co 4 minuty Astra aktualizuje szkic z tekstu. Dodatkowe zapytania korzystają z planu lub klucza API dla notatek. Oznaczenia mówców mogą być gotowe później.")
                 }));
+            if mode == "session" {
+                d = d
+                    .child(self.toggle(
+                        Flag::AstraDelta,
+                        t("Update only what changed (experimental)"),
+                        self.delta_live(),
+                        cx,
+                    ))
+                    .child(self.small(t(
+                        "Astra edits individual captions, topics, hints and note sections. When off, each update rewrites the whole note.",
+                    )));
+            }
         }
         if self.mode() == Mode::Custom {
             use crate::quality::AstraBackend;

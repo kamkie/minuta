@@ -1,11 +1,13 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
+mod agent_tools;
 mod assistant;
 mod astra_review;
 mod billing;
 mod board;
 mod chat_account;
 mod conversation;
+mod delta;
 mod devices;
 mod documents;
 mod drafts;
@@ -99,6 +101,7 @@ struct Preferences {
     metrics: bool,
     use_qa: bool,
     auto_repair: bool,
+    astra_live_delta: bool,
     astra_after_stop: BTreeMap<String, bool>,
     astra_codex: std::collections::BTreeSet<String>,
     astra_rolling: std::collections::BTreeSet<String>,
@@ -138,6 +141,7 @@ impl Default for Preferences {
             metrics: false,
             use_qa: true,
             auto_repair: true,
+            astra_live_delta: false,
             astra_after_stop: BTreeMap::new(),
             astra_codex: Default::default(),
             astra_rolling: Default::default(),

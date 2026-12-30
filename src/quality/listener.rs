@@ -1,6 +1,7 @@
 //! One ephemeral Codex thread owns the live board, audio corrections and note.
 //! The recording stays on disk. Send only eligible, committed speech clips.
 use super::astra_codex::Fault;
+use super::astra_delta::{Bill, Delta, ToolRequest};
 use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
 use crate::{App, diagnostics, notes};
 use serde_json::{Value, json};
@@ -8,7 +9,12 @@ use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
-pub struct Listener(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
+pub struct Listener(
+    Arc<Mutex<State>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    // Opt-in tool protocol. Absent, the session returns full snapshots.
+    Option<Delta>,
+);
 
 #[derive(Default)]
 struct State {
@@ -158,7 +164,40 @@ fn board_delta(text: String) -> String {
     data.to_string()
 }
 
-fn transport(error: Fault) -> notes::Failure {
+/// Prepare the eligible clips the thread has not heard. The flag asks for
+/// another batch when recorded speech is not readable yet.
+pub(super) async fn clips(
+    app: &App,
+    dir: &Path,
+    id: &str,
+    batch: &[Value],
+    heard: &BTreeSet<u64>,
+    pending: &std::sync::atomic::AtomicBool,
+) -> Result<(Vec<u8>, Vec<Value>), notes::Failure> {
+    let ids = batch
+        .iter()
+        .filter(|t| t["muted"] != true && (t["display_text"].is_null() || t["memory_edit"] == true))
+        .filter_map(|t| t["turn_id"].as_u64())
+        .filter(|id| !heard.contains(id))
+        .collect::<BTreeSet<_>>();
+    let (turns, live) = candidates(app, dir, id)?;
+    let expected = turns
+        .iter()
+        .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
+        .count();
+    let switching = live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
+    let folder = dir.to_owned();
+    let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
+        .await
+        .map_err(|e| e.to_string())??;
+    pending.store(
+        live && (switching || map.len() < expected),
+        std::sync::atomic::Ordering::Release,
+    );
+    Ok((wav, map))
+}
+
+pub(super) fn transport(error: Fault) -> notes::Failure {
     match error {
         Fault::Transient(e) => notes::Failure::Transient(e),
         Fault::Permanent(e) => notes::Failure::Other(e),
@@ -191,18 +230,56 @@ impl State {
     }
 }
 
-fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
+pub(super) fn needs_seed(sequence: u64, turns: &[Value]) -> bool {
     sequence > 0
         || turns
             .first()
             .is_none_or(|t| t["index"].as_u64().unwrap_or_default() > 0)
 }
 
-fn retry_final(error: &notes::Failure, retried: bool) -> bool {
+pub(super) fn retry_final(error: &notes::Failure, retried: bool) -> bool {
     !retried && matches!(error, notes::Failure::Transient(_))
 }
 
 impl Listener {
+    /// A session that patches the meeting through tools. The caller answers
+    /// each request after applying it to the meeting it owns.
+    pub fn delta(
+        tools: Vec<super::ToolSpec>,
+        bill: Bill,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ToolRequest>) {
+        let (delta, calls) = Delta::new(tools, bill);
+        (
+            Self(Default::default(), Default::default(), Some(delta)),
+            calls,
+        )
+    }
+
+    pub fn is_delta(&self) -> bool {
+        self.2.is_some()
+    }
+
+    /// Keep the locally rendered note available to the final save.
+    pub fn publish_note(&self, title: &str, text: String) {
+        if let Some(delta) = &self.2 {
+            delta.publish_note(title, text);
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn open(&self) -> Result<(), notes::Failure> {
+        self.2.as_ref().unwrap().open().await
+    }
+
+    #[cfg(test)]
+    pub async fn attach(
+        &self,
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<(), notes::Failure> {
+        self.2.as_ref().unwrap().attach(reader, writer).await
+    }
+
     async fn acquire(&self, explicit: bool) -> tokio::sync::MutexGuard<'_, State> {
         let mut state = self.0.lock().await;
         if explicit {
@@ -224,6 +301,9 @@ impl Listener {
         material: String,
         explicit: bool,
     ) -> Result<String, notes::Failure> {
+        if let Some(delta) = &self.2 {
+            return delta.reconcile(&material, explicit).await;
+        }
         let mut state = self.acquire(explicit).await;
         let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
         let prompt = format!(
@@ -274,34 +354,14 @@ impl Listener {
         id: &str,
         request: &crate::Request,
     ) -> Result<notes::Reply, notes::Failure> {
+        if let Some(delta) = &self.2 {
+            return delta.update(app, dir, id, request, &self.1).await;
+        }
         let extra = &request.extra;
         let mut state = self.acquire(extra.explicit_live_request).await;
         let restart = state.thread.is_none() && needs_seed(state.sequence, &extra.turns);
         state.connect().await?;
-        let ids = extra
-            .turns
-            .iter()
-            .filter(|t| {
-                t["muted"] != true && (t["display_text"].is_null() || t["memory_edit"] == true)
-            })
-            .filter_map(|t| t["turn_id"].as_u64())
-            .filter(|id| !state.heard.contains(id))
-            .collect::<BTreeSet<_>>();
-        let (turns, live) = candidates(app, dir, id)?;
-        let expected = turns
-            .iter()
-            .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
-            .count();
-        let switching =
-            live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
-        let folder = dir.to_owned();
-        let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
-            .await
-            .map_err(|e| e.to_string())??;
-        self.1.store(
-            live && (switching || map.len() < expected),
-            std::sync::atomic::Ordering::Release,
-        );
+        let (wav, map) = clips(app, dir, id, &extra.turns, &state.heard, &self.1).await?;
         let topics=extra.topics.iter().map(|t|json!({"id":t.fields.get("id"),"title":t.title,"status":t.status,"summary":t.fields.get("summary"),"questions":t.questions,"facts":t.related})).collect::<Vec<_>>();
         let prompt = json!({"recovered_transcript":restart.then(||crate::live::meeting_speech(&request.snapshot)),"turns":extra.turns,"first_new":extra.first_new,"audio_map":map,"topics":topics,
             "goal":extra.goal,"context":extra.context,"meeting_context":extra.meeting_context,"terms":request.glossary,"analysis_style":request.prompt,"requirements":extra.requirements,"manual":extra.manual,"note_style":extra.note_style,

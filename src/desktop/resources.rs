@@ -410,6 +410,10 @@ pub(super) fn t(key: &str) -> &str {
         "One-on-one" => "Rozmowa 1:1",
         "Remote speaker" => "Rozmówca z komputera",
         "Detect from Teams" => "Wykryj z Teams",
+        "Update only what changed (experimental)" => "Aktualizuj tylko zmiany (eksperymentalne)",
+        "Astra edits individual captions, topics, hints and note sections. When off, each update rewrites the whole note." => {
+            "Astra poprawia pojedyncze napisy, tematy, podpowiedzi i sekcje notatki. Po wyłączeniu każda aktualizacja pisze całą notatkę od nowa."
+        }
         "Check and repair the transcript" => "Sprawdzaj i poprawiaj transkrypcję",
         "Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies." => {
             "Wybrane fragmenty audio trafiają do gpt-transcribe w trakcie nagrania i po nim. Automatyczna analiza obejmuje też korektę tekstu. Powoduje to dodatkowe zużycie."
