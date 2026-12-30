@@ -2768,7 +2768,7 @@ async fn one_source_recovering_keeps_the_other_failure_until_stop() {
     until(&|c| !c.starting[1]).await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     let warning = take.feed.lock().unwrap().warning().unwrap();
-    assert!(warning.contains("Ja • HTTP 401") && !warning.contains("not responding"));
+    assert!(warning.contains("Me • HTTP 401") && !warning.contains("not responding"));
     // A gap reported for one source survives a later reconnection as well.
     take.feed.lock().unwrap().health[1].gap = Some("Slow connection.");
     drop(tx);
@@ -2789,7 +2789,11 @@ async fn one_source_recovering_keeps_the_other_failure_until_stop() {
     );
     assert!(connected.await.is_some());
     let saved = feed.lock().unwrap().recognition_warning(false).unwrap();
-    assert!(saved.contains("Ja • HTTP 401") && saved.contains("Rozmówcy • Slow connection."));
+    assert!(saved.contains("Me • HTTP 401") && saved.contains("Others • Slow connection."));
+    crate::i18n::set_ui_language("pl");
+    let saved = feed.lock().unwrap().recognition_warning(false).unwrap();
+    crate::i18n::set_ui_language("en");
+    assert!(saved.contains("Ja • HTTP 401") && saved.contains("Rozmówcy • "));
 }
 
 #[tokio::test]
@@ -2850,10 +2854,11 @@ async fn ninety_seconds_wait_for_a_connection_before_a_gap_is_reported() {
 #[tokio::test]
 async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech() {
     const SPOKEN: [(u64, u64); 3] = [(500, 1500), (4000, 5000), (8000, 9000)];
-    for (interims, split, click) in [
-        (true, false, false),
-        (false, false, true),
-        (true, true, false),
+    for (interims, split, click, muted) in [
+        (true, false, false, true),
+        (false, false, true, false),
+        (true, true, false, true),
+        (true, true, false, false),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
@@ -2882,7 +2887,7 @@ async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech()
             let _ = ws.close(None).await;
         });
         let take = Take::new("gemini-transcribe-live-1");
-        {
+        if muted {
             let mut c = take.feed.lock().unwrap();
             let read = std::time::Instant::now();
             for (n, ms) in [3000, 4500, 6000].into_iter().enumerate() {
@@ -2918,20 +2923,88 @@ async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech()
         .unwrap();
         server.await.unwrap();
         let c = take.feed.lock().unwrap();
+        // Any of these answers may be the muted phrase, so all are held back.
+        let me = if muted { MUTED } else { "Ja" };
         let mut expected = vec![
-            "[00:00] Ja · First.",
-            "[00:02] Rozmówcy · Question?",
-            "[00:04] Ja (muted) · Second.",
-            "[00:07] Rozmówcy · Answer?",
-            "[00:08] Ja · Third.",
+            format!("[00:00] {me} · First."),
+            "[00:02] Rozmówcy · Question?".into(),
+            format!("[00:04] {me} · Second."),
+            "[00:07] Rozmówcy · Answer?".into(),
+            format!("[00:08] {me} · Third."),
         ];
         if split {
-            expected.push("[00:08] Ja · More.");
+            expected.push(format!("[00:08] {me} · More."));
         }
         assert_eq!(c.transcript().lines().collect::<Vec<_>>(), expected);
+        assert_eq!(c.recognition_warning(false), None);
         for (start, end) in SPOKEN {
             assert_eq!(c.spans[&(start, 0)].0, end, "{interims} {split} {click}");
         }
         assert!(c.preview().is_empty());
+    }
+}
+
+// Gemini closes or stays silent with queued speech unanswered.
+#[tokio::test]
+async fn queued_speech_without_an_answer_is_reported_after_stop() {
+    for (answers, closes, voiced, gap) in [
+        (0, true, 1000, true),
+        (0, false, 600, true),
+        (1, true, 1000, true),
+        (2, true, 1000, false),
+        // Two clicks are not worth a warning.
+        (0, true, 50, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut ends = 0;
+            while ends < 2 {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                ends += usize::from(text.contains("audioStreamEnd"));
+            }
+            for _ in 0..answers {
+                let event = json!({"serverContent":{"inputTranscription":{"text":"Words."}}});
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            if closes {
+                let _ = ws.close(None).await;
+            } else {
+                while let Some(Ok(_)) = ws.next().await {}
+            }
+        });
+        let take = Take::new("gemini-transcribe-live-1");
+        let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+        for ms in (0..3000).step_by(50) {
+            let loud = (0..voiced).contains(&ms) || (1500..1500 + voiced).contains(&ms);
+            let packet = Packet {
+                source: 0,
+                ms,
+                pcm: vec![if loud { 3000 } else { 0 }; 1200],
+            };
+            tx.try_send(packet).unwrap();
+        }
+        drop(tx);
+        let (ws, _) = connect_async(address).await.unwrap();
+        let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+        let dir = take.dir.path();
+        timeout(
+            Duration::from_secs(14),
+            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        let c = take.feed.lock().unwrap();
+        assert_eq!(c.lines.len(), answers);
+        let notice = c.recognition_warning(false).unwrap_or_default();
+        let expected = "Me • Gemini did not return all of the speech.";
+        assert_eq!(notice.starts_with(expected), gap, "{answers} {closes}");
+        assert_eq!(notice.is_empty(), !gap);
     }
 }
