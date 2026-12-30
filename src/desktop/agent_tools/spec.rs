@@ -252,6 +252,7 @@ pub(in crate::desktop) fn update() -> Value {
     };
     let mut fields = json!({
         "answer":{"anyOf":[text("Markdown reply to the private user, if any."),{"type":"null"}]},
+        "command_text":{"anyOf":[text("For a Private command with attached audio, the words you hear, verbatim in the language spoken."),{"type":"null"}]},
         "answer_topic_id":{"anyOf":[text("Existing topic ID for the private answer, if relevant."),{"type":"null"}]},
         "summary_line":text("One plain sentence for the reader of this thread."),
         "command_ops":{"type":"array","maxItems":super::MAX_OPS,"description":"Explicit private commands only. Otherwise empty.",

@@ -62,6 +62,27 @@ pub(super) struct Talk {
     release: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// Words for a command, with their clip when the agent hears it itself.
+pub(super) struct Spoken {
+    pub text: String,
+    pub clip: Option<Vec<i16>>,
+    /// The history entry that holds the text.
+    entry: Option<usize>,
+    /// When the user started to speak.
+    ms: Option<u64>,
+}
+
+impl Spoken {
+    pub fn new(text: String, clip: Option<Vec<i16>>) -> Self {
+        Self {
+            text,
+            clip,
+            entry: None,
+            ms: None,
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn voice_target(&self, cx: &App) -> QuestionDraft {
         QuestionDraft {
@@ -125,23 +146,45 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let saved = self.remember_voice(ms, destination, &text, &target);
+        self.dispatch_spoken(ms, destination, Spoken::new(text, None), target, w, cx)
+    }
+
+    pub(super) fn dispatch_spoken(
+        &mut self,
+        ms: u64,
+        destination: Destination,
+        mut spoken: Spoken,
+        target: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        spoken.ms = Some(ms);
+        // Without recognized words the entry waits for what the agent hears.
+        let saved = if spoken.text.trim().is_empty() {
+            Ok(())
+        } else {
+            let saved = self.remember_voice(ms, destination, &spoken.text, &target);
+            if saved.is_ok() {
+                spoken.entry = self.session.voice_entries.len().checked_sub(1);
+            }
+            saved
+        };
         self.meeting_event(
             json!({"kind":"voice_input","input_ms":ms,"destination":destination,
             "history_saved":saved.is_ok(),"reply":target.reply,"topic":target.topic_id}),
         );
         match destination {
-            Destination::Question => self.spoken_question(text, target, w, cx),
+            Destination::Question => self.spoken_question(spoken.text, target, w, cx),
             Destination::Note => self.execute_voice(
                 Intent {
                     action: VoiceAction::Note,
                     topic_ids: vec![],
-                    text,
+                    text: spoken.text,
                 },
                 w,
                 cx,
             ),
-            Destination::Command => self.interpret_turn(text, target, w, cx),
+            Destination::Command => self.interpret_spoken(spoken, target, w, cx),
         }?;
         if let Err(error) = saved {
             self.message = format!(
@@ -172,6 +215,10 @@ impl Desktop {
             topic_id: target.topic_id.clone(),
             destination,
         });
+        self.save_voice(&dir, entries)
+    }
+
+    fn save_voice(&mut self, dir: &Path, entries: Vec<Entry>) -> Result<()> {
         store::replace(
             &dir.join("voice-input.json"),
             serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?,
@@ -179,6 +226,27 @@ impl Desktop {
         self.session.voice_entries = entries;
         self.list.remeasure_items(0..self.lines.len() + 1);
         Ok(())
+    }
+
+    /// Keep the words the agent heard, so that the user can edit and repeat them.
+    fn heard_voice(
+        &mut self,
+        ms: u64,
+        entry: Option<usize>,
+        heard: &str,
+        target: &QuestionDraft,
+    ) -> Result<()> {
+        let Some(at) = entry else {
+            return self.remember_voice(ms, Destination::Command, heard, target);
+        };
+        let Some(id) = &self.id else { return Ok(()) };
+        let dir = store::folder(&self.backend.root, id)?;
+        let mut entries = read(&dir)?;
+        match entries.get_mut(at) {
+            Some(entry) if entry.text != heard => entry.text = heard.to_owned(),
+            _ => return Ok(()),
+        }
+        self.save_voice(&dir, entries)
     }
     pub(super) fn talk_button(
         &self,
@@ -314,6 +382,17 @@ impl Desktop {
                     .truncate(),
             )
     }
+    /// Who hears the clip of a voice input. One session hears the command
+    /// itself. Next to a separate audio session, a temporary one checks the
+    /// wording first. Questions and dictation never keep a clip.
+    pub(super) fn command_listener(&self, destination: Destination) -> Option<agent::AgentAudio> {
+        let audio = self.prefs.agent_audio;
+        (destination == Destination::Command
+            && self.agent().is_some()
+            && audio != agent::AgentAudio::Off)
+            .then_some(audio)
+    }
+
     fn start_talk(
         &mut self,
         destination: Destination,
@@ -357,9 +436,9 @@ impl Desktop {
             feed: feed.clone(),
             release: Some(tx),
         });
-        let correction = (destination == Destination::Command
-            && self.agent().is_some()
-            && self.prefs.agent_audio != agent::AgentAudio::Off)
+        let listener = self.command_listener(destination);
+        let direct = listener == Some(agent::AgentAudio::Single);
+        let correction = (listener == Some(agent::AgentAudio::Ephemeral))
             .then(|| self.id.clone())
             .flatten();
         let worker = feed.clone();
@@ -374,9 +453,13 @@ impl Desktop {
                     settings.clone(),
                     &worker,
                     engine,
-                    correction.is_some(),
+                    direct || correction.is_some(),
                 );
                 let (result, clip) = finish_dictation(listen, rx, &worker, &meeting).await;
+                if direct && clip.is_some() {
+                    // A failed local recognition does not matter to the agent.
+                    return Ok(Ok(Spoken::new(result.unwrap_or_default(), clip)));
+                }
                 if let (Some(id), Some(pcm)) = (correction, clip) {
                     let dir = store::folder(&b.root, &id)?;
                     let provisional = result.as_deref().unwrap_or_default();
@@ -389,9 +472,10 @@ impl Desktop {
                         });
                     return Ok(check_clip(reading, Duration::from_secs(9))
                         .await
-                        .map_or(result, Ok));
+                        .map_or(result, Ok)
+                        .map(|text| Spoken::new(text, None)));
                 }
-                Ok(result)
+                Ok(result.map(|text| Spoken::new(text, None)))
             },
             move |v, result, w, cx| {
                 if generation != v.generation
@@ -405,7 +489,7 @@ impl Desktop {
                 }
                 let sent = v.session.talk.as_ref().is_some_and(|t| !t.holding);
                 v.end_talk(true, cx);
-                let result = result.flatten().and_then(|text| {
+                let result = result.flatten().and_then(|spoken| {
                     if !sent
                         || target.account != v.prefs.account
                         || !v.analysis_enabled()
@@ -414,14 +498,14 @@ impl Desktop {
                     {
                         return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
                     }
-                    if text.trim().is_empty() {
+                    if spoken.text.trim().is_empty() && spoken.clip.is_none() {
                         return Err(tr(
                             "Nothing heard. Hold and try again.",
                             "Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.",
                         )
                         .into());
                     }
-                    v.dispatch_voice(ms, destination, text, target, w, cx)
+                    v.dispatch_spoken(ms, destination, spoken, target, w, cx)
                 });
                 if let Err(e) = result {
                     v.message = e;
@@ -484,6 +568,22 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.interpret_spoken(Spoken::new(text, None), target, w, cx)
+    }
+
+    fn interpret_spoken(
+        &mut self,
+        spoken: Spoken,
+        target: QuestionDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Spoken {
+            text,
+            clip,
+            entry,
+            ms: spoken_ms,
+        } = spoken;
         if self.session.voice_pending || !self.analysis_enabled() {
             return Err(tr(
                 "Voice commands unavailable.",
@@ -512,22 +612,41 @@ impl Desktop {
             if !self.ui.visible(Page::Ask) {
                 self.select_panel(Page::Ask, w, cx);
             }
-            let words = text.clone();
+            let command = crate::quality::Command {
+                words: text.clone(),
+                clip,
+            };
             self.task(w,cx,move |b| async move {
                 let dir=store::folder(&b.root,&id)?;
-                agent.command(&b,&dir,&id,words).await.map_err(crate::notes::Failure::message)
+                agent.command(&b,&dir,&id,command).await.map_err(crate::notes::Failure::message)
             },move |v,result,_,_| {
                 if generation!=v.generation {return;}
                 v.session.voice_pending=false;
+                let mut words=text;
                 let feedback=match result {
-                    Ok((answer,receipts))=>command_result(answer,&receipts),
+                    Ok(done)=>{
+                        if let Some(heard)=done.heard {
+                            if let Err(error)=v.heard_voice(spoken_ms.unwrap_or(command_ms),entry,&heard,&target) {
+                                v.message=error;
+                            }
+                            words=heard;
+                        }
+                        command_result(done.answer,&done.receipts)
+                    }
                     Err(error)=>error
                 };
                 v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"action":"astra_agent"}));
-                v.session.command_feedback=Some((text,feedback));
+                v.session.command_feedback=Some((words,feedback));
                 v.ui.answer_scroll.scroll_to_bottom();
             });
             return Ok(());
+        }
+        if text.trim().is_empty() {
+            return Err(tr(
+                "Nothing heard. Hold and try again.",
+                "Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.",
+            )
+            .into());
         }
         let model = self.get("memory_model", cx);
         let generation = self.generation;

@@ -621,6 +621,21 @@ impl Desktop {
         true
     }
 
+    /// The final update has no audio. In one session, repeat the last batch
+    /// after Stop once, so that its clips are still heard.
+    pub(super) fn retry_last_clips(&mut self) -> bool {
+        if !self.session.finishing
+            || self.session.stop_retried
+            || self.agent().is_none()
+            || self.prefs.agent_audio != AgentAudio::Single
+        {
+            return false;
+        }
+        self.session.stop_retried = true;
+        self.last_analysis.clear();
+        true
+    }
+
     /// The meeting is saved. End the live role of the thread in the background.
     pub(super) fn hand_off(&mut self, agent: Agent, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
@@ -808,10 +823,10 @@ impl Desktop {
         let saved = self.prefs.agent_persist;
         let subtitle = t(match (audio, saved) {
             ("single", true) => {
-                "One session hears speech and updates everything. Codex Desktop keeps the clips."
+                "One session hears speech and voice commands and updates everything. Codex Desktop keeps the clips."
             }
             ("single", false) => {
-                "One session hears speech and updates everything. Nothing saved in Codex Desktop."
+                "One session hears speech and voice commands and updates everything. Nothing saved in Codex Desktop."
             }
             (_, true) => "Saved in Codex Desktop (~/.codex).",
             (_, false) => "Temporary session. Nothing saved in Codex Desktop.",

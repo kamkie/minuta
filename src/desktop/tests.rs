@@ -387,7 +387,15 @@ impl Fixture {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     pub(super) fn until(&self, cx: &mut TestAppContext, done: impl Fn(&Desktop) -> bool) {
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        self.wait_within(cx, std::time::Duration::from_secs(20), done);
+    }
+    pub(super) fn wait_within(
+        &self,
+        cx: &mut TestAppContext,
+        limit: std::time::Duration,
+        done: impl Fn(&Desktop) -> bool,
+    ) {
+        let limit = std::time::Instant::now() + limit;
         while !cx.update(|cx| done(self.entity.read(cx))) {
             assert!(std::time::Instant::now() < limit, "desktop did not settle");
             self.poll(cx);

@@ -122,6 +122,7 @@ pub struct Rpc {
     requests: mpsc::UnboundedSender<Request>,
     pump: JoinHandle<()>,
     child: Option<Child>,
+    call_timeout: Duration,
 }
 
 pub struct LaunchOptions {
@@ -330,13 +331,20 @@ impl Rpc {
                 requests,
                 pump,
                 child: None,
+                call_timeout: CALL_TIMEOUT,
             },
             receiver,
         )
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
-        self.call_with_timeout(method, params, CALL_TIMEOUT).await
+        self.call_with_timeout(method, params, self.call_timeout)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_calls(&mut self, limit: Duration) {
+        self.call_timeout = limit;
     }
 
     async fn call_with_timeout(
@@ -701,6 +709,7 @@ impl Rpc {
             requests,
             mut pump,
             mut child,
+            ..
         } = self;
         drop(requests);
         // Draining the writer closes stdin. Allow the server to release its

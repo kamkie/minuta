@@ -1156,6 +1156,7 @@ impl Desktop {
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
         self.session.stop_failed = false;
+        self.session.stop_retried = false;
         self.limit_editor();
         self.end_talk(true, cx);
         for h in &mut self.hints {
