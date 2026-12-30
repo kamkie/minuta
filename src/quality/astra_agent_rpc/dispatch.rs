@@ -2,7 +2,13 @@ use super::{Event, Fault, Request, ToolHandler};
 use crate::quality::astra_codex::usage_delta;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -52,7 +58,7 @@ async fn read(
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut pending = HashMap::new();
-    let mut previous = HashMap::new();
+    let mut usage: HashMap<String, Usage> = HashMap::new();
     let mut tools = JoinSet::new();
     let mut next_id = 0_u64;
     loop {
@@ -69,8 +75,15 @@ async fn read(
                     }
                     next_id += 1;
                     message["id"] = json!(next_id);
-                    pending.insert(next_id, reply);
-                    pending.retain(|_, tx| !tx.is_closed());
+                    let thread = message["params"]["threadId"].as_str();
+                    // A replay can precede the resume response. Mark the thread
+                    // before sending anything to the child.
+                    if request.method == "thread/resume" && let Some(id) = thread {
+                        usage.insert(id.to_owned(), Usage::resumed());
+                    }
+                    let starting = thread.filter(|_| request.method == "turn/start").map(str::to_owned);
+                    pending.insert(next_id, (reply, starting));
+                    pending.retain(|_, (tx, _)| !tx.is_closed());
                 }
                 let _ = out.send(message);
             }
@@ -90,7 +103,7 @@ async fn read(
                 line.clear();
                 let Some(method) = message["method"].as_str() else {
                     if let Some(id) = message["id"].as_u64()
-                        && let Some(reply) = pending.remove(&id)
+                        && let Some((reply, starting)) = pending.remove(&id)
                     {
                         let result = if let Some(error) = message.get_mut("error") {
                             Err(Fault::Server(error.take()))
@@ -99,6 +112,11 @@ async fn read(
                                 .map(Value::take)
                                 .ok_or(Fault::Protocol("result"))
                         };
+                        if let (Some(thread), Ok(response)) = (starting, &result)
+                            && let Some(state) = usage.get_mut(&thread)
+                        {
+                            state.started(response);
+                        }
                         let _ = reply.send(result);
                     }
                     continue;
@@ -113,11 +131,17 @@ async fn read(
                         let _ = out.send(decision(id, &method));
                     }
                 } else {
-                    let usage_delta = if method == "thread/tokenUsage/updated" {
-                        increment(&params, &mut previous)
-                    } else {
-                        None
-                    };
+                    let mut usage_delta = None;
+                    if let Some(thread) = params["threadId"].as_str() {
+                        if method == "thread/tokenUsage/updated" {
+                            usage_delta = usage.entry(thread.to_owned()).or_default().increment(&params);
+                        } else if method == "turn/started"
+                            && pending.values().any(|(_, id)| id.as_deref() == Some(thread))
+                            && let Some(state) = usage.get_mut(thread)
+                        {
+                            state.started(&params);
+                        }
+                    }
                     let _ = events.send(Event { method, params, usage_delta });
                 }
             }
@@ -135,21 +159,60 @@ async fn read(
     Ok(())
 }
 
-fn increment(params: &Value, previous: &mut HashMap<String, Value>) -> Option<Value> {
-    let thread = params["threadId"].as_str()?;
-    let total = &params["tokenUsage"]["total"];
-    if !total.is_object() {
-        return None;
+#[derive(Default)]
+struct Usage {
+    previous: Option<Value>,
+    // Only resumed threads may have a pre-existing, already billed history.
+    local_turns: Option<HashSet<String>>,
+    local_reported: bool,
+}
+
+impl Usage {
+    fn resumed() -> Self {
+        Self {
+            local_turns: Some(HashSet::new()),
+            ..Self::default()
+        }
     }
-    let prior = previous.insert(thread.to_owned(), total.clone());
-    let mut delta = usage_delta(total, prior.as_ref());
-    // The existing billing helper only needs the individual token categories.
-    if let Some(old) = prior.and_then(|v| v["totalTokens"].as_u64())
-        && let Some(new) = total["totalTokens"].as_u64()
-    {
-        delta["totalTokens"] = json!(new.checked_sub(old).unwrap_or(new));
+
+    fn started(&mut self, response: &Value) {
+        if let Some(turns) = &mut self.local_turns
+            && let Some(id) = response["turn"]["id"].as_str()
+        {
+            turns.insert(id.to_owned());
+        }
     }
-    Some(delta)
+
+    fn increment(&mut self, params: &Value) -> Option<Value> {
+        let total = &params["tokenUsage"]["total"];
+        if !total.is_object() {
+            return None;
+        }
+        if let Some(turns) = &self.local_turns {
+            if !turns.contains(params["turnId"].as_str()?) {
+                // A delayed history replay must not roll back a newer baseline.
+                if !self.local_reported {
+                    self.previous = Some(total.clone());
+                }
+                return None;
+            }
+            self.local_reported = true;
+            if self.previous.is_none() {
+                self.previous = Some(total.clone());
+                let last = &params["tokenUsage"]["last"];
+                return last.is_object().then(|| last.clone());
+            }
+        }
+        let prior = self.previous.replace(total.clone());
+        let mut delta = usage_delta(total, prior.as_ref());
+        // The existing billing helper only needs the individual token categories.
+        if let Some(old) = prior.and_then(|v| v["totalTokens"].as_u64())
+            && let Some(new) = total["totalTokens"].as_u64()
+        {
+            delta["totalTokens"] = json!(new.checked_sub(old).unwrap_or(new));
+        }
+        Some(delta)
+    }
 }
 
 fn decision(id: Value, method: &str) -> Value {
@@ -160,7 +223,9 @@ fn decision(id: Value, method: &str) -> Value {
         "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
         "mcpServer/elicitation/request" => json!({"action":"decline","content":null,"_meta":null}),
         "item/tool/requestUserInput" => json!({"answers":{}}),
-        "applyPatchApproval" | "execCommandApproval" => json!({"decision":"abort"}),
+        "applyPatchApproval" | "execCommandApproval" => {
+            json!({"decision":{"denied":{"rejection":"Declined by Minuta"}}})
+        }
         _ => {
             return json!({"id":id,"error":{"code":-32601,"message":"Unsupported App Server request"}});
         }

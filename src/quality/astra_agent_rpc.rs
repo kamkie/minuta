@@ -1,4 +1,4 @@
-//! Bidirectional App Server transport for persisted Astra agent sessions.
+//! Bidirectional App Server transport for persisted and isolated Astra sessions.
 //! The caller owns the event stream independently of outstanding RPCs.
 use super::astra_codex;
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,11 @@ const LAUNCH: &[&str] = &[
     "--disable",
     "plugins",
     "--stdio",
+    "--forced-login-method",
+    "chatgpt",
 ];
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_TIMEOUT: Duration = Duration::from_secs(3);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(90);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,7 +45,17 @@ pub enum Fault {
     Timeout,
     Protocol(&'static str),
     Server(Value),
+    ChatGptRequired,
+    Verification {
+        thread_id: String,
+        cause: Box<Fault>,
+    },
     ActiveWriter,
+    NoActiveTurn,
+    StaleTurn {
+        expected: String,
+        actual: String,
+    },
     NotSteerable,
 }
 
@@ -71,6 +84,8 @@ pub enum Content {
     Audio { audio_url: String },
 }
 
+/// Handlers must be non-blocking and yield to the runtime so the deadline
+/// can cancel their future while the reader continues to serve requests.
 pub trait ToolHandler: Send + Sync + 'static {
     fn call(
         &self,
@@ -82,7 +97,7 @@ pub trait ToolHandler: Send + Sync + 'static {
 pub struct Event {
     pub method: String,
     pub params: Value,
-    /// Increment since the preceding report for this thread. Sum once per event.
+    /// Increment since the preceding report. Resume replays are baseline-only.
     pub usage_delta: Option<Value>,
 }
 
@@ -100,6 +115,18 @@ pub struct Rpc {
     child: Option<Child>,
 }
 
+pub struct LaunchOptions {
+    pub tool_timeout: Duration,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            tool_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebSearch {
@@ -114,8 +141,6 @@ pub struct Function {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defer_loading: Option<bool>,
 }
@@ -137,14 +162,23 @@ pub enum NamespaceTool {
     Function(Function),
 }
 
+pub enum ThreadMode<'a> {
+    Persisted {
+        allowed_mcp: &'a [&'a str],
+        web_search: WebSearch,
+    },
+    IsolatedEphemeral {
+        base_instructions: String,
+    },
+}
+
 pub struct ThreadOptions<'a> {
     pub model: &'a str,
     /// Persistent working directory chosen by the caller for start and resume.
     pub cwd: &'a Path,
     pub runtime_workspace_roots: Option<&'a [PathBuf]>,
     pub instructions: &'a str,
-    pub allowed_mcp: &'a [&'a str],
-    pub web_search: WebSearch,
+    pub mode: ThreadMode<'a>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -165,6 +199,7 @@ pub enum Approval {
 pub enum Effort {
     Low,
     Medium,
+    High,
 }
 
 #[derive(Serialize)]
@@ -187,11 +222,15 @@ pub struct Turn {
 }
 
 impl Rpc {
-    pub async fn launch(cwd: &Path, handler: impl ToolHandler) -> Result<(Self, Events)> {
+    pub async fn launch(
+        cwd: &Path,
+        handler: impl ToolHandler,
+        options: LaunchOptions,
+    ) -> Result<(Self, Events)> {
         let exe = astra_codex::executable().map_err(|e| Fault::Launch(e.into()))?;
         let mut cmd = Command::new(exe);
         cmd.args(LAUNCH)
-            .current_dir(cwd)
+            .current_dir(normalize_cwd(cwd)?)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
             .env_remove("OPENAI_BASE_URL")
@@ -206,11 +245,23 @@ impl Rpc {
             child.stdout.take().ok_or(Fault::Disconnected)?,
             child.stdin.take().ok_or(Fault::Disconnected)?,
             handler,
-            Duration::from_secs(2),
+            options.tool_timeout,
         );
         rpc.child = Some(child);
         rpc.initialize().await?;
+        rpc.verify_chatgpt_account().await?;
         Ok((rpc, events))
+    }
+
+    pub async fn verify_chatgpt_account(&self) -> Result<Option<String>> {
+        let response = self
+            .call("account/read", json!({"refreshToken":false}))
+            .await?;
+        let account = &response["account"];
+        if account["type"] != "chatgpt" {
+            return Err(Fault::ChatGptRequired);
+        }
+        Ok(account["email"].as_str().map(str::to_owned))
     }
 
     fn connect(
@@ -287,20 +338,62 @@ impl Rpc {
             .map_err(|_| Fault::Disconnected)
     }
 
-    async fn mcp_config(&self, allowed: &[&str]) -> Result<Value> {
-        let mut config = json!({"notify":[]});
-        let mut params = json!({"detail":"toolsAndAuthOnly"});
+    // Reading effective configuration includes project layers without starting
+    // any servers. Keep each server name as one literal key, including dots.
+    async fn disabled_servers(&self, cwd: &Path, allowed: &[&str]) -> Result<Value> {
+        let response = self
+            .call_with_timeout(
+                "config/read",
+                json!({"cwd":cwd,"excludeOrigins":true}),
+                MCP_TIMEOUT,
+            )
+            .await?;
+        let config = response["config"]
+            .as_object()
+            .ok_or(Fault::Protocol("config"))?;
+        let mut disabled = json!({});
+        if let Some(servers) = config.get("mcp_servers") {
+            for name in servers
+                .as_object()
+                .ok_or(Fault::Protocol("mcp_servers"))?
+                .keys()
+            {
+                if !allowed.contains(&name.as_str()) {
+                    disabled[name] = json!({"enabled":false});
+                }
+            }
+        }
+        Ok(disabled)
+    }
+
+    async fn verify_servers(&self, id: &str, allowed: &[&str], disabled: &Value) -> Result<()> {
+        let mut params = json!({"threadId":id,"detail":"toolsAndAuthOnly"});
         let mut seen = HashSet::new();
         loop {
             let page = self.call("mcpServerStatus/list", params.clone()).await?;
             for server in page["data"].as_array().ok_or(Fault::Protocol("data"))? {
                 let name = nonempty(&server["name"], "name")?;
-                if !allowed.contains(&name) {
-                    config[format!("mcp_servers.{name}.enabled")] = json!(false);
+                if allowed.contains(&name) {
+                    continue;
+                }
+                // Disabled entries can remain in the catalog. An unavailable
+                // runtime status alone is not evidence that a server is off.
+                let inactive = match server["runtimeStatus"].as_str() {
+                    Some("disabled") => true,
+                    Some("notStarted") | None => disabled.get(name).is_some(),
+                    _ => false,
+                };
+                if !inactive
+                    || server["enabled"] == true
+                    || server["tools"]
+                        .as_object()
+                        .is_some_and(|tools| !tools.is_empty())
+                {
+                    return Err(Fault::Protocol("unexpected enabled MCP server"));
                 }
             }
             if page["nextCursor"].is_null() {
-                return Ok(config);
+                return Ok(());
             }
             let cursor = nonempty(&page["nextCursor"], "nextCursor")?;
             if !seen.insert(cursor.to_owned()) {
@@ -310,45 +403,120 @@ impl Rpc {
         }
     }
 
-    async fn thread_params(&self, options: &ThreadOptions<'_>) -> Result<Value> {
-        if !options.cwd.is_absolute() {
-            return Err(Fault::Protocol("cwd"));
-        }
-        let mut config = self.mcp_config(options.allowed_mcp).await?;
-        config["web_search"] = json!(options.web_search);
-        let mut params = json!({
-            "model":options.model, "modelProvider":"openai", "cwd":options.cwd.to_str().ok_or(Fault::Protocol("cwd"))?,
-            "sandbox":"read-only", "approvalPolicy":Approval::Never, "approvalsReviewer":"user",
-            "useSearchMcp":false, "config":config, "developerInstructions":options.instructions
-        });
-        if let Some(roots) = options.runtime_workspace_roots {
-            params["runtimeWorkspaceRoots"] = serde_json::to_value(roots)
-                .map_err(|_| Fault::Protocol("runtimeWorkspaceRoots"))?;
-        }
-        Ok(params)
-    }
-
     pub async fn start_thread(
         &self,
         options: &ThreadOptions<'_>,
         tools: Option<&[ToolSpec]>,
     ) -> Result<Thread> {
-        let mut params = self.thread_params(options).await?;
-        params["allowProviderModelFallback"] = json!(false);
-        params["ephemeral"] = json!(false);
-        params["historyMode"] = json!("paginated");
-        params["serviceName"] = json!("minuta_astra_agent");
-        if let Some(tools) = tools {
-            params["dynamicTools"] = json!(tools);
-        }
-        verify_thread(self.call("thread/start", params).await?, options, None)
+        self.open_thread(options, tools, None).await
     }
 
     pub async fn resume(&self, id: &str, options: &ThreadOptions<'_>) -> Result<Thread> {
-        let mut params = self.thread_params(options).await?;
-        params["threadId"] = json!(id);
-        params["excludeTurns"] = json!(true);
-        verify_thread(self.call("thread/resume", params).await?, options, Some(id))
+        self.open_thread(options, None, Some(id)).await
+    }
+
+    async fn open_thread(
+        &self,
+        options: &ThreadOptions<'_>,
+        tools: Option<&[ToolSpec]>,
+        resume: Option<&str>,
+    ) -> Result<Thread> {
+        let cwd = normalize_cwd(options.cwd)?;
+        let mut params = json!({
+            "model":options.model, "modelProvider":"openai", "cwd":cwd,
+            "sandbox":"read-only", "approvalPolicy":Approval::Never, "approvalsReviewer":"user",
+            "useSearchMcp":false, "config":{"notify":[]}, "developerInstructions":options.instructions
+        });
+        if let Some(roots) = options.runtime_workspace_roots {
+            params["runtimeWorkspaceRoots"] = serde_json::to_value(roots)
+                .map_err(|_| Fault::Protocol("runtimeWorkspaceRoots"))?;
+        }
+        let method = if let Some(id) = resume {
+            params["threadId"] = json!(id);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            params["allowProviderModelFallback"] = json!(false);
+            if let Some(tools) = tools {
+                params["dynamicTools"] = json!(tools);
+            }
+            "thread/start"
+        };
+        let policy = match &options.mode {
+            ThreadMode::Persisted {
+                allowed_mcp,
+                web_search,
+            } => {
+                let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
+                params["config"]["web_search"] = json!(web_search);
+                if disabled != json!({}) {
+                    params["config"]["mcp_servers"] = disabled.clone();
+                }
+                if resume.is_none() {
+                    params["ephemeral"] = json!(false);
+                    params["historyMode"] = json!("paginated");
+                    params["serviceName"] = json!("minuta_astra_agent");
+                }
+                Some((*allowed_mcp, disabled))
+            }
+            ThreadMode::IsolatedEphemeral { base_instructions } => {
+                if resume.is_some() {
+                    return Err(Fault::Protocol("cannot resume ephemeral thread"));
+                }
+                params["ephemeral"] = json!(true);
+                params["isolatedDynamicTools"] = json!(true);
+                params["environments"] = json!([]);
+                params["selectedCapabilityRoots"] = json!([]);
+                params["baseInstructions"] = json!(base_instructions);
+                params["config"]["web_search"] = json!("disabled");
+                if tools.is_none() {
+                    params["dynamicTools"] = json!([]);
+                }
+                None
+            }
+        };
+
+        let response = self.call(method, params).await.map_err(writer_error)?;
+        let id = nonempty(&response["thread"]["id"], "thread.id")
+            .ok()
+            .or(resume)
+            .ok_or(Fault::Protocol("thread.id"))?
+            .to_owned();
+        let verified = async {
+            let thread = verify_thread(response, options, resume, &cwd)?;
+            if let Some((allowed, disabled)) = policy {
+                timeout(
+                    MCP_TIMEOUT,
+                    self.verify_servers(&thread.id, allowed, &disabled),
+                )
+                .await
+                .map_err(|_| Fault::Timeout)??;
+            }
+            Ok(thread)
+        }
+        .await;
+        match verified {
+            Ok(thread) => Ok(thread),
+            Err(cause) => {
+                // Preserve the persisted thread and its ID for recovery, even
+                // when the server also fails to release our subscription.
+                let _ = self.unsubscribe(&id).await;
+                Err(Fault::Verification {
+                    thread_id: id,
+                    cause: Box::new(cause),
+                })
+            }
+        }
+    }
+
+    pub async fn unsubscribe(&self, id: &str) -> Result<()> {
+        self.call_with_timeout(
+            "thread/unsubscribe",
+            json!({"threadId":id}),
+            Duration::from_secs(3),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn set_name(&self, id: &str, name: &str) -> Result<()> {
@@ -374,24 +542,14 @@ impl Rpc {
     }
 
     pub async fn delete(&self, id: &str, limit: Duration) -> Result<()> {
-        match self
-            .call_with_timeout(
-                "thread/delete",
-                json!({"threadId":id}),
-                limit.max(DELETE_TIMEOUT),
-            )
-            .await
-        {
-            Err(Fault::Server(error))
-                if error["code"] == -32600
-                    && error["message"]
-                        .as_str()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("active writer")) =>
-            {
-                Err(Fault::ActiveWriter)
-            }
-            result => result.map(drop),
-        }
+        self.call_with_timeout(
+            "thread/delete",
+            json!({"threadId":id}),
+            limit.max(DELETE_TIMEOUT),
+        )
+        .await
+        .map_err(writer_error)?;
+        Ok(())
     }
 
     pub async fn start_turn(&self, turn: Turn) -> Result<String> {
@@ -399,18 +557,30 @@ impl Rpc {
         Ok(nonempty(&response["turn"]["id"], "turn.id")?.to_owned())
     }
 
-    pub async fn steer(&self, thread: &str, expected: &str, input: Vec<Value>) -> Result<()> {
+    pub async fn steer(
+        &self,
+        thread: &str,
+        expected: &str,
+        input: Vec<Value>,
+        additional_context: Option<&BTreeMap<String, Context>>,
+    ) -> Result<()> {
         if expected.trim().is_empty() {
             return Err(Fault::Protocol("expectedTurnId"));
         }
         let mut params = json!({"threadId":thread,"expectedTurnId":expected});
         params["input"] = Value::Array(input);
-        match self.call("turn/steer", params).await {
-            Ok(reply) if reply["turnId"] == expected => Ok(()),
-            Ok(_) => Err(Fault::NotSteerable),
-            Err(Fault::Server(error)) if non_steerable(&error) => Err(Fault::NotSteerable),
-            Err(error) => Err(error),
+        if let Some(context) = additional_context {
+            params["additionalContext"] = json!(context);
         }
+        let reply = self.call("turn/steer", params).await.map_err(steer_error)?;
+        let actual = nonempty(&reply["turnId"], "turnId")?;
+        if actual != expected {
+            return Err(Fault::StaleTurn {
+                expected: expected.into(),
+                actual: actual.into(),
+            });
+        }
+        Ok(())
     }
 
     pub async fn interrupt(&self, thread: &str, turn: &str) -> Result<()> {
@@ -459,43 +629,94 @@ fn nonempty<'a>(value: &'a Value, field: &'static str) -> Result<&'a str> {
         .ok_or(Fault::Protocol(field))
 }
 
-fn non_steerable(error: &Value) -> bool {
+fn writer_error(fault: Fault) -> Fault {
+    if let Fault::Server(error) = &fault
+        && error["code"] == -32600
+        && error["message"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("active writer"))
+    {
+        return Fault::ActiveWriter;
+    }
+    fault
+}
+
+fn steer_error(fault: Fault) -> Fault {
+    let Fault::Server(error) = &fault else {
+        return fault;
+    };
     let info = &error["data"]["codexErrorInfo"];
     if info.get("activeTurnNotSteerable").is_some() || info == "activeTurnNotSteerable" {
-        return true;
+        return Fault::NotSteerable;
     }
-    let message = error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    message.contains("turn")
-        && [
-            "mismatch",
-            "does not match",
-            "expected",
-            "not active",
-            "no active",
-            "finished",
-            "completed",
-            "not steerable",
-            "cannot steer",
-        ]
-        .iter()
-        .any(|reason| message.contains(reason))
+    let message = error["message"].as_str().unwrap_or_default();
+    if message == "no active turn to steer" {
+        return Fault::NoActiveTurn;
+    }
+    if let Some((expected, actual)) = message
+        .strip_prefix("expected active turn id `")
+        .and_then(|s| s.strip_suffix('`'))
+        .and_then(|s| s.split_once("` but found `"))
+    {
+        return Fault::StaleTurn {
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        };
+    }
+    fault
+}
+
+fn normalize_cwd(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_str().ok_or(Fault::Protocol("cwd"))?;
+    #[cfg(windows)]
+    let raw = {
+        let path = raw.replace('/', r"\");
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        }
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(Fault::Protocol("cwd"));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
+
+fn same_cwd(actual: &Path, expected: &Path) -> bool {
+    #[cfg(windows)]
+    return actual.to_string_lossy().to_lowercase() == expected.to_string_lossy().to_lowercase();
+    #[cfg(not(windows))]
+    return actual == expected;
 }
 
 fn verify_thread(
     mut response: Value,
     options: &ThreadOptions<'_>,
     expected: Option<&str>,
+    cwd: &Path,
 ) -> Result<Thread> {
     let id = nonempty(&response["thread"]["id"], "thread.id")?.to_owned();
+    let isolated = matches!(options.mode, ThreadMode::IsolatedEphemeral { .. });
+    let effective = normalize_cwd(Path::new(nonempty(&response["cwd"], "cwd")?))?;
     if expected.is_some_and(|expected| id != expected)
-        || response["thread"]["ephemeral"] != false
+        || response["thread"]["ephemeral"] != isolated
+        || (isolated && response["isolatedDynamicTools"] != true)
         || response["model"] != options.model
         || response["modelProvider"] != "openai"
-        || Path::new(nonempty(&response["cwd"], "cwd")?) != options.cwd
+        || !same_cwd(&effective, cwd)
         || response["sandbox"]["type"] != "readOnly"
+        || response["sandbox"]["networkAccess"] != false
         || response["approvalPolicy"] != "never"
         || response["approvalsReviewer"] != "user"
     {

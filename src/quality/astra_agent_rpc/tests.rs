@@ -44,11 +44,23 @@ impl Peer {
         request["params"].take()
     }
 
+    async fn config(&mut self, cwd: &Path) {
+        let params = self.respond("config/read", json!({"config":{}})).await;
+        assert_eq!(params, json!({"cwd":cwd,"excludeOrigins":true}));
+    }
+
     async fn mcp(&mut self) {
         let params = self
             .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
             .await;
-        assert_eq!(params, json!({"detail":"toolsAndAuthOnly"}));
+        assert_eq!(params, json!({"threadId":"a","detail":"toolsAndAuthOnly"}));
+    }
+
+    async fn unsubscribe(&mut self) {
+        let params = self
+            .respond("thread/unsubscribe", json!({"status":"unsubscribed"}))
+            .await;
+        assert_eq!(params, json!({"threadId":"a"}));
     }
 }
 
@@ -93,8 +105,10 @@ fn options(cwd: &Path) -> ThreadOptions<'_> {
         cwd,
         runtime_workspace_roots: None,
         instructions: "Use the supplied context.",
-        allowed_mcp: &["allowed"],
-        web_search: WebSearch::Disabled,
+        mode: ThreadMode::Persisted {
+            allowed_mcp: &["allowed"],
+            web_search: WebSearch::Disabled,
+        },
     }
 }
 
@@ -111,7 +125,6 @@ fn function() -> Function {
         name: "lookup".into(),
         description: "Lookup".into(),
         input_schema: json!({"type":"object"}),
-        output_schema: None,
         defer_loading: None,
     }
 }
@@ -128,7 +141,9 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
             "apps",
             "--disable",
             "plugins",
-            "--stdio"
+            "--stdio",
+            "--forced-login-method",
+            "chatgpt"
         ]
     );
     let (rpc, _, mut peer, _) = connect(WAIT);
@@ -136,7 +151,10 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
     let roots = [cwd.join("docs")];
     let mut options = options(&cwd);
     options.runtime_workspace_roots = Some(&roots);
-    options.web_search = WebSearch::Cached;
+    options.mode = ThreadMode::Persisted {
+        allowed_mcp: &["allowed"],
+        web_search: WebSearch::Cached,
+    };
     let tools = [
         ToolSpec::Function(function()),
         ToolSpec::Namespace {
@@ -166,18 +184,13 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
         );
         let p = peer
             .respond(
-                "mcpServerStatus/list",
-                json!({"data":[{"name":"allowed"},{"name":"one"}],"nextCursor":"page2"}),
+                "config/read",
+                json!({"config":{"mcp_servers":{
+                    "allowed":{},"global":{},"project":{},"dotted.name":{}
+                }}}),
             )
             .await;
-        assert_eq!(p, json!({"detail":"toolsAndAuthOnly"}));
-        let p = peer
-            .respond(
-                "mcpServerStatus/list",
-                json!({"data":[{"name":"two-x"}],"nextCursor":null}),
-            )
-            .await;
-        assert_eq!(p, json!({"detail":"toolsAndAuthOnly","cursor":"page2"}));
+        assert_eq!(p, json!({"cwd":cwd,"excludeOrigins":true}));
         let p = peer.respond("thread/start", started(&cwd)).await;
         let f = json!({"type":"function","name":"lookup","description":"Lookup","inputSchema":{"type":"object"}});
         assert_eq!(
@@ -187,9 +200,21 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
                 "ephemeral":false,"historyMode":"paginated","cwd":cwd,"runtimeWorkspaceRoots":roots,
                 "sandbox":"read-only","approvalPolicy":"never","approvalsReviewer":"user","useSearchMcp":false,
                 "serviceName":"minuta_astra_agent","developerInstructions":"Use the supplied context.",
-                "config":{"notify":[],"web_search":"cached","mcp_servers.one.enabled":false,"mcp_servers.two-x.enabled":false},
+                "config":{"notify":[],"web_search":"cached","mcp_servers":{
+                    "global":{"enabled":false},"project":{"enabled":false},"dotted.name":{"enabled":false}
+                }},
                 "dynamicTools":[f,{"type":"namespace","name":"notes","description":"Notes","tools":[f]}]
             })
+        );
+        let p = peer.respond("mcpServerStatus/list", json!({"data":[
+            {"name":"allowed","runtimeStatus":"connected"},{"name":"global","runtimeStatus":"disabled"},
+            {"name":"project","runtimeStatus":null}],"nextCursor":"page2"})).await;
+        assert_eq!(p, json!({"threadId":"a","detail":"toolsAndAuthOnly"}));
+        let p = peer.respond("mcpServerStatus/list",
+            json!({"data":[{"name":"dotted.name","runtimeStatus":"disabled"}],"nextCursor":null})).await;
+        assert_eq!(
+            p,
+            json!({"threadId":"a","detail":"toolsAndAuthOnly","cursor":"page2"})
         );
     };
     tokio::join!(client, server);
@@ -207,6 +232,7 @@ async fn rejects_mismatched_effective_settings_and_malformed_sources() {
         ("/model", json!("other")),
         ("/modelProvider", json!("other")),
         ("/sandbox/type", json!("workspaceWrite")),
+        ("/sandbox/networkAccess", json!(true)),
         ("/approvalPolicy", json!("on-request")),
         ("/approvalsReviewer", json!("guardian_subagent")),
         ("/instructionSources", Value::Null),
@@ -216,10 +242,21 @@ async fn rejects_mismatched_effective_settings_and_malformed_sources() {
         let mut response = started(&cwd);
         *response.pointer_mut(field).unwrap() = bad;
         let (result, params) = tokio::join!(rpc.start_thread(&options, None), async {
-            peer.mcp().await;
-            peer.respond("thread/start", response).await
+            peer.config(&cwd).await;
+            let p = peer.respond("thread/start", response).await;
+            if field != "/thread/id" {
+                peer.unsubscribe().await;
+            }
+            p
         });
-        assert!(matches!(result, Err(Fault::Protocol(_))), "{field}");
+        if field == "/thread/id" {
+            assert_eq!(result, Err(Fault::Protocol("thread.id")));
+        } else {
+            assert!(
+                matches!(result,Err(Fault::Verification{thread_id,..}) if thread_id=="a"),
+                "{field}"
+            );
+        }
         assert!(params.get("dynamicTools").is_none());
         assert!(params.get("runtimeWorkspaceRoots").is_none());
         assert_eq!(
@@ -234,7 +271,10 @@ async fn resume_rename_update_inject_and_delete() {
     let (rpc, _, mut peer, _) = connect(WAIT);
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
-    options.web_search = WebSearch::Live;
+    options.mode = ThreadMode::Persisted {
+        allowed_mcp: &["allowed"],
+        web_search: WebSearch::Live,
+    };
     let items = vec![
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":"note"}]}),
     ];
@@ -242,7 +282,7 @@ async fn resume_rename_update_inject_and_delete() {
         assert_eq!(rpc.resume("a", &options).await.unwrap().id, "a");
         assert!(matches!(
             rpc.resume("b", &options).await,
-            Err(Fault::Protocol(_))
+            Err(Fault::Verification{thread_id,..}) if thread_id=="a"
         ));
         rpc.set_name("a", "Meeting").await.unwrap();
         rpc.update_settings("a", Approval::OnRequest).await.unwrap();
@@ -259,8 +299,13 @@ async fn resume_rename_update_inject_and_delete() {
     };
     let server = async {
         for id in ["a", "b"] {
-            peer.mcp().await;
+            peer.config(&cwd).await;
             let p = peer.respond("thread/resume", started(&cwd)).await;
+            if id == "a" {
+                peer.mcp().await;
+            } else {
+                peer.unsubscribe().await;
+            }
             assert_eq!(
                 p,
                 json!({"threadId":id,"excludeTurns":true,"model":"astra","modelProvider":"openai",
@@ -408,8 +453,14 @@ async fn declines_every_approval_and_replies_to_unknown_requests() {
             json!({"action":"decline","content":null,"_meta":null}),
         ),
         ("item/tool/requestUserInput", json!({"answers":{}})),
-        ("applyPatchApproval", json!({"decision":"abort"})),
-        ("execCommandApproval", json!({"decision":"abort"})),
+        (
+            "applyPatchApproval",
+            json!({"decision":{"denied":{"rejection":"Declined by Minuta"}}}),
+        ),
+        (
+            "execCommandApproval",
+            json!({"decision":{"denied":{"rejection":"Declined by Minuta"}}}),
+        ),
     ] {
         peer.send(json!({"method":method,"params":{},"id":method}))
             .await;
@@ -441,12 +492,19 @@ async fn explicit_effort_context_steering_and_interruption() {
         };
         let id = rpc.start_turn(turn).await.unwrap();
         assert_eq!(id, "t");
-        rpc.steer("a", &id, input.clone()).await.unwrap();
-        for _ in 0..3 {
-            assert_eq!(
-                rpc.steer("a", "old", input.clone()).await,
-                Err(Fault::NotSteerable)
-            );
+        let context = BTreeMap::from([("app".into(), Context::Application("updated".into()))]);
+        rpc.steer("a", &id, input.clone(), Some(&context))
+            .await
+            .unwrap();
+        for error in [
+            Fault::StaleTurn {
+                expected: "old".into(),
+                actual: "t".into(),
+            },
+            Fault::NoActiveTurn,
+            Fault::NotSteerable,
+        ] {
+            assert_eq!(rpc.steer("a", "old", input.clone(), None).await, Err(error));
         }
         rpc.interrupt("a", &id).await.unwrap();
         let done = event(&mut events, "turn/completed").await;
@@ -474,14 +532,15 @@ async fn explicit_effort_context_steering_and_interruption() {
         let p = peer.respond("turn/steer", json!({"turnId":"t"})).await;
         assert_eq!(
             p,
-            json!({"threadId":"a","input":input,"expectedTurnId":"t"})
+            json!({"threadId":"a","input":input,"expectedTurnId":"t","additionalContext":{"app":{"kind":"application","value":"updated"}}})
         );
         for error in [
-            json!({"code":-32600,"message":"expected turn id old, got t"}),
+            json!({"code":-32600,"message":"expected active turn id `old` but found `t`"}),
             json!({"code":-32600,"message":"no active turn to steer"}),
-            json!({"code":-32600,"data":{"codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"review"}}}}),
+            json!({"code":-32600,"message":"no active turn to steer","data":{"codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"review"}}}}),
         ] {
             let req = peer.request("turn/steer").await;
+            assert!(req["params"].get("additionalContext").is_none());
             assert_eq!(req["params"]["expectedTurnId"], "old");
             peer.send(json!({"id":req["id"],"error":error})).await;
         }
@@ -579,25 +638,312 @@ async fn reads_notifications_while_stdin_is_backpressured() {
 }
 
 #[tokio::test]
-async fn incomplete_or_looping_mcp_discovery_prevents_start() {
+async fn malformed_or_looping_mcp_pages_release_the_subscription() {
     let (rpc, _, mut peer, _) = connect(WAIT);
     let cwd = std::env::current_dir().unwrap();
     let options = options(&cwd);
-    let (result, _) = tokio::join!(
-        rpc.start_thread(&options, None),
-        peer.respond("mcpServerStatus/list", json!({"data":[{}]}))
-    );
-    assert_eq!(result, Err(Fault::Protocol("name")));
-    let (result, _) = tokio::join!(rpc.start_thread(&options, None), async {
-        for _ in 0..2 {
+    for (page, count, reason) in [
+        (json!({"data":[{}]}), 1, "name"),
+        (
+            json!({"data":[],"nextCursor":"same"}),
+            2,
+            "repeated nextCursor",
+        ),
+    ] {
+        let (result, _) = tokio::join!(rpc.start_thread(&options, None), async {
+            peer.config(&cwd).await;
+            peer.respond("thread/start", started(&cwd)).await;
+            for _ in 0..count {
+                peer.respond("mcpServerStatus/list", page.clone()).await;
+            }
+            peer.unsubscribe().await;
+        });
+        assert_eq!(
+            result,
+            Err(Fault::Verification {
+                thread_id: "a".into(),
+                cause: Box::new(Fault::Protocol(reason))
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn unexpected_mcp_servers_are_rejected_after_start_and_resume() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    for (method, server) in [
+        (
+            "thread/start",
+            json!({"name":"project","runtimeStatus":"connected"}),
+        ),
+        (
+            "thread/resume",
+            json!({"name":"project","runtimeStatus":"starting"}),
+        ),
+        (
+            "thread/resume",
+            json!({"name":"unknown","runtimeStatus":null}),
+        ),
+        (
+            "thread/start",
+            json!({"name":"project","runtimeStatus":null,"tools":{"exec":{}}}),
+        ),
+    ] {
+        let client = async {
+            if method == "thread/start" {
+                rpc.start_thread(&options, None).await
+            } else {
+                rpc.resume("a", &options).await
+            }
+        };
+        let (result, _) = tokio::join!(client, async {
             peer.respond(
-                "mcpServerStatus/list",
-                json!({"data":[],"nextCursor":"same"}),
+                "config/read",
+                json!({"config":{"mcp_servers":{"project":{}}}}),
             )
             .await;
-        }
+            let p = peer.respond(method, started(&cwd)).await;
+            assert_eq!(
+                p["config"]["mcp_servers"],
+                json!({"project":{"enabled":false}})
+            );
+            let p = peer
+                .respond(
+                    "mcpServerStatus/list",
+                    json!({"data":[server],"nextCursor":null}),
+                )
+                .await;
+            assert_eq!(p["threadId"], "a");
+            peer.unsubscribe().await;
+        });
+        assert_eq!(
+            result,
+            Err(Fault::Verification {
+                thread_id: "a".into(),
+                cause: Box::new(Fault::Protocol("unexpected enabled MCP server"))
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_status_verification_times_out_and_unsubscribes() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let (result, _) = tokio::join!(rpc.start_thread(&options, None), async {
+        peer.config(&cwd).await;
+        peer.respond("thread/start", started(&cwd)).await;
+        peer.request("mcpServerStatus/list").await;
+        tokio::time::sleep(MCP_TIMEOUT / 2).await;
+        peer.unsubscribe().await;
     });
-    assert_eq!(result, Err(Fault::Protocol("repeated nextCursor")));
+    assert_eq!(
+        result,
+        Err(Fault::Verification {
+            thread_id: "a".into(),
+            cause: Box::new(Fault::Timeout)
+        })
+    );
+}
+
+#[tokio::test]
+async fn resume_rejects_active_writer_and_releases_unverified_threads() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let client = async {
+        assert_eq!(rpc.resume("a", &options).await, Err(Fault::ActiveWriter));
+        assert_eq!(
+            rpc.resume("a", &options).await,
+            Err(Fault::Verification {
+                thread_id: "a".into(),
+                cause: Box::new(Fault::Protocol("effective thread settings"))
+            })
+        );
+    };
+    let server = async {
+        peer.config(&cwd).await;
+        let req = peer.request("thread/resume").await;
+        peer.send(json!({"id":req["id"],"error":{"code":-32600,"message":"thread already has an active writer"}})).await;
+        peer.config(&cwd).await;
+        let mut bad = started(&cwd);
+        bad["sandbox"]["networkAccess"] = json!(true);
+        peer.respond("thread/resume", bad).await;
+        peer.unsubscribe().await;
+    };
+    tokio::join!(client, server);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn normalizes_verbatim_working_directory_for_config_and_thread() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let options = options(Path::new(r"\\?\C:\foo\sub\.."));
+    let (result, _) = tokio::join!(rpc.start_thread(&options, None), async {
+        peer.config(Path::new(r"C:\foo")).await;
+        let p = peer
+            .respond("thread/start", started(Path::new("c:/Foo")))
+            .await;
+        assert_eq!(p["cwd"], r"C:\foo");
+        peer.mcp().await;
+    });
+    result.unwrap();
+    assert_eq!(
+        normalize_cwd(Path::new(r"\\?\UNC\host\share\dir")).unwrap(),
+        Path::new(r"\\host\share\dir")
+    );
+}
+
+#[tokio::test]
+async fn account_requires_chatgpt_login() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    for (account, expected) in [
+        (json!({"type":"apiKey"}), Err(Fault::ChatGptRequired)),
+        (Value::Null, Err(Fault::ChatGptRequired)),
+        (
+            json!({"type":"chatgpt","email":"a@example.org"}),
+            Ok(Some("a@example.org".into())),
+        ),
+    ] {
+        let (result, params) = tokio::join!(
+            rpc.verify_chatgpt_account(),
+            peer.respond("account/read", json!({"account":account}))
+        );
+        assert_eq!(params, json!({"refreshToken":false}));
+        assert_eq!(result, expected);
+    }
+}
+
+fn high_turn() -> Turn {
+    Turn {
+        thread_id: "a".into(),
+        input: vec![json!({"type":"text","text":"update"})],
+        effort: Effort::High,
+        additional_context: None,
+        output_schema: None,
+    }
+}
+
+#[tokio::test]
+async fn isolated_ephemeral_thread_executes_dynamic_tool_without_mcp_discovery() {
+    assert_eq!(
+        LaunchOptions::default().tool_timeout,
+        Duration::from_secs(2)
+    );
+    let (rpc, _, mut peer, gate) = connect(LaunchOptions::default().tool_timeout);
+    let cwd = std::env::current_dir().unwrap();
+    let mut options = options(&cwd);
+    options.mode = ThreadMode::IsolatedEphemeral {
+        base_instructions: "Base".into(),
+    };
+    let client = async {
+        let thread = rpc
+            .start_thread(&options, Some(&[ToolSpec::Function(function())]))
+            .await
+            .unwrap();
+        assert_eq!(rpc.start_turn(high_turn()).await.unwrap(), "t");
+        gate.notify_one();
+        thread
+    };
+    let server = async {
+        let mut response = started(&cwd);
+        response["thread"]["ephemeral"] = json!(true);
+        response["isolatedDynamicTools"] = json!(true);
+        let p = peer.respond("thread/start", response).await;
+        assert_eq!(p["ephemeral"], true);
+        assert_eq!(p["isolatedDynamicTools"], true);
+        assert_eq!(p["environments"], json!([]));
+        assert_eq!(p["selectedCapabilityRoots"], json!([]));
+        assert_eq!(p["baseInstructions"], "Base");
+        assert_eq!(p["developerInstructions"], options.instructions);
+        assert_eq!(
+            p["dynamicTools"],
+            json!([{"type":"function","name":"lookup","description":"Lookup","inputSchema":{"type":"object"}}])
+        );
+        assert!(p["config"].get("mcp_servers").is_none());
+        let p = peer.respond("turn/start", json!({"turn":{"id":"t"}})).await;
+        assert_eq!(p["effort"], "high");
+        let mut call = tool(json!("call"), "lookup");
+        call["params"]["namespace"] = Value::Null;
+        peer.send(call).await;
+        let result = peer.receive().await;
+        assert_eq!(result["id"], "call");
+        assert_eq!(result["result"]["success"], true);
+    };
+    let (thread, _) = tokio::join!(client, server);
+    let (result, _) = tokio::join!(rpc.unsubscribe(&thread.id), peer.unsubscribe());
+    result.unwrap();
+    for field in [
+        "/thread/ephemeral",
+        "/isolatedDynamicTools",
+        "/sandbox/networkAccess",
+    ] {
+        let mut bad = started(&cwd);
+        bad["thread"]["ephemeral"] = json!(true);
+        bad["isolatedDynamicTools"] = json!(true);
+        *bad.pointer_mut(field).unwrap() = json!(field == "/sandbox/networkAccess");
+        let (result, _) = tokio::join!(rpc.start_thread(&options, None), async {
+            peer.respond("thread/start", bad).await;
+            peer.unsubscribe().await;
+        });
+        assert!(matches!(result, Err(Fault::Verification { .. })));
+    }
+}
+
+fn usage_event(turn: &str, total: u64, last: u64) -> Value {
+    json!({"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":turn,
+        "tokenUsage":{"total":{"totalTokens":total},"last":{"totalTokens":last}}}})
+}
+
+async fn check_resumed_usage(replay: bool) {
+    let (rpc, mut events, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let client = async {
+        rpc.resume("a", &options).await.unwrap();
+        if replay {
+            assert_eq!(
+                event(&mut events, "thread/tokenUsage/updated")
+                    .await
+                    .usage_delta,
+                None
+            );
+        }
+        assert_eq!(rpc.start_turn(high_turn()).await.unwrap(), "new");
+        for expected in [Some(120), None, Some(20)] {
+            let e = event(&mut events, "thread/tokenUsage/updated").await;
+            assert_eq!(e.usage_delta, expected.map(|n| json!({"totalTokens":n})));
+        }
+    };
+    let server = async {
+        peer.config(&cwd).await;
+        let req = peer.request("thread/resume").await;
+        if replay {
+            peer.send(usage_event("old", 360, 70)).await;
+        }
+        peer.send(json!({"id":req["id"],"result":started(&cwd)}))
+            .await;
+        peer.mcp().await;
+        peer.respond("turn/start", json!({"turn":{"id":"new"}}))
+            .await;
+        peer.send(usage_event("new", 480, 120)).await;
+        peer.send(usage_event("old", 360, 70)).await;
+        peer.send(usage_event("new", 500, 20)).await;
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test]
+async fn resumed_history_seeds_usage_without_rebilling() {
+    check_resumed_usage(true).await;
+}
+
+#[tokio::test]
+async fn resumed_usage_without_replay_bills_last_and_ignores_late_history() {
+    check_resumed_usage(false).await;
 }
 
 #[tokio::test]
