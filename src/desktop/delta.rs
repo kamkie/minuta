@@ -137,6 +137,7 @@ impl Desktop {
             hold: false,
             writable: false,
             recording: false,
+            private_command: false,
             ms: 0,
         };
         let state = if agent {
@@ -229,6 +230,7 @@ impl Desktop {
                 hold,
                 writable,
                 recording: writable && self.recording,
+                private_command: command,
                 ms,
             },
             call,
@@ -243,6 +245,9 @@ impl Desktop {
             if let Err(error) = self.commit_topics(topics, cx) {
                 self.hints = previous;
                 return self.unsaved(error, cx);
+            }
+            if let Some((index, previous)) = out.undo_status {
+                self.session.undo_topic = Some((index, previous, false));
             }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);

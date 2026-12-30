@@ -3601,6 +3601,72 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
 }
 
 #[gpui_kit::test]
+fn private_command_can_change_a_manual_status_and_undo_it(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::talk::Destination;
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("setup").await;
+        server.answer("setup", &update(json!({"board_ops":[
+            {"op":"create_topic","title":"Order","summary":null,"ref":"a"},
+            {"op":"open_question","topic_id":"a","text":"Who brings the rice?","intent":"delivery","turn_ids":[2],"known":null,"gaps":null,"ref":null}
+        ]})),100).await;
+        for (i, status) in ["covered","deferred","open","covered"].into_iter().enumerate() {
+            let turn = format!("t{i}");
+            let p = server.begin(&turn).await;
+            assert_eq!(message(&p).starts_with("### Private command"),i<3);
+            let topic = &state(&p)["topics"][0];
+            server.answer(&turn,&update(json!({"board_ops":[
+                {"op":"update_topic","topic_id":topic["topic_id"],"title":null,"status":status,"summary":null}
+            ]})),200+i as u64*100).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| v.click(A::Later(0), w, cx));
+    for (text, expected) in [
+        ("Cover", "covered"),
+        ("Defer", "deferred"),
+        ("Reopen", "open"),
+    ] {
+        act(&f, cx, |v, w, cx| {
+            v.dispatch_voice(
+                3500,
+                Destination::Command,
+                format!("{text} Order"),
+                v.voice_target(cx),
+                w,
+                cx,
+            )
+            .unwrap();
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            let topic = &v.topics.topics[0];
+            assert_eq!(json!(topic.status), expected);
+            assert_eq!(topic.fields["manual"], true);
+        });
+    }
+    act(&f, cx, |v, _, cx| say(v, LATER, 40_000, cx));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert_eq!(json!(v.topics.topics[0].status), "open");
+        assert_eq!(
+            v.session.drafts.delta.as_ref().unwrap().engine.rejected["user_status"],
+            1
+        );
+        v.click(A::UndoTopic, w, cx);
+        assert_eq!(json!(v.topics.topics[0].status), "deferred");
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn private_command_actions_run_once_and_topic_ask_cannot_mutate(cx: &mut gpui_kit::TestAppContext) {
     use crate::desktop::talk::Destination;
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);

@@ -192,6 +192,7 @@ pub(super) struct Meeting<'a> {
     pub writable: bool,
     /// New cards help only while the meeting is being recorded.
     pub recording: bool,
+    pub private_command: bool,
     pub ms: u64,
 }
 
@@ -201,6 +202,7 @@ pub(super) struct Outcome {
     pub reply: Value,
     /// Topics or hints changed and need saving.
     pub board: bool,
+    pub undo_status: Option<(usize, crate::store::Topic)>,
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
@@ -544,7 +546,9 @@ impl Engine {
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
-            let mut result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
+            let mut undo = None;
+            let mut result =
+                board::apply(m, &mut next, &turns, &engine.board, base, op, &mut undo)?;
             // Equal wording or a shared intent can change or displace an
             // existing item that the operation did not name.
             let before = board::items(&current).collect::<BTreeMap<_, _>>();
@@ -560,6 +564,9 @@ impl Engine {
                 if !kept {
                     engine.board.fresh(key, base)?;
                 }
+            }
+            if undo.is_some() {
+                out.undo_status = undo;
             }
             current = next;
             if let Some(name) = name {
