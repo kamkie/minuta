@@ -31,6 +31,9 @@ pub(in crate::desktop) struct Outcome {
     pub requests: usize,
     pub doc: store::Document,
     pub meeting: store::Meeting,
+    /// Time spent in live updates, and in any lane including them.
+    pub busy: Duration,
+    pub active: Duration,
     /// The copy, removed with this value unless the caller keeps it.
     pub files: tempfile::TempDir,
 }
@@ -114,11 +117,21 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
     meeting.title.clear();
     meeting.manual.clear();
     meeting.context.clear();
+    // Otherwise the replay would write into the thread of the real meeting.
+    meeting.codex_thread_id = None;
+    meeting.codex_thread_cwd = None;
+    meeting.codex_thread_title = None;
     store::save(dir, &meeting).unwrap();
     std::fs::write(dir.join("quality.json"), archive.to_string()).unwrap();
     store::recover_transcript(dir, &result.text.join("\n")).unwrap();
     store::save_turns(dir, &result.rows).unwrap();
     result
+}
+
+/// One folder contains the other, however their paths are written.
+pub(in crate::desktop) fn overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// Files, sizes and modification times, to prove the original was not touched.
@@ -168,6 +181,17 @@ pub(in crate::desktop) fn replay(
     f.run(cx, |entity, _, cx| {
         dir = store::folder(&entity.read(cx).backend.root, ID).unwrap();
     });
+    if let Lane::Agent { context, .. } = &lane {
+        // Both folders hold the whole transcript, so the agent could read ahead.
+        for meeting in [from, &dir] {
+            assert!(
+                !overlap(context, meeting),
+                "the context folder {} overlaps the meeting folder {}",
+                context.display(),
+                meeting.display()
+            );
+        }
+    }
     for old in std::fs::read_dir(&dir).unwrap() {
         std::fs::remove_file(old.unwrap().path()).unwrap();
     }
@@ -224,6 +248,8 @@ pub(in crate::desktop) fn replay(
     let end = talk.duration;
     let mut now = 0u64;
     let mut busy = Duration::ZERO;
+    let mut active = Duration::ZERO;
+    let mut was_active = false;
     let mut requests = 0;
     let mut was_busy = false;
     let mut waiting = false;
@@ -236,6 +262,9 @@ pub(in crate::desktop) fn replay(
         last = Instant::now();
         if was_busy {
             busy += step;
+        }
+        if was_active {
+            active += step;
         }
         if waiting {
             now += step.as_millis() as u64;
@@ -268,6 +297,7 @@ pub(in crate::desktop) fn replay(
                 running = !v.streams.is_empty();
                 // Orientation and audio corrections of an agent take time too.
                 waiting = running || v.agent().is_some() && v.pending > 0;
+                was_active = running || v.agent_working();
                 requests += usize::from(idle && running);
                 if let Some(delta) = &v.session.drafts.delta {
                     calls.clone_from(&delta.engine.calls);
@@ -348,10 +378,10 @@ pub(in crate::desktop) fn replay(
     println!("meeting              {:.1} min", end as f64 / 60_000.);
     println!("replay wall time     {:.1} s", wall.elapsed().as_secs_f64());
     println!("live requests        {requests}");
-    println!(
-        "busy                 {:.1} %",
-        busy.as_secs_f64() * 1e5 / end.max(1) as f64
-    );
+    let share = |time: Duration| time.as_secs_f64() * 1e5 / end.max(1) as f64;
+    println!("live updates busy    {:.1} %", share(busy));
+    // Orientation, live updates and audio corrections, counted once.
+    println!("any lane busy        {:.1} %", share(active));
     println!("Stop wait            {:.0} ms", stop.as_secs_f64() * 1e3);
     println!(
         "after the note       {:.0} ms",
@@ -394,6 +424,8 @@ pub(in crate::desktop) fn replay(
     Outcome {
         requests,
         doc,
+        busy,
+        active,
         meeting: store::read(&dir).unwrap(),
         files: f.into_files(),
     }

@@ -1,5 +1,13 @@
-//! One ephemeral Codex thread owns the live board, audio corrections and note.
-//! The recording stays on disk. Send only eligible, committed speech clips.
+//! The Astra session behind a live recording, in one of three variants:
+//! - full snapshots: one ephemeral Codex thread returns the board, caption
+//!   corrections and the note as JSON. This module implements it.
+//! - tools (`Delta`, astra_delta.rs): an ephemeral thread patches the meeting
+//!   through Minuta's tools.
+//! - agent (`Agent`, astra_agent.rs): a persisted text-only thread answers with
+//!   structured updates and stays in Codex. An optional ephemeral `Delta` hears
+//!   the clips for it.
+//!
+//! The recording stays on disk. Only eligible, committed speech clips are sent.
 use super::astra_agent::{Agent, Config};
 use super::astra_codex::Fault;
 use super::astra_delta::{Bill, Delta, Shared, ToolRequest};
@@ -477,6 +485,7 @@ impl Listener {
             .heard
             .extend(map.iter().filter_map(|r| r["turn_id"].as_u64()));
         Ok(notes::Reply {
+            billed: false,
             plan: true,
             charge,
             text: Ok(board_delta(text)),

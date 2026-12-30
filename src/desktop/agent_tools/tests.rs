@@ -1633,3 +1633,49 @@ fn delta_resegment_tracks_hidden_sources_across_later_joins() {
     let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
     assert_eq!(statuses(&reply), ["stale"]);
 }
+
+#[test]
+fn agent_refs_never_take_over_an_existing_id() {
+    let mut live = Live::new(TALK);
+    let reply = live.board(json!([{"op":"create_topic","title":"Budget","ref":"new-1"}]));
+    let old = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+    let entry = live.fact(&old, 5, "120 euro", "Delivery costs 120 euro");
+    let fact = |topic: &str| {
+        json!({"op":"add_fact","topic_id":topic,"kind":"decision","text":"40 trays ordered",
+            "turn_id":1,"quote":"40 trays of salmon"})
+    };
+    // Whatever the new topic was meant to be, nothing lands in the old one.
+    for taken in [&old, &entry] {
+        let reply = live.board(json!([
+            {"op":"create_topic","title":"Food","ref":taken},
+            fact(taken)
+        ]));
+        assert_eq!(reply["results"][0]["code"], "reserved_ref", "{reply}");
+        assert_eq!(reply["results"][1]["code"], "unclear_ref", "{reply}");
+        assert_eq!(live.topics.topics.len(), 1);
+        assert_eq!(live.topic(&old).related.len(), 1);
+    }
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Food","ref":"new-1"},
+        fact("new-1"),
+        {"op":"create_topic","title":"Travel","ref":"new-1"},
+        fact("new-1"),
+        {"op":"open_question","topic_id":&old,"text":"Who pays?","intent":"payer","turn_ids":[5],"ref":"new-2"},
+        {"op":"update_question","question_id":"new-2","state":"open","known":"It costs 120 euro"}
+    ]));
+    let codes = reply["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        json!(codes),
+        json!([null, null, "duplicate_ref", "unclear_ref", null, null]),
+        "{reply}"
+    );
+    assert_eq!(live.topics.topics.len(), 2);
+    // A name is free again in the next call.
+    let reply = live.board(json!([{"op":"create_topic","title":"Travel","ref":"new-1"}]));
+    assert_eq!(reply["status"], "ok", "{reply}");
+}

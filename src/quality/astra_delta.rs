@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -94,6 +94,8 @@ impl Grant {
 #[derive(Default)]
 struct Access {
     grant: Option<Arc<Grant>>,
+    // No later turn gets permission either.
+    shut: bool,
     ended: BTreeSet<String>,
 }
 
@@ -105,15 +107,29 @@ impl Gate {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Take back the current permission and give no other.
+    fn shut(&self) {
+        let grant = {
+            let mut access = self.access();
+            access.shut = true;
+            access.grant.clone()
+        };
+        if let Some(grant) = grant {
+            grant.revoke();
+        }
+    }
+
     pub fn open(self: &Arc<Self>, thread: &str) -> Pass {
+        let mut access = self.access();
         let grant = Arc::new(Grant {
             thread: thread.to_owned(),
             hold: std::sync::Mutex::new(Hold {
-                open: true,
+                open: !access.shut,
                 turn: None,
             }),
         });
-        self.access().grant = Some(grant.clone());
+        access.grant = Some(grant.clone());
+        drop(access);
         Pass {
             gate: self.clone(),
             grant,
@@ -264,6 +280,8 @@ pub struct Shared {
     pub(super) note: std::sync::Mutex<(String, String)>,
     // The saved note this session started from.
     summary: Vec<u8>,
+    // File name of a note saved next to one that the user changed.
+    generated: std::sync::Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -279,6 +297,7 @@ impl Shared {
             notice: Default::default(),
             note: Default::default(),
             summary,
+            generated: Default::default(),
         };
         (Arc::new(shared), receiver)
     }
@@ -294,6 +313,15 @@ impl Shared {
 
     pub fn notice(&self) -> Option<String> {
         self.notice.lock().unwrap().take()
+    }
+
+    /// The final note went to its own file, because the user changed the other.
+    pub fn kept_beside(&self, name: &str) {
+        *self.generated.lock().unwrap() = Some(name.to_owned());
+    }
+
+    pub(super) fn generated(&self) -> Option<String> {
+        self.generated.lock().unwrap().clone()
     }
 
     pub fn publish_note(&self, title: &str, text: String) {
@@ -346,9 +374,17 @@ struct State {
     terminal: Option<String>,
 }
 
+/// Ends a session while its request still holds the state.
+#[derive(Default)]
+struct Closing {
+    closed: watch::Sender<bool>,
+    gate: std::sync::Mutex<Option<Arc<Gate>>>,
+}
+
 #[derive(Clone)]
 pub struct Delta {
     state: Arc<Mutex<State>>,
+    closing: Arc<Closing>,
     pub(super) shared: Arc<Shared>,
 }
 
@@ -381,6 +417,8 @@ pub(super) struct Connection {
     turn: Option<String>,
     // Usage of the latest turn can still arrive.
     tail: bool,
+    /// The last settlement recorded usage.
+    pub metered: bool,
     unbilled: Option<Charge>,
     _cwd: Option<tempfile::TempDir>,
 }
@@ -407,6 +445,7 @@ impl Connection {
             started: false,
             turn: None,
             tail: false,
+            metered: false,
             unbilled: None,
             _cwd: cwd,
         }
@@ -618,7 +657,9 @@ impl Connection {
         while let Ok(event) = self.events.try_recv() {
             self.meter(&event);
         }
-        if let Some(charge) = self.unbilled.take() {
+        let charge = self.unbilled.take();
+        self.metered = charge.is_some();
+        if let Some(charge) = charge {
             self.shared.owe(self.mode, charge);
         }
         self.shared.settle();
@@ -865,21 +906,58 @@ impl Delta {
         };
         Self {
             state: Arc::new(Mutex::new(state)),
+            closing: Default::default(),
             shared,
         }
     }
 
+    /// Accept no further change from this session. The caller owns the meeting,
+    /// so no change is halfway through.
+    pub fn close(&self) {
+        self.closing.closed.send_replace(true);
+        let gate = self.closing.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.shut();
+        }
+    }
+
     /// Correct one batch of captions from its audio. Returns the turns heard.
+    /// Closing the session interrupts the turn and records its usage.
     pub async fn correct(
         &self,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        batch: Value,
+        pending: &AtomicBool,
+    ) -> Result<Vec<u64>, notes::Failure> {
+        let mut state = self.acquire(false).await;
+        self.shared.settle();
+        let mut closed = self.closing.closed.subscribe();
+        let heard = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            heard = self.hear(&mut state, app, dir, id, batch, pending) => Some(heard),
+        };
+        if let Some(heard) = heard {
+            return heard;
+        }
+        if let Some(connection) = state.session.as_mut().and_then(|s| s.connection.as_mut()) {
+            connection.settle().await;
+        }
+        state.session = None;
+        Err(crate::i18n::tr("Recording ended.", "Nagranie zakończone.").into())
+    }
+
+    async fn hear(
+        &self,
+        state: &mut State,
         app: &App,
         dir: &Path,
         id: &str,
         mut batch: Value,
         pending: &AtomicBool,
     ) -> Result<Vec<u64>, notes::Failure> {
-        let mut state = self.acquire(false).await;
-        self.shared.settle();
         let turns = batch["turns"]
             .as_array()
             .map(Vec::as_slice)
@@ -889,6 +967,9 @@ impl Delta {
             return Ok(vec![]);
         }
         state.connect(&self.shared).await?;
+        if let Some(connection) = state.session.as_ref().and_then(|s| s.connection.as_ref()) {
+            *self.closing.gate.lock().unwrap() = Some(connection.gate.clone());
+        }
         batch["audio_map"] = json!(map);
         let mut url = String::from("data:audio/wav;base64,");
         STANDARD.encode_string(wav, &mut url);
@@ -955,6 +1036,7 @@ impl Delta {
         Ok(notes::Reply {
             plan: true,
             charge,
+            billed: false,
             // The tools already applied every change.
             text: Ok("{}".into()),
         })

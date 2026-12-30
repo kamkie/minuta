@@ -1,13 +1,15 @@
 //! Opt-in replay of a saved meeting through a persisted Codex thread.
 use super::AgentAudio;
 use crate::{
-    desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, replay, sample, source},
+    desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, overlap, replay, sample, source},
     quality::WebSearch,
+    store,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// A choice from the environment. A typo must not start a paid run.
@@ -90,10 +92,21 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
     );
 }
 
+const ORIENTATION: Duration = Duration::from_millis(200);
+
 /// The harness itself, with a scripted server and a synthetic meeting.
 #[gpui_kit::test]
 fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::TestAppContext) {
     let from = sample();
+    // The meeting was recorded in agent mode before.
+    let real = store::CodexThread {
+        id: "real-thread".into(),
+        cwd: from.path().to_owned(),
+        title: "Minuta · Real".into(),
+    };
+    let mut meeting = store::read(from.path()).unwrap();
+    meeting.set_codex_thread(&real);
+    store::save(from.path(), &meeting).unwrap();
     let context = tempfile::tempdir().unwrap();
     let cwd = context.path().to_owned();
     let lane = Lane::Agent {
@@ -104,11 +117,14 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
     let result = replay(cx, from.path(), lane, 45_000, |f, listener| {
         let mut server = super::tests::attach(f, listener.as_agent().unwrap(), &cwd);
         f.rt.spawn(async move {
+            // This accepts thread/start only, never thread/resume.
             server.persist().await;
             let mut heard = 0;
             let mut turn = 0;
             while let Some(request) = server.receive().await {
                 assert!(!request.to_string().contains(PRIVATE), "{request}");
+                assert!(!request.to_string().contains("real-thread"), "{request}");
+                assert_ne!(request["method"], "thread/resume");
                 let id = &request["id"];
                 if request["method"] != "turn/start" {
                     server.send(json!({"id":id,"result":{}})).await;
@@ -132,6 +148,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
                             "markdown":format!("- {heard} items"),"after_section_id":null}
                     ]}))
                 } else {
+                    tokio::time::sleep(ORIENTATION).await;
                     "Ready.".into()
                 };
                 server.answer(&name, &reply, turn * 100).await;
@@ -144,6 +161,10 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
         result.requests
     );
     assert_eq!(result.meeting.codex_thread().unwrap().id, "a");
+    let source = store::read(from.path()).unwrap();
+    assert_eq!(source.codex_thread(), Some(real));
+    // The orientation turn is work too, but not a live update.
+    assert!(result.active >= result.busy + ORIENTATION / 2);
     assert!(
         result.doc.summary.ends_with("## Stock\n\n- 9 items"),
         "{}",
@@ -165,4 +186,23 @@ fn history_is_found_by_thread_id_and_counted_by_kind() {
         "{\"type\":\"turn_context\"}\n{\"type\":\"x\",\"payload\":{\"type\":\"message\"}}\nbroken",
     );
     assert_eq!(json!(kinds), json!({"message":1,"turn_context":1}));
+}
+
+#[test]
+fn context_folders_overlap_in_either_direction() {
+    let root = tempfile::tempdir().unwrap();
+    let meeting = root.path().join("meetings/one");
+    let context = root.path().join("context");
+    std::fs::create_dir_all(meeting.join("notes")).unwrap();
+    std::fs::create_dir(&context).unwrap();
+    assert!(!overlap(&context, &meeting));
+    assert!(!overlap(&root.path().join("meetings/../context"), &meeting));
+    for shared in [
+        meeting.clone(),
+        meeting.join("notes"),
+        root.path().to_owned(),
+        context.join("../meetings"),
+    ] {
+        assert!(overlap(&shared, &meeting), "{}", shared.display());
+    }
 }

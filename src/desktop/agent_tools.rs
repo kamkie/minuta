@@ -455,10 +455,13 @@ impl Engine {
         let mut current = m.topics.clone();
         // A structured update cannot wait for new IDs. It names a new item with
         // ref and uses that name in later operations.
-        let mut refs = BTreeMap::new();
+        let mut refs = board::Refs::default();
         let results = self.batch(args, self.board.rev, |engine, base, mut op: Value| {
+            refs.resolve(&mut op)?;
             let name = op["ref"].as_str().map(str::to_owned);
-            board::resolve(&mut op, &refs);
+            if let Some(name) = &name {
+                refs.reserve(name, &current)?;
+            }
             let op = board::BoardOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             // A later check can fail after an earlier field was staged.
@@ -486,7 +489,7 @@ impl Engine {
                     .as_str()
                     .or(result["topic_id"].as_str());
                 if let Some(id) = id {
-                    refs.insert(name.clone(), id.to_owned());
+                    refs.name(&name, id);
                 }
                 result["ref"] = json!(name);
             }

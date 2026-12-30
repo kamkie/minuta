@@ -51,6 +51,8 @@ pub enum Fault {
         cause: Box<Fault>,
     },
     ActiveWriter,
+    /// The server has no history of this thread.
+    Missing,
     NoActiveTurn,
     StaleTurn {
         expected: String,
@@ -674,11 +676,16 @@ fn nonempty<'a>(value: &'a Value, field: &'static str) -> Result<&'a str> {
 fn writer_error(fault: Fault) -> Fault {
     if let Fault::Server(error) = &fault
         && error["code"] == -32600
-        && error["message"]
-            .as_str()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("active writer"))
+        && let Some(message) = error["message"].as_str()
     {
-        return Fault::ActiveWriter;
+        let message = message.to_ascii_lowercase();
+        if message.contains("active writer") {
+            return Fault::ActiveWriter;
+        }
+        // codex-cli 0.180.0 answers thread/resume of an unknown ID like this.
+        if message.contains("no rollout found") {
+            return Fault::Missing;
+        }
     }
     fault
 }

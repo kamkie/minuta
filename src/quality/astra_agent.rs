@@ -25,7 +25,8 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -75,11 +76,14 @@ pub(super) enum Control {
         input: Vec<Value>,
         context: Option<BTreeMap<String, Context>>,
         /// Captions in the input.
-        turns: Vec<u64>,
+        turns: Versions,
         reply: oneshot::Sender<bool>,
     },
     Stop,
 }
+
+/// Wording of captions as the model received it, by turn ID.
+type Versions = BTreeMap<u64, u64>;
 
 #[derive(Default)]
 struct Watched {
@@ -88,17 +92,55 @@ struct Watched {
     orienting: bool,
     link: Option<CodexThread>,
     sources: Vec<PathBuf>,
-    // Captions that already appear in the thread.
-    shown: BTreeSet<u64>,
-    // Captions in the message of the running turn.
-    asked: Vec<u64>,
-    // Captions that an update has answered.
-    covered: BTreeSet<u64>,
+    // Captions the thread contains.
+    shown: Versions,
+    // Captions the running turn received, at its start or later.
+    asked: Versions,
+    // Captions that an accepted update answered.
+    covered: Versions,
+    // A steered message replaces the whole application context.
+    settings: Map<String, Value>,
     // The last batch ended without an update.
     skipped: bool,
     // The user stopped the turn, so nothing in it is worth a retry.
     cancelled: bool,
     steered: bool,
+}
+
+/// Captions that no accepted update covers in their current wording.
+struct Outstanding<'a> {
+    /// In the thread, but their turn left no update.
+    late: Vec<&'a Value>,
+    /// Covered with earlier wording.
+    edited: Vec<&'a Value>,
+    fresh: Vec<&'a Value>,
+}
+
+impl Watched {
+    /// Sort the captions up to an index. Those of a skipped turn stay
+    /// outstanding however far the board has moved on.
+    fn outstanding<'a>(&self, all: &[&'a Value], last: Option<u64>) -> Outstanding<'a> {
+        let mut found = Outstanding {
+            late: vec![],
+            edited: vec![],
+            fresh: vec![],
+        };
+        for t in all {
+            let Some(id) = t["turn_id"].as_u64() else {
+                continue;
+            };
+            if last.is_some() && t["index"].as_u64() > last {
+                continue;
+            }
+            match self.covered.get(&id) {
+                Some(known) if *known == version(t) => {}
+                Some(_) => found.edited.push(t),
+                None if self.shown.contains_key(&id) => found.late.push(t),
+                None => found.fresh.push(t),
+            }
+        }
+        found
+    }
 }
 
 /// The view of a running session that the interface may read at any time.
@@ -118,9 +160,9 @@ impl Watch {
     }
 
     /// The running turn accepted more input.
-    pub(super) fn joined(&self, turns: Vec<u64>) {
+    pub(super) fn joined(&self, turns: Versions) {
         let mut state = self.lock();
-        state.shown.extend(turns);
+        state.asked.extend(turns);
         state.steered = true;
     }
 
@@ -222,6 +264,8 @@ struct State {
     seeded: bool,
     settings: Map<String, Value>,
     results: Value,
+    // The last reply did not follow the schema.
+    invalid: bool,
     sequence: u64,
     terminal: Option<String>,
 }
@@ -282,8 +326,86 @@ fn spoken(turns: Option<&Value>) -> Vec<&Value> {
         .collect()
 }
 
-fn ids(turns: &[&Value]) -> Vec<u64> {
-    turns.iter().filter_map(|t| t["turn_id"].as_u64()).collect()
+fn version(turn: &Value) -> u64 {
+    let mut hash = DefaultHasher::new();
+    turn["speaker"].as_str().hash(&mut hash);
+    turn["text"].as_str().hash(&mut hash);
+    turn["display_text"].as_str().hash(&mut hash);
+    hash.finish()
+}
+
+fn versions(turns: &[&Value]) -> Versions {
+    turns
+        .iter()
+        .filter_map(|t| Some((t["turn_id"].as_u64()?, version(t))))
+        .collect()
+}
+
+const LATE: &str = "These captions have no update yet. Cover them now without further research.\n";
+const EDITED: &str =
+    "These replace the earlier wording. Revise facts and note sections that relied on it.\n";
+const UNUSABLE_REPLY: &str = "Your last reply did not match the required update format, so nothing in it was applied. Return the complete update again.";
+
+fn section_of(message: &mut String, title: &str, lead: &str, turns: &[&Value]) {
+    if !turns.is_empty() {
+        section(message, title, &format!("{lead}{}", lines(turns)));
+    }
+}
+
+/// Check a value against the parts of JSON Schema that update schemas use.
+fn conforms(value: &Value, schema: &Value) -> bool {
+    if let Some(any) = schema["anyOf"].as_array() {
+        return any.iter().any(|schema| conforms(value, schema));
+    }
+    if let Some(allowed) = schema["enum"].as_array()
+        && !allowed.contains(value)
+    {
+        return false;
+    }
+    let bound = |key: &str, default| schema[key].as_u64().unwrap_or(default);
+    match (schema["type"].as_str(), value) {
+        (Some("object"), Value::Object(fields)) => {
+            let known = &schema["properties"];
+            let required = schema["required"].as_array().into_iter().flatten();
+            required
+                .filter_map(Value::as_str)
+                .all(|key| fields.contains_key(key))
+                && fields
+                    .iter()
+                    .all(|(key, v)| known.get(key).is_some_and(|schema| conforms(v, schema)))
+        }
+        (Some("array"), Value::Array(items)) => {
+            let count = items.len() as u64;
+            (bound("minItems", 0)..=bound("maxItems", u64::MAX)).contains(&count)
+                && items.iter().all(|item| conforms(item, &schema["items"]))
+        }
+        (Some("integer"), Value::Number(n)) => n.is_i64() || n.is_u64(),
+        (Some("string"), Value::String(_)) => true,
+        (Some("number"), Value::Number(_)) => true,
+        (Some("boolean"), Value::Bool(_)) => true,
+        (Some("null"), Value::Null) => true,
+        _ => false,
+    }
+}
+
+impl Config {
+    /// A reply that follows the schema of this session exactly. Anything else
+    /// is unusable as a whole, so none of it is applied.
+    fn parse(&self, reply: &str) -> Option<Value> {
+        let update = serde_json::from_str(reply).ok()?;
+        conforms(&update, &self.schema).then_some(update)
+    }
+}
+
+/// Minuta already applied every change. None means that no request is left to
+/// bill.
+fn done(charge: Option<Charge>) -> notes::Reply {
+    notes::Reply {
+        plan: true,
+        billed: charge.is_none(),
+        charge: charge.unwrap_or_else(|| crate::pricing::price(MODEL, &Value::Null)),
+        text: Ok("{}".into()),
+    }
 }
 
 /// Machine state of one message. The transcript stays readable without it.
@@ -413,6 +535,51 @@ impl State {
     }
 }
 
+/// Why a linked thread stays linked although this session cannot use it.
+fn unresumed(error: rpc::Fault) -> Fault {
+    match error {
+        // The user can end this conflict at any time, so it is worth a retry.
+        rpc::Fault::ActiveWriter => Fault::Transient(
+            crate::i18n::tr(
+                "This meeting's Codex thread is open in another app. Close it there, then refresh the notes. Minuta kept the link.",
+                "Wątek Codex tego spotkania jest otwarty w innej aplikacji. Zamknij go tam, a potem odśwież notatki. Minuta zachowała powiązanie.",
+            )
+            .into(),
+        ),
+        rpc::Fault::Missing => Fault::Permanent(
+            crate::i18n::tr(
+                "This meeting's Codex thread no longer exists.",
+                "Wątek Codex tego spotkania już nie istnieje.",
+            )
+            .into(),
+        ),
+        rpc::Fault::Verification { cause, .. }
+            if !matches!(*cause, rpc::Fault::Disconnected | rpc::Fault::Timeout) =>
+        {
+            Fault::Permanent(
+                crate::i18n::tr(
+                    "Codex reopened this meeting's thread with settings Minuta doesn't allow, so Astra Agent didn't use it. Minuta kept the link.",
+                    "Codex otworzył wątek tego spotkania z ustawieniami, na które Minuta nie pozwala, więc Astra Agent go nie użył. Minuta zachowała powiązanie.",
+                )
+                .into(),
+            )
+        }
+        // Codex names the cause of account and connection problems.
+        rpc::Fault::Server(error)
+            if error["codexErrorInfo"].is_null() && error["data"]["codexErrorInfo"].is_null() =>
+        {
+            Fault::Permanent(
+                crate::i18n::tr(
+                    "Codex could not reopen this meeting's thread. Check whether it is archived in Codex, then refresh the notes. Minuta kept the link.",
+                    "Codex nie mógł otworzyć wątku tego spotkania. Sprawdź, czy nie jest zarchiwizowany w Codex, a potem odśwież notatki. Minuta zachowała powiązanie.",
+                )
+                .into(),
+            )
+        }
+        error => fault(error),
+    }
+}
+
 struct Step {
     mode: &'static str,
     effort: Effort,
@@ -498,35 +665,45 @@ impl Agent {
 
     /// Add an urgent request to the running turn. False means that the caller
     /// has to send it as the next batch.
-    pub async fn steer(&self, delta: Value, all: Value, interim: String) -> bool {
+    pub async fn steer(&self, delta: Value, request: Value, interim: String) -> bool {
         let (sender, answer) = oneshot::channel();
         {
             let state = self.watch.lock();
             let Some(controls) = &state.controls else {
                 return false;
             };
+            if state.cancelled {
+                // The user stopped this turn, so its reply is discarded.
+                return false;
+            }
             if state.orienting {
                 // The batch waits for the end of this turn.
                 let _ = controls.send(Control::Stop);
                 return false;
             }
-            let turns = spoken(delta.get("document"));
-            let turns = turns
+            // Only new captions join the turn. Corrections made meanwhile wait
+            // for the next batch, which marks them as corrections.
+            let all = spoken(delta.get("document"));
+            let has = |set: &Versions, t: &Value| {
+                t["turn_id"]
+                    .as_u64()
+                    .is_some_and(|id| set.contains_key(&id))
+            };
+            let (mut cited, rest) = all
                 .into_iter()
-                .filter(|t| {
-                    t["turn_id"]
-                        .as_u64()
-                        .is_none_or(|id| !state.shown.contains(&id) && !state.asked.contains(&id))
-                })
+                .partition::<Vec<_>, _>(|t| has(&state.asked, t));
+            let turns = rest
+                .into_iter()
+                .filter(|t| !has(&state.shown, t))
                 .collect::<Vec<_>>();
             let mut message = String::new();
-            let request = all["voice_request"].as_str().unwrap_or_default();
+            let words = request["voice_request"].as_str().unwrap_or_default();
             section(
                 &mut message,
                 "Urgent",
                 &format!(
-                    "{}{request}\nStop researching. Return the update now from what you know, with a hint card for this request.",
-                    if all["requested"] == true {
+                    "{}{words}\nStop researching. Return the update now from what you know, with a hint card for this request.",
+                    if request["requested"] == true {
                         "The user asks for a hint now. "
                     } else {
                         "The local user needs a cue now. "
@@ -540,18 +717,19 @@ impl Agent {
                     &lines(&turns),
                 );
             }
+            cited.extend(&turns);
             let context = state_context(
                 &delta,
-                &turns,
-                json!({"guidance":guidance(&all)}),
-                &Map::new(),
+                &cited,
+                json!({"guidance":guidance(&request)}),
+                &state.settings,
                 filled([("unfinished_caption", json!(interim))]),
             );
             if controls
                 .send(Control::Steer {
                     input: text(message),
                     context: Some(context),
-                    turns: ids(&turns),
+                    turns: versions(&turns),
                     reply: sender,
                 })
                 .is_err()
@@ -641,22 +819,28 @@ impl Agent {
             if let Some(known) = &state.thread {
                 match rpc.resume(known, &options).await {
                     Ok(thread) => return Ok((thread, false)),
-                    Err(error @ (rpc::Fault::Disconnected | rpc::Fault::Timeout)) => {
-                        return Err(error);
+                    // Only a thread that no longer exists may be replaced.
+                    Err(rpc::Fault::Missing) if !state.closing => {
+                        self.shared.notify(
+                            crate::i18n::tr(
+                                "The meeting's earlier Codex thread no longer exists. Astra Agent started a new one.",
+                                "Wcześniejszy wątek Codex tego spotkania już nie istnieje. Astra Agent rozpoczął nowy.",
+                            )
+                            .into(),
+                        );
                     }
-                    Err(error) if state.closing => return Err(error),
-                    // Deleted, or open for writing in Codex Desktop.
-                    Err(_) => {}
+                    Err(error) => return Err(unresumed(error)),
                 }
             }
-            Ok((rpc.start_thread(&options, None).await?, true))
+            let thread = rpc.start_thread(&options, None).await;
+            Ok((thread.map_err(fault)?, true))
         }
         .await;
         let (thread, new) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 let _ = rpc.shutdown().await;
-                return Err(fault(error));
+                return Err(error);
             }
         };
         if new {
@@ -666,6 +850,7 @@ impl Agent {
             state.oriented = false;
             state.seeded = false;
             state.results = Value::Null;
+            state.invalid = false;
             let mut watched = self.watch.lock();
             watched.shown.clear();
             watched.covered.clear();
@@ -700,8 +885,13 @@ impl Agent {
         }
     }
 
-    /// Run one turn. The connection survives a turn that ran out of time.
-    async fn run(&self, state: &mut State, step: Step) -> Result<(Ended, Charge), notes::Failure> {
+    /// Run one turn. The connection survives a turn that ran out of time. No
+    /// charge means that its usage has been recorded.
+    async fn run(
+        &self,
+        state: &mut State,
+        step: Step,
+    ) -> Result<(Ended, Option<Charge>), notes::Failure> {
         let Step {
             mode,
             effort,
@@ -718,7 +908,6 @@ impl Agent {
         turn.additional_context = context;
         turn.output_schema = schema.then(|| self.config.schema.clone());
         let limited = connection.run(mode, turn, limit).await;
-        let free = || crate::pricing::price(MODEL, &Value::Null);
         match limited {
             Ok(charge) => {
                 let id = connection.turn_id().unwrap_or_default().to_owned();
@@ -726,13 +915,15 @@ impl Agent {
                     .reply
                     .take()
                     .map_or(Ended::Stopped, |reply| Ended::Reply(id, reply));
-                Ok((ended, charge))
+                Ok((ended, Some(charge)))
             }
             Err(error) => {
                 // Interrupts the turn and records what it used.
                 let ended = connection.settle().await;
                 if ended && error == astra_codex::deadline() {
-                    return Ok((Ended::Stopped, free()));
+                    let unknown = || crate::pricing::price(MODEL, &Value::Null);
+                    let charge = (!connection.metered).then(unknown);
+                    return Ok((Ended::Stopped, charge));
                 }
                 Err(state.failed(error, ended))
             }
@@ -741,20 +932,18 @@ impl Agent {
 
     /// Give a structured update to the thread that owns the meeting. Every
     /// operation reports its own result, which the next message passes on.
+    /// Returns the captions that the update itself corrected.
     async fn apply(
         &self,
         state: &mut State,
         turn: &str,
-        reply: &str,
+        update: &Value,
         base: &Value,
-    ) -> Result<bool, notes::Failure> {
-        let Ok(update) = serde_json::from_str::<Value>(reply) else {
-            return Ok(false);
-        };
+    ) -> Result<Versions, notes::Failure> {
         self.watch.doing(Some(Activity::Applying));
-        let Some(connection) = state.connection() else {
-            return Ok(false);
-        };
+        let connection = state
+            .connection()
+            .ok_or_else(|| transport(astra_codex::disconnected()))?;
         // The grant ends with this future, so a cancelled request changes
         // nothing more.
         let pass = connection.gate.open(&connection.thread);
@@ -762,6 +951,7 @@ impl Agent {
         let thread = connection.thread.clone();
         let mut refs = BTreeMap::new();
         let mut results = Map::new();
+        let mut own = Versions::new();
         // Quotes refer to the captions as sent, so corrections come last.
         for (field, tool, revision) in [
             ("board_ops", "board_apply", "board_rev"),
@@ -802,6 +992,7 @@ impl Agent {
                 .await
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
+            own.extend(versions(&spoken(receipt.get("captions"))));
             for row in receipt["results"].as_array().into_iter().flatten() {
                 let id = row["question_id"].as_str().or(row["topic_id"].as_str());
                 if let (Some(name), Some(id)) = (row["ref"].as_str(), id) {
@@ -816,7 +1007,7 @@ impl Agent {
             results.insert(field.to_owned(), shown);
         }
         state.results = Value::Object(results);
-        Ok(true)
+        Ok(own)
     }
 
     /// Open the thread at Start. With a context folder, let the agent read it
@@ -847,8 +1038,7 @@ impl Agent {
         self.watch.lock().orienting = false;
         self.watch.doing(None);
         let (_, charge) = result?;
-        self.shared.owe("memory", charge);
-        self.shared.settle();
+        self.bill("memory", charge.as_ref());
         Ok(())
     }
 
@@ -874,74 +1064,46 @@ impl Agent {
             .filter(|t| t["hidden"] != true && t["muted"] != true)
             .collect::<Vec<_>>();
         let mut message = String::new();
-        if !state.seeded {
-            let first = batch.first().and_then(|t| t["index"].as_u64());
-            let before = all
+        if std::mem::take(&mut state.invalid) {
+            section(&mut message, "Previous reply", UNUSABLE_REPLY);
+        }
+        let first = batch.first().and_then(|t| t["index"].as_u64());
+        let before = |t: &Value| t["index"].as_u64() < first.or(Some(u64::MAX));
+        if !state.seeded && state.earlier {
+            section(
+                &mut message,
+                "Recording resumed",
+                "The same meeting continues. Minuta starts a new live note, so build it from what you know about the earlier part.",
+            );
+            let known = all
                 .iter()
                 .copied()
-                .filter(|t| t["index"].as_u64() < first.or(Some(u64::MAX)))
+                .filter(|t| before(t))
                 .collect::<Vec<_>>();
-            if state.earlier {
-                section(
-                    &mut message,
-                    "Recording resumed",
-                    "The same meeting continues. Minuta starts a new live note, so build it from what you know about the earlier part.",
-                );
-            } else if !before.is_empty() {
-                section(
-                    &mut message,
-                    &format!("Transcript so far {}", span(&before)),
-                    &lines(&before),
-                );
-            }
-            self.watch.lock().shown.extend(ids(&before));
+            let mut watched = self.watch.lock();
+            watched.shown.extend(versions(&known));
+            watched.covered.extend(versions(&known));
         }
-        // A retried or skipped batch is already in the thread.
-        let (fresh, late) = {
-            let watched = self.watch.lock();
-            let has = |set: &BTreeSet<u64>, t: &Value| {
-                t["turn_id"].as_u64().is_some_and(|id| set.contains(&id))
-            };
-            batch
-                .iter()
-                .copied()
-                .filter(|t| !has(&watched.covered, t))
-                .partition::<Vec<_>, _>(|t| !has(&watched.shown, t))
-        };
-        if !late.is_empty() {
-            section(
-                &mut message,
-                "Still to cover",
-                &format!(
-                    "The captions from {} appear above but have no update yet. Cover them now without further research.",
-                    span(&late)
-                ),
-            );
-        } else if self.watch.lock().skipped {
-            section(
-                &mut message,
-                "Still to cover",
-                "Your last turn was stopped before it returned an update. Cover its captions too, without repeating that research.",
-            );
+        // The board cursor moves on after a skipped turn. This does not.
+        let last = extra.turns.last().and_then(|t| t["index"].as_u64());
+        let Outstanding {
+            late,
+            edited,
+            mut fresh,
+        } = self.watch.lock().outstanding(&all, last);
+        section_of(&mut message, "Still to cover", LATE, &late);
+        section_of(&mut message, "Corrected captions", EDITED, &edited);
+        let mut cited = late;
+        cited.extend(&edited);
+        cited.extend(&fresh);
+        if !state.seeded {
+            let (known, new) = fresh.into_iter().partition::<Vec<_>, _>(|t| before(t));
+            let title = format!("Transcript so far {}", span(&known));
+            section_of(&mut message, &title, "", &known);
+            fresh = new;
         }
-        let edited = spoken(delta.get("edited_turns"));
-        if !edited.is_empty() {
-            section(
-                &mut message,
-                "Corrected captions",
-                &format!(
-                    "These replace the earlier wording. Revise facts and note sections that relied on it.\n{}",
-                    lines(&edited)
-                ),
-            );
-        }
-        if !fresh.is_empty() {
-            section(
-                &mut message,
-                &format!("Live transcript {}", span(&fresh)),
-                &lines(&fresh),
-            );
-        }
+        let title = format!("Live transcript {}", span(&fresh));
+        section_of(&mut message, &title, "", &fresh);
         if extra.guidance["requested"] == true {
             section(
                 &mut message,
@@ -953,16 +1115,16 @@ impl Agent {
             );
         }
         if message.is_empty() && !batch.is_empty() {
-            // An urgent request already carried these captions, and the update
-            // that answered it covers them.
-            return Ok(notes::Reply {
-                plan: true,
-                charge: crate::pricing::price(
-                    MODEL,
-                    &json!({"usage":{"input_tokens":0,"output_tokens":0}}),
-                ),
-                text: Ok("{}".into()),
-            });
+            if !extra.explicit_live_request {
+                // An urgent request already carried these captions, and the
+                // update that answered it covers them.
+                return Ok(done(None));
+            }
+            section(
+                &mut message,
+                "Refresh requested",
+                "The user asks to refresh the notes. Check the board and the note against the meeting so far and fix what is missing or wrong.",
+            );
         }
         if message.is_empty() {
             section(
@@ -971,9 +1133,6 @@ impl Agent {
                 "The user changed their personal notes or settings. Update only what follows from that.",
             );
         }
-        let mut cited = late;
-        cited.extend(&edited);
-        cited.extend(&fresh);
         let mut signals = json!({"guidance":guidance(&extra.guidance)});
         if !blank(&state.results) {
             signals["last_results"] = state.results.take();
@@ -989,14 +1148,7 @@ impl Agent {
                 ("unfinished_caption", extra.guidance["interim"].clone()),
             ]),
         );
-        {
-            let mut watched = self.watch.lock();
-            watched.activity = Some((Activity::Thinking, Instant::now()));
-            watched.skipped = false;
-            watched.steered = false;
-            watched.cancelled = false;
-            watched.asked = ids(&cited);
-        }
+        self.begin(&cited, &state.settings);
         let result = self
             .run(
                 &mut state,
@@ -1010,50 +1162,101 @@ impl Agent {
                 },
             )
             .await;
-        self.watch.lock().asked.clear();
         state.sequence += 1;
         diagnostics::log_event(
             app,
             id,
-            json!({"kind":"astra_agent","request_id":state.sequence,"turns":batch.len(),"ok":result.is_ok()}),
+            json!({"kind":"astra_agent","request_id":state.sequence,"turns":cited.len(),"ok":result.is_ok()}),
         );
         let (ended, charge) = result.inspect_err(|_| self.watch.doing(None))?;
         // The message is part of the thread, whatever became of the turn.
         state.seeded = true;
-        self.watch.lock().shown.extend(ids(&cited));
-        let applied = match ended {
-            Ended::Reply(turn, reply) => {
-                let applied = self.apply(&mut state, &turn, &reply, &delta["state"]).await;
-                self.watch.doing(None);
-                if applied.is_err() {
-                    self.shared.owe("memory", charge.clone());
-                    self.shared.settle();
-                }
-                applied?
-            }
-            Ended::Stopped => false,
-        };
+        let accepted = self
+            .accept(
+                &mut state,
+                ended,
+                &delta["state"],
+                "memory",
+                charge.as_ref(),
+            )
+            .await;
         self.watch.doing(None);
-        if applied {
-            let watched = &mut *self.watch.lock();
-            watched.covered.clone_from(&watched.shown);
-        } else {
+        if !accepted? {
             let mut watched = self.watch.lock();
             watched.skipped = true;
             // An explicit request still needs its answer.
             if !watched.cancelled && (extra.guidance["requested"] == true || watched.steered) {
                 drop(watched);
-                self.shared.owe("memory", charge);
-                self.shared.settle();
+                self.bill("memory", charge.as_ref());
                 return Err(transport(astra_codex::deadline()));
             }
         }
-        Ok(notes::Reply {
-            plan: true,
-            charge,
-            // Minuta already applied every change.
-            text: Ok("{}".into()),
-        })
+        Ok(done(charge))
+    }
+
+    fn begin(&self, cited: &[&Value], settings: &Map<String, Value>) {
+        let mut watched = self.watch.lock();
+        watched.activity = Some((Activity::Thinking, Instant::now()));
+        watched.skipped = false;
+        watched.steered = false;
+        watched.cancelled = false;
+        watched.asked = versions(cited);
+        watched.settings.clone_from(settings);
+    }
+
+    fn bill(&self, mode: &'static str, charge: Option<&Charge>) {
+        if let Some(charge) = charge {
+            self.shared.owe(mode, charge.clone());
+        }
+        self.shared.settle();
+    }
+
+    /// Apply the reply of a turn, unless the user stopped that turn. Only an
+    /// accepted update covers captions, and only the versions the turn carried.
+    /// False means that the turn left no update. An error has been billed.
+    async fn accept(
+        &self,
+        state: &mut State,
+        ended: Ended,
+        base: &Value,
+        mode: &'static str,
+        charge: Option<&Charge>,
+    ) -> Result<bool, notes::Failure> {
+        let (asked, cancelled) = {
+            // Nothing can stop or join the turn any more.
+            let watched = &mut *self.watch.lock();
+            let asked = std::mem::take(&mut watched.asked);
+            watched.shown.extend(&asked);
+            (asked, watched.cancelled)
+        };
+        let (turn, reply) = match ended {
+            Ended::Reply(turn, reply) if !cancelled => (turn, reply),
+            _ => return Ok(false),
+        };
+        let applied = match self.config.parse(&reply) {
+            Some(update) => self.apply(state, &turn, &update, base).await,
+            None => {
+                state.invalid = true;
+                Err(notes::Failure::Transient(
+                    crate::i18n::tr(
+                        "Astra returned an unusable update.",
+                        "Astra zwróciła nieprawidłową aktualizację.",
+                    )
+                    .into(),
+                ))
+            }
+        };
+        let own = applied.inspect_err(|_| self.bill(mode, charge))?;
+        let mut watched = self.watch.lock();
+        watched.covered.extend(asked);
+        // The agent knows the wording it chose itself.
+        for (id, version) in own {
+            if let Some(shown) = watched.shown.get_mut(&id) {
+                *shown = version;
+                watched.covered.insert(id, version);
+            }
+        }
+        Ok(true)
     }
 
     /// Bring the note up to date with the saved transcript, then return it.
@@ -1074,6 +1277,18 @@ impl Agent {
             self.watch.doing(None);
             match result {
                 Err(error) if retry_final(&error, retried) => retried = true,
+                // The user prefers the note as it is.
+                Err(error) if self.watch.lock().cancelled => {
+                    let note = self.shared.finished().map_err(|_| error)?;
+                    self.shared.notify(
+                        crate::i18n::tr(
+                            "The final update was skipped. The note may miss the last captions.",
+                            "Pominięto końcową aktualizację. W notatce może brakować ostatnich wypowiedzi.",
+                        )
+                        .into(),
+                    );
+                    return Ok(note);
+                }
                 other => break other?,
             }
         }
@@ -1093,36 +1308,28 @@ impl Agent {
         let mut message = String::from(
             "### Recording stopped\nPatch the board and the meeting note so both match the final corrected transcript. Leave correct sections alone. Return the whole note if Minuta's note is empty. Show no more hints.\n",
         );
-        let edited = spoken(delta.get("edited_turns"));
-        if !edited.is_empty() {
-            section(
-                &mut message,
-                "Corrected captions",
-                &format!("These replace the earlier wording.\n{}", lines(&edited)),
-            );
+        if std::mem::take(&mut state.invalid) {
+            section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
-        let rest = {
-            let shown = &self.watch.lock().shown;
-            spoken(delta.get("document"))
-                .into_iter()
-                .filter(|t| t["turn_id"].as_u64().is_some_and(|id| !shown.contains(&id)))
-                .collect::<Vec<_>>()
-        };
-        if !rest.is_empty() {
-            section(
-                &mut message,
-                &format!("Live transcript {}", span(&rest)),
-                &lines(&rest),
-            );
-        }
-        let mut cited = edited;
-        cited.extend(&rest);
+        let all = spoken(delta.get("document"));
+        let Outstanding {
+            late,
+            edited,
+            fresh,
+        } = self.watch.lock().outstanding(&all, None);
+        section_of(&mut message, "Still to cover", LATE, &late);
+        section_of(&mut message, "Corrected captions", EDITED, &edited);
+        let title = format!("Live transcript {}", span(&fresh));
+        section_of(&mut message, &title, "", &fresh);
+        let mut cited = late;
+        cited.extend(&edited);
+        cited.extend(&fresh);
         let mut signals = json!({"guidance":{"live_hints":false}});
         if !blank(&state.results) {
             signals["last_results"] = state.results.clone();
         }
         let context = state_context(delta, &cited, signals, &state.settings, json!({}));
-        self.watch.doing(Some(Activity::Thinking));
+        self.begin(&cited, &state.settings);
         let (ended, charge) = self
             .run(
                 state,
@@ -1136,14 +1343,21 @@ impl Agent {
                 },
             )
             .await?;
-        self.shared.owe("final", charge);
-        let Ended::Reply(turn, reply) = ended else {
-            return Err(transport(astra_codex::deadline()));
-        };
-        self.watch.lock().shown.extend(ids(&cited));
-        if !self.apply(state, &turn, &reply, &delta["state"]).await? {
-            return Err(transport(astra_codex::disconnected()));
+        if !self
+            .accept(state, ended, &delta["state"], "final", charge.as_ref())
+            .await?
+        {
+            self.bill("final", charge.as_ref());
+            return Err(if self.watch.lock().cancelled {
+                refused(crate::i18n::tr(
+                    "The final update was skipped.",
+                    "Pominięto końcową aktualizację.",
+                ))
+            } else {
+                transport(astra_codex::deadline())
+            });
         }
+        self.bill("final", charge.as_ref());
         Ok(())
     }
 
@@ -1177,7 +1391,8 @@ impl Agent {
         {
             link.title = name;
         }
-        if let Some(message) = closing_message(dir).filter(|_| turns) {
+        let generated = self.shared.generated();
+        if let Some(message) = closing_message(dir, generated.as_deref()).filter(|_| turns) {
             let run = self.run(
                 &mut state,
                 Step {
@@ -1189,10 +1404,9 @@ impl Agent {
                     limit: CLOSING_LIMIT,
                 },
             );
-            closing = run.await.map(|(_, charge)| {
-                self.shared.owe("final", charge);
-                self.shared.settle();
-            });
+            closing = run
+                .await
+                .map(|(_, charge)| self.bill("final", charge.as_ref()));
             // A lost connection must not leave the thread in its live settings.
             state.terminal = None;
             self.connect(&mut state, app, dir, id).await?;
@@ -1250,22 +1464,32 @@ pub fn thread_name(title: &str, id: &str) -> String {
     )
 }
 
-fn closing_message(dir: &Path) -> Option<String> {
+/// None without a note, so an empty meeting ends without a turn.
+fn closing_message(dir: &Path, generated: Option<&str>) -> Option<String> {
     let note = store::saved_summary(dir).ok()?;
-    if note.trim_ascii().is_empty() {
+    if note.trim_ascii().is_empty() && generated.is_none() {
         return None;
     }
     // A recovered transcript has its own file name.
     let transcript = store::transcript_path(dir).ok()?;
+    let summary = if generated.is_some() {
+        " (the user's own version, which takes precedence)"
+    } else {
+        ""
+    };
     let files = [
-        dir.join("Minuta.md"),
-        dir.join("summary.md"),
-        transcript,
-        dir.join("topics.json"),
+        (Some(dir.join("Minuta.md")), ""),
+        (Some(dir.join("summary.md")), summary),
+        (
+            generated.map(|name| dir.join(name)),
+            " (the note from this recording, saved separately)",
+        ),
+        (Some(transcript), ""),
+        (Some(dir.join("topics.json")), ""),
     ]
-    .iter()
-    .filter(|path| path.is_file())
-    .map(|path| format!("- `{}`\n", path.display()))
+    .into_iter()
+    .filter_map(|(path, label)| Some((path.filter(|p| p.is_file())?, label)))
+    .map(|(path, label)| format!("- `{}`{label}\n", path.display()))
     .collect::<String>();
     Some(format!(
         "### Meeting finished\nMinuta saved the final note and closed the live session. The user may continue in this thread from Codex Desktop, where changes to files need their approval.\n\nReply in readable Markdown, not JSON, in the language of the note. Summarize the outcome in a few sentences, list the open questions, and suggest the next steps that fit this folder's instructions. Don't start on them and don't open the files now.\n\nFiles:\n{files}"

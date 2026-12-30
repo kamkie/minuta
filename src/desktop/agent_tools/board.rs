@@ -65,21 +65,69 @@ pub(super) enum BoardOp {
     },
 }
 
-/// Replace names announced by earlier operations of the same call. An ID that
-/// already belongs to the board is never a name.
-pub(super) fn resolve(op: &mut Value, refs: &std::collections::BTreeMap<String, String>) {
-    let swap = |value: &mut Value| {
-        if let Some(id) = value.as_str().and_then(|name| refs.get(name)) {
-            *value = json!(id);
+/// Names that the operations of one call give to their new items.
+#[derive(Default)]
+pub(super) struct Refs {
+    known: std::collections::BTreeMap<String, String>,
+    // Names whose item was refused. They could mean two things.
+    unclear: std::collections::BTreeSet<String>,
+}
+
+impl Refs {
+    /// Replace names announced by earlier operations with the assigned IDs.
+    pub fn resolve(&self, op: &mut Value) -> Result<(), Reject> {
+        let swap = |value: &mut Value| {
+            let Some(name) = value.as_str() else {
+                return Ok(());
+            };
+            if self.unclear.contains(name) {
+                return Err(Reject::invalid(
+                    "unclear_ref",
+                    "The ref of this item was refused. Repeat both with a new ref.",
+                ));
+            }
+            if let Some(id) = self.known.get(name) {
+                *value = json!(id);
+            }
+            Ok(())
+        };
+        let fields = op.as_object_mut().into_iter().flatten();
+        for (key, value) in fields {
+            if key.ends_with("_id") {
+                swap(value)?;
+            } else if key.ends_with("_ids") {
+                value
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(swap)?;
+            }
         }
-    };
-    let Some(op) = op.as_object_mut() else { return };
-    for (key, value) in op {
-        if key.ends_with("_id") {
-            swap(value);
-        } else if key.ends_with("_ids") {
-            value.as_array_mut().into_iter().flatten().for_each(swap);
+        Ok(())
+    }
+
+    /// Refuse a name that already means something else.
+    pub fn reserve(&mut self, name: &str, board: &MeetingTopics) -> Result<(), Reject> {
+        let taken = topic(board, name).is_ok()
+            || question(board, name).is_some()
+            || board
+                .topics
+                .iter()
+                .flat_map(|t| &t.related)
+                .any(|h| h.entry_id == name);
+        if !taken && !self.known.contains_key(name) && !self.unclear.contains(name) {
+            return Ok(());
         }
+        self.unclear.insert(name.to_owned());
+        Err(if taken {
+            Reject::invalid("reserved_ref", "This ref is the ID of an existing item.")
+        } else {
+            Reject::invalid("duplicate_ref", "Give each new item its own ref.")
+        })
+    }
+
+    pub fn name(&mut self, name: &str, id: &str) {
+        self.known.insert(name.to_owned(), id.to_owned());
     }
 }
 

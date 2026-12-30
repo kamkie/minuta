@@ -295,20 +295,25 @@ fn rename_meeting(app: &App, id: String, title: String) -> Result<()> {
 /// Remember the persisted Codex thread of a meeting. An active recording saves
 /// its own copy of the meeting at Stop, so that copy needs the link as well.
 fn link_codex(app: &App, id: &str, thread: &store::CodexThread) -> Result<()> {
-    if let Some(session) = app
-        .recording
-        .lock()
-        .unwrap()
-        .as_mut()
-        .filter(|s| s.meeting.id == id)
-    {
+    let dir = store::folder(&app.root, id)?;
+    let mut recording = app.recording.lock().unwrap();
+    if let Some(session) = recording.as_mut().filter(|s| s.meeting.id == id) {
         session.meeting.set_codex_thread(thread);
     }
-    let dir = store::folder(&app.root, id)?;
     let _guard = app.billing.lock().unwrap();
     let mut meeting = store::read(&dir)?;
     meeting.set_codex_thread(thread);
     store::save(&dir, &meeting)
+}
+
+/// Save the meeting as Stop leaves it. Its copy was taken when the recording
+/// started, so a thread linked since then exists only on disk.
+fn save_stopped(app: &App, dir: &std::path::Path, meeting: &mut Meeting) -> Result<()> {
+    let _guard = app.billing.lock().unwrap();
+    if let Some(thread) = store::read(dir).ok().and_then(|m| m.codex_thread()) {
+        meeting.set_codex_thread(&thread);
+    }
+    store::save(dir, meeting)
 }
 
 fn set_note_selection(
@@ -845,7 +850,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let result = async {
         let dir = store::folder(&app.root, &meeting.id)?;
         diagnostics::capture(&dir, capture_stats);
-        let save = store::save(&dir, &meeting);
+        let save = save_stopped(app, &dir, &mut meeting);
         let rolling_error = if let Some(rolling) = rolling {
             // Persist the latest visible state before waiting on a remote
             // request. The stream and any late correction checkpoint again.
@@ -1119,6 +1124,7 @@ async fn assist(
                 if session.conflicts(&saved) {
                     // The edited note stays in place, next to the new one.
                     let name = store::keep_generated(&dir, &seed)?;
+                    session.kept_beside(&name);
                     store::export(&dir)?;
                     session.notify(localized_format!(
                         crate::i18n::current(),
@@ -1297,7 +1303,9 @@ async fn assist(
             "input_tokens":reply.charge.input,"cached_tokens":reply.charge.cached,"output_tokens":reply.charge.output
         }),
     );
-    if let Some(session) = request.extra.listener.as_ref().and_then(|l| l.session()) {
+    if reply.billed {
+        // Counting it again would report a request that never happened.
+    } else if let Some(session) = request.extra.listener.as_ref().and_then(|l| l.session()) {
         // The tools have already applied this update, so it cannot fail here.
         let charge = reply.charge.clone();
         if let Err(error) = bill_once(app, &dir, &id, |report| {

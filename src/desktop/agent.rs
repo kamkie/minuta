@@ -79,6 +79,16 @@ fn label(activity: Activity) -> &'static str {
     }
 }
 
+/// An eligible caption that no audio batch has covered.
+fn unheard(turn: &Value, seen: &BTreeSet<u64>) -> bool {
+    turn["hidden"] != true
+        && turn["muted"] != true
+        && turn["display_text"].is_null()
+        && turn["turn_id"]
+            .as_u64()
+            .is_some_and(|id| !seen.contains(&id))
+}
+
 impl Desktop {
     pub(super) fn agent(&self) -> Option<&Agent> {
         self.session.drafts.listener.as_ref()?.as_agent()
@@ -188,7 +198,7 @@ impl Desktop {
                 self.session.latest_change_ms,
             );
         }
-        let batch = self.delta_batch().unwrap_or_default();
+        let batch = self.orientation().unwrap_or_default();
         self.log_fields(json!({"kind":"agent_steer","request_id":request}));
         if let Some(live) = &mut self.session.drafts.agent {
             live.steering = true;
@@ -225,6 +235,17 @@ impl Desktop {
         );
     }
 
+    /// Any lane of the agent is at work, including its start and the audio lane.
+    #[cfg(test)]
+    pub(super) fn agent_working(&self) -> bool {
+        let editor = self.session.drafts.agent.as_ref();
+        self.streams.contains_key("memory")
+            || self.agent().is_some_and(|a| a.activity().is_some())
+            || editor
+                .and_then(|a| a.editor.as_ref())
+                .is_some_and(|e| e.running)
+    }
+
     /// A short wait lets corrected captions join the batch being collected.
     pub(super) fn editor_busy(&self, ms: u64) -> bool {
         let editor = self.session.drafts.agent.as_ref();
@@ -257,7 +278,8 @@ impl Desktop {
             return false;
         };
         if editor.off {
-            return false;
+            // Stop waits until a turn cut short has settled.
+            return editor.running;
         }
         if finishing
             && *editor
@@ -265,8 +287,26 @@ impl Desktop {
                 .get_or_insert_with(|| Instant::now() + EDITOR_DRAIN)
                 < Instant::now()
         {
+            // Nothing may change the captions under the final update.
             editor.off = true;
-            return false;
+            lane.close();
+            let running = editor.running;
+            let unheard = assistant::turns(&self.transcript, &self.turns, 0)
+                .iter()
+                .filter(|t| unheard(t, &editor.seen))
+                .filter_map(|t| t["turn_id"].as_u64())
+                .collect::<Vec<_>>();
+            if !unheard.is_empty() {
+                self.message = localized_format!(
+                    crate::i18n::current(),
+                    "Checking the recording took too long. Captions left as recognized: {}.",
+                    "Sprawdzanie nagrania trwało zbyt długo. Napisy bez sprawdzenia: {}.",
+                    unheard.len()
+                );
+                cx.notify();
+            }
+            self.log_fields(json!({"kind":"agent_audio_expired","unheard":unheard}));
+            return running;
         }
         if editor.running {
             return true;
@@ -275,14 +315,7 @@ impl Desktop {
             return false;
         }
         let turns = assistant::turns(&self.transcript, &self.turns, 0);
-        let open = |t: &Value| {
-            t["hidden"] != true
-                && t["muted"] != true
-                && t["display_text"].is_null()
-                && t["turn_id"]
-                    .as_u64()
-                    .is_some_and(|id| !editor.seen.contains(&id))
-        };
+        let open = |t: &Value| unheard(t, &editor.seen);
         let Some(first) = turns.iter().position(open) else {
             return false;
         };
@@ -344,6 +377,9 @@ impl Desktop {
                     return;
                 };
                 editor.running = false;
+                if editor.off {
+                    return;
+                }
                 editor.next = now + pace;
                 let (heard, pending) =
                     result.unwrap_or_else(|e| (Err(crate::notes::Failure::Other(e)), false));

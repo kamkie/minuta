@@ -111,6 +111,15 @@ impl Desktop {
 
     /// Orientation for the next batch, taken with the captions it will cover.
     pub(super) fn delta_batch(&mut self) -> Option<Value> {
+        let batch = self.orientation()?;
+        self.session.drafts.delta.as_mut()?.covered =
+            Some(((*self.lines).clone(), (*self.turns).clone()));
+        Some(batch)
+    }
+
+    /// Current state for a session. A request that is already running keeps
+    /// the captions it covers.
+    pub(super) fn orientation(&mut self) -> Option<Value> {
         let agent = self.agent().is_some();
         let mut delta = self.session.drafts.delta.take()?;
         let mut meeting = Meeting {
@@ -131,22 +140,18 @@ impl Desktop {
             delta.engine.header(&mut meeting)
         };
         let edited = delta.engine.edited(&self.transcript, &self.turns);
-        delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
         self.session.drafts.delta = Some(delta);
-        let mut batch = json!({"state":state,"edited_turns":edited});
-        if agent {
-            // Stays local. The session sends the captions its thread lacks.
-            batch["document"] = json!(assistant::turns(&self.transcript, &self.turns, 0));
-        }
-        Some(batch)
+        Some(if agent {
+            // Stays local. The session knows which captions its thread lacks.
+            json!({"state":state,"document":assistant::turns(&self.transcript, &self.turns, 0)})
+        } else {
+            json!({"state":state,"edited_turns":edited})
+        })
     }
 
     /// Current caption revision, for an agent that only edits captions.
     pub(super) fn transcript_revision(&mut self) -> Option<u64> {
-        let covered = self.session.drafts.delta.as_mut()?.covered.take();
-        let batch = self.delta_batch();
-        self.session.drafts.delta.as_mut()?.covered = covered;
-        batch?["state"]["transcript_rev"].as_u64()
+        self.orientation()?["state"]["transcript_rev"].as_u64()
     }
 
     /// Apply one call completely or leave the meeting unchanged.
@@ -161,7 +166,7 @@ impl Desktop {
         let mut topics = self.topics.clone();
         let mut cards = self.hints.clone();
         let mut run = self.session.hint_run.clone();
-        let out = engine.call(
+        let mut out = engine.call(
             &mut Meeting {
                 topics: &mut topics,
                 transcript: &self.transcript,
@@ -201,6 +206,13 @@ impl Desktop {
                 .collect::<std::collections::BTreeSet<_>>();
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
+            }
+            if !engine.separate_editor && self.agent().is_some() {
+                // The session records the wording that its thread chose.
+                out.reply["captions"] = assistant::turns(&self.transcript, &self.turns, 0)
+                    .into_iter()
+                    .filter(|t| t["turn_id"].as_u64().is_some_and(|id| ids.contains(&id)))
+                    .collect();
             }
             // The note already reflects the agent's own corrections.
             if !engine.separate_editor
