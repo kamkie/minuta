@@ -20,7 +20,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
     GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
-    Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
+    Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
@@ -45,7 +45,7 @@ pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
         localized_format!(lang, "{}m {}s", "{}m {}s", seconds / 60, seconds % 60)
     };
     match pending {
-        None => localized_format!(lang, "Audio {duration} behind", "Audio {duration} w tyle"),
+        None => localized_format!(lang, "{duration} behind", "{duration} w tyle"),
         Some(1) => localized_format!(
             lang,
             "{duration} behind · 1 turn",

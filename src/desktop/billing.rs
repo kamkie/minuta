@@ -35,7 +35,7 @@ fn cache_ratio<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<f64> {
             cached += u128::from(hits);
         }
     }
-    (input > 0).then(|| cached as f64 / input as f64)
+    (input > 0).then_some(cached as f64 / input as f64)
 }
 
 fn tasks(cost: &Value) -> &[Value] {

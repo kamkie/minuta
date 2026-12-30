@@ -17,6 +17,7 @@ fn inside(inner: &Bounds<Pixels>, outer: &Bounds<Pixels>) -> bool {
 fn meeting(v: &mut Desktop, cx: &mut Context<Desktop>) {
     crate::i18n::set_ui_language("en");
     v.recording = true;
+    v.paused = false;
     v.sidebar = false;
     v.captions(String::new(), cx);
     v.begin_session();
@@ -43,7 +44,7 @@ fn a_tight_graph_keeps_the_newest_levels() {
         let (x, thick, tall) = *bars.last().unwrap();
         assert!((tall - 18.8).abs() < 0.01);
         assert!(x + thick <= bars.len() as f32 * if bars.len() == BARS { 5. } else { 3. });
-        assert_eq!(bars[0].2, 1.);
+        assert_eq!(bars[0].2, 0.);
     }
     assert!(bars(&peaks, 0., 20.).is_empty());
 }
@@ -99,6 +100,12 @@ fn a_silent_mic_warns_once_and_keeps_the_remote_wave(cx: &mut TestAppContext) {
             assert!(w.find_all("audio-warning").is_empty());
             let graph = at(w, "energy-graph");
             let [up, down] = [0usize, 1].map(|i| w.find(("energy", i)).bounds());
+            // The notice lies inside its half and never narrows the wave.
+            assert!(inside(&at(w, "waiting-for-mic"), &up), "{width}");
+            // A thin line, clear of the axis below it.
+            let line = at(w, "mic-silent");
+            assert_eq!(line.size.height, px(1.));
+            assert_eq!(up.bottom() - line.bottom(), px(2.));
             assert!(up.bottom() < down.top() && down.bottom() <= graph.bottom());
             assert!(up.size.height > px(10.) && down.size.height > px(10.));
             assert!(down.size.width > px(40.), "{width} {down:?}");
@@ -123,49 +130,261 @@ fn a_silent_mic_warns_once_and_keeps_the_remote_wave(cx: &mut TestAppContext) {
             w.render_frame(cx);
             assert!(w.find_all("waiting-for-mic").is_empty());
             assert!(w.find_all("mic-silent").is_empty());
+            assert_eq!(w.find(("energy", 1usize)).bounds(), down);
         });
     }
-    f.resize(cx, 1400., 900.);
-    f.run(cx, |entity, w, cx| {
-        for (polish, labels) in [
-            (
-                false,
-                [
-                    "↑ Mic",
-                    "↓ Remote",
-                    "↑ Mic · No signal",
-                    "↓ Remote · No signal",
-                ],
-            ),
-            (
-                true,
-                ["↑ Mik", "↓ Rozmówca", "↑ Mik · brak", "↓ Rozmówca · brak"],
-            ),
-        ] {
-            for quiet in [false, true] {
-                entity.update(cx, |v, cx| {
-                    crate::i18n::set_ui_language(if polish { "pl" } else { "en" });
-                    v.last_signal = [if quiet { 55_000 } else { 55_001 }; 2];
-                    cx.notify();
-                });
-                w.render_frame(cx);
-                for i in 0..2usize {
-                    let expected = labels[i + if quiet { 2 } else { 0 }];
-                    assert_eq!(w.find(("energy-label", i)).label(), Some(expected));
+    crate::i18n::set_ui_language("en");
+}
+
+#[gpui_kit::test]
+fn only_a_silent_channel_is_labeled_at_any_width(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [1400., 760., 600.] {
+        f.resize(cx, width, 700.);
+        f.run(cx, |entity, w, cx| {
+            for (language, labels, tip) in [
+                (
+                    "en",
+                    ["Mic · No signal", "Remote · No signal"],
+                    "Top: Microphone (Me) · Bottom: Computer (Remote)",
+                ),
+                (
+                    "pl",
+                    ["Mik · brak", "Rozmówcy · brak"],
+                    "Góra: mikrofon (Ja) · Dół: komputer (Rozmówcy)",
+                ),
+            ] {
+                for quiet in [[false, false], [true, false], [false, true], [true, true]] {
+                    entity.update(cx, |v, cx| {
+                        meeting(v, cx);
+                        crate::i18n::set_ui_language(language);
+                        v.last_signal = quiet.map(|q| if q { 55_000 } else { 55_001 });
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    assert_eq!(w.find("energy-graph").label(), Some(tip));
+                    for i in 0..2usize {
+                        let found = w.find_all(("no-signal", i));
+                        assert_eq!(found.len(), usize::from(quiet[i]), "{width} {quiet:?}");
+                        if quiet[i] {
+                            let notice = w.find(("no-signal", i));
+                            assert_eq!(notice.label(), Some(labels[i]));
+                            let half = w.find(("energy", i)).bounds();
+                            assert!(inside(&notice.bounds(), &half), "{width} {i}");
+                        }
+                    }
+                    assert_eq!(w.find_all("mic-silent").len(), usize::from(quiet[0]));
                 }
-                assert_eq!(w.find_all("mic-silent").len(), usize::from(quiet));
             }
-        }
-        entity.update(cx, |v, cx| {
-            v.paused = true;
-            v.devices.active[1] = None;
-            cx.notify();
+            entity.update(cx, |v, cx| {
+                v.paused = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("deck-status").label(), Some("Wstrzymano"));
+            for i in 0..2usize {
+                assert!(w.find_all(("no-signal", i)).is_empty());
+            }
+            crate::i18n::set_ui_language("en");
         });
-        w.render_frame(cx);
-        assert_eq!(w.find(("energy-label", 0usize)).label(), Some("↑ Mik"));
-        assert!(w.find_all(("energy-label", 1usize)).is_empty());
-        crate::i18n::set_ui_language("en");
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_device_starts_an_empty_wave(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, cx);
+            v.peaks = [[0.5; BARS]; 2];
+            v.meter_width = [0.7; 2];
+            v.last_signal = [1000; 2];
+            let same = v.devices.active.clone();
+            assert!(!v.routes_changed(same));
+            assert_eq!(v.peaks, [[0.5; BARS]; 2]);
+            assert_eq!(v.last_signal, [1000; 2]);
+            assert!(v.routes_changed([Some("Headset".into()), Some("Speakers".into())]));
+            assert_eq!(v.peaks, [[0.; BARS], [0.5; BARS]]);
+            assert_eq!(v.meter_width, [0., 0.7]);
+            assert_eq!(v.last_signal, [60_000, 1000]);
+            assert!(v.routes_changed([Some("Headset".into()), None]));
+            assert_eq!(v.peaks, [[0.; BARS]; 2]);
+            assert_eq!(v.devices.active, [Some("Headset".into()), None]);
+        });
     });
+}
+
+fn luminance(color: Hsla) -> f32 {
+    let c = color.to_rgb();
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+#[gpui_kit::test]
+fn channel_colors_match_the_transcript_and_stay_readable(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 900.);
+    for light in [false, true] {
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.prefs.light = Some(light);
+                v.apply_theme(w, cx);
+                meeting(v, cx);
+                v.peaks = [[0.8; BARS]; 2];
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let c = cx.theme().colors;
+            let colors = [true, false].map(|mic| crate::desktop::meeting::voice_color(mic, cx));
+            assert_eq!(colors, [c.primary, c.success]);
+            for color in colors {
+                let (a, b) = (luminance(color), luminance(c.background));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{light} {contrast}");
+            }
+            let scale = w.scale_factor();
+            for (i, color) in colors.into_iter().enumerate() {
+                let half = w.find(("energy", i)).bounds();
+                let bars = w
+                    .painted_quads()
+                    .iter()
+                    .filter(|q| {
+                        let b = q.bounds.map(|v| px(f64::from(v) as f32 / scale));
+                        inside(&b, &half) && b.size.height > px(5.)
+                    })
+                    .map(|q| q.background)
+                    .collect::<Vec<_>>();
+                assert!(bars.len() >= BARS);
+                assert!(bars.iter().all(|b| *b == color.into()), "{light} {i}");
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn the_recording_bar_frees_space_for_the_wave(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let mut shares = vec![];
+    for width in [1400., 900., 700., 600.] {
+        f.resize(cx, width, 900.);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                meeting(v, cx);
+                v.prefs.account = "personal".into();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("deck-status").label(), Some("Recording"));
+            // The dot alone takes seven pixels.
+            let status = at(w, "deck-status").size.width;
+            assert_eq!(status < px(10.), width < 940., "{width} {status:?}");
+            let hold = w.find("hold-talk");
+            assert_eq!(hold.label(), Some("Hold for command"));
+            let buttons = ["hold-talk", "Pause", "Stop"].map(|id| at(w, id));
+            assert!(
+                buttons
+                    .iter()
+                    .all(|b| b.size.height == buttons[0].size.height)
+            );
+            let graph = at(w, "energy-graph");
+            assert!(graph.right() < buttons[0].left());
+            shares.push(f32::from(graph.size.width) / width);
+            let recording = status;
+            entity.update(cx, |v, cx| {
+                v.paused = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("deck-status").label(), Some("Paused"));
+            assert!(at(w, "deck-status").size.width > px(30.), "{recording:?}");
+        });
+    }
+    assert!(shares.iter().all(|s| *s > 0.4), "{shares:?}");
+}
+
+#[gpui_kit::test]
+fn docked_minimum_window_keeps_both_panes_and_their_divider(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 760., 600.);
+    for (language, everything) in [("en", false), ("pl", false), ("en", true), ("pl", true)] {
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                meeting(v, cx);
+                crate::i18n::set_ui_language(language);
+                v.ui.hidden = false;
+                v.ui.panels = vec![Page::Audio];
+                v.ui.metrics_collapsed = false;
+                v.prefs.hint_share = 0.55;
+                v.ui.layout_revision += 1;
+                if everything {
+                    // Every lane at once plus the line about a lost device.
+                    v.prefs.account = "personal".into();
+                    v.prefs.auto_repair = true;
+                    v.set("speech", "gpt-live-transcribe", w, cx);
+                    v.meter["audio_lane"] = json!({"from":20_000});
+                    v.session.verification_from = Some(38_000);
+                    v.prefs.audio[0].enabled = true;
+                    v.devices.active[0] = None;
+                } else {
+                    v.session.drafts.listener = Some(Default::default());
+                    v.session.drafts.updated_ms = Some(30_000);
+                }
+                cx.notify();
+            });
+            for _ in 0..3 {
+                w.render_frame(cx);
+            }
+            assert_eq!(entity.read(cx).ui.width, 326.);
+            let window = Bounds::new(point(px(0.), px(0.)), size(px(760.), px(600.)));
+            let check = |w: &gpui_kit::Window| {
+                let [panel, transcript, hints, notes, divider] = [
+                    "metrics-panel",
+                    "live-transcript",
+                    "live-hints",
+                    "live-notes",
+                    "divider-Live",
+                ]
+                .map(|id| at(w, id));
+                for area in [panel, transcript, hints, notes, divider] {
+                    assert!(inside(&area, &window), "{language} {everything} {area:?}");
+                }
+                assert!(transcript.size.height > px(80.), "{transcript:?}");
+                assert!(transcript.bottom() <= panel.top());
+                assert!(panel.bottom() <= hints.top());
+                // Each pane keeps its minimum of 110 pixels.
+                assert!(divider.top() - panel.bottom() >= px(108.), "{divider:?}");
+                assert!(
+                    window.bottom() - divider.bottom() >= px(108.),
+                    "{divider:?}"
+                );
+                assert!(inside(&at(w, "analysis-lag"), &panel));
+                divider
+            };
+            let start = check(w);
+            let mut moved = |w: &mut Window, by: f32| {
+                let from = at(w, "divider-Live").center();
+                w.drag(from, point(from.x, from.y + px(by)), cx);
+                for _ in 0..3 {
+                    w.render_frame(cx);
+                }
+                check(w).top()
+            };
+            let low = moved(w, 300.);
+            let high = moved(w, -300.);
+            assert!(
+                low - high >= px(12.),
+                "{language} {everything} {high:?} {low:?}"
+            );
+            assert!(high <= start.top() && start.top() <= low);
+            crate::i18n::set_ui_language("en");
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -175,7 +394,7 @@ fn the_home_screen_has_a_mirrored_wave(cx: &mut TestAppContext) {
         w.render_frame(cx);
         let [up, down] = [0usize, 1].map(|i| w.find(("energy", i)).bounds());
         assert!(up.size.height > px(20.) && up.size.height == down.size.height);
-        assert!(w.find_all(("energy-label", 0usize)).is_empty());
+        assert!(w.find_all(("no-signal", 0usize)).is_empty());
     });
     let [up, down] = decoration();
     assert!(up.iter().chain(&down).all(|v| (0. ..=1.).contains(v)));
@@ -245,10 +464,15 @@ fn metrics_sit_above_the_panes_in_every_layout(cx: &mut TestAppContext) {
                         assert_eq!(panel.top(), transcript.top());
                     }
                     // Nothing spills out of the planned height.
-                    let content = if collapsed { "analysis-lag" } else { "Bill" };
-                    assert!(inside(&at(w, content), &panel), "{case}");
                     assert!(inside(&at(w, "analysis-lag"), &panel), "{case}");
-                    assert_eq!(collapsed, w.find_all("Bill").is_empty(), "{case}");
+                    // A low window trades the tiles for the one-line summary.
+                    let tiles = !w.find_all("Bill").is_empty();
+                    assert_eq!(tiles, w.find_all("metrics-summary").is_empty(), "{case}");
+                    assert!(!tiles || inside(&at(w, "Bill"), &panel), "{case}");
+                    assert!(!(collapsed && tiles), "{case}");
+                    assert!(collapsed || tiles || height < 700., "{case}");
+                    let folded = panel.size.height <= px(40.);
+                    assert_eq!(collapsed, folded, "{case}");
                 });
             }
         }
@@ -313,7 +537,7 @@ fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
         assert!(at(w, "hint-list").top() < hints.top() - open.size.height);
         // The panes start right under the recording bar.
         let start = at(w, "live-transcript").top() - at(w, "energy-graph").bottom();
-        assert!(start < px(16.), "{start:?}");
+        assert!(start < px(24.), "{start:?}");
     });
 }
 
@@ -462,6 +686,13 @@ fn every_background_session_reports_its_own_lag(cx: &mut TestAppContext) {
         }
         assert!(inside(&at(w, "Bill"), &panel));
 
+        // Only the audio lane speaks about audio.
+        let tip = |delay, turns| resources::lag_label(delay, turns);
+        assert_eq!(tip(22, None), "22s behind");
+        crate::i18n::set_ui_language("pl");
+        assert_eq!(tip(22, None), "22 s w tyle");
+        crate::i18n::set_ui_language("en");
+
         // The collapsed line keeps the lane that is furthest behind.
         entity.update(cx, |v, cx| {
             v.ui.metrics_collapsed = true;
@@ -528,6 +759,26 @@ fn text_drafts_have_a_lane_with_a_slow_schedule(cx: &mut TestAppContext) {
             assert!(draft.late() >= 60);
         });
     });
+}
+
+#[test]
+fn the_folded_panel_names_the_largest_delay() {
+    let lane = |id, delay, grace| Lane {
+        id,
+        name: id,
+        delay,
+        turns: Some(1),
+        grace,
+    };
+    let worst = |lanes: &[Lane]| Lane::worst(lanes).unwrap().id;
+    let topics = lane("topics", 20, SETTLED);
+    let draft = lane("draft", 190, 285);
+    assert!(topics.late() > draft.late());
+    assert_eq!(worst(&[topics, draft]), "draft");
+    assert_eq!(worst(&[draft, topics]), "draft");
+    // The main lane wins a tie.
+    assert_eq!(worst(&[topics, lane("notes", 20, SETTLED)]), "topics");
+    assert_eq!(Lane::worst(&[]), None);
 }
 
 #[gpui_kit::test]

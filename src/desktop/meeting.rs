@@ -51,6 +51,12 @@ pub(super) fn overlaps(rows: &[store::TranscriptTurn]) -> Vec<Option<(u64, u64)>
     groups
 }
 
+/// The transcript and the recording graph share one color for each channel.
+pub(super) fn voice_color(mic: bool, cx: &App) -> Hsla {
+    let c = cx.theme().colors;
+    if mic { c.primary } else { c.success }
+}
+
 fn time_range(
     turn: &store::TranscriptTurn,
     span: store::TurnSpan,
@@ -58,11 +64,7 @@ fn time_range(
     cx: &App,
 ) -> impl IntoElement {
     let c = cx.theme().colors;
-    let color = if span.source == 0 {
-        c.primary
-    } else {
-        c.foreground
-    };
+    let color = voice_color(span.source == 0, cx);
     let short = |ms: u64| format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60);
     let at = |ms: u64| format!("{}.{:03}", short(ms), ms % 1000);
     let tip = format!(
@@ -926,12 +928,12 @@ impl Desktop {
                 let person = if split {
                     div().text_xs().text_color(c.muted_foreground)
                 } else {
+                    let mic = turns
+                        .get(i)
+                        .and_then(|row| row.span)
+                        .map_or_else(|| live::local(speaker), |span| span.source == 0);
                     div()
-                        .text_color(if live::local(speaker) {
-                            c.primary
-                        } else {
-                            c.foreground
-                        })
+                        .text_color(voice_color(mic, cx))
                         .font_weight(FontWeight::BOLD)
                 }
                 .truncate()
@@ -1384,8 +1386,9 @@ impl Desktop {
             .flex_shrink_0()
             .px_2p5()
             .mt_2p5()
+            .pb(px(6.))
             .child(self.deck(width, h, cx));
-        let mut header_height = if h <= 700. { 99. } else { 117. };
+        let mut header_height = if h <= 700. { 105. } else { 123. };
         if let Some(warning) = self.audio_warning(cx) {
             head = head.child(warning);
             header_height += 22.;
@@ -1398,21 +1401,23 @@ impl Desktop {
         } else {
             width / 2.
         };
-        let (metrics, metrics_height) = match self.metrics_panel(side_width, cx) {
+        let body = (h - header_height).max(1.);
+        // The panes keep their minimum height and some travel for the divider.
+        let panes = if a && n && !self.ui.folded && !wide {
+            222. + 16.
+        } else {
+            112.
+        };
+        let most = if narrow && (a || n) { 0.75 } else { 1. };
+        let room = body * most - panes - 2.;
+        let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
             Some((panel, height)) => (Some(panel), height + 2.),
             None => (None, 0.),
         };
-        let body = (h - header_height).max(1.);
-        // Stacked panes keep their minimum height under an expanded panel.
         let share = if !narrow {
             1.
         } else if metrics.is_some() {
-            let panes = if a && n && !self.ui.folded {
-                222.
-            } else {
-                112.
-            };
-            ((metrics_height + panes) / body).clamp(0.65, 0.75)
+            ((metrics_height + panes) / body).clamp(0.65, most.max(0.65))
         } else {
             0.65
         };

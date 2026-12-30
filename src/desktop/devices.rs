@@ -216,7 +216,7 @@ impl Desktop {
                 let Some((active, failed)) = active.filter(|_| v.recording) else {
                     return;
                 };
-                v.devices.active = active;
+                v.routes_changed(active);
                 let ids = choices(&v.prefs.audio, &v.devices.inventory);
                 let desired = ids.each_ref().map(|group| group.first().cloned());
                 if (!failed && desired == v.devices.active)
@@ -237,15 +237,9 @@ impl Desktop {
                         }
                         match result {
                             Ok(Ok(actual)) => {
-                                for (i, key) in actual.iter().enumerate() {
-                                    if *key != v.devices.active[i] {
-                                        v.last_signal[i] = v.ms();
-                                    }
-                                }
-                                if actual != v.devices.active {
+                                if v.routes_changed(actual) {
                                     v.log("audio_switched");
                                 }
-                                v.devices.active = actual;
                             }
                             Ok(Err(message)) => {
                                 v.message = message;

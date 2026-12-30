@@ -95,7 +95,7 @@ Open **Audio** and drag a device higher in its list or use the arrows. Minuta sa
 
 Minuta checks for changes every two seconds during setup and recording. A missing device keeps its rank and appears as **Offline**. Use × to forget it. Recording can start with one working channel. If all devices disconnect during a meeting, Minuta keeps the recording clock running and resumes capture when audio returns. Gaps during a switch can contain silence.
 
-The recording bar draws both channels around one line. Your microphone grows up in green and computer audio grows down in blue, with the newest sound on the right. The thin meter at the right edge spans −60 to 0 dBFS with fast attack and gradual decay. A channel without sound for five seconds shows **No signal**. If the microphone has stayed silent since the start, the red label asks you to check it. Computer audio stays visible meanwhile.
+The recording bar draws both channels around one line, with the newest sound on the right. Your microphone grows up in the blue of **Me** in the transcript. Computer audio grows down in the green of the other speakers. The thin meter at the right edge spans −60 to 0 dBFS with fast attack and gradual decay. A channel without sound for five seconds shows **No signal**, or an icon when space is short. If the microphone has stayed silent since the start, the red label asks you to check it. Computer audio stays visible meanwhile.
 
 ### Mixed languages and vocabulary
 

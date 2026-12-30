@@ -1146,6 +1146,32 @@ impl Desktop {
         }
     }
 
+    /// The first caption that Topics took without live notes. Notes can be
+    /// switched on while such a request is under way.
+    fn missed_notes(&self) -> Option<usize> {
+        let drafts = &self.session.drafts;
+        if !self.prefs.auto_notes || drafts.listener.is_some() || drafts.delta.is_some() {
+            return None;
+        }
+        self.turns
+            .iter()
+            .zip(self.lines.iter())
+            .position(|(row, line)| {
+                !row.hidden()
+                    && !row.private_audio
+                    && !live::muted_line(line)
+                    && drafts.covered.contains(&row.turn_id)
+                    && !drafts.noted.contains(&row.turn_id)
+            })
+    }
+    /// Without new speech nothing else would bring those captions to the notes.
+    fn schedule_missed_notes(&mut self) {
+        if self.recording && !self.session.finishing && self.missed_notes().is_some() {
+            self.session.refresh_board = true;
+            self.session.note_due = Some(self.ms());
+        }
+    }
+
     fn batch_listening(&self, ms: u64, note_due: bool) -> bool {
         self.mode() == Mode::Device
             && (self.topics.memory["phase"] == "listening" || self.session.remote_batch || self.session.drafts.listener.is_some())
@@ -1372,12 +1398,17 @@ impl Desktop {
             )
         } else if mode == "memory" {
             self.session.retry_analysis_at = None;
-            let (batch, mut first, cursor, more) =
+            let (mut batch, mut first, cursor, more) =
                 batch(&snapshot, &self.turns, &self.topics.memory);
             let refresh = std::mem::take(&mut self.session.refresh_board);
             self.session.update_highlights = refresh || self.prefs.auto_notes;
             if refresh {
                 first = first.saturating_sub(3);
+                if let Some(missed) = self.missed_notes().filter(|i| *i < first) {
+                    first = missed;
+                    let rows = &self.turns[..cursor.len()];
+                    batch = turns(&snapshot, rows, first.saturating_sub(12));
+                }
             } else if first == cursor.len() && self.session.note_due.is_none() && !suggest {
                 self.last_analysis = snapshot.clone();
                 return Ok(());
@@ -2616,6 +2647,7 @@ impl Desktop {
             self.session.note_due.get_or_insert(now);
         }
         self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes;
+        self.schedule_missed_notes();
         self.session.retry_analysis_at =
             Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));
         true
@@ -2804,6 +2836,7 @@ impl Desktop {
             if self.session.update_highlights {
                 drafts.noted.extend(ids);
             }
+            self.schedule_missed_notes();
         }
         if self.auto_audio_repair() && (self.recording || self.session.pending_repair) {
             crate::quality::merge_audio_checks(&mut self.session.audio_checks, audio_checks);
@@ -3086,6 +3119,98 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn notes_enabled_during_a_request_catch_up_in_silence(cx: &mut gpui_kit::TestAppContext) {
+        use crate::desktop::A;
+        use std::time::Duration;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        // The second round loses the first notes refresh on the way.
+        for fail in [false, true] {
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    crate::i18n::set_ui_language("en");
+                    v.captions(String::new(), cx);
+                    v.recording = true;
+                    v.begin_session();
+                    v.streams.clear();
+                    v.prefs.analysis = true;
+                    v.prefs.automatic = true;
+                    v.prefs.auto_notes = false;
+                    v.prefs.auto_repair = false;
+                    v.topics = Default::default();
+                    v.last_analysis.clear();
+                    v.meter = json!({"ms":60_000});
+                    let text = (1..=6)
+                        .map(|i| format!("[00:0{i}] Ada · Point {i}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    v.captions(text, cx);
+                    let sent = |v: &super::Desktop| super::Sent {
+                        mode: "memory",
+                        tag: v.session.active["memory"],
+                        rows: v.turns.clone(),
+                        snapshot: v.transcript.clone(),
+                        goal: String::new(),
+                        before: vec![],
+                        active: vec![],
+                        first: 0,
+                        cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                        more: false,
+                    };
+                    let reply = || {
+                        let text = json!({"phase":"listening","changes":[],"hints":[]}).to_string();
+                        crate::AssistReply {
+                            text,
+                            suggested_title: None,
+                        }
+                    };
+                    let notes = |v: &super::Desktop, cx: &gpui_kit::App| {
+                        let lanes = v.lanes(cx);
+                        lanes
+                            .iter()
+                            .find(|l| l.id == "notes-lag")
+                            .map(|l| l.label())
+                    };
+                    v.meter["ms"] = json!(80_000);
+                    v.automate(Duration::ZERO, w, cx);
+                    assert!(v.streams.contains_key("memory"));
+                    assert!(!v.session.update_highlights);
+                    v.click(A::NoteTime("1".into()), w, cx);
+                    let request = sent(v);
+                    v.complete(request, Ok(reply()), w, cx);
+                    assert_eq!(notes(v, cx).as_deref(), Some("Notes: 1m 19s · 6t"));
+                    assert_eq!(v.missed_notes(), Some(0));
+
+                    // Nobody speaks. The next tick asks for the missing notes.
+                    v.meter["ms"] = json!(81_000);
+                    v.automate(Duration::ZERO, w, cx);
+                    assert!(v.streams.contains_key("memory"));
+                    assert!(v.session.update_highlights);
+                    if fail {
+                        let request = sent(v);
+                        let offline = crate::notes::Failure::Transient("offline".into());
+                        v.complete(request, Err(offline), w, cx);
+                        assert!(v.session.retry_analysis_at.is_some());
+                        v.session.retry_analysis_at = Some(std::time::Instant::now());
+                        v.automate(Duration::ZERO, w, cx);
+                        assert!(v.streams.contains_key("memory"));
+                        assert!(v.session.update_highlights);
+                    }
+                    let request = sent(v);
+                    v.complete(request, Ok(reply()), w, cx);
+                    assert_eq!(notes(v, cx).as_deref(), Some("Notes: Caught up"));
+                    let requests = v.session.next_request;
+                    for ms in [82_000, 90_000, 120_000] {
+                        v.meter["ms"] = json!(ms);
+                        v.automate(Duration::ZERO, w, cx);
+                    }
+                    assert!(v.streams.is_empty());
+                    assert_eq!(v.session.next_request, requests);
+                });
+            });
+        }
     }
 
     #[gpui_kit::test]

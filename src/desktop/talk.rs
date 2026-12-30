@@ -20,6 +20,14 @@ pub(super) enum Destination {
     Note,
 }
 
+/// How much of its name a hold button shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TalkLabel {
+    Full,
+    Short,
+    Icon,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub ms: u64,
@@ -177,13 +185,12 @@ impl Desktop {
         destination: Destination,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        self.talk_control(destination, false, cx)
+        self.talk_control(destination, TalkLabel::Full, cx)
     }
-    /// The recording bar drops the text of its command button when space is short.
     pub(super) fn talk_control(
         &self,
         destination: Destination,
-        compact: bool,
+        size: TalkLabel,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let active = self
@@ -204,6 +211,7 @@ impl Desktop {
             tr("Hold for command", "Polecenie głosowe")
         };
         let c = cx.theme().colors;
+        let command = destination == Destination::Command;
         row()
             .id(match destination {
                 Destination::Question => "hold-ask",
@@ -217,7 +225,7 @@ impl Desktop {
             .flex_shrink_0()
             .gap_1()
             .px_2()
-            .h(px(23.))
+            .h(px(if command { view::DECK_BUTTON } else { 23. }))
             .bg(if active {
                 c.success.opacity(0.25)
             } else {
@@ -225,9 +233,21 @@ impl Desktop {
             })
             .text_color(if active { c.success } else { c.primary })
             .text_xs()
-            .child(view::icon(Glyph::Mic, 14., cx))
-            .when(!compact, |d| d.child(label))
-            .when(destination == Destination::Command, |d| {
+            // Without its text a microphone would read as a mute button.
+            .child(view::icon(
+                if size == TalkLabel::Full {
+                    Glyph::Mic
+                } else {
+                    Glyph::Sparkles
+                },
+                14.,
+                cx,
+            ))
+            .when(size == TalkLabel::Full, |d| d.child(label))
+            .when(size == TalkLabel::Short, |d| {
+                d.child(tr("Command", "Polecenie"))
+            })
+            .when(command, |d| {
                 let tip = tr(
                     "Hold and speak a private command for the assistant",
                     "Przytrzymaj i wypowiedz prywatne polecenie dla asystenta",

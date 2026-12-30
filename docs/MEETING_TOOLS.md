@@ -95,7 +95,7 @@ Hints and questions use the same meeting context. A private question can stream 
 
 ## Hold for command
 
-During recording, hold **Hold for command** in the recording bar, speak and release to send. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
+During recording, hold **Hold for command** in the recording bar, speak and release to send. In a small window the button reads **Command** or shows only its icon. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
 
 Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
 

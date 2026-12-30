@@ -1,5 +1,7 @@
 use super::*;
 use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
+/// One height for every button in the recording bar.
+pub(super) const DECK_BUTTON: f32 = 28.;
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
@@ -663,15 +665,17 @@ impl Desktop {
                         c.success
                     }),
             )
-            // The narrowest bar leaves its room to the graph. Pause and Resume
-            // still tell the state.
-            .when(!live || width > 430. || self.busy.is_some(), |d| {
-                d.child(
-                    div()
-                        .text_size(px(if width < 400. { 11. } else { 13. }))
-                        .child(label),
-                )
-            })
+            // Below full width the red dot alone means recording.
+            .when(
+                !live || self.paused || width >= 900. || self.busy.is_some(),
+                |d| {
+                    d.child(
+                        div()
+                            .text_size(px(if width < 400. { 11. } else { 13. }))
+                            .child(label),
+                    )
+                },
+            )
             .id("deck-status")
             .test_support()
             .aria_label(label);
@@ -683,11 +687,16 @@ impl Desktop {
         let mut deck = div()
             .flex()
             .flex_shrink_0()
-            .rounded(px(if live { 15. } else { 21. }))
             .text_color(c.foreground)
             .border_1()
             .border_color(c.border)
-            .bg(c.primary.opacity(0.08));
+            .map(|d| {
+                if live {
+                    d.rounded_md().bg(c.popover)
+                } else {
+                    d.rounded(px(21.)).bg(c.primary.opacity(0.08))
+                }
+            });
         let wave_h = if live {
             if tight { 37. } else { 47. }
         } else {
@@ -696,28 +705,34 @@ impl Desktop {
         let available = self.busy.is_none();
         if live {
             let pause = if self.paused { t("Resume") } else { t("Pause") };
-            let mut actions = row().gap(px(if narrow { 4. } else { 9. }));
+            let mut actions = row().flex_shrink_0().gap(px(if narrow { 4. } else { 6. }));
             if self.analysis_enabled() && !self.paused {
-                let compact = width < 900.;
-                actions = actions.child(self.talk_control(talk::Destination::Command, compact, cx));
+                let size = if narrow {
+                    talk::TalkLabel::Icon
+                } else if width < 900. {
+                    talk::TalkLabel::Short
+                } else {
+                    talk::TalkLabel::Full
+                };
+                actions = actions.child(self.talk_control(talk::Destination::Command, size, cx));
             }
             for (id, text) in [(A::Pause, pause), (A::Stop, t("Stop"))] {
                 let stop = id == A::Stop;
                 actions = actions.child(
                     self.control(id, text, false, available, cx)
-                        .rounded_full()
-                        .h(px(if narrow { 32. } else { 39. }))
-                        .px(px(if narrow { 8. } else { 16. }))
-                        .text_size(px(if narrow { 12. } else { 13. }))
-                        .when(stop, |b| b.danger())
+                        .rounded_md()
+                        .h(px(DECK_BUTTON))
+                        .px(px(if narrow { 8. } else { 12. }))
+                        .text_xs()
+                        .map(|b| if stop { b.danger() } else { b.bg(c.secondary) })
                         .label(text),
                 );
             }
             deck = deck
                 .items_center()
-                .gap(px(if narrow { 6. } else { 18. }))
+                .gap(px(if narrow { 8. } else { 14. }))
                 .h(px(if tight { 49. } else { 63. }))
-                .px(px(if narrow { 8. } else { 17. }))
+                .px(px(if narrow { 8. } else { 12. }))
                 .child(status)
                 .child(clock);
             if let Some(talk) = &self.session.talk {
@@ -728,8 +743,7 @@ impl Desktop {
                         .overflow_hidden(),
                 );
             } else {
-                let legend = !narrow && width > 500.;
-                deck = deck.child(self.energy_graph(wave_h, legend, cx).flex_1());
+                deck = deck.child(self.energy_graph(wave_h, narrow, cx).flex_1());
             }
             deck.child(actions)
         } else {

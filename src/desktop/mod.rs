@@ -423,6 +423,8 @@ impl Desktop {
                 c.muted_foreground = rgb(0xabbcd0).into();
             } else {
                 c.secondary_active = rgb(0xdceafb).into();
+                // Speaker names use this green as text on white.
+                c.success = rgb(0x15803d).into();
             }
             c.primary = rgb(if dark { 0x88c8ec } else { 0x1556db }).into();
             c.tab_bar = c.background;

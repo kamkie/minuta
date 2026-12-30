@@ -36,11 +36,7 @@ impl Lane {
     }
     fn worst(lanes: &[Self]) -> Option<Self> {
         // max_by_key keeps the last of equal items. Prefer the main lane.
-        lanes
-            .iter()
-            .rev()
-            .max_by_key(|l| (l.late(), l.delay))
-            .copied()
+        lanes.iter().rev().max_by_key(|l| l.delay).copied()
     }
     pub fn label(&self) -> String {
         resources::lane_label(self.name, self.delay, self.turns)
@@ -76,10 +72,18 @@ fn bars(peaks: &[f32; BARS], width: f32, height: f32) -> Vec<(f32, f32, f32)> {
         .enumerate()
         .map(|(i, p)| {
             let thick = (pitch * 0.62).max(1.5);
-            let tall = (height * p.clamp(0., 1.) * 0.94).max(1.);
+            let tall = height * p.clamp(0., 1.) * 0.94;
             (i as f32 * pitch, thick, tall)
         })
         .collect()
+}
+
+/// Only the available space chooses the layout, never the values.
+fn kpi_columns(width: f32) -> usize {
+    if width >= 516. { 4 } else { 2 }
+}
+fn kpi_height(width: f32) -> f32 {
+    (4 / kpi_columns(width)) as f32 * (TILE + GAP) - GAP
 }
 
 /// A calm wave for the home screen.
@@ -100,7 +104,11 @@ fn wave(peaks: [f32; BARS], up: bool, color: Hsla) -> impl IntoElement {
         |_, _, _| {},
         move |area, _, w, _| {
             let (width, height) = (f32::from(area.size.width), f32::from(area.size.height));
+            // Silence leaves only the axis.
             for (x, thick, tall) in bars(&peaks, width, height) {
+                if tall < 0.5 {
+                    continue;
+                }
                 let top = if up { height - tall } else { 0. };
                 let bar = Bounds::new(
                     point(area.left() + px(x), area.top() + px(top)),
@@ -130,6 +138,21 @@ impl Desktop {
         self.meter_width = [0.; 2];
     }
 
+    /// A new device starts with an empty graph. Tells if any route changed.
+    pub(super) fn routes_changed(&mut self, active: [Option<String>; 2]) -> bool {
+        let mut changed = false;
+        for (i, key) in active.iter().enumerate() {
+            if *key != self.devices.active[i] {
+                changed = true;
+                self.peaks[i] = [0.; BARS];
+                self.meter_width[i] = 0.;
+                self.last_signal[i] = self.ms();
+            }
+        }
+        self.devices.active = active;
+        changed
+    }
+
     fn silent(&self, channel: usize) -> bool {
         self.recording
             && !self.paused
@@ -138,18 +161,17 @@ impl Desktop {
                 || self.ms().saturating_sub(self.last_signal[channel]) >= 5000)
     }
 
-    /// Microphone up, computer down, around one axis.
+    /// Microphone up, computer down, in the colors of their transcript names.
     pub(super) fn energy_graph(
         &self,
         height: f32,
-        legend: bool,
+        narrow: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + Styled + use<> {
         let c = cx.theme().colors;
         let live = self.recording;
         let peaks = if live { self.peaks } else { decoration() };
-        let colors = [c.success, c.primary];
-        let mut halves = column().flex_1().h_full();
+        let mut halves = column().flex_1().min_w_0().h_full();
         let mut levels = column().w(px(4.)).h_full().flex_shrink_0();
         let axis = || div().h(px(1.)).w_full().flex_shrink_0().bg(c.border);
         for i in 0..2 {
@@ -157,6 +179,7 @@ impl Desktop {
                 halves = halves.child(axis());
                 levels = levels.child(axis());
             }
+            let color = super::meeting::voice_color(i == 0, cx);
             let off = live && self.devices.active[i].is_none();
             halves = halves.child(
                 div()
@@ -167,19 +190,22 @@ impl Desktop {
                     .min_h_0()
                     .w_full()
                     .when(off, |d| d.opacity(0.35))
-                    .child(wave(peaks[i], i == 0, colors[i]))
-                    .when(i == 0 && self.silent(0), |d| {
-                        d.child(
-                            div()
-                                .id("mic-silent")
-                                .test_support()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(2.))
-                                .bg(c.danger.opacity(0.45)),
-                        )
+                    .child(wave(peaks[i], i == 0, color))
+                    .when(self.silent(i), |d| {
+                        d.when(i == 0, |d| {
+                            d.child(
+                                div()
+                                    .id("mic-silent")
+                                    .test_support()
+                                    .absolute()
+                                    .bottom(px(2.))
+                                    .left_0()
+                                    .w_full()
+                                    .h(px(1.))
+                                    .bg(c.danger.opacity(0.3)),
+                            )
+                        })
+                        .child(self.silence(i, narrow, cx))
                     }),
             );
             levels = levels.child(
@@ -188,97 +214,75 @@ impl Desktop {
                     .w_full()
                     .bg(c.secondary)
                     .when(i == 0, |d| d.justify_end())
-                    .child(
-                        div()
-                            .w_full()
-                            .bg(colors[i])
-                            .h(relative(self.meter_width[i])),
-                    ),
+                    .child(div().w_full().bg(color).h(relative(self.meter_width[i]))),
             );
         }
+        let tip = tr(
+            "Top: Microphone (Me) · Bottom: Computer (Remote)",
+            "Góra: mikrofon (Ja) · Dół: komputer (Rozmówcy)",
+        );
         row()
             .id("energy-graph")
             .test_support()
+            .aria_label(tip)
             .items_stretch()
             .w_full()
             .min_w_0()
             .h(px(height))
             .overflow_hidden()
-            .rounded_lg()
-            .border_1()
-            .border_color(c.border)
-            .bg(c.background.opacity(0.45))
-            .px_1p5()
-            .gap_1p5()
-            .when(live && legend, |d| d.child(self.energy_legend(cx)))
-            .when(live && !legend && self.waiting_for_mic(), |d| {
-                d.child(
-                    self.mic_warning(cx)
-                        .self_center()
-                        .child(icon(Glyph::Mic, 13., cx).text_color(c.danger)),
-                )
-            })
+            .gap(px(10.))
             .child(halves)
-            .when(live, |d| d.child(levels))
+            .when(live, |d| {
+                d.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                    .child(levels)
+            })
     }
 
-    fn mic_warning(&self, cx: &App) -> impl IntoElement + Styled + ParentElement + use<> {
-        let text = t("No microphone signal yet. Check that your microphone is on.");
-        div()
-            .id("waiting-for-mic")
-            .test_support()
-            .aria_label(text)
-            .flex_shrink_0()
-            .text_color(cx.theme().colors.danger)
-            .tooltip(move |w, cx| Tooltip::new(text).build(w, cx))
-    }
-
-    fn energy_legend(&self, cx: &App) -> Div {
+    /// Five silent seconds leave the newest end of this half empty, so the
+    /// notice sits there and never moves the bars.
+    fn silence(&self, channel: usize, narrow: bool, cx: &App) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
-        // One width for both states keeps the bars still when a voice pauses.
-        let mut d = column()
-            .w(px(if self.prefs.polish { 92. } else { 102. }))
-            .h_full()
-            .flex_shrink_0()
-            .text_size(px(10.5))
-            .line_height(px(13.));
-        let rows = [
-            (
-                tr("↑ Mic", "↑ Mik"),
-                tr("↑ Mic · No signal", "↑ Mik · brak"),
-                c.success,
-                c.danger,
-            ),
-            (
-                tr("↓ Remote", "↓ Rozmówca"),
-                tr("↓ Remote · No signal", "↓ Rozmówca · brak"),
-                c.primary,
-                c.muted_foreground,
-            ),
-        ];
-        for (i, (name, quiet, color, warning)) in rows.into_iter().enumerate() {
-            let slot = row().flex_1().min_h_0();
-            if self.devices.active[i].is_none() {
-                d = d.child(slot);
-                continue;
-            }
-            let silent = self.silent(i);
-            let label = if silent { quiet } else { name };
-            let text = div()
-                .truncate()
-                .text_color(if silent { warning } else { color })
-                .child(label);
-            d = d.child(if i == 0 && self.waiting_for_mic() {
-                slot.child(self.mic_warning(cx).child(text))
-            } else {
-                slot.child(
-                    text.id(("energy-label", i))
-                        .test_support()
-                        .aria_label(label),
-                )
-            });
-        }
-        d
+        let (label, color, glyph) = if channel == 0 {
+            let label = tr("Mic · No signal", "Mik · brak");
+            (label, c.danger, Glyph::MicOff)
+        } else {
+            let label = tr("Remote · No signal", "Rozmówcy · brak");
+            (label, c.muted_foreground, Glyph::VolumeX)
+        };
+        let waiting = channel == 0 && self.waiting_for_mic();
+        let help = if waiting {
+            t("No microphone signal yet. Check that your microphone is on.")
+        } else {
+            label
+        };
+        let notice = if waiting {
+            div().id("waiting-for-mic")
+        } else {
+            div().id(("no-signal", channel))
+        };
+        row()
+            .absolute()
+            .inset_0()
+            .justify_end()
+            // Clear of the silent baseline.
+            .when(channel == 0, |d| d.pb(px(3.)))
+            .child(
+                notice
+                    .test_support()
+                    .aria_label(help)
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .line_height(px(13.))
+                    .text_color(color)
+                    .tooltip(move |w, cx| Tooltip::new(help).build(w, cx))
+                    .map(|d| {
+                        if narrow {
+                            d.child(icon(glyph, 13., cx).text_color(color))
+                        } else {
+                            d.child(label)
+                        }
+                    }),
+            )
     }
 
     /// Every session that follows the conversation, main lane first.
@@ -516,9 +520,11 @@ impl Desktop {
     }
 
     /// The panel and its exact height, so the panes below can share the rest.
+    /// An open panel gives up its tiles, then its labels, to fit into `room`.
     pub(super) fn metrics_panel(
         &self,
         width: f32,
+        room: f32,
         cx: &Context<Self>,
     ) -> Option<(impl IntoElement + use<>, f32)> {
         if !self.prefs.metrics {
@@ -527,7 +533,14 @@ impl Desktop {
         let c = cx.theme().colors;
         let inner = (width - 2. * PAD).max(1.);
         let lanes = self.lanes(cx);
-        let open = !self.ui.metrics_collapsed;
+        let astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
+        let base = 16. + HEADER;
+        let pills = (!lanes.is_empty()).then(|| self.lane_rows(&lanes, inner, cx));
+        let short = base + pills.as_ref().map_or(0., |(_, tall)| GAP + tall);
+        let line = if astra { GAP + LINE } else { 0. };
+        let full = short + line + GAP + kpi_height(inner);
+        let open = !self.ui.metrics_collapsed && short <= room;
+        let tiles = open && full <= room;
         let title = format!("{} {}", if open { "▾" } else { "▸" }, t("Metrics"));
         let mut name = left_row().gap_2().child(
             heading(title.clone(), c.muted_foreground)
@@ -535,7 +548,7 @@ impl Desktop {
                 .test_support()
                 .aria_label(title.to_uppercase()),
         );
-        if !open {
+        if !tiles {
             let summary = super::billing::summary(&self.meter["costs"]);
             name = name.child(
                 div()
@@ -558,7 +571,6 @@ impl Desktop {
                 .px_0()
                 .child(name),
         );
-        let mut height = 16. + HEADER;
         let mut d = column().px(px(PAD)).py_2().gap(px(GAP)).bg(c.popover);
         if open {
             let shown = self.ui.visible(Page::Costs) && self.ui.bill;
@@ -572,25 +584,30 @@ impl Desktop {
                     .child(t("Details"))
                     .child(icon(Glyph::ChevronDown, 13., cx)),
             );
+            if !tiles {
+                header = header.children(self.agent_stop(cx));
+            }
             d = d.child(header);
-            if self.session.drafts.listener.is_some() && self.analysis_enabled() {
+            if tiles && astra {
                 d = d.child(self.astra_line(cx));
-                height += GAP + LINE;
             }
-            if !lanes.is_empty() {
-                let (pills, tall) = self.lane_rows(&lanes, inner, cx);
-                d = d.child(pills);
-                height += GAP + tall;
+            d = d.children(pills.map(|(pills, _)| pills));
+            if tiles {
+                d = d.child(self.kpi_grid(inner, cx));
             }
-            let (grid, tall) = self.kpi_grid(inner, cx);
-            d = d.child(grid);
-            height += GAP + tall;
         } else {
             header = header
                 .children(Lane::worst(&lanes).map(|l| self.lane_pill(l, cx).flex_shrink_0()))
                 .children(self.agent_stop(cx));
             d = d.child(header);
         }
+        let height = if tiles {
+            full
+        } else if open {
+            short
+        } else {
+            base
+        };
         let panel = d
             .id("metrics-panel")
             .test_support()
@@ -655,15 +672,12 @@ impl Desktop {
         (d, count * 24. - 4.)
     }
 
-    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> (Button, f32) {
+    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> Button {
         let c = cx.theme().colors;
         let data = &self.meter["costs"];
         let metrics = super::billing::meeting_metrics(data, self.ms());
         let hit = super::billing::cache_share(data);
-        // Only the available space chooses the layout, never the values.
-        let columns = if width >= 516. { 4 } else { 2 };
-        let rows = metrics.len() / columns;
-        let height = rows as f32 * (TILE + GAP) - GAP;
+        let columns = kpi_columns(width);
         let mut grid = column().w_full().gap(px(GAP));
         for (r, group) in metrics.chunks(columns).enumerate() {
             let mut line = row().w_full().gap(px(GAP));
@@ -728,14 +742,12 @@ impl Desktop {
         }
         let details = t("Costs and response times");
         let shown = self.ui.visible(Page::Costs) && self.ui.bill;
-        let button = self
-            .control(A::Bill, details, false, true, cx)
+        self.control(A::Bill, details, false, true, cx)
             .toggled(shown)
             .w_full()
-            .h(px(height))
+            .h(px(kpi_height(width)))
             .p_0()
-            .child(grid);
-        (button, height)
+            .child(grid)
     }
 
     /// A missing or replaced device. Mere silence is shown in the graph.
