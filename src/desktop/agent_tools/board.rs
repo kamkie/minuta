@@ -184,7 +184,7 @@ pub(super) fn topic(board: &MeetingTopics, id: &str) -> Result<usize, Reject> {
         .topics
         .iter()
         .position(|t| !id.is_empty() && topic_key(t) == id)
-        .ok_or_else(|| Reject::invalid("unknown_topic", "Call get_state for current topic IDs."))
+        .ok_or_else(|| Reject::invalid("unknown_topic", "Use a current topic ID."))
 }
 
 fn topic_item(id: &str) -> String {
@@ -633,12 +633,8 @@ pub(super) fn apply(
             answer_quote,
             speaker_independent,
         } => {
-            let (at, n) = question(board, &question_id).ok_or_else(|| {
-                Reject::invalid(
-                    "unknown_question",
-                    "Call get_state for current question IDs.",
-                )
-            })?;
+            let (at, n) = question(board, &question_id)
+                .ok_or_else(|| Reject::invalid("unknown_question", "Use a current question ID."))?;
             guard_open(&board.topics[at])?;
             let q = &board.topics[at].questions[n];
             let id = q.question_id.clone();

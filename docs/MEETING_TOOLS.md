@@ -182,7 +182,7 @@ With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes,
 
 Older profiles retain these modes until you select a new assistant.
 
-- **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Expand **Working note** or **Details** below Topics in Live notes to read it. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
 - **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
 
 ### Astra Agent

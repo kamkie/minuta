@@ -10,12 +10,16 @@ pub(super) enum NotesSection {
     Topics,
     Goal,
     References,
+    Working,
+    Details,
 }
 
 pub(super) struct NotesView {
     personal_closed: bool,
     topics_closed: bool,
     pub(super) goal_open: bool,
+    working_open: bool,
+    details_open: bool,
     scroll: ScrollHandle,
     editor: ScrollAnchor,
     pub selected: ScrollAnchor,
@@ -27,6 +31,8 @@ impl Default for NotesView {
             personal_closed: false,
             topics_closed: false,
             goal_open: false,
+            working_open: false,
+            details_open: false,
             editor: ScrollAnchor::for_handle(scroll.clone()),
             selected: ScrollAnchor::for_handle(scroll.clone()),
             scroll,
@@ -137,6 +143,8 @@ impl Desktop {
             NotesSection::Topics => &mut state.topics_closed,
             NotesSection::Goal => &mut state.goal_open,
             NotesSection::References => &mut self.ui.references,
+            NotesSection::Working => &mut state.working_open,
+            NotesSection::Details => &mut state.details_open,
         };
         *toggle = !*toggle;
         if section == NotesSection::Goal {
@@ -471,20 +479,63 @@ impl Desktop {
             }
         }
         if ai && self.live_drafts(cx) {
+            let writing = self
+                .session
+                .drafts
+                .writing
+                .then(|| self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
             if let Some(text) = self.session.drafts.working() {
-                body = body
-                    .child(self.small(tr("Astra · working draft", "Astra · szkic roboczy")))
-                    .child(TextView::markdown("astra-draft", text));
+                let (overview, details) = store::note_parts(&text);
+                let layer = |text: &str| {
+                    let text = text
+                        .replace(store::NOTE_MARKER, "")
+                        .replace(store::DETAIL_MARKER, "");
+                    (!text.trim().is_empty()).then_some(text)
+                };
+                let (overview, details) = (layer(overview), layer(details));
+                body = body.child(
+                    self.note_section(
+                        NotesSection::Working,
+                        t("Working note").into(),
+                        !state.working_open,
+                        cx,
+                    )
+                    .children(writing),
+                );
+                if let Some(text) = overview.filter(|_| state.working_open) {
+                    body = body.child(
+                        column()
+                            .id("working-note")
+                            .test_support()
+                            .flex_shrink_0()
+                            .child(TextView::markdown("astra-draft", text)),
+                    );
+                }
+                if let Some(text) = details {
+                    body = body.child(self.note_section(
+                        NotesSection::Details,
+                        t("Details").into(),
+                        !state.details_open,
+                        cx,
+                    ));
+                    if state.details_open {
+                        body = body.child(
+                            column()
+                                .id("working-details")
+                                .test_support()
+                                .flex_shrink_0()
+                                .child(TextView::markdown("astra-draft-details", text)),
+                        );
+                    }
+                }
+            } else {
+                body = body.children(writing);
             }
             if self.session.drafts.unavailable() {
                 body = body.child(self.small(tr(
                     "Live drafts stopped. The final note will use the latest available text.",
                     "Szkice zatrzymane. Notatka końcowa uwzględni najnowszy tekst.",
                 )));
-            }
-            if self.session.drafts.writing {
-                body =
-                    body.child(self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
             }
         }
         panel.child(body)

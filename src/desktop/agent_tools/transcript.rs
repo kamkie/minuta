@@ -1,6 +1,6 @@
 //! Reversible wording corrections proposed by the agent. The recognized text
 //! stays in raw_text, so evidence quotes survive every correction.
-use super::{Ledger, Meeting, Op, Reject, conversation, fingerprint};
+use super::{Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
 use crate::store::{Correction, Resegmentation, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +51,28 @@ pub(super) fn hash(row: &TranscriptTurn, line: &str) -> u64 {
         row.mixed_voices,
         label,
     ))
+}
+
+/// The state an operation depends on. The speaker is separate, so that a first
+/// attribution leaves operations on the unchanged caption valid. Attribution
+/// and mute rules are checked against the current row in any case.
+pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
+    let (stamp, speaker, _) = crate::desktop::actions::split_line(line);
+    let settled = !row.mixed_voices && !speaker.is_empty() && !crate::live::unattributed(speaker);
+    Mark {
+        content: fingerprint(&(
+            &row.raw_text,
+            row.visible(),
+            row.manual_edit.is_some(),
+            &row.resegment,
+            &row.dialogue,
+            &row.audio_file,
+            row.span,
+            row.private_audio,
+            stamp,
+        )),
+        speaker: settled.then(|| fingerprint(&speaker)),
+    }
 }
 
 /// Only the agent's own corrections can be revised by another one.
@@ -120,9 +142,10 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
     next
 }
 
-// Compare the full Unicode stream, including marks and symbols. Only spacing
-// and sentence punctuation at a cut can vary. A separator next to a number
-// belongs to that number even when the caption ends there.
+// Compare the full Unicode stream, including marks and symbols. Sentence
+// punctuation can move to another word boundary, spacing can vary only at a
+// cut. A separator next to a number belongs to that number even when the
+// caption ends there.
 #[derive(Default)]
 struct Wording {
     body: String,
@@ -190,19 +213,38 @@ impl Wording {
         if a.is_numeric() && b.is_numeric() {
             return false;
         }
-        let spaceless = |c: char| {
-            matches!(
-                c.script(),
-                Script::Han
-                    | Script::Hiragana
-                    | Script::Katakana
-                    | Script::Thai
-                    | Script::Lao
-                    | Script::Khmer
-                    | Script::Myanmar
-            )
-        };
-        !a.is_alphanumeric() || !b.is_alphanumeric() || spaceless(a) || spaceless(b)
+        !a.is_alphanumeric() || !b.is_alphanumeric() || Self::spaceless(a) || Self::spaceless(b)
+    }
+
+    fn spaceless(c: char) -> bool {
+        matches!(
+            c.script(),
+            Script::Han
+                | Script::Hiragana
+                | Script::Katakana
+                | Script::Thai
+                | Script::Lao
+                | Script::Khmer
+                | Script::Myanmar
+        )
+    }
+
+    // Word boundaries away from the cuts. A space marks one whatever sentence
+    // punctuation comes with it. Punctuation without a space joins its
+    // neighbors, as in a domain name, unless their script writes no spaces.
+    fn boundaries(&self) -> std::collections::BTreeMap<usize, &str> {
+        self.gaps
+            .iter()
+            .filter_map(|(&at, gap)| {
+                if gap.contains(char::is_whitespace) {
+                    return Some((at, " "));
+                }
+                let (left, right) = self.body.split_at(at);
+                let before = left.chars().rev().find(|&c| !is_combining_mark(c))?;
+                let after = right.chars().next()?;
+                (!Self::spaceless(before) && !Self::spaceless(after)).then_some((at, gap.as_str()))
+            })
+            .collect()
     }
 
     fn conserved(mut self, mut other: Self) -> bool {
@@ -216,7 +258,7 @@ impl Wording {
             self.gaps.remove(at);
             other.gaps.remove(at);
         }
-        self.gaps == other.gaps
+        self.boundaries() == other.boundaries()
     }
 }
 

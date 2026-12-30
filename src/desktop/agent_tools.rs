@@ -103,30 +103,58 @@ fn fingerprint(value: &impl Serialize) -> u64 {
     hash.finish()
 }
 
+/// One observed version of an item.
+#[derive(Clone, Copy, PartialEq)]
+struct Mark {
+    content: u64,
+    // The attributed speaker of a caption, None while it has no single one.
+    speaker: Option<u64>,
+}
+
+impl From<u64> for Mark {
+    fn from(content: u64) -> Self {
+        Self {
+            content,
+            speaker: None,
+        }
+    }
+}
+
+impl Mark {
+    /// The caption only gained its speaker.
+    fn settles(self, old: Self) -> bool {
+        self.content == old.content && old.speaker.is_none()
+    }
+}
+
 /// Revisions of one entity. Comparing content catches edits made by the user,
 /// speech recognition and other agents without hooks at every call site.
 #[derive(Clone, Default)]
 struct Ledger {
     rev: u64,
-    // Content and the revision of its last change. Removed items keep the
-    // revision of their removal, so a stale write cannot bring them back.
-    items: BTreeMap<String, (Option<u64>, u64)>,
+    // Content and the revision of its last conflicting change. Removed items
+    // keep the revision of their removal, so a stale write cannot bring them
+    // back.
+    items: BTreeMap<String, (Option<Mark>, u64)>,
 }
 
 impl Ledger {
-    fn observe(&mut self, items: impl Iterator<Item = (String, u64)>) {
+    fn observe<M: Into<Mark>>(&mut self, items: impl Iterator<Item = (String, M)>) {
         let next = self.rev + 1;
-        let mut current = items.collect::<BTreeMap<_, _>>();
+        let mut current = items
+            .map(|(key, mark)| (key, mark.into()))
+            .collect::<BTreeMap<_, Mark>>();
         let mut changed = false;
         for (key, item) in &mut self.items {
-            let hash = current.remove(key);
-            if item.0 != hash {
-                *item = (hash, next);
+            let mark = current.remove(key);
+            if item.0 != mark {
+                let settled = item.0.zip(mark).is_some_and(|(old, new)| new.settles(old));
+                *item = (mark, if settled { item.1 } else { next });
                 changed = true;
             }
         }
-        for (key, hash) in current {
-            self.items.insert(key, (Some(hash), next));
+        for (key, mark) in current {
+            self.items.insert(key, (Some(mark), next));
             changed = true;
         }
         if changed {
@@ -140,7 +168,7 @@ impl Ledger {
             Some((_, rev)) if *rev > base => Err(Reject::new(
                 Status::Stale,
                 "target_changed",
-                format!("Changed at revision {rev}. Read it with get_state and retry."),
+                format!("Changed at revision {rev}. Check its current state before retrying."),
             )),
             _ => Ok(()),
         }
@@ -256,7 +284,7 @@ impl Engine {
             m.rows
                 .iter()
                 .zip(m.transcript.lines())
-                .map(|(r, l)| (transcript::key(r.turn_id), transcript::hash(r, l))),
+                .map(|(r, l)| (transcript::key(r.turn_id), transcript::mark(r, l))),
         );
         self.board.observe(board::items(m.topics));
         self.hints.observe(cues::items(m.topics, m.hints));
@@ -598,7 +626,7 @@ impl Engine {
             self.transcript.observe(
                 rows.iter()
                     .zip(m.transcript.lines())
-                    .map(|(r, l)| (transcript::key(r.turn_id), transcript::hash(r, l))),
+                    .map(|(r, l)| (transcript::key(r.turn_id), transcript::mark(r, l))),
             );
             // The agent knows its own wording.
             for (row, line) in rows.iter().zip(m.transcript.lines()) {
