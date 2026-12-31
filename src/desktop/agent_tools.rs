@@ -658,13 +658,19 @@ impl Engine {
                     engine.notes.fresh(&key, base)?;
                 }
                 let mut unresolved = Vec::new();
-                if let note::NoteOp::UpsertSection {
-                    layer: note::Layer::Details,
-                    markdown,
-                    ..
-                } = &mut op
-                {
-                    *markdown = sources.render_generated(markdown, m.transcript, &mut unresolved);
+                let mut render = |text: &mut String| {
+                    *text = sources.render_generated(text, m.transcript, &mut unresolved);
+                };
+                match &mut op {
+                    note::NoteOp::SetTitle { title } => render(title),
+                    note::NoteOp::SetTldr { markdown } => render(markdown),
+                    note::NoteOp::UpsertSection {
+                        heading, markdown, ..
+                    } => {
+                        render(heading);
+                        render(markdown);
+                    }
+                    note::NoteOp::RemoveSection { .. } => {}
                 }
                 let mut receipt = engine.note.apply(op)?;
                 if !unresolved.is_empty() {

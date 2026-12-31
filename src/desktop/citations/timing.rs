@@ -153,8 +153,8 @@ impl Citations<'_> {
         Some(Value::Array(spans))
     }
 
-    // Resolve only the machine citations in generated Details. Existing
-    // Markdown and hand-written times pass through unchanged.
+    // Generated notes can be complete Markdown documents or individual
+    // fields. User-authored notes and archived Markdown bypass this step.
     pub fn details(&self, text: &str, transcript: &str) -> String {
         self.render_generated(text, transcript, &mut Vec::new())
     }
@@ -173,16 +173,32 @@ impl Citations<'_> {
         let mut rest = text;
         while let Some((before, token)) = rest.split_once("[[t") {
             out.push_str(before);
-            let Some((id, quote, tail)) = token.split_once("]]").and_then(|(body, tail)| {
-                let (id, quote) = body.split_once(':')?;
-                let id = id.parse::<u64>().ok()?;
-                (!quote.contains('\n')).then_some((id, quote, tail))
-            }) else {
+            let digits = token.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 && !token.starts_with(':') {
                 out.push_str("[[t");
                 rest = token;
                 continue;
+            }
+            let (number, after_id) = token.split_at(digits);
+            let Some(body) = after_id.strip_prefix(':') else {
+                rest = after_id.strip_prefix("]]").unwrap_or(after_id);
+                continue;
+            };
+            // A broken opener cannot consume another reference or the prose
+            // between them. Drop just the opener and resume scanning.
+            let Some((quote, tail)) = body
+                .split_once("]]")
+                .filter(|(quote, _)| !quote.contains(['\n', '\r']) && !quote.contains("[[t"))
+            else {
+                rest = body;
+                continue;
             };
             let quote = quote.trim();
+            let Ok(id) = number.parse::<u64>() else {
+                out.push_str(quote);
+                rest = tail;
+                continue;
+            };
             let interval = self.positions.get(&id).and_then(|&i| {
                 let row = &self.rows[i];
                 if !quote.is_empty() && (row.supports(quote) || row.visible().contains(quote)) {
@@ -194,8 +210,26 @@ impl Citations<'_> {
             if interval.is_none_or(|time| time.approximate) {
                 unresolved.push(json!({"turn_id":id,"quote":quote}));
             }
+            // A prefix is a timestamp slot. Inside a sentence the model
+            // can use the excerpt itself as the object of a verb.
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            let inline = line.chars().any(char::is_alphanumeric) && !line.contains(quote);
+            if inline {
+                for c in quote.chars() {
+                    if matches!(c, '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+            }
             if let Some(interval) = interval {
+                if inline {
+                    out.push_str(" (");
+                }
                 out.push_str(&interval.label());
+                if inline {
+                    out.push(')');
+                }
             }
             rest = tail;
         }

@@ -3041,6 +3041,37 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_preserve_inline_measurements_and_clean_generated_layers() {
+    let mut live = aligned(&["420 square metres", "Survey complete"]);
+    let reply = note(
+        &mut live,
+        0,
+        json!([
+            {"op":"set_title","title":"[[t2:Survey complete]] Results"},
+            {"op":"set_tldr","markdown":"Ada measured [[t1:420 square metres]]."},
+            {"op":"upsert_section","layer":"note","heading":"[[t2:Survey complete]] Overview","section_id":"lot","markdown":"[[t1:420 square metres]] · The lot measures 420 square metres."},
+            {"op":"upsert_section","layer":"details","heading":"[[t2:Survey complete]] Survey","section_id":"lot","markdown":"[[t1:foo · Ada agreed. [[t2:Survey complete]]"}
+        ]),
+    );
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let saved = live.engine.note.render();
+    assert!(!saved.contains("[[t"), "{saved}");
+    assert!(
+        saved.contains("Ada measured 420 square metres (00:00–00:01)."),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("foo · Ada agreed. Survey complete (00:01–00:02)"),
+        "{saved}"
+    );
+    let body = "At 09:00 see [[topic]].\nBen reported [[t1:420 square metres]].";
+    assert_eq!(
+        crate::desktop::render_details(body, &live.transcript, &live.rows),
+        "At 09:00 see [[topic]].\nBen reported 420 square metres (00:00–00:01)."
+    );
+}
+
+#[test]
 fn timeline_citations_keep_the_source_when_a_join_grows() {
     use crate::desktop::citations::Citations;
     let mut live = aligned(&["Review", "three entries", "tomorrow"]);

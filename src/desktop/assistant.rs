@@ -3111,7 +3111,7 @@ impl Desktop {
                 self.session.drafts.title = data["title"]
                     .as_str()
                     .and_then(|s| s.lines().next())
-                    .map(String::from);
+                    .map(|s| citations::render_details(s, &prefix, &self.turns[..end]));
                 self.session.drafts.updated_ms = Some(self.ms());
                 self.session.drafts.ready = Some(crate::notes::Draft {
                     speech: crate::notes::speech(&prefix, &self.turns[..end]),

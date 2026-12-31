@@ -28,12 +28,7 @@ pub(crate) fn final_sources(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
 
 /// Astra Live can return a complete document instead of section patches.
 pub(crate) fn render_details(note: &str, text: &str, rows: &[TranscriptTurn]) -> String {
-    let marker = crate::store::DETAIL_MARKER;
-    let Some((overview, details)) = note.split_once(marker) else {
-        return note.to_owned();
-    };
-    let rendered = Citations::new(rows).details(details, text);
-    format!("{overview}{marker}{rendered}")
+    Citations::new(rows).details(note, text)
 }
 
 pub(super) struct Citations<'a> {
