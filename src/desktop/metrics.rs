@@ -342,7 +342,6 @@ impl Desktop {
         let notes = board && self.prefs.auto_notes && !astra;
         let draft = !astra && self.live_drafts(cx) && !drafts.unavailable();
         let editor = analysis && self.audio_lane();
-        let serial = editor && self.prefs.agent_audio == agent::AgentAudio::Single;
         let [mut main, mut noted, mut drafted, mut heard] = [(); 4].map(|_| Queue::default());
         let mut now = self.ms();
         for (i, (row, line)) in self.turns.iter().zip(self.lines.iter()).enumerate() {
@@ -360,17 +359,14 @@ impl Desktop {
             for (queue, waiting) in [
                 (
                     &mut main,
-                    board
-                        && !skipped
-                        && (!drafts.covered.contains(&row.turn_id)
-                            || serial && self.audio_pending(row)),
+                    board && !skipped && !drafts.covered.contains(&row.turn_id),
                 ),
                 (&mut noted, notes && !drafts.noted.contains(&row.turn_id)),
                 (
                     &mut drafted,
                     draft && !drafts.drafted.contains(&row.turn_id),
                 ),
-                (&mut heard, editor && !serial && self.audio_pending(row)),
+                (&mut heard, editor && self.audio_pending(row)),
             ] {
                 if waiting {
                     queue.add(i, start);
@@ -441,7 +437,7 @@ impl Desktop {
             let name = tr("Draft", "Szkic");
             lanes.push(text("draft-lag", name, &drafted, 285));
         }
-        if editor && !serial {
+        if editor {
             lanes.push(audio("audio-lag", "Audio", heard.oldest, SETTLED));
         } else if let Some(lane) = self.meter["audio_lane"].as_object() {
             // A pass every 20 seconds reads speech settled for six.

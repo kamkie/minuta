@@ -72,6 +72,8 @@ pub(super) struct MeetingSession {
     pub rename: bool,
     /// Stop reported an error, even if the message is gone by now.
     pub stop_failed: bool,
+    /// The last update after Stop had its one repeat.
+    pub stop_retried: bool,
     pub suggested: String,
     pub image: Option<Vec<u8>>,
     pub files: Vec<documents::Reference>,

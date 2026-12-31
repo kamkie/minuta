@@ -301,6 +301,24 @@ pub async fn reinterpret_astra(
     read_clip(pcm, settings, None, bill).await
 }
 
+/// A mono 24 kHz clip as a WAV file.
+pub(super) fn clip_wav(pcm: &[i16]) -> Result<Vec<u8>> {
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            ..crate::audio::SPEC
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    for &sample in pcm {
+        writer.write_sample(sample).map_err(|e| e.to_string())?;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    Ok(wav.into_inner())
+}
+
 pub async fn read_clip(
     pcm: &[i16],
     settings: &Settings,
@@ -310,21 +328,7 @@ pub async fn read_clip(
     if settings.private_meeting {
         return Err(tr("Private meeting", "Spotkanie prywatne").into());
     }
-    let mut wav = std::io::Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(
-        &mut wav,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 24000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    for &sample in pcm {
-        writer.write_sample(sample).map_err(|e| e.to_string())?;
-    }
-    writer.finalize().map_err(|e| e.to_string())?;
+    let wav = clip_wav(pcm)?;
     let interval = [1, 0, pcm.len() as u64 / 24];
     let (mut prompt, schema) =
         astra_api::instructions(&[interval], &[], &settings.languages, &settings.keywords);
@@ -334,13 +338,9 @@ pub async fn read_clip(
     }
     let mut server = astra_codex::Server::start().await?;
     let response = if provisional.is_some() {
-        server
-            .command_clip(wav.into_inner(), prompt, schema, &mut bill)
-            .await?
+        server.command_clip(wav, prompt, schema, &mut bill).await?
     } else {
-        server
-            .transcribe(wav.into_inner(), prompt, schema, &mut bill)
-            .await?
+        server.transcribe(wav, prompt, schema, &mut bill).await?
     };
     single_reading(&response, interval)
 }

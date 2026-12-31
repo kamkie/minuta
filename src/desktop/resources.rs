@@ -560,8 +560,11 @@ pub(super) fn t(key: &str) -> &str {
         "Temporary session. Nothing saved in Codex Desktop." => {
             "Sesja tymczasowa bez zapisu w Codex Desktop."
         }
-        "Saved as text. Audio is checked separately, one session at a time." => {
-            "Zapis tekstowy. Audio jest sprawdzane osobno, po jednej sesji naraz."
+        "One session hears speech and voice commands and updates everything. Codex Desktop keeps the clips." => {
+            "Jedna sesja słucha rozmowy i poleceń głosowych oraz aktualizuje wszystko. Codex Desktop zachowuje te nagrania."
+        }
+        "One session hears speech and voice commands and updates everything. Nothing saved in Codex Desktop." => {
+            "Jedna sesja słucha rozmowy i poleceń głosowych oraz aktualizuje wszystko. Bez zapisu w Codex Desktop."
         }
         "Saved in Codex Desktop (~/.codex)." => "Zapis w Codex Desktop (~/.codex).",
         "Codex thread" => "Wątek Codex",

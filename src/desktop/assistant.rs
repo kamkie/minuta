@@ -2471,7 +2471,8 @@ impl Desktop {
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
-                    && self.retry_analysis("transient_error", run.as_ref(), cx)
+                    && (self.retry_analysis("transient_error", run.as_ref(), cx)
+                        || self.retry_last_clips())
                 {
                     return;
                 }
