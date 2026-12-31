@@ -3226,7 +3226,7 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
 fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for case in ["pause", "refused", "stop", "cloud", "muted"] {
+    for case in ["pause", "refused", "stop", "cloud", "muted", "switch"] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, true, true);
         capture(&dir);
@@ -3277,7 +3277,7 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
             } else {
                 server.send(json!({"id":req["id"],"result":{}})).await;
             }
-            if case == "muted" {
+            if matches!(case, "muted" | "switch") {
                 assert!(server.receive().await.is_none());
                 return;
             }
@@ -3326,6 +3326,41 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
         });
         f.until(cx, idle);
         assert_eq!(agent.covered().len(), 2);
+        assert!(!agent.listened().contains(&3));
+        if case == "switch" {
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentAudio("ephemeral".into()), w, cx)
+            });
+            f.until(cx, idle);
+            let mut lane = attach_lane(&f, &agent);
+            let editor = f.rt.spawn(async move {
+                lane.isolate().await;
+                let p = lane
+                    .respond("turn/start", json!({"turn":{"id":"correction"}}))
+                    .await;
+                assert_eq!(lane_clips(&p), [3]);
+                lane.finish("correction", "completed").await;
+                assert!(lane.receive().await.is_none());
+            });
+            spin(&f);
+            act(&f, cx, |v, w, cx| {
+                assert!(v.drive_editor(w, cx), "staged clip still needs a review")
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, w, cx| assert!(!v.drive_editor(w, cx)));
+            assert!(
+                agent
+                    .replay_events()
+                    .iter()
+                    .any(|(_, e)| e["event"] == "accepted"
+                        && e["task"] == "corrections"
+                        && e["audio"] == json!([3]))
+            );
+            end(&f, cx, agent);
+            f.rt.block_on(script).unwrap();
+            f.rt.block_on(editor).unwrap();
+            continue;
+        }
         if case == "muted" {
             act(&f, cx, |v, w, cx| {
                 let mut lines = (*v.lines).clone();
@@ -3356,6 +3391,7 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
         }
         stop(&f, cx);
         assert_eq!(agent.covered().len(), 3);
+        assert!(agent.listened().contains(&3));
         drop(agent);
         f.rt.block_on(script).unwrap();
     }

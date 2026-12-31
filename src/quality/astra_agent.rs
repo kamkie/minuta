@@ -1112,9 +1112,9 @@ impl Agent {
         }
         state.heard.insert(clip);
         state.unreviewed.insert(clip);
-        let mut watch = self.watch.lock();
-        watch.staged.insert(clip);
-        watch.listened.insert(clip);
+        // The editor can take over before any reply. Only an accepted
+        // review transfers a clip to the set the editor skips.
+        self.watch.lock().staged.insert(clip);
         true
     }
 
@@ -1133,7 +1133,7 @@ impl Agent {
         self.watch.lock().texts.clone()
     }
 
-    /// Captions the meeting thread answered while it received the clips.
+    /// Clips reviewed by an accepted single-session update.
     pub fn listened(&self) -> BTreeSet<u64> {
         let state = self.watch.lock();
         state.listened.difference(&state.texts).copied().collect()
@@ -2246,7 +2246,7 @@ impl Agent {
         // delivery independently even if an injected row was since muted.
         watched.staged.clear();
         if state.effective.audio == AgentAudio::Single {
-            watched.listened.extend(asked.keys());
+            watched.listened.extend(audio);
         } else {
             watched.texts.extend(asked.keys());
         }
