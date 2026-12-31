@@ -2563,6 +2563,129 @@ async fn stop_abandons_a_model_that_never_loads() {
     ended(&loads).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_recording_reuses_the_loaded_model_and_nothing_else() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let warm = crate::cohere::Warm::default();
+    let first = Take::new(crate::cohere::ID);
+    let load = || vec![(None, true)];
+    let (engine, _, loads) =
+        crate::cohere::mock::launch(&warm, &first.feed, first.dir.path(), load());
+    first
+        .record(
+            &spoken(&[3000]),
+            Lane::Local,
+            Some(engine.clone()),
+            None,
+            None,
+        )
+        .await;
+    first.feed.lock().unwrap().error = Some("Storage error".into());
+    warm.park(engine);
+    assert!(warm.parked());
+
+    let second = Take::new(crate::cohere::ID);
+    let (engine, _, unused) =
+        crate::cohere::mock::launch(&warm, &second.feed, second.dir.path(), load());
+    assert!(
+        !warm.parked(),
+        "one worker is never shared by two recordings"
+    );
+    second
+        .record(
+            &spoken(&[6000]),
+            Lane::Local,
+            Some(engine.clone()),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!((loads.load(SeqCst), unused.load(SeqCst)), (1, 0));
+    let texts = |t: &Take| t.heard().into_iter().map(|(_, s)| s).collect::<Vec<_>>();
+    assert_eq!(texts(&first), ["Phrase 3."]);
+    assert_eq!(texts(&second), ["Phrase 6."]);
+    assert_eq!(second.feed.lock().unwrap().warning(), None);
+
+    // The process died while it was idle. The next recording loads again.
+    engine.break_worker().await;
+    warm.park(engine);
+    let third = Take::new(crate::cohere::ID);
+    let (engine, ..) = crate::cohere::mock::launch(&warm, &third.feed, third.dir.path(), load());
+    third
+        .record(&spoken(&[9000]), Lane::Local, Some(engine), None, None)
+        .await;
+    assert_eq!(texts(&third), ["Phrase 9."]);
+    assert_eq!(third.feed.lock().unwrap().warning(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_right_after_stop_joins_the_load_in_progress() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let warm = crate::cohere::Warm::default();
+    let (open, ready) = gate();
+    let first = Take::new(crate::cohere::ID);
+    let (engine, running, loads) = crate::cohere::mock::launch(
+        &warm,
+        &first.feed,
+        first.dir.path(),
+        vec![(Some(ready), true)],
+    );
+    first
+        .record(&spoken(&[0]), Lane::Local, Some(engine.clone()), None, None)
+        .await;
+    warm.park(engine);
+    let second = Take::new(crate::cohere::ID);
+    let (engine, _, unused) =
+        crate::cohere::mock::launch(&warm, &second.feed, second.dir.path(), vec![(None, true)]);
+    let frames = spoken(&[3000, 6000, 9000]);
+    second
+        .record(&frames, Lane::Local, Some(engine), None, Some(open))
+        .await;
+    assert_phrases(&second.heard());
+    assert!(first.heard().is_empty());
+    assert_eq!((loads.load(SeqCst), unused.load(SeqCst)), (1, 0));
+    assert_eq!(running.load(SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_model_is_released_after_its_limit_or_for_another_recognizer() {
+    async fn until(done: impl AsyncFn() -> bool) {
+        timeout(Duration::from_secs(20), async {
+            while !done().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warm = crate::cohere::Warm::default();
+    let launch = |ok| {
+        let loads = vec![(None, ok)];
+        crate::cohere::mock::launch(&warm, &Feed::default(), dir.path(), loads).0
+    };
+    let engine = launch(true);
+    until(async || engine.loaded().await).await;
+    warm.park_briefly(engine, Duration::from_millis(50));
+    assert!(warm.parked());
+    until(async || !warm.parked()).await;
+
+    // An earlier expiry never ends the wait of a later recording.
+    let engine = launch(true);
+    until(async || engine.loaded().await).await;
+    warm.park_briefly(engine, Duration::from_millis(50));
+    let engine = launch(true);
+    warm.park(engine);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(warm.parked());
+    warm.clear();
+    assert!(!warm.parked());
+
+    // There is nothing to keep after a failed load.
+    warm.park(launch(false));
+    until(async || !warm.parked()).await;
+}
+
 /// A provider that names each committed clip by its loudest sample.
 async fn provider() -> (String, tokio::task::JoinHandle<usize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

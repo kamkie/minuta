@@ -161,7 +161,162 @@ fn wave(peaks: [f32; SAMPLES], up: bool, color: Hsla) -> impl IntoElement {
     .size_full()
 }
 
+/// Room the recording bar leaves for the gauges, measured with the window.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    clock: Option<Bounds<Pixels>>,
+    graph: Option<Bounds<Pixels>>,
+    narrow: bool,
+    /// The window draws the gauges in place.
+    inline: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Slots(std::rc::Rc<std::cell::Cell<Room>>);
+
+impl Slots {
+    pub fn clear(&self, inline: bool) {
+        self.0.set(Room {
+            inline,
+            ..Default::default()
+        });
+    }
+    /// Whether a new level has to draw the whole window.
+    pub fn inline(&self) -> bool {
+        self.0.get().inline
+    }
+    fn measure(&self, set: impl Fn(&mut Room, Bounds<Pixels>) + 'static) -> impl IntoElement {
+        let slots = self.0.clone();
+        canvas(
+            move |area, _, _| {
+                let mut room = slots.get();
+                set(&mut room, area);
+                slots.set(room);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
+/// The clock and the energy graph of a running recording. They refresh eight
+/// times a second on their own, over the space the window left for them.
+pub(super) struct Gauges {
+    desktop: WeakEntity<Desktop>,
+    slots: Slots,
+    #[cfg(test)]
+    drawn: usize,
+}
+
+impl Gauges {
+    pub fn new(slots: &Slots, cx: &mut Context<Desktop>) -> Entity<Self> {
+        let (desktop, slots) = (cx.entity().downgrade(), slots.clone());
+        cx.new(|_| Self {
+            desktop,
+            slots,
+            #[cfg(test)]
+            drawn: 0,
+        })
+    }
+}
+
+impl Render for Gauges {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
+        let (desktop, slots) = (self.desktop.clone(), self.slots.0.clone());
+        canvas(
+            // The window comes first, so its bar has been measured by now or
+            // is where it was in the last frame.
+            move |_, w, cx| {
+                let room = slots.get();
+                let Some(desktop) = desktop.upgrade().filter(|_| !room.inline) else {
+                    return vec![];
+                };
+                let v = desktop.read(cx);
+                let clock = room
+                    .clock
+                    .map(|area| (area, v.clock_face(room.narrow).into_any_element()));
+                let graph = room.graph.map(|area| {
+                    let height = f32::from(area.size.height);
+                    let graph = v.energy_graph(height, room.narrow, cx);
+                    (area, graph.into_any_element())
+                });
+                let ink = cx.theme().colors.foreground;
+                clock
+                    .into_iter()
+                    .chain(graph)
+                    .map(|(area, gauge)| {
+                        let mut gauge = div()
+                            .size_full()
+                            .text_color(ink)
+                            .text_sm()
+                            .font_family("Segoe UI")
+                            .child(gauge)
+                            .into_any_element();
+                        gauge.layout_as_root(area.size.into(), w, cx);
+                        gauge.prepaint_at(area.origin, w, cx);
+                        gauge
+                    })
+                    .collect()
+            },
+            |_, gauges, w, cx| {
+                for mut gauge in gauges {
+                    gauge.paint(w, cx);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
 impl Desktop {
+    pub(super) fn clock_face(&self, narrow: bool) -> Div {
+        Self::clock_text(narrow, clock(self.ms()))
+    }
+    fn clock_text(narrow: bool, text: String) -> Div {
+        div()
+            .text_size(px(if narrow { 17. } else { 22. }))
+            .font_family("Consolas")
+            .font_weight(FontWeight::MEDIUM)
+            .child(text)
+    }
+    /// The clock of a recording, or the space for it.
+    pub(super) fn live_clock(&self, narrow: bool) -> Div {
+        if self.slots.inline() {
+            return self.clock_face(narrow);
+        }
+        // Every digit has the same width.
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(Self::clock_text(narrow, clock(0)).invisible())
+            .child(self.slots.measure(move |room, area| {
+                room.clock = Some(area);
+                room.narrow = narrow;
+            }))
+    }
+    /// The graph of a recording, or the space for it.
+    pub(super) fn live_graph(&self, height: f32, narrow: bool, cx: &App) -> AnyElement {
+        if self.slots.inline() {
+            let graph = self.energy_graph(height, narrow, cx);
+            return graph.flex_1().into_any_element();
+        }
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(height))
+            .child(self.slots.measure(move |room, area| {
+                room.graph = Some(area);
+                room.narrow = narrow;
+            }))
+            .into_any_element()
+    }
     pub(super) fn sample_levels(&mut self) {
         for i in 0..2 {
             let level = self.level(i);
@@ -210,7 +365,7 @@ impl Desktop {
         &self,
         height: f32,
         narrow: bool,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> impl IntoElement + Styled + use<> {
         let c = cx.theme().colors;
         let live = self.recording;
@@ -438,7 +593,8 @@ impl Desktop {
             lanes.push(text("draft-lag", name, &drafted, 285));
         }
         if editor {
-            lanes.push(audio("audio-lag", "Audio", heard.oldest, SETTLED));
+            // A batch collects up to 30 seconds of recording.
+            lanes.push(audio("audio-lag", "Audio", heard.oldest, 45));
         } else if let Some(lane) = self.meter["audio_lane"].as_object() {
             // A pass every 20 seconds reads speech settled for six.
             let start = lane.get("from").and_then(Value::as_u64);

@@ -209,7 +209,7 @@ fn record_with_persistence(
             v.recording = true;
             v.begin_session();
             v.start_agent(w, cx);
-            v.meter["ms"] = json!(20_000);
+            v.meter["ms"] = json!(40_000);
             v.update_captions(TALK.into(), rows, cx);
             agent = v.agent().cloned();
         })
@@ -1472,6 +1472,7 @@ fn agent_note_cadence_uses_recording_time_and_explicit_refresh(cx: &mut gpui_kit
         assert!(server.receive().await.is_none());
     });
     spin(&f);
+    act(&f, cx, |v, _, _| v.meter["ms"] = json!(20_000));
     update_now(&f, cx);
     f.until(cx, idle);
     for (i, ms) in [69_999, 70_000, 74_000, 75_000].into_iter().enumerate() {
@@ -3343,6 +3344,146 @@ fn speech_processed_without_the_audio_lane_reaches_it_only_as_text(
             assert!(v.drive_editor(w, cx));
         });
         f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(async {
+            script.await.unwrap();
+            listener.await.unwrap();
+        });
+    }
+}
+
+/// One request covers half a minute of speech. A long thread gives way to a new
+/// one that hears only what comes next, and Stop waits for no batch to fill.
+#[gpui_kit::test]
+fn audio_lane_collects_batches_and_starts_over_before_its_thread_grows(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for (context, replaced) in [(59_000, false), (60_000, true)] {
+        let (Recording { f, dir, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+        capture(&dir);
+        let mut lane = attach_lane(&f, &agent);
+        let (next, more) = tokio::sync::oneshot::channel::<Peer>();
+        let script = f.rt.spawn(async move {
+            lane.isolate().await;
+            let p = lane.respond("turn/start", json!({"turn":{"id":"a"}})).await;
+            assert_eq!(lane_clips(&p), [1, 2]);
+            // A tool call takes two responses. Only the last one tells the size.
+            let (one, both) = ([40_000, 0, 100], [40_000 + context - 200, 0, 300]);
+            lane.usage("a", one, one).await;
+            lane.usage("a", both, one).await;
+            lane.finish("a", "completed").await;
+            if replaced {
+                assert!(lane.receive().await.is_none());
+                lane = more.await.unwrap();
+                lane.isolate().await;
+            }
+            let p = lane.respond("turn/start", json!({"turn":{"id":"b"}})).await;
+            assert_eq!(lane_clips(&p), [3]);
+            // The caption before it is context without a clip.
+            let batch: Value = serde_json::from_str(message(&p)).unwrap();
+            assert_eq!(batch["turns"].as_array().unwrap().len(), 3);
+            lane.finish("b", "completed").await;
+            assert!(lane.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 2, cx);
+            for (ms, due) in [(9_000, false), (20_999, false), (21_000, true)] {
+                v.meter["ms"] = json!(ms);
+                assert_eq!(v.drive_editor(w, cx), due, "{ms}");
+            }
+        });
+        f.until(cx, idle);
+        if replaced {
+            let _ = next.send(attach_lane(&f, &agent));
+            spin(&f);
+        }
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 3, cx);
+            v.meter["ms"] = json!(28_999);
+            assert!(!v.drive_editor(w, cx));
+            v.recording = false;
+            v.session.finishing = true;
+            assert!(v.drive_editor(w, cx), "Stop waited for a full batch");
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            assert!(!v.drive_editor(w, cx));
+            assert!(v.message.is_empty(), "{}", v.message);
+            v.session.finishing = false;
+        });
+        assert_eq!(task(&dir, "corrections")["calls"], 2);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+/// Text already covered these captions, so the single session will not hear
+/// them. The audio lane sends its unfinished batch before it leaves.
+#[gpui_kit::test]
+fn audio_lane_finishes_its_batch_when_the_single_session_takes_over(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for back in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            for (turn, heard) in [("text", vec![]), ("single", vec![3])] {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":turn}}))
+                    .await;
+                assert_eq!(clips(&p), heard, "{turn}");
+                server.answer(turn, &update(json!({})), 100).await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 2, cx);
+            v.meter["ms"] = json!(20_000);
+            assert!(!v.drive_editor(w, cx));
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AgentAudio("single".into()), w, cx);
+            reveal(v, 3, cx);
+        });
+        f.until(cx, idle);
+        update_now(&f, cx);
+        f.until(cx, idle);
+        if back {
+            act(&f, cx, |v, w, cx| {
+                // The lane notes what it owes, then the user changes their mind.
+                v.sync_editor();
+                v.click(A::AgentAudio("ephemeral".into()), w, cx);
+            });
+            f.until(cx, idle);
+        }
+        let mut lane = attach_lane(&f, &agent);
+        let listener = f.rt.spawn(async move {
+            lane.isolate().await;
+            let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
+            assert_eq!(lane_clips(&p), [1, 2]);
+            lane.finish("e", "completed").await;
+            assert!(lane.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            if back {
+                assert!(!v.drive_editor(w, cx));
+                v.meter["ms"] = json!(30_000);
+            }
+            assert!(v.drive_editor(w, cx));
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            v.meter["ms"] = json!(90_000);
+            assert!(!v.drive_editor(w, cx));
+            assert_eq!(v.audio_lane(), back);
+        });
         end(&f, cx, agent);
         f.rt.block_on(async {
             script.await.unwrap();

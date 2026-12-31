@@ -538,10 +538,11 @@ impl Desktop {
     pub(super) fn update_captions(
         &mut self,
         text: String,
-        rows: Vec<store::TranscriptTurn>,
+        rows: impl Into<Arc<Vec<store::TranscriptTurn>>>,
         cx: &mut Context<Self>,
     ) {
-        if self.transcript == text && *self.turns == rows {
+        let rows = rows.into();
+        if self.transcript == text && self.turns == rows {
             return;
         }
         if self
@@ -582,7 +583,7 @@ impl Desktop {
             && self
                 .turns
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
         let ms = self.ms();
         let muted_only = lines.len() > self.lines.len()
@@ -597,12 +598,12 @@ impl Desktop {
             let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
             let late_mic = lines
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .any(|(l, r)| r.turn_id > previous_id && !live::muted_line(l) && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
             if let Some((line, row)) = lines
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .rev()
                 .find(|(line, _)| !live::muted_line(line))
                 && (late_mic
@@ -740,7 +741,7 @@ impl Desktop {
                 self.selection = TextSelectionHandle::new("", cx);
             }
         }
-        self.turns = std::rc::Rc::new(rows);
+        self.turns = rows;
         self.lines = std::rc::Rc::new(lines);
         self.transcript = text;
     }
@@ -1351,67 +1352,17 @@ impl Desktop {
             let revision = self.meter["revision"].as_u64().unwrap_or(u64::MAX);
             let voices = self.meter["voiceRevision"].as_u64().unwrap_or(u64::MAX);
             let pause_revision = self.session.pause_revision;
-            self.task(
+            self.quiet_task(
                 w,
                 cx,
                 |b| async move { Ok(crate::meter(&b, revision, voices)) },
                 move |v, r, w, cx| {
                     v.sampling = false;
-                    if v.generation != generation {
+                    if v.generation != generation || !v.recording || v.busy.is_some() {
                         return;
                     }
-                    if !v.recording || v.busy.is_some() {
-                        return;
-                    }
-                    if let Ok(Some(mut data)) = r {
-                        if v.paused || pause_revision != v.session.pause_revision {
-                            data["currentVoice"] = Value::Null;
-                        }
-                        if let Some(text) = data["text"].take().as_str() {
-                            v.meter["ms"] = data["ms"].clone();
-                            v.meter["defer_turn"] = data["defer_turn"].clone();
-                            if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
-                                let mixed = serde_json::from_value::<BTreeMap<u64, String>>(
-                                    data["mixedVoices"].take(),
-                                )
-                                .unwrap_or_default();
-                                if mixed != *v.session.mixed_voices {
-                                    v.session.mixed_voices = std::rc::Rc::new(mixed);
-                                    v.list.remeasure_items(0..v.lines.len());
-                                }
-                                v.update_captions(text.into(), rows, cx);
-                            }
-                        }
-                        if let Some(items) = data["suggestions"].take().as_array() {
-                            v.suggestions = items.clone();
-                            v.offer_corrections();
-                            v.learn(w, cx);
-                        }
-                        if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
-                            v.session.dismissed_meter_error = None;
-                        }
-                        if v.meter["preview"] != data["preview"]
-                            || v.meter["stable"] != data["stable"]
-                        {
-                            let last = v.lines.len();
-                            v.list.remeasure_items(last..last + 1);
-                        }
-                        if let Some(name) = data["self_name"].as_str() {
-                            if !v.topics.memory.is_object() {
-                                v.topics.memory = json!({});
-                            }
-                            v.topics.memory["self_name"] = json!(name);
-                        } else if v.prefs.teams
-                            && let Some(memory) = v.topics.memory.as_object_mut()
-                        {
-                            memory.remove("self_name");
-                        }
-                        v.meter = data;
-                        v.route_voice(w, cx);
-                        if v.session.urgent {
-                            v.automate(Duration::ZERO, w, cx);
-                        }
-                        v.sample_levels();
+                    if let Ok(Some(sample)) = r {
+                        v.show_sample(sample, pause_revision, w, cx);
                     }
                 },
             );
@@ -1449,12 +1400,89 @@ impl Desktop {
         {
             self.sync_models(w, cx);
         }
-        self.automate(dt, w, cx);
+        self.run_scheduled(dt, w, cx);
         if let Err(e) = self.publish_speakers(w, cx) {
             self.message = e;
             cx.notify();
         }
         self.inspect_if_ready(w, cx);
+    }
+    /// Show what scheduled work changes without a click right away.
+    fn run_scheduled(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
+        let shown = |v: &Self| {
+            (
+                v.message.clone(),
+                v.hints.iter().filter(|h| !h.hidden).count(),
+                v.streams.len(),
+                v.session.queued.len(),
+                v.session.failed.len(),
+                v.session.retry_analysis_at,
+            )
+        };
+        let before = shown(self);
+        self.automate(dt, w, cx);
+        if before != shown(self) {
+            cx.notify();
+        }
+    }
+    /// The gauges show every sample. The window itself is drawn again only for
+    /// what it shows, and once a second for its costs and waiting times.
+    pub(super) fn show_sample(
+        &mut self,
+        mut sample: crate::Sample,
+        pause_revision: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paused || pause_revision != self.session.pause_revision {
+            sample.status["currentVoice"] = Value::Null;
+        }
+        let repaint = self.slots.inline() || sample.repaints(&self.meter);
+        let crate::Sample {
+            status: mut data,
+            transcript,
+        } = sample;
+        if repaint {
+            cx.notify();
+        }
+        if let Some(next) = transcript {
+            self.meter["ms"] = data["ms"].clone();
+            self.meter["defer_turn"] = data["defer_turn"].clone();
+            if next.mixed_voices != *self.session.mixed_voices {
+                self.session.mixed_voices = std::rc::Rc::new(next.mixed_voices);
+                self.list.remeasure_items(0..self.lines.len());
+            }
+            self.update_captions(next.text, next.turns, cx);
+        }
+        if let Some(items) = data["suggestions"].take().as_array() {
+            self.suggestions = items.clone();
+            self.offer_corrections();
+            self.learn(w, cx);
+        }
+        if data["error"].as_str() != self.session.dismissed_meter_error.as_deref() {
+            self.session.dismissed_meter_error = None;
+        }
+        if self.meter["preview"] != data["preview"] || self.meter["stable"] != data["stable"] {
+            let last = self.lines.len();
+            self.list.remeasure_items(last..last + 1);
+        }
+        if let Some(name) = data["self_name"].as_str() {
+            if !self.topics.memory.is_object() {
+                self.topics.memory = json!({});
+            }
+            self.topics.memory["self_name"] = json!(name);
+        } else if self.prefs.teams
+            && let Some(memory) = self.topics.memory.as_object_mut()
+        {
+            memory.remove("self_name");
+        }
+        self.meter = data;
+        self.route_voice(w, cx);
+        if self.session.urgent {
+            self.run_scheduled(Duration::ZERO, w, cx);
+        }
+        self.sample_levels();
+        self.gauges.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn level(&self, i: usize) -> f32 {
         (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)

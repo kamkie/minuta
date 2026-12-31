@@ -2156,7 +2156,13 @@ pub async fn run(
                             &mut delay,
                         )
                         .await;
-                        crate::diagnostics::recognizer(&dir, Some(i), since, first.is_some());
+                        crate::diagnostics::recognizer(
+                            &dir,
+                            Some(i),
+                            since,
+                            first.is_some(),
+                            false,
+                        );
                         f.lock().unwrap().starting[i] = false;
                         let mut session = first;
                         delay = Duration::from_millis(500);
