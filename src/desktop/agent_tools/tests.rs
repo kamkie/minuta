@@ -3343,6 +3343,116 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
+    use crate::store;
+    let mut live = aligned(&[
+        "We pay Ada ten",
+        "We pay Ada ten thousand dollars",
+        "Shared",
+    ]);
+    live.rows[0].private_audio = true;
+    live.transcript = live
+        .transcript
+        .replace("[00:01] Ada", &format!("[00:01] {}", crate::live::MUTED));
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[
+        {"op":"correct","turn_id":1,"heard":"ten","likely":"ten thousand dollars","confidence":0.99,"reason":"Audio"}
+    ]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: crate::desktop::tests::ID.into(),
+            title: "Survey".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for row in &mut live.rows[..2] {
+        row.prior_evidence
+            .push("They pay Ada ten million dollars".into());
+    }
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    for id in [1, 2] {
+        for (marker, public) in [
+            ("We pay Ada\n\nten thousand dollars]] B", " B"),
+            ("We pay Ada\r\n\r\nten thousand dollars]] B", " B"),
+            ("We pay [[Ada]] ten thousand]] B", " B"),
+            ("We pay [[Ada ten]] thousand]] B", " B"),
+            ("pay Ada ten\n\nthousand]] B", " B"),
+            (
+                "Hidden fragment\n1. Public item\n### Next",
+                "1. Public item\n### Next",
+            ),
+            (
+                "pay Ada\n\nten million\n\nPublic [[Notes]] page.",
+                "Public [[Notes]] page.",
+            ),
+            (
+                "We pay Ada ten thousand\n\nPublic paragraph",
+                "Public paragraph",
+            ),
+            (
+                "pay Ada\n\nten thousand\n- Public one\n- Public two\n### Next\nPublic three\n\nlast",
+                "- Public one\n- Public two\n### Next\nPublic three\n\nlast",
+            ),
+            (
+                "We pay Ada\n- Public one\n- Public two\n### Next\nPublic three\n\nlast",
+                "- Public one\n- Public two\n### Next\nPublic three\n\nlast",
+            ),
+        ] {
+            let body = format!("Before [[t{id}:{marker}\n[[t3:Shared]] today.");
+            let rev = live.rev("note_rev");
+            let reply = note(
+                &mut live,
+                rev,
+                json!([{"op":"upsert_section","layer":"details","heading":"Survey","section_id":"lot","markdown":body}]),
+            );
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let receipt = &reply["results"][0]["unresolved_sources"][0];
+            assert_eq!(receipt["turn_id"], id);
+            assert_eq!(receipt["quote"], "");
+            if !marker.contains("]] B") {
+                assert_eq!(receipt["malformed"], true, "{reply}");
+            }
+            let whole = format!(
+                "## TL;DR\n\nDone\n\n<!-- minuta:note -->\n\nOverview\n\n<!-- minuta:details -->\n\n{body}"
+            );
+            for saved in [
+                live.engine.note.summary(),
+                crate::desktop::render_details(&whole, &live.transcript, &live.rows),
+            ] {
+                std::fs::write(dir.join("summary.md"), &saved).unwrap();
+                store::export(dir).unwrap();
+                let export = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+                let generated = export
+                    .split_once(crate::i18n::current().heading())
+                    .unwrap()
+                    .0;
+                assert!(
+                    generated.contains("Before")
+                        && generated.contains(public)
+                        && generated.contains("Shared (00:02–00:03) today."),
+                    "{generated}"
+                );
+                for private in [
+                    "Ada", "ten", "thousand", "million", "dollars", "Hidden", "[[t",
+                ] {
+                    assert!(
+                        !generated.contains(private) && !reply.to_string().contains(private),
+                        "{generated} {reply}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
     use crate::store;
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);

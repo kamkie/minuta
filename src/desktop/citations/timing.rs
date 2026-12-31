@@ -66,9 +66,45 @@ fn repeats(statement: &str, quote: &str) -> bool {
     })
 }
 
-// A protected excerpt can wrap. A subsequent wikilink, citation or paragraph
-// starts independent Markdown and its closing brackets belong to that text.
-fn after_private<'a>(body: &'a str, row: &TranscriptTurn) -> &'a str {
+// A protected source can start partway through any reading. Follow its
+// longest contiguous run of words across reflow and nested wikilinks.
+fn protected_prefix(body: &str, reading: &str) -> usize {
+    let words = reading.split_whitespace().collect::<Vec<_>>();
+    let mut matched = 0;
+    for start in 0..words.len() {
+        let mut rest = body;
+        let mut link = false;
+        for word in &words[start..] {
+            rest = rest.trim_start();
+            if let Some(inner) = rest.strip_prefix("[[") {
+                link = true;
+                rest = inner.trim_start();
+            }
+            let Some(tail) = rest.strip_prefix(*word) else {
+                break;
+            };
+            if !tail.is_empty() && !tail.starts_with(char::is_whitespace) && !tail.starts_with("]]")
+            {
+                break;
+            }
+            rest = tail;
+            if link {
+                if let Some(tail) = rest.trim_start().strip_prefix("]]") {
+                    rest = tail;
+                    link = false;
+                } else {
+                    continue;
+                }
+            }
+            matched = matched.max(body.len() - rest.len());
+        }
+    }
+    matched
+}
+
+// When no reading matches a broken marker, withhold the unverified fragment
+// up to the next independent Markdown block, citation or wikilink.
+fn markdown_boundary(body: &str) -> usize {
     let end = [
         "[[",
         "\n\n",
@@ -80,25 +116,43 @@ fn after_private<'a>(body: &'a str, row: &TranscriptTurn) -> &'a str {
     .filter_map(|s| body.find(s))
     .min()
     .unwrap_or(body.len());
-    let excerpt = &body[..end];
-    if let Some(close) = excerpt.find("]]") {
-        return &body[close + 2..];
+    for (i, _) in body[..end].match_indices('\n') {
+        let line = body[i + 1..].trim_start_matches([' ', '\t']);
+        if line.starts_with('#')
+            || line
+                .strip_prefix(['-', '+', '*'])
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+            || line.starts_with(|c: char| c.is_ascii_digit())
+                && line
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .strip_prefix(['.', ')'])
+                    .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            return i;
+        }
     }
-    // With no closer, restore prose after an exact reading even if the
-    // model reflowed the words. Otherwise withhold the ambiguous fragment.
+    body[..end].trim_end_matches(['\n', '\r']).len()
+}
+
+fn after_private<'a>(body: &'a str, row: &TranscriptTurn) -> (&'a str, bool) {
     let matched = [row.visible(), &row.raw_text, &row.display_text]
         .into_iter()
-        .filter(|text| !text.trim().is_empty())
-        .filter_map(|text| {
-            let tail = text.split_whitespace().try_fold(excerpt, |rest, word| {
-                let tail = rest.trim_start().strip_prefix(word)?;
-                (tail.is_empty() || tail.starts_with(char::is_whitespace)).then_some(tail)
-            })?;
-            Some(excerpt.len() - tail.len())
-        })
-        .max();
-    let cut = matched.unwrap_or_else(|| excerpt.trim_end_matches(['\n', '\r']).len());
-    body[cut..].trim_start_matches([' ', '\t'])
+        .chain(row.prior_evidence.iter().map(String::as_str))
+        .map(|reading| protected_prefix(body, reading))
+        .max()
+        .unwrap_or_default();
+    let remaining = &body[matched..];
+    if let Some((excerpt, tail)) = remaining.split_once("]]")
+        && !excerpt.contains("[[")
+    {
+        return (tail, false);
+    }
+    let cut = if matched > 0 {
+        matched
+    } else {
+        markdown_boundary(body)
+    };
+    (body[cut..].trim_start_matches([' ', '\t']), true)
 }
 
 impl Citations<'_> {
@@ -270,8 +324,13 @@ impl Citations<'_> {
                         .get(i)
                         .is_some_and(|line| crate::live::muted_line(line)))
             {
-                unresolved.push(json!({"turn_id":id,"quote":""}));
-                rest = after_private(body, &self.rows[i]);
+                let (tail, malformed) = after_private(body, &self.rows[i]);
+                let mut receipt = json!({"turn_id":id,"quote":""});
+                if malformed {
+                    receipt["malformed"] = json!(true);
+                }
+                unresolved.push(receipt);
+                rest = tail;
                 continue;
             }
             // A broken opener cannot consume another reference or the prose
