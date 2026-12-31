@@ -737,6 +737,9 @@ pub struct Captions {
     pub voices: crate::voices::Timeline,
     pub filtered: BTreeMap<(u64, usize), String>,
     pub spans: BTreeMap<(u64, usize), (u64, u64)>,
+    pub(crate) playback_tail: Option<(u64, u64)>,
+    pub(crate) listener_playback_end: u64,
+    pub(crate) listener_edges: BTreeMap<u64, u64>,
     pub pair: bool,
     pub assigned: Option<String>,
     participants: BTreeSet<String>,
@@ -1800,6 +1803,26 @@ pub fn local_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u6
     c.gemini_preview[source] = Some((start, end));
     c.partial.insert((source, String::new()), text.to_owned());
 }
+impl Captions {
+    // A successful continuation can claim part of the preceding playback
+    // clip. Keep the listener's split if it already selected that clip.
+    fn claim_playback_tail(&mut self, start: u64, source: usize) {
+        if source == 1
+            && let Some((previous, end)) = self.playback_tail.take()
+            && previous < start
+            && start < end
+            && let Some(span) = self.spans.get_mut(&(previous, 1))
+            && span.0 == end
+        {
+            span.0 = start;
+            if self.listener_playback_end == self.offset_ms + end {
+                self.listener_edges
+                    .insert(self.offset_ms + start, self.offset_ms + end);
+            }
+        }
+    }
+}
+
 pub fn local_final(
     feed: &Feed,
     dir: &std::path::Path,
@@ -1816,6 +1839,7 @@ pub fn local_final(
     if text.is_empty() {
         return;
     }
+    c.claim_playback_tail(start, source);
     c.spans.insert((start, source), (end, 0));
     c.insert_language(start, source, text, None);
     c.defer_turn = if ended {
@@ -1873,6 +1897,7 @@ pub fn recover_gemini_preview(
         return false;
     };
     let key = (start, source);
+    c.claim_playback_tail(start, source);
     c.spans.insert(key, (end.max(start + 50), 0));
     c.commit_line(
         key,

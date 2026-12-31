@@ -1,0 +1,316 @@
+use super::*;
+
+fn topics(live: &mut Live) -> [String; 2] {
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Timber"},
+        {"op":"create_topic","title":"Site"}
+    ]));
+    [0, 1].map(|i| reply["results"][i]["topic_id"].as_str().unwrap().into())
+}
+
+fn apply(live: &mut Live, op: Value) -> Value {
+    let reply = live.board(json!([op]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    reply["results"][0].clone()
+}
+
+fn merge_topics(live: &mut Live, a: &str, b: &str) {
+    apply(
+        live,
+        json!({"op":"merge_topics","source_topic_ids":[a],"target_topic_id":b}),
+    );
+    live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+}
+
+fn summary(id: &str, text: &str) -> Value {
+    json!({"op":"update_topic","topic_id":id,"summary":text})
+}
+
+#[test]
+fn folded_tasks_keep_independent_fields_and_receive_later_changes() {
+    for mode in ["unchanged", "corrected", "legacy", "legacy corrected"] {
+        let mut live = aligned(&["Ada on Monday and Ben on Tuesday", "Prepare a second map"]);
+        let [a, b] = topics(&mut live);
+        let mut add = |topic: &str, owner: &str, day: &str| {
+            apply(
+                &mut live,
+                json!({"op":"add_fact","topic_id":topic,"kind":"action",
+                "turn_id":1,"quote":owner,"text":"Prepare map","owner":owner,"deadline":day}),
+            )
+        };
+        add(&a, "Ada", "Monday");
+        let entry = add(&b, "Ben", "Tuesday");
+        for (i, topic) in live.topics.topics.iter_mut().enumerate() {
+            topic.related[0].intent = format!("map-{i}");
+        }
+        apply(&mut live, summary(&a, "Ada prepares map"));
+        let original = live.topics.topics.clone();
+        merge_topics(&mut live, &a, &b);
+        if mode.starts_with("legacy") {
+            live.topics.memory["merges"][0]["facts"][0]
+                .as_array_mut()
+                .unwrap()
+                .truncate(3);
+        }
+        if mode.ends_with("corrected") {
+            apply(
+                &mut live,
+                json!({"op":"add_fact","topic_id":b,"kind":"action",
+                "replaces_entry_id":entry["entry_id"],"turn_id":2,"quote":"second map",
+                "text":"Prepare two maps","owner":"Ben","deadline":"Tuesday"}),
+            );
+        }
+        merge::undo(&mut live.topics).unwrap();
+        for (expected, actual) in original.iter().zip(&live.topics.topics) {
+            let mut task = expected.related[0].clone();
+            if mode.ends_with("corrected") {
+                task.turn_id = 2;
+                task.quote = "second map".into();
+                task.text = "Prepare two maps".into();
+                assert!(!actual.fields.contains_key("summary"));
+                assert_eq!(actual.fields["evidence"]["turn_id"], 2);
+            } else {
+                assert_eq!(actual.fields.get("summary"), expected.fields.get("summary"));
+                assert_eq!(actual.fields["evidence"], expected.fields["evidence"]);
+                assert_eq!(actual.fields["timeline"], expected.fields["timeline"]);
+            }
+            assert_eq!(json!(actual.related[0]), json!(task), "{mode}");
+        }
+    }
+}
+
+fn ask(live: &mut Live, topic: &str, text: &str, intent: &str, turn: u64) -> String {
+    apply(
+        live,
+        json!({"op":"open_question","topic_id":topic,"text":text,"intent":intent,
+        "turn_ids":[turn]}),
+    )["question_id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn answer(id: &str, turn: u64, text: &str) -> Value {
+    json!({"op":"update_question","question_id":id,"state":"answered","answer":text,
+        "answer_turn_id":turn,"answer_quote":text})
+}
+
+#[test]
+fn folded_answers_keep_disagreements_until_a_correction_through_either_id() {
+    for (prior, correction) in [
+        ("942", None),
+        ("In 941", None),
+        ("In 941", Some(0usize)),
+        ("In 941", Some(1)),
+    ] {
+        let mut live = aligned(&["When?", "In 941", prior, "Actually 943"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        apply(&mut live, answer(&ids[0], 2, "941"));
+        apply(&mut live, answer(&ids[1], 3, prior));
+        apply(&mut live, summary(&a, "Beam 941"));
+        merge_topics(&mut live, &a, &b);
+        if let Some(i) = correction {
+            apply(&mut live, answer(&ids[i], 4, "943"));
+        }
+        merge::undo(&mut live.topics).unwrap();
+        for (i, topic) in [&a, &b].iter().enumerate() {
+            let item = live.topic(topic);
+            let q = &item.questions[0];
+            assert_eq!(q.question_id, ids[i]);
+            let (expected, turn) = if correction.is_some() {
+                ("943", 4)
+            } else {
+                [("941", 2), (prior, 3)][i]
+            };
+            assert_eq!(q.known, expected);
+            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], turn);
+            assert!(
+                item.fields["timeline"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["turn_id"] == turn)
+            );
+        }
+        assert_eq!(
+            live.topic(&a).fields.contains_key("summary"),
+            correction.is_none()
+        );
+    }
+}
+
+fn answered() -> (Live, String, String) {
+    let mut live = aligned(&["When?", "In 941", "Actually 943"]);
+    let [a, _] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "year", 1);
+    apply(&mut live, answer(&id, 2, "941"));
+    apply(&mut live, summary(&a, "Beam 941"));
+    (live, a, id)
+}
+
+#[test]
+fn direct_correction_clears_the_old_summary() {
+    let (mut live, a, id) = answered();
+    apply(&mut live, answer(&id, 3, "943"));
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+}
+
+#[test]
+fn withdrawal_clears_the_old_summary() {
+    let (mut live, a, id) = answered();
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":id,"state":"open"}),
+    );
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+    assert_ne!(live.topic(&a).detail, "941");
+}
+
+#[test]
+fn corrections_keep_same_turn_and_newer_summaries() {
+    for mode in ["concurrent", "batch", "same turn"] {
+        let (mut live, a, id) = answered();
+        let base = live.rev("board_rev");
+        let mut ops = Vec::new();
+        if mode == "concurrent" {
+            apply(&mut live, summary(&a, "Beam 943"));
+        } else if mode == "batch" {
+            ops.push(summary(&a, "Beam 943"));
+        }
+        ops.push(if mode == "same turn" {
+            answer(&id, 2, "In 941")
+        } else {
+            answer(&id, 3, "943")
+        });
+        let reply = live.call(spec::BOARD, json!({"base_rev":base,"ops":ops}));
+        assert_eq!(statuses(&reply), vec!["ok"; ops.len()], "{mode}: {reply}");
+        assert_eq!(
+            live.topic(&a).fields["summary"],
+            if mode == "same turn" {
+                "Beam 941"
+            } else {
+                "Beam 943"
+            }
+        );
+    }
+}
+
+fn check_export(live: &Live) {
+    use crate::store;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            title: "Excavation".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    store::export(dir).unwrap();
+    let text = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+    assert!(
+        !text.contains("  - Valley") && !text.contains("  - 941"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  - Hill Fort") && text.contains("  - 943"),
+        "{text}"
+    );
+}
+
+fn check_returned_answers(same_intent: bool) {
+    let mut live = aligned(&["When?", "941", "Where?", "Valley", "Hill Fort", "943"]);
+    let [a, b] = topics(&mut live);
+    let date = ask(&mut live, &a, "When?", "year", 1);
+    let place = ask(
+        &mut live,
+        &b,
+        "Where?",
+        if same_intent { "year" } else { "site" },
+        3,
+    );
+    apply(&mut live, answer(&date, 2, "941"));
+    apply(&mut live, answer(&place, 4, "Valley"));
+    if same_intent {
+        apply(&mut live, answer(&place, 5, "Hill Fort"));
+    }
+    merge_topics(&mut live, &a, &b);
+    if !same_intent {
+        apply(&mut live, answer(&place, 5, "Hill Fort"));
+    }
+    apply(&mut live, answer(&date, 6, "943"));
+    merge::undo(&mut live.topics).unwrap();
+    for (topic, known, turn) in [(&a, "943", 6), (&b, "Hill Fort", 5)] {
+        let item = live.topic(topic);
+        assert_eq!(item.questions[0].known, known);
+        assert_eq!(item.fields["known"], known);
+        assert_eq!(item.detail, known);
+        assert_eq!(item.fields["intent"], item.questions[0].intent);
+        assert_eq!(item.fields["evidence"]["turn_id"], turn);
+        assert_eq!(item.quote, known);
+    }
+    check_export(&live);
+}
+
+#[test]
+fn undo_uses_the_destinations_latest_answer_in_live_notes() {
+    check_returned_answers(false);
+}
+
+#[test]
+fn undo_follows_the_renamed_intent_in_live_notes() {
+    check_returned_answers(true);
+}
+
+fn reasked(undo: bool) {
+    let mut live = aligned(&["When?", "941", "When exactly?", "943", "Gate"]);
+    let [a, b] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "year", 1);
+    live.fact(&b, 5, "Gate", "East gate");
+    merge_topics(&mut live, &a, &b);
+    apply(&mut live, answer(&id, 2, "941"));
+    assert_eq!(ask(&mut live, &b, "When exactly?", "year", 3), id);
+    apply(&mut live, answer(&id, 4, "943"));
+    let target = if undo {
+        merge::undo(&mut live.topics).unwrap();
+        a
+    } else {
+        apply(
+            &mut live,
+            json!({"op":"split_topic","source_topic_id":b,
+            "new_title":"Dating","move_entry_ids":[id]}),
+        )["topic_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let turns = |topic: &str| {
+        live.topic(topic).fields["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["turn_id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&target), [1, 2, 3, 4]);
+    assert_eq!(turns(&b), [5]);
+    assert_eq!(live.topic(&target).related.len(), 1);
+    assert_eq!(live.topic(&target).related[0].text, "When exactly?");
+    assert_eq!(live.topic(&b).related.len(), 1);
+}
+
+#[test]
+fn reasked_question_moves_all_quotes_on_split() {
+    reasked(false);
+}
+
+#[test]
+fn reasked_question_moves_all_quotes_on_undo() {
+    reasked(true);
+}

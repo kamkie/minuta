@@ -13,7 +13,12 @@ use super::astra_delta::{Bill, Delta, Shared, ToolRequest};
 use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
 use crate::{App, diagnostics, notes};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, io::Cursor, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Cursor,
+    path::Path,
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
@@ -79,7 +84,38 @@ fn schema(topics: &[Value]) -> Value {
     }))
 }
 
-fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, bool)> {
+// A clip may already be in flight when the next caption takes ownership
+// of its onset. Only the listener's audio copy keeps the original boundary.
+fn listener_ranges(mut turns: Vec<Turn>, edges: &BTreeMap<u64, u64>) -> Vec<Turn> {
+    for t in &mut turns {
+        if t.source == 1 {
+            t.start = edges.get(&t.start).copied().unwrap_or(t.start);
+            t.end = edges.get(&t.end).copied().unwrap_or(t.end);
+        }
+    }
+    turns
+}
+
+fn live_candidates(
+    c: &mut crate::live::Captions,
+    file: &str,
+    ids: &BTreeSet<u64>,
+) -> store::Result<Vec<Turn>> {
+    let turns = astra::rolling::snapshot(c, file, u64::MAX)?;
+    for t in &turns {
+        if t.source == 1 && t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)) {
+            c.listener_playback_end = c.listener_playback_end.max(t.end);
+        }
+    }
+    Ok(listener_ranges(turns, &c.listener_edges))
+}
+
+fn candidates(
+    app: &App,
+    dir: &Path,
+    id: &str,
+    ids: &BTreeSet<u64>,
+) -> store::Result<(Vec<Turn>, bool)> {
     let live = app
         .recording
         .lock()
@@ -89,7 +125,7 @@ fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, bool
         .map(|s| (s.feed.clone(), s.audio_file.clone()));
     if let Some((feed, file)) = live {
         return Ok((
-            astra::rolling::snapshot(&feed.lock().unwrap(), &file, u64::MAX)?,
+            live_candidates(&mut feed.lock().unwrap(), &file, ids)?,
             true,
         ));
     }
@@ -100,12 +136,15 @@ fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, bool
     let meeting = store::read(dir)?;
     let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language)?;
     Ok((
-        archive
-            .sheet
-            .turns
-            .into_iter()
-            .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
-            .collect(),
+        listener_ranges(
+            archive
+                .sheet
+                .turns
+                .into_iter()
+                .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
+                .collect(),
+            &archive.listener_edges,
+        ),
         false,
     ))
 }
@@ -234,7 +273,7 @@ pub(super) async fn prepare_batch(
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let (mut turns, live) = candidates(app, dir, id)?;
+    let (mut turns, live) = candidates(app, dir, id, &ids)?;
     turns.retain(|t| {
         !t.private_audio && !t.masked_speech() && t.layer.as_ref().is_some_and(|r| !r.private_audio)
     });
@@ -608,6 +647,75 @@ mod tests {
             transport(Fault::Permanent("login".into())),
             notes::Failure::Other(_)
         ));
+    }
+
+    #[test]
+    fn playback_snapshot_keeps_its_samples_across_a_late_handoff() {
+        use crate::live::{self, Feed};
+        let dir = tempfile::tempdir().unwrap();
+        let file = "audio.wav";
+        let mut writer =
+            hound::WavWriter::create(dir.path().join(file), crate::audio::SPEC).unwrap();
+        for i in 0..8200 * 24 {
+            writer.write_sample(-1i16).unwrap();
+            writer
+                .write_sample(if i < 7850 * 24 {
+                    100i16
+                } else if i < 8000 * 24 {
+                    3141
+                } else {
+                    2000
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        for selected in [false, true] {
+            let feed = Feed::default();
+            feed.lock().unwrap().offset_ms = 5000;
+            live::local_final(&feed, dir.path(), 1, 0, 8000, "Done.", true);
+            let mut c = feed.lock().unwrap();
+            c.playback_tail = Some((0, 8000));
+            let first = BTreeSet::from([c.turns()[0].turn_id]);
+            let snapshot = selected.then(|| live_candidates(&mut c, file, &first).unwrap());
+            drop(c);
+            // The next caption arrives before the first request reads the file.
+            live::local_final(&feed, dir.path(), 1, 7600, 8200, "Wait wait.", true);
+            let mut c = feed.lock().unwrap();
+            let rows = c.turns();
+            assert_eq!(rows[1].span.unwrap().start, 12600);
+            let second = BTreeSet::from([rows[1].turn_id]);
+            let current = live_candidates(&mut c, file, &second).unwrap();
+            let read = |turns, ids: &BTreeSet<u64>| {
+                let (wav, map, _) = audio(dir.path(), turns, ids, usize::MAX).unwrap();
+                assert_eq!(map.len(), 1);
+                hound::WavReader::new(Cursor::new(wav))
+                    .unwrap()
+                    .into_samples::<i16>()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            let mut pcm = read(snapshot.unwrap_or_else(|| current.clone()), &first);
+            assert_eq!(pcm.len(), if selected { 8000 * 24 } else { 7600 * 24 });
+            let continuation = read(current, &second);
+            if selected {
+                // Stop before the second request. Its listener clip must
+                // still start at 8 s, even though its citation starts at 7.6 s.
+                let settings = serde_json::from_value(json!({
+                    "account":"test","model":crate::cohere::ID,"languages":["en"],
+                    "delay":"medium","keywords":[],"context":""
+                }))
+                .unwrap();
+                crate::quality::capture(dir.path(), &c, file, &settings).unwrap();
+                let a = Archive::load(dir.path(), &c.transcript(), 13200, "en").unwrap();
+                let archived = listener_ranges(a.sheet.turns, &a.listener_edges);
+                assert!(read(archived, &second) == continuation);
+            }
+            pcm.extend(continuation);
+            assert_eq!(pcm.len(), 8200 * 24);
+            assert!(pcm[..7850 * 24].iter().all(|&s| s == 100));
+            assert!(pcm[7850 * 24..8000 * 24].iter().all(|&s| s == 3141));
+            assert!(pcm[8000 * 24..].iter().all(|&s| s == 2000));
+        }
     }
 
     #[test]

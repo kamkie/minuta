@@ -4,7 +4,7 @@ use crate::store::{Highlight, Kind, SpokenQuestion, Topic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) fn same(a: &Value, b: &Value) -> bool {
+pub(in crate::desktop) fn same(a: &Value, b: &Value) -> bool {
     a["quote"] == b["quote"]
         && match (a["turn_id"].as_u64(), b["turn_id"].as_u64()) {
             (Some(left), Some(right)) => left == right,
@@ -116,11 +116,76 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
     }
 }
 
+pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
+    remember_answer(topic, n);
+    let q = &topic.questions[n];
+    let Some(answer) = &q.answer else { return };
+    if !topic
+        .fields
+        .get("evidence")
+        .is_some_and(|e| same(e, answer))
+    {
+        return;
+    }
+    if topic
+        .fields
+        .get("known")
+        .is_some_and(|known| *known == q.known)
+    {
+        topic.fields.remove("known");
+    }
+    if topic.detail == q.known || topic.detail == q.gaps.join(" · ") {
+        topic.detail.clear();
+    }
+    if topic.fields.get("gaps") == Some(&json!(q.gaps)) {
+        topic.fields.remove("gaps");
+    }
+    if let Some(asked) = q.sources.last() {
+        topic.fields.insert("evidence".into(), asked.clone());
+        topic.fields.insert("kind".into(), json!(Kind::Question));
+        topic.quote = asked["quote"].as_str().unwrap_or_default().into();
+    } else {
+        topic.fields.remove("evidence");
+        topic.quote.clear();
+    }
+}
+
 fn answers(questions: &[SpokenQuestion], row: &Value) -> bool {
     questions
         .iter()
         .flat_map(|q| q.sources.iter().chain(&q.answer))
         .any(|proof| same(proof, row))
+}
+
+// A folded pair shared text, turn and kind at merge time. Older journals
+// recorded only that match, so retain independent task details in that case.
+pub(super) fn folded_fact(
+    original: &Highlight,
+    current: &Highlight,
+    snapshot: &Value,
+) -> Highlight {
+    let mut fact = original.clone();
+    fact.entry_id.clone_from(&current.entry_id);
+    fact.text.clone_from(&current.text);
+    fact.kind = current.kind;
+    if current.turn_id != original.turn_id
+        || snapshot.is_object() && snapshot["quote"] != current.quote
+    {
+        fact.turn_id = current.turn_id;
+        fact.quote.clone_from(&current.quote);
+    }
+    if let Ok(before) = serde_json::from_value::<Highlight>(snapshot.clone()) {
+        if before.owner != current.owner {
+            fact.owner.clone_from(&current.owner);
+        }
+        if before.deadline != current.deadline {
+            fact.deadline.clone_from(&current.deadline);
+        }
+        if before.intent != current.intent {
+            fact.intent.clone_from(&current.intent);
+        }
+    }
+    fact
 }
 
 pub(super) fn answer_fields(topic: &Topic) -> Value {
@@ -140,6 +205,14 @@ pub(super) fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
         }
 }
 
+fn detail(q: &SpokenQuestion) -> String {
+    if q.gaps.is_empty() {
+        q.known.clone()
+    } else {
+        q.gaps.join(" · ")
+    }
+}
+
 pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuestion) {
     let old = std::mem::replace(&mut source.questions[i], current);
     let q = &source.questions[i];
@@ -155,11 +228,7 @@ pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuest
     {
         source.fields.insert("known".into(), json!(q.known));
         source.fields.insert("gaps".into(), json!(q.gaps));
-        source.detail = if q.gaps.is_empty() {
-            q.known.clone()
-        } else {
-            q.gaps.join(" · ")
-        };
+        source.detail = detail(q);
         if let Some(answer) = &q.answer {
             source.fields.insert("evidence".into(), answer.clone());
             source.quote = answer["quote"].as_str().unwrap_or_default().into();
@@ -180,6 +249,27 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
     }) else {
         return;
     };
+    // The journal tells us which question used to supply the card. Its
+    // answer may have changed before the departing question took its place.
+    let mut before = before.clone();
+    if let Some(kept) = topic
+        .questions
+        .iter()
+        .find(|q| before["intent"] == q.intent)
+    {
+        before["known"] = json!(kept.known);
+        before["gaps"] = json!(kept.gaps);
+        before["detail"] = json!(detail(kept));
+        if let Some(proof) = kept.answer.as_ref().or_else(|| kept.sources.last()) {
+            before["evidence"] = proof.clone();
+            before["quote"] = proof["quote"].clone();
+            before["kind"] = json!(match kept.state {
+                crate::store::AnswerState::Open => Kind::Question,
+                crate::store::AnswerState::Deferred => Kind::Deferred,
+                _ => Kind::Observation,
+            });
+        }
+    }
     let mut keys = vec!["intent"];
     if topic
         .fields

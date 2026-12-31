@@ -409,6 +409,14 @@ pub(super) fn apply(
     op: BoardOp,
     undo: &mut Option<Topic>,
 ) -> Op {
+    // Preserve summaries refreshed either concurrently or earlier in this batch.
+    let can_clear_summary = |item: &Topic, id: &str| {
+        item.fields.contains_key("summary")
+            && ledger.fresh(&summary_item(id), base).is_ok()
+            && topic(m.topics, id).is_ok_and(|i| {
+                m.topics.topics[i].fields.get("summary") == item.fields.get("summary")
+            })
+    };
     match op {
         BoardOp::CreateTopic { title, summary } => {
             let title = line(&title, 180, "title")?;
@@ -567,15 +575,7 @@ pub(super) fn apply(
                     .find(|h| h.entry_id == entry)
                     .ok_or_else(|| Reject::invalid("unknown_entry", ""))?;
                 ledger.fresh(&fact_item(&id, entry), base)?;
-                // Later evidence can supersede the summary. Keep same-source
-                // rewordings and summaries already refreshed in this batch.
-                if old.turn_id != turn_id
-                    && old.text != text
-                    && let Some(summary) = item.fields.get("summary")
-                    && ledger.fresh(&summary_item(&id), base).is_ok()
-                    && topic(m.topics, &id)
-                        .is_ok_and(|i| m.topics.topics[i].fields.get("summary") == Some(summary))
-                {
+                if old.turn_id != turn_id && old.text != text && can_clear_summary(item, &id) {
                     change["summary"] = json!("");
                 }
                 change["replaces_id"] = json!(entry);
@@ -631,7 +631,10 @@ pub(super) fn apply(
             let existing = board.topics[at]
                 .questions
                 .iter()
-                .any(|q| q.intent == intent);
+                .find(|q| q.intent == intent);
+            let withdrawn = existing.is_some_and(|q| q.answer.is_some())
+                && can_clear_summary(&board.topics[at], &id);
+            let existing = existing.is_some();
             propose(
                 m,
                 board,
@@ -647,6 +650,9 @@ pub(super) fn apply(
                 .find(|q| q.intent == intent)
                 .ok_or_else(rejected)?;
             if q.state == AnswerState::Open {
+                if withdrawn {
+                    item.fields.remove("summary");
+                }
                 if let Some(known) = known {
                     q.known = known;
                 }
@@ -835,7 +841,10 @@ pub(super) fn apply(
             if state == AnswerState::Open {
                 // Reopening withdraws the answer. Its evidence stays in history.
                 let item = &mut board.topics[at];
-                merge::history::remember_answer(item, n);
+                if item.questions[n].answer.is_some() && can_clear_summary(item, &owner) {
+                    item.fields.remove("summary");
+                }
+                merge::history::withdraw_answer(item, n);
                 let q = &mut item.questions[n];
                 q.state = state;
                 q.answer = None;
@@ -884,16 +893,19 @@ pub(super) fn apply(
                 ));
             }
             let old = board.topics[at].clone();
-            if old.questions[n]
-                .answer
-                .as_ref()
-                .is_some_and(|a| a["turn_id"] != turn_id || a["quote"] != quote)
-            {
-                merge::history::remember_answer(&mut board.topics[at], n);
-            }
             let mut change = json!({"id":owner,"kind":"observation","intent":old.questions[n].intent,
                 "state":state,"known":known,"gaps":missing,"turn_id":turn_id,"quote":quote,
                 "speaker_independent":independent});
+            let prior = &old.questions[n];
+            if prior
+                .answer
+                .as_ref()
+                .is_some_and(|a| a["turn_id"] != turn_id)
+                && (prior.state != state || prior.known != known || prior.gaps != missing)
+                && can_clear_summary(&old, &owner)
+            {
+                change["summary"] = json!("");
+            }
             if state == AnswerState::Deferred {
                 change["kind"] = json!(Kind::Deferred);
             }
@@ -1110,12 +1122,20 @@ fn separate_intents(board: &mut MeetingTopics, from: &str, to: &str) -> Result<(
     let target = board.topics[topic(board, to)?].questions.clone();
     let at = topic(board, from)?;
     let mut renamed = Vec::new();
-    for q in &mut board.topics[at].questions {
+    let source = &mut board.topics[at];
+    for q in &mut source.questions {
         if target
             .iter()
             .any(|other| other.intent == q.intent && hint_key(&other.text) != hint_key(&q.text))
         {
             let intent = format!("{} · {}", q.intent, q.question_id);
+            if source
+                .fields
+                .get("intent")
+                .is_some_and(|id| *id == q.intent)
+            {
+                source.fields.insert("intent".into(), json!(intent));
+            }
             renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
         }
     }

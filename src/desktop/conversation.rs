@@ -1,6 +1,7 @@
 //! Apply proposed changes only against the completed turns sent for analysis.
 use super::{
     actions, hint_key,
+    merge::history,
     store::{AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
@@ -339,6 +340,13 @@ fn update_question(
         }
     }
     if let Some(i) = existing {
+        // A repeated question can also withdraw a previous answer. Keep its
+        // citation with this ID before replacing the stored question.
+        match (&item.questions[i].answer, &q.answer) {
+            (Some(_), None) => history::withdraw_answer(item, i),
+            (Some(old), Some(new)) if !history::same(old, new) => history::remember_answer(item, i),
+            _ => {}
+        }
         item.questions[i] = q;
     } else {
         item.questions.push(q);
@@ -856,6 +864,23 @@ pub(super) fn merge(
                     t.related
                         .iter()
                         .find(|h| !revision.is_empty() && h.entry_id == revision)
+                })
+                .or_else(|| {
+                    // A rephrased question keeps its board entry as well as
+                    // its question ID, so a split or Undo moves both together.
+                    if kind != Kind::Question {
+                        return None;
+                    }
+                    let topic = &state.topics[current?];
+                    let q = topic
+                        .questions
+                        .iter()
+                        .find(|q| !q.intent.is_empty() && change["intent"] == q.intent)?;
+                    topic.related.iter().find(|h| {
+                        h.kind == Kind::Question
+                            && h.text == q.text
+                            && q.sources.iter().any(|s| s["turn_id"] == h.turn_id)
+                    })
                 })
                 .map(|h| h.entry_id.clone())
                 .unwrap_or_default();

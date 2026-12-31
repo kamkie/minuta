@@ -157,7 +157,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             if !other.entry_id.is_empty() {
                 // This copy belongs to the destination too. Undo must leave
                 // it there and return any later corrections to both topics.
-                facts.push(json!([i, other.entry_id, true]));
+                facts.push(json!([i, other.entry_id, true, other]));
                 folded.push(other.entry_id.clone());
             }
             continue;
@@ -363,7 +363,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
             let mut fact = if key[2] == true {
-                dest.related[i].clone()
+                let Some(original) = key[0].as_u64().and_then(|n| source.related.get(n as usize))
+                else {
+                    continue;
+                };
+                history::folded_fact(original, &dest.related[i], &key[3])
             } else {
                 let fact = dest.related.remove(i);
                 if let Some(map) = dest
@@ -431,12 +435,12 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let Ok(before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone()) else {
             continue;
         };
-        let mut original = source.questions[i].clone();
-        if history::same_answer(&before, current)
-            || (!before.pending() && !original.pending() && before.known != original.known)
-        {
+        // Different original answers survive an unchanged merge. An explicit
+        // later correction applies to either alias of this shared question.
+        if history::same_answer(&before, current) {
             continue;
         }
+        let mut original = source.questions[i].clone();
         questions.insert(current.question_id.clone(), original.question_id.clone());
         original.state = current.state;
         original.known.clone_from(&current.known);
