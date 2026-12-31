@@ -102,6 +102,8 @@ Read `summary.json` alongside `events.jsonl`. Times are milliseconds from record
 
 Temporary single-session threads and the separate audio editor renew between turns before the next batch would exceed 57,600,000 decoded WAV bytes (about 1,200 seconds). Priority work can defer renewal up to 62,400,000 bytes. A saved meeting thread keeps its ID and audio history. For a short rehearsal set `MINUTA_REPLAY_AUDIO_BUDGET_SECONDS=60` in the ignored replay test. Leave it unset for normal measurements.
 
+Check `audio_budget_bytes`, `audio_hard_limit_bytes` and `audio_budget_overridden` in the initial `config` event and in `summary.json` under `config`. A 60-second rehearsal reports 2,880,000 and 3,120,000 bytes with the override set, even if the run has no renewal.
+
 The `rotated` event links `previous_thread` to `thread` after a successful renewal. Compare `audio_bytes` plus `next_bytes` with `budget_bytes` and `hard_bytes`. Check the reason, renewal time (`elapsed_ms`) and time to the next accepted update. For single-session runs, `audio_rotations` and `unexpected_thread_changes` separate planned renewals from other changes such as outage recovery.
 
 - Compare `live_ms` with `config.duration_ms`, and inspect `max_arrival_delay_ms`. `stop_ms` ends at note save. `handover_ms` follows it.

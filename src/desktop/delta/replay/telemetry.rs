@@ -367,7 +367,13 @@ fn ids(value: &Value) -> impl Iterator<Item = u64> + '_ {
 }
 
 impl Trace {
-    pub(super) fn new(output: &Path, dir: &Path, talk: &Source, lane: &Lane) -> Self {
+    pub(super) fn new(
+        output: &Path,
+        dir: &Path,
+        talk: &Source,
+        lane: &Lane,
+        agent: &Agent,
+    ) -> Self {
         let Lane::Agent {
             audio,
             persist,
@@ -387,7 +393,9 @@ impl Trace {
             && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref() == Ok("1");
         let mode = std::env::var("MINUTA_REPLAY_ACTIVITY").unwrap_or_else(|_| "absent".into());
         let activity = Activity::load(dir, talk, &mode, adaptive);
+        let (budget, hard, overridden) = agent.replay_budget();
         let config = json!({"event":"config","meeting":meeting,"duration_ms":talk.duration,
+            "audio_budget_bytes":budget,"audio_hard_limit_bytes":hard,"audio_budget_overridden":overridden,
             "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len(),
             "adaptive":adaptive,"activity":mode,"activity_packets":activity.packets.len(),
             "speech_packets":activity.packets.iter().filter(|(end,last)|Some(*end)==*last).count()});

@@ -227,7 +227,6 @@ pub(in crate::desktop) fn run(
         std::fs::remove_file(old.unwrap().path()).unwrap();
     }
     let talk = copy(from, &dir, limit);
-    let mut trace = output.map(|path| Trace::new(path, &dir, &talk, &lane));
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
     });
@@ -275,6 +274,8 @@ pub(in crate::desktop) fn run(
     let listener = listener.unwrap();
     connect(&f, &listener);
     let agent = listener.as_agent().cloned();
+    let mut trace =
+        output.map(|path| Trace::new(path, &dir, &talk, &lane, agent.as_ref().unwrap()));
     drop(listener);
     f.poll(cx);
     let wall = Instant::now();

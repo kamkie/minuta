@@ -126,6 +126,12 @@ const ORIENTATION: Duration = Duration::from_millis(200);
 
 #[gpui_kit::test]
 fn agent_replay_uses_wall_time_and_separate_evidence(cx: &mut gpui_kit::TestAppContext) {
+    for budget in [None, Some(60 * 48_000)] {
+        check_replay_config(cx, budget);
+    }
+}
+
+fn check_replay_config(cx: &mut gpui_kit::TestAppContext, budget: Option<usize>) {
     let from = sample();
     let text = super::tests::TALK;
     store::recover_transcript(from.path(), text).unwrap();
@@ -142,6 +148,9 @@ fn agent_replay_uses_wall_time_and_separate_evidence(cx: &mut gpui_kit::TestAppC
     let root = tempfile::tempdir().unwrap();
     let output = root.path().join("run");
     let result = run(cx, from.path(), lane, 4000, Some(&output), |f, listener| {
+        if let Some(bytes) = budget {
+            listener.as_agent().unwrap().set_audio_budget(bytes);
+        }
         let mut server = super::tests::attach(f, listener.as_agent().unwrap(), &cwd);
         f.rt.spawn(async move {
             server.persist().await;
@@ -172,6 +181,15 @@ fn agent_replay_uses_wall_time_and_separate_evidence(cx: &mut gpui_kit::TestAppC
     assert!(output.join(summary["meeting"].as_str().unwrap()).is_dir());
     assert_eq!(summary["board"]["remaining"], json!([]));
     assert_eq!(summary["config"]["eligible"], 1);
+    let log = std::fs::read_to_string(output.join("events.jsonl")).unwrap();
+    let config: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let bytes = budget.unwrap_or(57_600_000);
+    for row in [&config, &summary["config"]] {
+        assert_eq!(row["audio_budget_bytes"], bytes);
+        assert_eq!(row["audio_hard_limit_bytes"], bytes + bytes / 12);
+        assert_eq!(row["audio_budget_overridden"], budget.is_some());
+    }
+    assert_eq!(summary["audio_rotations"], 0);
     assert_eq!(summary["audio"]["remaining"], json!([]));
     assert_eq!(summary["missing_clips"], json!([]));
     assert_eq!(summary["duplicate_clips"], json!({}));

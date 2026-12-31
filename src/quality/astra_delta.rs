@@ -63,6 +63,10 @@ const EDITOR_CONTEXT: u64 = 60_000;
 // request. Budget the actual WAV (including headers), before base64 encoding.
 const AUDIO_BUDGET: usize = 1_200 * 24_000 * 2;
 
+fn hard_limit(budget: usize) -> usize {
+    budget + budget / 12
+}
+
 pub(super) struct Rotation {
     started: std::time::Instant,
     event: Value,
@@ -122,7 +126,7 @@ fn rotation_reason(
         return None;
     }
     let total = used.saturating_add(next);
-    if total > budget + budget / 12 {
+    if total > hard_limit(budget) {
         Some("audio_hard_limit")
     } else if total > budget && !priority {
         Some("audio_budget")
@@ -372,7 +376,7 @@ pub type Bill = Box<dyn Fn(&'static str, Charge) -> store::Result<()> + Send + S
 /// What outlives a connection. Both lanes of an agent session use one copy.
 pub struct Shared {
     #[cfg(test)]
-    pub(super) audio_budget: std::sync::atomic::AtomicUsize,
+    pub(super) audio_budget: std::sync::OnceLock<usize>,
     #[cfg(test)]
     pub(super) replay: std::sync::Mutex<Vec<(std::time::Instant, Value)>>,
     pub(super) calls: mpsc::UnboundedSender<ToolRequest>,
@@ -389,6 +393,20 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn budget(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = self.audio_budget.get() {
+            return *bytes;
+        }
+        AUDIO_BUDGET
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_budget(&self) -> (usize, usize, bool) {
+        let bytes = self.budget();
+        (bytes, hard_limit(bytes), self.audio_budget.get().is_some())
+    }
+
     #[cfg(test)]
     pub(super) fn record(&self, event: Value) {
         self.replay
@@ -404,7 +422,7 @@ impl Shared {
         let (calls, receiver) = mpsc::unbounded_channel();
         let shared = Self {
             #[cfg(test)]
-            audio_budget: AUDIO_BUDGET.into(),
+            audio_budget: Default::default(),
             #[cfg(test)]
             replay: Default::default(),
             calls,
@@ -683,29 +701,16 @@ impl Connection {
         }
     }
 
-    fn budget(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.shared
-                .audio_budget
-                .load(std::sync::atomic::Ordering::Relaxed)
-        }
-        #[cfg(not(test))]
-        {
-            AUDIO_BUDGET
-        }
-    }
-
     pub fn can_inject(&self, next: usize) -> bool {
-        self.audio_bytes.saturating_add(next) <= self.budget()
+        self.audio_bytes.saturating_add(next) <= self.shared.budget()
     }
 
     pub fn rotation(&self, next: usize, priority: bool, task: &str) -> Option<Rotation> {
-        let budget = self.budget();
+        let budget = self.shared.budget();
         let reason = rotation_reason(self.audio_bytes, next, budget, priority)?;
         let mut event = json!({"kind":"astra_agent_rotation","event":"rotated","task":task,
             "reason":reason,"audio_bytes":self.audio_bytes,"next_bytes":next,
-            "budget_bytes":budget,"hard_bytes":budget + budget / 12});
+            "budget_bytes":budget,"hard_bytes":hard_limit(budget)});
         if cfg!(test) {
             event["previous_thread"] = json!(self.thread);
         }

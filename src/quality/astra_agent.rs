@@ -1252,9 +1252,12 @@ impl Agent {
 
     #[cfg(test)]
     pub(crate) fn set_audio_budget(&self, bytes: usize) {
-        self.shared
-            .audio_budget
-            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.shared.audio_budget.set(bytes).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_budget(&self) -> (usize, usize, bool) {
+        self.shared.replay_budget()
     }
 
     #[cfg(test)]
