@@ -227,3 +227,50 @@ fn requested_hint_replaced_once_with_automatic_hints_off(cx: &mut gpui_kit::Test
         f.rt.block_on(script).unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn successive_spelling_changes_keep_a_hint_until_a_figure_changes(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for case in ["spelling", "figure", "figure_then_spelling"] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("count").await;
+            let fields = card("Can they deliver 40 trays?", json!([1]));
+            server.stream_cards("count", &fields).await;
+            wait.await.unwrap();
+            server.answer("count", &update(fields), 100).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        update_hint(&f, cx);
+        f.until(cx, |v| !visible(v).is_empty());
+        act(&f, cx, |v, _, cx| {
+            hear_salmon(v, cx);
+            if case == "figure_then_spelling" {
+                correct_caption(v, cx, 1, "40", "14", false);
+            }
+            correct_caption(v, cx, 1, "trays", "Trays", true);
+            assert!(v.transcript.contains("Trays of salmon"));
+            if case == "figure" {
+                correct_caption(v, cx, 1, "40", "14", false);
+            }
+            assert_eq!(v.transcript.contains("14 Trays"), case != "spelling");
+            assert_eq!(visible(v).len(), usize::from(case == "spelling"));
+        });
+        release.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(visible(v).len(), usize::from(case == "spelling"), "{case}");
+            assert_eq!(v.session.hint_requested, case != "spelling");
+        });
+        if case == "spelling" {
+            no_repeat(&f, cx);
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}

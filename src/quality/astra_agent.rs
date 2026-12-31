@@ -162,9 +162,8 @@ struct Watched {
     shown: Versions,
     // A private command can see pending captions without advancing coverage.
     command_sources: Versions,
-    // The editor can confirm a spelling change preserved the facts. Only
-    // this specific pair of wordings is interchangeable for a hint.
-    spelling: BTreeMap<u64, (u64, u64)>,
+    // Versions connected by consecutive spelling-only edits of one caption.
+    spelling: BTreeMap<u64, BTreeSet<u64>>,
     // Captions answered in any thread of this recording, by whether that
     // session gets clips. It never hears those it answered from text alone.
     texts: BTreeSet<u64>,
@@ -1188,13 +1187,24 @@ impl Agent {
         };
         let prior = expected?.wording;
         let current = wording(text);
-        Some(prior == current || state.spelling.get(&id) == Some(&(prior, current)))
+        Some(
+            prior == current
+                || state.spelling.get(&id).is_some_and(|versions| {
+                    versions.contains(&prior) && versions.contains(&current)
+                }),
+        )
     }
 
     pub fn editor_change(&self, id: u64, old: &str, new: &str, spelling: bool) {
         let mut state = self.watch.lock();
         if spelling {
-            state.spelling.insert(id, (wording(old), wording(new)));
+            let versions = state.spelling.entry(id).or_default();
+            let old = wording(old);
+            if !versions.contains(&old) {
+                versions.clear();
+                versions.insert(old);
+            }
+            versions.insert(wording(new));
         } else {
             state.spelling.remove(&id);
         }

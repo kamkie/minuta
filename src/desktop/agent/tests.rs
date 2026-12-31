@@ -1813,7 +1813,7 @@ fn correct_caption(
     let reply = v.editor_call(
         &crate::quality::ToolCall {
             thread_id: "lane".into(),
-            turn_id: "e1".into(),
+            turn_id: format!("edit-{rev}"),
             call_id: "c1".into(),
             namespace: None,
             tool: "transcript_patch".into(),
