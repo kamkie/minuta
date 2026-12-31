@@ -75,7 +75,84 @@ impl Queue {
     }
 }
 
+/// A failed turn can consume quota without creating a ledger row. Correlate
+/// by actual turn, even when the last usage arrives during the next request.
+#[derive(Default)]
+struct Billing {
+    started: BTreeMap<(String, String), String>,
+    metered: BTreeSet<(String, String)>,
+    unpriced: BTreeSet<(String, String)>,
+    failed_starts: usize,
+    failed_ends: usize,
+}
+
+impl Billing {
+    fn record(&mut self, e: &Value) {
+        let event = e["event"].as_str();
+        if event == Some("start") && e["ack"] == false {
+            self.failed_starts += 1;
+        }
+        if event == Some("end") && e["ok"] == false {
+            self.failed_ends += 1;
+        }
+        let (Some(thread), Some(turn)) = (e["thread"].as_str(), e["turn"].as_str()) else {
+            return;
+        };
+        let key = (thread.to_owned(), turn.to_owned());
+        match event {
+            Some("start" | "started") => {
+                self.started
+                    .entry(key)
+                    .or_insert_with(|| e["task"].as_str().unwrap().to_owned());
+            }
+            Some("usage") => {
+                if e["charge"]["usd"].is_null() {
+                    self.unpriced.insert(key.clone());
+                }
+                self.metered.insert(key);
+            }
+            _ => {}
+        }
+    }
+
+    fn report(self, result: &mut Value) {
+        let mut unknown = BTreeMap::<String, u64>::new();
+        for task in result["tasks"].as_array().into_iter().flatten() {
+            let missing = task["plan_equivalent"]["missing"]
+                .as_u64()
+                .unwrap_or_else(|| task["calls"].as_u64().unwrap_or(0));
+            *unknown
+                .entry(task["mode"].as_str().unwrap().into())
+                .or_default() += missing;
+        }
+        let mut unmetered = BTreeMap::<String, u64>::new();
+        let mut absent = BTreeMap::<String, u64>::new();
+        for (key, mode) in self.started {
+            let missing = !self.metered.contains(&key);
+            if missing {
+                *unmetered.entry(mode.clone()).or_default() += 1;
+            }
+            if missing || self.unpriced.contains(&key) {
+                *absent.entry(mode).or_default() += 1;
+            }
+        }
+        // The ledger may already count a placeholder for this turn.
+        for (mode, n) in absent {
+            let count = unknown.entry(mode).or_default();
+            *count = (*count).max(n);
+        }
+        let missing = unknown.values().sum::<u64>();
+        result["missing_costs"] = json!(missing);
+        result["cost_partial"] = json!(missing > 0);
+        result["missing_costs_by_task"] = json!(unknown);
+        result["unmetered_by_task"] = json!(unmetered);
+        result["failed_starts"] = json!(self.failed_starts);
+        result["failed_ends"] = json!(self.failed_ends);
+    }
+}
+
 pub(super) struct Trace {
+    billing: Billing,
     output: PathBuf,
     file: File,
     config: Value,
@@ -122,6 +199,7 @@ impl Trace {
             "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len(),
             "adaptive":*audio==AgentAudio::Single && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref()==Ok("1")});
         let mut trace = Self {
+            billing: Default::default(),
             file: File::create_new(output.join("events.jsonl")).unwrap(),
             output: output.to_owned(),
             config,
@@ -174,6 +252,7 @@ impl Trace {
     }
 
     fn event(&mut self, at: u64, event: Value) {
+        self.billing.record(&event);
         match event["event"].as_str() {
             Some("start") if event["ack"] == true => {
                 for id in ids(&event["batch"]["audio"]) {
@@ -267,17 +346,7 @@ impl Trace {
         let live = result["live_ms"].as_u64().unwrap();
         let (overview, details) = store::note_parts(&doc.summary);
         let (intro, body) = store::note_layers(overview);
-        let missing = result["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|t| {
-                t["plan_equivalent"]["missing"]
-                    .as_u64()
-                    .unwrap_or_else(|| t["calls"].as_u64().unwrap_or(0))
-            })
-            .sum::<u64>();
-        result["missing_costs"] = json!(missing);
+        self.billing.report(&mut result);
         result["meeting"] = self.config["meeting"].clone();
         result["config"] = self.config;
         result["max_arrival_delay_ms"] = json!(self.max_delay);
@@ -319,6 +388,34 @@ impl Trace {
             "recording clock was off by over a second"
         );
     }
+}
+
+#[test]
+fn failed_turns_without_usage_make_costs_partial_even_when_the_ledger_is_silent() {
+    let mut billing = Billing::default();
+    for (task, thread, id) in [
+        ("memory", "main", "1"),
+        ("corrections", "editor", "1"),
+        ("final", "main", "2"),
+    ] {
+        billing.record(&json!({"event":"start","ack":true,"task":task,"thread":thread,"turn":id}));
+        billing.record(&json!({"event":"started","task":task,"thread":thread,"turn":id}));
+    }
+    billing.record(&json!({"event":"end","ok":false}));
+    billing.record(&json!({"event":"start","ack":false}));
+    billing.record(
+        &json!({"event":"usage","task":"final","thread":"main","turn":"1","charge":{"usd":0.2}}),
+    );
+    let mut report = json!({"tasks":[{"mode":"final","calls":1,"plan_equivalent":{"missing":1}}]});
+    billing.report(&mut report);
+    assert_eq!(
+        report["unmetered_by_task"],
+        json!({"corrections":1,"final":1})
+    );
+    assert_eq!(report["missing_costs"], 2);
+    assert_eq!(report["cost_partial"], true);
+    assert_eq!(report["failed_starts"], 1);
+    assert_eq!(report["failed_ends"], 1);
 }
 
 #[test]

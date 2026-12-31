@@ -543,7 +543,7 @@ impl Connection {
         self.context = next.input + next.output;
         #[cfg(test)]
         self.shared
-            .record(json!({"event":"usage","task":self.mode,"context":self.context,"charge":next}));
+            .record(json!({"event":"usage","task":self.mode,"thread":self.thread,"turn":event.params["turnId"],"context":self.context,"charge":next}));
         self.unbilled = Some(match self.unbilled.take() {
             None => next,
             Some(sum) => Charge {
@@ -596,6 +596,8 @@ impl Connection {
             method if failed(method, p) => Err(astra_codex::failure(&p["error"])),
             "turn/started" if ours => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_owned);
+                #[cfg(test)]
+                self.shared.record(json!({"event":"started","task":self.mode,"thread":self.thread,"turn":self.turn}));
                 Ok(false)
             }
             "turn/completed" if ours && self.turn.as_deref() == p["turn"]["id"].as_str() => {
@@ -662,7 +664,7 @@ impl Connection {
         let started = self.rpc.start_turn(turn).await;
         #[cfg(test)]
         self.shared
-            .record(json!({"event":"start","task":self.mode,"ack":started.is_ok(),"batch":batch}));
+            .record(json!({"event":"start","task":self.mode,"ack":started.is_ok(),"thread":self.thread,"turn":started.as_ref().ok(),"batch":batch}));
         if matches!(started, Err(rpc::Fault::Server(_))) {
             // Nothing runs, so there is nothing to interrupt or bill.
             self.started = false;
