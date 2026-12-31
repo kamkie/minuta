@@ -40,20 +40,17 @@ impl Default for NotesView {
     }
 }
 impl Workspace {
-    pub(super) fn show_actions(&mut self) {
+    pub(super) fn show_topics(&mut self) {
         self.no_notes = false;
-        self.folded = false;
         self.notes.topics_closed = false;
     }
     pub fn start_notes(&mut self) {
         let goal_visible = self.visible(Page::Topics);
         self.remove(Page::Topics);
         self.notes = NotesView::default();
-        self.folded = false;
         self.notes.goal_open = goal_visible || self.goal;
         if self.notes.goal_open || self.references || self.add_topic {
             self.no_notes = false;
-            self.folded = false;
         }
     }
 }
@@ -185,7 +182,6 @@ impl Desktop {
         };
         *toggle = !*toggle;
         if section == NotesSection::Goal {
-            self.ui.folded = false;
             state.scroll.set_offset(Default::default());
         }
         if section == NotesSection::Personal && !*toggle {
@@ -193,9 +189,7 @@ impl Desktop {
         }
     }
     pub(super) fn reveal_topic(&mut self, i: usize, w: &Window) {
-        self.ui.no_notes = false;
-        self.ui.folded = false;
-        self.ui.notes.topics_closed = false;
+        self.ui.show_topics();
         self.session.selected = Some(i);
         self.session.topic_filter = 0;
         if let Some(item) = self.topics.topics.get(i) {
@@ -391,21 +385,11 @@ impl Desktop {
             .gap_1p5()
             .flex_shrink_0()
             .flex_wrap()
+            .min_h(px(26.))
             .child(
-                self.control(
-                    A::Fold,
-                    t("Live notes"),
-                    false,
-                    self.ui.can_toggle_pane(&A::Fold, ai),
-                    cx,
-                )
-                .tooltip(t(if self.ui.folded { "Expand" } else { "Collapse" }))
-                .px_0()
-                .h(px(26.))
-                .toggled(!self.ui.folded)
-                .aria_expanded(!self.ui.folded)
-                .child(disclosure(!self.ui.folded, cx))
-                .child(heading(t("Live notes"), c.primary)),
+                heading(t("Live notes"), c.primary)
+                    .id("live-notes-title")
+                    .test_support(),
             )
             .child(div().flex_1())
             .when(ai && self.ui.no_hints, |h| {
@@ -422,7 +406,7 @@ impl Desktop {
                 c.popover
             })
             .child(header.id("live-notes").test_support());
-        if self.ui.folded || self.session.stopping {
+        if self.session.stopping {
             return panel;
         }
         let mut body = column()

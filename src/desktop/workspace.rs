@@ -194,7 +194,6 @@ pub(super) struct Workspace {
     pub no_hints: bool,
     pub no_notes: bool,
     pub notes: live_notes::NotesView,
-    pub folded: bool,
     pub metrics_collapsed: bool,
     pub width: f32,
     pub tool_share: f32,
@@ -252,7 +251,7 @@ impl Workspace {
         match action {
             A::HideTranscript => hints || notes,
             A::HideHints => transcript || notes,
-            A::HideNotes | A::Fold => transcript || hints,
+            A::HideNotes => transcript || hints,
             _ => true,
         }
     }
@@ -600,11 +599,8 @@ impl Desktop {
                     self.ui.zoom = !self.ui.zoom;
                 }
             }
-            A::HideTranscript | A::HideHints | A::HideNotes | A::Fold
+            A::HideTranscript | A::HideHints | A::HideNotes
                 if !self.ui.can_toggle_pane(&action, self.analysis_enabled()) => {}
-            A::Fold if self.analysis_enabled() && !self.ui.no_hints => {
-                self.ui.folded = !self.ui.folded
-            }
             A::HideTranscript => {
                 self.ui.no_transcript = !self.ui.no_transcript;
                 if self.ui.no_transcript {
@@ -613,13 +609,9 @@ impl Desktop {
             }
             A::HideHints => {
                 self.ui.no_hints = !self.ui.no_hints;
-                self.ui.folded = false;
                 self.hover = false;
             }
-            A::HideNotes | A::Fold => {
-                self.ui.no_notes = !self.ui.no_notes;
-                self.ui.folded = false;
-            }
+            A::HideNotes => self.ui.no_notes = !self.ui.no_notes,
             A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
             A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
             A::FoldMetrics => self.ui.metrics_collapsed = !self.ui.metrics_collapsed,

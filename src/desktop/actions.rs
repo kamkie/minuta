@@ -129,7 +129,6 @@ pub(super) enum UiAction {
     HideTranscript,
     HideHints,
     HideNotes,
-    Fold,
     FoldMetrics,
     ToggleNotes(NotesSection),
     TrackNote,

@@ -903,10 +903,6 @@ fn rail_never_hides_the_last_live_pane(cx: &mut TestAppContext) {
             w.render_frame(cx);
             assert_eq!(w.find(last).disabled(), Some(true));
             w.click(last, cx);
-            if pane == "live-notes" {
-                assert_eq!(w.find("Fold").disabled(), Some(true));
-                entity.update(cx, |v, cx| v.click(A::Fold, w, cx));
-            }
             w.render_frame(cx);
             assert_eq!(w.find(last).checked(), Some(true));
             assert!(w.find(pane).bounds().size.width > px(650.));
@@ -933,6 +929,46 @@ fn rail_never_hides_the_last_live_pane(cx: &mut TestAppContext) {
         w.click("rail/HideTranscript", cx);
         assert_eq!(w.find_all("live-transcript").len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn live_notes_visibility_belongs_to_the_rail_in_each_layout(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            v.prefs.metrics = false;
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.click(A::ToggleSubject(1), w, cx);
+        });
+    });
+    for width in [600., 960., 1400.] {
+        f.resize(cx, width, 1050.);
+        f.run(cx, |_, w, cx| {
+            let rail = "rail/HideNotes";
+            let title = "live-notes-title";
+            assert_eq!(w.find(title).expanded(), None);
+            assert!(w.try_find("Fold").is_none());
+            w.click(title, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(true));
+            assert!(w.find("notes-body").bounds().size.height > px(0.));
+            w.click("ToggleNotes(Topics)", cx);
+            w.click(rail, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(false));
+            assert!(w.try_find("live-notes").is_none());
+            assert!(w.try_find("notes-body").is_none());
+            w.click(rail, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(true));
+            assert_eq!(w.find("ToggleNotes(Topics)").expanded(), Some(false));
+            w.click("ToggleNotes(Topics)", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("ToggleSubject(0)").expanded(), Some(true));
+            assert_eq!(w.find("ToggleSubject(1)").expanded(), Some(false));
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -2178,7 +2214,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
         assert_eq!(w.find("hints-timer").bounds(), paused_hint);
         assert_eq!(w.find(("hint-track", 1usize)).bounds(), track);
         let layout = |w: &gpui_kit::Window| {
-            ["hints-timer", "Hint", "Fold", "hint-list"].map(|id| w.find(id).bounds())
+            ["hints-timer", "Hint", "live-notes-title", "hint-list"].map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
         for seconds in [1, 12, 123] {
@@ -2816,11 +2852,11 @@ fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
         w.click("rail/HideHints", cx);
         assert!(entity.read(cx).ui.no_hints);
         w.click("rail/HideHints", cx);
-        w.click("Fold", cx);
-        assert!(entity.read(cx).ui.folded);
+        w.click("rail/HideNotes", cx);
+        assert!(entity.read(cx).ui.no_notes);
         assert!(w.find_all("rail/Panel(Notes)").is_empty());
         assert!(w.find_all("rail/Panel(Topics)").is_empty());
-        w.click("Fold", cx);
+        w.click("rail/HideNotes", cx);
         w.render_frame(cx);
         w.within("rail").click("rail/Panel(Ask)", cx);
         assert!(entity.read(cx).ui.visible(Page::Ask));

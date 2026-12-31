@@ -1407,8 +1407,7 @@ impl Desktop {
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
         let stacked = narrow && transcript_visible && (a || n);
-        let columns =
-            a && n && !self.ui.folded && (width >= 1200. || !transcript_visible && !narrow);
+        let columns = a && n && (width >= 1200. || !transcript_visible && !narrow);
         let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 89. } else { 107. };
         if let Some(warning) = self.audio_warning(cx) {
@@ -1427,11 +1426,7 @@ impl Desktop {
         let side_width = width * side_share;
         let body = (h - header_height).max(1.);
         // The panes keep their minimum height and some travel for the divider.
-        let panes = if a && n && !self.ui.folded && !columns {
-            222. + 16.
-        } else {
-            112.
-        };
+        let panes = if a && n && !columns { 222. + 16. } else { 112. };
         let most = if stacked { 0.75 } else { 1. };
         let room = body * most - panes - 2.;
         let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
@@ -1490,29 +1485,19 @@ impl Desktop {
                 .when(!narrow, |d| d.w(relative(side_share)))
                 .when(!transcript_visible, |d| d.flex_1())
                 .children(metrics);
-            let total = (body * share - metrics_height).max(1.);
-            let hints = || self.advice(side_width, cx);
-            if a && n && !self.ui.folded {
+            if a && n {
+                let total = (body * share - metrics_height).max(1.);
                 side = side.child(column().flex_1().bg(c.background).child(self.split(
                     Split::Live,
                     total * self.prefs.hint_share,
-                    hints().size_full(),
+                    self.advice(side_width, cx).size_full(),
                     self.live_notes(cx).size_full(),
                     cx,
                 )));
+            } else if a {
+                side = side.child(self.advice(side_width, cx).flex_1());
             } else {
-                let mut rest = column().flex_1().bg(c.background);
-                if a {
-                    rest = rest.child(hints().flex_1());
-                }
-                if n {
-                    rest = rest.child(
-                        self.live_notes(cx)
-                            .when(!a, |d| d.flex_1())
-                            .when(a, |d| d.min_h(px(44.)).flex_shrink_0()),
-                    );
-                }
-                side = side.child(rest);
+                side = side.child(self.live_notes(cx).flex_1());
             }
             panes = panes.child(side);
         } else {

@@ -12,11 +12,11 @@ The lower tabs open **Audio**, **Models**, **Costs**, **Languages**, **Prompts**
 
 Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore hints to 55% of its column. The dividers also support the arrow keys.
 
-During recording, use the upper icons to show or hide **Live transcript**, **Hints**, **Live notes** and **Metrics**. Minuta keeps at least one of the first three panes visible. Jumping to transcript evidence reopens the transcript. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
+During recording, use the upper icons on the right to show or hide **Live transcript**, **Hints**, **Live notes** and **Metrics**. Minuta keeps at least one of the first three panes visible. Jumping to transcript evidence reopens the transcript. Within **Live notes**, select a heading with a chevron to collapse or expand that section. On smaller screens, drag the divider between hints and notes to give either more room.
 
 ## Hints and notes
 
-The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context. **Collapse** gives more room to hints in the stacked layout.
+The hints pane can show several different options, including replies, follow-ups, reminders and challenges. Select a linked hint to see the corresponding topic and its evidence. **Why?** shows brief context.
 
 One spinner and timer in **Hints** show live analysis activity. When you hide Hints, the indicator moves to **Live notes**. Each suggestion has its own expiry bar. Hover over the list to hold incoming suggestions and countdowns while you read. Analysis continues and confirmed answers can still retire unpaused hints.
 

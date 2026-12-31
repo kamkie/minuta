@@ -257,7 +257,7 @@ impl Desktop {
             .push(json!({"id":id,"text":text,"turn_id":turn}));
         self.commit_topics(next, cx)?;
         self.session.topic_filter = 3;
-        self.ui.show_actions();
+        self.ui.show_topics();
         if !self.recording {
             self.session.tab = Tab::Topics;
         }

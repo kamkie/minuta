@@ -297,8 +297,6 @@ pub(super) fn t(key: &str) -> &str {
         "Search hints" => "Szukaj w podpowiedziach",
         "New wording" => "Inaczej",
         "Undo dismiss" => "Przywróć",
-        "Collapse" => "Zwiń",
-        "Expand" => "Rozwiń",
         "Reply" => "Odpowiedz",
         "Clarify" => "Doprecyzuj",
         "Revisit" => "Wróć",
