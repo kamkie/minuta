@@ -12,12 +12,16 @@ pub(super) mod replay;
 #[cfg(test)]
 pub(super) mod tests;
 
+const NOTE_INTERVAL_MS: u64 = 50_000;
+
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
     // A board-only batch must not advance the saved draft's speech cursor.
     pub defer_note: bool,
     pub review_at: Option<u64>,
+    // Only newly deferred speech gives a refused review another turn.
+    retry_available: bool,
     pub refreshing: bool,
     // Captions the current batch covers, including the agent's corrections.
     covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
@@ -26,6 +30,28 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+}
+
+impl DeltaLive {
+    pub(super) fn note_due(
+        &mut self,
+        now: u64,
+        updated: Option<u64>,
+        review: bool,
+        new_speech: bool,
+    ) -> bool {
+        let deadline = updated.map(|last| last.saturating_add(NOTE_INTERVAL_MS));
+        self.defer_note =
+            !review && !self.engine.note.is_empty() && deadline.is_some_and(|at| now < at);
+        if !self.defer_note {
+            // A newer review takes the place of any scheduled one.
+            self.review_at = None;
+        } else if new_speech {
+            self.review_at = deadline;
+            self.retry_available = true;
+        }
+        !self.defer_note
+    }
 }
 
 /// MINUTA_ASTRA_DELTA overrides the saved choice for scripted comparisons.
@@ -365,9 +391,16 @@ impl Desktop {
         }
         if let Some(delta) = &mut self.session.drafts.delta {
             if !command && self.session.drafts.agent.is_some() && call.tool == "note_patch" {
-                delta.defer_note = out.reply["status"] != "ok";
-                if !delta.defer_note {
+                if out.reply["status"] == "ok" {
+                    delta.defer_note = false;
                     delta.review_at = None;
+                } else if !delta.defer_note {
+                    // The turn succeeded. Keep accepted edits and let the next
+                    // review use the receipt instead of replaying operations.
+                    delta.defer_note = true;
+                    if std::mem::take(&mut delta.retry_available) && recording {
+                        delta.review_at = Some(ms.saturating_add(NOTE_INTERVAL_MS));
+                    }
                 }
             }
             delta.engine = engine;
@@ -400,6 +433,10 @@ impl Desktop {
         let delivered = &covered[..end.min(covered.len())];
         delta.engine.deliver(&lines.join("\n"), delivered);
         let ids = delivered.iter().map(|r| r.turn_id);
+        // A successful review can also return an empty note_ops array.
+        if skipped || !delta.defer_note {
+            delta.retry_available = false;
+        }
         if skipped {
             // A timed review would immediately bring skipped speech back
             // during silence. Wait for the next update or Stop instead.

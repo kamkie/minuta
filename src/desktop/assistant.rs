@@ -1619,18 +1619,13 @@ impl Desktop {
                 let ms = self.ms();
                 let drafts = &mut self.session.drafts;
                 let delta = drafts.delta.as_mut().unwrap();
-                let deadline = drafts.updated_ms.map(|last| last.saturating_add(50_000));
                 delta.refreshing = refreshing;
-                delta.defer_note = !review_note
-                    && !delta.engine.note.is_empty()
-                    && deadline.is_some_and(|at| ms < at);
-                if !delta.defer_note {
-                    delta.review_at = None;
-                } else if sent.first < sent.cursor.len() {
-                    // Hint-only requests leave an up-to-date note alone.
-                    delta.review_at = deadline;
-                }
-                batch["state"]["note_due"] = json!(!delta.defer_note);
+                batch["state"]["note_due"] = json!(delta.note_due(
+                    ms,
+                    drafts.updated_ms,
+                    review_note,
+                    sent.first < sent.cursor.len(),
+                ));
             }
             extra.explicit_live_request = explicit_live_request;
             extra.note_style = self.get("final_prompt", cx);
