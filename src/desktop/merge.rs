@@ -222,7 +222,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             let added = history::append(row, &item);
             if !evidence.iter().any(|e| history::same(e, &item)) {
                 shared.push(
-                    json!({"turn_id":item["turn_id"],"quote":item["quote"],"revisions":added}),
+                    json!({"turn_id":item["turn_id"],"index":item["index"],"quote":item["quote"],"revisions":added}),
                 );
             }
         } else {
@@ -823,6 +823,28 @@ impl Desktop {
 mod tests {
     use super::{canonical, combine, conversation, store, undo};
     use serde_json::json;
+    #[test]
+    fn topic_history_legacy_merge_undo_matches_only_the_same_index_and_quote() {
+        let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
+            {"id":"src","title":"A","status":"open","evidence":{"index":2,"quote":"Beam"},
+             "timeline":[{"index":2,"quote":"Beam"},{"index":1,"quote":"Gate","revisions":["old"]}]},
+            {"id":"dst","title":"B","status":"open","timeline":[
+                {"index":0,"quote":"Beam"},{"index":1,"quote":"Gate"},{"index":2,"quote":"East"},
+                {"index":2,"turn_id":3,"quote":"Beam"}]}
+        ]})).unwrap();
+        let before = board.topics.clone();
+        combine(&mut board, "src", "dst").unwrap();
+        let rows = board.topics[0].fields["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1]["revisions"], json!(["old"]));
+        let dir = tempfile::tempdir().unwrap();
+        store::save_topics(dir.path(), &board).unwrap();
+        let mut saved = store::topics(dir.path()).unwrap();
+        undo(&mut saved).unwrap();
+        for (now, old) in saved.topics.iter().zip(before) {
+            assert_eq!(now.fields["timeline"], old.fields["timeline"]);
+        }
+    }
     #[test]
     fn topic_history_merge_combines_shared_quotes_and_undo_removes_only_the_contribution() {
         let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[

@@ -5,7 +5,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) fn same(a: &Value, b: &Value) -> bool {
-    a["turn_id"].is_u64() && a["turn_id"] == b["turn_id"] && a["quote"] == b["quote"]
+    a["quote"] == b["quote"]
+        && match (a["turn_id"].as_u64(), b["turn_id"].as_u64()) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => a["index"].is_u64() && a["index"] == b["index"],
+            _ => false,
+        }
 }
 
 /// Return only the additions, so Undo leaves existing and later readings alone.
