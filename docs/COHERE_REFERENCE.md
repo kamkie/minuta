@@ -10,7 +10,7 @@ $python = 'dist/cohere/env/Scripts/python.exe'
 
 The first run measures potential benefit with reference language. The second takes independent decisions from #116, keyed by fixture digest and span ID. Each prediction needs `language`, `strong: true` and optionally an absolute `detected_ms`. The experiment retries clearly labeled Polish and English speech. Third-language asides and missing, late, conflicting or unsupported labels leave AUTO intact. A wrong strong Polish or English label is tested as supplied. The protected spans and safe context boundaries still come from annotations, so this measures decoder sensitivity under those conditions.
 
-The replay assumes AUTO starts at span end. A decision received by the end of that measured decode can be used without waiting. The `evidence` counts distinguish arrivals during the span, during AUTO, stale decisions, abstentions and untimed inputs. Untimed labels test quality only. Host load can move this simulated deadline.
+The replay assumes AUTO starts at span end. A decision received by the end of that measured decode can be used without waiting. The `evidence` counts distinguish arrivals during the span, during AUTO, stale decisions, abstentions and untimed inputs. Untimed labels test quality only. Host load can move this simulated deadline. Add `--offline-labels` to test quality with every strong decision available, regardless of arrival time.
 
 Add `--wrong-language-control` for a separate `wrong_language.json` stress test that deliberately swaps Polish and English labels on eligible speech. Include an annotated 300 ms reply and a silence control. Silence stays on AUTO even when a supplied policy predicts a language. Exclude the deliberately wrong labels from policy quality estimates.
 
@@ -22,7 +22,7 @@ Add `--wrong-language-control` for a separate `wrong_language.json` stress test 
 
 Inspect `paired` by split and kind, then first replies, Polish-only meetings, individual meetings and fixture tags. `retried_outcomes` excludes bypasses and failures. A changed tie has equal edit distance but different text. Missing and extra tokens are multiset differences, including substitutions. Review the changed IDs against audio for translation, transliteration, cut losses and spurious repeats. Automatic counts cannot resolve those judgments.
 
-Use the shared `scores` for full and first-three-second word errors. Include scored words, unavailable rows and unscored words when reporting a window. A partly included caption with no word timing is uncertain. Keep cropped, synthetic and natural results separate.
+Use `common_support` to compare word errors on intersections scorable by every listed variant. Each arm also retains standalone `scores`. Report scored words, unavailable rows, unscored words and additional exclusions (`excluded`, `excluded_words`). Check both the full three-second window (`first_3s`) and target-language speech through the next switch or three seconds, whichever comes first (`first_3s_target`). A partly included caption with no word timing is uncertain. Keep cropped, synthetic and natural results separate.
 
 AUTO times are base costs. The other files give **incremental** warm process CPU and elapsed milliseconds including input preparation. `serial_estimate` schedules those costs at span ends on a FIFO decoder, adding any lookahead before enqueueing a retry. It estimates delays to later finals and extra drain at the last span. Actual previews, Smart Turn, Stop and other workloads require a live timing run.
 

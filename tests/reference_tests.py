@@ -65,6 +65,22 @@ class Cohere(unittest.TestCase):
         labels = {"a": dict(language="en", strong=True, detected_ms=830)}
         self.assertEqual(cohere.decision(span(), labels, 830), ("en", "after_span"))
         self.assertEqual(cohere.decision(span(), labels, 829), (None, "stale"))
+        self.assertEqual(cohere.decision(span(), labels, None), ("en", "after_span"))
+
+    def test_scored_windows_show_standalone_and_common_denominators(self):
+        rows = [span(split="tune", kind="synthetic", end_ms=4000, switch_from="en",
+                     words=[["Tak", 100, 500], ["tak", 3200, 3600]])]
+        variants = dict(auto=[dict(id="a", words=rows[0]["words"])],
+                        explicit=[dict(id="a", text="Tak tak")])
+        reports = cohere.score_variants(rows, variants)
+        auto = reports["auto"]["scores"]["tune/synthetic"]["all"]
+        for key in ("first_3s", "first_3s_target"):
+            self.assertEqual(auto[key]["scored"], 1)
+            for name, report in reports.items():
+                common = report["common_support"]["tune/synthetic"]["all"]
+                self.assertEqual(common[key]["scored"], 0)
+                self.assertEqual(common[key]["excluded"], int(name == "auto"))
+                self.assertEqual(common["full"]["words"], 2)
 
     def test_incorrect_label_stress_is_separate_and_silence_stays_auto(self):
         rows = [span(end_ms=300, text="Tak."), span(id="b", language="silence", text="")]

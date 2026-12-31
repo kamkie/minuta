@@ -82,7 +82,7 @@ def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
             return dict(row, status="no_context")
         row.update(lookahead_ms=clip["end_ms"] - s["end_ms"], clip=[clip["start_ms"], clip["end_ms"]])
     else:
-        row["deadline_ms"] = s["end_ms"] + auto_ms
+        row["deadline_ms"] = None if auto_ms is None else s["end_ms"] + auto_ms
         lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
         if lang not in ("pl", "en") or lang not in supported:
             return dict(row, status="abstained")
@@ -142,7 +142,7 @@ def serial_cost(spans, auto, rows):
     return result
 
 
-def replay(spans, decisions, supported, run, wrong_language_control=False):
+def replay(spans, decisions, supported, run, wrong_language_control=False, offline_labels=False):
     variants = {"auto": [], "context": [], "explicit": []}
     if wrong_language_control:
         variants["wrong_language"] = []
@@ -155,16 +155,23 @@ def replay(spans, decisions, supported, run, wrong_language_control=False):
         for mode, rows in variants.items():
             evidence = swapped if mode == "wrong_language" else decisions
             row = baseline if mode == "auto" else retry(
-                spans, i, text, mode, evidence, supported, run, baseline["wall_ms"])
+                spans, i, text, mode, evidence, supported, run, None if offline_labels else baseline["wall_ms"])
             row.update(compare(s, text, row["text"]), changed=row["text"] != text)
             rows.append(row)
         print(f"{i+1}/{len(spans)} {s['id']}", flush=True)
     return variants
 
 
+def score_variants(spans, variants):
+    shared = bilingual.common_support(spans, variants)
+    return {mode: dict(scores=bilingual.score(spans, rows), common_support=shared[mode])
+            for mode, rows in variants.items()}
+
+
 def main():
     parser = arguments(__doc__)
     parser.add_argument("--wrong-language-control", action="store_true")
+    parser.add_argument("--offline-labels", action="store_true", help="use all available strong decisions")
     args = parser.parse_args()
     spans, decisions, metadata = prepare(args)
     root = args.runtime.resolve()
@@ -179,11 +186,14 @@ def main():
             speech.run(np.zeros(16000, dtype=np.float32), timestamps="none")
             supported = model.capabilities.languages
             metadata["settings"].update(backend=backend, threads=4, languages=supported,
-                                        deadline="span end + measured AUTO wall_ms",
+                                        deadline=None if args.offline_labels else "span end + measured AUTO wall_ms",
                                         transcribe_cpp=version("transcribe_cpp"),
                                         model_sha256=bilingual.file_hash(root / "cohere.gguf"))
             variants = replay(spans, decisions, supported, lambda *args: decode(speech, *args),
-                              args.wrong_language_control)
+                              args.wrong_language_control, args.offline_labels)
+    reports = score_variants(spans, variants)
+    metadata["settings"].update(compared_variants=list(variants),
+                                scorer_sha256=bilingual.file_hash(Path(bilingual.__file__)))
     for mode, rows in variants.items():
         settings = metadata["settings"].copy()
         if mode == "wrong_language":
@@ -192,7 +202,7 @@ def main():
                              dict(metadata, variant=mode, settings=settings, predictions=rows,
                                   serial_estimate=serial_cost(spans, variants["auto"], rows),
                                   paired={k: summary(v) for k, v in groups(spans, rows)},
-                                  scores=bilingual.score(spans, rows)))
+                                  **reports[mode]))
 
 
 if __name__ == "__main__":
