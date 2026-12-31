@@ -310,33 +310,34 @@ impl Wording {
     }
 
     fn corrected_cuts(&self, shown: &Self) -> Vec<Option<usize>> {
-        let old = self.body.as_bytes();
-        let new = shown.body.as_bytes();
-        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        let suffix = old
-            .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
         let before = self.token_edges();
         let after = shown.token_edges();
+        // A shared initial or final letter can belong to an inserted word.
+        // Anchor a cut only when a whole token on the far side still agrees.
+        let old = before.windows(2).map(|p| &self.body[p[0]..p[1]]);
+        let new = after.windows(2).map(|p| &shown.body[p[0]..p[1]]);
+        let prefix = old
+            .clone()
+            .zip(new.clone())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = old.rev().zip(new.rev()).take_while(|(a, b)| a == b).count();
         self.cuts
             .iter()
             .map(|&cut| {
-                let tail = old.len() - cut;
+                let i = before.binary_search(&cut).ok()?;
+                let tail = before.len() - 1 - i;
                 if tail == 0 {
-                    return Some(new.len());
+                    return Some(shown.body.len());
                 }
-                match (cut < prefix, tail < suffix) {
-                    (true, false) => return Some(cut),
-                    (false, true) => return Some(new.len() - tail),
+                match (i < prefix, tail < suffix) {
+                    (true, false) => return Some(after[i]),
+                    (false, true) => return Some(after[after.len() - 1 - tail]),
                     _ => {}
                 }
                 // Separate spelling fixes can straddle a cut, and a digit can
                 // be inserted at the cut itself. Use an unchanged neighboring
                 // token only if its position is unique in both readings.
-                let i = before.binary_search(&cut).ok()?;
                 if before.len() != after.len() || i == 0 {
                     return None;
                 }

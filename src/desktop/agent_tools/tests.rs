@@ -3233,6 +3233,37 @@ fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
 }
 
 #[test]
+fn timeline_citations_abstain_when_insertions_touch_a_join() {
+    for (heard, likely, inserted) in [
+        ("ten", "ten thousand", "thousand"),
+        ("ten", "ten more", "more"),
+        ("trays", "brown trays", "brown"),
+        ("trays", "red trays", "red"),
+    ] {
+        let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+        let base = live.rev("transcript_rev");
+        let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
+        let edit = json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,
+            "confidence":0.99,"reason":"Audio"});
+        let reply = live.call(
+            spec::TRANSCRIPT,
+            json!({"base_rev":base,"ops":[join, edit]}),
+        );
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        let lines = live.transcript.lines().collect::<Vec<_>>();
+        for quote in [inserted, likely] {
+            assert_eq!(
+                sources.interval(1, quote, &lines).unwrap().label(),
+                "≈00:00",
+                "{quote}"
+            );
+        }
+        assert!(sources.meeting_spans(&live.rows[0]).is_none());
+    }
+}
+
+#[test]
 fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
     let mut live = aligned(&["A long and rapidly spoken first sentence. Yes."]);
     live.transcript = live.transcript.replace("Ada", "Speaker 1 (?)");
