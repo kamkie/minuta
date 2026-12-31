@@ -55,7 +55,7 @@ def number(value):
 def reading(reply, span, attempt):
     """Use one clock per request. Never promote a provider index to a meeting identity."""
     text = reply["text"]
-    if not isinstance(text, str) or not text.strip() or not isinstance(reply["words"], list):
+    if not isinstance(text, str) or not isinstance(reply["words"], list):
         raise ValueError
     start = span["start_ms"]
     if "duration" in reply:
@@ -75,7 +75,7 @@ def reading(reply, span, attempt):
             speaker = None
         words.append([word, left, right])
         speakers.append([attempt, speaker] if speaker is not None else None)
-    if not words or text.split() != " ".join(w[0] for w in words).split():
+    if text.split() != " ".join(w[0] for w in words).split():
         raise ValueError
     return dict(id=span["id"], text=text, words=words, local_speakers=speakers)
 
@@ -138,6 +138,7 @@ class Review:
         self.session = session
         self.prior = list(prior)
         self.attempts = []
+        self.readings = {}
         self.changes = {}
 
     def predictions(self):
@@ -182,11 +183,15 @@ class Review:
             if "error" in reply:
                 raise ValueError
             result = reading(reply, span, event["attempt"])
+            self.readings[span["id"]] = result
+            if not result["words"]:
+                # Count a dropped reply or correctly recognized silence, but
+                # never erase a first-pass caption on this evidence alone.
+                event["status"] = "empty"
+                return
             previous = self.first[span["id"]]
-            for name in ("speaker", "confirmed"):
-                if name in previous:
-                    result[name] = previous[name]
-            self.changes[span["id"]] = result
+            identity = {k: previous[k] for k in ("speaker", "confirmed") if k in previous}
+            self.changes[span["id"]] = result | identity
             event["status"] = "changed" if result["text"] != previous["text"] else "unchanged"
         except KeyboardInterrupt:
             session.cancelled = True
@@ -265,6 +270,17 @@ def evaluate(review, batch, send, keys):
     return round((time.monotonic() - started) * 1000)
 
 
+def compare(shared, selected, controls, review):
+    def paired(mai):
+        spans = [s for s in selected if s["id"] in mai]
+        arms = controls | {"mai": mai}
+        return {name: shared["score"](spans, [rows[s["id"]] for s in spans])
+                for name, rows in arms.items()}
+
+    return dict(scores=paired(review.first | review.changes),
+                raw_scores=paired(review.readings), accepted_scores=paired(review.changes))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
@@ -303,15 +319,11 @@ def main():
     session = Session(args.profile, enabled=True, stopped=True)
     review = Review(first, session, prior)
     selected = [s for s, _ in batch]
-    scores = {name: shared["score"](selected, [rows[s["id"]] for s in selected])
-              for name, rows in controls.items()}
     with args.output.open("x", encoding="utf-8") as output:
         elapsed = evaluate(review, batch, post, os.environ)
-        predictions = review.predictions()
-        selected_ids = {s["id"] for s in selected}
-        scores["mai"] = shared["score"](selected, [p for p in predictions if p["id"] in selected_ids])
         report = dict(version=1, fixture_sha256=digest, variant="mai-after-stop",
-                      settings=details, predictions=predictions, scores=scores,
+                      settings=details, predictions=review.predictions(), raw_predictions=list(review.readings.values()),
+                      **compare(shared, selected, controls, review),
                       prior=prior, attempts=review.attempts, totals=review.totals(selected), review_ms=elapsed)
         json.dump(report, output, ensure_ascii=False, indent=2, allow_nan=False)
 

@@ -258,6 +258,33 @@ class Probe(unittest.TestCase):
             self.assertEqual(review.totals([s for s, _ in self.batch])["known_paid"], 1)
 
     @unittest.skipUnless(REPLAY.is_file(), "paired scoring needs #114 bilingual.py")
+    def test_raw_empty_readings_and_conservative_overlay(self):
+        shared = probe.runpy.run_path(str(REPLAY))
+        rows = [span(0, speaker="A", language="silence", text=""),
+                span(1, speaker="A", language="en", text="Sure.", first_reply=True),
+                span(2, speaker="A", language="mixed", text="Tak sure"),
+                span(3, speaker="A", language="pl", text="Tak")]
+        self.first["s1"]["text"] = "Sure."
+        self.run_batch(Mock(side_effect=[response("a", text="", words=[]),
+                                         response("b", text="", words=[]), response("c"),
+                                         response("d", text="missing words", words=[])]), 4)
+        self.assertEqual([e["status"] for e in self.review.attempts], ["empty", "empty", "changed", "invalid"])
+        self.assertEqual(self.review.predictions()[:2], list(self.first.values())[:2])
+        self.assertEqual(list(self.review.readings), ["s0", "s1", "s2"])
+        controls = {"first": self.first, "astra": self.first}
+        comparison = probe.compare(shared, rows, controls, self.review)
+        raw = comparison["raw_scores"]["mai"]["eval/synthetic"]
+        overlay = comparison["scores"]["mai"]["eval/synthetic"]
+        self.assertEqual(raw["language/silence"]["full"]["errors"], 0)
+        self.assertEqual(overlay["language/silence"]["full"]["errors"], 1)
+        dropped = raw["first_reply"]["full"]
+        self.assertEqual((dropped["errors"], dropped["omissions"], dropped["exact"]), (1, 1, 0))
+        self.assertEqual(overlay["first_reply"]["full"]["exact"], 1)
+        for group, n in (("scores", 4), ("raw_scores", 3), ("accepted_scores", 1)):
+            for arm in ("first", "astra", "mai"):
+                self.assertEqual(comparison[group][arm]["eval/synthetic"]["all"]["full"]["rows"], n)
+
+    @unittest.skipUnless(REPLAY.is_file(), "paired scoring needs #114 bilingual.py")
     def test_paired_cli_with_real_scorer(self):
         # A stereo recording with one eligible half-second on track 1.
         audio = io.BytesIO()

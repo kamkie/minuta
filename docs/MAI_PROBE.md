@@ -69,7 +69,10 @@ charges by generation ID and provider activity before retrying a failed interval
 
 ## Reading the result
 
-- `scores` compares the selected spans, including first-pass fallback on failures.
+- `scores` compares the selected spans with first-pass fallback on failures and
+  empty readings. `raw_scores` compares all arms on valid MAI readings, including
+  omissions and correct silence. `raw_predictions` contains those readings.
+  `accepted_scores` restricts every arm to spans with accepted nonempty readings.
   Inspect `full` and `first_3s` word errors and coverage by direction. The complete
   `predictions` array also works with the #114 scorer and keeps unselected rows.
 - Word times are absolute meeting milliseconds. Invalid, overlapping or out-of-cut
