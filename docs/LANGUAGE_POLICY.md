@@ -24,6 +24,8 @@ Each meeting starts empty. Short turns can anchor the exchange. A clear third la
 
 ## Tune, freeze and evaluate
 
+When a sliding window ends with a close PL/EN call, a single strong language from an earlier timely window of the same span takes precedence over both context sources. The final decision carries the final window's receipt time and can anchor the following reply once. An unavailable final window still abstains.
+
 `--sweep` adds `sweep.json` for the tuning split with eight combinations of strong-score floor, combined PL/EN mass and absolute PL/EN margin. The initial command uses illustrative defaults of 0.75, 0.5 and 0.2 with a 5000 ms exchange lifetime. Compare first-reply success at similar coverage, PL-only false switches per hour and switch latency. Inspect both directions and separate spontaneous replies from crops and synthetic clips. Record counts, exposure, skipped audio and failures before selecting settings. A zero denominator supplies no evidence.
 
 For the synthetic pilot's downstream stress test, reproduce the selected tuning point from its whole-span cache:

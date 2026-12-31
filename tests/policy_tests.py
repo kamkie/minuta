@@ -106,6 +106,23 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(result["predictions"], result["first_predictions"])
         self.assertEqual(result["predictions"][0]["language"], "en")
 
+    def test_strong_switch_survives_close_last_window_and_anchors_the_reply(self):
+        spans = [span(str(i), i * 1000) for i in range(3)] + [
+            span("switch", 3000, 3000, language="en", switch_from="pl"),
+            span("reply", 6000, 500, channel="mic", speaker="b", language="en")]
+        cache = cache_for(spans, [PL, PL, PL, EN, CLOSE], sliding=True)
+        cache["observations"][-2]["scores"] = CLOSE
+        for mode in ("raw", "meeting", "exchange"):
+            result = compare(spans, cache, mode)
+            switch, reply = result["predictions"][-2:]
+            self.assertEqual(result["first_predictions"][-2]["detected_ms"], 3520)
+            self.assertEqual(switch, dict(id="switch", language="en", detected_ms=6020,
+                                          strong=True, reason="span"))
+            if mode == "exchange":
+                self.assertEqual((reply["language"], reply["reason"]), ("en", "exchange"))
+        cache["observations"][-2]["status"] = "stale"
+        self.assertIsNone(compare(spans, cache)["predictions"][-2]["language"])
+
     def test_conflict_retains_first_observation_but_never_supplies_context(self):
         spans = [span("x", 0), span("y", 1000)]
         cache = cache_for(spans, [PL, CLOSE], sliding=True)

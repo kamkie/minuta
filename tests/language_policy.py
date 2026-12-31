@@ -62,7 +62,7 @@ class Context:
         return None, "uncertain"
 
 
-def choose(probs, span, mode, thresholds, context):
+def choose(probs, span, mode, thresholds, context, evidence):
     pl, en = probs["pl"], probs["en"]
     best = max(probs, key=probs.get)
     if mode == "pair":
@@ -76,6 +76,8 @@ def choose(probs, span, mode, thresholds, context):
         return None, "out_of_set"
     if abs(pl - en) >= thresholds.margin:
         return best, "raw"
+    if len(evidence) == 1:
+        return next(iter(evidence)), "span"
     return context.preference(span, mode, thresholds)
 
 
@@ -186,14 +188,14 @@ def meeting_decisions(spans, grouped, mode, thresholds):
                 final[key] = abstain(key, "superseded")
             continue
         latest[channel] = end
-        code, reason = choose(row["probs"], span, mode, thresholds, context)
+        code, reason = choose(row["probs"], span, mode, thresholds, context, evidence[key])
         if reason == "direct":
             evidence[key].add(code)
         decision = abstain(key, reason)
         if len(evidence[key]) > 1:
             decision.update(conflict=True, reason="conflict")
         elif code:
-            decision.update(language=code, detected_ms=ready, strong=reason == "direct")
+            decision.update(language=code, detected_ms=ready, strong=reason in ("direct", "span"))
             first.setdefault(key, decision)
         if row["final"]:
             final[key] = decision
