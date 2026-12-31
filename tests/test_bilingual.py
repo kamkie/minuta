@@ -85,6 +85,20 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speaker occurs in both splits"):
             fixture(mixed, span("x", 0, 500, meeting="n", speaker="b", split="tune"))
 
+    def test_crop_and_original_share_a_split_even_across_distinct_files(self):
+        a = span("a", 0, 500, kind="cropped", meeting="m1-c1", source={"meeting": "m1"})
+        b = span("b", 0, 500, wav="other.wav", meeting="m1", speaker="b", split="tune")
+        with self.assertRaisesRegex(ValueError, "source meeting crosses splits"):
+            fixture(a.copy(), b.copy())
+        with self.assertRaisesRegex(ValueError, "source meeting crosses splits"):
+            fixture(b | dict(kind="cropped", meeting="m1-c2", source={"meeting": "m1"}), a.copy())
+        with self.assertRaisesRegex(ValueError, "WAV crosses splits"):
+            fixture(a.copy(), b | dict(meeting="m2", wav="./speech.wav"))
+        with self.assertRaisesRegex(ValueError, "source.meeting"):
+            fixture(span("x", 0, 500, kind="cropped"))
+        rows = fixture(a.copy(), b | dict(split="eval"))
+        self.assertEqual(len(rows), 2)
+
     def test_reject_leakage_duplicates_and_bad_times(self):
         a = span("a", 0, 8000, tags=["boundary"])
         for b in [span("a", 8000, 8300), span("b", 7999, 8300), span("b", 8000, 16001),
@@ -139,7 +153,8 @@ class Scoring(unittest.TestCase):
         rows = fixture(span("a", 0, 500, tags=["technical"]),
                        span("b", 300, 1000, channel="mic", speaker="b", tags=["overlap"]),
                        span("c", 1000, 1500), span("d", 1500, 2000),
-                       span("e", 0, 500, meeting="n"), span("f", 0, 500, meeting="o", kind="cropped"),
+                       span("e", 0, 500, meeting="n"),
+                       span("f", 0, 500, meeting="o", kind="cropped", source={"meeting": "m"}),
                        span("g", 0, 500, meeting="r", kind="natural"))
         predictions = [dict(id=key, language="pl" if key == "c" else "en") for key in "abcdefg"]
         results = replay.score(rows, predictions)

@@ -57,6 +57,7 @@ def load_fixture(path):
         raise ValueError("Expected v1 with nonempty spans")
     spans = fixture["spans"]
     ids, speakers, meetings = set(), {}, {}
+    source_splits, wav_splits = {}, {}
     for s in spans:
         for key in ("id", "speaker", "meeting", "wav"):
             if not isinstance(s.get(key), str) or not s[key].strip():
@@ -71,6 +72,16 @@ def load_fixture(path):
         group = (s["split"], s["kind"])
         if meetings.setdefault(s["meeting"], group) != group:
             raise ValueError(f"{s['id']}: meeting crosses groups")
+        # A crop can have its own replay ID and file. Bind both meeting IDs
+        # to the same split, even if the original appears later in the list.
+        source = s.get("source", {})
+        if s["kind"] == "cropped" or "source" in s:
+            if (not isinstance(source, dict) or not isinstance(source.get("meeting"), str)
+                    or not source["meeting"].strip()):
+                raise ValueError(f"{s['id']}: expected source.meeting")
+        for meeting in (s["meeting"], source.get("meeting", s["meeting"])):
+            if source_splits.setdefault(meeting, s["split"]) != s["split"]:
+                raise ValueError(f"{s['id']}: source meeting crosses splits")
         s.setdefault("origin_ms", 0)
         s.setdefault("track", 0)
         if (s["channel"] not in ("mic", "system")
@@ -96,7 +107,10 @@ def load_fixture(path):
         for speaker in s.get("word_speakers", []):
             if speakers.setdefault(speaker, s["split"]) != s["split"]:
                 raise ValueError(f"{s['id']}: word speaker crosses splits")
-        s["wav"] = str((Path(path).parent / s["wav"]).resolve())
+        wav = (Path(path).parent / s["wav"]).resolve()
+        if wav_splits.setdefault(wav, s["split"]) != s["split"]:
+            raise ValueError(f"{s['id']}: WAV crosses splits")
+        s["wav"] = str(wav)
     spans.sort(key=lambda s: (s["meeting"], s["start_ms"], s["channel"], s["id"]))
     last = {}
     for s in spans:
