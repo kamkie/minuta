@@ -359,7 +359,19 @@ impl Wording {
             .zip(new.clone())
             .take_while(|(a, b)| a == b)
             .count();
-        let suffix = old.rev().zip(new.rev()).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .clone()
+            .rev()
+            .zip(new.clone().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // A newly inserted copy can extend the common prefix or suffix
+        // beyond the true boundary. Require a unique whole-token anchor.
+        let unique = |j: usize| {
+            let word = &self.body[before[j]..before[j + 1]];
+            old.clone().filter(|w| *w == word).take(2).count() == 1
+                && new.clone().filter(|w| *w == word).take(2).count() == 1
+        };
         self.cuts
             .iter()
             .map(|&cut| {
@@ -369,8 +381,8 @@ impl Wording {
                     return Some(shown.body.len());
                 }
                 match (i < prefix, tail < suffix) {
-                    (true, false) => return Some(after[i]),
-                    (false, true) => return Some(after[after.len() - 1 - tail]),
+                    (true, false) => return unique(i).then_some(after[i]),
+                    (false, true) => return unique(i - 1).then_some(after[after.len() - 1 - tail]),
                     _ => {}
                 }
                 // Separate spelling fixes can straddle a cut, and a digit can
@@ -381,10 +393,7 @@ impl Wording {
                 }
                 for j in [i - 1, i] {
                     let word = &self.body[before[j]..before[j + 1]];
-                    if word == &shown.body[after[j]..after[j + 1]]
-                        && self.body.find(word) == self.body.rfind(word)
-                        && shown.body.find(word) == shown.body.rfind(word)
-                    {
+                    if word == &shown.body[after[j]..after[j + 1]] && unique(j) {
                         return Some(after[i]);
                     }
                 }

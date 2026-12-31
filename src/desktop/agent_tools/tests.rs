@@ -3243,6 +3243,16 @@ fn timeline_citations_abstain_when_insertions_touch_a_join() {
         (vec![("trays", "brown trays")], "brown", "brown trays"),
         (vec![("trays", "red trays")], "red", "red trays"),
         (
+            vec![("ten", "ten trays…"), ("of salmon", "salmon")],
+            "trays…",
+            "ten trays…",
+        ),
+        (
+            vec![("trays", "…ten trays"), ("We ordered", "Ordered")],
+            "…ten",
+            "…ten trays",
+        ),
+        (
             vec![("ten", "ten thousand"), ("trays of", "trays")],
             "thousand",
             "ten thousand",
