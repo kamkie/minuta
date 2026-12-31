@@ -168,7 +168,11 @@ struct Reading {
 impl Reading {
     // Keep an unfinished sentence in the growing preview. Cut in the
     // acoustic gap, not at a proportional character or packet offset.
-    fn sentence_cut(&self, quiet_packets: usize) -> Option<(usize, usize)> {
+    fn sentence_cut(
+        &self,
+        quiet_packets: usize,
+        playback: Option<&[i16]>,
+    ) -> Option<(usize, usize)> {
         if self.words.len() != self.text.split_whitespace().count()
             || self
                 .words
@@ -186,7 +190,7 @@ impl Reading {
         // a whole word. Look for an earlier sentence in that case. A single
         // quiet packet can also occur inside a word close to the edge.
         const PAUSE_MS: u64 = 300;
-        let last = self.words.last()?.2;
+        let (_, last_start, last) = *self.words.last()?;
         let final_stop = last < 7900 && stops(self.text.trim_end());
         let near_edge = last >= 7900 || quiet_packets <= 1 && 8000 - last < PAUSE_MS;
         if final_stop && quiet_packets > 0 && !near_edge {
@@ -220,7 +224,26 @@ impl Reading {
                 best = Some((i, *end, start));
             }
         }
-        let (i, end, start) = best.or(fallback)?;
+        let Some((i, end, start)) = best.or(fallback) else {
+            // The decoder can finish a sentence and miss the next onset.
+            // Keep just the normal pre-roll when it starts in a measured
+            // pause after the last word. Leave continuous speech alone.
+            let edge = 8 * SECOND - PREROLL;
+            let pause = edge - PAUSE_MS as usize * 24;
+            let pcm = playback?;
+            return (final_stop
+                && quiet_packets == 0
+                && last >= 3000
+                && last - last_start >= 50
+                && last as usize * 24 <= pause
+                && pcm.len() == 8 * SECOND
+                && pcm[pause..edge + SECOND / 20]
+                    .as_chunks::<{ SECOND / 20 }>()
+                    .0
+                    .iter()
+                    .all(|packet| live::rms(packet) <= 115.))
+            .then_some((self.text.len(), edge));
+        };
         let split = self.text.match_indices(' ').nth(i)?.0;
         // Keep the remainder aligned to the 50 ms packet clock, so
         // repeated cuts never discard samples past the eight-second limit.
@@ -469,6 +492,7 @@ struct Phrase {
     voiced: usize,
 }
 const SECOND: usize = 24_000;
+const PREROLL: usize = 8 * (SECOND / 20);
 // Dictation has its own lifecycle. Keep a muted command (including a
 // transition into mute) on the original recognition window.
 fn can_carry(feed: &Feed, source: usize, start: u64, end: u64) -> bool {
@@ -483,7 +507,7 @@ impl Phrase {
     fn push(&mut self, p: &Packet, speech: bool, adaptive: bool) -> bool {
         if self.start.is_none() {
             if !speech {
-                let retain = if adaptive { 8 } else { 5 } * (SECOND / 20);
+                let retain = if adaptive { PREROLL } else { SECOND / 4 };
                 self.pcm.extend_from_slice(&p.pcm);
                 self.pcm.drain(..self.pcm.len().saturating_sub(retain));
                 return false;
@@ -554,11 +578,21 @@ impl Phrase {
             if self.pcm.len() == 8 * SECOND
                 && self.quiet < 12
                 && can_carry(feed, source, start, end)
-                && let Some((at, samples)) = reading.sentence_cut(self.quiet)
+                // Inactive pre-roll must not follow the mic into a command.
+                && let Some((at, samples)) = reading.sentence_cut(self.quiet, (source == 1).then_some(audio))
             {
                 let edge = start + samples as u64 / 24;
                 live::local_final(feed, dir, source, start, edge, &reading.text[..at], true);
                 self.pcm.drain(..samples);
+                if at == reading.text.len() {
+                    // Only new speech can open the next phrase. Stop or
+                    // a source gap must not decode a fragment on its own.
+                    *self = Self {
+                        pcm: std::mem::take(&mut self.pcm),
+                        ..Self::default()
+                    };
+                    return Ok(());
+                }
                 self.voiced = self.pcm.len() / (SECOND / 20);
                 self.start = Some(edge);
                 self.previous = reading.text[at..].trim().to_owned();
@@ -828,17 +862,17 @@ mod tests {
                 ("Szybko".into(), 7600, 8000),
             ],
         };
-        let (at, sample) = r.sentence_cut(0).unwrap();
+        let (at, sample) = r.sentence_cut(0, None).unwrap();
         assert_eq!((&r.text[..at], sample), ("trzyma się twardo.", 7300 * 24));
         r.words[3].1 = 7651;
-        assert_eq!(r.sentence_cut(0).unwrap().1, 7350 * 24);
+        assert_eq!(r.sentence_cut(0, None).unwrap().1, 7350 * 24);
         r.text.push('.');
         r.words[3].0.push('.');
-        assert_eq!(r.sentence_cut(0).unwrap().1, 7350 * 24);
+        assert_eq!(r.sentence_cut(0, None).unwrap().1, 7350 * 24);
         r.words[3].1 = 6800;
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
         r.words.clear();
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
     }
 
     #[test]
@@ -854,23 +888,23 @@ mod tests {
                 ("four.".into(), 7720, 7860),
             ],
         };
-        let (at, samples) = r.sentence_cut(0).unwrap();
+        let (at, samples) = r.sentence_cut(0, None).unwrap();
         assert_eq!((&r.text[..at], samples), ("one two", 6600 * 24));
         // A longer word can also be clipped. Two quiet packets support
         // the final stop, whereas a single quiet packet can be internal.
         r.words[2].2 = 7350;
         r.words[3].1 = 7350;
-        assert_eq!(r.sentence_cut(0), Some((at, samples)));
-        assert_eq!(r.sentence_cut(1), Some((at, samples)));
-        assert!(r.sentence_cut(2).is_none());
+        assert_eq!(r.sentence_cut(0, None), Some((at, samples)));
+        assert_eq!(r.sentence_cut(1, None), Some((at, samples)));
+        assert!(r.sentence_cut(2, None).is_none());
         r.words[3].2 = 8000;
         r.words[1].1 = 3750;
         r.words[2].1 = 6690;
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
         r.words[2].1 = 6700;
-        assert_eq!(r.sentence_cut(0).unwrap().1, 6550 * 24);
+        assert_eq!(r.sentence_cut(0, None).unwrap().1, 6550 * 24);
         r.words[1].0 = "other".into();
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
     }
 
     #[test]
@@ -886,12 +920,12 @@ mod tests {
                     ("900.".into(), start, end),
                 ],
             };
-            assert_eq!(r.sentence_cut(0), Some((5, 4100 * 24)));
+            assert_eq!(r.sentence_cut(0, None), Some((5, 4100 * 24)));
             for quiet in [2, 4, 11] {
-                assert!(r.sentence_cut(quiet).is_none());
+                assert!(r.sentence_cut(quiet, None).is_none());
             }
             r.continuations.push(0);
-            assert!(r.sentence_cut(0).is_none());
+            assert!(r.sentence_cut(0, None).is_none());
         }
     }
 
@@ -907,11 +941,167 @@ mod tests {
                 ("sentence.".into(), 6300, 7200),
             ],
         };
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
+    }
+
+    fn onset_audio() -> Vec<i16> {
+        let mut pcm = vec![1000; 8 * SECOND];
+        pcm[7200 * 24..7750 * 24].fill(0);
+        pcm
+    }
+
+    #[test]
+    fn a_completed_sentence_needs_a_quiet_gap_before_playback_pre_roll() {
+        let mut r = Reading {
+            text: "Done.".into(),
+            continuations: vec![],
+            ended: true,
+            words: vec![("Done.".into(), 6300, 6900)],
+        };
+        let mut pcm = onset_audio();
+        for end in [6900, 7000, 7050, 7100] {
+            r.words[0].2 = end;
+            assert_eq!(r.sentence_cut(0, Some(&pcm)), Some((5, 7600 * 24)));
+            assert!(r.sentence_cut(1, Some(&pcm)).is_none());
+            assert!(r.sentence_cut(0, None).is_none());
+        }
+        for (start, end) in [(0, 0), (0, 40), (7000, 7000), (6980, 7000), (6900, 7350)] {
+            r.words[0] = ("Done.".into(), start, end);
+            assert!(r.sentence_cut(0, Some(&pcm)).is_none());
+        }
+        r.words[0].2 = 7100;
+        pcm[7450 * 24..7500 * 24].fill(1000);
+        assert!(r.sentence_cut(0, Some(&pcm)).is_none());
+    }
+
+    async fn scripted_engine(replies: &str) -> Engine {
+        let engine = Engine::new(Arc::new(|| Box::pin(async { Err(failed()) })));
+        engine.slot.lock().await.worker = Some(Worker {
+            _child: None,
+            input: Box::new(tokio::io::sink()),
+            output: BufReader::new(Box::new(std::io::Cursor::new(replies.as_bytes().to_vec()))),
+        });
+        engine
+    }
+
+    const ONSET: &str = concat!(
+        r#"{"text":"Done.","ended":true,"words":[["Done.",6300,7000]]}"#,
+        "\n",
+        r#"{"text":"Wait wait.","ended":true}"#,
+        "\n",
+    );
+
+    #[tokio::test]
+    async fn only_new_playback_can_activate_the_untranscribed_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        for adaptive in [false, true] {
+            for source in [0, 1] {
+                let feed = Feed::default();
+                let engine = scripted_engine(ONSET).await;
+                let pcm = onset_audio();
+                let mut phrase = Phrase {
+                    start: Some(0),
+                    pcm: pcm.clone(),
+                    voiced: 140,
+                    previous: "Old preview".into(),
+                    ..Default::default()
+                };
+                live::local_partial(&feed, source, &phrase.previous, 0, 7000, 0);
+                phrase
+                    .publish(&engine, &feed, dir.path(), source, true)
+                    .await
+                    .unwrap();
+                assert!(phrase.start.is_none() && phrase.previous.is_empty());
+                assert!(feed.lock().unwrap().preview().is_empty());
+                let edge = if source == 1 { 7600 } else { 8000 };
+                assert_eq!(phrase.pcm, &pcm[edge * 24..]);
+                if source == 0 {
+                    let mut c = feed.lock().unwrap();
+                    c.private = adaptive;
+                    c.mute.state = Some(!adaptive);
+                }
+                let packet = Packet {
+                    source,
+                    ms: 8000,
+                    pcm: vec![2000; SECOND / 20],
+                };
+                assert!(!phrase.push(&packet, true, adaptive));
+                assert_eq!(phrase.start, Some(edge as u64));
+                assert_eq!(
+                    &phrase.pcm[..phrase.pcm.len() - packet.pcm.len()],
+                    &pcm[edge * 24..]
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_pre_roll_survives_only_contiguous_speech() {
+        let dir = tempfile::tempdir().unwrap();
+        for adaptive in [false, true] {
+            for (next, expire) in [
+                (None, false),
+                (Some(8000), false),
+                (Some(9000), false),
+                (Some(8000), true),
+            ] {
+                let feed = Feed::default();
+                let (tx, mut rx) = mpsc::channel(161);
+                for (i, packet) in onset_audio()
+                    .as_chunks::<{ SECOND / 20 }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    tx.try_send(Packet {
+                        source: 1,
+                        ms: i as u64 * 50,
+                        pcm: packet.to_vec(),
+                    })
+                    .unwrap();
+                }
+                let resume = async move {
+                    if expire {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    if let Some(ms) = next {
+                        tx.try_send(Packet {
+                            source: 1,
+                            ms,
+                            pcm: vec![2000; SECOND / 20],
+                        })
+                        .unwrap();
+                    }
+                    drop(tx);
+                };
+                // Only the timeout case leaves the sender open. As the
+                // backlog drains, the stream requests one draft before 8 s.
+                let engine = if expire {
+                    scripted_engine(&format!("{{\"text\":\"Draft\",\"ended\":false}}\n{ONSET}"))
+                        .await
+                } else {
+                    scripted_engine(ONSET).await
+                };
+                let ((), result) = tokio::join!(
+                    biased;
+                    resume,
+                    stream(1, &mut rx, &feed, dir.path(), engine, adaptive)
+                );
+                result.unwrap();
+                let c = feed.lock().unwrap();
+                assert_eq!(c.spans[&(0, 1)].0, 7600, "{adaptive} {next:?} {expire}");
+                assert_eq!(c.turns().len(), 1 + usize::from(next.is_some()));
+                assert!(c.preview().is_empty() && c.error.is_none());
+                if let Some(ms) = next {
+                    let start = if ms == 8000 && !expire { 7600 } else { ms };
+                    assert_eq!(c.spans[&(start, 1)].0, ms + 50);
+                    assert_eq!(c.turns()[1].raw_text, "Wait wait.");
+                }
+            }
+        }
     }
 
     async fn split_number_engine() -> Engine {
-        let engine = Engine::new(Arc::new(|| Box::pin(async { Err(failed()) })));
         let replies = concat!(
             r#"{"text":"Total was 200.","ended":true,"words":[["Total",0,4740],["was",5050,7500],["200.",7500,7860]]}"#,
             "\n",
@@ -920,12 +1110,7 @@ mod tests {
             r#"{"text":"New input.","ended":true}"#,
             "\n",
         );
-        engine.slot.lock().await.worker = Some(Worker {
-            _child: None,
-            input: Box::new(tokio::io::sink()),
-            output: BufReader::new(Box::new(replies.as_bytes())),
-        });
-        engine
+        scripted_engine(replies).await
     }
 
     #[tokio::test]
@@ -1009,10 +1194,10 @@ mod tests {
                 ("Lee".into(), 6300, 8000),
             ],
         };
-        let (split, cut) = r.sentence_cut(0).unwrap();
+        let (split, cut) = r.sentence_cut(0, None).unwrap();
         assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
         r.words[2].1 = 3260;
-        assert!(r.sentence_cut(0).is_none());
+        assert!(r.sentence_cut(0, None).is_none());
 
         // These are simulated Smart Turn responses, indexed by word.
         for (prefix, tail, continues) in [
@@ -1026,7 +1211,7 @@ mod tests {
             r.text = format!("{prefix} {tail}");
             r.words = vec![(prefix.into(), 0, 5450), (tail.into(), 5500, 8000)];
             r.continuations = if continues { vec![0] } else { vec![] };
-            assert_eq!(r.sentence_cut(0).is_none(), continues, "{}", r.text);
+            assert_eq!(r.sentence_cut(0, None).is_none(), continues, "{}", r.text);
         }
     }
 

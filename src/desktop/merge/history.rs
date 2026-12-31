@@ -1,11 +1,16 @@
 //! Timeline identity is the original source and quote, independent of the
 //! current caption grouping or a later change to the transcript index.
-use crate::store::{Highlight, Kind, Topic};
+use crate::store::{Highlight, Kind, SpokenQuestion, Topic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) fn same(a: &Value, b: &Value) -> bool {
-    a["turn_id"].is_u64() && a["turn_id"] == b["turn_id"] && a["quote"] == b["quote"]
+    a["quote"] == b["quote"]
+        && match (a["turn_id"].as_u64(), b["turn_id"].as_u64()) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => a["index"].is_u64() && a["index"] == b["index"],
+            _ => false,
+        }
 }
 
 /// Return only the additions, so Undo leaves existing and later readings alone.
@@ -47,11 +52,7 @@ fn cited(topic: &Topic, row: &Value) -> bool {
         .related
         .iter()
         .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
-        || topic
-            .questions
-            .iter()
-            .flat_map(|q| q.sources.iter().chain(&q.answer))
-            .any(|proof| same(proof, row))
+        || answers(&topic.questions, row)
 }
 
 fn insert(timeline: &mut Vec<Value>, row: Value) {
@@ -70,12 +71,155 @@ fn proof(row: &Value) -> Value {
     copy
 }
 
+/// Earlier readings that predate consolidation belong only to the topic
+/// that recorded them. Save only those attached to a folded entry.
+pub(super) fn prior_versions(
+    rows: &[Value],
+    folded: &[String],
+    questions: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let mut prior = Vec::new();
+    for row in rows {
+        let Some(versions) = row["revisions"].as_array() else {
+            continue;
+        };
+        let owned = versions
+            .iter()
+            .filter(|v| {
+                folded.iter().any(|id| v["entry_id"] == *id)
+                    || questions.values().any(|id| v["question_id"] == *id)
+            })
+            .collect::<Vec<_>>();
+        if !owned.is_empty() {
+            prior.push(json!({"turn_id":row["turn_id"],"index":row["index"],
+                "quote":row["quote"],"revisions":owned}));
+        }
+    }
+    prior
+}
+
+// Keep superseded answer citations attached to the question across later moves.
+pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
+    let question = &topic.questions[n];
+    if !question.question_id.is_empty()
+        && let Some(answer) = &question.answer
+        && let Some(row) = topic
+            .fields
+            .get_mut("timeline")
+            .and_then(Value::as_array_mut)
+            .and_then(|rows| rows.iter_mut().find(|row| same(row, answer)))
+    {
+        append(
+            row,
+            &json!({"revisions":[{"question_id":question.question_id}]}),
+        );
+    }
+}
+
+fn answers(questions: &[SpokenQuestion], row: &Value) -> bool {
+    questions
+        .iter()
+        .flat_map(|q| q.sources.iter().chain(&q.answer))
+        .any(|proof| same(proof, row))
+}
+
+pub(super) fn answer_fields(topic: &Topic) -> Value {
+    json!({"known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
+        "intent":topic.fields.get("intent"),"detail":topic.detail,"evidence":topic.fields.get("evidence"),
+        "quote":topic.quote,"kind":topic.fields.get("kind")})
+}
+
+pub(super) fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
+    old.state == q.state
+        && old.known == q.known
+        && old.gaps == q.gaps
+        && match (&old.answer, &q.answer) {
+            (Some(a), Some(b)) => same(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuestion) {
+    let old = std::mem::replace(&mut source.questions[i], current);
+    let q = &source.questions[i];
+    if same_answer(&old, q) {
+        return;
+    }
+    source.fields.remove("summary");
+    if !old.intent.is_empty()
+        && source
+            .fields
+            .get("intent")
+            .is_some_and(|intent| *intent == old.intent)
+    {
+        source.fields.insert("known".into(), json!(q.known));
+        source.fields.insert("gaps".into(), json!(q.gaps));
+        source.detail = if q.gaps.is_empty() {
+            q.known.clone()
+        } else {
+            q.gaps.join(" · ")
+        };
+        if let Some(answer) = &q.answer {
+            source.fields.insert("evidence".into(), answer.clone());
+            source.quote = answer["quote"].as_str().unwrap_or_default().into();
+        }
+    }
+}
+
+// Only unwind the projection of the question that left. Another question
+// may have been answered on the destination since the merge.
+fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) {
+    let Some(q) = leaving.iter().find(|q| {
+        !q.intent.is_empty()
+            && topic
+                .fields
+                .get("intent")
+                .is_some_and(|intent| *intent == q.intent)
+            && !topic.questions.iter().any(|kept| kept.intent == q.intent)
+    }) else {
+        return;
+    };
+    let mut keys = vec!["intent"];
+    if topic
+        .fields
+        .get("known")
+        .is_some_and(|known| *known == q.known)
+    {
+        keys.push("known");
+    }
+    if topic.fields.get("gaps") == Some(&json!(q.gaps)) {
+        keys.push("gaps");
+    }
+    if topic.detail == q.known || topic.detail == q.gaps.join(" · ") {
+        topic.detail = before["detail"].as_str().unwrap_or_default().into();
+    }
+    if topic
+        .fields
+        .get("evidence")
+        .is_some_and(|e| answers(leaving, e))
+        && cited(topic, &before["evidence"])
+    {
+        keys.extend(["evidence", "kind"]);
+        topic.quote = before["quote"].as_str().unwrap_or_default().into();
+    }
+    for key in keys {
+        if before[key].is_null() {
+            topic.fields.remove(key);
+        } else {
+            topic.fields.insert(key.into(), before[key].clone());
+        }
+    }
+}
+
 /// A split or Undo already moved the current entries. Take their earlier
 /// readings by ID, even when those were backed by a different quotation.
 /// Legacy strings have no reliable owner and stay with the original topic.
 fn take(
     source: &mut Topic,
     ids: &BTreeMap<String, String>,
+    questions: &BTreeMap<String, String>,
+    prior: &Value,
     current: impl Fn(&Value) -> bool,
     keep: impl Fn(&Value) -> bool,
 ) -> Vec<Value> {
@@ -92,15 +236,36 @@ fn take(
     }
     rows.retain_mut(|row| {
         let mut versions = Vec::new();
+        let before = prior
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| same(r, row))
+            .and_then(|r| r["revisions"].as_array());
         if let Some(list) = row.get_mut("revisions").and_then(Value::as_array_mut) {
             list.retain(|version| {
-                let Some(id) = version["entry_id"].as_str().and_then(|id| ids.get(id)) else {
+                if before.is_some_and(|list| list.contains(version)) {
+                    return true;
+                }
+                let (key, map) = if version["question_id"].is_string() {
+                    ("question_id", questions)
+                } else {
+                    ("entry_id", ids)
+                };
+                let Some(id) = version[key].as_str().and_then(|id| map.get(id)) else {
                     return true;
                 };
                 let mut copy = version.clone();
-                copy["entry_id"] = json!(id);
+                copy[key] = json!(id);
                 versions.push(copy);
-                false
+                source
+                    .related
+                    .iter()
+                    .any(|h| version["entry_id"] == h.entry_id)
+                    || source
+                        .questions
+                        .iter()
+                        .any(|q| version["question_id"] == q.question_id)
             });
             if list.is_empty() {
                 row.as_object_mut().unwrap().remove("revisions");
@@ -145,20 +310,36 @@ fn anchor(topic: &mut Topic, rows: &[Value]) {
 }
 
 pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic) {
+    detach_answer(source, &target.questions, &Value::Null);
     let ids = target
         .related
         .iter()
         .filter(|h| !h.entry_id.is_empty())
         .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
         .collect();
-    let rows = take(source, &ids, |row| cited(target, row), |_| false);
+    let rows = take(
+        source,
+        &ids,
+        &question_ids(&target.questions),
+        &Value::Null,
+        |row| cited(target, row),
+        |_| false,
+    );
     anchor(target, &rows);
     target.fields.insert("timeline".into(), Value::Array(rows));
 }
 
-/// A split or retraction after a merge must not resurrect the snapshot's
-/// old readings when the user undoes the merge.
-pub(super) fn discard(source: &mut Topic, gone: &[Highlight]) {
+fn question_ids(questions: &[SpokenQuestion]) -> BTreeMap<String, String> {
+    questions
+        .iter()
+        .filter(|q| !q.question_id.is_empty())
+        .map(|q| (q.question_id.clone(), q.question_id.clone()))
+        .collect()
+}
+
+/// Remove snapshot readings that have since been split out or retracted.
+pub(super) fn discard(source: &mut Topic, gone: &[Highlight], elsewhere: &[SpokenQuestion]) {
+    detach_answer(source, elsewhere, &Value::Null);
     let ids = gone
         .iter()
         .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
@@ -166,9 +347,13 @@ pub(super) fn discard(source: &mut Topic, gone: &[Highlight]) {
     take(
         source,
         &ids,
+        &question_ids(elsewhere),
+        &Value::Null,
         |row| {
-            gone.iter()
-                .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
+            answers(elsewhere, row)
+                || gone
+                    .iter()
+                    .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
         },
         |_| false,
     );
@@ -180,7 +365,15 @@ pub(super) fn restore(
     dest: &mut Topic,
     entry: &Value,
     returned: &BTreeMap<String, String>,
+    questions: &BTreeMap<String, String>,
 ) {
+    let leaving = source
+        .questions
+        .iter()
+        .filter(|q| questions.values().any(|id| *id == q.question_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    detach_answer(dest, &leaving, &entry["answer_fields"]);
     let mut rows = dest
         .fields
         .get_mut("timeline")
@@ -198,17 +391,18 @@ pub(super) fn restore(
     };
     rows.retain(|row| !imported(row) || cited(dest, row) || row["revisions"].is_array());
     dest.fields.insert("timeline".into(), Value::Array(rows));
-    if returned.is_empty() {
+    if returned.is_empty() && questions.is_empty() {
         return;
     }
     let current = |row: &Value| {
-        source.related.iter().any(|h| {
-            row["turn_id"] == h.turn_id
-                && row["quote"] == h.quote
-                && returned.values().any(|id| *id == h.entry_id)
-        })
+        answers(&leaving, row)
+            || source.related.iter().any(|h| {
+                row["turn_id"] == h.turn_id
+                    && row["quote"] == h.quote
+                    && returned.values().any(|id| *id == h.entry_id)
+            })
     };
-    let moved = take(dest, returned, current, |row| {
+    let moved = take(dest, returned, questions, &entry["prior"], current, |row| {
         entry["shared"]
             .as_array()
             .is_some_and(|list| list.iter().any(|v| same(v, row)))
