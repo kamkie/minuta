@@ -8,6 +8,7 @@ mod billing;
 mod board;
 mod chat_account;
 mod citations;
+pub(crate) use citations::{final_sources, render_details};
 mod conversation;
 mod delta;
 mod devices;

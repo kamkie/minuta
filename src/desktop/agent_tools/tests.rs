@@ -2790,6 +2790,187 @@ fn delta_resegment_respects_word_and_number_boundaries_at_cuts() {
 }
 
 #[test]
+fn timeline_citations_measure_only_the_supporting_physical_caption() {
+    use crate::{
+        desktop::{assistant::agent_turns, citations::Citations, render_details},
+        store,
+    };
+    let mut live = aligned(&["Eastern lot.", "The area is", "410 square metres."]);
+    for (row, (start, end)) in
+        live.rows
+            .iter_mut()
+            .zip([(111_000, 118_000), (125_000, 129_960), (130_350, 137_120)])
+    {
+        row.span = Some(store::TurnSpan {
+            start,
+            end,
+            source: 1,
+        });
+    }
+    let base = live.rev("transcript_rev");
+    let join = boundary(&[1, 2, 3], &["Eastern lot. The area is 410 square metres."]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[join]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let base = live.rev("transcript_rev");
+    let correction = json!({"op":"correct","turn_id":1,"heard":"410","likely":"420","reason":"Audio","confidence":0.99});
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":base,"ops":[correction]}),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let saved = live.rows.clone();
+    let document = agent_turns(&live.transcript, &live.rows);
+    assert_eq!(
+        document[0]["meeting_spans"],
+        json!([
+            [1, 111000, 118000],
+            [2, 125000, 129960],
+            [3, 130350, 137120]
+        ])
+    );
+    assert_eq!(document[2]["hidden"], true);
+    assert!(document[2].get("meeting_spans").is_none());
+    // The full caption starts 19.35 seconds early. The selected contributor
+    // contains the number with 350 ms of rounding before and 880 ms after.
+    let marker = "[[t1:420 square metres]] · Ada measured the eastern lot.";
+    let expected = "02:10–02:18 · Ada measured the eastern lot.";
+    let details = json!({"op":"upsert_section","layer":"details","section_id":"lot","heading":"Survey","markdown":marker});
+    let reply = note(
+        &mut live,
+        0,
+        json!([
+            {"op":"set_tldr","markdown":"Survey complete."},
+            section("Area", "The eastern lot is ready."), details
+        ]),
+    );
+    assert_eq!(statuses(&reply), ["ok", "ok", "ok"]);
+    let patched = live.engine.note.summary();
+    let whole = patched.replace(expected, marker);
+    let rendered = render_details(&whole, &live.transcript, &live.rows);
+    assert_eq!(rendered, patched);
+    let (overview, evidence) = store::note_parts(&rendered);
+    assert_eq!(
+        store::note_layers(overview),
+        (
+            "## TL;DR\n\nSurvey complete.",
+            "### Area\n\nThe eastern lot is ready."
+        )
+    );
+    assert_eq!(evidence, format!("### Survey\n\n{expected}"));
+    let sources = Citations::new(&live.rows);
+    assert_eq!(
+        sources.details("[[t3:410]]", &live.transcript),
+        "02:10–02:18"
+    );
+    assert_eq!(
+        sources.details("[[t1:area is 420]]", &live.transcript),
+        "02:05–02:18"
+    );
+    assert_eq!(sources.details("[[t2:420]]", &live.transcript), "");
+    assert_eq!(live.rows, saved);
+    assert_eq!(live.rows[2].raw_text, "410 square metres.");
+
+    // Saving a manual change to the joined row and undoing it preserves
+    // the original contributor and the separately generated note.
+    use crate::quality::{Action, Archive};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: crate::desktop::tests::ID.into(),
+            duration: 138000,
+            title: "Survey".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    std::fs::write(dir.join("summary.md"), &patched).unwrap();
+    let mut archive = Archive::load(dir, &live.transcript, 138000, "en").unwrap();
+    let before = archive.clone();
+    archive
+        .edit(Action::Edit {
+            id: 0,
+            text: "Eastern lot. The area is 425 square metres.".into(),
+        })
+        .unwrap();
+    archive.commit(dir, &before, &live.transcript).unwrap();
+    let edited = store::document(dir).unwrap();
+    assert_eq!(
+        Citations::new(&edited.turns).details("[[t1:425]]", &edited.transcript),
+        "02:10–02:18"
+    );
+    let mut archive = Archive::load(dir, &edited.transcript, 138000, "en").unwrap();
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &before, &edited.transcript).unwrap();
+    let restored = store::export(dir).unwrap();
+    assert_eq!(restored.transcript, live.transcript);
+    assert_eq!(restored.turns[2].raw_text, "410 square metres.");
+    assert_eq!(
+        Citations::new(&restored.turns).details(marker, &restored.transcript),
+        expected
+    );
+    let export = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+    assert!(export.contains(&patched) && export.contains("420 square metres."));
+    assert!(!export.contains("[[t"));
+}
+
+#[test]
+fn timeline_citations_use_meeting_offsets_and_avoid_guessing_missing_ends() {
+    use crate::{desktop::citations::Citations, live};
+    let temp = tempfile::tempdir().unwrap();
+    let feed = live::Captions::resume(String::new(), 3_650_000);
+    live::complete(&feed, temp.path(), 1, 8_050, "Panel description").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.audio_file = "part-two.wav".into();
+    c.spans.insert((8050, 1), (12_000, 3950));
+    let mut rows = c.turns();
+    let transcript = c.transcript();
+    let token = format!("[[t{}:Panel description]]", rows[0].turn_id);
+    let render = |rows: &[TranscriptTurn]| Citations::new(rows).details(&token, &transcript);
+    // The second WAV starts at 60:50. Neither the local 00:08 nor the
+    // visible 60:58 is an end time.
+    assert_eq!(render(&rows), "60:58–61:02");
+    rows[0].span.as_mut().unwrap().end = 0;
+    assert_eq!(render(&rows), "60:58");
+    rows[0].span = None;
+    assert_eq!(render(&rows), "60:58");
+    rows[0].private_audio = true;
+    assert_eq!(render(&rows), "");
+    let live = repeated_agreement("Yes.");
+    let sources = Citations::new(&live.rows);
+    assert_eq!(sources.details("[[t2:Agreed.]]", &live.transcript), "");
+    assert_eq!(
+        sources.details("[[t1:Agreed.]]", &live.transcript),
+        "00:01–00:02"
+    );
+}
+
+#[test]
+fn timeline_citations_keep_the_source_when_a_join_grows() {
+    use crate::desktop::citations::Citations;
+    let mut live = aligned(&["Review", "three entries", "tomorrow"]);
+    for (ids, text) in [
+        ([1, 2], "Review three entries"),
+        ([1, 3], "Review three entries tomorrow"),
+    ] {
+        let base = live.rev("transcript_rev");
+        let join = boundary(&ids, &[text]);
+        let result = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[join]}));
+        assert_eq!(statuses(&result), ["ok"], "{result}");
+        let targets = Citations::new(&live.rows);
+        assert_eq!(
+            targets.details("[[t1:three entries]]", &live.transcript),
+            "00:01–00:02"
+        );
+    }
+}
+
+#[test]
 fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     use crate::{
         desktop::citations::Citations,
@@ -2818,6 +2999,10 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     store::save_turns(dir, &live.rows).unwrap();
     let rows = store::document(dir).unwrap().turns;
     let targets = Citations::new(&rows);
+    assert_eq!(
+        targets.details("[[t2:Friday.]] / [[t2:on Monday]]", &live.transcript),
+        "00:01–00:02 / 00:02–00:03"
+    );
     assert_eq!(targets.proof(&delayed), Some(0));
     assert_eq!(targets.proof(&joined), Some(1));
     assert_eq!(targets.resolve(3, "Monday"), Some(1));
@@ -2832,6 +3017,14 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     conversation::reconcile_turns(&mut topics, &doc.transcript, &doc.turns);
     assert_eq!(topics.topics[0].fields["timeline"], timeline);
     let targets = Citations::new(&doc.turns);
+    assert_eq!(
+        targets.details("[[t2:Friday.]] / [[t2:on Monday]]", &doc.transcript),
+        "00:01–00:02 / 00:02–00:03"
+    );
+    assert_eq!(
+        targets.details("[[t2:Ship on Monday]]", &doc.transcript),
+        "00:01–00:03"
+    );
     assert_eq!(targets.proof(&delayed), Some(1));
     assert_eq!(targets.proof(&joined), Some(2));
     assert_eq!(targets.resolve(2, "Ship on Monday"), Some(1));
@@ -2898,6 +3091,10 @@ fn timeline_citations_follow_physical_corrections_across_a_cut_and_undo() {
     let before = live.rows.clone();
     let targets = Citations::new(&live.rows);
     assert_eq!(targets.proof(&proof), Some(1));
+    assert_eq!(
+        targets.details("[[t3:noon Fridy]] / [[t2:noon Friday]]", &live.transcript),
+        "00:02–00:03 / 00:02–00:03"
+    );
     assert_eq!(targets.resolve(3, "Fridy after lunch"), Some(1));
     assert_eq!(targets.resolve(3, "noon Friday"), Some(1));
     assert_eq!(targets.resolve(3, "Fridy at noon"), None);

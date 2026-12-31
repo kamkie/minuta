@@ -4,6 +4,38 @@ use super::{agent_tools, store::TranscriptTurn};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod timing;
+pub(super) use timing::Interval;
+
+/// One reference per spoken line in the Stop prompt. Dialogue expands
+/// to several lines while keeping one physical ID. Leave the words in speech.
+pub(crate) fn final_sources(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
+    let sources = Citations::new(rows);
+    let mut turns = Vec::new();
+    for (line, row) in text.lines().zip(rows) {
+        if row.hidden() || crate::live::muted_line(line) {
+            continue;
+        }
+        let entry = if row.private_audio {
+            Value::Null
+        } else {
+            serde_json::json!({"turn_id":row.turn_id,"meeting_spans":sources.meeting_spans(row)})
+        };
+        turns.extend(std::iter::repeat_n(entry, row.parts(line).len().max(1)));
+    }
+    turns
+}
+
+/// Astra Live can return a complete document instead of section patches.
+pub(crate) fn render_details(note: &str, text: &str, rows: &[TranscriptTurn]) -> String {
+    let marker = crate::store::DETAIL_MARKER;
+    let Some((overview, details)) = note.split_once(marker) else {
+        return note.to_owned();
+    };
+    let rendered = Citations::new(rows).details(details, text);
+    format!("{overview}{marker}{rendered}")
+}
+
 pub(super) struct Citations<'a> {
     rows: &'a [TranscriptTurn],
     positions: BTreeMap<u64, usize>,

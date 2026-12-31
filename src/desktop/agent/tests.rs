@@ -269,6 +269,18 @@ fn stop(f: &Fixture, cx: &mut gpui_kit::TestAppContext) {
 #[gpui_kit::test]
 fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    act(&f, cx, |v, _, cx| {
+        let mut rows = (*v.turns).clone();
+        for (row, start) in rows.iter_mut().zip([1000, 5000, 9000]) {
+            row.span = Some(store::TurnSpan {
+                start,
+                end: start + 3100,
+                source: 1,
+            });
+        }
+        store::save_turns(&dir, &rows).unwrap();
+        v.update_captions(TALK.into(), rows, cx);
+    });
     let mut server = attach(&f, &agent, context.path());
     let folder = dir.clone();
     let cwd = context.path().to_owned();
@@ -288,11 +300,12 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
         assert_eq!(p["effort"], "low");
         assert_eq!(p["outputSchema"], agent_tools::update());
         let text = message(&p);
-        assert!(text.contains("### Live transcript 00:01–00:09\n[00:01] Ada · We ordered"), "{text}");
+        assert!(text.contains("### Live transcript 00:01–00:13\n[00:01] Ada · We ordered"), "{text}");
         // People read this message in Codex Desktop. IDs stay in the context.
         assert!(!text.contains("turn_id") && !text.contains("_rev"), "{text}");
         let s = state(&p);
         assert_eq!(s["captions"], json!([[1, "00:01"], [2, "00:05"], [3, "00:09"]]));
+        assert_eq!(s["meeting_spans"]["3"], json!([[3,9000,12100]]));
         assert_eq!(s["topics"], json!([]));
         assert!(s["board_rev"].is_u64() && s.get("document").is_none());
         let reply = update(json!({
@@ -313,7 +326,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
                 {"op":"set_title","title":"Party plan"},
                 {"op":"set_tldr","markdown":"The salmon is ordered."},
                 {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon","after_section_id":null},
-                {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"00:01 · Ada confirmed the quantity.","after_section_id":null}
+                {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"[[t1:40 trays]] · Ada confirmed the quantity.","after_section_id":null}
             ],
             "transcript_ops":[{"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon",
                 "reason":"glossary","confidence":0.99,"vocabulary":null}]
@@ -321,7 +334,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
         server.answer("t1", &reply, 200).await;
 
         let p = server.begin("t2").await;
-        assert_eq!(message(&p), "### Live transcript 00:14–00:14\n[00:14] Ben · The van arrives at noon\n");
+        assert_eq!(message(&p), "### Live transcript 00:14\n[00:14] Ben · The van arrives at noon\n");
         let s = state(&p);
         assert_eq!(s["topics"][0]["title"], "Party food");
         assert_eq!(s["note"]["sections"][0]["section_id"], "order");
@@ -402,7 +415,12 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
     let (tldr, body) = store::note_layers(overview);
     assert!(tldr.contains("The van arrives at noon."));
     assert!(body.contains("40 trays of salmon"));
-    assert!(details.contains("00:01 · Ada"));
+    assert!(details.contains("00:01–00:05 · Ada"));
+    assert!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .contains(details)
+    );
     // Three live turns and the final note review. The handover costs nothing.
     let costs = json!(crate::costs::Report::load(&dir).unwrap());
     let tasks = costs["tasks"].as_array().unwrap();
@@ -441,7 +459,7 @@ fn agent_urgent_request_steers_the_running_turn(cx: &mut gpui_kit::TestAppContex
         // The next urgent request finds no turn it could join.
         let p = server.begin("t2").await;
         // The answered request covered the caption it brought.
-        assert!(message(&p).starts_with("### Live transcript 00:20–00:20"), "{}", message(&p));
+        assert!(message(&p).starts_with("### Live transcript 00:20"), "{}", message(&p));
         ready.notify_one();
         let p = server.receive().await.unwrap();
         assert_eq!(p["method"], "turn/steer");
@@ -1637,7 +1655,7 @@ fn agent_applies_nothing_from_a_reply_outside_the_schema(cx: &mut gpui_kit::Test
         // The accepted update covered everything before.
         assert_eq!(
             message(&p),
-            "### Live transcript 00:14–00:14\n[00:14] Ben · The van arrives at noon\n"
+            "### Live transcript 00:14\n[00:14] Ben · The van arrives at noon\n"
         );
         server
             .answer("next", &update(json!({"transcript_ops":[]})), 5_100)
@@ -1706,7 +1724,7 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
         server.finish("t1", "interrupted").await;
         let p = server.begin("t2").await;
         let text = message(&p);
-        let (late, new) = text.split_once("### Live transcript 00:14–00:14\n").unwrap();
+        let (late, new) = text.split_once("### Live transcript 00:14\n").unwrap();
         assert!(late.starts_with("### Still to cover"), "{text}");
         assert!(late.contains("[00:01] Ada · We ordered 40 trays of salmn\n"), "{text}");
         assert!(late.contains("[00:09] Ada · Ben brings the rice on Friday\n"), "{text}");
@@ -1886,7 +1904,7 @@ fn agent_steering_never_hides_a_correction_made_meanwhile(cx: &mut gpui_kit::Tes
         // The steered caption and the unchanged ones are covered.
         assert!(!text.contains("van") && !text.contains("rice"), "{text}");
         assert!(
-            text.ends_with("### Live transcript 00:20–00:20\n[00:20] Ada · Good\n"),
+            text.ends_with("### Live transcript 00:20\n[00:20] Ada · Good\n"),
             "{text}"
         );
         server
@@ -2494,12 +2512,10 @@ fn agent_resumed_thread_learns_edits_made_between_recordings(cx: &mut gpui_kit::
         let p = server.begin("t2").await;
         let text = message(&p);
         assert!(text.starts_with("### Recording resumed"), "{text}");
-        let (earlier, new) = text
-            .split_once("### Live transcript 00:14–00:14\n")
-            .unwrap();
+        let (earlier, new) = text.split_once("### Live transcript 00:14\n").unwrap();
         assert!(
             earlier.contains(
-                "### Transcript so far 00:01–00:09\n[00:01] Ada · We ordered 45 trays of salmon\n"
+                "### Transcript so far 00:01\n[00:01] Ada · We ordered 45 trays of salmon\n"
             ),
             "{text}"
         );
@@ -2510,7 +2526,7 @@ fn agent_resumed_thread_learns_edits_made_between_recordings(cx: &mut gpui_kit::
         let p = server.begin("t3").await;
         assert_eq!(
             message(&p),
-            "### Live transcript 00:20–00:20\n[00:20] Ada · Good\n"
+            "### Live transcript 00:20\n[00:20] Ada · Good\n"
         );
         server.answer("t3", &update(json!({})), 300).await;
         while server.receive().await.is_some() {}

@@ -1,0 +1,163 @@
+//! A citation can scroll to one caption but quote audio from another.
+//! Times belong to the physical contributors, including hidden ones.
+use super::{Citations, TranscriptTurn, Value, agent_tools, corrected_quote};
+use crate::desktop::meeting::caption_ms;
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::desktop) struct Interval {
+    start: u64,
+    end: Option<u64>,
+}
+
+impl Interval {
+    pub fn label(self) -> String {
+        crate::store::meeting_time(self.start, self.end)
+    }
+
+    pub fn through(self, other: Self) -> Self {
+        Self {
+            start: self.start,
+            end: self.end.zip(other.end).map(|(a, b)| a.max(b)),
+        }
+    }
+}
+
+impl Citations<'_> {
+    // Find the physical row(s) that supplied the words, independently of
+    // which row is currently visible. Turn IDs need not be chronological.
+    fn contributors(&self, id: u64, quote: &str) -> Option<Vec<usize>> {
+        let &i = self.positions.get(&id)?;
+        let source = &self.rows[i];
+        let prior = source
+            .prior_groups
+            .iter()
+            .filter_map(|(&k, ids)| source.prior_evidence.get(k)?.contains(quote).then_some(ids));
+        let current = source.resegment.as_ref().map(|s| &s.group);
+        if current.is_none() && prior.clone().next().is_none() {
+            return Some(vec![i]);
+        }
+        let target = self.resolve(id, quote)?;
+        let direct = source.display_text.contains(quote) || source.raw_text.contains(quote);
+        if direct && (source.hidden() || !source.visible().contains(quote)) {
+            return Some(vec![i]);
+        }
+        let mut result: Option<Vec<usize>> = None;
+        for ids in current.into_iter().chain(prior) {
+            let group = ids
+                .iter()
+                .map(|id| self.positions.get(id).copied())
+                .collect::<Option<Vec<_>>>()?;
+            if !group.windows(2).all(|pair| pair[0] < pair[1]) {
+                return None;
+            }
+            // A later join can extend an earlier one on either side. Its
+            // current visible words no longer describe just the old group.
+            if let Some(active) = current
+                && let Some(found) = &result
+                && ids.iter().all(|member| active.contains(member))
+            {
+                if !found.iter().all(|j| group.contains(j)) {
+                    return None;
+                }
+                continue;
+            }
+            if !group.contains(&target) {
+                return None;
+            }
+            let rows = group.iter().map(|&j| &self.rows[j]).collect::<Vec<_>>();
+            let range = agent_tools::quote_sources(&rows, &self.rows[target], quote)?;
+            let indices = &group[range];
+            if direct && indices != [i] || result.as_deref().is_some_and(|old| old != indices) {
+                return None;
+            }
+            result = Some(indices.to_vec());
+        }
+        result
+    }
+
+    pub fn interval(&self, id: u64, quote: &str, lines: &[impl AsRef<str>]) -> Option<Interval> {
+        let indices = self.contributors(id, quote)?;
+        let first = *indices.first()?;
+        let mut start = caption_ms(&self.rows[first], lines.get(first)?.as_ref())?;
+        let mut end = Some(start);
+        for &i in &indices {
+            let row = &self.rows[i];
+            let line = lines.get(i)?.as_ref();
+            if row.private_audio || crate::live::muted_line(line) {
+                return None;
+            }
+            end = end.and_then(|last| {
+                let span = row.span.filter(|s| s.start >= start && s.start < s.end)?;
+                Some(last.max(span.end))
+            });
+        }
+        let row = &self.rows[first];
+        let parts = row.parts(lines[first].as_ref());
+        if !parts.is_empty() && !quote.is_empty() {
+            let corrected = corrected_quote(row, quote);
+            let excerpt = corrected.as_deref().unwrap_or(quote);
+            if super::unique(row.visible(), excerpt)
+                && let Some(part) = parts.iter().find(|p| p.text.contains(excerpt))
+                && start <= part.start
+                && end.is_some_and(|e| part.start < e)
+            {
+                start = part.start;
+                // Speaker boundaries are starts, not known ends of speech.
+                if parts.last() != Some(part) {
+                    end = None;
+                }
+            }
+        }
+        Some(Interval { start, end })
+    }
+
+    pub fn proof_interval(&self, proof: &Value, lines: &[impl AsRef<str>]) -> Option<Interval> {
+        let quote = proof["quote"].as_str().or_else(|| proof["text"].as_str())?;
+        self.interval(proof["turn_id"].as_u64()?, quote, lines)
+    }
+
+    pub fn meeting_spans(&self, row: &TranscriptTurn) -> Option<Value> {
+        let indices = self.contributors(row.turn_id, row.visible())?;
+        let spans = indices
+            .into_iter()
+            .map(|i| {
+                let row = &self.rows[i];
+                let span = row.span.filter(|s| !row.private_audio && s.start < s.end)?;
+                Some(json!([row.turn_id, span.start, span.end]))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Value::Array(spans))
+    }
+
+    // Resolve only the machine citations in generated Details. Existing
+    // Markdown and hand-written times pass through unchanged.
+    pub fn details(&self, text: &str, transcript: &str) -> String {
+        let lines = transcript.lines().collect::<Vec<_>>();
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, token)) = rest.split_once("[[t") {
+            out.push_str(before);
+            let Some((id, quote, tail)) = token.split_once("]]").and_then(|(body, tail)| {
+                let (id, quote) = body.split_once(':')?;
+                let id = id.parse::<u64>().ok()?;
+                (!quote.contains('\n')).then_some((id, quote, tail))
+            }) else {
+                out.push_str("[[t");
+                rest = token;
+                continue;
+            };
+            let quote = quote.trim();
+            if !quote.is_empty()
+                && let Some(&i) = self.positions.get(&id)
+                && (self.rows[i].supports(quote) || self.rows[i].visible().contains(quote))
+                && let Some(interval) = self.interval(id, quote, &lines)
+            {
+                out.push_str(&interval.label());
+            }
+            rest = tail;
+        }
+        out.push_str(rest);
+        out
+    }
+}

@@ -1207,6 +1207,12 @@ async fn assist(
                     "meeting_context":request.extra.meeting_context,"goal":request.extra.goal,
                     "user_notes":request.extra.manual
                 });
+                if listener.as_agent().is_none() {
+                    material["speech_sources"] = serde_json::Value::Array(desktop::final_sources(
+                        &current.transcript,
+                        &current.turns,
+                    ));
+                }
                 if listener.is_delta() {
                     material["state"] = serde_json::json!(request.extra.delta);
                     if !seed.is_empty() {
@@ -1223,7 +1229,9 @@ async fn assist(
                     )
                     .await
                 {
-                    Ok(note) => seed = note,
+                    Ok(note) => {
+                        seed = desktop::render_details(&note, &current.transcript, &current.turns)
+                    }
                     Err(error) => {
                         let remaining = if seed.is_empty() {
                             notes::speech(&current.transcript, &current.turns)

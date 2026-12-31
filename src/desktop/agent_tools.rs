@@ -5,7 +5,7 @@
 //! answers the agent. Nothing here can hold a lock across a remote call.
 use super::{
     Hint, Stage,
-    assistant::{hint_from, turns},
+    assistant::{add_meeting_spans, hint_from, turns},
     board::topic_key,
     conversation, hint_key, hints, merge, opportunities, tasks,
 };
@@ -32,7 +32,7 @@ pub(super) use board::ensure_ids;
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
-pub(super) use transcript::{moved_quote, revisable};
+pub(super) use transcript::{moved_quote, quote_sources, revisable};
 
 const MAX_OPS: usize = 40;
 // A retry repeats a call of the same turn. This covers dozens of the largest
@@ -412,7 +412,8 @@ impl Engine {
     /// Captions already delivered to the agent that somebody else changed.
     pub fn edited(&self, transcript: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
         let current = turns(transcript, rows, 0);
-        rows.iter()
+        let mut edited = rows
+            .iter()
             .zip(transcript.lines())
             .zip(current)
             .filter(|((row, line), _)| {
@@ -423,7 +424,9 @@ impl Engine {
                         .is_some_and(|hash| *hash != transcript::hash(row, line))
             })
             .map(|(_, turn)| turn)
-            .collect()
+            .collect::<Vec<_>>();
+        add_meeting_spans(&mut edited, rows);
+        edited
     }
 
     /// Record the captions of an accepted batch.
@@ -466,7 +469,7 @@ impl Engine {
         out.reply = match known {
             Some(spec::GET_STATE) => self.state(m, &call.arguments),
             Some(spec::BOARD) => self.board_apply(m, &call.arguments, &mut out),
-            Some(spec::NOTE) => self.note_patch(&call.arguments, &mut out),
+            Some(spec::NOTE) => self.note_patch(m, &call.arguments, &mut out),
             Some(spec::TRANSCRIPT) => self.transcript_patch(m, &call.arguments, &mut out),
             Some(spec::HINT) => self.hint(m, &call.arguments, &mut out),
             _ => failure("unknown_tool", "Use one of the minuta tools."),
@@ -645,13 +648,26 @@ impl Engine {
         reply
     }
 
-    fn note_patch(&mut self, args: &Value, out: &mut Outcome) -> Value {
-        let results = self.batch(args, self.notes.rev, |engine, base, op: note::NoteOp| {
-            for key in op.targets(&engine.note) {
-                engine.notes.fresh(&key, base)?;
-            }
-            engine.note.apply(op)
-        });
+    fn note_patch(&mut self, m: &Meeting, args: &Value, out: &mut Outcome) -> Value {
+        let sources = super::citations::Citations::new(m.rows);
+        let results = self.batch(
+            args,
+            self.notes.rev,
+            |engine, base, mut op: note::NoteOp| {
+                for key in op.targets(&engine.note) {
+                    engine.notes.fresh(&key, base)?;
+                }
+                if let note::NoteOp::UpsertSection {
+                    layer: note::Layer::Details,
+                    markdown,
+                    ..
+                } = &mut op
+                {
+                    *markdown = sources.details(markdown, m.transcript);
+                }
+                engine.note.apply(op)
+            },
+        );
         let results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
@@ -873,7 +889,9 @@ impl Engine {
             let mut visible = turns(m.transcript, m.rows, start)
                 .into_iter()
                 .filter(|t| t["hidden"] != true);
-            state["turns"] = visible.by_ref().take(limit).collect();
+            let mut selected = visible.by_ref().take(limit).collect::<Vec<_>>();
+            add_meeting_spans(&mut selected, m.rows);
+            state["turns"] = Value::Array(selected);
             state["more_turns"] = json!(visible.next().is_some());
         }
         state

@@ -2,8 +2,17 @@ use super::settings::norm;
 use super::view::{clock, column, disclosure, heading, left_row, row};
 use super::*;
 
+fn source_label(speaker: &str, time: Option<citations::Interval>) -> String {
+    let name = crate::i18n::current().speaker(speaker);
+    match time {
+        Some(stamp) => format!("{name} · {}", stamp.label()),
+        None => name.to_owned(),
+    }
+}
+
 #[derive(Default)]
 struct Proof<'a> {
+    times: std::collections::BTreeSet<citations::Interval>,
     scope: String,
     quotes: Vec<&'a str>,
     revisions: Vec<Revision<'a>>,
@@ -535,8 +544,11 @@ impl Desktop {
                 if let Some(n) = target
                     && let Some(raw) = self.lines.get(n)
                 {
-                    let (time, speaker, _) = actions::split_line(raw);
-                    let title = format!("{} · {time}", crate::i18n::current().speaker(speaker));
+                    let (_, speaker, _) = actions::split_line(raw);
+                    let title = source_label(
+                        speaker,
+                        sources.proof_interval(&r["resolution"], &self.lines),
+                    );
                     line = line.child(
                         row().child(
                             self.control_in(
@@ -692,8 +704,12 @@ impl Desktop {
         }
         let location = |v: &Value| {
             let i = sources.proof(v)?;
-            let (time, speaker, _) = actions::split_line(self.lines.get(i)?);
-            Some((self.turns[i].turn_id, time, speaker))
+            let (_, speaker, _) = actions::split_line(self.lines.get(i)?);
+            Some((
+                self.turns[i].turn_id,
+                sources.proof_interval(v, &self.lines),
+                speaker,
+            ))
         };
         for (n, item) in self.topics.topics.iter().enumerate() {
             let group = &item.status;
@@ -835,7 +851,7 @@ impl Desktop {
                 && item.fields.get("manual") != Some(&Value::Bool(true))
                 && let Some((id, time, speaker)) = item.fields.get("evidence").and_then(location)
             {
-                let label = format!("{} · {time}", crate::i18n::current().speaker(speaker));
+                let label = source_label(speaker, time);
                 details = details.child(
                     row()
                         .gap_1p5()
@@ -902,11 +918,12 @@ impl Desktop {
                     }
                 }
                 if let Some((id, time, speaker)) = q.sources.first().and_then(location) {
-                    let end = q.sources.last().and_then(location).map(|(_, at, _)| at);
-                    let span = match end {
-                        Some(end) if end != time => format!("{time}–{end}"),
-                        _ => time.to_string(),
-                    };
+                    let end = q
+                        .sources
+                        .last()
+                        .and_then(location)
+                        .and_then(|(_, at, _)| at);
+                    let span = time.zip(end).map(|(a, b)| a.through(b)).or(time);
                     meta = meta.child(
                         self.control_in(
                             &format!("spoken-{n}-{i}/"),
@@ -916,10 +933,7 @@ impl Desktop {
                             true,
                             cx,
                         )
-                        .label(format!(
-                            "{} · {span}",
-                            crate::i18n::current().speaker(speaker)
-                        ))
+                        .label(source_label(speaker, span))
                         .text_xs()
                         .px_0p5(),
                     );
@@ -1009,6 +1023,9 @@ impl Desktop {
                         scope: format!("topic-{n}/fact-{i}/"),
                         ..Default::default()
                     });
+                    proof
+                        .times
+                        .extend(sources.interval(fact.turn_id, &fact.quote, &self.lines));
                     proof.quotes.push(&fact.quote);
                     if !proof.facts.contains(&fact.text.as_str()) {
                         proof.facts.push(&fact.text);
@@ -1106,6 +1123,7 @@ impl Desktop {
                         ..Default::default()
                     });
                     proof.quotes.push(quote);
+                    proof.times.extend(sources.proof_interval(r, &self.lines));
                     &mut proof.revisions
                 } else {
                     if !legacy.contains(&quote) {
@@ -1174,6 +1192,12 @@ impl Desktop {
                             continue;
                         };
                         let (time, who, _) = actions::split_line(line);
+                        let intervals = proof
+                            .times
+                            .into_iter()
+                            .map(citations::Interval::label)
+                            .collect::<Vec<_>>()
+                            .join(" · ");
                         let id = self.turns[index].turn_id;
                         let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
@@ -1210,7 +1234,7 @@ impl Desktop {
                             )
                             .aria_expanded(reveal)
                             .child(disclosure(reveal, cx))
-                            .child(time.to_owned())
+                            .child(intervals.clone())
                             .min_h(px(24.))
                             .text_xs()
                             .px_0p5()
@@ -1225,7 +1249,9 @@ impl Desktop {
                                     self.control_in(
                                         &proof.scope,
                                         A::TurnEvidence(id),
-                                        format!("{} {time}", t("Show in transcript")),
+                                        format!("{} {intervals}", t("Show in transcript"))
+                                            .trim_end()
+                                            .to_owned(),
                                         false,
                                         true,
                                         cx,
@@ -1237,16 +1263,18 @@ impl Desktop {
                         );
                         if reveal {
                             let raw = self.turns[index].visible();
+                            let excerpt = format!("{speaker} · {raw}");
                             log = log.child(
                                 div()
                                     .id(format!("quote-{n}-{id}"))
+                                    .aria_label(format!("{time} · {excerpt}"))
                                     .test_support()
                                     .ml_3()
                                     .p_2()
                                     .bg(c.secondary)
                                     .rounded_md()
                                     .whitespace_normal()
-                                    .child(format!("{speaker} · {raw}")),
+                                    .child(excerpt),
                             );
                         }
                     }

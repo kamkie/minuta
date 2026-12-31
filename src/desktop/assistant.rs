@@ -75,6 +75,24 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
         .collect()
 }
 
+pub(super) fn add_meeting_spans(batch: &mut [Value], rows: &[TranscriptTurn]) {
+    if batch.is_empty() {
+        return;
+    }
+    let sources = citations::Citations::new(rows);
+    for turn in batch {
+        if turn["hidden"] != true
+            && turn["muted"] != true
+            && let Some(index) = turn["index"].as_u64()
+            && let Some(row) = rows.get(index as usize)
+            && turn["turn_id"] == row.turn_id
+            && let Some(spans) = sources.meeting_spans(row)
+        {
+            turn["meeting_spans"] = spans;
+        }
+    }
+}
+
 /// Live questions and updates must use the same visible transcript. Keep
 /// physical slots for cursor comparisons when a mute covers part of a row.
 pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
@@ -84,6 +102,7 @@ pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
             *turn = json!({"hidden":true,"turn_id":row.turn_id,"index":turn["index"]});
         }
     }
+    add_meeting_spans(&mut document, rows);
     document
 }
 
@@ -1651,6 +1670,9 @@ impl Desktop {
             self.question_model(cx)
         } else if live_session {
             extra.listener = self.session.drafts.listener.clone();
+            if self.agent().is_none() {
+                add_meeting_spans(&mut extra.turns, &sent.rows);
+            }
             extra.delta = self.delta_batch();
             if self.agent().is_some()
                 && let Some(batch) = &mut extra.delta
@@ -3093,7 +3115,7 @@ impl Desktop {
                 self.session.drafts.updated_ms = Some(self.ms());
                 self.session.drafts.ready = Some(crate::notes::Draft {
                     speech: crate::notes::speech(&prefix, &self.turns[..end]),
-                    text: note.to_owned(),
+                    text: citations::render_details(note, &sent.snapshot, &sent.rows),
                 });
             }
         }

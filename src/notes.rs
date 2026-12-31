@@ -1553,6 +1553,11 @@ mod tests {
 
     #[test]
     fn all_meeting_note_prompts_require_three_layers() {
+        for guide in crate::quality::LIVE_NOTE_GUIDES {
+            assert!(guide.contains("[[t42:420 square metres]]"));
+            assert!(guide.contains("meeting_spans") && guide.contains("start_ms, end_ms"));
+            assert!(guide.contains("audio_map offsets locate clips within the attached WAV only"));
+        }
         let body = request_body(
             "gpt-6.3-astra",
             "final",

@@ -179,6 +179,9 @@ fn plan_task<'a>(costs: &'a Value, mode: &str) -> Option<&'a Value> {
 fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let expected = format!(
+        "{NOTE}\n\n<!-- minuta:details -->\n\n### Delivery\n\n00:09–00:13 · Ada confirmed Friday."
+    );
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
     f.run(cx, |entity, _, cx| {
@@ -205,7 +208,13 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
             v.session.mode = Some(Mode::Device);
             v.set("final_model", "gpt-6.3-astra", w, cx);
             v.click(A::AstraNotes("session".into()), w, cx);
-            let rows = (*v.turns).clone();
+            let mut rows = (*v.turns).clone();
+            rows[2].span = Some(store::TurnSpan {
+                start: 9000,
+                end: 12100,
+                source: 1,
+            });
+            store::save_turns(&dir, &rows).unwrap();
             v.update_captions(String::new(), vec![], cx);
             v.recording = true;
             v.begin_session();
@@ -223,6 +232,7 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
         let batch: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
         // The batch carries captions, revisions and settings, never the board.
         assert_eq!(batch["turns"].as_array().unwrap().len(), 3);
+        assert_eq!(batch["turns"][2]["meeting_spans"], json!([[3,9000,12100]]));
         assert_eq!(batch["state"]["topics"], json!([]));
         for absent in [&batch["topics"], &batch["note"], &batch["recovered_transcript"]] {
             assert!(absent.is_null(), "{batch}");
@@ -263,7 +273,8 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
             .call("t1", "note_patch", json!({"base_rev":revs["note_rev"],"ops":[
                 {"op":"set_title","title":"Party plan"},
                 {"op":"set_tldr","markdown":"The salmon is ordered."},
-                {"op":"upsert_section","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon"}
+                {"op":"upsert_section","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon"},
+                {"op":"upsert_section","layer":"details","section_id":"day","heading":"Delivery","markdown":"[[t3:on Friday]] · Ada confirmed Friday."}
             ]}))
             .await;
         assert_eq!(note["status"], "ok", "{note}");
@@ -308,10 +319,10 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
         assert_eq!(v.turns[0].raw_text, "We ordered 40 trays of salmn");
         // The agent's own correction leaves the note and cursor current.
         assert_eq!(v.last_analysis, v.transcript);
-        assert_eq!(v.session.drafts.ready.as_ref().unwrap().text, NOTE);
+        assert_eq!(v.session.drafts.ready.as_ref().unwrap().text, expected);
         assert_eq!(
             v.session.drafts.working().unwrap(),
-            format!("# Party plan\n\n{NOTE}")
+            format!("# Party plan\n\n{expected}")
         );
         let engine = &v.session.drafts.delta.as_ref().unwrap().engine;
         assert_eq!(engine.calls.values().sum::<usize>(), 6);
@@ -343,9 +354,24 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
         assert!(v.message.is_empty(), "{}", v.message);
         assert!(v.session.drafts.listener.is_none());
         assert!(v.session.drafts.delta.is_none());
+        let saved = store::document(&dir).unwrap();
+        assert_eq!(saved.summary, expected);
+        let (overview, details) = store::note_parts(&saved.summary);
         assert_eq!(
-            std::fs::read_to_string(dir.join("summary.md")).unwrap(),
-            NOTE
+            store::note_layers(overview),
+            (
+                "## TL;DR\n\nThe salmon is ordered.",
+                "### Order\n\n- 40 trays of salmon"
+            )
+        );
+        assert_eq!(
+            details,
+            "### Delivery\n\n00:09–00:13 · Ada confirmed Friday."
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("Minuta.md"))
+                .unwrap()
+                .contains(details)
         );
         let costs = json!(crate::costs::Report::load(&dir).unwrap());
         let task = plan_task(&costs, "memory").unwrap();
@@ -570,6 +596,11 @@ async fn delta_stop_reconciles_the_unseen_tail_through_the_note_tool() {
         // A connected thread receives the tail, not the whole transcript again.
         assert!(text.contains("Ben brings the rice"));
         assert!(!text.contains("Who brings the rice?"));
+        let material: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(
+            material["speech_sources"],
+            json!([{"turn_id":3,"meeting_spans":null}])
+        );
         let reply = peer
             .call("t1", "note_patch", json!({"base_rev":0,"ops":[
                 {"op":"set_title","title":"Party plan"},
@@ -1036,6 +1067,13 @@ fn delta_keeps_staged_dialogue_in_the_window_and_archive(cx: &mut gpui_kit::Test
                 let parts = v.turns[0].parts(&v.lines[0]);
                 assert_eq!(parts.len(), 2, "{id}");
                 assert_eq!([parts[0].text.as_str(), parts[1].text.as_str()], expected);
+                let sources = crate::desktop::citations::Citations::new(&v.turns);
+                let tokens = format!("[[t1:{}]] / [[t1:{}]]", expected[0].trim(), expected[1]);
+                let last = store::meeting_time(parts[1].start, Some(2000));
+                assert_eq!(
+                    sources.details(&tokens, &v.transcript),
+                    format!("00:00 / {last}")
+                );
                 assert_eq!(store::document(&dir).unwrap().turns, *v.turns);
             }
         });

@@ -61,6 +61,7 @@ board_ops: topics, facts and questions. Reuse a topic when it covers the subject
     include_str!("board_patch.txt"),
     r#"note_ops: when minuta_state.note_due is false, leave this array empty. When true, catch up on all changes since the last note review, including earlier batches. Apply private note edits immediately. At Stop finish all three layers. Write a readable Markdown note that follows note_style. "#,
     include_str!("note_patch.txt"),
+    include_str!("evidence_times.txt"),
     r#"Follow guidance in the working folder when it defines a structure. Patch only affected sections. If the note is empty, build it from everything you know. Statements about the meeting come from its speech. Name the source of anything taken from a file or the web. Private Q&A, hints and personal notes stay out of the note.
 hint_ops: cue cards for the local user. Show one only when guidance.live_hints is true and it helps now, in that user's language. For an explicit request set requested true, with request_turn_id for a request made in a caption. Resolve a card by hint_id when new speech settles it."#
 );
@@ -593,10 +594,25 @@ fn lines(turns: &[&Value]) -> String {
 }
 
 fn span(turns: &[&Value]) -> String {
-    fn time<'a>(turn: Option<&&'a Value>) -> &'a str {
-        turn.and_then(|t| t["time"].as_str()).unwrap_or_default()
+    let mut start = u64::MAX;
+    let mut end = 0;
+    for turn in turns {
+        let Some(spans) = turn["meeting_spans"].as_array() else {
+            // Legacy transcripts have starts only.
+            return turns[0]["time"].as_str().unwrap_or_default().to_owned();
+        };
+        for span in spans {
+            if let (Some(a), Some(b)) = (span[1].as_u64(), span[2].as_u64()) {
+                start = start.min(a);
+                end = end.max(b);
+            }
+        }
     }
-    format!("{}–{}", time(turns.first()), time(turns.last()))
+    if start < end {
+        crate::store::meeting_time(start, Some(end))
+    } else {
+        String::new()
+    }
 }
 
 fn section(message: &mut String, title: &str, body: &str) {
@@ -732,6 +748,14 @@ fn state_context(
     }
     let captions = turns.iter().map(|t| json!([t["turn_id"], t["time"]]));
     state["captions"] = captions.collect();
+    let spans = turns
+        .iter()
+        .filter(|t| t["meeting_spans"].is_array())
+        .map(|t| (t["turn_id"].to_string(), t["meeting_spans"].clone()))
+        .collect::<Map<_, _>>();
+    if !spans.is_empty() {
+        state["meeting_spans"] = Value::Object(spans);
+    }
     let quotes = turns
         .iter()
         .filter(|t| !t["display_text"].is_null() && t["display_text"] != t["text"])

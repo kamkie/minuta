@@ -51,6 +51,7 @@ Use board_apply for topics, facts and questions. Reuse an existing topic when it
     include_str!("board_patch.txt"),
     r#"Use note_patch to maintain a readable Markdown note that follows note_style for language and priorities. "#,
     include_str!("note_patch.txt"),
+    include_str!("evidence_times.txt"),
     r#"Reconcile later corrections and patch only affected sections. Ground statements in meeting speech. Private Q&A, hints, manual and user_notes are the user's personal context and stay out of the note.
 Use hint only when guidance.live_hints is true. Show a timely, actionable cue in the local speaker's language if it adds value. Answer a direct question with a specific suggestion. guidance.priority, guidance.voice_request and guidance.interim describe what the user wants now. For an explicit request set requested true, with request_turn_id for a request made in a caption. Set qa to the last_qa index when using that answer. Resolve a card by hint_id when new speech directly settles it, whether or not live_hints is on.
 recovered_transcript means a new session continues an earlier one. Call get_state before patching, including its note view. edited_turns lists captions changed by the user or another reviewer. Revise facts, answers and note sections that relied on their earlier wording.
@@ -1255,7 +1256,13 @@ impl Delta {
         let charge = loop {
             let mut material = material.clone();
             // A connected thread knows the rest of the meeting.
-            if state.session.is_some() && material["unseen"].is_string() {
+            if state.session.is_some()
+                && let Some(unseen) = material["unseen"].as_str()
+            {
+                let count = unseen.lines().count();
+                if let Some(sources) = material["speech_sources"].as_array_mut() {
+                    sources.drain(..sources.len().saturating_sub(count));
+                }
                 material["speech"] = Value::Null;
             }
             let prompt = format!(

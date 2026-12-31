@@ -2593,6 +2593,96 @@ fn timeline_citations_project_only_complete_verified_edits_from_a_batch() {
 }
 
 #[gpui_kit::test]
+fn timeline_citations_jump_to_the_join_but_show_the_contributor_live_and_reopened(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::{self, Resegmentation, TranscriptTurn, TurnSpan};
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    let evidence =
+        json!({"turn_id":7,"index":0,"time":"01:51","speaker":"Ada","quote":"420 square metres"});
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            v.ui.no_transcript = true;
+            let mut rows = vec![TranscriptTurn::new(7, "Area:"), TranscriptTurn::new(4, "420 square metres")];
+            for (r, (words,start,end)) in rows.iter_mut().zip([("Area: 420 square metres",111000,115000),("",130350,137120)]) {
+                r.resegment = Some(Resegmentation { group: vec![7,4], text: words.into() });
+                r.span = Some(TurnSpan { start, end, source: 1 });
+                r.audio_file = "part-two.wav".into();
+            }
+            let mut text = "[01:51] Ada · Area: 420 square metres\n[02:10] Ada · ".to_owned();
+            for i in 20..60 {
+                rows.push(TranscriptTurn::new(i, "Next item"));
+                text.push_str(&format!("\n[02:{i}] Ada · Next item"));
+            }
+            v.update_captions(text, rows, cx);
+            v.topics = serde_json::from_value(json!({"topics":[{"title":"Site area","status":"open","id":"site","timeline":[evidence]}]})).unwrap();
+            let dir = store::folder(&v.backend.root, ID).unwrap();
+            store::recover_transcript(&dir, &v.transcript).unwrap();
+            store::save_turns(&dir, &v.turns).unwrap();
+            store::save_topics(&dir, &v.topics).unwrap();
+            cx.notify();
+        });
+    });
+    for saved in [false, true] {
+        if saved {
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    v.recording = false;
+                    v.click(A::Open(ID.into()), w, cx);
+                })
+            });
+            f.settle(cx);
+        }
+        f.run(cx, |entity, w, cx| {
+            if saved {
+                entity.update(cx, |v, cx| {
+                    v.click(A::Tab(super::Tab::Topics), w, cx);
+                    v.list.scroll_to_end();
+                });
+                w.render_frame(cx);
+            }
+            w.click("TopicHistory(0)", cx);
+            w.render_frame(cx);
+            let jump = "topic-0/proof-1/TurnEvidence(7)";
+            assert_eq!(w.find(jump).label(), Some("Show in transcript 02:10–02:18"));
+            w.click(r#"TopicQuote("site", 7)"#, cx);
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("quote-0-7").label(),
+                Some("01:51 · Ada · Area: 420 square metres")
+            );
+            assert!(w.find_all(("caption-body", 0usize)).is_empty());
+            w.click(jump, cx);
+            for _ in 0..3 {
+                w.render_frame(cx);
+            }
+            let panel = w
+                .find(if saved {
+                    "saved-transcript"
+                } else {
+                    "live-transcript"
+                })
+                .bounds();
+            let row = w.find(("caption-body", 0usize)).bounds();
+            assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+            assert_eq!(w.find(("caption-time", 0usize)).label(), Some("01:51"));
+            assert!(w.find_all(("caption-body", 1usize)).is_empty());
+            assert_eq!(
+                entity.read(cx).topics.topics[0].fields["timeline"][0],
+                evidence
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 960.);
@@ -2639,7 +2729,10 @@ fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut Test
         let first = "topic-0/proof-1/TurnEvidence(8)";
         let second = "topic-0/fact-0/TurnEvidence(3)";
         assert_eq!(w.find(first).label(), Some("Show in transcript 00:00"));
-        assert_eq!(w.find(second).label(), Some("Show in transcript 00:01"));
+        assert_eq!(
+            w.find(second).label(),
+            Some("Show in transcript 00:00 · 00:01")
+        );
         assert!(w.find(first).bounds().top() < w.find(second).bounds().top());
         assert_eq!(w.find_all(r#"TopicQuote("plan", 3)"#).len(), 1);
         w.click(r#"TopicQuote("plan", 3)"#, cx);

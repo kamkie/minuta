@@ -294,6 +294,73 @@ impl Wording {
     }
 }
 
+/// Invert the presentation cuts. Work in the same Unicode stream that
+/// resegment checked, so moved punctuation has no effect on word ownership.
+pub(in crate::desktop) fn quote_sources(
+    group: &[&TranscriptTurn],
+    target: &TranscriptTurn,
+    quote: &str,
+) -> Option<std::ops::Range<usize>> {
+    let physical = Wording::from_rows(group.iter().map(|r| r.display_text.as_str()));
+    let shown = Wording::from_rows(group.iter().map(|r| r.visible()));
+    if physical.cuts.len() != group.len() {
+        return None;
+    }
+    let text = target.visible();
+    let words = Wording::from_rows(std::iter::once(quote)).body;
+    if words.is_empty() {
+        return None;
+    }
+    let start = if let Some(at) = text.find(quote) {
+        if text.rfind(quote)? != at {
+            return None;
+        }
+        let prefix = group
+            .iter()
+            .take_while(|r| r.turn_id != target.turn_id)
+            .map(|r| r.visible())
+            .chain([&text[..at]]);
+        Wording::from_rows(prefix).body.len()
+    } else {
+        // A quotation can cross several visible captions after Undo.
+        let at = shown.body.find(&words)?;
+        if at != shown.body.rfind(&words)? {
+            return None;
+        }
+        at
+    };
+    if !shown.body.get(start..)?.starts_with(&words) {
+        return None;
+    }
+    let mut cuts = physical.cuts;
+    if physical.body != shown.body {
+        // A correction made *after* joining lives only in the overlay. A
+        // cut is still known if unchanged text reaches it from either side.
+        // If both readings place a repeated boundary differently, abstain.
+        let old = physical.body.as_bytes();
+        let new = shown.body.as_bytes();
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for cut in &mut cuts {
+            let tail = old.len() - *cut;
+            *cut = match (*cut <= prefix, tail <= suffix) {
+                (true, false) => *cut,
+                (false, true) => new.len() - tail,
+                (true, true) if new.len() == old.len() => *cut,
+                _ => return None,
+            };
+        }
+    }
+    let first = cuts.iter().position(|&end| end > start)?;
+    let last = cuts.iter().position(|&end| end >= start + words.len())?;
+    Some(first..last + 1)
+}
+
 /// Locate the first word of a physical quote across a moved cut. Reuse
 /// the same conservation check as resegment, including Unicode and numbers.
 pub(in crate::desktop) fn moved_quote(

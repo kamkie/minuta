@@ -731,6 +731,17 @@ pub struct TurnSpan {
     pub source: usize,
 }
 
+/// Match transcript minutes (including minutes past the hour). Round
+/// outwards so the displayed interval includes the last syllable.
+pub fn meeting_time(start: u64, end: Option<u64>) -> String {
+    let stamp = |seconds: u64| format!("{:02}:{:02}", seconds / 60, seconds % 60);
+    let from = stamp(start / 1000);
+    match end {
+        Some(end) if end > start => format!("{from}–{}", stamp(end.div_ceil(1000))),
+        _ => from,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerPart {
     pub start: u64,
