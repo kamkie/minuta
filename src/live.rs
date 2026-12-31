@@ -201,7 +201,8 @@ impl MuteHistory {
             } else {
                 self.lose(done);
                 self.intervals.push((done, done));
-                self.found.insert(done, ms);
+                // A pause can give two mutes the same place. The first began earlier.
+                self.found.entry(done).or_insert(ms);
                 ms = done;
             }
         }
