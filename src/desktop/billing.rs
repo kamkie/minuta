@@ -4,12 +4,15 @@ fn count(value: &Value) -> u64 {
     value.as_u64().unwrap_or_default()
 }
 fn price(v: &Value) -> String {
-    if count(&v["calls"]) > 0 && v["missing"] == v["calls"] {
+    let paid = count(&v["calls"]).saturating_sub(count(&v["plan_calls"]));
+    let missing = count(&v["missing"]);
+    if missing > 0 && missing >= paid {
         return t("unpriced").into();
     }
+    let prefix = if missing > 0 { "≥ " } else { "" };
     v["usd"]
         .as_f64()
-        .map_or_else(|| t("unpriced").into(), |x| format!("{x:.5} USD"))
+        .map_or_else(|| t("unpriced").into(), |x| format!("{prefix}{x:.5} USD"))
 }
 // A cache hit is a reused input token. Sum the counts before dividing so
 // small calls, models and short meetings do not get disproportionate weight.
@@ -153,35 +156,41 @@ pub(super) fn with_plan_price(
     if calls == 0 {
         return label;
     }
-    let value = if plan.missing >= calls {
+    format!("{label} · {}", plan_price(plan, calls))
+}
+
+fn plan_price(plan: crate::costs::PlanEstimate, calls: u64) -> String {
+    if plan.missing >= calls {
         t("unpriced").to_owned()
     } else if plan.missing > 0 {
         format!("≥ {:.4} USD", plan.usd)
     } else {
         format!("≈ {:.4} USD", plan.usd)
-    };
-    format!("{label} · {value}")
-}
-
-fn task_price(task: &Value) -> String {
-    let plan = count(&task["plan_calls"]);
-    let price = if plan > 0 && plan == count(&task["calls"]) {
-        with_plan_price(
-            t("ChatGPT plan").into(),
-            crate::costs::PlanEstimate::from_task(task),
-            plan,
-        )
-    } else {
-        price(task)
-    };
-    let mode = task["mode"].as_str().unwrap_or_default();
-    match cache_rate(std::slice::from_ref(task), mode) {
-        Some(rate) => format!("{price} · {rate} {}", t("cached")),
-        None => price,
     }
 }
 
-fn task_label(mode: &str) -> &str {
+fn task_price(task: &Value) -> (String, String) {
+    let plan = count(&task["plan_calls"]);
+    let calls = count(&task["calls"]);
+    let (price, source) = if plan > 0 && plan == calls {
+        (
+            plan_price(crate::costs::PlanEstimate::from_task(task), plan),
+            t("ChatGPT plan").into(),
+        )
+    } else if plan > 0 {
+        (price(task), format!("API × {}", calls.saturating_sub(plan)))
+    } else {
+        (price(task), "API".into())
+    };
+    let mode = task["mode"].as_str().unwrap_or_default();
+    let detail = match cache_rate(std::slice::from_ref(task), mode) {
+        Some(rate) => format!("{source} · {rate} {}", t("cached")),
+        None => source,
+    };
+    (price, detail)
+}
+
+fn task_label(mode: &str) -> &'static str {
     t(match mode {
         "memory" => "Live analysis · Topics and Hints",
         "hint" => "Hints",
@@ -197,22 +206,6 @@ fn task_label(mode: &str) -> &str {
     })
 }
 
-fn tokens(task: &Value) -> String {
-    let mut line = format!(
-        "{}{}{}{}{}{}",
-        t("Input tokens "),
-        count(&task["input"]),
-        t(" (including cached "),
-        count(&task["cached"]),
-        t(") · output "),
-        count(&task["output"])
-    );
-    let n = count(&task["reasoning"]);
-    if n > 0 {
-        line.push_str(&format!("{}{n})", t(" (including reasoning ")));
-    }
-    line
-}
 fn audio_lines(data: &Value) -> Vec<String> {
     let mut lines = vec![];
     for (i, k) in ["Microphone", "Computer"].iter().enumerate() {
@@ -290,16 +283,239 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
     )
 }
 
+fn amount_row(label: impl Into<String>, amount: String) -> Div {
+    row()
+        .w_full()
+        .gap_2()
+        .items_start()
+        .text_size(px(13.))
+        .line_height(px(19.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().flex_1().min_w_0().child(label.into()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family("Consolas")
+                .text_right()
+                .child(amount),
+        )
+}
+
+fn seconds(value: &Value, samples: u64) -> String {
+    value.as_f64().filter(|_| samples > 0).map_or_else(
+        || "—".into(),
+        |ms| format!("{:.2} s", ms / samples as f64 / 1000.),
+    )
+}
+
+fn response_times(timing: &Value, index: usize, cx: &App) -> Option<Div> {
+    let n = count(&timing["count"]);
+    if n == 0 {
+        return None;
+    }
+    let c = cx.theme().colors;
+    let last = t("Last");
+    let average = t("Average");
+    let label = || div().w(relative(0.42)).text_color(c.muted_foreground);
+    let cell = || div().flex_1().min_w_0().text_right();
+    let mut table = column()
+        .mt_1()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .bg(c.secondary.opacity(0.4))
+        .text_xs()
+        .line_height(px(19.))
+        .child(
+            row()
+                .text_color(c.muted_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label().child(format!("{}{n}", t("Samples: "))))
+                .child(cell().child(last))
+                .child(cell().child(average)),
+        );
+    for (i, (name, field, samples)) in [
+        (t("Wait"), "wait_ms", count(&timing["auto"])),
+        (t("First text"), "first_ms", n),
+        (t("Total"), "total_ms", n),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let recent = seconds(&timing["last"][field], 1);
+        let mean = seconds(&timing[field], samples);
+        let id = index * 3 + i;
+        table = table.child(
+            row()
+                .child(label().child(name))
+                .child(
+                    cell()
+                        .id(("cost-last", id))
+                        .test_support()
+                        .aria_label(format!("{name} · {last} · {recent}"))
+                        .font_family("Consolas")
+                        .child(recent),
+                )
+                .child(
+                    cell()
+                        .id(("cost-average", id))
+                        .test_support()
+                        .aria_label(format!("{name} · {average} · {mean}"))
+                        .font_family("Consolas")
+                        .child(mean),
+                ),
+        );
+    }
+    let longest = t("Longest time to first text");
+    Some(
+        table.child(
+            row()
+                .mt_1()
+                .gap_1()
+                .text_color(c.muted_foreground)
+                .child(div().flex_1().min_w_0().child(longest))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family("Consolas")
+                        .child(seconds(&timing["max_first_ms"], 1)),
+                ),
+        ),
+    )
+}
+
+fn astra_tasks(data: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
+    [&data["astra"], &data["astra_plan"]]
+        .into_iter()
+        .filter(|v| v.is_object())
+        .map(|task| {
+            // Only paid Astra usage is already included in the transcript charge.
+            let name = match (task["mode"] == "rolling", count(&task["plan_calls"]) > 0) {
+                (true, true) => "Astra",
+                (false, true) => t("Astra after Stop"),
+                (true, false) => t("Includes Astra"),
+                (false, false) => t("Includes Astra after Stop"),
+            };
+            (name, task)
+        })
+}
+
+fn analysis_tasks(data: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
+    tasks(data)
+        .iter()
+        .map(|task| (task_label(task["mode"].as_str().unwrap_or_default()), task))
+}
+
+fn cost_disclosure(
+    id: &'static str,
+    label: &'static str,
+    expanded: bool,
+    toggle: fn(&mut MeetingSession),
+    cx: &Context<Desktop>,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w_full()
+        .h(px(26.))
+        .px_0()
+        .accessibility_label(label)
+        .aria_expanded(expanded)
+        .child(
+            view::left_row()
+                .gap_1()
+                .child(view::disclosure(expanded, cx))
+                .child(label),
+        )
+        .on_click(cx.listener(move |v, _, _, cx| {
+            toggle(&mut v.session);
+            cx.notify();
+        }))
+}
+
 impl Desktop {
-    pub(super) fn costs(&self, cx: &Context<Self>) -> Div {
-        let mut d = column().gap_2().flex_shrink_0();
-        if self.accounts["chatgpt"][&self.prefs.account]["registered"] == true {
-            d = d.child(self.button(A::ChatUsage, t("Manage ChatGPT usage"), cx));
+    fn task_cost(&self, label: &'static str, task: &Value, index: usize, cx: &App) -> Div {
+        let calls = count(&task["calls"]);
+        let plan = count(&task["plan_calls"]);
+        let (amount, source) = task_price(task);
+        let model = task["model"].as_str().unwrap_or("—");
+        let mut d = column()
+            .gap_0p5()
+            .child(
+                amount_row(format!("{label} × {calls}"), amount)
+                    .id(("cost-task", index))
+                    .test_support(),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x_2()
+                    .child(self.small(model.to_owned()))
+                    .child(self.small(source)),
+            );
+        if plan > 0 && plan < calls {
+            d = d.child(amount_row(
+                format!("{} × {plan}", t("ChatGPT plan")),
+                plan_price(crate::costs::PlanEstimate::from_task(task), plan),
+            ));
         }
+        d.children(response_times(&task["timing"], index, cx))
+    }
+
+    fn token_details(&self, data: &Value, cx: &App) -> Div {
+        let mut d = column().gap_2().text_xs().line_height(px(18.));
+        for (i, (label, task)) in analysis_tasks(data).chain(astra_tasks(data)).enumerate() {
+            let model = task["model"].as_str().unwrap_or("—");
+            let plan = if count(&task["plan_calls"]) == 0 {
+                "API"
+            } else if task["calls"] == task["plan_calls"] {
+                t("ChatGPT plan")
+            } else {
+                t("API and ChatGPT plan")
+            };
+            let mut group = column()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(self.small(format!("{model} · {plan}")));
+            for (name, key) in [
+                (t("Input"), "input"),
+                (t("Including cached"), "cached"),
+                (t("Output"), "output"),
+                (t("Including reasoning"), "reasoning"),
+            ] {
+                let value = task[key]
+                    .as_u64()
+                    .map_or_else(|| "—".into(), |n| n.to_string());
+                group = group.child(
+                    row()
+                        .justify_between()
+                        .gap_1()
+                        .when(matches!(key, "cached" | "reasoning"), |d| {
+                            d.pl_2().text_color(cx.theme().muted_foreground)
+                        })
+                        .child(div().flex_1().min_w_0().child(name))
+                        .child(
+                            div()
+                                .id((key, i))
+                                .test_support()
+                                .aria_label(format!("{name} · {value}"))
+                                .flex_shrink_0()
+                                .font_family("Consolas")
+                                .child(value),
+                        ),
+                );
+            }
+            d = d.child(group);
+        }
+        d
+    }
+
+    fn meeting_bill(&self, data: &Value, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
-        if self.ui.bill && self.meter["costs"].is_object() {
-            let data = &self.meter["costs"];
-            d = d.child(heading(
+        let mut d = column()
+            .gap_2p5()
+            .flex_shrink_0()
+            .child(heading(
                 format!(
                     "{}{}{}",
                     t("This meeting · "),
@@ -307,141 +523,94 @@ impl Desktop {
                     t(" excluding pauses")
                 ),
                 c.muted_foreground,
-            ));
-            for (k, v) in meeting_metrics(data, self.ms()) {
-                d = d.child(
-                    row()
-                        .flex_wrap()
-                        .justify_between()
-                        .child(div().text_color(c.muted_foreground).child(k))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(v)),
-                );
-            }
-            if data["missing"].as_u64().unwrap_or_default() > 0 {
-                d = d.child(self.small(format!(
-                    "{}{}{}",
-                    t("No usage or rate data for "),
-                    count(&data["missing"]),
-                    t(" requests. They are excluded from the total.")
-                )));
-            }
-            d = d.child(heading(t("Meeting analysis"), c.muted_foreground));
-            if data["tasks"].as_array().is_none_or(Vec::is_empty) {
-                d = d.child(self.small(t("No model responses.")));
-            }
-            for task in data["tasks"].as_array().into_iter().flatten() {
-                let label = task_label(task["mode"].as_str().unwrap_or_default());
-                d = d
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .justify_between()
-                            .child(format!("{label} × {}", count(&task["calls"])))
-                            .child(
-                                self.small(task["model"].as_str().unwrap_or_default().to_owned()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(task_price(task)),
-                    );
-                let plan = count(&task["plan_calls"]);
-                if plan > 0 && plan < count(&task["calls"]) {
-                    d = d.child(self.small(with_plan_price(
-                        format!("{} × {plan}", t("ChatGPT plan")),
-                        crate::costs::PlanEstimate::from_task(task),
-                        plan,
-                    )));
-                }
-                let timing = &task["timing"];
-                if let Some(n) = timing["count"].as_f64().filter(|n| *n > 0.) {
-                    d = d.child(self.small(format!(
-                        "{} · {} · {}",
-                        t("Wait"),
-                        t("First text"),
-                        t("Total")
-                    )));
-                    for (key, value, count) in
-                        [("Last", &timing["last"], 1.), ("Average time", timing, n)]
-                    {
-                        let stats = ["wait_ms", "first_ms", "total_ms"].map(|k| {
-                            let denom = if k == "wait_ms" && key == "Average time" {
-                                timing["auto"].as_f64().unwrap_or_default()
-                            } else {
-                                count
-                            };
-                            value[k].as_f64().filter(|_| denom > 0.).map_or_else(
-                                || "—".to_string(),
-                                |x| format!("{:.2}s", x / denom / 1000.),
-                            )
-                        });
-                        d = d.child(self.small(format!("{}   {}", t(key), stats.join(" · "))));
-                    }
-                    d = d.child(self.small(format!(
-                        "{}{n}{}{:.2}s",
-                        t("Samples: "),
-                        t(" · Longest time to first text: "),
-                        timing["max_first_ms"].as_f64().unwrap_or_default() / 1000.
-                    )));
-                }
-                d = d.child(self.small(tokens(task)));
-            }
-            let charges = crate::costs::AudioCharges::from_costs(data);
-            let section = |label: &'static str, price: Option<f64>| {
-                row()
-                    .justify_between()
-                    .flex_wrap()
-                    .child(heading(label, c.muted_foreground))
-                    .child(self.small(price.map_or_else(
-                        || t("rate unavailable").to_owned(),
-                        |usd| format!("{usd:.5} USD"),
-                    )))
-            };
-            d = d
+            ))
+            .child(self.cost_tiles(metrics::TileLocation::Details, cx));
+        let charges = crate::costs::AudioCharges::from_costs(data);
+        if tasks(data)
+            .iter()
+            .chain([&data["astra_plan"]])
+            .any(|t| count(&t["plan_calls"]) > 0)
+        {
+            d = d.child(self.small(t("ChatGPT plan estimates use API rates. No extra charge.")));
+        }
+        let missing = count(&data["missing"]);
+        if missing > 0 {
+            d = d.child(self.small(format!(
+                "{} · {missing}",
+                t("Requests excluded due to missing usage or rates")
+            )));
+        }
+        d = d.child(heading(t("Meeting analysis"), c.muted_foreground));
+        if tasks(data).is_empty() {
+            d = d.child(self.small(t("No model responses.")));
+        }
+        for (i, (label, task)) in analysis_tasks(data).enumerate() {
+            d = d.child(self.task_cost(label, task, i, cx));
+        }
+
+        let transcript = charges.transcription.map_or_else(
+            || t("rate unavailable").to_owned(),
+            |usd| {
+                let prefix = if data["partial_audio"] == true {
+                    "≥ "
+                } else {
+                    ""
+                };
+                format!("{prefix}{usd:.5} USD")
+            },
+        );
+        let mut audio = column().border_t_1().border_color(c.border).pt_2().child(
+            amount_row(t("Transcript"), transcript)
+                .id("transcription-charge")
+                .test_support(),
+        );
+        if let Some(model) = data["speech"].as_str() {
+            audio = audio.child(self.small(model.to_owned()));
+        }
+        audio = audio.children(audio_lines(data).into_iter().map(|line| self.small(line)));
+        for (i, (label, task)) in astra_tasks(data).enumerate() {
+            audio = audio.child(
+                self.task_cost(label, task, tasks(data).len() + i, cx)
+                    .mt_1(),
+            );
+        }
+        let ms = count(&data["repair_ms"]);
+        if ms > 0 {
+            audio = audio
                 .child(
-                    section(t("Transcript"), charges.transcription)
-                        .id("transcription-charge")
-                        .test_support(),
+                    amount_row(t("Transcript repair"), format!("{:.5} USD", charges.repair))
+                        .id("repair-charge")
+                        .test_support()
+                        .mt_2(),
                 )
-                .child(data["speech"].as_str().unwrap_or_default().to_owned());
-            for line in audio_lines(data) {
-                d = d.child(self.small(line));
+                .child(self.small(format!(
+                    "gpt-transcribe · {} · {:.2} s",
+                    t("Audio re-transcribed"),
+                    ms as f64 / 1000.
+                )));
+        }
+        d = d.child(audio);
+        if !tasks(data).is_empty() || astra_tasks(data).next().is_some() {
+            d = d.child(cost_disclosure(
+                "cost-tokens",
+                t("Token usage by task"),
+                self.session.show_cost_tokens,
+                |s| s.show_cost_tokens = !s.show_cost_tokens,
+                cx,
+            ));
+            if self.session.show_cost_tokens {
+                d = d.child(self.token_details(data, cx));
             }
-            for astra in [&data["astra"], &data["astra_plan"]]
-                .into_iter()
-                .filter(|v| v.is_object())
-            {
-                d = d
-                    .child(self.small(format!(
-                        "{} × {} · {}",
-                        if astra["mode"] == "rolling" {
-                            tr("Includes Astra", "W tym Astra")
-                        } else {
-                            tr("Includes Astra after Stop", "W tym Astra po zatrzymaniu")
-                        },
-                        count(&astra["calls"]),
-                        task_price(astra)
-                    )))
-                    .child(self.small(tokens(astra)));
-            }
-            let ms = count(&data["repair_ms"]);
-            if ms > 0 {
-                d = d
-                    .child(
-                        section(t("Transcript repair"), Some(charges.repair))
-                            .id("repair-charge")
-                            .test_support(),
-                    )
-                    .child("gpt-transcribe")
-                    .child(self.small(format!(
-                        "{} · {:.2} s",
-                        t("Audio re-transcribed"),
-                        ms as f64 / 1000.
-                    )));
-            }
+        }
+        d
+    }
+
+    pub(super) fn costs(&self, cx: &Context<Self>) -> Div {
+        let mut d = column().gap_1().flex_shrink_0();
+        if self.ui.bill && self.meter["costs"].is_object() {
+            d = d.child(self.meeting_bill(&self.meter["costs"], cx));
         } else {
+            d = d.gap_2();
             let mut options = vec![("", t("All meetings").into())];
             for m in &self.spending {
                 if let Some(month) = m["id"].as_str().and_then(|id| id.get(..6))
@@ -506,13 +675,146 @@ impl Desktop {
             }
             d = d.child(self.button(A::Prices, tr("Update prices", "Odśwież ceny"), cx));
         }
-        d.child(self.small(t("Estimates include ChatGPT plan calls at API prices. These calls do not add API charges. Older estimates use saved token totals and may omit cache-write fees.")))
-            .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")))
+        d = d.child(cost_disclosure(
+            "cost-pricing",
+            t("How costs are calculated"),
+            self.session.show_pricing,
+            |s| s.show_pricing = !s.show_pricing,
+            cx,
+        ));
+        if self.session.show_pricing {
+            d = d.child(self.small(t("Estimates include ChatGPT plan calls at API prices. These calls do not add API charges. Older estimates use saved token totals and may omit cache-write fees.")))
+            .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")));
+        }
+        if self.accounts["chatgpt"][&self.prefs.account]["registered"] == true {
+            d = d.child(
+                self.button(A::ChatUsage, t("Manage ChatGPT usage"), cx)
+                    .text_xs(),
+            );
+        }
+        d
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::desktop::{A, Page, tests::Fixture};
+    use gpui_kit::{TestAppContext, px, test::TestWindowExt};
+    use serde_json::json;
+
+    #[gpui_kit::test]
+    fn bill_compares_timed_calls_and_scopes_disclosures_to_the_meeting(cx: &mut TestAppContext) {
+        let f = Fixture::new(cx, true);
+        f.resize(cx, 1400., 1050.);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                crate::i18n::set_ui_language("en");
+                v.sidebar = false;
+                v.recording = true;
+                v.prefs.metrics = true;
+                v.begin_session();
+                v.meter = json!({"ms":360000, "costs":{"audio_usd":0.0, "llm_usd":0.0, "tasks":[
+                    {"mode":"memory", "model":"gpt-6.3-astra", "calls":37, "plan_calls":37,
+                     "plan_equivalent":{"usd":1.3721,"missing":0}, "input":1000, "cached":875,
+                     "output":85, "reasoning":5,
+                     "timing":{"count":37, "auto":35, "wait_ms":154350, "first_ms":227550, "total_ms":231250,
+                     "last":{"wait_ms":2930, "first_ms":5820, "total_ms":5950}, "max_first_ms":15970}},
+                    {"mode":"final", "model":"gpt-6.3-astra", "calls":1, "plan_calls":1,
+                     "plan_equivalent":{"usd":0.0526,"missing":0}}
+                ]}});
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("Bill", cx);
+            w.render_frame(cx);
+            w.render_frame(cx);
+            for (i, value) in ["0.0000 USD", "1.4247 USD", "87.5%", "14.247 USD/h"].into_iter().enumerate() {
+                assert_eq!(w.find(("bill-value", i)).label(), Some(value));
+                assert_eq!(w.find(("cost-value", i)).label(), Some(value));
+            }
+            let bar = w.find("cost-cache-bar").bounds();
+            let fill = w.find("cost-cache-fill").bounds();
+            assert!((f32::from(fill.size.width) / f32::from(bar.size.width) - 0.875).abs() < 0.02);
+            w.click(("cost-value", 0usize), cx);
+            assert!(entity.read(cx).ui.visible(Page::Costs));
+            assert_eq!(w.find(("cost-last", 0usize)).label(), Some("Wait · Last · 2.93 s"));
+            assert_eq!(w.find(("cost-average", 0usize)).label(), Some("Wait · Average · 4.41 s"));
+            assert_eq!(w.find(("cost-average", 1usize)).label(), Some("First text · Average · 6.15 s"));
+            assert_eq!(w.find(("cost-average", 2usize)).label(), Some("Total · Average · 6.25 s"));
+            assert!(w.find_all(("cost-last", 3usize)).is_empty());
+            assert!(w.find_all(("input", 0usize)).is_empty());
+            for (id, name) in [("cost-pricing", "How costs are calculated"), ("cost-tokens", "Token usage by task")] {
+                assert_eq!(w.find(id).label(), Some(name));
+                assert_eq!(w.find(id).expanded(), Some(false));
+                assert!(w.find(id).bounds().size.height >= px(24.));
+                w.click(id, cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(id).expanded(), Some(true));
+            }
+            assert_eq!(w.find(("input", 0usize)).label(), Some("Input · 1000"));
+            assert_eq!(w.find(("reasoning", 0usize)).label(), Some("Including reasoning · 5"));
+            assert_eq!(w.find(("reasoning", 1usize)).label(), Some("Including reasoning · —"));
+            entity.update(cx, |v, cx| {
+                v.recording = false;
+                v.click(A::New, w, cx);
+                assert!(!v.session.show_cost_tokens && !v.session.show_pricing);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn saved_bill_fits_the_dock_and_aligns_comparisons(cx: &mut TestAppContext) {
+        let f = Fixture::new(cx, true);
+        for (window, panel, locale) in
+            [(620., 254., "pl"), (1080., 460., "en"), (1600., 650., "pl")]
+        {
+            f.resize(cx, window, 1100.);
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    crate::i18n::set_ui_language(locale);
+                    v.sidebar = false;
+                    v.prefs.panel_width = panel;
+                    v.ui.layout_revision += 1;
+                    v.ui.show(Page::Costs);
+                    v.ui.bill = true;
+                    v.meter = json!({"ms":60000, "costs":{"speech":"whisper","audio_usd":0.012, "repair_usd":0.012, "repair_ms":3500,
+                      "tasks":[{"mode":"memory","model":"gpt-6.3-astra","calls":2, "plan_calls":1,
+                         "missing":1, "usd":0,"timing":{"count":1,"auto":0,"wait_ms":0,"last":{"total_ms":12345}}}]}});
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                w.render_frame(cx);
+                let body = w.find("transcription-charge").bounds();
+                assert!(body.right() <= px(window - 40.), "{body:?}");
+                assert!((f32::from(body.size.width) - (panel - 28.)).abs() <= 1., "{body:?}");
+                let tiles = [0usize,1,2,3].map(|i| w.find(("cost-metric", i)).bounds());
+                assert_eq!(tiles[0].top() == tiles[3].top(), panel >= 544.);
+                for (i, bounds) in tiles.into_iter().enumerate() {
+                    let value = w.find(("cost-value",i)).bounds();
+                    assert!(bounds.left() >= body.left() && bounds.right() <= body.right());
+                    assert!(value.left() >= bounds.left() && value.right() <= bounds.right());
+                    assert!(value.bottom() <= bounds.bottom());
+                }
+                assert!(w.find_all("cost-cache-bar").is_empty());
+                assert_eq!(w.find(("cost-value", 1usize)).label(), Some("—"));
+                assert!(w.find(("cost-last", 0usize)).label().unwrap().ends_with('—'));
+                assert!(w.find(("cost-average", 0usize)).label().unwrap().ends_with('—'));
+                let mut top = w.find(("cost-task", 0usize)).bounds().bottom();
+                for i in 0..3usize {
+                    let recent = w.find(("cost-last",i)).bounds();
+                    let mean = w.find(("cost-average",i)).bounds();
+                    assert_eq!(recent.top(), mean.top());
+                    assert_eq!(recent.right(), w.find(("cost-last",0usize)).bounds().right());
+                    assert!(recent.left() >= body.left() && recent.right() <= mean.left() && mean.right() <= body.right());
+                    assert!(recent.top() >= top && recent.bottom() < body.top());
+                    top = recent.bottom();
+                }
+                assert!(w.find("cost-tokens").bounds().top() >= w.find("repair-charge").bounds().bottom());
+                crate::i18n::set_ui_language("en");
+            });
+        }
+    }
+
     #[test]
     fn astra_codex_counts_as_audio_and_keeps_api_charges_separate() {
         use super::super::meeting::values;
@@ -691,7 +993,7 @@ mod tests {
             "input":400000,"cached":380000,"output":2000,"usd":0,"missing":0}]);
         assert_eq!(
             super::task_price(&cost["tasks"][0]),
-            "ChatGPT plan · ≈ 0.0490 USD · 95.0% cached"
+            ("≈ 0.0490 USD".into(), "ChatGPT plan · 95.0% cached".into())
         );
         report = serde_json::from_value(cost.clone()).unwrap();
         report.record(
@@ -750,7 +1052,7 @@ mod tests {
         assert!(rows.contains(&("Live rate", "0.600 USD/h".into())));
         assert_eq!(
             super::task_price(&cost["tasks"][0]),
-            "ChatGPT plan · unpriced · 95.0% cached"
+            ("unpriced".into(), "ChatGPT plan · 95.0% cached".into())
         );
         cost["tasks"][1]["plan_calls"] = json!(1);
         cost["tasks"][1]["usd"] = json!(0.02);
@@ -778,12 +1080,21 @@ mod tests {
             {"mode":"ask","input":50,"cached":50}
         ]}});
         let tasks = &a["costs"]["tasks"];
-        assert_eq!(super::task_price(&tasks[0]), "0.01000 USD · 90.0% cached");
-        assert_eq!(super::task_price(&tasks[1]), "0.02000 USD · 33.3% cached");
-        assert_eq!(super::task_price(&tasks[2]), "0.04000 USD");
+        assert_eq!(
+            super::task_price(&tasks[0]),
+            ("0.01000 USD".into(), "API · 90.0% cached".into())
+        );
+        assert_eq!(
+            super::task_price(&tasks[1]),
+            ("0.02000 USD".into(), "API · 33.3% cached".into())
+        );
+        assert_eq!(
+            super::task_price(&tasks[2]),
+            ("0.04000 USD".into(), "API".into())
+        );
         assert_eq!(
             super::task_price(&b["costs"]["tasks"][0]),
-            "unpriced · 0.0% cached"
+            ("unpriced".into(), "API · 0.0% cached".into())
         );
         let (cost, ms, _) = super::aggregate(&[&a, &b]);
         let rows = values(&cost, ms);
@@ -803,7 +1114,10 @@ mod tests {
             json!({"mode":"digest","input":100,"cached":10}),
             json!({"mode":"followup","input":100,"cached":10}),
         ] {
-            assert_eq!(super::task_price(&task), super::price(&task));
+            assert_eq!(
+                super::task_price(&task),
+                (super::price(&task), "API".into())
+            );
         }
     }
 
@@ -892,11 +1206,18 @@ mod tests {
 
     #[test]
     fn costs_show_rates_and_active_channels() {
-        use super::{audio_lines, price, tokens};
+        use super::{audio_lines, price};
         use serde_json::json;
         let task = json!({"missing":2,"calls":2,"usd":0,"input":3,"output":2});
         assert_eq!(price(&task), "unpriced");
-        assert!(!tokens(&task).contains("reasoning"));
+        assert_eq!(
+            price(&json!({"missing":1,"calls":2,"plan_calls":1,"usd":0})),
+            "unpriced"
+        );
+        assert_eq!(
+            price(&json!({"missing":1,"calls":3,"plan_calls":1,"usd":0.2})),
+            "≥ 0.20000 USD"
+        );
         let lines = audio_lines(
             &json!({"audio_ms":[1000,0],"audio_segments":[{"model":"test","usd":null}],"repair_ms":60000}),
         );

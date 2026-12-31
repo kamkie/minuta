@@ -62,6 +62,8 @@ pub(super) struct MeetingSession {
     pub reinterpret: Option<reinterpret::RetryTurn>,
     pub reinterpret_error: Option<(u64, String)>,
     pub lanes: Vec<metrics::Lane>,
+    pub show_cost_tokens: bool,
+    pub show_pricing: bool,
     pub recheck: Option<u64>,
     pub recheck_request: Option<u64>,
     pub recheck_retried: bool,

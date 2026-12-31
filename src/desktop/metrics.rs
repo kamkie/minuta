@@ -17,6 +17,11 @@ const CLOCK: f32 = 60.;
 /// Shorter waits are normal batching.
 const SETTLED: u64 = 15;
 
+pub(super) enum TileLocation {
+    Live(f32),
+    Details,
+}
+
 /// One background session and the oldest speech it still owes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Lane {
@@ -96,8 +101,9 @@ fn wave_points(peaks: &[f32; SAMPLES], area: Bounds<Pixels>, up: bool) -> Vec<Po
 }
 
 /// Only the available space chooses the layout, never the values.
+const FOUR_TILES: f32 = 516.;
 fn kpi_columns(width: f32) -> usize {
-    if width >= 516. { 4 } else { 2 }
+    if width >= FOUR_TILES { 4 } else { 2 }
 }
 fn kpi_height(width: f32) -> f32 {
     (4 / kpi_columns(width)) as f32 * (TILE + GAP) - GAP
@@ -924,23 +930,54 @@ impl Desktop {
         (d, count * 24. - 4.)
     }
 
-    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> Button {
+    pub(super) fn cost_tiles(&self, location: TileLocation, cx: &App) -> Div {
+        let (columns, metric, number, bar, fill) = match location {
+            TileLocation::Live(width) => (
+                kpi_columns(width),
+                "bill-metric",
+                "bill-value",
+                "cache-bar",
+                "cache-fill",
+            ),
+            TileLocation::Details => (
+                2,
+                "cost-metric",
+                "cost-value",
+                "cost-cache-bar",
+                "cost-cache-fill",
+            ),
+        };
         let c = cx.theme().colors;
         let data = &self.meter["costs"];
         let metrics = super::billing::meeting_metrics(data, self.ms());
         let hit = super::billing::cache_share(data);
-        let columns = kpi_columns(width);
-        let mut grid = column().w_full().gap(px(GAP));
+        // The dock can be dragged independently of its initial width. Wrap whole
+        // pairs there, while the live panel needs a known height before layout.
+        let docked = matches!(location, TileLocation::Details);
+        let mut grid = if docked { row().flex_wrap() } else { column() }
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(GAP));
         for (r, group) in metrics.chunks(columns).enumerate() {
-            let mut line = row().w_full().gap(px(GAP));
+            let mut line = row().min_w_0().gap(px(GAP)).map(|d| {
+                if docked {
+                    d.flex_grow_1()
+                        .flex_basis(px((FOUR_TILES - GAP) / 2.))
+                        .items_stretch()
+                } else {
+                    d.w_full()
+                }
+            });
             for (j, (name, value)) in group.iter().enumerate() {
                 let i = r * columns + j;
                 line = line.child(
                     column()
-                        .id(("bill-metric", i))
+                        .id((metric, i))
                         .test_support()
+                        .aria_label(format!("{name} · {value}"))
                         .flex_1()
-                        .h(px(TILE))
+                        .min_h(px(TILE))
+                        .when(!docked, |d| d.h(px(TILE)))
                         .px_1p5()
                         .py(px(4.))
                         .rounded_md()
@@ -949,20 +986,24 @@ impl Desktop {
                             div()
                                 .text_size(px(11.))
                                 .line_height(px(14.))
-                                .truncate()
+                                .when(!docked, |d| d.truncate())
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(c.muted_foreground)
                                 .child(*name),
                         )
                         .child(
                             div()
-                                .id(("bill-value", i))
+                                .id((number, i))
                                 .test_support()
                                 .aria_label(value.clone())
                                 .w_full()
-                                .truncate()
+                                .when(!docked, |d| d.truncate())
                                 .font_family("Consolas")
-                                .text_size(px(13.))
+                                .text_size(px(if docked && value.chars().count() > 13 {
+                                    12.
+                                } else {
+                                    13.
+                                }))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.foreground)
@@ -971,7 +1012,7 @@ impl Desktop {
                         .when_some(hit.filter(|_| i == 2), |d, share| {
                             d.child(
                                 div()
-                                    .id("cache-bar")
+                                    .id(bar)
                                     .test_support()
                                     .w_full()
                                     .h(px(3.))
@@ -979,7 +1020,7 @@ impl Desktop {
                                     .bg(c.secondary)
                                     .child(
                                         div()
-                                            .id("cache-fill")
+                                            .id(fill)
                                             .test_support()
                                             .h_full()
                                             .rounded_full()
@@ -992,6 +1033,10 @@ impl Desktop {
             }
             grid = grid.child(line);
         }
+        grid
+    }
+
+    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> Button {
         let details = t("Costs and response times");
         let shown = self.ui.visible(Page::Costs) && self.ui.bill;
         self.control(A::Bill, details, false, true, cx)
@@ -999,7 +1044,7 @@ impl Desktop {
             .w_full()
             .h(px(kpi_height(width)))
             .p_0()
-            .child(grid)
+            .child(self.cost_tiles(TileLocation::Live(width), cx))
     }
 
     /// A missing or replaced device. Mere silence is shown in the graph.
