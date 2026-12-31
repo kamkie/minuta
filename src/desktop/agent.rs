@@ -237,10 +237,15 @@ impl Desktop {
             return;
         }
         let enabled = self.needs_editor();
+        // The batch still has to report the captions it covered. The next tick
+        // comes back here.
+        let covering = self.streams.contains_key("memory");
         let Some(live) = self.session.drafts.agent.as_mut() else {
             return;
         };
-        if live.editor.as_ref().is_some_and(|e| e.running) {
+        if live.editor.as_ref().is_some_and(|e| e.running)
+            || enabled && covering && live.editor.is_none()
+        {
             return;
         }
         if enabled && live.editor.is_none() {
@@ -545,7 +550,7 @@ impl Desktop {
         let Some(revision) = self.transcript_revision() else {
             return false;
         };
-        let batch = json!({"transcript_rev":revision,"first_new":first,"turns":shown,
+        let batch = json!({"transcript_rev":revision,"turns":shown,
             "terms":actions::entries(&self.get("words", cx)),"context":self.get("context", cx)});
         let Some(id) = self.id.clone() else {
             return false;
@@ -560,13 +565,14 @@ impl Desktop {
             editor.running = true;
         }
         let generation = self.generation;
+        let sent = new.clone();
         self.task(
             w,
             cx,
             |b| async move {
                 let dir = store::folder(&b.root, &id)?;
                 let pending = std::sync::atomic::AtomicBool::new(false);
-                let heard = lane.correct(&b, &dir, &id, batch, &pending).await;
+                let heard = lane.correct(&b, &dir, &id, batch, &sent, &pending).await;
                 Ok((heard, pending.into_inner()))
             },
             move |v, result, _, _| {

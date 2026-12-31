@@ -2399,6 +2399,35 @@ fn repeated_agreement(first: &str) -> Live {
 }
 
 #[test]
+fn timeline_citations_new_quote_after_a_join_can_repeat_on_another_caption() {
+    let live = repeated_agreement("Yes.");
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    // Turn 1 only gained these words in the join. Turn 2 held a different
+    // occurrence before the join, so its citation is still ambiguous.
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+    assert_eq!(targets.resolve(1, "Agreed."), Some(0));
+}
+
+#[test]
+fn timeline_citations_new_quote_after_a_correction_can_repeat_on_another_caption() {
+    let mut live = aligned(&["Ship Fridy.", "Budget review", "Friday."]);
+    let rev = live.rev("transcript_rev");
+    let join = boundary(&[1, 2, 3], &["Ship Fridy.", "Budget review Friday."]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":1,"heard":"Fridy","likely":"Friday",
+        "reason":"Spelling","confidence":0.99});
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.rows[0].visible(), "Ship Friday.");
+    assert_eq!(live.rows[1].visible(), "Budget review Friday.");
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(1, "Friday."), Some(0));
+    assert_eq!(targets.resolve(2, "Friday."), Some(1));
+}
+
+#[test]
 fn timeline_citations_leave_conflicting_occurrences_unlinked() {
     use crate::desktop::citations::Citations;
     let live = repeated_agreement("Yes.");

@@ -3202,6 +3202,189 @@ fn speech_reviewed_by_the_audio_lane_stays_out_of_a_replacement_thread(
     });
 }
 
+/// Turn IDs of the clips in a batch for the audio lane.
+fn lane_clips(p: &Value) -> Vec<u64> {
+    let batch: Value = serde_json::from_str(message(p)).unwrap();
+    let map = batch["audio_map"].as_array().unwrap();
+    map.iter().map(|m| m["turn_id"].as_u64().unwrap()).collect()
+}
+
+/// The lane loses its session, but not the record of what it reviewed.
+#[gpui_kit::test]
+fn speech_reviewed_before_the_audio_lane_failed_is_never_sent_again(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for single in [true, false] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let mut lane = attach_lane(&f, &agent);
+        let failing = f.rt.spawn(async move {
+            lane.isolate().await;
+            let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
+            assert_eq!(lane_clips(&p), [1, 2]);
+            lane.finish("e", "completed").await;
+            let request = lane.receive().await.unwrap();
+            assert_eq!(request["method"], "turn/start");
+            assert_eq!(lane_clips(&request["params"]), [3]);
+            lane.send(
+                json!({"id":request["id"],"error":{"code":-32001,"message":"overloaded",
+                "data":{"codexErrorInfo":"serverOverloaded"}}}),
+            )
+            .await;
+        });
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            if single {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":"single"}}))
+                    .await;
+                assert_eq!(clips(&p), [3]);
+                server.answer("single", &update(json!({})), 100).await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        for n in [2, 3] {
+            act(&f, cx, |v, w, cx| {
+                reveal(v, n, cx);
+                v.meter["ms"] = json!(n * 100_000);
+                assert!(v.drive_editor(w, cx));
+            });
+            f.until(cx, idle);
+        }
+        f.rt.block_on(failing).unwrap();
+        if single {
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentAudio("single".into()), w, cx);
+                v.request("memory", w, cx).unwrap();
+            });
+            f.until(cx, idle);
+        } else {
+            // The interface forgets the lane when the user leaves the mode.
+            for mode in ["off", "ephemeral"] {
+                act(&f, cx, |v, w, cx| {
+                    v.click(A::AgentAudio(mode.into()), w, cx)
+                });
+                f.until(cx, idle);
+            }
+            let mut lane = attach_lane(&f, &agent);
+            let again = f.rt.spawn(async move {
+                lane.isolate().await;
+                let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
+                assert_eq!(lane_clips(&p), [3]);
+                lane.finish("e", "completed").await;
+                assert!(lane.receive().await.is_none());
+            });
+            act(&f, cx, |v, w, cx| {
+                v.meter["ms"] = json!(900_000);
+                assert!(v.drive_editor(w, cx));
+            });
+            f.until(cx, idle);
+            end(&f, cx, agent);
+            f.rt.block_on(async {
+                again.await.unwrap();
+                script.await.unwrap();
+            });
+            continue;
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+/// Captions around the new speech give the lane context, but no audio.
+#[gpui_kit::test]
+fn speech_processed_without_the_audio_lane_reaches_it_only_as_text(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for start in [AgentAudio::Off, AgentAudio::Single] {
+        let (Recording { f, dir, context }, agent) = record(cx, start);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"first"}}))
+                .await;
+            let heard = if start == AgentAudio::Single {
+                vec![1, 2]
+            } else {
+                vec![]
+            };
+            assert_eq!(clips(&p), heard);
+            server.answer("first", &update(json!({})), 100).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| reveal(v, 2, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        let mut lane = attach_lane(&f, &agent);
+        let listener = f.rt.spawn(async move {
+            lane.isolate().await;
+            let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
+            assert_eq!(lane_clips(&p), [3]);
+            let batch: Value = serde_json::from_str(message(&p)).unwrap();
+            let turns = batch["turns"].as_array().unwrap();
+            let shown = turns.iter().map(|t| t["turn_id"].as_u64().unwrap());
+            assert_eq!(shown.collect::<Vec<_>>(), [1, 2, 3]);
+            lane.finish("e", "completed").await;
+            assert!(lane.receive().await.is_none());
+        });
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AgentAudio("ephemeral".into()), w, cx)
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            // Nothing new to hear yet.
+            assert!(!v.drive_editor(w, cx));
+            reveal(v, 3, cx);
+            assert!(v.drive_editor(w, cx));
+        });
+        f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(async {
+            script.await.unwrap();
+            listener.await.unwrap();
+        });
+    }
+}
+
+/// The switch can come while a batch runs. What it covers is no new speech.
+#[gpui_kit::test]
+fn audio_lane_enabled_during_a_batch_skips_what_the_batch_covers(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    capture(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("text").await;
+        wait.await.unwrap();
+        server.answer("text", &update(json!({})), 100).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    act(&f, cx, |v, w, cx| {
+        assert!(v.streams.contains_key("memory"));
+        v.click(A::AgentAudio("ephemeral".into()), w, cx);
+        assert!(!v.drive_editor(w, cx));
+    });
+    go.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert!(!v.drive_editor(w, cx));
+        assert!(v.audio_lane());
+        assert!(v.turns.iter().all(|t| !v.audio_pending(t)));
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
 /// An earlier recording had its review, whatever happens to the thread.
 #[gpui_kit::test]
 fn clips_of_earlier_recordings_are_never_sent(cx: &mut gpui_kit::TestAppContext) {
@@ -3825,7 +4008,8 @@ fn agent_live_settings_and_qa_wait_for_a_safe_turn_boundary(cx: &mut gpui_kit::T
     assert!(agent.running());
     release.send(()).unwrap();
     f.until(cx, idle);
-    act(&f, cx, |v, _, cx| {
+    act(&f, cx, |v, w, cx| {
+        assert!(!v.drive_editor(w, cx));
         assert!(v.audio_lane());
         say(v, LATER, 40000, cx);
         v.session.qa_due = None;
@@ -4084,15 +4268,18 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
             assert_eq!(p["input"][1]["type"], "audio");
             let answer = json!({"command_text":"How many trays?","answer":"Forty."});
             server.answer("unread", &update(answer), 200).await;
-            // Silence changes nothing, whatever the reply asks for.
-            let p = server
-                .respond("turn/start", json!({"turn":{"id":"silent"}}))
-                .await;
-            assert_eq!(p["input"][1]["type"], "audio");
-            let ops = json!([{"op":"add_task","text":"Imagined"}]);
-            server
-                .answer("silent", &update(json!({"command_ops":ops})), 300)
-                .await;
+            // Silence changes nothing, whatever the reply asks for and
+            // whatever the recognizer made of the noise.
+            for (turn, heard) in [("silent", json!(null)), ("noise", json!(" "))] {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":turn}}))
+                    .await;
+                assert_eq!(p["input"][1]["type"], "audio");
+                let ops = json!([{"op":"add_task","text":"Imagined"}]);
+                let note = json!([{"op":"set_tldr","markdown":"Imagined."}]);
+                let reply = json!({"command_text":heard,"command_ops":ops,"note_ops":note});
+                server.answer(turn, &update(reply), 300).await;
+            }
             // An edited command is text on the same thread.
             let p = server.begin("edited").await;
             assert_eq!(message(&p), "### Private command\nBook a truck");
@@ -4140,7 +4327,13 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
         assert_eq!(entries, [heard.clone(), asked.clone()]);
         assert_eq!(feedback, (asked.1.clone(), "Forty.".into()));
         let (entries, feedback, tasks) = speak("");
-        assert_eq!(entries, [heard, asked]);
+        assert_eq!(entries, [heard.clone(), asked.clone()]);
+        assert!(feedback.1.starts_with("Nothing heard"), "{}", feedback.1);
+        assert_eq!(tasks, 1);
+        // The recognized words stay in the history for an edit.
+        let (entries, feedback, tasks) = speak("Add a task");
+        assert_eq!(entries, [heard, asked, (4_000, "Add a task".into())]);
+        assert_eq!(feedback.0, "Add a task");
         assert!(feedback.1.starts_with("Nothing heard"), "{}", feedback.1);
         assert_eq!(tasks, 1);
         act(&f, cx, |v, w, cx| {
@@ -4158,7 +4351,7 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
             assert!(!v.transcript.contains("van") && !v.transcript.contains("truck"));
         });
         // No other session took part.
-        assert_eq!(task(&dir, "voice")["plan_calls"], 4);
+        assert_eq!(task(&dir, "voice")["plan_calls"], 5);
         let costs = json!(crate::costs::Report::load(&dir).unwrap());
         assert_eq!(costs["tasks"].as_array().unwrap().len(), 2, "{costs}");
         end(&f, cx, agent);
