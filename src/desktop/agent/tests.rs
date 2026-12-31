@@ -558,8 +558,14 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
         assert!(v.message.is_empty(), "{}", v.message);
         assert!(!v.session.failed.contains(&"memory"));
         // Nothing covers these captions yet.
+        assert!(v.session.drafts.covered.is_empty());
         assert!(v.session.drafts.ready.is_none());
         assert_eq!(v.last_analysis, v.transcript);
+        v.meter["ms"] = json!(312_000);
+    });
+    f.run(cx, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("analysis-lag").label(), Some("Caught up"));
     });
     stop(&f, cx);
     f.rt.block_on(script).unwrap();
@@ -841,6 +847,80 @@ fn agent_settings_stay_compatible() {
     // The ID ends up in a link that Windows opens.
     meeting.codex_thread_id = Some("a\" & calc".into());
     assert!(meeting.codex_thread().is_none());
+}
+
+#[gpui_kit::test]
+fn audio_edit_during_main_batch_invalidates_note_without_aging_lag(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+    capture(&dir);
+    f.run(cx, |entity,w,cx| {
+        entity.update(cx, |v,cx| {
+            let before = v.turns.clone();
+            let batch = v.delta_batch().unwrap();
+            let call = crate::quality::ToolCall {
+                thread_id:"audio".into(),turn_id:"t".into(),call_id:"edit".into(),
+                namespace:None,tool:"transcript_patch".into(),supported_result_format:None,
+                arguments:json!({"base_rev":batch["state"]["transcript_rev"],"ops":[
+                    {"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"clip","confidence":0.99}
+                ]}),
+            };
+            let reply = v.delta_call(&call,cx);
+            assert_eq!(reply["status"],"ok","{reply}");
+            assert!(v.transcript.contains("salmon"));
+            v.finish_delta(TALK,&before);
+            assert!(v.session.drafts.updated_ms.is_none());
+            v.meter["ms"] = json!(312_000);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("analysis-lag").label(),Some("Caught up"));
+    });
+    end(&f, cx, agent);
+}
+
+#[gpui_kit::test]
+fn agent_lag_tracks_accepted_turns_and_separate_audio(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            crate::i18n::set_ui_language("en");
+            v.meter["ms"] = json!(36_000);
+            v.delta_batch().unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("analysis-lag").label(), Some("35s behind · 3 turns"));
+        assert_eq!(w.find("audio-lag").label(), Some("Audio 35s behind"));
+        entity.update(cx, |v, cx| {
+            v.finish_delta(&v.transcript.clone(), &v.turns.clone());
+            v.meter["ms"] = json!(76_000);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("analysis-lag").label(), Some("Caught up"));
+        assert_eq!(w.find("audio-lag").label(), Some("Audio 1m 15s behind"));
+        entity.update(cx, |v, cx| {
+            v.session
+                .drafts
+                .agent
+                .as_mut()
+                .unwrap()
+                .editor
+                .as_mut()
+                .unwrap()
+                .seen
+                .extend([1, 2, 3]);
+            crate::i18n::set_ui_language("pl");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("analysis-lag").label(), Some("Nadąża"));
+        assert!(w.find_all("audio-lag").is_empty());
+        crate::i18n::set_ui_language("en");
+    });
+    end(&f, cx, agent);
 }
 
 #[test]

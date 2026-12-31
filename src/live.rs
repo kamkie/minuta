@@ -567,7 +567,19 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     }
     let mut next = new.clone();
-    next.dialogue.clone_from(&row.dialogue);
+    // Pairing and Teams matches are derived on read. A wording edit must
+    // not make their temporary protection permanent in the raw timeline.
+    next.speaker_locked = row.speaker_locked;
+    if !new.attributes(row) {
+        next.attribution.clone_from(&row.attribution);
+        next.dialogue.clone_from(&row.dialogue);
+    } else if new.speaker_locked {
+        // A locked split accepts only wording edits. Keep the staged texts
+        // and boundaries but retain the raw numbers behind the displayed names.
+        for (part, raw) in next.dialogue.iter_mut().zip(&row.dialogue) {
+            part.speaker.clone_from(&raw.speaker);
+        }
+    }
     if !next.dialogue.is_empty() {
         next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {}", next.visible()));
     }
@@ -636,11 +648,18 @@ impl Captions {
                     row.unjoin();
                 }
                 row.mixed_voices = self.mixed_turn(start, source);
-                if self.assigned.is_some() || self.corrections.contains_key(&start) {
-                    row.dialogue.clear();
+                if source == 1 && (self.assigned.is_some() || self.corrections.contains_key(&start))
+                {
+                    row.lock_speaker();
                 } else {
+                    if source == 1 && self.matches.contains_key(&(start, 1)) {
+                        row.speaker_locked = true;
+                    }
                     for (i, part) in row.dialogue.iter_mut().enumerate() {
-                        self.resolve_part(row.turn_id, i, part);
+                        if let Some(name) = self.part_name(row.turn_id, i, part) {
+                            part.speaker.clone_from(name);
+                            row.speaker_locked = true;
+                        }
                     }
                 }
                 row.audio_file.clone_from(&self.audio_file);
@@ -831,18 +850,18 @@ impl Captions {
         // would read as a manual edit when the meeting is opened again.
         if self.prefix.lines().count() == self.prefix_turns.len() {
             let mut text = String::with_capacity(self.prefix.len());
-            for (line, row) in self
+            for ((line, row), old) in self
                 .prefix
                 .split_inclusive('\n')
                 .zip(&mut self.prefix_turns)
+                .zip(&prefix.1)
             {
                 let body = line.trim_end_matches(['\r', '\n']);
                 if amend(row, changes) {
-                    if let Some((label, _)) = TranscriptTurn::split_body(body) {
-                        text.push_str(label);
-                        text.push_str(" · ");
-                    }
-                    text.push_str(row.visible());
+                    text.push_str(
+                        &row.patched_line(old, body)
+                            .unwrap_or_else(|| row.visible().to_owned()),
+                    );
                     text.push_str(&line[body.len()..]);
                 } else {
                     text.push_str(line);
@@ -1085,6 +1104,11 @@ impl Captions {
                 name,
             )?;
         }
+        for &i in members.iter().filter(|&&i| i < before) {
+            if let Some(row) = self.prefix_turns.get_mut(i) {
+                row.lock_speaker();
+            }
+        }
         for i in members.into_iter().filter(|i| *i >= before) {
             let &(ms, _) = self
                 .lines
@@ -1189,9 +1213,18 @@ impl Captions {
         if self.split(ms) {
             return None;
         }
+        let attributed = self
+            .turns
+            .get(&(ms, 1))
+            .and_then(|row| row.attribution.as_ref());
+        let direct = self.matches.get(&(ms, 1));
+        if attributed.is_some() && direct.is_some() {
+            return direct;
+        }
         self.manual_turn_voice(ms)
-            .or_else(|| self.matches.get(&(ms, 1)))
+            .or(direct)
             .or_else(|| self.bound_name(ms))
+            .or_else(|| attributed.map(|a| &a.speaker))
             .or_else(|| self.tentative.get(&ms))
     }
 
@@ -1201,6 +1234,9 @@ impl Captions {
         }
         if let Some(name) = self.remote_name(ms) {
             return name.as_str().into();
+        }
+        if self.split(ms) {
+            return LABELS[source].into();
         }
         self.spans
             .get(&(ms, source))

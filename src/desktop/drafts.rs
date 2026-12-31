@@ -10,6 +10,8 @@ pub(super) struct Drafts {
     pub ready: Option<notes::Draft>,
     // Recording clock when a live note was accepted, not the end of the last clip.
     pub updated_ms: Option<u64>,
+    // Physical turns processed for lag. Note freshness is tracked separately.
+    pub covered: std::collections::BTreeSet<u64>,
     pub writing: bool,
     pub listener: Option<crate::quality::Listener>,
     /// Tool-driven Astra Live. None uses full snapshots.

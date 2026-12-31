@@ -313,6 +313,21 @@ impl Desktop {
         );
     }
 
+    pub(super) fn audio_pending(&self, row: &store::TranscriptTurn) -> bool {
+        self.session
+            .drafts
+            .agent
+            .as_ref()
+            .and_then(|a| a.editor.as_ref())
+            .is_some_and(|e| {
+                !e.off
+                    && !e.seen.contains(&row.turn_id)
+                    && row.manual_edit.is_none()
+                    && row.correction.is_none()
+                    && row.visible() == row.evidence_text()
+            })
+    }
+
     /// Any lane of the agent is at work, including its start and the audio lane.
     #[cfg(test)]
     pub(super) fn agent_working(&self) -> bool {

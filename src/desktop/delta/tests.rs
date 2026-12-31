@@ -987,6 +987,62 @@ fn delta_queued_write_does_not_reach_the_meeting_after_a_reroute(
 }
 
 #[gpui_kit::test]
+fn delta_keeps_staged_dialogue_in_the_window_and_archive(cx: &mut gpui_kit::TestAppContext) {
+    let (f, dir, _listener) = record(cx);
+    let feed = crate::live::Feed::default();
+    {
+        let mut c = feed.lock().unwrap();
+        c.audio_file = "audio.wav".into();
+        c.spans.insert((0, 1), (2000, 2000));
+    }
+    crate::live::complete(&feed, &dir, 1, 0, "One too. Three fore.").unwrap();
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            let mut settings = v.config(cx);
+            settings.model = "whisper".into();
+            let c = feed.lock().unwrap();
+            crate::quality::capture(&dir, &c, "audio.wav", &settings).unwrap();
+            v.update_captions(c.transcript(), c.turns(), cx);
+            assert_eq!(store::document(&dir).unwrap().turns, *v.turns);
+            let split = |a: &str, b: &str| {
+                json!({"op":"attribute","turn_id":1,"reason":"Voices",
+                "parts":[{"speaker":"Ann","text":a},{"speaker":"Bob","text":b}]})
+            };
+            let fix = |heard: &str, likely: &str| {
+                json!({"op":"correct","turn_id":1,
+                "heard":heard,"likely":likely,"confidence":0.99,"reason":"Audio"})
+            };
+            for (id, ops, expected) in [
+                (
+                    "split",
+                    json!([split("One too.", "Three fore.")]),
+                    ["One too. ", "Three fore."],
+                ),
+                (
+                    "both",
+                    json!([fix("too", "two"), fix("fore", "four")]),
+                    ["One two. ", "Three four."],
+                ),
+                (
+                    "move",
+                    json!([fix("One", "Won"), split("Won", "two. Three four.")]),
+                    ["Won ", "two. Three four."],
+                ),
+            ] {
+                let base = v.transcript_revision().unwrap();
+                let args = json!({"base_rev":base,"ops":ops});
+                let reply = v.delta_call(&tool_call(id, "transcript_patch", args), cx);
+                assert_eq!(reply["status"], "ok", "{id}: {reply}");
+                let parts = v.turns[0].parts(&v.lines[0]);
+                assert_eq!(parts.len(), 2, "{id}");
+                assert_eq!([parts[0].text.as_str(), parts[1].text.as_str()], expected);
+                assert_eq!(store::document(&dir).unwrap().turns, *v.turns);
+            }
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn delta_resegment_rolls_back_and_retries_the_same_call(cx: &mut gpui_kit::TestAppContext) {
     let (f, dir, _listener) = record(cx);
     let feed = crate::live::Captions::resume(String::new(), 0);

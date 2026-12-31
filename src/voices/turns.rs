@@ -192,6 +192,7 @@ fn next_job(
             || c.corrections.contains_key(&start)
             || row.manual_edit.is_some()
             || row.resegment.is_some()
+            || row.attribution.is_some()
             || !row.dialogue.is_empty()
         {
             continue;

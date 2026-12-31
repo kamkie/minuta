@@ -725,7 +725,7 @@ impl Desktop {
                     && r.raw_text == update.raw_text
                     && r.manual_edit.is_none()
                     && match update.correction.as_ref() {
-                        _ if revise && update.resegment.is_some() => true,
+                        _ if revise && (update.resegment.is_some() || update.attributes(r)) => true,
                         Some(c) if c.source == "reference_spelling" => {
                             r.short_reference() && c.heard == r.display_text
                         }
@@ -738,17 +738,23 @@ impl Desktop {
             }) else {
                 continue;
             };
-            let Some((label, _)) = store::TranscriptTurn::split_body(&lines[i]) else {
+            if !revise {
+                update.attribution.clone_from(&rows[i].attribution);
+                update.speaker_locked = rows[i].speaker_locked;
+            }
+            let Some(line) = update.patched_line(&rows[i], &lines[i]) else {
                 continue;
             };
-            lines[i] = format!("{label} · {}", update.visible());
+            lines[i] = line;
             terms.append(&mut update.correction_terms);
             if let Some(c) = &update.correction
                 && c.vocabulary
             {
                 terms.push(c.likely.clone());
             }
-            update.dialogue.clone_from(&rows[i].dialogue);
+            if !revise || !update.attributes(&rows[i]) {
+                update.dialogue.clone_from(&rows[i].dialogue);
+            }
             update.reconcile_dialogue(&lines[i]);
             rows[i] = update.clone();
             accepted.push(update);
@@ -962,6 +968,10 @@ impl Desktop {
             ..Default::default()
         };
         self.last_analysis.clone_from(&self.transcript);
+        self.session
+            .drafts
+            .covered
+            .extend(self.turns.iter().map(|r| r.turn_id));
         self.session.drafts.next_after(self.ms());
     }
 
@@ -2504,7 +2514,7 @@ impl Desktop {
             if let Some(updated) = result {
                 let mut rows = (*self.turns).clone();
                 if let Some(row) = rows.get_mut(n) {
-                    row.dialogue.clear();
+                    row.lock_speaker();
                 }
                 self.update_captions(updated, rows, cx);
                 if !self.topics.topics.is_empty() {

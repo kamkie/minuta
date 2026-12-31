@@ -180,6 +180,10 @@ With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes,
   - **Delta updates + resegment** is off by default and applies from the next recording. Astra receives new speech and edits individual captions, topics, questions, hints and note sections, leaving everything else as it was. Your own edits stay protected. With this on, the live session does not propose a meeting goal, save dictated notes or mark action results. Turn it off to return to full note updates.
 - **Astra Agent** uses a Codex thread for the meeting and your private questions. You can keep it in Codex Desktop. See [Astra Agent](#astra-agent).
 
+During live analysis, **Caught up** means the queue is empty or fewer than eight turns have waited less than 15 seconds. Otherwise the recording header shows how long the oldest turn has waited and how many turns are pending. The indicator turns amber at 30 seconds and red at one minute. In **2-lane audio**, a separate **Audio** delay appears at 15 seconds. The indicators use local timestamps and make no extra model calls.
+
+Astra Agent and Astra Live with delta updates can use `attribute` to reassign remote speech to a known voice or a name heard in the meeting. They can also split a caption into two to four verbatim parts. If the wrong speaker interrupted a sentence, Astra can fix the speaker and join the captions in one update. Manual edits and verified names take priority. **Undo** after Stop restores the earlier labels and splits.
+
 Older profiles retain these modes until you select a new assistant.
 
 - **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Expand **Working note** or **Details** below Topics in Live notes to read it. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.

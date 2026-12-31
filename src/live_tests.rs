@@ -316,6 +316,54 @@ async fn nemotron_before_stop() {
 }
 
 #[test]
+fn writing_words_during_pairing_keeps_the_lock_temporary() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Captions::default();
+    c.insert(0, 1, "One");
+    c.set_pair("Ada").unwrap();
+    let mut row = c.turns().remove(0);
+    assert!(row.speaker_locked);
+    row.display_text = "Two".into();
+    c.correct_words(temp.path(), &[row]).unwrap();
+    c.set_pair("").unwrap();
+    assert!(!c.turns()[0].speaker_locked);
+    assert!(c.transcript().ends_with("Rozmówcy · Two"));
+}
+
+#[test]
+fn teams_evidence_and_per_turn_names_follow_corrected_voice_ids() {
+    let mut c = Captions::default();
+    c.voices
+        .extend(3000, vec![(0, 1000, 1), (1000, 3000, 2)])
+        .unwrap();
+    for (ms, text) in [(0, "First"), (1000, "Next"), (2000, "Last")] {
+        c.spans.insert((ms, 1), (ms + 1000, 0));
+        c.insert(ms, 1, text);
+    }
+    let row = c.turns.get_mut(&(1000, 1)).unwrap();
+    row.attribution = Some(crate::store::Attribution {
+        speaker: "Speaker 1 (?)".into(),
+        previous: "Speaker 2 (?)".into(),
+        dialogue: vec![],
+    });
+    c.matches.insert((0, 1), "Ada".into());
+    c.matches.insert((1000, 1), "Ada".into());
+    c.refresh_identities();
+    assert_eq!(c.bound_name(1000).map(String::as_str), Some("Ada"));
+    assert!(c.bound_name(2000).is_none());
+    c.matches.insert((1000, 1), "Jane".into());
+    assert_eq!(c.speaker(1000, 1), "Jane");
+    assert!(c.turns()[1].speaker_locked);
+    assert!(c.turns()[1].active_attribution("Jane").is_none());
+    c.set_pair("Anya").unwrap();
+    assert_eq!(c.speaker(1000, 1), "Anya");
+    assert!(c.turns()[1].active_attribution("Anya").is_none());
+    c.corrections.insert(1000, "Sam".into());
+    assert_eq!(c.speaker(1000, 1), "Sam");
+    assert!(c.turns()[1].active_attribution("Sam").is_none());
+}
+
+#[test]
 fn joined_rows_skip_delayed_speaker_split() {
     let temp = tempfile::tempdir().unwrap();
     let mut c = Captions::default();
@@ -494,6 +542,7 @@ fn short_teams_match_identifies_only_its_part_until_confirmed() {
     c.checkpoint(dir.path());
     let rows = c.turns();
     assert_eq!(rows[0].dialogue[1].speaker, "Bob");
+    assert!(rows[0].speaker_locked);
     assert!(rows[0].dialogue[3].speaker.ends_with(" 2 (?)"));
     let mut settings = config();
     settings.model = "whisper".into();

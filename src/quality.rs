@@ -292,16 +292,17 @@ impl Turn {
         )
     }
     fn named_split(&self) -> bool {
-        self.layer.as_ref().is_some_and(|r| {
-            r.dialogue
-                .iter()
-                .any(|p| !crate::speakers::automatic_label(&p.speaker))
-        })
+        self.layer
+            .as_ref()
+            .is_some_and(store::TranscriptTurn::named_split)
     }
 
     fn can_attribute(&self) -> bool {
         !self.astra_done
-            && self.layer.as_ref().is_none_or(|r| r.resegment.is_none())
+            && self
+                .layer
+                .as_ref()
+                .is_none_or(|r| r.resegment.is_none() && r.attribution.is_none())
             && !self.manual
             && !self.named_split()
             && self.source == 1
@@ -312,7 +313,7 @@ impl Turn {
     fn rename(&mut self, name: &str) {
         if !self.manual && self.source == 1 && self.parts().is_some() {
             if let Some(row) = &mut self.layer {
-                row.dialogue.clear()
+                row.lock_speaker();
             }
             self.line = self.format_line(name, self.text());
             self.manual = true;
@@ -681,7 +682,7 @@ pub struct Sheet {
 impl Sheet {
     // Another review or a later recording can consume the archive's single
     // Undo slot. The physical wording still supplies a complete snapshot.
-    fn before_join(&self) -> Option<Self> {
+    fn before_presentation(&self) -> Option<Self> {
         let group = self
             .turns
             .iter()
@@ -696,18 +697,42 @@ impl Sheet {
                                 && r.resegment.as_ref().is_some_and(|s| s.group == **ids)
                         })
                     })
-            })?;
-        let mut earlier = self.clone();
-        for t in &mut earlier.turns {
-            if let Some(row) = &mut t.layer
-                && group.contains(&row.turn_id)
-            {
-                row.unjoin();
-                let words = row.visible().to_owned();
-                t.line = t.format_line(t.speaker(), &words);
-            }
+            });
+        if group.is_none()
+            && !self
+                .turns
+                .iter()
+                .any(|t| t.layer.as_ref().is_some_and(|r| r.attribution.is_some()))
+        {
+            return None;
         }
-        Some(earlier)
+        let mut earlier = self.clone();
+        let mut changed = false;
+        for t in &mut earlier.turns {
+            let Some(row) = &t.layer else { continue };
+            let joined = group.is_some_and(|ids| ids.contains(&row.turn_id));
+            let attributed = row.active_attribution(t.speaker()).is_some()
+                && row.manual_edit.is_none()
+                && (joined || row.resegment.is_none());
+            if !joined && !attributed {
+                continue;
+            }
+            let mut row = row.clone();
+            row.unjoin();
+            let name = if attributed {
+                row.undo_attribution()
+            } else {
+                None
+            };
+            t.line = t.format_line(
+                name.as_deref().unwrap_or_else(|| t.speaker()),
+                row.visible(),
+            );
+            row.reconcile_dialogue(&t.line);
+            t.layer = Some(row);
+            changed = true;
+        }
+        changed.then_some(earlier)
     }
 
     fn render(&self) -> String {
@@ -967,7 +992,7 @@ impl Archive {
             t.layer = Some(row);
         }
         if data.undo.is_none() {
-            data.undo = data.sheet.before_join();
+            data.undo = data.sheet.before_presentation();
         }
         Ok(data)
     }
@@ -1131,7 +1156,18 @@ impl Archive {
         let prefix = c.prefix_turns.len();
         for (i, t) in earlier.turns.iter_mut().filter(spoken).enumerate() {
             let row = &rows[i];
+            let mut speaker = None;
             let old = if i < prefix {
+                if let Some((text, _)) = &c.prefix_before
+                    && !row.speaker_locked
+                {
+                    speaker = text
+                        .lines()
+                        .nth(i)
+                        .and_then(|line| line.split_once("] "))
+                        .and_then(|(_, body)| store::TranscriptTurn::split_body(body))
+                        .map(|(name, _)| name.to_owned());
+                }
                 c.prefix_before
                     .as_ref()
                     .and_then(|(_, old)| old.get(i))
@@ -1140,6 +1176,9 @@ impl Archive {
             } else {
                 let mut old = row.clone();
                 old.unjoin();
+                if old.active_attribution(t.speaker()).is_some() {
+                    speaker = old.undo_attribution();
+                }
                 if row.manual_edit.is_none()
                     && row
                         .correction
@@ -1153,7 +1192,10 @@ impl Archive {
                 (old != *row).then_some(old)
             };
             let Some(mut old) = old else { continue };
-            t.line = t.format_line(t.speaker(), old.visible());
+            t.line = t.format_line(
+                speaker.as_deref().unwrap_or_else(|| t.speaker()),
+                old.visible(),
+            );
             old.reconcile_dialogue(&t.line);
             t.layer = Some(old);
             changed = true;
@@ -1169,9 +1211,14 @@ impl Archive {
                     .iter()
                     .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
             {
-                t.line = t.format_line(t.speaker(), update.visible());
+                let Some(line) = update.patched_line(row, &t.line) else {
+                    continue;
+                };
+                t.line = line;
                 let mut next = update.clone();
-                next.dialogue.clone_from(&row.dialogue);
+                if !update.attributes(row) {
+                    next.dialogue.clone_from(&row.dialogue);
+                }
                 next.reconcile_dialogue(&t.line);
                 t.layer = Some(next);
             }
@@ -1338,7 +1385,7 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
             .zip(&archive.sheet.turns)
             .filter_map(|(old, current)| {
                 let row = current.layer.as_ref()?;
-                if row.resegment.is_some() {
+                if row.resegment.is_some() || row.attribution.is_some() {
                     Some(row)
                 } else {
                     old.layer.as_ref()
@@ -1600,7 +1647,7 @@ impl Archive {
                     }
                     if t.source == 1 && t.parts().is_some() && !t.manual {
                         if let Some(row) = &mut t.layer {
-                            row.dialogue.clear();
+                            row.lock_speaker();
                         }
                         t.line = t.format_line(name.trim(), t.text());
                     }
@@ -2062,7 +2109,11 @@ impl Archive {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
-        if current.turns.iter().any(|r| r.resegment.is_some()) {
+        if current
+            .turns
+            .iter()
+            .any(|r| r.resegment.is_some() || r.attribution.is_some())
+        {
             store::keep_original(dir, &store::physical_text(old, current.turns.iter()))?;
         } else {
             store::keep_original(dir, old)?;

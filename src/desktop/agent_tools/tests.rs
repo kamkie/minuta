@@ -8,6 +8,7 @@ pub(in crate::desktop) struct Live {
     pub topics: MeetingTopics,
     pub transcript: String,
     pub rows: Vec<TranscriptTurn>,
+    pub voice_choices: Value,
     pub manual: String,
     pub hints: Vec<Hint>,
     pub run: Option<hints::HintRun>,
@@ -38,6 +39,7 @@ impl Live {
                 topics: &mut self.topics,
                 transcript: &self.transcript,
                 rows: &self.rows,
+                voice_choices: &self.voice_choices,
                 notes: Some(&self.manual),
                 hints: &mut self.hints,
                 run: self.run.as_mut(),
@@ -66,8 +68,7 @@ impl Live {
                 .lines()
                 .map(String::from)
                 .collect::<Vec<_>>();
-            let label = lines[at].split_once(" · ").unwrap().0.to_owned();
-            lines[at] = format!("{label} · {}", row.visible());
+            lines[at] = row.patched_line(&self.rows[at], &lines[at]).unwrap();
             self.transcript = lines.join("\n");
             self.rows[at] = row;
         }
@@ -1295,6 +1296,11 @@ fn delta_resegment_matches_the_published_schema() {
         assert!(!op[key.as_str().unwrap()].is_null());
     }
     let props = &schema["properties"];
+    assert_eq!(props["parts"]["items"]["additionalProperties"], false);
+    assert_eq!(
+        props["parts"]["items"]["required"],
+        json!(["speaker", "text"])
+    );
     assert_eq!(props["turn_ids"]["items"]["type"], "integer");
     assert_eq!(props["rows"]["items"]["additionalProperties"], false);
     assert_eq!(
@@ -1345,6 +1351,514 @@ fn aligned(words: &[&str]) -> Live {
         });
     }
     live
+}
+
+fn attribute(id: u64, speaker: &str) -> Value {
+    json!({"op":"attribute","turn_id":id,"speaker":speaker,"reason":"Voice in clip"})
+}
+
+fn split_turn(id: u64, left: &str, right: &str) -> Value {
+    json!({"op":"attribute","turn_id":id,"reason":"Two voices","parts":[
+        {"speaker":"Arnoud","text":left},{"speaker":"Speaker 2 (?)","text":right}]})
+}
+
+fn patch_captions(c: &mut crate::live::Captions, dir: &std::path::Path, ops: Value) -> Value {
+    let mut live = Live::new(&c.transcript());
+    live.rows = c.turns();
+    live.voice_choices = json!(c.voice_choices());
+    let base = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":ops}));
+    if reply["status"] == "ok" {
+        c.correct_words(dir, &live.rows).unwrap();
+        assert_eq!(c.transcript(), live.transcript);
+    }
+    reply
+}
+
+#[test]
+fn batched_corrections_preserve_each_staged_part_and_replacement_split() {
+    let fix = |heard: &str, likely: &str| {
+        json!({"op":"correct","turn_id":1,
+        "heard":heard,"likely":likely,"reason":"Audio","confidence":0.99})
+    };
+    for replace_split in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let feed = crate::live::Feed::default();
+        crate::live::complete(&feed, dir, 1, 0, "One too. Three fore.").unwrap();
+        let mut c = feed.lock().unwrap();
+        c.spans.insert((0, 1), (4000, 4000));
+        c.voices
+            .extend(4000, vec![(0, 2000, 1), (2000, 4000, 2)])
+            .unwrap();
+        let split = split_turn(1, "One too.", "Three fore.");
+        let reply = patch_captions(&mut c, dir, json!([split]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        let (second, expected) = if replace_split {
+            (
+                split_turn(1, "One", "two. Three fore."),
+                ["One ", "two. Three fore."],
+            )
+        } else {
+            c.name_voice(dir, 2, "Bob").unwrap();
+            (fix("fore", "four"), ["One two. ", "Three four."])
+        };
+        let reply = patch_captions(&mut c, dir, json!([fix("too", "two"), second]));
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        let raw = &c.turns[&(0, 1)];
+        assert_eq!(raw.dialogue[1].speaker, "Speaker 2 (?)");
+        c.name_voice(dir, 2, "Robert").unwrap();
+        let doc = crate::store::document(dir).unwrap();
+        assert_eq!(doc.turns, c.turns());
+        let row = &doc.turns[0];
+        assert!(row.attribution.is_some());
+        let parts = row.parts(&doc.transcript);
+        assert_eq!(parts.len(), 2);
+        assert_eq!([parts[0].text.as_str(), parts[1].text.as_str()], expected);
+        assert_eq!(parts[1].speaker, "Robert");
+        assert!(row.supports("One too. Three fore."));
+    }
+}
+
+#[test]
+fn astra_can_revise_its_named_split_until_a_voice_is_confirmed() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "Who? I will.").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.spans.insert((0, 1), (2000, 2000));
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    let mut split = split_turn(1, "Who?", "I will.");
+    for name in ["Arnoud", "Arnaud"] {
+        split["parts"][0]["speaker"] = json!(name);
+        let reply = patch_captions(&mut c, dir, json!([split]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(c.turns()[0].dialogue[0].speaker, name);
+    }
+    c.name_voice(dir, 2, "Bob").unwrap();
+    let before = c.turns();
+    assert!(before[0].speaker_locked);
+    assert_eq!(before[0].dialogue[1].speaker, "Bob");
+    let reply = patch_captions(&mut c, dir, json!([split, attribute(1, "Sam")]));
+    for result in reply["results"].as_array().unwrap() {
+        assert_eq!(result["code"], "protected_speaker", "{reply}");
+    }
+    assert_eq!(c.turns(), before);
+}
+
+#[test]
+fn attributed_split_survives_rescore_and_correct_uses_raw_voice_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "One two. Three fore.").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.spans.insert((0, 1), (4000, 4000));
+    c.voices.separate = true;
+    c.voices.status = Some("ready");
+    c.voices
+        .extend(4000, vec![(0, 1000, 1), (1000, 4000, 2)])
+        .unwrap();
+    assert!(!crate::voices::reusable(&c, 4000));
+    let mut split = split_turn(1, "One two.", "Three fore.");
+    split["parts"][0]["speaker"] = json!("Speaker 1");
+    let reply = patch_captions(&mut c, dir, json!([split]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let before = c.turns();
+    assert_eq!(before[0].dialogue.len(), 2);
+    assert!(!crate::voices::rescore_twice(&mut c, vec![2; 50]));
+    assert_eq!(c.turns(), before);
+    let fix = |heard: &str, likely: &str| {
+        json!([{"op":"correct","turn_id":1,
+        "heard":heard,"likely":likely,"reason":"Audio","confidence":0.99}])
+    };
+    let crossed = patch_captions(&mut c, dir, fix("two. Three", "too. Tree"));
+    assert_eq!(
+        crossed["results"][0]["code"], "speaker_boundary",
+        "{crossed}"
+    );
+    assert_eq!(c.turns(), before);
+    c.name_voice(dir, 2, "Bob").unwrap();
+    assert_eq!(c.turns()[0].dialogue[1].speaker, "Bob");
+    let reply = patch_captions(&mut c, dir, fix("fore", "four"));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    c.name_voice(dir, 2, "Robert").unwrap();
+    let row = &c.turns()[0];
+    assert_eq!(row.dialogue[1].speaker, "Robert");
+    assert_eq!(row.dialogue[1].text, "Three four.");
+    assert!(row.supports("One two. Three fore."));
+}
+
+#[test]
+fn whole_attribution_skips_alignment_and_accepts_only_known_numbers() {
+    let temp = tempfile::tempdir().unwrap();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, temp.path(), 1, 0, "One two").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.spans.insert((0, 1), (2000, 2000));
+    c.voices.separate = true;
+    c.voices.status = Some("ready");
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    assert!(!crate::voices::reusable(&c, 2000));
+    for label in ["Speaker 99 (?)", "Speaker 99", "Mówca 99"] {
+        let reply = patch_captions(&mut c, temp.path(), json!([attribute(1, label)]));
+        assert_eq!(reply["results"][0]["code"], "unknown_voice", "{reply}");
+    }
+    let reply = patch_captions(&mut c, temp.path(), json!([attribute(1, "Speaker 1")]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(c.transcript().contains("Speaker 1 (?) · One two"));
+    assert!(crate::voices::reusable(&c, 2000));
+}
+
+#[test]
+fn naming_an_attributed_voice_keeps_recovery_original_and_stop_undo() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "First").unwrap();
+    crate::live::complete(&feed, dir, 1, 1000, "Next").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.audio_file = "audio.wav".into();
+    c.spans.insert((0, 1), (1000, 1000));
+    c.spans.insert((1000, 1), (2000, 1000));
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    let reply = patch_captions(&mut c, dir, json!([attribute(2, "Speaker 1 (?)")]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    c.name_voice(dir, 1, "Ada").unwrap();
+    let text = c.transcript();
+    assert_eq!(text, "[00:00] Ada · First\n[00:01] Ada · Next");
+    let original = "[00:00] Ada · First\n[00:01] Speaker 2 (?) · Next";
+    let mut recovered = Archive::load(dir, &text, 2000, "en").unwrap();
+    recovered.edit(Action::Undo).unwrap();
+    assert_eq!(recovered.replay_document().0, original);
+    let settings = serde_json::from_value(json!({"account":"test","model":"whisper","languages":["en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+    capture(dir, &c, "audio.wav", &settings).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+        original.as_bytes()
+    );
+    let mut archive = Archive::load(dir, &text, 2000, "en").unwrap();
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &before, &text).unwrap();
+    let doc = store::document(dir).unwrap();
+    assert_eq!(doc.transcript, original);
+    assert!(doc.turns[1].attribution.is_none());
+}
+
+#[test]
+fn naming_a_voice_in_an_attributed_split_keeps_recovery_original_and_stop_undo() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "First half Second half").unwrap();
+    crate::live::complete(&feed, dir, 1, 1000, "Other").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.audio_file = "audio.wav".into();
+    c.spans.insert((0, 1), (1000, 1000));
+    c.spans.insert((1000, 1), (2000, 1000));
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    let reply = patch_captions(
+        &mut c,
+        dir,
+        json!([split_turn(1, "First half", "Second half")]),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    c.name_voice(dir, 2, "Bob").unwrap();
+    let text = c.transcript();
+    assert_eq!(
+        text,
+        "[00:00] Rozmówcy · First half Second half\n[00:01] Bob · Other"
+    );
+    assert_eq!(c.turns()[0].dialogue[1].speaker, "Bob");
+    let original = "[00:00] Speaker 1 (?) · First half Second half\n[00:01] Bob · Other";
+    let mut recovered = Archive::load(dir, &text, 2000, "en").unwrap();
+    recovered.edit(Action::Undo).unwrap();
+    assert_eq!(recovered.replay_document().0, original);
+    let settings = serde_json::from_value(json!({"account":"test","model":"whisper","languages":["en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+    capture(dir, &c, "audio.wav", &settings).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+        original.as_bytes()
+    );
+    let mut archive = Archive::load(dir, &text, 2000, "en").unwrap();
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &before, &text).unwrap();
+    let doc = store::document(dir).unwrap();
+    assert_eq!(doc.transcript, original);
+    assert!(doc.turns[0].attribution.is_none());
+    assert!(doc.turns[0].dialogue.is_empty());
+}
+
+#[test]
+fn naming_the_attributed_voice_preserves_a_join() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = crate::live::Feed::default();
+    crate::live::complete(&feed, dir, 1, 0, "We leave").unwrap();
+    crate::live::complete(&feed, dir, 1, 1000, "on Friday").unwrap();
+    let mut c = feed.lock().unwrap();
+    c.audio_file = "audio.wav".into();
+    c.spans.insert((0, 1), (1000, 1000));
+    c.spans.insert((1000, 1), (2000, 1000));
+    c.turns.get_mut(&(0, 1)).unwrap().turn_id = 29;
+    c.turns.get_mut(&(1000, 1)).unwrap().turn_id = 30;
+    c.voices
+        .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+        .unwrap();
+    assert!(c.transcript().contains("Speaker 2 (?) · on Friday"));
+    let ops = json!([
+        attribute(30, "Speaker 1"),
+        boundary(&[29, 30], &["We leave on Friday"])
+    ]);
+    let reply = patch_captions(&mut c, dir, ops);
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    for (number, name, expected) in [(2, "Bob", "Speaker 1 (?)"), (1, "Ada", "Ada")] {
+        c.name_voice(dir, number, name).unwrap();
+        assert!(c.turns()[1].hidden());
+        assert_eq!(
+            c.transcript(),
+            format!("[00:00] {expected} · We leave on Friday\n[00:01] {expected} · ")
+        );
+        assert_eq!(
+            crate::store::document(dir).unwrap().transcript,
+            c.transcript()
+        );
+    }
+}
+
+#[test]
+fn astra_can_revise_its_name_until_someone_confirms_it() {
+    let mut live = aligned(&["Hello"]);
+    live.transcript = live.transcript.replace("Ada", "Rozmówcy");
+    for name in ["Arnoud", "Arnaud"] {
+        let base = live.rev("transcript_rev");
+        let reply = live.call(
+            spec::TRANSCRIPT,
+            json!({"base_rev":base,"ops":[attribute(1,name)]}),
+        );
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(live.transcript, format!("[00:00] {name} · Hello"));
+    }
+    assert_eq!(
+        live.rows[0].attribution.as_ref().unwrap().previous,
+        "Rozmówcy"
+    );
+    live.rows[0].speaker_locked = true;
+    let base = live.rev("transcript_rev");
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":base,"ops":[attribute(1,"Ben")]}),
+    );
+    assert_eq!(statuses(&reply), ["locked"]);
+}
+
+#[test]
+fn attribute_remote_speaker_and_join_share_a_revision() {
+    let mut live = aligned(&["We leave", "on Friday"]);
+    live.transcript = live.transcript.replace("Ada", "Speaker 1 (?)");
+    live.voice_choices = json!([[1, null], [2, null]]);
+    live.rows[0].turn_id = 29;
+    live.rows[1].turn_id = 30;
+    let base = live.rev("transcript_rev");
+    live.engine.deliver(&live.transcript, &live.rows);
+    let change = attribute(30, "Speaker 2 (?)");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[change]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(live.transcript.contains("Speaker 2 (?) · on Friday"));
+    assert_eq!(live.rev("transcript_rev"), base + 1);
+    assert!(live.engine.edited(&live.transcript, &live.rows).is_empty());
+    let edit = attribute(30, "Speaker 1 (?)");
+    let stale = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[edit]}));
+    assert_eq!(statuses(&stale), ["stale"]);
+    let join = boundary(&[29, 30], &["We leave on Friday"]);
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":base+1,"ops":[edit,join]}),
+    );
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert!(live.rows[1].hidden());
+    assert_eq!(live.rows[0].visible(), "We leave on Friday");
+    assert_eq!(live.rev("transcript_rev"), base + 2);
+    assert!(!live.transcript.contains("Speaker 2"));
+    let split = split_turn(29, "We leave", "on Friday");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base+2,"ops":[split]}));
+    assert_eq!(statuses(&reply), ["locked"]);
+}
+
+#[test]
+fn attribute_rejects_protected_sources_and_lossy_splits() {
+    for case in [
+        "mic",
+        "Ja",
+        "muted",
+        "command",
+        "private",
+        "manual",
+        "renamed",
+        "teams",
+        "named split",
+        "no span",
+    ] {
+        let mut live = aligned(&["Who? I will."]);
+        let row = &mut live.rows[0];
+        let name = match case {
+            "Ja" => "Ja",
+            "muted" => crate::live::MUTED,
+            "command" => crate::live::COMMAND,
+            "teams" => "Ada",
+            _ => "Speaker 1 (?)",
+        };
+        live.transcript = live.transcript.replace("Ada", name);
+        match case {
+            "mic" => row.span.as_mut().unwrap().source = 0,
+            "private" => row.private_audio = true,
+            "manual" => row.manual_edit = Some(row.raw_text.clone()),
+            "renamed" => row.speaker_locked = true,
+            "no span" => row.span = None,
+            "named split" => row.dialogue.push(crate::store::SpeakerPart {
+                start: 0,
+                speaker: "Sam".into(),
+                text: "Who?".into(),
+            }),
+            _ => {}
+        }
+        let base = live.rev("transcript_rev");
+        let before = live.rows.clone();
+        let reply = live.call(
+            spec::TRANSCRIPT,
+            json!({"base_rev":base,"ops":[attribute(1,"Arnoud"),split_turn(1,"Who?","I will.")]}),
+        );
+        assert_eq!(statuses(&reply), ["locked", "locked"], "{case}: {reply}");
+        assert_eq!(live.rows, before);
+    }
+    let mut live = aligned(&["Who? I will."]);
+    live.transcript = live.transcript.replace("Ada", "Rozmówcy");
+    let base = live.rev("transcript_rev");
+    let mut same = split_turn(1, "Who?", "I will.");
+    same["parts"][1]["speaker"] = json!("Arnoud");
+    let mut both = split_turn(1, "Who?", "I will.");
+    both["speaker"] = json!("Ben");
+    let ops = json!([
+        attribute(1, "Ja"),
+        attribute(1, "Ada · Ben"),
+        same,
+        both,
+        split_turn(1, "Who?", "I won't."),
+        split_turn(1, "Who? I wi", "ll."),
+        split_turn(1, "", "Who? I will.")
+    ]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":ops}));
+    assert_eq!(statuses(&reply), ["invalid"; 7], "{reply}");
+    assert_eq!(live.rev("transcript_rev"), base);
+}
+
+#[test]
+fn attribute_survives_disk_failure_stop_reload_and_undo_with_evidence() {
+    use crate::{
+        live,
+        quality::{Action, Archive, capture},
+        store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = live::Captions::resume(String::new(), 0);
+    {
+        let mut c = feed.lock().unwrap();
+        c.audio_file = "audio.wav".into();
+        c.spans.insert((0, 1), (980, 800));
+        c.spans.insert((1000, 1), (1002, 2));
+    }
+    live::complete(&feed, dir, 1, 0, "Who pays?").unwrap();
+    live::complete(&feed, dir, 1, 1000, "I will.  Thanks!").unwrap();
+    let mut c = feed.lock().unwrap();
+    let original = c.transcript();
+    let rows = c.turns();
+    let mut live = Live::new(&original);
+    live.rows.clone_from(&rows);
+    live.voice_choices = json!([[1, null], [2, null]]);
+    let topic =
+        live.board(json!([{"op":"create_topic","title":"Order"}]))["results"][0]["topic_id"]
+            .clone();
+    let fact = live.fact(topic.as_str().unwrap(), 2, "I will.  Thanks!", "Payment");
+    let q = live.board(json!([{"op":"open_question","topic_id":topic,"text":"Who pays?","intent":"payment","turn_ids":[1]}]));
+    assert_eq!(statuses(&q), ["ok"]);
+    store::save_topics(dir, &live.topics).unwrap();
+    let base = live.rev("transcript_rev");
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":base,"ops":[attribute(1,"Arnoud"),split_turn(2,"I will.","Thanks!")]}),
+    );
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    let blocker = dir.join("turns.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &live.rows).is_err());
+    assert_eq!(c.transcript(), original);
+    assert_eq!(c.turns(), rows);
+    assert_eq!(store::document(dir).unwrap().transcript, original);
+    std::fs::remove_dir(blocker).unwrap();
+    c.correct_words(dir, &live.rows).unwrap();
+    assert_eq!(c.transcript(), live.transcript);
+    assert_eq!(c.turns(), live.rows);
+    // Recovery can reconstruct the same Undo even before Stop wrote quality.json.
+    let mut recovered = Archive::load(dir, &live.transcript, 2000, "en").unwrap();
+    recovered.edit(Action::Undo).unwrap();
+    assert_eq!(
+        recovered.replay_document(),
+        (original.clone(), rows.clone())
+    );
+    let settings = serde_json::from_value(json!({"account":"test","model":"whisper","languages":["en"],"delay":"medium","keywords":[],"context":""})).unwrap();
+    capture(dir, &c, "audio.wav", &settings).unwrap();
+    for undo in [false, true] {
+        let doc = store::document(dir).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+            original.as_bytes()
+        );
+        let mut topics = store::topics(dir).unwrap();
+        conversation::reconcile_turns(&mut topics, &doc.transcript, &doc.turns);
+        assert!(topics.topics[0].related.iter().any(|r| r.entry_id == fact));
+        assert_eq!(topics.topics[0].questions.len(), 1);
+        assert!(doc.turns[1].supports("I will.  Thanks!"));
+        if undo {
+            assert_eq!(doc.transcript, original);
+            assert_eq!(doc.turns, rows);
+            break;
+        }
+        assert_eq!(doc.turns, live.rows);
+        assert_eq!(doc.turns.len(), 2);
+        let row = &doc.turns[1];
+        assert_eq!(row.span, rows[1].span);
+        assert_eq!(row.raw_text, rows[1].raw_text);
+        assert_eq!(row.turn_id, rows[1].turn_id);
+        assert!(row.dialogue.iter().all(|p| (1000..1002).contains(&p.start)));
+        assert_eq!(
+            store::dialogue(&doc.transcript, &doc.turns),
+            "[00:00] Arnoud · Who pays?\n[00:01] Arnoud · I will.\n[00:01] Speaker 2 (?) · Thanks!"
+        );
+        let mut archive = Archive::load(dir, &doc.transcript, 2000, "en").unwrap();
+        let before = archive.clone();
+        archive.edit(Action::Undo).unwrap();
+        archive.commit(dir, &before, &doc.transcript).unwrap();
+    }
 }
 
 fn boundary(ids: &[u64], words: &[&str]) -> Value {

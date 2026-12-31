@@ -4215,7 +4215,7 @@ fn conversation_content_is_model_classified() {
     #[rustfmt::skip]
     const FIELDS:&[&str]=&["question","asked","evidence","known","progress","gaps","kind","focus","role",
         "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","goal_suggestion","context","pair","manual",
-        "topic","speaker","edit","hint_filter","turn_id","text","correct","resegment","note","suggested_goal",
+        "topic","speaker","edit","hint_filter","turn_id","text","correct","resegment","attribute","note","suggested_goal",
         "requested","priority","voice_request","interim","direct","commentary","while_listening","local_speaking",
         "reword","dismissed","corrected_turn","corrected_text","original_asr","repairs","affected_entries"];
     #[rustfmt::skip]
@@ -4309,7 +4309,103 @@ fn conversation_content_is_model_classified() {
         }
         Ok(())
     }
+    fn region<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let start = source.find(start).unwrap();
+        source[start..].split_once(end).unwrap().0
+    }
+    let live = include_str!("../live.rs");
+    let quality = include_str!("../quality.rs");
+    let store = include_str!("../store.rs");
     for (file, source) in [
+        (
+            "live lag",
+            region(
+                include_str!("meeting.rs"),
+                "fn lag_color(",
+                "fn astra_progress(",
+            ),
+        ),
+        (
+            "lag labels",
+            region(
+                include_str!("resources.rs"),
+                "pub(super) fn lag_label(",
+                "pub(super) fn t(",
+            ),
+        ),
+        ("draft coverage", include_str!("drafts.rs")),
+        (
+            "writer check",
+            region(
+                include_str!("../main.rs"),
+                "fn correct_words(",
+                "fn rename_meeting(",
+            ),
+        ),
+        (
+            "live speaker assignments",
+            include_str!("../live/attribution.rs"),
+        ),
+        (
+            "voice alignment jobs",
+            region(
+                include_str!("../voices/turns.rs"),
+                "fn next_job(",
+                "fn compare_turns(",
+            ),
+        ),
+        (
+            "voice rescore",
+            region(
+                include_str!("../voices.rs"),
+                "fn revise(",
+                "fn apply_update(",
+            ),
+        ),
+        (
+            "live speaker rows",
+            region(live, "pub fn turns(&self)", "fn observe_mute("),
+        ),
+        (
+            "live caption write",
+            region(live, "pub fn correct_words(", "#[cfg(test)]"),
+        ),
+        (
+            "live speaker lock",
+            region(live, "pub fn correct(", "pub(crate) fn checkpoint("),
+        ),
+        (
+            "live speaker patch",
+            region(live, "fn amend(", "impl Captions {"),
+        ),
+        (
+            "live speaker labels",
+            region(live, "pub(crate) fn remote_name(", "fn mixed_turn("),
+        ),
+        (
+            "saved speaker edits",
+            region(store, "pub fn correct_saved(", "fn manual_section("),
+        ),
+        (
+            "original transcript",
+            region(store, "pub fn physical_text", "pub fn keep_original("),
+        ),
+        (
+            "recovered edits",
+            region(quality, "fn before_presentation(", "fn render("),
+        ),
+        (
+            "archive edits",
+            region(quality, "fn before_live_corrections(", "fn save("),
+        ),
+        (
+            "recording capture",
+            region(
+                quality,
+                "archive.undo = archive.before_live_corrections(",
+                "archive.save(dir)",
+            ),
+        ),
         ("board", include_str!("board.rs")),
         ("hints", include_str!("hints.rs")),
         ("assistant", include_str!("assistant.rs")),
@@ -4342,7 +4438,7 @@ fn conversation_content_is_model_classified() {
         (
             "transcript storage",
             include_str!("../store.rs")
-                .split_once("pub struct Resegmentation")
+                .split_once("pub struct Attribution")
                 .unwrap()
                 .1
                 .split_once("pub struct Document")

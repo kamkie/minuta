@@ -117,18 +117,23 @@ fn transcript() -> Value {
     patch(
         "transcript_rev",
         json!({
-            "op":choice(json!(["correct","resegment"]),
-                "correct: turn_id, heard, likely, reason, confidence. resegment: turn_ids and rows. Move a sentence boundary without changing words."),
+            "op":choice(json!(["correct","resegment","attribute"]),
+                "correct: turn_id, heard, likely, reason, confidence. resegment: turn_ids and rows. attribute: turn_id, reason and either speaker or parts."),
             "turn_ids":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":4,
                 "description":"Adjacent visible captions in order, same speaker and channel."},
             "rows":{"type":"array","minItems":1,"maxItems":4,
                 "description":"Complete new wording by input ID in transcript order. Omit an emptied ID or give it empty text.",
                 "items":{"type":"object","properties":{"turn_id":number("Input ID."),"text":text("One line.")},
                     "required":["turn_id","text"],"additionalProperties":false}},
-            "turn_id":number("Turn to correct."),
+            "turn_id":number("Turn to correct or attribute."),
+            "speaker":text("Remote speaker label or explicitly spoken name."),
+            "parts":{"type":"array","minItems":2,"maxItems":4,
+                "description":"Consecutive verbatim parts of one remote turn, with at least two speakers.",
+                "items":{"type":"object","properties":{"speaker":text("Remote speaker."),"text":text("Exact words.")},
+                    "required":["speaker","text"],"additionalProperties":false}},
             "heard":text("Whole words occurring exactly once in the turn as currently displayed."),
             "likely":text("What was said, in the spoken language, up to 6 words."),
-            "reason":text("Why the correction is right."),
+            "reason":text("Why the wording or speaker is right."),
             "confidence":{"type":"number","description":"0.95-1. Leave uncertain wording alone."},
             "vocabulary":{"type":"boolean","description":"True for a name or term worth adding to the vocabulary."}
         }),
@@ -187,7 +192,7 @@ fn catalog() -> [Function; 5] {
         ),
         function(
             TRANSCRIPT,
-            "Correct misheard words or move a sentence boundary across adjacent captions.",
+            "Correct misheard words, attribute remote speech or move a sentence boundary across adjacent captions.",
             transcript(),
         ),
         function(
@@ -274,6 +279,12 @@ pub(in crate::desktop) fn update(captions: bool) -> Value {
                     &["vocabulary"],
                 ),
                 operation(p, "resegment", &["turn_ids", "rows"], &[]),
+                operation(
+                    p,
+                    "attribute",
+                    &["turn_id", "reason"],
+                    &["speaker", "parts"],
+                ),
             ]
         });
     }
