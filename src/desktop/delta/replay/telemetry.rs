@@ -260,6 +260,24 @@ impl Activity {
     }
 }
 
+#[derive(Default)]
+struct NoteReviews {
+    receipts: BTreeMap<String, usize>,
+    early: usize,
+}
+
+impl NoteReviews {
+    fn complete(&mut self, event: &Value) -> bool {
+        let due = event["note_due"] == true;
+        if let Some(status) = event["note_status"].as_str() {
+            *self.receipts.entry(status.to_owned()).or_default() += 1;
+            self.early += usize::from(!due);
+            return due && status == "ok";
+        }
+        due
+    }
+}
+
 pub(super) struct Trace {
     pub(super) activity: Activity,
     injections: usize,
@@ -272,7 +290,7 @@ pub(super) struct Trace {
     eligible: BTreeSet<u64>,
     sent: BTreeMap<u64, usize>,
     recovered: BTreeSet<u64>,
-    note_receipts: BTreeMap<String, usize>,
+    reviews: NoteReviews,
     board: Queue,
     audio: Queue,
     note: Queue,
@@ -328,7 +346,7 @@ impl Trace {
             eligible,
             sent: Default::default(),
             recovered: Default::default(),
-            note_receipts: Default::default(),
+            reviews: Default::default(),
             board: Default::default(),
             audio: Default::default(),
             note: Default::default(),
@@ -398,11 +416,7 @@ impl Trace {
                 }
                 // A note review concerns all previously answered speech, even
                 // when the model chooses to leave the existing sections alone.
-                let status = event["note_status"].as_str();
-                if let Some(status) = status {
-                    *self.note_receipts.entry(status.to_owned()).or_default() += 1;
-                }
-                if status == Some("ok") || status.is_none() && event["note_due"] == true {
+                if self.reviews.complete(&event) {
                     self.note
                         .pending
                         .retain(|id, _| self.board.pending.contains_key(id));
@@ -483,7 +497,8 @@ impl Trace {
         result["note"] = self.note.summary(duration);
         result["recovered_clips"] = json!(self.recovered);
         result["recovered_count"] = json!(self.recovered.len());
-        result["note_receipts"] = json!(self.note_receipts);
+        result["note_receipts"] = json!(self.reviews.receipts);
+        result["early_note_patches"] = json!(self.reviews.early);
         result["injections_accepted"] = json!(self.injections);
         result["injections_refused"] = json!(self.refused);
         result["missing_clips"] = json!(
@@ -565,6 +580,19 @@ fn adaptive_activity_replays_remote_packets_only_at_their_arrival() {
             );
         }
     }
+}
+
+#[test]
+fn early_note_patch_does_not_finish_a_review() {
+    let mut reviews = NoteReviews::default();
+    for due in [false, true] {
+        for status in [None, Some("ok"), Some("partial"), Some("rejected")] {
+            let complete = reviews.complete(&json!({"note_due":due,"note_status":status}));
+            assert_eq!(complete, due && matches!(status, None | Some("ok")));
+        }
+    }
+    assert_eq!(reviews.early, 3);
+    assert_eq!(reviews.receipts["ok"], 2);
 }
 
 #[test]
