@@ -60,6 +60,8 @@ pub fn local(name: &str) -> bool {
 pub struct MuteHistory {
     pub state: Option<bool>,
     read: Option<std::time::Instant>,
+    // Where the last sample was taken on the recording clock.
+    sampled: u64,
     intervals: Vec<(u64, u64)>,
     labels: BTreeMap<u64, String>,
     pending: BTreeMap<u64, String>,
@@ -68,8 +70,8 @@ pub struct MuteHistory {
     // that the signal was lost.
     unclear: Vec<(u64, u64)>,
 }
-/// All speech that one microphone caption may have come from, for a provider
-/// that does not say which speech it answers.
+/// All microphone audio that one caption may have come from, for a provider that
+/// does not say which speech it answers.
 #[derive(Default)]
 pub struct Doubt {
     pub ranges: Vec<(u64, u64)>,
@@ -90,41 +92,57 @@ impl MuteHistory {
         i > 0 && self.intervals[i - 1].1.saturating_add(50) > start
             || self.unclear.iter().any(|&(a, b)| a < end && b > start)
     }
+    // Audio captured between two muted samples. A mute can change in the middle
+    // of a packet, and the few milliseconds on the other side hold no words.
+    fn inside(&self, start: u64, end: u64) -> bool {
+        let i = self
+            .intervals
+            .partition_point(|&(from, _)| from < start.saturating_add(50));
+        i > 0 && self.intervals[i - 1].1.saturating_add(50) >= end
+    }
     // The microphone is muted, but no sample confirms it through the end yet.
     fn awaits(&self, start: u64, end: u64) -> bool {
         self.state == Some(true)
             && self.intervals.last().is_some_and(|&(from, through)| {
-                end > through
-                    && (start >= from.saturating_add(600) || start >= through.saturating_add(50))
+                start.saturating_add(50) > from && end > through.saturating_add(50)
             })
     }
-    // Muted speech may be behind this caption, and so may ordinary speech.
-    fn uncertain(&self, start: u64) -> bool {
+    // Muted audio may be behind this caption.
+    fn exposed(&self, start: u64) -> bool {
         !self.labels.contains_key(&start)
-            && self.doubts.get(&start).is_some_and(|d| {
-                d.ranges.iter().any(|&(a, b)| self.touches(a, b))
-                    && !d.ranges.iter().all(|&(a, b)| self.covers(a, b))
-            })
+            && self
+                .doubts
+                .get(&start)
+                .is_some_and(|d| d.ranges.iter().any(|&(a, b)| self.touches(a, b)))
     }
-    pub(crate) fn muted_at(&self, ms: u64) -> bool {
-        let last = self.intervals.last();
-        self.state == Some(true) && last.is_some_and(|&(from, _)| ms >= from)
-            || self.touches(ms, ms + 1)
+    // Audio that was not muted may be behind this caption.
+    fn open(&self, start: u64) -> bool {
+        self.doubts
+            .get(&start)
+            .is_some_and(|d| !d.ranges.iter().all(|&(a, b)| self.inside(a, b)))
     }
-    /// Whether speech at this point should not share a Gemini session with the
-    /// speech already sent. A later answer could not be told apart.
-    pub(crate) fn divides(&self, sent: &[(u64, u64)], ms: u64) -> bool {
+    /// Whether a sample shows how the microphone was set up to this point, or
+    /// none is expected.
+    pub(crate) fn settled(&self, end: u64) -> bool {
+        self.state.is_none() || self.sampled >= end
+    }
+    /// Whether this audio should not share a Gemini session with the audio already
+    /// sent. A later answer could not be told apart. Audio from the moment a mute
+    /// ended may be either. It stays with the muted audio unless a command may still
+    /// be `owed` an answer.
+    pub(crate) fn divides(&self, sent: &[(u64, u64)], start: u64, end: u64, owed: bool) -> bool {
+        let muted = |a, b| self.inside(a, b) || self.awaits(a, b);
+        let exposed = |a, b| self.touches(a, b) || self.awaits(a, b);
         if sent.is_empty() {
-            return false;
+            false
+        } else if muted(start, end) {
+            !sent.iter().all(|&(a, b)| muted(a, b))
+        } else if exposed(start, end) {
+            sent.iter().all(|&(a, b)| muted(a, b) && owed)
+                || !sent.iter().any(|&(a, b)| exposed(a, b))
+        } else {
+            sent.iter().any(|&(a, b)| exposed(a, b))
         }
-        let muted = self.muted_at(ms);
-        if sent
-            .iter()
-            .all(|&(a, b)| self.covers(a, b) || self.awaits(a, b))
-        {
-            return !muted;
-        }
-        muted || sent.iter().any(|&(a, b)| self.touches(a, b))
     }
     // Only extend the covered audio interval on a new UIA sample. Missing
     // samples, a paused clock or an unreadable control break continuity.
@@ -160,6 +178,7 @@ impl MuteHistory {
         }
         self.state = Some(muted);
         self.read = Some(at);
+        self.sampled = ms;
     }
     fn lose(&mut self, ms: u64) {
         if self.state == Some(true)
@@ -805,7 +824,7 @@ impl Captions {
                 }
                 row.audio_file.clone_from(&self.audio_file);
                 row.private_audio = self.private
-                    || source == 0 && self.mute.uncertain(start)
+                    || source == 0 && self.mute.exposed(start)
                     || source == 0
                         && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
                             self.mute
@@ -884,7 +903,7 @@ impl Captions {
             return label;
         }
         // Words that may have been spoken while muted stay out of the analysis.
-        if self.spoken_muted(start) || self.mute.uncertain(start) {
+        if self.spoken_muted(start) || self.mute.exposed(start) {
             MUTED
         } else {
             LABELS[0]
@@ -897,9 +916,7 @@ impl Captions {
     }
     // Speech of unknown origin is private, but it is not a command.
     fn may_command(&self, start: u64) -> bool {
-        !self.mute.labels.contains_key(&start)
-            && self.spoken_muted(start)
-            && !self.mute.uncertain(start)
+        !self.mute.labels.contains_key(&start) && self.spoken_muted(start) && !self.mute.open(start)
     }
     fn take_doubt(&mut self, start: u64, source: usize) {
         if source == 0
