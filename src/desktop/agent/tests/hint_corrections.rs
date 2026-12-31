@@ -357,6 +357,22 @@ fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContex
     }
 }
 
+#[gpui_kit::test]
+fn dismissing_a_preview_ends_its_request_even_after_a_correction(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for case in ["dismiss", "late_dismiss"] {
+        preview_action(cx, case);
+    }
+}
+
+#[gpui_kit::test]
+fn pinning_a_preview_keeps_it_without_a_second_request(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["pin", "late_pin"] {
+        preview_action(cx, case);
+    }
+}
+
 fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
