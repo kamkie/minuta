@@ -139,3 +139,59 @@ fn folded_answers_keep_disagreements_until_a_correction_through_either_id() {
         );
     }
 }
+
+fn answered() -> (Live, String, String) {
+    let mut live = aligned(&["When?", "In 941", "Actually 943"]);
+    let [a, _] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "year", 1);
+    apply(&mut live, answer(&id, 2, "941"));
+    apply(&mut live, summary(&a, "Beam 941"));
+    (live, a, id)
+}
+
+#[test]
+fn direct_correction_clears_the_old_summary() {
+    let (mut live, a, id) = answered();
+    apply(&mut live, answer(&id, 3, "943"));
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+}
+
+#[test]
+fn withdrawal_clears_the_old_summary() {
+    let (mut live, a, id) = answered();
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":id,"state":"open"}),
+    );
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+    assert_ne!(live.topic(&a).detail, "941");
+}
+
+#[test]
+fn corrections_keep_same_turn_and_newer_summaries() {
+    for mode in ["concurrent", "batch", "same turn"] {
+        let (mut live, a, id) = answered();
+        let base = live.rev("board_rev");
+        let mut ops = Vec::new();
+        if mode == "concurrent" {
+            apply(&mut live, summary(&a, "Beam 943"));
+        } else if mode == "batch" {
+            ops.push(summary(&a, "Beam 943"));
+        }
+        ops.push(if mode == "same turn" {
+            answer(&id, 2, "In 941")
+        } else {
+            answer(&id, 3, "943")
+        });
+        let reply = live.call(spec::BOARD, json!({"base_rev":base,"ops":ops}));
+        assert_eq!(statuses(&reply), vec!["ok"; ops.len()], "{mode}: {reply}");
+        assert_eq!(
+            live.topic(&a).fields["summary"],
+            if mode == "same turn" {
+                "Beam 941"
+            } else {
+                "Beam 943"
+            }
+        );
+    }
+}

@@ -116,6 +116,40 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
     }
 }
 
+pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
+    remember_answer(topic, n);
+    let q = &topic.questions[n];
+    let Some(answer) = &q.answer else { return };
+    if !topic
+        .fields
+        .get("evidence")
+        .is_some_and(|e| same(e, answer))
+    {
+        return;
+    }
+    if topic
+        .fields
+        .get("known")
+        .is_some_and(|known| *known == q.known)
+    {
+        topic.fields.remove("known");
+    }
+    if topic.detail == q.known || topic.detail == q.gaps.join(" · ") {
+        topic.detail.clear();
+    }
+    if topic.fields.get("gaps") == Some(&json!(q.gaps)) {
+        topic.fields.remove("gaps");
+    }
+    if let Some(asked) = q.sources.last() {
+        topic.fields.insert("evidence".into(), asked.clone());
+        topic.fields.insert("kind".into(), json!(Kind::Question));
+        topic.quote = asked["quote"].as_str().unwrap_or_default().into();
+    } else {
+        topic.fields.remove("evidence");
+        topic.quote.clear();
+    }
+}
+
 fn answers(questions: &[SpokenQuestion], row: &Value) -> bool {
     questions
         .iter()
