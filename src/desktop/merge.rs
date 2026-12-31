@@ -6,6 +6,7 @@ use super::{
     view::{column, row},
     *,
 };
+pub(super) mod history;
 
 pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
     destination(&board.memory, id)
@@ -137,6 +138,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut aliases = Vec::new();
     let mut adopted = Vec::new();
     let mut evidence = Vec::new();
+    let mut shared = Vec::new();
     let mut counter = dest
         .fields
         .get("next_entry")
@@ -201,11 +203,17 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .chain(source.fields.get("asked"))
         .chain(source.fields.get("question"))
     {
-        if item.is_object()
-            && !timeline
-                .iter()
-                .any(|v| v["turn_id"] == item["turn_id"] && v["quote"] == item["quote"])
-        {
+        if !item.is_object() {
+            continue;
+        }
+        if let Some(row) = timeline.iter_mut().find(|r| history::same(r, item)) {
+            let added = history::append(row, item);
+            if !added.is_empty() {
+                shared.push(
+                    json!({"turn_id":item["turn_id"],"quote":item["quote"],"revisions":added}),
+                );
+            }
+        } else {
             timeline.push(item.clone());
             evidence.push(item.clone());
         }
@@ -287,7 +295,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         board.memory["merges"] = json!([]);
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
-        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
+        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,"shared":shared,
         "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
@@ -388,6 +396,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         .get_mut("timeline")
         .and_then(Value::as_array_mut)
     {
+        history::undo_shared(rows, &entry["shared"]);
         rows.retain(|v| {
             !entry["evidence"].as_array().is_some_and(|list| {
                 list.iter()
@@ -800,6 +809,31 @@ impl Desktop {
 mod tests {
     use super::{canonical, combine, conversation, store, undo};
     use serde_json::json;
+    #[test]
+    fn topic_history_merge_combines_shared_quotes_and_undo_removes_only_the_contribution() {
+        let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
+            {"id":"src","title":"A","status":"open","timeline":[{"turn_id":5,"quote":"Beam","revisions":["shared","source"]}]},
+            {"id":"dst","title":"B","status":"open","timeline":[{"turn_id":5,"quote":"Beam","revisions":["shared","destination"]}]}
+        ]})).unwrap();
+        combine(&mut board, "src", "dst").unwrap();
+        let row = &mut board.topics[0].fields.get_mut("timeline").unwrap()[0];
+        assert_eq!(row["revisions"], json!(["shared", "destination", "source"]));
+        row["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("later"));
+        let mut saved = serde_json::from_value(json!(board)).unwrap();
+        undo(&mut saved).unwrap();
+        assert_eq!(
+            saved.topics[0].fields["timeline"][0]["revisions"],
+            json!(["shared", "source"])
+        );
+        assert_eq!(
+            saved.topics[1].fields["timeline"][0]["revisions"],
+            json!(["shared", "destination", "later"])
+        );
+    }
+
     #[test]
     fn shifted_evidence_and_updated_answers_move_back_on_undo() {
         let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
