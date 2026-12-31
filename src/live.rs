@@ -149,6 +149,11 @@ impl MuteHistory {
     // Only extend the covered audio interval on a new UIA sample. Missing
     // samples, a paused clock or an unreadable control break continuity.
     fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
+        self.observe_until(ms, ms, sample);
+    }
+    // The value was seen at some point between `ms` and `done`. It holds for all
+    // audio in between only if the readings on both sides agree.
+    fn observe_until(&mut self, ms: u64, done: u64, sample: Option<(std::time::Instant, bool)>) {
         let Some((at, muted)) = sample else {
             self.lose(ms);
             if self.state == Some(false) || self.state.is_none() && self.tracked {
@@ -162,11 +167,12 @@ impl MuteHistory {
         }
         // The audio clock can stall while UIA keeps polling. A later
         // observation must never shorten already confirmed coverage.
-        let ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
+        let mut ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
+        let done = done.max(ms);
         if muted {
             // The mute began somewhere between the two readings.
             if self.state == Some(false) || self.state.is_none() && self.tracked {
-                self.unknown(ms);
+                self.unknown(done);
             }
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {
@@ -177,12 +183,13 @@ impl MuteHistory {
             {
                 *end = ms;
             } else {
-                self.lose(ms);
-                self.intervals.push((ms, ms));
+                self.lose(done);
+                self.intervals.push((done, done));
+                ms = done;
             }
         }
         if !muted {
-            self.lose(ms);
+            self.lose(done);
         }
         self.state = Some(muted);
         self.read = Some(at);
@@ -190,10 +197,10 @@ impl MuteHistory {
     }
     /// Teams was read, but it shows no mute button. Nothing is known from here on,
     /// so speech is ordinary again.
-    fn unreadable(&mut self, ms: u64) {
-        self.lose(ms);
+    fn unreadable(&mut self, ms: u64, done: u64) {
+        self.lose(done);
         if self.state == Some(false) {
-            self.unknown(ms);
+            self.unknown(done);
         }
         self.forget(ms);
     }
@@ -896,31 +903,21 @@ impl Captions {
     /// Apply a reading of the Teams microphone to the audio up to `stamp`.
     fn read_mute(&mut self, reading: Reading, stamp: u64, arrived: std::time::Instant) -> bool {
         match reading {
-            Reading::Waiting => false,
             Reading::Stale => self.observe_mute(stamp, None),
-            Reading::Taken(at, muted) => {
-                let ms = sampled_at(stamp, arrived, at);
-                if let Some(muted) = muted {
-                    return self.observe_mute(ms, Some((at, muted)));
+            Reading::Taken { read, done, muted } => {
+                let ms = sampled_at(stamp, arrived, read);
+                let done = sampled_at(stamp, arrived, done);
+                match muted {
+                    Some(muted) => self.mute.observe_until(ms, done, Some((read, muted))),
+                    None => self.mute.unreadable(ms, done),
                 }
-                self.mute.unreadable(ms);
                 self.settle_mute(ms)
             }
         }
     }
-    /// Close the evidence after Stop with a reading taken after the last packet.
-    /// Speech that is still not covered stays private.
-    fn finish_mute(
-        &mut self,
-        last: Option<Reading>,
-        stamp: u64,
-        arrived: std::time::Instant,
-    ) -> bool {
-        let mut changed = false;
-        if let Some(reading) = last {
-            changed = self.read_mute(reading, stamp, arrived);
-        }
-        changed |= self.observe_mute(stamp, None);
+    /// Close the evidence after Stop. Speech that no reading covers stays private.
+    fn finish_mute(&mut self, stamp: u64) -> bool {
+        let changed = self.observe_mute(stamp, None);
         self.mute.tracked = false;
         changed
     }
@@ -2439,7 +2436,12 @@ pub async fn run(
                 vec![]
             };
             let mut c = feed.lock().unwrap();
-            let updated = teams.voice && c.read_mute(reader.reading(), stamp, arrived);
+            let mut updated = false;
+            if teams.voice {
+                for reading in reader.readings() {
+                    updated |= c.read_mute(reading, stamp, arrived);
+                }
+            }
             if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
             }
@@ -2495,21 +2497,26 @@ pub async fn run(
     drop(shutdown);
     drop(senders);
     // Teams is read about once a second. Wait for a reading that covers the end.
+    // One that began before Stop can still finish first and show a mute.
     let finish_mute = async {
         let limit = std::time::Instant::now() + Duration::from_secs(2);
-        let last = loop {
-            let reader = reader.as_ref().filter(|_| teams.voice);
-            match reader.map(|r| r.reading()) {
-                Some(Reading::Taken(at, muted)) if at >= arrived => {
-                    break Some(Reading::Taken(at, muted));
+        if let Some(reader) = reader.as_ref().filter(|_| teams.voice) {
+            let mut covered = false;
+            while !covered && std::time::Instant::now() < limit {
+                for reading in reader.readings() {
+                    let mut c = feed.lock().unwrap();
+                    if c.read_mute(reading, stamp, arrived) {
+                        c.checkpoint(&dir);
+                    }
+                    covered |= matches!(reading, Reading::Taken { read, .. } if read >= arrived);
                 }
-                Some(_) if std::time::Instant::now() < limit => {}
-                _ => break None,
+                if !covered {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        }
         let mut c = feed.lock().unwrap();
-        if c.finish_mute(last, stamp, arrived) {
+        if c.finish_mute(stamp) {
             c.checkpoint(&dir);
         }
     };

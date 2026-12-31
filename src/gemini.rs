@@ -280,6 +280,8 @@ impl Audio {
         };
         let p = &first.packet;
         let speech = queue.iter().any(|h| h.voiced);
+        // A preview alone also opens a turn, but its sound is still faint.
+        let detected = self.turns.back().is_some_and(|t| t.voiced > 0);
         if p.source == 0 && !stopping && !speech && audible(p) && self.owed() {
             // Noise from the moment a mute changed can join this session once
             // its speech is answered. That saves a session of its own.
@@ -291,7 +293,7 @@ impl Audio {
         }
         p.source != 0
             || stopping
-            || self.turn_frames > 0 && self.quiet_frames < TAIL_FRAMES
+            || self.turn_frames > 0 && self.quiet_frames < TAIL_FRAMES && detected
             || !audible(p)
             || speech
             || last.packet.ms.saturating_sub(p.ms) >= HOLD_MS
@@ -1186,6 +1188,29 @@ mod tests {
             answer(&mut a, &feed, dir.path(), FINAL, "public");
             assert_eq!(row(&feed, "public"), (!renewed, !renewed, false));
         }
+    }
+
+    // Only the end of a detected phrase may be sent before a mute sample covers it.
+    #[test]
+    fn faint_sound_after_a_preview_waits_for_its_mute_sample() {
+        let (feed, dir) = (Feed::default(), tempfile::tempdir().unwrap());
+        feed.lock().unwrap().mute.tracked = true;
+        let mut a = Audio::default();
+        let queue = |ms| {
+            VecDeque::from([Held {
+                packet: Packet {
+                    source: 0,
+                    ..packet(ms, 8)
+                },
+                voiced: false,
+                at: Instant::now(),
+            }])
+        };
+        hear(&mut a, &[(0, 500)], 500, false);
+        assert!(a.ready(&queue(500), &feed, false));
+        answer(&mut a, &feed, dir.path(), FINAL, "one");
+        answer(&mut a, &feed, dir.path(), INTERIM, "two");
+        assert!(a.turn_frames > 0 && !a.ready(&queue(500), &feed, false));
     }
 
     // A preview rescued after the connection breaks is treated the same way.
