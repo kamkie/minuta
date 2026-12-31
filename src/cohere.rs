@@ -168,7 +168,7 @@ struct Reading {
 impl Reading {
     // Keep an unfinished sentence in the growing preview. Cut in the
     // acoustic gap, not at a proportional character or packet offset.
-    fn sentence_cut(&self) -> Option<(usize, usize)> {
+    fn sentence_cut(&self, quiet_packets: usize) -> Option<(usize, usize)> {
         if self.words.len() != self.text.split_whitespace().count()
             || self
                 .words
@@ -182,13 +182,14 @@ impl Reading {
             let word = s.trim_end_matches(['"', '”', '»', ')', ']']);
             !word.ends_with("...") && word.ends_with(['.', '!', '?', '。', '！', '？'])
         };
-        // A clipped word can acquire punctuation and even end a few packets
-        // early. In that case prefer the latest clear pause, limiting how
-        // much of this window has to stay provisional.
-        let (_, start, end) = *self.words.last()?;
-        let final_stop = end < 7900 && stops(self.text.trim_end());
-        let clipped = end >= 7900 || end >= 7800 && end - start <= 200;
-        if final_stop && !clipped {
+        // A voiced edge can mean that the decoder stopped early, even by
+        // a whole word. Look for an earlier sentence in that case. A single
+        // quiet packet can also occur inside a word close to the edge.
+        const PAUSE_MS: u64 = 300;
+        let last = self.words.last()?.2;
+        let final_stop = last < 7900 && stops(self.text.trim_end());
+        let near_edge = last >= 7900 || quiet_packets <= 1 && 8000 - last < PAUSE_MS;
+        if final_stop && quiet_packets > 0 && !near_edge {
             return None;
         }
         let mut best = None;
@@ -202,17 +203,19 @@ impl Reading {
             }
             let gap = start - *end;
             let word = word.trim();
-            if clipped && gap >= 300 && fallback.is_none() {
-                fallback = Some((i, *end, start));
-            }
-            if final_stop {
-                continue;
-            }
             if stops(word) && !self.continuations.contains(&i) {
                 best = Some((i, *end, start));
                 break;
             }
-            if gap >= longest && (gap >= 350 || gap >= 250 && word.ends_with([',', ':', ';'])) {
+            // With room for a full pause after the last stop, an internal
+            // pause alone is weak evidence for reopening a complete sentence.
+            if near_edge && gap >= PAUSE_MS && fallback.is_none() {
+                fallback = Some((i, *end, start));
+            }
+            if !final_stop
+                && gap >= longest
+                && (gap >= 350 || gap >= 250 && word.ends_with([',', ':', ';']))
+            {
                 longest = gap;
                 best = Some((i, *end, start));
             }
@@ -551,7 +554,7 @@ impl Phrase {
             if self.pcm.len() == 8 * SECOND
                 && self.quiet < 12
                 && can_carry(feed, source, start, end)
-                && let Some((at, samples)) = reading.sentence_cut()
+                && let Some((at, samples)) = reading.sentence_cut(self.quiet)
             {
                 let edge = start + samples as u64 / 24;
                 live::local_final(feed, dir, source, start, edge, &reading.text[..at], true);
@@ -825,17 +828,17 @@ mod tests {
                 ("Szybko".into(), 7600, 8000),
             ],
         };
-        let (at, sample) = r.sentence_cut().unwrap();
+        let (at, sample) = r.sentence_cut(0).unwrap();
         assert_eq!((&r.text[..at], sample), ("trzyma się twardo.", 7300 * 24));
         r.words[3].1 = 7651;
-        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        assert_eq!(r.sentence_cut(0).unwrap().1, 7350 * 24);
         r.text.push('.');
         r.words[3].0.push('.');
-        assert_eq!(r.sentence_cut().unwrap().1, 7350 * 24);
+        assert_eq!(r.sentence_cut(0).unwrap().1, 7350 * 24);
         r.words[3].1 = 6800;
-        assert!(r.sentence_cut().is_none());
+        assert!(r.sentence_cut(0).is_none());
         r.words.clear();
-        assert!(r.sentence_cut().is_none());
+        assert!(r.sentence_cut(0).is_none());
     }
 
     #[test]
@@ -851,26 +854,66 @@ mod tests {
                 ("four.".into(), 7720, 7860),
             ],
         };
-        let (at, samples) = r.sentence_cut().unwrap();
+        let (at, samples) = r.sentence_cut(0).unwrap();
         assert_eq!((&r.text[..at], samples), ("one two", 6600 * 24));
-        // A complete last word, or an earlier stop, still closes the window.
+        // A longer word can also be clipped. Two quiet packets support
+        // the final stop, whereas a single quiet packet can be internal.
         r.words[2].2 = 7350;
         r.words[3].1 = 7350;
-        assert!(r.sentence_cut().is_none());
+        assert_eq!(r.sentence_cut(0), Some((at, samples)));
+        assert_eq!(r.sentence_cut(1), Some((at, samples)));
+        assert!(r.sentence_cut(2).is_none());
         r.words[3].2 = 8000;
         r.words[1].1 = 3750;
         r.words[2].1 = 6690;
-        assert!(r.sentence_cut().is_none());
+        assert!(r.sentence_cut(0).is_none());
         r.words[2].1 = 6700;
-        assert_eq!(r.sentence_cut().unwrap().1, 6550 * 24);
+        assert_eq!(r.sentence_cut(0).unwrap().1, 6550 * 24);
         r.words[1].0 = "other".into();
-        assert!(r.sentence_cut().is_none());
+        assert!(r.sentence_cut(0).is_none());
+    }
+
+    #[test]
+    fn voiced_edge_reopens_an_early_stop_at_a_confirmed_sentence() {
+        for (start, end) in [(7500, 7860), (7010, 7330), (6800, 7160)] {
+            let mut r = Reading {
+                text: "Good. Total 900.".into(),
+                continuations: vec![],
+                ended: true,
+                words: vec![
+                    ("Good.".into(), 0, 4000),
+                    ("Total".into(), 4200, start),
+                    ("900.".into(), start, end),
+                ],
+            };
+            assert_eq!(r.sentence_cut(0), Some((5, 4100 * 24)));
+            for quiet in [2, 4, 11] {
+                assert!(r.sentence_cut(quiet).is_none());
+            }
+            r.continuations.push(0);
+            assert!(r.sentence_cut(0).is_none());
+        }
+    }
+
+    #[test]
+    fn an_internal_pause_alone_does_not_reopen_a_completed_sentence() {
+        let r = Reading {
+            text: "One long sentence.".into(),
+            continuations: vec![],
+            ended: true,
+            words: vec![
+                ("One".into(), 0, 3500),
+                ("long".into(), 4300, 6300),
+                ("sentence.".into(), 6300, 7200),
+            ],
+        };
+        assert!(r.sentence_cut(0).is_none());
     }
 
     async fn split_number_engine() -> Engine {
         let engine = Engine::new(Arc::new(|| Box::pin(async { Err(failed()) })));
         let replies = concat!(
-            r#"{"text":"Total was 200.","ended":true,"words":[["Total",0,4740],["was",5050,7510],["200.",7510,7950]]}"#,
+            r#"{"text":"Total was 200.","ended":true,"words":[["Total",0,4740],["was",5050,7500],["200.",7500,7860]]}"#,
             "\n",
             r#"{"text":"was 245 very very small units.","ended":true}"#,
             "\n",
@@ -966,10 +1009,10 @@ mod tests {
                 ("Lee".into(), 6300, 8000),
             ],
         };
-        let (split, cut) = r.sentence_cut().unwrap();
+        let (split, cut) = r.sentence_cut(0).unwrap();
         assert_eq!((&r.text[..split], cut), ("Next we", 3500 * 24));
         r.words[2].1 = 3260;
-        assert!(r.sentence_cut().is_none());
+        assert!(r.sentence_cut(0).is_none());
 
         // These are simulated Smart Turn responses, indexed by word.
         for (prefix, tail, continues) in [
@@ -983,7 +1026,7 @@ mod tests {
             r.text = format!("{prefix} {tail}");
             r.words = vec![(prefix.into(), 0, 5450), (tail.into(), 5500, 8000)];
             r.continuations = if continues { vec![0] } else { vec![] };
-            assert_eq!(r.sentence_cut().is_none(), continues, "{}", r.text);
+            assert_eq!(r.sentence_cut(0).is_none(), continues, "{}", r.text);
         }
     }
 
