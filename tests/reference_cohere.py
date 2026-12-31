@@ -22,7 +22,11 @@ def safe(s):
 def context(spans, i):
     """Use one adjacent, annotated part of the same utterance, preferring past audio."""
     s = spans[i]
-    for j in (i - 1, i + 1):
+    for step in (-1, 1):
+        j = i + step
+        while (0 <= j < len(spans) and spans[j]["meeting"] == s["meeting"]
+               and spans[j]["channel"] != s["channel"]):
+            j += step
         if not 0 <= j < len(spans):
             continue
         other = spans[j]
@@ -36,6 +40,10 @@ def context(spans, i):
     return None
 
 
+class DecodeFailure(ValueError):
+    """A stable reason for rejecting a decoder result."""
+
+
 def decode(speech, clip, target, language=None):
     import numpy as np
     # Same integer downmix, one-second padding and timestamp request as cohere.py.
@@ -43,57 +51,74 @@ def decode(speech, clip, target, language=None):
     if len(audio) < 16000:
         audio = np.pad(audio, (0, 16000 - len(audio)))
     timed = clip is not target or len(audio) == 8 * 16000
-    result = speech.run(audio, timestamps="word" if timed else "none", language=language)
-    if clip is target:
-        return result.text
-    return owned_text(result, clip, target)
+    try:
+        result = speech.run(audio, timestamps="word" if timed else "none", language=language)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise DecodeFailure("model_error") from exc
+    if clip is not target:
+        return owned_caption(result, clip, target)
+    caption = dict(text=result.text)
+    if timed and result.words:
+        offset = target["start_ms"]
+        caption["words"] = [[w.text, offset + w.t0_ms, offset + w.t1_ms] for w in result.words]
+        try:
+            bilingual.check_text(target, caption)
+        except ValueError:
+            caption["raw_words"] = caption.pop("words")
+    return caption
 
 
-def owned_text(result, clip, target):
+def owned_caption(result, clip, target):
     # Unreliable ownership at the splice cannot replace AUTO.
     if not result.words or bilingual.tokens(result.text) != bilingual.tokens(
             " ".join(w.text for w in result.words)):
-        raise ValueError("incomplete context timing")
+        raise DecodeFailure("incomplete_timing")
     selected = []
     last = clip["start_ms"]
     for word in result.words:
         a, b = clip["start_ms"] + word.t0_ms, clip["start_ms"] + word.t1_ms
-        if not last <= a < b <= clip["end_ms"]:
-            raise ValueError("invalid context timing")
+        if not word.text.strip() or not last <= a < b <= clip["end_ms"]:
+            raise DecodeFailure("invalid_timing")
         last = a
         if a < target["end_ms"] and b > target["start_ms"]:
             if a < target["start_ms"] or b > target["end_ms"]:
-                raise ValueError("word crosses splice")
-            selected.append(word.text.strip())
-    return " ".join(selected)
+                raise DecodeFailure("crosses_splice")
+            selected.append([word.text.strip(), a, b])
+    return dict(text=" ".join(w[0] for w in selected), words=selected)
 
 
 def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
     s = spans[i]
     row = dict(id=s["id"], text=auto, wall_ms=0, cpu_ms=0, lookahead_ms=0)
-    if s["end_ms"] - s["start_ms"] >= 3000:
-        return dict(row, status="long_control")
-    if not safe(s):
-        return dict(row, status="protected")
+    short = s["end_ms"] - s["start_ms"] < 3000
+    protected = not safe(s)
     lang, clip = None, s
+    if mode != "context":
+        row["deadline_ms"] = None if auto_ms is None else s["end_ms"] + auto_ms
+        lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
+        row["strong_language"], _ = decision(s, decisions, None)
+        row["protected_strong_decision"] = protected and row["strong_language"] is not None
+        row["masked_retry"] = protected and short and lang in ("pl", "en") and lang in supported
+    if not short:
+        return dict(row, status="long_control")
+    if protected:
+        return dict(row, status="protected")
     if mode == "context":
         clip = context(spans, i)
         if not clip:
             return dict(row, status="no_context")
         row.update(lookahead_ms=clip["end_ms"] - s["end_ms"], clip=[clip["start_ms"], clip["end_ms"]])
     else:
-        row["deadline_ms"] = None if auto_ms is None else s["end_ms"] + auto_ms
-        lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
         if lang not in ("pl", "en") or lang not in supported:
             return dict(row, status="abstained")
         row["requested_language"] = lang
     try:
-        text = measure(row, lambda: run(clip, s, lang))
-    except (RuntimeError, ValueError, OSError) as exc:
-        return dict(row, status="failed", failure=type(exc).__name__)
-    if not text.strip():
+        caption = measure(row, lambda: run(clip, s, lang))
+    except DecodeFailure as exc:
+        return dict(row, status="failed", failure=str(exc))
+    if not bilingual.tokens(caption["text"]):
         return dict(row, status="empty")
-    return dict(row, text=text, status="retried")
+    return dict(row, **caption, status="retried")
 
 
 def compare(s, base, candidate):
@@ -112,6 +137,9 @@ def compare(s, base, candidate):
 
 def summary(rows):
     return dict(rows=len(rows), status=Counter(r["status"] for r in rows),
+                failures=Counter(r["failure"] for r in rows if "failure" in r),
+                protected_strong_decision=sum(r.get("protected_strong_decision", False) for r in rows),
+                masked_retry=sum(r.get("masked_retry", False) for r in rows),
                 evidence=Counter(r["evidence"] for r in rows if "evidence" in r),
                 outcomes=Counter(r["outcome"] for r in rows),
                 retried_outcomes=Counter(r["outcome"] for r in rows if r["status"] == "retried"),
@@ -150,13 +178,19 @@ def replay(spans, decisions, supported, run, wrong_language_control=False, offli
                    for s in spans}
     for i, s in enumerate(spans):
         baseline = dict(id=s["id"], status="auto")
-        text = measure(baseline, lambda: run(s, s, None))
-        baseline["text"] = text
+        caption = measure(baseline, lambda: run(s, s, None))
+        baseline.update(caption)
+        text = caption["text"]
         for mode, rows in variants.items():
             evidence = swapped if mode == "wrong_language" else decisions
             row = baseline if mode == "auto" else retry(
                 spans, i, text, mode, evidence, supported, run, None if offline_labels else baseline["wall_ms"])
             row.update(compare(s, text, row["text"]), changed=row["text"] != text)
+            if not row["changed"] and "words" in baseline:
+                row["words"] = baseline["words"]
+                row["timing_source"] = "auto"
+            elif "words" in row:
+                row["timing_source"] = mode
             rows.append(row)
         print(f"{i+1}/{len(spans)} {s['id']}", flush=True)
     return variants

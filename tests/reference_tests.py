@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_cohere as cohere
@@ -28,14 +29,78 @@ class Cohere(unittest.TestCase):
                        dict(activity=[[800, 1150, "B"]]), dict(word_speakers=["A", "B"])):
             self.assertIsNone(cohere.context([left, right | change], 0), change)
 
+    def test_other_channel_does_not_hide_touching_context(self):
+        rows = [span(), span(id="mic", channel="mic", start_ms=500, end_ms=700),
+                span(id="b", start_ms=800, end_ms=1500)]
+        self.assertEqual(cohere.context(rows, 0)["end_ms"], 1500)
+        self.assertEqual(cohere.context(rows, 2)["start_ms"], 0)
+        self.assertIsNone(cohere.context(rows, 1))
+        rows[2]["speaker"] = "B"
+        self.assertIsNone(cohere.context(rows, 0))
+
     def test_timing_owns_only_complete_target_words(self):
         result = SimpleNamespace(text="Tak tak", words=[
             SimpleNamespace(text="Tak", t0_ms=0, t1_ms=400),
             SimpleNamespace(text="tak", t0_ms=800, t1_ms=1300)])
-        self.assertEqual(cohere.owned_text(result, span(end_ms=1500), span()), "Tak")
+        self.assertEqual(cohere.owned_caption(result, span(end_ms=1500), span()),
+                         dict(text="Tak", words=[["Tak", 0, 400]]))
         result.words[1].t0_ms = 780
-        with self.assertRaises(ValueError):
-            cohere.owned_text(result, span(end_ms=1500), span())
+        with self.assertRaisesRegex(cohere.DecodeFailure, "crosses_splice"):
+            cohere.owned_caption(result, span(end_ms=1500), span())
+        result.words[1].t0_ms = 1400
+        with self.assertRaisesRegex(cohere.DecodeFailure, "invalid_timing"):
+            cohere.owned_caption(result, span(end_ms=1500), span())
+        result.words.clear()
+        with self.assertRaisesRegex(cohere.DecodeFailure, "incomplete_timing"):
+            cohere.owned_caption(result, span(end_ms=1500), span())
+
+    def test_bad_audio_aborts_but_decoder_error_preserves_auto(self):
+        speech = MagicMock()
+        speech.run.side_effect = ValueError("decoder details")
+        def retry():
+            return cohere.retry([span()], 0, "original", "explicit", {"a": span(strong=True)},
+                                ["pl"], lambda *args: cohere.decode(speech, *args))
+
+        with patch.dict(sys.modules, {"numpy": MagicMock()}), patch.object(cohere.bilingual, "pcm16") as pcm:
+            row = retry()
+            self.assertEqual((row["text"], row["failure"]), ("original", "model_error"))
+            pcm.side_effect = ValueError("truncated span")
+            with self.assertRaisesRegex(ValueError, "truncated span"):
+                retry()
+            pcm.side_effect = FileNotFoundError()
+            with self.assertRaises(FileNotFoundError):
+                retry()
+
+    def test_timed_auto_survives_replay_and_partial_scoring(self):
+        s = span(split="tune", kind="synthetic", start_ms=900, end_ms=8900,
+                 switch_from="en", words=[["Tak", 1000, 1400], ["tak", 4100, 4300]])
+        speech, np = MagicMock(), MagicMock()
+        audio = np.frombuffer.return_value.astype.return_value.__truediv__.return_value
+        audio.__len__.return_value = 8 * 16000
+        result = SimpleNamespace(text=s["text"], words=[
+            SimpleNamespace(text=w, t0_ms=a-900, t1_ms=b-900) for w, a, b in s["words"]])
+        speech.run.return_value = result
+        with patch.dict(sys.modules, {"numpy": np}), patch.object(cohere.bilingual, "pcm16"):
+            variants = cohere.replay([s], {}, [], lambda *args: cohere.decode(speech, *args))
+            speech.run.assert_called_once_with(audio, timestamps="word", language=None)
+            result.words[0].t0_ms = -1
+            invalid = cohere.decode(speech, s, s)
+            self.assertNotIn("words", invalid)
+            self.assertIn("raw_words", invalid)
+        for rows in variants.values():
+            self.assertEqual(rows[0]["words"], s["words"])
+            self.assertEqual(rows[0]["timing_source"], "auto")
+        for report in cohere.score_variants([s], variants).values():
+            window = report["common_support"]["tune/synthetic"]["all"]["first_3s"]
+            self.assertEqual((window["scored"], window["words"], window["errors"]), (1, 1, 0))
+
+    def test_changed_text_cannot_inherit_auto_times(self):
+        def decode(clip, target, lang):
+            return dict(text="New") if lang else dict(text="Old", words=[["Old", 0, 400]])
+
+        variants = cohere.replay([span()], {"a": dict(language="pl", strong=True)}, ["pl"], decode)
+        self.assertNotIn("words", variants["explicit"][0])
+        self.assertTrue(variants["explicit"][0]["changed"])
 
     def test_retry_uses_independent_decision_or_keeps_auto(self):
         def retry(s, p, run=self.fail):
@@ -48,13 +113,10 @@ class Cohere(unittest.TestCase):
         for s in (span(end_ms=3000), span(language="mixed"), span(language="de"), span(tags=["overlap"])):
             self.assertEqual(retry(s, span(strong=True))["text"], "original")
 
-        def failed(*args):
-            raise RuntimeError()
-
-        for run in (failed, lambda *args: ""):
+        for run in (lambda *args: dict(text=""), lambda *args: dict(text="...")):
             self.assertEqual(retry(span(), span(strong=True), run)["text"], "original")
         prediction = dict(language="en", strong=True)
-        self.assertEqual(retry(span(), prediction, lambda s, t, lang: lang)["text"], "en")
+        self.assertEqual(retry(span(), prediction, lambda s, t, lang: dict(text=lang))["text"], "en")
 
     def test_repeats_and_ties(self):
         for text, expected in [("tak tak", "helped"), ("tak", "unchanged"),
@@ -66,6 +128,21 @@ class Cohere(unittest.TestCase):
         self.assertEqual(cohere.decision(span(), labels, 830), ("en", "after_span"))
         self.assertEqual(cohere.decision(span(), labels, 829), (None, "stale"))
         self.assertEqual(cohere.decision(span(), labels, None), ("en", "after_span"))
+
+    def test_protected_decisions_show_long_and_stale_controls_separately(self):
+        spans = [span(language="mixed"), span(id="b", language="de"),
+                 span(id="c", language="mixed", end_ms=4000), span(id="d", language="silence")]
+        labels = {key: dict(language="pl", strong=True) for key in ("a", "b", "c")}
+        labels["b"]["detected_ms"] = 900
+        rows = [cohere.retry(spans, i, "original", "explicit", labels, ["pl"], self.fail)
+                for i in range(len(spans))]
+        self.assertEqual([r["strong_language"] for r in rows], ["pl", "pl", "pl", None])
+        self.assertEqual(rows[1]["evidence"], "stale")
+        for r in rows:
+            r.update(changed=False, outcome="unchanged")
+        report = cohere.summary(rows)
+        self.assertEqual(report["protected_strong_decision"], 3)
+        self.assertEqual(report["masked_retry"], 1)
 
     def test_scored_windows_show_standalone_and_common_denominators(self):
         rows = [span(split="tune", kind="synthetic", end_ms=4000, switch_from="en",
@@ -87,7 +164,7 @@ class Cohere(unittest.TestCase):
         def decode(clip, target, lang):
             if target["id"] == "b":
                 self.assertIsNone(lang)
-            return "Wrong" if lang == "en" else target["text"]
+            return dict(text="Wrong" if lang == "en" else target["text"])
 
         labels = {"a": dict(language="pl", strong=True), "b": dict(language="en", strong=True)}
         variants = cohere.replay(rows, labels, ["pl", "en"], decode, True)
@@ -132,6 +209,28 @@ class Alignment(unittest.TestCase):
         self.assertEqual(gate(span(activity=[[0, 320, "A"], [320, 640, "B"]]),
                               "Tak tak", "live")[0], "mixed")
 
+    def test_live_requires_exclusive_milliseconds_even_with_duplicate_activity(self):
+        for boundary, expected in [(319, "not_mixed"), (320, "mixed")]:
+            s = span(activity=[[0, 480, "A"], [0, 450, "A"], [boundary, 800, "B"]])
+            gate, _ = wx.eligibility(s, "One two", "live")
+            self.assertEqual(gate, expected)
+            self.assertEqual(wx.bilingual.live_alignment(s, "One two"),
+                             "candidate" if expected == "mixed" else "bypass")
+
+    def test_offline_filters_runs_before_bridging_and_clipping(self):
+        s = span(end_ms=2400, activity=[[0, 1040, "A"], [1040, 1200, "B"], [1200, 2400, "A"]])
+        gate, data = wx.eligibility(s, "One two", "offline")
+        self.assertEqual((gate, data["frames"]), ("not_mixed", [1] * 30))
+        self.assertEqual(list(wx.filtered_runs([(0, 4), (7, 11), (12, 14), (15, 19)])),
+                         [(0, 4), (4, 11), (15, 19)])
+        prior = self.row | dict(offline_activity=[[0, 640, "A"], [640, 800, "B"]])
+        self.assertEqual(wx.eligibility(prior, "One two", "offline")[0], "prior")
+        following = span(id="b", start_ms=800, end_ms=960, activity=[[800, 960, "B"]])
+        for other, expected in [(following, "mixed"), (following | dict(track=1), "prior"),
+                                (following | dict(meeting="z"), "prior")]:
+            cache = wx.offline_timelines([prior, other])
+            self.assertEqual(wx.eligibility(prior, "One two", "offline", cache)[0], expected)
+
     def test_missing_model_then_same_frozen_words_succeed(self):
         for path in ("live", "offline"):
             result = self.compare(path)
@@ -168,6 +267,20 @@ class Alignment(unittest.TestCase):
         self.assertEqual(summary["forced"]["rows"], 1)
         self.assertEqual(summary["eligible"]["rows"], 1)
         self.assertEqual(summary["eligibility"]["bypassed"], 2)
+
+    def test_timing_probes_cannot_score_impossible_speaker_choices(self):
+        for path in ("live", "offline"):
+            solo = self.row | dict(activity=[[0, 800, "A"]])
+            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, span())]
+            sample = wx.summarize(rows)["forced"]
+            self.assertEqual(sample["activity"], {"missing": 1, "single_voice": 1})
+            self.assertEqual(sample["control"]["timed"], 4)
+            self.assertEqual(sample["control"]["attribution_words"], 0)
+            self.assertEqual(sample["control"]["unknown"], 0)
+            overlap = self.row | dict(activity=[[0, 800, "A"], [0, 800, "B"]])
+            result = self.compare(path, "pl", s=overlap, probe=True)
+            self.assertEqual(result["activity_kind"], "no_exclusive_voice")
+            self.assertNotIn("attribution_words", result["control"])
 
     def test_word_mismatch_missing_and_reversed_times(self):
         self.raw[1]["word"] = "other"

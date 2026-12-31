@@ -12,6 +12,8 @@ The first run measures potential benefit with reference language. The second tak
 
 The replay assumes AUTO starts at span end. A decision received by the end of that measured decode can be used without waiting. The `evidence` counts distinguish arrivals during the span, during AUTO, stale decisions, abstentions and untimed inputs. Untimed labels test quality only. Host load can move this simulated deadline. Add `--offline-labels` to test quality with every strong decision available, regardless of arrival time.
 
+The explicit arms record `strong_language` before applying the deadline and annotation mask. The `protected_strong_decision` count includes strong, unconflicted decisions on protected material, even long controls or stale decisions. The narrower `masked_retry` count includes only short spans that would have triggered a supported retry without the mask. Read these alongside the outcomes when estimating how much protection the annotations provide.
+
 Add `--wrong-language-control` for a separate `wrong_language.json` stress test that deliberately swaps Polish and English labels on eligible speech. Include an annotated 300 ms reply and a silence control. Silence stays on AUTO even when a supplied policy predicts a language. Exclude the deliberately wrong labels from policy quality estimates.
 
 ## Three paired files
@@ -19,6 +21,10 @@ Add `--wrong-language-control` for a separate `wrong_language.json` stress test 
 * `auto.json` contains the first decode of each span with the released integer resampling, padding, four threads and timestamp setting. The model warms on silence. This measures raw final recognition before cut selection or correction.
 * `context.json` adds one touching span, preferring preceding audio, on the same meeting, file, track, channel, speaker and language. The combined clip must fit eight seconds. An annotated switch at the join disqualifies it. Word times select only complete target words. Missing or crossing times, a failed call or an empty result preserve AUTO. Future audio incurs the recorded lookahead.
 * `explicit.json` retries the original samples once with a supported language. Neither alternative feeds back into the detector. Both keep spans of at least three seconds as controls and protect mixed, ambiguous, silent, unknown, manual, conflicting, interrupted and overlapping material. Use tags `manual`, `conflict`, `interruption` and `overlap` for these controls.
+
+AUTO requests word timing on eight-second clips. The replay validates absolute word times and keeps them on every arm retaining the same text. Invalid times remain diagnostic `raw_words`. A changed context caption can supply its own complete target words. Check `timing_source` for the origin. Shorter untimed captions can still leave partial windows unscored.
+
+The `failures` counts distinguish `model_error`, `incomplete_timing`, `invalid_timing` and `crosses_splice`. The `empty` status includes punctuation-only retries. These outcomes preserve AUTO. Unreadable or truncated input aborts the run.
 
 Inspect `paired` by split and kind, then first replies, Polish-only meetings, individual meetings and fixture tags. `retried_outcomes` excludes bypasses and failures. A changed tie has equal edit distance but different text. Missing and extra tokens are multiset differences, including substitutions. Review the changed IDs against audio for translation, transliteration, cut losses and spurious repeats. Automatic counts cannot resolve those judgments.
 

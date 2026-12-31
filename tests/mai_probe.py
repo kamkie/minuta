@@ -17,6 +17,7 @@ MODEL = "microsoft/mai-transcribe-2.5"
 HOST = "openrouter.ai"
 ROUTE = "/api/v1/audio/transcriptions"
 TIMEOUT = 65  # seconds, allowing for the documented 60 s upstream timeout
+EXCERPT_LIMIT = 1024
 PROFILES = {"personal": "MINUTA_OPENROUTER_PERSONAL", "work": "MINUTA_OPENROUTER_WORK"}
 
 
@@ -54,17 +55,21 @@ def number(value):
 
 def decode_reply(raw, key, event):
     """Keep the contract fields, without copying headers or arbitrary provider metadata."""
+    def excerpt(text):
+        return text.replace(key, "[redacted]")[:EXCERPT_LIMIT]
+
     try:
         reply = json.loads(raw)
     except (ValueError, RecursionError):
         event["reason"] = "invalid JSON response"
         event["response_bytes"] = len(raw)
+        event["response_excerpt"] = excerpt(raw.decode("utf-8", errors="replace"))
         return None
     if not isinstance(reply, dict):
         event["reason"] = "expected a JSON object"
         return None
 
-    def fields(row, names):
+    def fields(row, names, handled=(), *, metadata=False):
         if not isinstance(row, dict):
             return {}
         result = {}
@@ -72,22 +77,36 @@ def decode_reply(raw, key, event):
             if name in row:
                 value = row[name]
                 if isinstance(value, str):
-                    value = value.replace(key, "[redacted]")
+                    value = excerpt(value) if metadata else value.replace(key, "[redacted]")
                 elif isinstance(value, float) and not math.isfinite(value):
                     value = str(value)
                 elif isinstance(value, (list, dict)):
-                    value = None
+                    # Preserve a non-scalar type so malformed words cannot be
+                    # mistaken for ordinary text or absent speaker labels.
+                    value = {"type": "object" if isinstance(value, dict) else "array"}
                 result[name] = value
+        if not metadata:
+            dropped = [excerpt(name) for name in row if name not in names and name not in handled
+                       and name.lower() not in ("headers", "authorization", "request_headers", "metadata")]
+            if dropped:
+                result["dropped_fields"] = dropped
         return result
 
-    data = fields(reply, ("duration", "text", "language"))
+    data = fields(reply, ("duration", "text", "language"), ("words", "segments", "error", "usage"))
     for name in ("words", "segments"):
         if isinstance(reply.get(name), list):
             data[name] = [fields(row, ("word", "text", "start", "end", "speaker", "speaker_label"))
                           for row in reply[name]]
+        elif name in reply:
+            value = reply[name]
+            data[name] = None if value is None else {"type": type(value).__name__}
     if "error" in reply or event["http"] != 200:
         error = reply.get("error", reply)
         data["error"] = fields({"message": error} if isinstance(error, str) else error, ("code", "message"))
+        if isinstance(error, dict):
+            details = fields(error.get("metadata"), ("raw", "provider_name", "provider_code"), metadata=True)
+            if details:
+                data["error"]["metadata"] = details
     data["usage"] = fields(reply.get("usage"), ("seconds", "cost"))
     event["response"] = data
     return data
@@ -96,7 +115,10 @@ def decode_reply(raw, key, event):
 def reading(reply, span, attempt):
     """Use one clock per request. Never promote a provider index to a meeting identity."""
     text = reply.get("text")
-    if not isinstance(text, str) or not isinstance(reply.get("words"), list):
+    rows = reply.get("words")
+    if isinstance(text, str) and not text.strip() and rows is None:
+        rows = []
+    if not isinstance(text, str) or not isinstance(rows, list):
         raise ValueError("expected text and word array")
     start = span["start_ms"]
     if "duration" in reply:
@@ -104,7 +126,7 @@ def reading(reply, span, attempt):
         if not number(duration) or round(duration * 1000) != span["end_ms"] - start:
             raise ValueError("duration differs from uploaded span")
     words, speakers, unrecognized = [], [], []
-    for i, row in enumerate(reply["words"]):
+    for i, row in enumerate(rows):
         word, a, b = row.get("word"), row.get("start"), row.get("end")
         if not isinstance(word, str) or not word.strip() or not number(a) or not number(b):
             raise ValueError(f"word {i} has invalid text or timestamps")
