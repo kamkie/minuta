@@ -63,6 +63,41 @@ fn repeats(statement: &str, quote: &str) -> bool {
     })
 }
 
+// A protected excerpt can wrap. A subsequent wikilink, citation or paragraph
+// starts independent Markdown and its closing brackets belong to that text.
+fn after_private<'a>(body: &'a str, row: &TranscriptTurn) -> &'a str {
+    let end = [
+        "[[",
+        "\n\n",
+        "\r\n\r\n",
+        crate::store::NOTE_MARKER,
+        crate::store::DETAIL_MARKER,
+    ]
+    .iter()
+    .filter_map(|s| body.find(s))
+    .min()
+    .unwrap_or(body.len());
+    let excerpt = &body[..end];
+    if let Some(close) = excerpt.find("]]") {
+        return &body[close + 2..];
+    }
+    // With no closer, restore prose after an exact reading even if the
+    // model reflowed the words. Otherwise withhold the ambiguous fragment.
+    let matched = [row.visible(), &row.raw_text, &row.display_text]
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .filter_map(|text| {
+            let tail = text.split_whitespace().try_fold(excerpt, |rest, word| {
+                let tail = rest.trim_start().strip_prefix(word)?;
+                (tail.is_empty() || tail.starts_with(char::is_whitespace)).then_some(tail)
+            })?;
+            Some(excerpt.len() - tail.len())
+        })
+        .max();
+    let cut = matched.unwrap_or_else(|| excerpt.trim_end_matches(['\n', '\r']).len());
+    body[cut..].trim_start_matches([' ', '\t'])
+}
+
 impl Citations<'_> {
     // Find the physical row(s) that supplied the words, independently of
     // which row is currently visible. Turn IDs need not be chronological.
@@ -233,14 +268,7 @@ impl Citations<'_> {
                         .is_some_and(|line| crate::live::muted_line(line)))
             {
                 unresolved.push(json!({"turn_id":id,"quote":""}));
-                rest = match body.split_once("]]") {
-                    Some((excerpt, tail)) if !excerpt.contains("[[t") => tail,
-                    _ => {
-                        let end = body.find(['\n', '\r']).unwrap_or(body.len());
-                        let next = body[..end].find("[[t").unwrap_or(end);
-                        &body[next..]
-                    }
-                };
+                rest = after_private(body, &self.rows[i]);
                 continue;
             }
             // A broken opener cannot consume another reference or the prose

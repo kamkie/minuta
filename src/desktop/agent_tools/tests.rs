@@ -3331,6 +3331,82 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
+    use crate::store;
+    let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);
+    live.rows[0].private_audio = true;
+    live.transcript = live
+        .transcript
+        .replace("[00:01] Ada", &format!("[00:01] {}", crate::live::MUTED));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: crate::desktop::tests::ID.into(),
+            title: "Survey".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    for (id, excerpt) in [(1, "Private excerpt"), (2, "Muted excerpt")] {
+        let body = format!(
+            "Before [[t{id}:\n{excerpt}\n[[t3:Shared]] today.\nNext [[t{id}:Hidden\r\ncanary\r\n\r\nPublic [[Notes]] page.\nLast [[t{id}:{} · public words [[t3:Shared]] here.",
+            excerpt.replace(' ', "\n")
+        );
+        let rev = live.rev("note_rev");
+        let reply = note(
+            &mut live,
+            rev,
+            json!([{
+                "op":"upsert_section","layer":"details","heading":"Survey","section_id":"lot","markdown":body
+            }]),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let errors = reply["results"][0]["unresolved_sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(errors.len(), 3);
+        assert!(
+            errors
+                .iter()
+                .all(|e| e["turn_id"] == id && e["quote"] == "")
+        );
+        assert!(!reply.to_string().contains("canary") && !reply.to_string().contains(excerpt));
+        let whole = format!(
+            "## TL;DR\n\nUpdate.\n\n<!-- minuta:note -->\n\n### Site\n\nShared.\n\n<!-- minuta:details -->\n\n### Survey\n\n{body}"
+        );
+        for saved in [
+            live.engine.note.summary(),
+            crate::desktop::render_details(&whole, &live.transcript, &live.rows),
+        ] {
+            std::fs::write(dir.join("summary.md"), &saved).unwrap();
+            store::export(dir).unwrap();
+            let export = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+            assert!(
+                export.contains(&saved) && !export.contains("canary") && !export.contains("Hidden"),
+                "{export}"
+            );
+            // The archive appends the original transcript independently.
+            assert_eq!(export.matches(excerpt).count(), 1, "{export}");
+            assert!(
+                !saved.contains("excerpt") && !saved.contains("[[t"),
+                "{saved}"
+            );
+            assert!(
+                saved.contains("Before \nShared (00:02–00:03) today.")
+                    && saved.contains("Public [[Notes]] page.")
+                    && saved.contains("public words Shared (00:02–00:03) here."),
+                "{saved}"
+            );
+        }
+    }
+}
+
+#[test]
 fn timeline_citations_redact_private_markers_before_recovery_and_receipts() {
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);
     live.rows[0].private_audio = true;
