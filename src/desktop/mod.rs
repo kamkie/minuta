@@ -52,7 +52,7 @@ use crate::{
 use assistant::Hint;
 use gpui_kit::{
     assets::{Assets, IconName as Glyph},
-    base::{SelectableText, TextSelectionHandle},
+    base::SelectableText,
     component::{
         ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
@@ -336,7 +336,6 @@ struct Desktop {
     transcript: String,
     lines: std::rc::Rc<Vec<String>>,
     list: ListState,
-    selection: TextSelectionHandle,
     summary: String,
     questions: Vec<store::Question>,
     reply: Option<usize>,
@@ -652,7 +651,6 @@ impl Desktop {
             transcript: String::new(),
             lines: Default::default(),
             list,
-            selection: TextSelectionHandle::new("", cx),
             summary: String::new(),
             questions: vec![],
             reply: None,

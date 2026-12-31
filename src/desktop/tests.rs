@@ -3720,8 +3720,20 @@ fn split_turn_menu_sits_below_the_dialogue(cx: &mut TestAppContext) {
         assert_eq!(split.label(), Some("Edit whole turn"));
         let (menu, plain) = (split.bounds(), w.find(("speaker", 1usize)).bounds());
         let row = entity.read(cx).list.bounds_for_item(0).unwrap();
-        // Two lines of dialogue come first, and the menu leaves no gap
-        // in the speaker column.
+        assert!(w.find_all(("original", 1usize)).is_empty());
+        let first = w.find(("part-body", 0usize)).bounds();
+        let last = w.find(("caption-body", 1usize)).bounds();
+        assert_eq!(first.left(), last.left());
+        assert_eq!(menu.left(), last.left());
+        w.drag(
+            gpui_kit::point(first.left() + px(1.), first.center().y),
+            gpui_kit::point(last.right() - px(2.), last.center().y),
+            cx,
+        );
+        assert_eq!(
+            gpui_kit::base::TextSelection::selected_text(w, cx),
+            "Who pays?\nWe do.\nAgreed"
+        );
         assert!(menu.top() >= row.top() + px(44.), "{menu:?} in {row:?}");
         assert!(menu.bottom() <= row.bottom() && plain.top() >= row.bottom());
         w.click(("speaker", 0usize), cx);
@@ -3784,12 +3796,25 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                     "[00:01] Ja · One\n",
                     "[00:02] Ada · Two\n",
                     "[00:03] Speaker 2 (?) · Three\n",
-                    "[00:04] A very long speaker name for truncation · Four"
+                    "[00:04] A very long speaker name for truncation · Four\n",
+                    "[00:05] Rozmówcy · Five Two Seven"
                 );
                 entity.update(cx, |v, cx| {
                     v.sidebar = false;
                     v.recording = live;
-                    v.captions(text.into(), cx);
+                    let mut turns = crate::store::TranscriptTurn::legacy(text);
+                    turns[4].dialogue = [
+                        (5000, "Ada", "Five "),
+                        (6000, "Bo", "Two "),
+                        (7000, "Ada", "Seven"),
+                    ]
+                    .map(|(start, speaker, text)| crate::store::SpeakerPart {
+                        start,
+                        speaker: speaker.into(),
+                        text: text.into(),
+                    })
+                    .into();
+                    v.update_captions(text.into(), turns, cx);
                     if live {
                         v.meter["preview"] = serde_json::json!("Ja · Draft");
                         v.click(A::Follow, w, cx);
@@ -3801,6 +3826,8 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                 w.render_frame(cx);
                 let name = w.find(("speaker-label", 0usize)).bounds().left();
                 let words = w.find(("caption-body", 0usize)).bounds().left();
+                assert!(w.find_all(("original", 5usize)).is_empty());
+                assert_eq!(w.find(("part-body", 0usize)).bounds().left(), words);
                 entity.update(cx, |v, cx| {
                     let mut turns = (*v.turns).clone();
                     turns[1].correction = Some(crate::store::Correction {
@@ -3811,6 +3838,7 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                         confidence: 0.99,
                         source: "memory".into(),
                     });
+                    turns[4].correction = turns[1].correction.clone();
                     v.update_captions(text.into(), turns, cx);
                     cx.notify();
                 });
@@ -3822,6 +3850,26 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                 let badge = w.find(("original", 2usize)).bounds();
                 assert!(badge.left() >= w.find(("speaker", 1usize)).bounds().right());
                 assert!(badge.right() <= words);
+                let time = w.find(("caption-time", 0usize)).bounds().left();
+                assert!(w.find_all(("caption-time", 4usize)).is_empty());
+                for (j, (stamp, label)) in [("00:05", "Ada"), ("00:06", "Bo"), ("00:07", "Ada")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let part_time = w.find(("part-time", j));
+                    assert_eq!(part_time.label(), Some(stamp));
+                    assert_eq!(part_time.bounds().left(), time);
+                    let speaker = w.find(("part-speaker", j));
+                    assert_eq!(speaker.label(), Some(label));
+                    assert_eq!(speaker.bounds().left(), name);
+                    assert_eq!(w.find(("part-body", j)).bounds().left(), words);
+                }
+                assert_eq!(w.find_all(("original", 5usize)).len(), 1);
+                let mixed = w.find(("original", 5usize)).bounds();
+                let edit = w.find(("speaker", 4usize)).bounds();
+                assert_eq!(mixed.left(), badge.left());
+                assert_eq!(mixed.top(), edit.top());
+                assert_eq!(edit.left(), words);
                 if live {
                     assert_eq!(w.find(("draft-text", 0usize)).bounds().left(), words);
                 }

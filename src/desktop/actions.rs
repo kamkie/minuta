@@ -538,7 +538,7 @@ impl Desktop {
         &mut self,
         text: String,
         rows: impl Into<Arc<Vec<store::TranscriptTurn>>>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         let rows = rows.into();
         if self.transcript == text && self.turns == rows {
@@ -736,9 +736,6 @@ impl Desktop {
             self.list.remeasure_items(same..lines.len());
         } else {
             self.list.splice(same..self.lines.len(), lines.len() - same);
-            if same == 0 && self.lines.is_empty() {
-                self.selection = TextSelectionHandle::new("", cx);
-            }
         }
         self.turns = rows;
         self.lines = std::rc::Rc::new(lines);
