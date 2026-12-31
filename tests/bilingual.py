@@ -179,7 +179,8 @@ def word_score(span, prediction, start, end):
         counts["prediction_unavailable"] = 1
         counts["unscored_words"] = len(ref)
     else:
-        counts.update(scored=1, words=len(ref), errors=errors(ref, hyp))
+        counts.update(scored=1, words=len(ref), errors=errors(ref, hyp),
+                      exact=int(ref == hyp), omissions=int(bool(ref) and not hyp))
     counts["partial_unscored"] = int(partial and not counts["scored"])
     return counts
 
@@ -291,10 +292,10 @@ def summarize(samples, has_language):
                 "switches immediate missed late first_replies reply_labeled reply_correct false_switches exposure_ms").split():
         counts.setdefault(key, 0)
     if not has_language:
-        for key in ("correct", "immediate", "missed", "reply_correct", "false_switches"):
+        for key in ("correct", "immediate", "missed", "late", "reply_correct", "false_switches"):
             counts[key] = None
     for group in (words, first):
-        for key in ("rows", "scored", "words", "errors", "reference_unavailable",
+        for key in ("rows", "scored", "words", "errors", "exact", "omissions", "reference_unavailable",
                     "prediction_unavailable", "unscored_words", "partial", "partial_unscored"):
             group.setdefault(key, 0)
         group["wer"] = ratio(group["errors"], group["words"])
@@ -326,6 +327,8 @@ def score(spans, predictions):
                     "channel/" + s["channel"]]
             if pl_only:
                 keys.append("pl_only")
+            if s.get("first_reply"):
+                keys.append("first_reply")
             if "switch_from" in s:
                 keys.append("direction/" + s["switch_from"] + "-" + s["language"])
             keys.extend("tag/" + t for t in sorted(set(s.get("tags", []))))
@@ -430,6 +433,18 @@ def selector_worker():
     print(json.dumps([importlib.metadata.version("lingua-language-detector"), choices]))
 
 
+def live_alignment(span, text):
+    """Eligibility proxy using annotated activity in place of measured live frames."""
+    if span["channel"] != "system" or len(text.split()) < 2:
+        return "bypass"
+    if "activity" not in span:
+        return "unknown"
+    activity = Counter()
+    for a, b, speaker in span["activity"]:
+        activity[speaker] += b - a
+    return "candidate" if sum(ms >= 320 for ms in activity.values()) > 1 else "bypass"
+
+
 def auto(spans, home, languages):
     settings = dict(mode="AUTO", threads=4, languages=languages, os=platform.platform(),
                     revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
@@ -445,18 +460,8 @@ def auto(spans, home, languages):
         creationflags=subprocess.CREATE_NO_WINDOW)
     settings["lingua"], choices = json.loads(data)
     for s, p in zip(spans, predictions):
-        if p["id"] in choices:
-            p.update(choices[p["id"]])
-            activity = Counter()
-            for a, b, speaker in s.get("activity", []):
-                activity[speaker] += b - a
-            if len(p["text"].split()) < 2:
-                p["live_alignment"] = "bypass"
-            elif "activity" not in s:
-                p["live_alignment"] = "unknown"
-            else:
-                mixed = sum(ms >= 320 for ms in activity.values()) > 1
-                p["live_alignment"] = "candidate" if mixed else "bypass"
+        p.update(choices.get(p["id"], {}))
+        p["live_alignment"] = live_alignment(s, p["text"])
     return dict(variant="auto", settings=settings, predictions=predictions)
 
 

@@ -8,6 +8,8 @@ Some checks use configured accounts, send speech or text to a provider, consume 
 
 ## Speech and devices
 
+Use the [local bilingual replay](BILINGUAL.md) to compare Polish and English switches, first replies, fixed-duration crops and whole meetings against Cohere AUTO. It includes a Windows speech sample and a model-free scoring test.
+
 For a short Windows output recording, set `MINUTA_TEST_HOME` to a directory containing the Whisper runtime and run `cargo test --locked --release record_and_resume_loopback -- --ignored`. To see how soon capture starts and when Cohere becomes ready, point `MINUTA_TEST_HOME` to a folder containing the Cohere runtime and run `cargo test --locked --release capture_starts_before_the_local_model -- --ignored --nocapture`. It makes three short recordings of the default output and deletes them.
 
 | Command | What it exercises |
