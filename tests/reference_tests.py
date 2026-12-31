@@ -143,6 +143,22 @@ class Cohere(unittest.TestCase):
         report = cohere.summary(rows)
         self.assertEqual(report["protected_strong_decision"], 3)
         self.assertEqual(report["masked_retry"], 1)
+        self.assertEqual(report["evidence"], {})
+        self.assertEqual(report["control_evidence"], {"untimed": 2, "stale": 1, "abstained": 1})
+
+    def test_arrival_counts_cover_retry_candidates_even_when_they_abstain(self):
+        spans = [span(id=key) for key in ("a", "b", "c")] + [
+            span(id="d", end_ms=3000), span(id="e", language="mixed")]
+        labels = {key: dict(language="pl", strong=True, detected_ms=ms)
+                  for key, ms in (("a", 810), ("b", 830), ("d", 3001), ("e", 900))}
+        rows = [cohere.retry(spans, i, "original", "explicit", labels, ["pl"],
+                             lambda *args: dict(text="original"), auto_ms=20)
+                for i in range(len(spans))]
+        for row in rows:
+            row.update(changed=False, outcome="unchanged")
+        report = cohere.summary(rows)
+        self.assertEqual(report["evidence"], {"after_span": 1, "stale": 1, "abstained": 1})
+        self.assertEqual(report["control_evidence"], {"after_span": 1, "stale": 1})
 
     def test_scored_windows_show_standalone_and_common_denominators(self):
         rows = [span(split="tune", kind="synthetic", end_ms=4000, switch_from="en",
