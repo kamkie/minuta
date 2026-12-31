@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_cohere as cohere
+import reference_whisperx as wx
 
 
 def span(**changes):
@@ -71,6 +72,79 @@ class Cohere(unittest.TestCase):
         retry = [dict(wall_ms=90, lookahead_ms=0), dict(wall_ms=0)]
         self.assertEqual(cohere.serial_cost(rows, base, retry)["m"],
                          dict(added_final_wait_ms=[0, 40], added_drain_ms=40))
+
+
+class Alignment(unittest.TestCase):
+    def setUp(self):
+        self.row = span(activity=[[0, 400, "A"], [400, 800, "B"]],
+                        words=[["Tak", 40, 250], ["tak", 460, 750]], word_speakers=["A", "B"])
+        self.raw = [dict(word="Tak", start=.05, end=.25), dict(word="tak", start=.46, end=.74)]
+        self.models = wx.Models(self.load)
+
+    def load(self, lang):
+        if lang == "en":
+            raise FileNotFoundError()
+        return SimpleNamespace(align=lambda *args: {"word_segments": self.raw}), None, None
+
+    def compare(self, path="live", selector="en", languages=(), s=None, probe=False):
+        return wx.compare(s or self.row, "Tak  tak", path, selector, languages,
+                          {"a": dict(language="pl", strong=True)}, self.models, None, probe, 0)
+
+    def test_one_word_and_overlap(self):
+        gate = wx.eligibility
+        self.assertEqual(gate(self.row, "Sure", "live")[0], "one_word")
+        self.assertEqual(gate(self.row, "Sure", "offline")[0], "mixed")
+        self.assertEqual(gate(span(), "Tak tak", "live")[0], "unknown")
+        overlap = span(activity=[[0, 600, "A"], [250, 800, "B"]])
+        self.assertEqual(gate(overlap, "Tak tak", "live")[0], "not_mixed")
+        self.assertEqual(gate(overlap, "Tak tak", "offline")[0], "mixed")
+        self.assertEqual(gate(span(activity=[[0, 320, "A"], [320, 640, "B"]]),
+                              "Tak tak", "live")[0], "mixed")
+
+    def test_missing_model_then_same_frozen_words_succeed(self):
+        for path in ("live", "offline"):
+            result = self.compare(path)
+            self.assertEqual(result["control"]["status"], "failure")
+            self.assertEqual(result["text"], "Tak  tak")
+            candidate = result["candidate"]
+            self.assertEqual(candidate["assigned"], ["A", "B"])
+            self.assertEqual(candidate["onset_error_ms"], 10)
+            self.assertEqual(candidate["end_error_ms"], 10)
+            self.assertEqual(candidate["wrong"], 0)
+            self.assertEqual(wx.summarize([result])["eligible"]["control"]["fallback_rows"], 1)
+
+    def test_offline_prior_and_explicit_choice(self):
+        prior = self.row | dict(offline_activity=[[0, 800, "A"]])
+        result = self.compare("offline", "pl", ["pl"], prior)
+        self.assertEqual(result["gate"], "prior")
+        self.assertEqual(result["control"]["assigned"], ["A", "B"])
+        self.assertTrue(self.compare(languages=["en"])["reused"])
+        self.assertIsNone(self.compare(selector=None, languages=["de"])["selected"])
+        self.raw[1].update(start=.26, end=.30)
+        result = self.compare("offline", "pl", ["pl"], prior)
+        self.assertEqual(result["control"]["status"], "prior_rejected")
+
+    def test_manual_mic_and_probes_separate(self):
+        manual = self.compare(s=span(manual_speaker="Ada"), probe=True)
+        self.assertEqual(manual["manual_speaker"], "Ada")
+        self.assertNotIn("sample", manual)
+        self.assertNotIn("sample", self.compare(s=span(channel="mic"), probe=True))
+        forced = self.compare(s=span(activity=[[0, 800, "A"]]), probe=True)
+        summary = wx.summarize([forced, self.compare(), manual])
+        self.assertEqual(summary["forced"]["rows"], 1)
+        self.assertEqual(summary["eligible"]["rows"], 1)
+        self.assertEqual(summary["eligibility"]["bypassed"], 2)
+
+    def test_word_mismatch_missing_and_reversed_times(self):
+        self.raw[1]["word"] = "other"
+        self.assertEqual(self.compare()["candidate"]["status"], "mismatch")
+        self.raw[1] = dict(word="tak")
+        candidate = self.compare()["candidate"]
+        self.assertEqual((candidate["timed"], candidate["unknown"]), (1, 1))
+        self.raw[1].update(start=.01, end=.02)
+        self.assertEqual(self.compare()["candidate"]["status"], "invalid_timing")
+        self.raw[1].update(start=.26, end=.30)
+        self.assertEqual(self.compare()["candidate"]["wrong"], 1)
 
 
 if __name__ == "__main__":
