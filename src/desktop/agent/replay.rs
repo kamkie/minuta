@@ -1,7 +1,7 @@
 //! Opt-in replay of a saved meeting through an Astra Agent thread.
 use super::AgentAudio;
 use crate::{
-    desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, overlap, replay, sample, source},
+    desktop::delta::replay::{Lane, Outcome, PRIVATE, limit, overlap, replay, run, sample, source},
     quality::WebSearch,
     store,
 };
@@ -78,7 +78,9 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
         persist,
         search,
     };
-    let Outcome { meeting, files, .. } = replay(cx, &source(), lane, limit(), |_, _| {});
+    let output = std::env::var_os("MINUTA_REPLAY_DIR").map(PathBuf::from);
+    let Outcome { meeting, files, .. } =
+        run(cx, &source(), lane, limit(), output.as_deref(), |_, _| {});
     println!("meeting copy         {}", files.keep().display());
     if !persist {
         assert!(meeting.codex_thread_id.is_none());
@@ -106,6 +108,65 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
 }
 
 const ORIENTATION: Duration = Duration::from_millis(200);
+
+#[gpui_kit::test]
+fn agent_replay_uses_wall_time_and_separate_evidence(cx: &mut gpui_kit::TestAppContext) {
+    let from = sample();
+    let text = super::tests::TALK;
+    store::recover_transcript(from.path(), text).unwrap();
+    store::save_turns(from.path(), &store::TranscriptTurn::legacy(text)).unwrap();
+    super::tests::capture(from.path());
+    let context = tempfile::tempdir().unwrap();
+    let cwd = context.path().to_owned();
+    let lane = Lane::Agent {
+        context: cwd.clone(),
+        audio: AgentAudio::Single,
+        persist: true,
+        search: WebSearch::Disabled,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("run");
+    let result = run(cx, from.path(), lane, 4000, Some(&output), |f, listener| {
+        let mut server = super::tests::attach(f, listener.as_agent().unwrap(), &cwd);
+        f.rt.spawn(async move {
+            server.persist().await;
+            let mut n=0;
+            while let Some(request)=server.receive().await {
+                let id=&request["id"];
+                if request["method"]!="turn/start" {
+                    server.send(json!({"id":id,"result":{}})).await;
+                    continue;
+                }
+                n+=1;
+                let name=format!("t{n}");
+                server.send(json!({"id":id,"result":{"turn":{"id":name}}})).await;
+                let reply=if n==1 {super::tests::update(json!({}))} else {
+                    super::tests::update(json!({"note_ops":[
+                        {"op":"set_tldr","markdown":"Stock checked."},
+                        {"op":"upsert_section","layer":"note","section_id":"stock","heading":"Stock","markdown":"One item","after_section_id":null},
+                        {"op":"upsert_section","layer":"details","section_id":"log","heading":"Log","markdown":"[00:00] Ada · First item","after_section_id":null}
+                    ]}))
+                };
+                server.answer(&name,&reply,n*100).await;
+            }
+        });
+    });
+    let summary: Value =
+        serde_json::from_slice(&std::fs::read(output.join("summary.json")).unwrap()).unwrap();
+    assert!(summary["live_ms"].as_u64().unwrap() >= 4000);
+    assert!(output.join(summary["meeting"].as_str().unwrap()).is_dir());
+    assert_eq!(summary["board"]["remaining"], json!([]));
+    assert_eq!(summary["config"]["eligible"], 1);
+    assert_eq!(summary["audio"]["remaining"], json!([]));
+    assert_eq!(summary["missing_clips"], json!([]));
+    assert_eq!(summary["duplicate_clips"], json!({}));
+    assert!(summary["input"].as_u64().unwrap() > 0);
+    let (overview, details) = store::note_parts(&result.doc.summary);
+    let (intro, body) = store::note_layers(overview);
+    assert!(intro.contains("Stock checked."), "{summary}");
+    assert!(body.contains("One item"));
+    assert!(details.contains("First item"));
+}
 
 /// The harness itself, with a scripted server and a synthetic meeting.
 #[gpui_kit::test]

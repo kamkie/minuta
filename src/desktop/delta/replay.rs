@@ -11,11 +11,13 @@ use crate::{
     store::{self, TranscriptTurn},
 };
 use serde_json::json;
+mod telemetry;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use telemetry::Trace;
 
 pub(in crate::desktop) enum Lane {
     Baseline,
@@ -43,6 +45,7 @@ struct Source {
     text: Vec<String>,
     rows: Vec<TranscriptTurn>,
     ends: Vec<u64>,
+    remote: Vec<(u64, u64)>,
     duration: u64,
 }
 
@@ -73,6 +76,7 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         text: vec![],
         rows: vec![],
         ends: vec![],
+        remote: vec![],
         duration: meeting.duration.min(limit),
     };
     meeting.duration = result.duration;
@@ -100,6 +104,12 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         turn["line"] = json!(line);
         turn["layer"] = json!(row);
         result.ends.push(turn["end"].as_u64().unwrap());
+        if turn["source"] == 1 {
+            result.remote.push((
+                turn["start"].as_u64().unwrap(),
+                *result.ends.last().unwrap(),
+            ));
+        }
         result.text.push(line);
         result.rows.push(row);
     }
@@ -176,8 +186,30 @@ pub(in crate::desktop) fn replay(
     limit: u64,
     connect: impl FnOnce(&Fixture, &Listener),
 ) -> Outcome {
+    run(cx, from, lane, limit, None, connect)
+}
+
+pub(in crate::desktop) fn run(
+    cx: &mut gpui_kit::TestAppContext,
+    from: &Path,
+    lane: Lane,
+    limit: u64,
+    output: Option<&Path>,
+    connect: impl FnOnce(&Fixture, &Listener),
+) -> Outcome {
     let before = state(from);
-    let f = Fixture::new(cx, false);
+    let f = if let Some(output) = output {
+        let Lane::Agent { context, .. } = &lane else {
+            unreachable!()
+        };
+        let parent = output.parent().unwrap().canonicalize().unwrap();
+        assert!(!parent.starts_with(from.canonicalize().unwrap()));
+        assert!(!parent.starts_with(context.canonicalize().unwrap()));
+        std::fs::create_dir(output).unwrap();
+        Fixture::in_dir(cx, false, tempfile::tempdir_in(output).unwrap())
+    } else {
+        Fixture::new(cx, false)
+    };
     let mut dir = PathBuf::new();
     f.run(cx, |entity, _, cx| {
         dir = store::folder(&entity.read(cx).backend.root, ID).unwrap();
@@ -197,6 +229,7 @@ pub(in crate::desktop) fn replay(
         std::fs::remove_file(old.unwrap().path()).unwrap();
     }
     let talk = copy(from, &dir, limit);
+    let mut trace = output.map(|path| Trace::new(path, &dir, &talk, &lane));
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
     });
@@ -241,13 +274,15 @@ pub(in crate::desktop) fn replay(
         })
     });
 
-    // Requests take their real time. Silence between them is skipped.
-    connect(&f, &listener.take().unwrap());
+    let listener = listener.unwrap();
+    connect(&f, &listener);
+    let agent = listener.as_agent().cloned();
+    drop(listener);
     f.poll(cx);
+    let wall = Instant::now();
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| v.open_agent(w, cx))
     });
-    let wall = Instant::now();
     let end = talk.duration;
     let mut now = 0u64;
     let mut busy = Duration::ZERO;
@@ -259,17 +294,20 @@ pub(in crate::desktop) fn replay(
     let mut shown = 0;
     let mut calls = BTreeMap::new();
     let mut rejected = BTreeMap::new();
-    let mut last = Instant::now();
+    let mut last = wall;
     loop {
-        let step = last.elapsed();
-        last = Instant::now();
+        let instant = Instant::now();
+        let step = instant.duration_since(last);
+        last = instant;
         if was_busy {
             busy += step;
         }
         if was_active {
             active += step;
         }
-        if waiting {
+        if trace.is_some() {
+            now = instant.duration_since(wall).as_millis() as u64;
+        } else if waiting {
             now += step.as_millis() as u64;
         } else {
             now += 500;
@@ -286,6 +324,16 @@ pub(in crate::desktop) fn replay(
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
                 v.meter["ms"] = json!(now);
+                if trace.is_some() {
+                    v.meter["remote_processed"] = json!(now);
+                    v.meter["remote_speech_end"] = json!(
+                        talk.remote
+                            .iter()
+                            .filter(|(start, _)| *start <= now)
+                            .map(|(_, end)| (*end).min(now))
+                            .max()
+                    );
+                }
                 if heard > shown {
                     // Keep corrections already applied to earlier captions.
                     let mut text = (*v.lines).clone();
@@ -293,10 +341,24 @@ pub(in crate::desktop) fn replay(
                     text.extend_from_slice(&talk.text[shown..heard]);
                     rows.extend_from_slice(&talk.rows[shown..heard]);
                     v.update_captions(text.join("\n"), rows, cx);
+                    if let Some(trace) = &mut trace {
+                        trace.arrive(&talk, shown..heard, wall.elapsed().as_millis() as u64);
+                    }
                     shown = heard;
                 }
                 let idle = v.streams.is_empty();
-                v.automate(Duration::from_millis(500), w, cx);
+                v.automate(
+                    if trace.is_some() {
+                        step
+                    } else {
+                        Duration::from_millis(500)
+                    },
+                    w,
+                    cx,
+                );
+                if let Some(trace) = &mut trace {
+                    trace.observe(v, agent.as_ref().unwrap(), wall, false);
+                }
                 running = !v.streams.is_empty();
                 // Orientation and audio corrections of an agent take time too.
                 waiting = running || v.agent().is_some() && v.pending > 0;
@@ -313,6 +375,11 @@ pub(in crate::desktop) fn replay(
         if now == end {
             break;
         }
+        if trace.is_some() {
+            // Fixture uses a current-thread runtime. Pump it frequently even
+            // between arrivals so RPC, previews and backoff all make progress.
+            std::thread::sleep(Duration::from_millis(25).saturating_sub(last.elapsed()));
+        }
     }
 
     let mut seen = String::new();
@@ -322,11 +389,19 @@ pub(in crate::desktop) fn replay(
             v.recording = false;
             v.end_after = true;
             v.session.finishing = true;
+            v.limit_editor();
         })
     });
     let stop = Instant::now();
+    let live_ms = stop.duration_since(wall).as_millis() as u64;
+    if let Some(trace) = &mut trace {
+        trace.stop(live_ms);
+    }
     let mut saved = None;
     f.finish_within(cx, Duration::from_secs(600), |v| {
+        if let Some(trace) = &mut trace {
+            trace.observe(v, agent.as_ref().unwrap(), wall, true);
+        }
         if !v.session.finishing {
             saved.get_or_insert_with(|| stop.elapsed());
         }
@@ -337,6 +412,18 @@ pub(in crate::desktop) fn replay(
     });
     let whole = stop.elapsed();
     let stop = saved.unwrap_or(whole);
+
+    // The editor normally closes in the background. Include its last usage
+    // notifications before reading the cost ledger, outside the user's wait.
+    if let Some(trace) = &mut trace
+        && let Some(agent) = &agent
+        && let Some(editor) = agent.editor()
+    {
+        f.rt.block_on(editor.finish_replay());
+        f.run(cx, |entity, _, cx| {
+            trace.observe(entity.read(cx), agent, wall, true)
+        });
+    }
 
     let topics = store::topics(&dir).unwrap();
     let doc = store::document(&dir).unwrap();
@@ -377,6 +464,16 @@ pub(in crate::desktop) fn replay(
         Lane::Delta => "delta",
         Lane::Agent { .. } => "agent",
     };
+    if let Some(trace) = trace {
+        trace.finish(&doc, json!({
+            "live_ms":live_ms,"stop_ms":stop.as_millis(),"handover_ms":(whole-stop).as_millis(),
+            "busy_ms":busy.as_millis(),"active_ms":active.as_millis(),"live_requests":requests,
+            "input":sum("input"),"cached":sum("cached"),"output":sum("output"),"reasoning":sum("reasoning"),
+            "calls":sum("calls"),"api_equivalent_usd":usd,"tasks":costs["tasks"],
+            "tool_calls":calls,"rejected":rejected,"topics":topics.topics.len(),
+            "questions":questions.len(),"resolved":resolved
+        }));
+    }
     println!("mode                 {mode}");
     println!("meeting              {:.1} min", end as f64 / 60_000.);
     println!("replay wall time     {:.1} s", wall.elapsed().as_secs_f64());

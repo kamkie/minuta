@@ -315,7 +315,9 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new(cx: &mut TestAppContext, open: bool) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_dir(cx, open, tempfile::tempdir().unwrap())
+    }
+    pub(super) fn in_dir(cx: &mut TestAppContext, open: bool, temp: tempfile::TempDir) -> Self {
         // GPUI's deterministic scheduler must also receive Tokio wakeups on this thread.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

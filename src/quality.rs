@@ -30,6 +30,30 @@ pub use astra_delta::{Bill, ToolRequest, ToolSource};
 pub use listener::Listener;
 
 #[cfg(test)]
+pub(crate) fn replay_clip_ids(dir: &Path) -> Vec<u64> {
+    let doc = store::document(dir).unwrap();
+    let meeting = store::read(dir).unwrap();
+    let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language).unwrap();
+    archive
+        .sheet
+        .turns
+        .iter()
+        .filter(|t| {
+            t.file == archive.latest
+                && astra::eligible(t)
+                && !t.masked_speech()
+                && t.end - t.start <= 30_000
+        })
+        .filter_map(|t| {
+            t.layer
+                .as_ref()
+                .filter(|r| !r.private_audio && !r.hidden())
+                .map(|r| r.turn_id)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) const LIVE_NOTE_GUIDES: [&str; 3] =
     [listener::GUIDE, astra_delta::GUIDE, astra_agent::GUIDE];
 mod proposal;

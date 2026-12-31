@@ -180,6 +180,14 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub(super) fn replay_batch(&self) -> Value {
+        let state = self.lock();
+        json!({"ids":state.asked.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
+            "audio":state.audio_map.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
+            "capabilities":state.settings.get("capabilities"),"note_due":state.note_due})
+    }
+
     fn lock(&self) -> MutexGuard<'_, Watched> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -976,6 +984,16 @@ impl Agent {
     /// that were not in the batch.
     pub fn covered(&self) -> BTreeSet<u64> {
         self.watch.lock().covered.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_expired(&self, ids: &[u64]) {
+        self.shared.record(json!({"event":"expired","ids":ids}));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_events(&self) -> Vec<(std::time::Instant, Value)> {
+        std::mem::take(&mut *self.shared.replay.lock().unwrap())
     }
 
     /// Captions the meeting thread answered without audio and will not hear.
@@ -2002,6 +2020,9 @@ impl Agent {
             state.excluded.extend(asked.keys());
         }
         let mut watched = self.watch.lock();
+        #[cfg(test)]
+        self.shared.record(json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
+            "audio":watched.audio_map.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),"note_due":watched.note_due}));
         if state.effective.audio == AgentAudio::Single {
             watched.listened.extend(asked.keys());
         } else {

@@ -582,6 +582,8 @@ impl Desktop {
                 cx.notify();
             }
             self.log_fields(json!({"kind":"agent_audio_expired","unheard":unheard}));
+            #[cfg(test)]
+            agent.replay_expired(&unheard);
             return running;
         }
         if editor.running {

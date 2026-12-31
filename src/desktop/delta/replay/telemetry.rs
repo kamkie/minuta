@@ -1,0 +1,301 @@
+//! Private evidence from an opt-in real-time Agent replay. A transport
+//! acknowledgment, a completed turn and an applied update are distinct.
+use super::{Lane, Source};
+use crate::{
+    desktop::Desktop,
+    live,
+    quality::{self, Agent, AgentAudio},
+    store,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Default)]
+struct Queue {
+    pending: BTreeMap<u64, u64>,
+    samples: Vec<(u64, u64, u64)>,
+}
+
+fn stats(mut values: Vec<u64>) -> Value {
+    if values.is_empty() {
+        return Value::Null;
+    }
+    values.sort_unstable();
+    let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
+    json!({"p50":percentile(50),"p95":percentile(95),"max":values.last()})
+}
+
+impl Queue {
+    fn sample(&mut self, now: u64, live: bool) -> Value {
+        let age = self
+            .pending
+            .values()
+            .min()
+            .map_or(0, |t| now.saturating_sub(*t));
+        let count = self.pending.len() as u64;
+        if live {
+            self.samples.push((now, count, age))
+        }
+        json!({"count":count,"oldest_ms":age})
+    }
+
+    fn summary(&self, end: u64) -> Value {
+        let section = |start: u64, until: u64| {
+            let samples = self
+                .samples
+                .iter()
+                .filter(|(ms, _, _)| (start..until).contains(ms));
+            json!({"count":stats(samples.clone().map(|x|x.1).collect()),"oldest_ms":stats(samples.map(|x|x.2).collect())})
+        };
+        json!({"live":section(0,end),"quarters":(0..4).map(|i|section(i*end/4,(i+1)*end/4)).collect::<Vec<_>>(),
+            "remaining":self.pending.keys().collect::<Vec<_>>()})
+    }
+}
+
+pub(super) struct Trace {
+    output: PathBuf,
+    file: File,
+    config: Value,
+    next: u64,
+    eligible: BTreeSet<u64>,
+    sent: BTreeMap<u64, usize>,
+    board: Queue,
+    audio: Queue,
+    note: Queue,
+    seen: BTreeMap<u64, (String, bool)>,
+    hints: BTreeSet<usize>,
+    first_hint: Option<u64>,
+    max_delay: u64,
+    skipped: BTreeSet<u64>,
+}
+
+fn ids(value: &Value) -> impl Iterator<Item = u64> + '_ {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+}
+
+impl Trace {
+    pub(super) fn new(output: &Path, dir: &Path, talk: &Source, lane: &Lane) -> Self {
+        let Lane::Agent {
+            audio,
+            persist,
+            search,
+            ..
+        } = lane
+        else {
+            unreachable!()
+        };
+        let eligible = if *audio == AgentAudio::Off {
+            BTreeSet::new()
+        } else {
+            quality::replay_clip_ids(dir).into_iter().collect()
+        };
+        let meeting = dir.strip_prefix(output).unwrap();
+        let config = json!({"event":"config","meeting":meeting,"duration_ms":talk.duration,
+            "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len()});
+        let mut trace = Self {
+            file: File::create_new(output.join("events.jsonl")).unwrap(),
+            output: output.to_owned(),
+            config,
+            next: 0,
+            eligible,
+            sent: Default::default(),
+            board: Default::default(),
+            audio: Default::default(),
+            note: Default::default(),
+            seen: Default::default(),
+            hints: Default::default(),
+            first_hint: None,
+            max_delay: 0,
+            skipped: Default::default(),
+        };
+        trace.write(0, trace.config.clone());
+        trace
+    }
+
+    fn write(&mut self, at: u64, mut event: Value) {
+        event["at_ms"] = json!(at);
+        writeln!(self.file, "{event}").unwrap();
+    }
+
+    pub(super) fn arrive(&mut self, talk: &Source, range: std::ops::Range<usize>, now: u64) {
+        for i in range {
+            let row = &talk.rows[i];
+            let id = row.turn_id;
+            let end = talk.ends[i];
+            let eligible = self.eligible.contains(&id);
+            let visible = !row.hidden() && !row.private_audio && !live::muted_line(&talk.text[i]);
+            assert!(
+                self.seen
+                    .insert(id, (row.visible().to_owned(), row.hidden()))
+                    .is_none(),
+                "duplicate turn id {id}"
+            );
+            if visible {
+                self.board.pending.insert(id, now);
+                self.note.pending.insert(id, now);
+            }
+            if eligible {
+                self.audio.pending.insert(id, now);
+            }
+            let scheduled = (end + 1000).min(talk.duration);
+            self.max_delay = self.max_delay.max(now.saturating_sub(scheduled));
+            self.write(now,json!({"event":"caption","id":id,"end_ms":end,"scheduled_ms":scheduled,"eligible":eligible,"visible":visible}));
+        }
+    }
+
+    fn event(&mut self, at: u64, event: Value) {
+        match event["event"].as_str() {
+            Some("start") if event["ack"] == true => {
+                for id in ids(&event["batch"]["audio"]) {
+                    *self.sent.entry(id).or_default() += 1;
+                }
+            }
+            Some("accepted") => {
+                for id in ids(&event["audio"]) {
+                    self.audio.pending.remove(&id);
+                }
+                for id in ids(&event["ids"]) {
+                    self.board.pending.remove(&id);
+                }
+                // A note review concerns all previously answered speech, even
+                // when the model chooses to leave the existing sections alone.
+                if event["note_due"] == true {
+                    self.note
+                        .pending
+                        .retain(|id, _| self.board.pending.contains_key(id));
+                }
+            }
+            _ => {}
+        }
+        self.write(at, event);
+    }
+
+    pub(super) fn observe(&mut self, v: &Desktop, agent: &Agent, wall: Instant, draining: bool) {
+        for (time, event) in agent.replay_events() {
+            self.event(
+                time.saturating_duration_since(wall).as_millis() as u64,
+                event,
+            );
+        }
+        let now = wall.elapsed().as_millis() as u64;
+        for h in &v.hints {
+            if !h.hidden && self.hints.insert(h.hint_id) {
+                self.first_hint.get_or_insert(now);
+                self.write(now,json!({"event":"hint","hint_id":h.hint_id,"text":h.text,"why":h.why,"subject":h.subject,"kind":h.kind}));
+            }
+        }
+        if let Some(delta) = &v.session.drafts.delta {
+            for id in &delta.skipped {
+                if self.skipped.insert(*id) {
+                    self.write(now, json!({"event":"skip","id":id}));
+                }
+            }
+        }
+        for r in v.turns.iter() {
+            if let Some((text, hidden)) = self.seen.get_mut(&r.turn_id)
+                && (r.visible() != text || r.hidden() != *hidden)
+            {
+                *text = r.visible().to_owned();
+                *hidden = r.hidden();
+                self.write(
+                    now,
+                    json!({"event":"edit","id":r.turn_id,"text":r.visible(),"hidden":r.hidden()}),
+                );
+            }
+        }
+        if now >= self.next {
+            let sample = json!({"event":"sample","draining":draining,"fast_mode":agent.fast_mode(),"cadence":v.prefs.cadence,
+                "audio":self.audio.sample(now,!draining),"board":self.board.sample(now,!draining),"note":self.note.sample(now,!draining)});
+            self.write(now, sample);
+            self.next = now / 1000 * 1000 + 1000;
+        }
+    }
+
+    pub(super) fn stop(&mut self, at: u64) {
+        let event = json!({"event":"stop","audio":self.audio.sample(at,false),"board":self.board.sample(at,false),"note":self.note.sample(at,false)});
+        self.write(at, event);
+    }
+
+    pub(super) fn finish(self, doc: &store::Document, mut result: Value) {
+        let duration = self.config["duration_ms"].as_u64().unwrap();
+        let live = result["live_ms"].as_u64().unwrap();
+        let (overview, details) = store::note_parts(&doc.summary);
+        let (intro, body) = store::note_layers(overview);
+        let missing = result["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                t["plan_equivalent"]["missing"]
+                    .as_u64()
+                    .unwrap_or_else(|| t["calls"].as_u64().unwrap_or(0))
+            })
+            .sum::<u64>();
+        result["missing_costs"] = json!(missing);
+        result["meeting"] = self.config["meeting"].clone();
+        result["config"] = self.config;
+        result["max_arrival_delay_ms"] = json!(self.max_delay);
+        result["board"] = self.board.summary(duration);
+        result["audio"] = self.audio.summary(duration);
+        result["note"] = self.note.summary(duration);
+        result["missing_clips"] = json!(
+            self.eligible
+                .iter()
+                .filter(|id| !self.sent.contains_key(id))
+                .collect::<Vec<_>>()
+        );
+        result["duplicate_clips"] = json!(
+            self.sent
+                .iter()
+                .filter(|(_, count)| **count > 1)
+                .collect::<BTreeMap<_, _>>()
+        );
+        result["unexpected_clips"] = json!(
+            self.sent
+                .keys()
+                .filter(|id| !self.eligible.contains(id))
+                .collect::<Vec<_>>()
+        );
+        result["first_hint_ms"] = json!(self.first_hint);
+        result["visible_hints"] = json!(self.hints.len());
+        result["layer_chars"] = json!(
+            [intro.trim_start_matches("## TL;DR").trim(), body, details].map(|s| s.chars().count())
+        );
+        serde_json::to_writer_pretty(
+            File::create_new(self.output.join("summary.json")).unwrap(),
+            &result,
+        )
+        .unwrap();
+        assert!(
+            live.abs_diff(duration) <= 1000,
+            "recording clock was off by over a second"
+        );
+    }
+}
+
+#[test]
+fn oldest_outstanding_includes_skipped_work_and_empty_intervals() {
+    let mut q = Queue::default();
+    q.pending.insert(42, 500);
+    q.pending.insert(7, 1500);
+    assert_eq!(q.sample(2000, true), json!({"count":2,"oldest_ms":1500}));
+    q.pending.remove(&7);
+    q.sample(3000, true);
+    q.pending.clear();
+    q.sample(3500, true);
+    q.sample(7000, false);
+    let s = q.summary(4000);
+    assert_eq!(s["quarters"][3]["oldest_ms"]["p95"], 2500);
+    assert_eq!(s["quarters"][3]["oldest_ms"]["p50"], 0);
+    assert_eq!(s["remaining"], json!([]));
+}

@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::io::{BufReader, duplex, split};
 
-const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
+pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday";
 const LATER: &str = "[00:14] Ben · The van arrives at noon";
@@ -602,7 +602,7 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
 }
 
 /// Audio and an archive for TALK, as the recorder leaves them after Stop.
-fn capture(dir: &Path) {
+pub(super) fn capture(dir: &Path) {
     let mut writer = hound::WavWriter::create(dir.join("audio.wav"), crate::audio::SPEC).unwrap();
     for n in 0..24_000 * 12 {
         let sample = (n % 200) as i16 * 40;
