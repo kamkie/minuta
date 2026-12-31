@@ -168,7 +168,7 @@ With a final summary, the **Note** tab starts with a 30-second **TL;DR** and a c
 
 ## History and follow-ups
 
-Select the two overlapping sheets before the title during recording, or in the saved meeting, to copy the full folder path. The last part of the path is the meeting ID. The folder icon on the right opens **Meeting files**.
+During recording, select the two overlapping sheets before the title to copy the full folder path. In a saved meeting, select the folder icon to open **Meeting files** or the overlapping sheets immediately to its right to copy the path. The last part of the path is the meeting ID.
 
 Reopen a meeting to read notes, the transcript, or saved questions. **Follow up** links a new question to a specific answer. The model receives up to the last 48,000 bytes of transcript, recent notes, and up to six question and answer pairs totaling at most 12,000 characters. Earlier meetings may have no question history.
 

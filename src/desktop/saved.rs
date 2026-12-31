@@ -70,6 +70,20 @@ pub(super) fn title_ideas(summary: &str) -> Vec<String> {
         .collect()
 }
 
+fn split_actions(open: Button, copy: Button, cx: &Context<Desktop>) -> Div {
+    let border = cx.theme().colors.border;
+    row()
+        .h(px(DECK_BUTTON))
+        .flex_shrink_0()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .overflow_hidden()
+        .child(open.rounded_none().h_full())
+        .child(div().w(px(1.)).h_full().bg(border))
+        .child(copy.rounded_none().h_full())
+}
+
 impl Desktop {
     pub(super) fn saved_header(
         &self,
@@ -86,25 +100,30 @@ impl Desktop {
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(if width < 720. { 3. } else { 8. }))
-            .child(self.sidebar_button(sidebar, cx))
-            .child(self.copy_path(cx));
+            .child(self.sidebar_button(sidebar, cx));
         let bar = if editing {
             bar.child(self.title_editor(width, cx))
         } else {
             bar.child(self.saved_title(width, fit, cx))
         };
-        bar.when(fit.actions, |bar| {
+        let copy = self.copy_path(cx);
+        let bar = if fit.actions {
+            let folder = self
+                .control(A::Folder, t("Meeting files"), false, true, cx)
+                .px_1p5()
+                .child(icon(Glyph::Folder, 16., cx));
             bar.child(
-                self.control(A::Folder, t("Meeting files"), false, true, cx)
-                    .rounded_md()
-                    .h(px(DECK_BUTTON))
-                    .px_1p5()
-                    .child(icon(Glyph::Folder, 16., cx)),
+                split_actions(folder, copy, cx)
+                    .id("meeting-files")
+                    .test_support(),
             )
             .children(thread.map(|t| self.thread_controls(t, fit.codex, cx)))
             .child(self.resume_button(fit.resume, cx))
-        })
-        .child(self.theme_switch(fit.themes, cx))
+        } else {
+            // The compact title editor keeps only the path shortcut.
+            bar.child(copy)
+        };
+        bar.child(self.theme_switch(fit.themes, cx))
     }
 
     fn saved_title(&self, width: f32, fit: Fit, cx: &Context<Self>) -> Div {
@@ -234,36 +253,24 @@ impl Desktop {
         full: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let c = cx.theme().colors;
         let ready = !self.session.handing_off;
         let thread = format!("{} · {id}", t("Codex thread"));
         let half = |id: A, label: &'static str, enabled| {
             self.control(id, t(label), false, enabled, cx)
                 .tooltip(format!("{}\n{thread}", t(label)))
-                .rounded_none()
-                .h_full()
         };
-        row()
-            .id("codex-thread")
-            .test_support()
-            .aria_label(thread.clone())
-            .h(px(DECK_BUTTON))
-            .flex_shrink_0()
-            .rounded_md()
-            .border_1()
-            .border_color(c.border)
-            .overflow_hidden()
-            .child(
-                half(A::OpenThread, "Open in Codex", ready)
-                    .px_2()
-                    .child(if full { t("Open in Codex") } else { "Codex" }),
-            )
-            .child(div().w(px(1.)).h_full().bg(c.border))
-            .child(
-                half(A::CopyThread, "Copy thread ID", true)
-                    .px_1p5()
-                    .child(icon(Glyph::Copy, 14., cx)),
-            )
+        split_actions(
+            half(A::OpenThread, "Open in Codex", ready)
+                .px_2()
+                .child(if full { t("Open in Codex") } else { "Codex" }),
+            half(A::CopyThread, "Copy thread ID", true)
+                .px_1p5()
+                .child(icon(Glyph::Copy, 14., cx)),
+            cx,
+        )
+        .id("codex-thread")
+        .test_support()
+        .aria_label(thread)
     }
 
     /// The total, with the four cost buckets on hover and the full costs on click.
