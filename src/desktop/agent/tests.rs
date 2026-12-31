@@ -4467,12 +4467,28 @@ fn adaptive_previews_the_hint_before_board_and_coalesces_busy_arrivals(
 
 #[gpui_kit::test]
 fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_kit::TestAppContext) {
-    for (mode, misses) in [("off", 4), ("ephemeral", 5)] {
+    // Switch with an update still in flight, or with a pending retry.
+    for (mode, misses) in [("off", 0), ("ephemeral", 0), ("off", 4), ("ephemeral", 5)] {
         let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
         capture(&dir);
         let mut server = attach(&f, &agent, context.path());
+        let (blocked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
         let script = f.rt.spawn(async move {
             server.persist().await;
+            if misses == 0 {
+                let request = server.receive().await.unwrap();
+                assert_eq!(request["method"], "turn/start");
+                assert_eq!(clips(&request["params"]), [1, 2, 3]);
+                blocked.send(()).unwrap();
+                wait.await.unwrap();
+                server
+                    .send(
+                        json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+                    "data":{"codexErrorInfo":"serverOverloaded"}}}),
+                    )
+                    .await;
+            }
             for _ in 0..misses {
                 let p = server.refuse_update("serverOverloaded").await;
                 assert_eq!(clips(&p), [1, 2, 3]);
@@ -4489,26 +4505,36 @@ fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_ki
         });
         spin(&f);
         update_now(&f, cx);
-        f.until(cx, idle);
-        for _ in 1..misses {
-            act(&f, cx, |v, _, _| {
-                v.session.retry_analysis_at = Some(std::time::Instant::now())
+        if misses == 0 {
+            f.rt.block_on(ready).unwrap();
+            act(&f, cx, |v, w, cx| {
+                assert!(v.streams.contains_key("memory"));
+                v.click(A::AgentAudio(mode.into()), w, cx);
+                assert_ne!(v.prefs.agent_audio, AgentAudio::Single);
             });
-            silent_tick(&f, cx, 40_000, true);
+            release.send(()).unwrap();
+        } else {
             f.until(cx, idle);
+            for _ in 1..misses {
+                act(&f, cx, |v, _, _| {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now())
+                });
+                silent_tick(&f, cx, 40_000, true);
+                f.until(cx, idle);
+            }
+            act(&f, cx, |v, w, cx| {
+                let at = v.session.retry_analysis_at.unwrap();
+                v.click(A::AgentAudio("single".into()), w, cx);
+                assert_eq!(v.session.retry_analysis_at, Some(at));
+                assert_eq!(v.session.analysis_misses, misses);
+                let live = v.session.drafts.agent.as_ref().unwrap();
+                assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentAudio(mode.into()), w, cx)
+            });
         }
-        act(&f, cx, |v, w, cx| {
-            let at = v.session.retry_analysis_at.unwrap();
-            v.click(A::AgentAudio("single".into()), w, cx);
-            assert_eq!(v.session.retry_analysis_at, Some(at));
-            assert_eq!(v.session.analysis_misses, misses);
-            let live = v.session.drafts.agent.as_ref().unwrap();
-            assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
-        });
-        f.until(cx, idle);
-        act(&f, cx, |v, w, cx| {
-            v.click(A::AgentAudio(mode.into()), w, cx)
-        });
         f.until(cx, idle);
         act(&f, cx, |v, _, _| {
             assert_eq!(v.session.analysis_misses, 0);
@@ -4537,6 +4563,7 @@ fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_ki
             f.until(cx, idle);
             act(&f, cx, |v, _, cx| {
                 assert_eq!(v.hint_status(cx), "Retrying");
+                assert_eq!(v.session.analysis_misses, if delay == 5 { 1 } else { 2 });
                 assert!(
                     v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
                 );
