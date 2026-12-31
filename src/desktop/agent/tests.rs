@@ -4466,6 +4466,95 @@ fn adaptive_previews_the_hint_before_board_and_coalesces_busy_arrivals(
 }
 
 #[gpui_kit::test]
+fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_kit::TestAppContext) {
+    for (mode, misses) in [("off", 4), ("ephemeral", 5)] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            for _ in 0..misses {
+                let p = server.refuse_update("serverOverloaded").await;
+                assert_eq!(clips(&p), [1, 2, 3]);
+            }
+            for _ in 0..2 {
+                let p = server.refuse_update("serverOverloaded").await;
+                assert!(clips(&p).is_empty());
+                assert!(message(&p).contains("40 trays"));
+            }
+            let p = server.speech("accepted", &[]).await;
+            assert!(message(&p).contains("Ben brings the rice"));
+            server.answer("accepted", &update(json!({})), 100).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        update_now(&f, cx);
+        f.until(cx, idle);
+        for _ in 1..misses {
+            act(&f, cx, |v, _, _| {
+                v.session.retry_analysis_at = Some(std::time::Instant::now())
+            });
+            silent_tick(&f, cx, 40_000, true);
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, w, cx| {
+            let at = v.session.retry_analysis_at.unwrap();
+            v.click(A::AgentAudio("single".into()), w, cx);
+            assert_eq!(v.session.retry_analysis_at, Some(at));
+            assert_eq!(v.session.analysis_misses, misses);
+            let live = v.session.drafts.agent.as_ref().unwrap();
+            assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AgentAudio(mode.into()), w, cx)
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(v.session.analysis_misses, 0);
+            assert!(v.session.retry_analysis_at.unwrap() <= std::time::Instant::now());
+            let live = v.session.drafts.agent.as_ref().unwrap();
+            assert!(live.retry_after_turn.is_none());
+        });
+        let lane = (mode == "ephemeral").then(|| {
+            let mut lane = attach_lane(&f, &agent);
+            let script = f.rt.spawn(async move {
+                lane.isolate().await;
+                let p = lane
+                    .respond("turn/start", json!({"turn":{"id":"edit"}}))
+                    .await;
+                assert_eq!(lane_clips(&p), [1, 2, 3]);
+                lane.finish("edit", "completed").await;
+                assert!(lane.receive().await.is_none());
+            });
+            act(&f, cx, |v, w, cx| assert!(v.drive_editor(w, cx)));
+            f.until(cx, idle);
+            script
+        });
+        for delay in [5, 10] {
+            let before = std::time::Instant::now();
+            silent_tick(&f, cx, 40_000, true);
+            f.until(cx, idle);
+            act(&f, cx, |v, _, cx| {
+                assert_eq!(v.hint_status(cx), "Retrying");
+                assert!(
+                    v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
+                );
+                v.session.retry_analysis_at = Some(before);
+            });
+        }
+        silent_tick(&f, cx, 40_000, true);
+        f.until(cx, idle);
+        assert_eq!(agent.covered(), [1, 2, 3].into());
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+        if let Some(lane) = lane {
+            f.rt.block_on(lane).unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn saved_thread_hears_only_speech_processed_as_audio(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
     capture(&dir);
