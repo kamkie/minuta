@@ -6412,6 +6412,28 @@ fn stop_repairs_an_incomplete_note_even_when_all_captions_are_covered(
         let summary = store::document(&dir).unwrap().summary;
         let (overview, details) = store::note_parts(&summary);
         assert!(overview.contains("Salmon ordered.") && details.contains("00:01"));
+        let events = agent.replay_events();
+        let before = events
+            .iter()
+            .find(|(_, e)| e["event"] == "pre_final_note")
+            .unwrap();
+        let draft = before.1["markdown"].as_str().unwrap();
+        assert_eq!(draft.contains("Salmon ordered."), missing != "note");
+        assert_eq!(draft.contains("00:01 · Ada"), missing != "details");
+        let edits = events
+            .iter()
+            .filter(|(_, e)| e["event"] == "operation" && e["task"] == "final")
+            .map(|(_, e)| e)
+            .collect::<Vec<_>>();
+        assert_eq!(edits.len(), 3);
+        for (edit, layer) in edits.iter().zip(["tldr", "note", "details"]) {
+            assert_eq!(edit["layer"], layer);
+            assert_eq!(edit["accepted"], true);
+            assert!(
+                edit["json_bytes"].as_u64().unwrap() > edit["markdown_bytes"].as_u64().unwrap()
+            );
+            assert!(edit.get("markdown").is_none());
+        }
     }
 }
 

@@ -548,6 +548,29 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
+    pub fn record_operations(&self, turn: &str, field: &str, ops: &Value, receipt: &Value) {
+        let results = receipt["results"].as_array();
+        for (index, op) in ops.as_array().into_iter().flatten().enumerate() {
+            let result = results
+                .and_then(|rows| rows.iter().find(|r| r["index"] == index))
+                .unwrap_or(receipt);
+            let layer = match op["op"].as_str() {
+                Some("set_tldr") => Some("tldr"),
+                Some("set_title") => Some("title"),
+                Some("upsert_section" | "remove_section") => {
+                    Some(op["layer"].as_str().unwrap_or("note"))
+                }
+                _ => None,
+            };
+            self.shared.record(json!({"event":"operation","task":self.mode,"thread":self.thread,
+                "turn":turn,"field":field,"index":index,"op":op["op"],"layer":layer,
+                "section_id":op["section_id"],"topic_id":op["topic_id"],
+                "json_bytes":op.to_string().len(),"markdown_bytes":op["markdown"].as_str().map(str::len),
+                "status":result["status"],"accepted":result["status"]=="ok","code":result["code"]}));
+        }
+    }
+
     pub fn new(
         (rpc, events): (Rpc, Events),
         thread: String,

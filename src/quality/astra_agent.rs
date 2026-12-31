@@ -1798,6 +1798,8 @@ impl Agent {
                 .await
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
+            #[cfg(test)]
+            connection.record_operations(turn, field, &update[field], &receipt);
             own.extend(versions(&spoken(receipt.get("captions"))));
             if field == "note_ops" {
                 self.watch.lock().note_status =
@@ -2686,6 +2688,17 @@ impl Agent {
         let mut state = self.acquire(explicit).await;
         let material: Value = serde_json::from_str(material).map_err(|e| e.to_string())?;
         let delta = &material["state"];
+        #[cfg(test)]
+        {
+            // After the audio drain, once per reconciliation even on retry.
+            // The compact briefing can omit section bodies. Use the actual
+            // draft that Minuta would keep if the user skipped this turn.
+            let (title, markdown) = self.shared.note.lock().unwrap().clone();
+            self.shared.record(
+                json!({"event":"pre_final_note","title":title,"markdown":markdown,
+                "sections":delta["state"]["note"]["sections"]}),
+            );
+        }
         let mut retried = false;
         // An earlier Skip says nothing about this update.
         self.watch.lock().cancelled = false;
