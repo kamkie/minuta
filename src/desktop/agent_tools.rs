@@ -242,8 +242,8 @@ pub(super) struct Engine {
     refs_turn: (String, String),
     // Caption versions the agent has already received.
     delivered: BTreeMap<u64, u64>,
-    /// Another agent corrects the captions, so the board agent has to hear
-    /// about its changes.
+    /// This call comes from the separate audio lane, so the board agent has to
+    /// hear about its changes.
     pub separate_editor: bool,
     pub note: Note,
     /// Accepted calls and rejected operations, for logs and replays.

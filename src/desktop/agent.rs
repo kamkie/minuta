@@ -14,6 +14,8 @@ mod replay;
 mod tests;
 
 const EDITOR_CAPTIONS: usize = 24;
+/// Recording time one batch collects, unless its captions fill up first.
+const EDITOR_BATCH: u64 = 25_000;
 const EDITOR_CONTEXT: usize = 4;
 // Speech can be recorded but not readable yet.
 const EDITOR_ATTEMPTS: u8 = 4;
@@ -31,6 +33,9 @@ struct Editor {
     next: u64,
     failures: u8,
     off: bool,
+    // The single session takes over. It has read these captions as text and
+    // will not hear them, so this lane still does.
+    closing: Option<BTreeSet<u64>>,
     // Stop waits for the last corrections, but not for long. Saving the
     // recording counts, because the user waits for that too.
     until: Option<Instant>,
@@ -72,14 +77,19 @@ fn label(activity: Activity) -> &'static str {
     }
 }
 
-/// An eligible caption that no audio batch has covered.
-fn unheard(turn: &Value, seen: &BTreeSet<u64>) -> bool {
-    turn["hidden"] != true
-        && turn["muted"] != true
-        && turn["display_text"].is_null()
-        && turn["turn_id"]
-            .as_u64()
-            .is_some_and(|id| !seen.contains(&id))
+impl Editor {
+    /// An eligible caption that no audio batch has covered.
+    fn wants(&self, row: &store::TranscriptTurn) -> bool {
+        !self.off
+            && !self.seen.contains(&row.turn_id)
+            && self
+                .closing
+                .as_ref()
+                .is_none_or(|rest| rest.contains(&row.turn_id))
+            && row.manual_edit.is_none()
+            && row.correction.is_none()
+            && row.visible() == row.evidence_text()
+    }
 }
 
 /// Only a permanent failure of the saved Codex session changes the route.
@@ -242,24 +252,48 @@ impl Desktop {
         // The batch still has to report the captions it covered. The next tick
         // comes back here.
         let covering = self.streams.contains_key("memory");
+        let single = self.prefs.agent_audio == AgentAudio::Single;
+        let editor = self.editor();
+        let settled = editor.is_some_and(|e| e.closing.is_none()) == enabled;
+        if editor.is_some_and(|e| e.running) || covering && !settled {
+            return;
+        }
+        let covered = &self.session.drafts.covered;
+        // An update can finish between the switch and this call. Only the
+        // agent knows which mode it ran in.
+        let rest = editor.filter(|e| single && e.closing.is_none()).map(|e| {
+            let texts = self.agent().map(Agent::texts).unwrap_or_default();
+            self.unheard(e)
+                .map(|(_, id)| id)
+                .filter(|id| texts.contains(id))
+                .collect::<BTreeSet<_>>()
+        });
+        let listened = self.agent().map(Agent::listened).unwrap_or_default();
         let Some(live) = self.session.drafts.agent.as_mut() else {
             return;
         };
-        if live.editor.as_ref().is_some_and(|e| e.running)
-            || enabled && covering && live.editor.is_none()
-        {
-            return;
-        }
-        if enabled && live.editor.is_none() {
-            live.editor = Some(Editor {
-                seen: self.session.drafts.covered.clone(),
-                ..Default::default()
-            });
-        } else if !enabled {
-            live.editor = None;
-        }
-        if let Some(delta) = &mut self.session.drafts.delta {
-            delta.engine.separate_editor = enabled;
+        match &mut live.editor {
+            None if enabled => {
+                live.editor = Some(Editor {
+                    seen: covered.clone(),
+                    ..Default::default()
+                });
+            }
+            Some(editor) if enabled => {
+                editor.closing = None;
+                editor.seen.extend(listened);
+            }
+            Some(editor) if single && !editor.off => {
+                editor.closing = editor.closing.take().or(rest);
+                if editor
+                    .closing
+                    .as_ref()
+                    .is_none_or(|rest| rest.is_subset(&editor.seen))
+                {
+                    live.editor = None;
+                }
+            }
+            _ => live.editor = None,
         }
     }
 
@@ -295,9 +329,7 @@ impl Desktop {
         let (listener, calls) = Listener::agent(config, summary, self.bill_sink(id));
         self.serve_tools(calls, w, cx);
         self.session.drafts.listener = Some(listener);
-        let mut live = delta::DeltaLive::default();
-        live.engine.separate_editor = audio;
-        self.session.drafts.delta = Some(live);
+        self.session.drafts.delta = Some(Default::default());
         self.session.drafts.agent = Some(AgentLive {
             editor: audio.then(|| Editor {
                 seen: previous,
@@ -424,46 +456,42 @@ impl Desktop {
         );
     }
 
+    fn editor(&self) -> Option<&Editor> {
+        self.session.drafts.agent.as_ref()?.editor.as_ref()
+    }
+
+    /// Index and ID of the captions the audio lane still owes.
+    fn unheard<'a>(&'a self, editor: &'a Editor) -> impl Iterator<Item = (usize, u64)> + 'a {
+        self.turns
+            .iter()
+            .zip(self.lines.iter())
+            .enumerate()
+            .filter(|(_, (row, line))| {
+                !row.hidden() && !live::muted_line(line) && editor.wants(row)
+            })
+            .map(|(i, (row, _))| (i, row.turn_id))
+    }
+
     /// The separate audio session of the agent is at work.
     pub(super) fn audio_lane(&self) -> bool {
-        let agent = self.session.drafts.agent.as_ref();
-        agent
-            .and_then(|a| a.editor.as_ref())
-            .is_some_and(|e| !e.off)
+        self.editor().is_some_and(|e| !e.off)
     }
 
     pub(super) fn audio_pending(&self, row: &store::TranscriptTurn) -> bool {
-        self.session
-            .drafts
-            .agent
-            .as_ref()
-            .and_then(|a| a.editor.as_ref())
-            .is_some_and(|e| {
-                !e.off
-                    && !e.seen.contains(&row.turn_id)
-                    && row.manual_edit.is_none()
-                    && row.correction.is_none()
-                    && row.visible() == row.evidence_text()
-            })
+        self.editor().is_some_and(|e| e.wants(row))
     }
 
     /// Any lane of the agent is at work, including its start and the audio lane.
     #[cfg(test)]
     pub(super) fn agent_working(&self) -> bool {
-        let editor = self.session.drafts.agent.as_ref();
         self.streams.contains_key("memory")
             || self.agent().is_some_and(|a| a.activity().is_some())
-            || editor
-                .and_then(|a| a.editor.as_ref())
-                .is_some_and(|e| e.running)
+            || self.editor().is_some_and(|e| e.running)
     }
 
     /// A short wait lets corrected captions join the batch being collected.
     pub(super) fn editor_busy(&self, ms: u64) -> bool {
-        let editor = self.session.drafts.agent.as_ref();
-        editor
-            .and_then(|a| a.editor.as_ref())
-            .is_some_and(|e| e.running)
+        self.editor().is_some_and(|e| e.running)
             && ms < self.session.listening_due + 10_000
             && !self.session.urgent
             && !self.session.hint_requested
@@ -481,6 +509,10 @@ impl Desktop {
         }
     }
 
+    fn batch_time(&self) -> u64 {
+        self.prefs.pace(EDITOR_BATCH).clamp(20_000, 30_000)
+    }
+
     /// Send new captions with their clips to the isolated audio lane. Returns
     /// whether Stop should wait for it.
     pub(super) fn drive_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -494,6 +526,24 @@ impl Desktop {
         let Some(lane) = agent.editor().cloned() else {
             return false;
         };
+        let Some(editor) = self.editor() else {
+            return false;
+        };
+        let closing = editor.closing.is_some();
+        // A turn of the meeting thread may hold these clips already. Until it
+        // settles, send only what it is certain never to hear.
+        let texts =
+            (self.streams.contains_key("memory") && agent.listening()).then(|| agent.texts());
+        let listened = agent.listened();
+        let (waiting, held): (Vec<_>, Vec<_>) = self
+            .unheard(editor)
+            .filter(|(_, id)| !listened.contains(id))
+            .partition(|(_, id)| texts.as_ref().is_none_or(|texts| texts.contains(id)));
+        let due = waiting.first().is_some_and(|&(i, _)| {
+            waiting.len() >= EDITOR_CAPTIONS
+                || meeting::caption_ms(&self.turns[i], &self.lines[i])
+                    .is_none_or(|start| ms >= start + self.batch_time())
+        });
         let Some(editor) = self
             .session
             .drafts
@@ -503,7 +553,7 @@ impl Desktop {
         else {
             return false;
         };
-        if editor.off || !enabled {
+        if editor.off || !enabled && !closing {
             // Stop waits until a turn cut short has settled.
             return editor.running;
         }
@@ -517,10 +567,10 @@ impl Desktop {
             editor.off = true;
             lane.close();
             let running = editor.running;
-            let unheard = assistant::turns(&self.transcript, &self.turns, 0)
+            let unheard = waiting
                 .iter()
-                .filter(|t| unheard(t, &editor.seen))
-                .filter_map(|t| t["turn_id"].as_u64())
+                .chain(&held)
+                .map(|(_, id)| *id)
                 .collect::<Vec<_>>();
             if !unheard.is_empty() {
                 self.message = localized_format!(
@@ -537,29 +587,19 @@ impl Desktop {
         if editor.running {
             return true;
         }
-        if !finishing && ms < editor.next {
+        // Longer batches mean fewer requests over the same thread. Stop and a
+        // change of the audio session take what is left at once.
+        if !finishing && (ms < editor.next || !due && !closing) {
             return false;
         }
-        let turns = assistant::turns(&self.transcript, &self.turns, 0);
-        let open = |t: &Value| unheard(t, &editor.seen);
-        let Some(first) = turns.iter().position(open) else {
-            return false;
+        let sending = &waiting[..waiting.len().min(EDITOR_CAPTIONS)];
+        let (Some(&(first, _)), Some(&(last, _))) = (sending.first(), sending.last()) else {
+            return finishing && !held.is_empty();
         };
-        let new = turns[first..]
-            .iter()
-            .filter(|t| open(t))
-            .take(EDITOR_CAPTIONS)
-            .filter_map(|t| t["turn_id"].as_u64())
-            .collect::<Vec<_>>();
-        let last = turns
-            .iter()
-            .rposition(|t| t["turn_id"].as_u64() == new.last().copied())
-            .unwrap_or(first);
-        let shown = turns[first.saturating_sub(EDITOR_CONTEXT)..=last]
-            .iter()
-            .filter(|t| t["hidden"] != true)
-            .cloned()
-            .collect::<Vec<_>>();
+        let new = sending.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+        let start = first.saturating_sub(EDITOR_CONTEXT);
+        let mut shown = assistant::turns(&self.transcript, &self.turns[..=last], start);
+        shown.retain(|t| t["hidden"] != true);
         let Some(revision) = self.transcript_revision() else {
             return false;
         };

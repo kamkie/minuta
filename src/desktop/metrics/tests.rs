@@ -87,6 +87,176 @@ fn each_channel_keeps_its_own_peaks(cx: &mut TestAppContext) {
     });
 }
 
+/// The next sample of a recording, with whatever the window showed before.
+fn sample(v: &Desktop, ms: u64, levels: [f32; 2]) -> crate::Sample {
+    let mut status = v.meter.clone();
+    status["ms"] = json!(ms);
+    status["levels"] = json!(levels);
+    status["costs"]["audio_usd"] = json!(ms as f64 / 1e6);
+    crate::Sample {
+        status,
+        transcript: None,
+    }
+}
+
+#[gpui_kit::test]
+fn levels_and_the_clock_refresh_without_drawing_the_window(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 900.);
+    let drawn = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let v = f.entity().read(cx);
+            (v.drawn, v.gauges.read(cx).drawn)
+        })
+    };
+    let show = |cx: &mut TestAppContext, ms, change: &dyn Fn(&mut crate::Sample)| {
+        // Unlike f.run, this draws only what was notified.
+        let window = f.window();
+        let shown = cx.update_window(window, |_, w, cx| {
+            f.entity().update(cx, |v, cx| {
+                let mut next = sample(v, ms, [0.25, 0.04]);
+                change(&mut next);
+                v.show_sample(next, v.session.pause_revision, w, cx);
+            });
+        });
+        shown.unwrap();
+    };
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, cx);
+            v.reset_levels();
+        });
+        w.render_frame(cx);
+    });
+    show(cx, 60_010, &|_| {});
+    let (window, gauges) = drawn(cx);
+    for n in 1..8 {
+        show(cx, 60_010 + n * 125, &|_| {});
+    }
+    assert_eq!(drawn(cx), (window, gauges + 7));
+    let reused = cx.update_window(f.window(), |_, w, cx| {
+        let v = f.entity().read(cx);
+        // The last frame reused the window and still placed the graph in it.
+        let graph = at(w, "energy-graph");
+        assert_eq!(v.slots.0.get().graph, Some(graph));
+        assert!(v.peaks[0][SAMPLES - 8..].iter().all(|p| *p > 0.));
+        assert!(graph.right() <= at(w, "Pause").left());
+    });
+    reused.unwrap();
+    // Costs and waiting times move once a second, words at once.
+    show(cx, 61_000, &|_| {});
+    assert_eq!(drawn(cx).0, window + 1);
+    show(cx, 61_125, &|s| s.status["preview"] = json!("Ada · And"));
+    assert_eq!(drawn(cx).0, window + 2);
+    show(cx, 61_250, &|s| {
+        s.transcript = Some(crate::Transcript {
+            text: "[00:58] Ada · And the van?".into(),
+            turns: vec![store::TranscriptTurn::new(1, "And the van?")].into(),
+            mixed_voices: Default::default(),
+        });
+    });
+    assert_eq!(drawn(cx).0, window + 3);
+    // A screen reader needs the whole tree in every frame.
+    let mut before = None;
+    f.run(cx, |_, w, cx| {
+        w.render_frame(cx);
+        before = Some((at(w, "energy-graph"), at(w, "Pause")));
+    });
+    let mut visual = gpui_kit::VisualTestContext::from_window(f.window(), cx);
+    visual.simulate_accessibility_activation();
+    let (window, _) = drawn(cx);
+    show(cx, 61_375, &|_| {});
+    assert!(drawn(cx).0 > window);
+    f.run(cx, |_, w, _| {
+        let tree = w.debug_a11y_tree_json().unwrap();
+        assert!(tree.contains("Pause"), "{tree}");
+        assert_eq!(before, Some((at(w, "energy-graph"), at(w, "Pause"))));
+        assert_eq!(w.find_all("energy-graph").len(), 1);
+    });
+}
+
+/// Dictated words have their own feed. They must not wait for the next second.
+#[gpui_kit::test]
+fn dictated_words_appear_with_the_next_sample(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let feed = crate::live::Feed::default();
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, cx);
+            v.session.talk = Some(super::super::talk::Talk::holding(feed.clone()));
+        });
+        w.render_frame(cx);
+    });
+    let mut show = |ms| {
+        cx.update_window(f.window(), |_, w, cx| {
+            f.entity().update(cx, |v, cx| {
+                let next = sample(v, ms, [0.25, 0.04]);
+                v.show_sample(next, v.session.pause_revision, w, cx);
+            });
+        })
+        .unwrap();
+        cx.update(|cx| f.entity().read(cx).drawn)
+    };
+    let drawn = show(60_010);
+    assert_eq!(show(60_135), drawn);
+    let word = |n, text: &str| {
+        let mut feed = feed.lock().unwrap();
+        feed.lines.insert((n, 0), text.into());
+    };
+    word(1, "Cover");
+    assert_eq!(show(60_260), drawn + 1);
+    assert_eq!(show(60_385), drawn + 1);
+    word(2, "delivery");
+    assert_eq!(show(60_510), drawn + 2);
+}
+
+#[gpui_kit::test]
+fn the_clock_stays_in_the_recording_bar(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [1400., 960., 600.] {
+        f.resize(cx, width, 900.);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, meeting);
+            w.render_frame(cx);
+            let room = entity.read(cx).slots.0.get();
+            let (clock, graph) = (room.clock.unwrap(), room.graph.unwrap());
+            let pause = at(w, "Pause");
+            for other in [graph, pause] {
+                let gap = clock.center().y - other.center().y;
+                assert!(gap.abs() <= px(1.), "{width}: {clock:?} {other:?}");
+            }
+            assert!(clock.right() <= graph.left() && graph.right() <= pause.left());
+        });
+    }
+}
+
+/// The list on screen and a request under way share the turns of a revision.
+#[gpui_kit::test]
+fn a_new_transcript_is_shared_instead_of_copied(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, cx);
+            let mut row = store::TranscriptTurn::new(1, "We ship on Friday");
+            row.manual_edit = Some("We ship on Monday".into());
+            row.audio_file = "audio.wav".into();
+            let turns = Arc::new(vec![row]);
+            let mut next = sample(v, 61_000, [0.; 2]);
+            next.transcript = Some(crate::Transcript {
+                text: "[00:58] Ada · We ship on Monday".into(),
+                turns: turns.clone(),
+                mixed_voices: Default::default(),
+            });
+            v.show_sample(next, v.session.pause_revision, w, cx);
+            assert!(Arc::ptr_eq(&v.turns, &turns));
+            assert_eq!(v.lines.as_slice(), ["[00:58] Ada · We ship on Monday"]);
+            // An edit on screen leaves the revision in use elsewhere alone.
+            v.captions("[00:58] Ada · Edited".into(), cx);
+            assert_eq!(turns[0].visible(), "We ship on Monday");
+        });
+    });
+}
+
 #[gpui_kit::test]
 fn a_silent_mic_warns_once_and_keeps_the_remote_wave(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);

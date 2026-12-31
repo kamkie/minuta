@@ -57,6 +57,7 @@ fn runtime_dir(name: &str) -> Option<PathBuf> {
 
 struct App {
     preload: Mutex<Option<voices::Preload>>,
+    cohere: cohere::Warm,
     root: PathBuf,
     launched: Instant,
     echo: audio::EchoControl,
@@ -753,11 +754,15 @@ fn start(app: &App, recording: Recording) -> Result<String> {
                 path.file_name().unwrap().to_string_lossy().into_owned(),
             )
         };
-        let engine = (settings.model == cohere::ID).then(|| {
+        let engine = if settings.model == cohere::ID {
             // Set before the load, which clears it.
             feed.lock().unwrap().starting = [mic, system];
-            cohere::Engine::launch(&feed, &dir, clicked)
-        });
+            Some(app.cohere.launch(&feed, &dir, clicked))
+        } else {
+            // Another recognizer may need the memory.
+            app.cohere.clear();
+            None
+        };
         let preload = app.preload.lock().unwrap().take();
         if settings.voices && system && !settings.model.starts_with("gemini") {
             feed.lock().unwrap().preload = preload;
@@ -830,7 +835,49 @@ fn start_rolling(app: &std::sync::Arc<App>, id: &str) {
     ));
 }
 
-fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
+/// The words of one revision. The window shares the turns with every request
+/// it sends instead of copying them.
+struct Transcript {
+    text: String,
+    turns: std::sync::Arc<Vec<store::TranscriptTurn>>,
+    mixed_voices: std::collections::BTreeMap<u64, String>,
+}
+
+/// What the window reads eight times a second. The transcript comes only when
+/// its revision changed.
+struct Sample {
+    status: serde_json::Value,
+    transcript: Option<Transcript>,
+}
+
+impl Sample {
+    /// Whether more than the gauges changed since the status on screen. Costs,
+    /// waiting times and countdowns show whole seconds.
+    fn repaints(&self, shown: &serde_json::Value) -> bool {
+        const GAUGED: &[&str] = &[
+            "ms",
+            "levels",
+            "costs",
+            "audio_lane",
+            "defer_turn",
+            "remote_speech_end",
+            "remote_processed",
+            // Comes only with a new transcript.
+            "suggestions",
+        ];
+        let second = |v: &serde_json::Value| v["ms"].as_u64().unwrap_or(0) / 1000;
+        self.transcript.is_some()
+            || second(shown) != second(&self.status)
+            || self
+                .status
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(key, value)| !GAUGED.contains(&key.as_str()) && shown[key] != *value)
+    }
+}
+
+fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<Sample> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
@@ -850,22 +897,27 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         .and_then(|r| r.lane(&c, &s.audio_file, elapsed))
         .map(|from| serde_json::json!({"from":from}));
     let changed = revision != c.revision || voice_revision != c.voices.revision;
-    Some(serde_json::json!({
+    let transcript = changed.then(|| Transcript {
+        text: c.transcript(),
+        turns: c.turns().into(),
+        mixed_voices: c.mixed_voices(),
+    });
+    let status = serde_json::json!({
         "costs":report, "muted":c.mute.state,"starting":c.starting.contains(&true),
         "speaker":c.panel.last().map(|row|&row.name),
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
-        "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
+        "currentVoice":c.current_voice(elapsed),
         "voiceChoices":c.voice_choices(),"splitDeferred":c.voices.deferred,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),"audio_lane":audio_lane,
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
-        "turns":changed.then(||c.turns()),
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
         "remote_speech_end":c.remote_speech_end.map(|t|t+c.offset_ms),
         "remote_processed":c.remote_processed.map(|t|t+c.offset_ms),
-        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
-    }))
+        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview()
+    });
+    Some(Sample { status, transcript })
 }
 
 fn pause(app: &App, paused: bool) {
@@ -880,6 +932,7 @@ fn pause(app: &App, paused: bool) {
 
 async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let Session {
+        engine,
         rolling,
         audio_file,
         recorder,
@@ -917,6 +970,9 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let path = dir.join(&audio_file);
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
+        if let Some(engine) = engine {
+            app.cohere.park(engine);
+        }
         let transcript = live::finish_transcript(&feed, &dir).await;
         let c = std::mem::take(&mut *feed.lock().unwrap());
         let settings=_settings.borrow().clone();

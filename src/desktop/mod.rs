@@ -324,10 +324,14 @@ struct Desktop {
     meter: Value,
     meter_width: [f32; 2],
     peaks: metrics::Peaks,
+    gauges: Entity<metrics::Gauges>,
+    slots: metrics::Slots,
+    #[cfg(test)]
+    drawn: usize,
     last_signal: [u64; 2],
     sampling: bool,
     generation: u64,
-    turns: std::rc::Rc<Vec<store::TranscriptTurn>>,
+    turns: Arc<Vec<store::TranscriptTurn>>,
     overlaps: std::rc::Rc<Vec<Option<(u64, u64)>>>,
     transcript: String,
     lines: std::rc::Rc<Vec<String>>,
@@ -358,6 +362,38 @@ struct Desktop {
     progress: Option<mpsc::Receiver<(usize, usize)>>,
 }
 
+/// The window and the gauges over it. A level or a second on the clock draws
+/// the gauges again and reuses the last frame of everything else.
+struct Shell {
+    desktop: Entity<Desktop>,
+    gauges: Entity<metrics::Gauges>,
+}
+
+impl Shell {
+    fn new(desktop: Entity<Desktop>, cx: &App) -> Self {
+        let gauges = desktop.read(cx).gauges.clone();
+        Self { desktop, gauges }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let shell = div().relative().size_full();
+        if w.is_a11y_active() {
+            // GPUI drops reused views from the accessibility tree. The window
+            // then draws its gauges itself, in reading order.
+            return shell.child(self.desktop.clone());
+        }
+        shell
+            .child(
+                self.desktop
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .child(self.gauges.clone())
+    }
+}
+
 fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     let launched = Instant::now();
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -365,6 +401,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     crate::diagnostics::timing(&root, "startup_setup", launched, None);
     Ok(Arc::new(Backend {
         preload: Default::default(),
+        cohere: Default::default(),
         root,
         launched,
         echo: crate::audio::echo_control(true),
@@ -574,6 +611,7 @@ impl Desktop {
         // The final row holds the evolving partial transcript, even before the first turn.
         let list = ListState::new(1, ListAlignment::Top, px(160.));
         list.set_follow_mode(FollowMode::Tail);
+        let slots = metrics::Slots::default();
         let mut v = Self {
             backend,
             runtime,
@@ -602,6 +640,10 @@ impl Desktop {
             meter: json!({}),
             meter_width: [0.; 2],
             peaks: [[0.; metrics::SAMPLES]; 2],
+            gauges: metrics::Gauges::new(&slots, cx),
+            slots,
+            #[cfg(test)]
+            drawn: 0,
             last_signal: [0; 2],
             sampling: false,
             generation: 0,
@@ -645,19 +687,12 @@ impl Desktop {
         cx.observe_window_appearance(window, |v, w, cx| v.apply_theme(w, cx))
             .detach();
         window.focus(&v.focus, cx);
-        for name in [
-            "title",
-            "topic",
-            "term_input",
-            "term_filter",
-            "language_search",
-            "model_search",
-            "hint_filter",
-            "title_edit",
-            "speech",
-            "languages",
-        ] {
-            cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
+        // The window is reused between frames unless it is notified.
+        for field in v.fields.values() {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
+        for area in v.areas.values() {
+            cx.observe(area, |_, _, cx| cx.notify()).detach();
         }
         cx.subscribe(
             &v.areas["manual"],
@@ -673,9 +708,6 @@ impl Desktop {
             },
         )
         .detach();
-        for name in ["manual", "goal_suggestion", "question", "edit"] {
-            cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
-        }
         v.refresh(window, cx);
         v.refresh_sources(window, cx);
         if !cfg!(test) {
@@ -729,6 +761,23 @@ impl Desktop {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
+        self.quiet_task(w, cx, run, |v, outcome, w, cx| {
+            finish(v, outcome, w, cx);
+            cx.notify();
+        });
+    }
+
+    /// Like `task`, but `finish` decides whether the window is drawn again.
+    fn quiet_task<T, F>(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(Arc<Backend>) -> F,
+        finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
         self.pending += 1;
         let job = self.runtime.spawn(run(self.backend.clone()));
         cx.spawn_in(w, async move |view, cx| {
@@ -737,9 +786,9 @@ impl Desktop {
                 v.pending -= 1;
                 if let Err(e) = &outcome {
                     v.message = e.clone();
+                    cx.notify();
                 }
                 finish(v, outcome, w, cx);
-                cx.notify();
             });
         })
         .detach();
@@ -995,7 +1044,7 @@ fn launch() -> Result<()> {
             w.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
             });
-            view
+            cx.new(|cx| Shell::new(view, cx))
         })
         .detach_and_log_err(cx);
     });

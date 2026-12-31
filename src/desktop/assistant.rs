@@ -535,7 +535,7 @@ pub(super) struct RequestTag {
 
 struct Sent {
     tag: RequestTag,
-    rows: std::rc::Rc<Vec<TranscriptTurn>>,
+    rows: Arc<Vec<TranscriptTurn>>,
     mode: &'static str,
     snapshot: String,
     goal: String,

@@ -60,6 +60,43 @@ pub(super) struct Talk {
     destination: Destination,
     feed: live::Feed,
     release: Option<tokio::sync::oneshot::Sender<()>>,
+    // The words in the last frame.
+    shown: String,
+}
+
+impl Talk {
+    #[cfg(test)]
+    pub fn holding(feed: live::Feed) -> Self {
+        Self {
+            holding: true,
+            destination: Destination::Command,
+            feed,
+            release: None,
+            shown: String::new(),
+        }
+    }
+
+    fn words(&self) -> String {
+        let f = self.feed.lock().unwrap();
+        f.lines
+            .values()
+            .cloned()
+            .chain(
+                f.preview()
+                    .lines()
+                    .map(|l| actions::split_line(l).2.to_owned()),
+            )
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Dictation has its own feed, which the meeting sample says nothing about.
+    pub fn changed(&mut self) -> bool {
+        let words = self.words();
+        let changed = words != self.shown;
+        self.shown = words;
+        changed
+    }
 }
 
 /// Words for a command, with their clip when the agent hears it itself.
@@ -348,18 +385,7 @@ impl Desktop {
             })
     }
     pub(super) fn talk_status(&self, talk: &Talk, cx: &App) -> Div {
-        let f = talk.feed.lock().unwrap();
-        let words = f
-            .lines
-            .values()
-            .cloned()
-            .chain(
-                f.preview()
-                    .lines()
-                    .map(|l| actions::split_line(l).2.to_owned()),
-            )
-            .collect::<Vec<_>>()
-            .join(" ");
+        let words = talk.words();
         let state = if talk.holding {
             tr(
                 "Release to send · Esc cancels",
@@ -435,6 +461,7 @@ impl Desktop {
             holding: true,
             feed: feed.clone(),
             release: Some(tx),
+            shown: String::new(),
         });
         let listener = self.command_listener(destination);
         let direct = listener == Some(agent::AgentAudio::Single);

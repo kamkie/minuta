@@ -730,11 +730,6 @@ impl Desktop {
             .id("deck-status")
             .test_support()
             .aria_label(label);
-        let clock = div()
-            .text_size(px(if narrow { 17. } else { 22. }))
-            .font_family("Consolas")
-            .font_weight(FontWeight::MEDIUM)
-            .child(clock(self.ms()));
         let mut deck = div()
             .flex()
             .flex_shrink_0()
@@ -786,7 +781,7 @@ impl Desktop {
                 .h(px(if tight { 49. } else { 63. }))
                 .px(px(if narrow { 8. } else { 12. }))
                 .child(status)
-                .child(clock);
+                .child(self.live_clock(narrow));
             if let Some(talk) = &self.session.talk {
                 deck = deck.child(
                     self.talk_status(talk, cx)
@@ -795,7 +790,7 @@ impl Desktop {
                         .overflow_hidden(),
                 );
             } else {
-                deck = deck.child(self.energy_graph(wave_h, narrow, cx).flex_1());
+                deck = deck.child(self.live_graph(wave_h, narrow, cx));
             }
             deck.child(actions)
         } else {
@@ -807,7 +802,7 @@ impl Desktop {
                         .justify_between()
                         .h(px(26.))
                         .child(status)
-                        .child(clock),
+                        .child(self.clock_face(narrow)),
                 )
                 .child(self.energy_graph(wave_h, false, cx).mt_2().mb_4())
                 .child(
@@ -1063,6 +1058,11 @@ impl Render for Desktop {
         let width = f32::from(w.viewport_size().width);
         let h = f32::from(w.viewport_size().height);
         self.refresh_lanes(cx);
+        self.slots.clear(w.is_a11y_active());
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         self.ui.width = Workspace::width(width, self.prefs.panel_width);
         let side = if self.sidebar {
             self.ui.sidebar(width)

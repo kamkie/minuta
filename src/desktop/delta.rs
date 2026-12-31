@@ -216,6 +216,12 @@ impl Desktop {
         self.apply_delta_call(call, ToolSource::Update, None, cx)
     }
 
+    /// A call of the audio lane next to the agent.
+    #[cfg(test)]
+    pub(super) fn editor_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
+        self.apply_delta_call(call, ToolSource::Editor, None, cx)
+    }
+
     /// Apply one call completely or leave the meeting unchanged.
     fn apply_delta_call(
         &mut self,
@@ -253,6 +259,7 @@ impl Desktop {
             return closed();
         };
         let mut engine = delta.engine.clone();
+        engine.separate_editor = source == ToolSource::Editor;
         let mut topics = self.topics.clone();
         let mut cards = self.hints.clone();
         let mut run = if command {

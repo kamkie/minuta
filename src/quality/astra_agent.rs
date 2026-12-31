@@ -114,6 +114,13 @@ struct Watched {
     sources: Vec<PathBuf>,
     // Captions the thread contains.
     shown: Versions,
+    // Captions answered in any thread of this recording, by whether that
+    // session gets clips. It never hears those it answered from text alone.
+    texts: BTreeSet<u64>,
+    listened: BTreeSet<u64>,
+    // The running turn may carry clips. Set with the choice, because a turn
+    // reads it only after it has begun.
+    listening: bool,
     // Captions the running turn received, at its start or later. The model
     // matches them with its messages by position, so they keep that order.
     asked: Vec<Value>,
@@ -893,7 +900,16 @@ impl Agent {
     }
 
     pub fn configure(&self, options: AgentOptions) {
-        self.watch.lock().requested = options;
+        let mut watch = self.watch.lock();
+        watch.requested = options;
+        watch.listening |= options.audio == AgentAudio::Single;
+    }
+
+    /// The options of the turn about to run. Later changes wait for the next.
+    fn settle_options(&self) -> AgentOptions {
+        let mut watch = self.watch.lock();
+        watch.listening = watch.requested.audio == AgentAudio::Single;
+        watch.requested
     }
 
     // The state lock spans an entire turn, including its application and billing.
@@ -960,6 +976,23 @@ impl Agent {
     /// that were not in the batch.
     pub fn covered(&self) -> BTreeSet<u64> {
         self.watch.lock().covered.keys().copied().collect()
+    }
+
+    /// Captions the meeting thread answered without audio and will not hear.
+    pub fn texts(&self) -> BTreeSet<u64> {
+        self.watch.lock().texts.clone()
+    }
+
+    /// Captions the meeting thread answered while it received the clips.
+    pub fn listened(&self) -> BTreeSet<u64> {
+        let state = self.watch.lock();
+        state.listened.difference(&state.texts).copied().collect()
+    }
+
+    /// Whether a turn under way may receive clips, even if the user has picked
+    /// another mode since.
+    pub fn listening(&self) -> bool {
+        self.watch.lock().listening
     }
 
     /// Stop the running turn. What it had already said stays in the thread.
@@ -1071,6 +1104,7 @@ impl Agent {
     fn bridge(gate: &Arc<Gate>) -> Bridge {
         // The thread registers no tools, so nothing listens for calls.
         Bridge {
+            source: ToolSource::Update,
             calls: mpsc::unbounded_channel().0,
             gate: gate.clone(),
         }
@@ -1086,7 +1120,7 @@ impl Agent {
         if let Some(message) = &state.terminal {
             return Err(notes::Failure::Other(message.clone()));
         }
-        let options = self.watch.lock().requested;
+        let options = self.settle_options();
         if options.audio != AgentAudio::Ephemeral
             && let Some(editor) = &self.editor
         {
@@ -1149,7 +1183,7 @@ impl Agent {
         gate: Arc<Gate>,
         cwd: &Path,
     ) -> Result<(), Fault> {
-        let requested = self.watch.lock().requested;
+        let requested = self.settle_options();
         let instructions = if self.config.kind == AgentKind::Followup {
             FOLLOWUP_GUIDE.to_owned()
         } else {
@@ -1968,6 +2002,11 @@ impl Agent {
             state.excluded.extend(asked.keys());
         }
         let mut watched = self.watch.lock();
+        if state.effective.audio == AgentAudio::Single {
+            watched.listened.extend(asked.keys());
+        } else {
+            watched.texts.extend(asked.keys());
+        }
         watched.covered.extend(asked);
         // The agent knows the wording it chose itself.
         for (id, version) in own {

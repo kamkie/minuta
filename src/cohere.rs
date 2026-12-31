@@ -1,4 +1,5 @@
-//! Offline phrase recognizer. One child owns both models for the recording.
+//! Offline phrase recognizer. One child owns both models for the recording and
+//! stays loaded for a while after it, so the next recording starts at once.
 use crate::{
     audio::Packet,
     i18n::tr,
@@ -54,6 +55,90 @@ struct Worker {
     output: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
 }
 type Starter = Arc<dyn Fn() -> BoxFuture<'static, Result<Worker>> + Send + Sync>;
+
+/// How long the models stay loaded after a recording.
+const IDLE: Duration = Duration::from_secs(600);
+/// A wedged driver must not hold up a recording that found a loaded model.
+const CHECK: Duration = Duration::from_secs(5);
+
+/// The models left by the last recording. At most one worker exists, and it is
+/// either here or in the running recording.
+#[derive(Default)]
+pub struct Warm(Arc<std::sync::Mutex<Option<Parked>>>);
+
+struct Parked {
+    engine: Engine,
+    expiry: tokio::task::JoinHandle<()>,
+}
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.expiry.abort();
+    }
+}
+
+impl Warm {
+    /// Load the models while capture is already running, or take over the ones
+    /// already in memory. Phrases spoken in the meantime queue behind either.
+    pub fn launch(&self, feed: &Feed, dir: &Path, since: std::time::Instant) -> Engine {
+        self.launch_with(Arc::new(|| Box::pin(Worker::start())), feed, dir, since)
+    }
+
+    fn launch_with(
+        &self,
+        starter: Starter,
+        feed: &Feed,
+        dir: &Path,
+        since: std::time::Instant,
+    ) -> Engine {
+        let kept = self.0.lock().unwrap().take();
+        let engine = kept.map_or_else(|| Engine::new(starter), |p| p.engine.clone());
+        engine.load(feed, dir, since);
+        engine
+    }
+
+    /// Keep the models for the next recording. A load still under way goes on
+    /// in the background, so a restart right after Stop can join it.
+    pub fn park(&self, engine: Engine) {
+        self.park_for(engine, IDLE);
+    }
+
+    fn park_for(&self, engine: Engine, idle: Duration) {
+        let (pool, kept) = (Arc::downgrade(&self.0), engine.clone());
+        let mut slot = self.0.lock().unwrap();
+        let expiry = tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + idle;
+            // The last phrase of this meeting leaves the worker's buffers now,
+            // not with the first phrase of the next one. A new recording ends
+            // this task, but never halfway through a reply.
+            let slot = kept.slot.clone();
+            let check = tokio::spawn(async move { slot.lock_owned().await.check().await });
+            if !check.await.unwrap_or(false) {
+                Self::remove(&pool, &kept);
+                return;
+            }
+            tokio::time::sleep_until(until).await;
+            Self::remove(&pool, &kept);
+        });
+        *slot = Some(Parked { engine, expiry });
+    }
+
+    fn remove(pool: &std::sync::Weak<std::sync::Mutex<Option<Parked>>>, engine: &Engine) {
+        let Some(pool) = pool.upgrade() else { return };
+        // A recording may have taken this engine and another one may be parked.
+        let mut slot = pool.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.engine.slot, &engine.slot))
+        {
+            *slot = None;
+        }
+    }
+
+    /// Give the memory back, for example when another recognizer takes over.
+    pub fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
 
 #[derive(Clone)]
 pub struct Engine {
@@ -163,12 +248,6 @@ fn mark_recovered(feed: &Feed) {
 }
 
 impl Engine {
-    /// Load the models while capture is already running. Phrases spoken in the
-    /// meantime queue behind the load.
-    pub fn launch(feed: &Feed, dir: &Path, since: std::time::Instant) -> Self {
-        Self::load(Arc::new(|| Box::pin(Worker::start())), feed, dir, since)
-    }
-
     fn new(starter: Starter) -> Self {
         Self {
             slot: Arc::new(Mutex::new(Slot {
@@ -182,39 +261,53 @@ impl Engine {
         }
     }
 
-    fn load(starter: Starter, feed: &Feed, dir: &Path, since: std::time::Instant) -> Self {
-        let engine = Self::new(starter);
-        // Take the lock before anyone else has the engine, so that no phrase can
-        // overtake this load and start a second worker.
-        let mut slot = engine
-            .slot
-            .clone()
-            .try_lock_owned()
-            .expect("a new slot is free");
-        let mut abandoned = engine.owner.subscribe();
+    /// Make the worker ready for a new recording. Nothing of an earlier one
+    /// carries over: the worker holds no language, terms or history.
+    fn load(&self, feed: &Feed, dir: &Path, since: std::time::Instant) {
+        // Take the lock before anyone else has a new engine, so that no phrase
+        // can overtake this load and start a second worker. A parked engine can
+        // still be loading. Then this waits its turn like a phrase would.
+        let free = self.slot.clone().try_lock_owned().ok();
+        let slot = self.slot.clone();
+        let mut abandoned = self.owner.subscribe();
         let (feed, dir) = (feed.clone(), dir.to_owned());
         tokio::spawn(async move {
+            let load = async {
+                let mut slot = match free {
+                    Some(slot) => slot,
+                    None => slot.lock_owned().await,
+                };
+                slot.failures = 0;
+                if slot.check().await {
+                    return Ok(true);
+                }
+                match (slot.starter)().await {
+                    Ok(worker) => {
+                        slot.worker = Some(worker);
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        // The next phrase tries again after a short delay.
+                        slot.failures = 1;
+                        Err(error)
+                    }
+                }
+            };
             let result = tokio::select! {
-                result = (slot.starter)() => result,
+                result = load => result,
                 _ = abandoned.changed() => return,
             };
-            crate::diagnostics::recognizer(&dir, None, since, result.is_ok());
+            crate::diagnostics::recognizer(&dir, None, since, result.is_ok(), result == Ok(true));
             let mut captions = feed.lock().unwrap();
             captions.starting = [false; 2];
-            match result {
-                Ok(worker) => slot.worker = Some(worker),
-                Err(error) => {
-                    // The next phrase tries again after a short delay.
-                    slot.failures = 1;
-                    captions.error = Some(if error == missing() {
-                        error
-                    } else {
-                        unavailable()
-                    });
-                }
+            if let Err(error) = result {
+                captions.error = Some(if error == missing() {
+                    error
+                } else {
+                    unavailable()
+                });
             }
         });
-        engine
     }
 
     #[cfg(test)]
@@ -241,6 +334,24 @@ impl Engine {
     }
 }
 impl Slot {
+    /// Whether a loaded worker still answers. One second of silence also
+    /// replaces the previous audio and text in the buffers of both models.
+    async fn check(&mut self) -> bool {
+        // Cancelled or failed, the worker is dropped. Its pipe may be mid-reply.
+        let Some(mut worker) = self.worker.take() else {
+            return false;
+        };
+        let silence = [0; SECOND];
+        let alive = matches!(
+            timeout(CHECK, worker.decode(&silence, true)).await,
+            Ok(Ok(_))
+        );
+        if alive {
+            self.worker = Some(worker);
+        }
+        alive
+    }
+
     async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
         let slot = self;
         if let Some(mut worker) = slot.worker.take()
@@ -531,6 +642,7 @@ pub async fn stream(
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
     /// Answers each request with its loudest sample in thousands.
@@ -574,7 +686,18 @@ pub(crate) mod mock {
         dir: &Path,
         loads: Vec<(Option<watch::Receiver<bool>>, bool)>,
     ) -> (Engine, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (engine, running, _) = launch(&Warm::default(), feed, dir, loads);
+        (engine, running)
+    }
+
+    /// Like `engine`, after whatever `warm` kept. The last counter tells how
+    /// many loads this recognizer has started.
+    pub fn launch(
+        warm: &Warm,
+        feed: &Feed,
+        dir: &Path,
+        loads: Vec<(Option<watch::Receiver<bool>>, bool)>,
+    ) -> (Engine, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         struct Running(Arc<AtomicUsize>);
         impl Drop for Running {
             fn drop(&mut self) {
@@ -582,7 +705,8 @@ pub(crate) mod mock {
             }
         }
         let running = Arc::new(AtomicUsize::new(0));
-        let (count, attempt) = (running.clone(), AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (count, attempt) = (running.clone(), started.clone());
         let starter: Starter = Arc::new(move || {
             let n = attempt.fetch_add(1, Ordering::SeqCst).min(loads.len() - 1);
             let (gate, ok) = loads[n].clone();
@@ -596,14 +720,64 @@ pub(crate) mod mock {
                 if ok { Ok(worker()) } else { Err(failed()) }
             })
         });
-        let engine = Engine::load(starter, feed, dir, std::time::Instant::now());
-        (engine, running)
+        let engine = warm.launch_with(starter, feed, dir, std::time::Instant::now());
+        (engine, running, started)
+    }
+
+    impl Warm {
+        pub fn parked(&self) -> bool {
+            self.0.lock().unwrap().is_some()
+        }
+        pub fn park_briefly(&self, engine: Engine, idle: Duration) {
+            self.park_for(engine, idle);
+        }
+    }
+    impl Engine {
+        /// The process behind a loaded worker is gone, for example killed.
+        pub async fn break_worker(&self) {
+            let (_, output) = tokio::io::duplex(1);
+            let mut slot = self.slot.lock().await;
+            slot.worker.as_mut().unwrap().output = BufReader::new(Box::new(output));
+        }
+        pub async fn loaded(&self) -> bool {
+            self.slot.lock().await.worker.is_some()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_check_clears_both_models() {
+        let (input, mut requests) = tokio::io::duplex(1 << 17);
+        let (mut replies, output) = tokio::io::duplex(1 << 10);
+        let mut slot = Slot {
+            starter: Arc::new(|| Box::pin(async { Err(failed()) })),
+            worker: Some(Worker {
+                _child: None,
+                input: Box::new(input),
+                output: BufReader::new(Box::new(output)),
+            }),
+            failures: 0,
+            failed_starts: 0,
+        };
+        let model = async {
+            let mut frame = vec![0; 5 + SECOND * 2];
+            tokio::io::AsyncReadExt::read_exact(&mut requests, &mut frame)
+                .await
+                .unwrap();
+            // The flag asks Smart Turn to listen as well.
+            assert_eq!(frame[4], 1);
+            assert!(frame[5..].iter().all(|b| *b == 0));
+            replies
+                .write_all(b"{\"text\":\"\",\"ended\":true}\n")
+                .await
+                .unwrap();
+        };
+        assert!(tokio::join!(slot.check(), model).0);
+    }
+
     #[test]
     fn timed_boundary_keeps_the_next_sentence_in_the_preview() {
         let mut r = Reading {

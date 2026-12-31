@@ -221,10 +221,16 @@ pub fn timing(root: &Path, kind: &'static str, start: std::time::Instant, count:
 
 /// Time from the Start click, or from enabling a channel, until speech can be
 /// recognized. A shared local model reports no source.
-pub fn recognizer(dir: &Path, source: Option<usize>, since: std::time::Instant, ok: bool) {
+pub fn recognizer(
+    dir: &Path,
+    source: Option<usize>,
+    since: std::time::Instant,
+    ok: bool,
+    reused: bool,
+) {
     phase(
         dir,
-        json!({"kind":"recognizer_ready","source":source,"ok":ok,
+        json!({"kind":"recognizer_ready","source":source,"ok":ok,"reused":reused,
             "recognizer_ready_ms":since.elapsed().as_millis() as u64}),
     );
 }
@@ -372,6 +378,7 @@ fn metadata(event: &Value) -> Option<Value> {
         "history",
         "ttl_s",
         "input_tokens",
+        "context_tokens",
         "cached_tokens",
         "output_tokens",
         "reply_bytes",
@@ -403,6 +410,8 @@ fn metadata(event: &Value) -> Option<Value> {
         "analysis",
         "priority",
         "resumed",
+        "reused",
+        "reset",
     ] {
         if let Some(b) = event[field].as_bool() {
             out[field] = json!(b);
@@ -595,7 +604,7 @@ mod tests {
             phase(dir.path(), raw);
         }
         phase(dir.path(), json!({"kind":"PRIVATE","ms":1}));
-        recognizer(dir.path(), None, std::time::Instant::now(), false);
+        recognizer(dir.path(), None, std::time::Instant::now(), false, false);
         flush();
         let log = fs::read_to_string(dir.path().join("app.log")).unwrap();
         assert!(!log.contains("PRIVATE"));

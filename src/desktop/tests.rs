@@ -346,7 +346,8 @@ impl Fixture {
         let handle = cx.open_window(size(px(760.), px(600.)), |w, cx| {
             let view = cx.new(|cx| Desktop::new(app.clone(), rt.handle().clone(), w, cx));
             entity = Some(view.clone());
-            Root::new(view, w, cx)
+            let shell = cx.new(|cx| super::Shell::new(view, cx));
+            Root::new(shell, w, cx)
         });
 
         let f = Self {
@@ -363,6 +364,12 @@ impl Fixture {
             f.settle(cx);
         }
         f
+    }
+    pub(super) fn entity(&self) -> &gpui_kit::Entity<Desktop> {
+        &self.entity
+    }
+    pub(super) fn window(&self) -> gpui_kit::AnyWindowHandle {
+        self.handle
     }
     pub(super) fn resize(&self, cx: &mut TestAppContext, width: f32, height: f32) {
         cx.simulate_window_resize(self.handle, size(px(width), px(height)));
@@ -1086,8 +1093,8 @@ async fn capture_starts_before_the_local_model() {
             prepared: clicked,
         };
         let id = crate::start(&app, recording).unwrap();
-        assert_eq!(crate::meter(&app, 0, 0).unwrap()["starting"], true);
-        while crate::meter(&app, 0, 0).unwrap()["starting"] == true {
+        assert_eq!(crate::meter(&app, 0, 0).unwrap().status["starting"], true);
+        while crate::meter(&app, 0, 0).unwrap().status["starting"] == true {
             assert!(clicked.elapsed() < Duration::from_secs(60));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3110,10 +3117,12 @@ async fn record_and_resume_loopback() {
         let id = crate::start(&app, recording).unwrap();
         tokio::time::sleep(Duration::from_millis(360)).await;
         crate::pause(&app, true);
-        let at = crate::meter(&app, 0, 0).unwrap()["ms"].as_u64().unwrap();
+        let at = crate::meter(&app, 0, 0).unwrap().status["ms"]
+            .as_u64()
+            .unwrap();
         assert!(at > previous);
         tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(crate::meter(&app, 0, 0).unwrap()["ms"], at);
+        assert_eq!(crate::meter(&app, 0, 0).unwrap().status["ms"], at);
         crate::pause(&app, false);
         let off = crate::switch_audio(&app, id.clone(), Default::default()).unwrap();
         assert_eq!(off, [None, None]);
