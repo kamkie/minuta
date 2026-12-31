@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+from bisect import bisect_left
 from collections import Counter, defaultdict
 import hashlib
 import importlib.metadata
@@ -227,8 +228,9 @@ def events(rows, found, support=None):
     """Evaluate in meeting order before grouping so a speaker change retains context."""
     previous = None
     previous_reference = None
-    changes = [i for i, s in enumerate(rows) if "switch_from" in s]
-    limits = dict(zip(changes, changes[1:] + [len(rows)]))
+    starts = [s["start_ms"] for s in rows]
+    changes = sorted({s["start_ms"] for s in rows if "switch_from" in s})
+    cutoffs = dict(zip(changes, changes[1:] + [float("inf")]))
     for i, s in enumerate(rows):
         p = found.get(s["id"], {})
         target, label = s["language"], p.get("language")
@@ -260,8 +262,7 @@ def events(rows, found, support=None):
             counts.update(switches=1)
             start = s["start_ms"]
             stop = start + 3000
-            limit = limits[i]
-            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
+            cutoff = cutoffs[start]
             target_stop = min(stop, cutoff)
             # Include both channels and any simultaneous speech already in progress.
             j = i
@@ -278,19 +279,19 @@ def events(rows, found, support=None):
                             window = word_score(other, result, start, target_stop, support)
                         first_target.update(window)
                 j += 1
-            # Grade labels on the target exchange independently of when they arrived.
+            # Include both channels at onset and neither at the next distinct change.
             hits = []
-            for j in range(i, limit):
+            for j in range(bisect_left(starts, start), bisect_left(starts, cutoff)):
                 other = rows[j]
                 result = found.get(other["id"], {})
                 if other["language"] == target and result.get("language") == target:
-                    hits.append(result.get("detected_ms"))
+                    hits.append((other["start_ms"], result.get("detected_ms")))
             counts.update(immediate=int(label == target), missed=int(not hits))
             if hits:
-                if hits[0] is None:
+                if all(t is None for onset, t in hits if onset == hits[0][0]):
                     counts["untimed"] = 1
                 else:
-                    arrival = min(t for t in hits if t is not None)
+                    arrival = min(t for _, t in hits if t is not None)
                     delay = arrival - start
                     counts["late" if arrival > cutoff else "on_time"] = 1
         words = word_score(s, p, s["start_ms"], s["end_ms"], support)
@@ -303,15 +304,16 @@ def ratio(n, d):
 
 def summarize(samples, has_language):
     counts, words, first, first_target = Counter(), Counter(), Counter(), Counter()
-    delays = []
+    switches = {}
     last = {}
     for span, observation, full, window, target_window, delay in samples:
         counts.update(observation)
         words.update(full)
         first.update(window)
         first_target.update(target_window)
-        if delay is not None:
-            delays.append(delay)
+        if "switch_from" in span:
+            status = next(k for k in ("missed", "untimed", "on_time", "late") if observation[k])
+            switches[span["id"]] = dict(status=status if has_language else None, delay_ms=delay)
         # Concurrent channels contribute one interval of wall-clock exposure.
         if language(span["language"]):
             meeting = span["meeting"]
@@ -336,7 +338,9 @@ def summarize(samples, has_language):
         "coverage": ratio(counts["decided"], counts["clear"]) if has_language else None,
         "reply_success": ratio(counts["reply_correct"], counts["first_replies"]) if has_language else None,
         "false_per_hour": ratio(counts["false_switches"] * 3600000, counts["exposure_ms"]) if has_language else None,
-        "detection_delays_ms": delays, "full": words, "first_3s": first, "first_3s_target": first_target,
+        "switch_records": switches,
+        "detection_delays_ms": [r["delay_ms"] for r in switches.values() if r["delay_ms"] is not None],
+        "full": words, "first_3s": first, "first_3s_target": first_target,
     }
 
 
@@ -345,13 +349,24 @@ def score(spans, predictions):
 
 
 def common_support(spans, arms):
-    """Compare prediction lists on identical scorable words in every window."""
+    """Pair scorable words by window and measured delays by switch onset ID."""
     indexed = {name: predictions_by_id(spans, rows) for name, rows in arms.items()}
     # Each window uses the same reference bounds across arms. A transcript can
     # support a full intersection but lack the word times needed for a clip.
     support = {(s["id"], partial) for s in spans for partial in (False, True)
                if all(usable(found.get(s["id"], {}), partial) for found in indexed.values())}
-    return {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+    reports = {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+    for group, facets in next(iter(reports.values()), {}).items():
+        for facet in facets:
+            summaries = [report[group][facet] for report in reports.values()]
+            shared = [key for key in summaries[0]["switch_records"]
+                      if all(s["switch_records"][key]["delay_ms"] is not None for s in summaries)]
+            for summary in summaries:
+                records = summary["switch_records"]
+                summary["paired_switch_ids"] = shared
+                summary["paired_detection_delays_ms"] = [records[key]["delay_ms"] for key in shared]
+                summary["excluded_delays"] = len(summary["detection_delays_ms"]) - len(shared)
+    return reports
 
 
 def grouped_scores(spans, found, support=None):

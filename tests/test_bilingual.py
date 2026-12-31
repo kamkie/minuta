@@ -202,6 +202,34 @@ class Scoring(unittest.TestCase):
         self.assertEqual(english["first_3s_target"]["errors"], 0)
         self.assertEqual(groups["direction/en-pl"]["first_3s_target"]["errors"], 4)
 
+    def test_simultaneous_switches_get_the_same_deadline_in_either_channel_order(self):
+        for a, b in [("mic", "system"), ("system", "mic")]:
+            rows = fixture(span("x", 1000, 1500, "en", channel=a, switch_from="pl", text="What went wrong?"),
+                           span("y", 1000, 1500, "pl", channel=b, switch_from="en", text="Tak."),
+                           span("z", 2000, 2500, "en", channel=a, switch_from="pl", text="Okay."))
+            predictions = [dict(id="x", language="en", detected_ms=1500, text=""),
+                           dict(id="y", language="pl", detected_ms=1500, text="Tak."),
+                           dict(id="z", language="en", detected_ms=2500, text="Okay.")]
+            report = replay.score(rows, predictions)["eval/synthetic"]
+            for key in ("x", "y"):
+                self.assertEqual(report["all"]["switch_records"][key], dict(status="on_time", delay_ms=500))
+            self.assertEqual(report["channel/" + a]["first_3s_target"]["rows"], 2)
+            self.assertEqual(report["direction/pl-en"]["first_3s_target"]["errors"], 3)
+            self.assertEqual(report["direction/en-pl"]["first_3s_target"]["words"], 1)
+            predictions[0]["language"] = "pl"
+            report = replay.score(rows, predictions)["eval/synthetic"]["all"]
+            self.assertEqual(report["switch_records"]["x"], dict(status="missed", delay_ms=None))
+
+    def test_hit_search_includes_a_simultaneous_reply_on_either_channel(self):
+        for a, b in [("mic", "system"), ("system", "mic")]:
+            rows = fixture(span("x", 1000, 1500, "en", channel=a, switch_from="pl"),
+                           span("y", 1000, 1500, "en", channel=b))
+            for label in (None, "en"):
+                predictions = [dict(id="x", language=label), dict(id="y", language="en", detected_ms=1400)]
+                report = replay.score(rows, predictions)["eval/synthetic"]["all"]
+                self.assertEqual(report["immediate"], int(label == "en"))
+                self.assertEqual(report["switch_records"]["x"], dict(status="on_time", delay_ms=400))
+
     def test_target_window_clips_overlap_and_ignores_other_languages(self):
         rows = fixture(span("q", 0, 2000, "en", switch_from="pl",
                             words=[["First", 0, 500], ["second", 1000, 1400]]),
@@ -257,6 +285,7 @@ class Scoring(unittest.TestCase):
                             words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]))
         report = replay.score(rows, [dict(id="a", text="Sure.")])["eval/synthetic"]["all"]
         self.assertEqual(report["unavailable"], 1)
+        self.assertEqual(report["switch_records"], {"a": dict(status=None, delay_ms=None)})
         self.assertEqual(report["abstentions"], 0)
         for key in ("reply_success", "false_per_hour", "missed", "coverage"):
             self.assertIsNone(report[key])
@@ -264,6 +293,47 @@ class Scoring(unittest.TestCase):
         self.assertIsNone(report["first_3s"]["wer"])
         self.assertEqual(report["first_3s"]["partial_unscored"], 1)
         self.assertEqual(report["first_3s"]["unscored_words"], 1)
+
+    def test_paired_delays_drop_an_unmatched_slow_switch(self):
+        rows = fixture(span("x", 1000, 2000, "en", switch_from="pl"),
+                       span("y", 3000, 5000, switch_from="en"))
+        arms = {"a": [dict(id="x", language="en", detected_ms=1300), dict(id="y", language="pl", detected_ms=4900)],
+                "b": [dict(id="x", language="en", detected_ms=1400), dict(id="y", language=None)]}
+        reports = replay.common_support(rows, arms)
+        a = reports["a"]["eval/synthetic"]["all"]
+        b = reports["b"]["eval/synthetic"]["all"]
+        self.assertEqual(a["detection_delays_ms"], [300, 1900])
+        self.assertEqual(b["detection_delays_ms"], [400])
+        self.assertEqual(b["switch_records"]["y"], dict(status="missed", delay_ms=None))
+        self.assertEqual(a["paired_switch_ids"], ["x"])
+        self.assertEqual(a["paired_detection_delays_ms"], [300])
+        self.assertEqual(b["paired_detection_delays_ms"], [400])
+        self.assertEqual((a["excluded_delays"], b["excluded_delays"]), (1, 0))
+        self.assertEqual(reports["a"]["eval/synthetic"]["direction/en-pl"]["paired_switch_ids"], [])
+
+    def test_equal_length_delay_lists_pair_only_shared_ids_including_late_hits(self):
+        rows = fixture(span("x", 1000, 1500, "en", switch_from="pl"),
+                       span("y", 1500, 2000, switch_from="en"),
+                       span("z", 2000, 2500, "en", switch_from="pl"))
+        arms = {"a": [dict(id="x", language="en", detected_ms=1600),
+                      dict(id="y", language="pl", detected_ms=1700), dict(id="z", language="en")],
+                "b": [dict(id="z", language="en", detected_ms=2400),
+                      dict(id="x", language="en", detected_ms=1500)]}
+        reports = replay.common_support(rows, arms)
+        a = reports["a"]["eval/synthetic"]["all"]
+        b = reports["b"]["eval/synthetic"]["all"]
+        self.assertEqual(a["detection_delays_ms"], [600, 200])
+        self.assertEqual(b["detection_delays_ms"], [500, 400])
+        self.assertEqual(a["switch_records"]["x"], dict(status="late", delay_ms=600))
+        self.assertEqual(a["switch_records"]["z"], dict(status="untimed", delay_ms=None))
+        self.assertEqual(b["switch_records"]["x"], dict(status="on_time", delay_ms=500))
+        for report, delay in [(a, 600), (b, 500)]:
+            self.assertEqual(report["paired_switch_ids"], ["x"])
+            self.assertEqual(report["paired_detection_delays_ms"], [delay])
+            self.assertEqual(report["excluded_delays"], 1)
+        arms["c"] = [dict(id="x", language="en")]
+        for report in replay.common_support(rows, arms).values():
+            self.assertEqual(report["eval/synthetic"]["all"]["paired_detection_delays_ms"], [])
 
     def test_switch_hits_do_not_depend_on_reporting_latency(self):
         rows = fixture(span("p", 0, 1000), span("d", 1000, 1500, "de", switch_from="pl"),
