@@ -520,6 +520,68 @@ pub(super) fn fault(error: rpc::Fault) -> Fault {
     }
 }
 
+// Only an optional renewal can fall back to a normal, fully verified
+// connection attempt. Preserve explicit refusals and provider limits.
+pub(super) fn renewal_fault(error: rpc::Fault) -> Fault {
+    match error {
+        rpc::Fault::Verification { cause, .. } => renewal_fault(*cause),
+        rpc::Fault::Protocol(_) => astra_codex::disconnected(),
+        rpc::Fault::Server(error) => astra_codex::renewal_failure(&error),
+        error => fault(error),
+    }
+}
+
+#[test]
+fn audio_budget_renewal_keeps_provider_and_authorization_failures_terminal() {
+    let server = |info| rpc::Fault::Server(json!({"data":{"codexErrorInfo":info}}));
+    for info in [
+        json!("unauthorized"),
+        json!("modelNotFound"),
+        json!("usageLimitExceeded"),
+        json!("rateLimitExceeded"),
+        json!("sessionBudgetExceeded"),
+        json!({"httpConnectionFailed":{"httpStatusCode":403}}),
+        json!({"other":{"httpStatusCode":400}}),
+    ] {
+        let expected = fault(server(info.clone()));
+        assert!(matches!(expected, Fault::Permanent(_)));
+        assert_eq!(
+            renewal_fault(rpc::Fault::Verification {
+                thread_id: "b".into(),
+                cause: Box::new(server(info))
+            }),
+            expected
+        );
+    }
+    assert_eq!(
+        renewal_fault(rpc::Fault::ChatGptRequired),
+        astra_codex::sign_in()
+    );
+    assert!(matches!(fault(server(Value::Null)), Fault::Permanent(_)));
+    for error in [
+        json!({"code":403}),
+        json!({"httpStatusCode":401}),
+        json!({"data":{"codexErrorInfo":"httpConnectionFailed","httpStatusCode":429}}),
+    ] {
+        assert!(matches!(
+            renewal_fault(rpc::Fault::Server(error)),
+            Fault::Permanent(_)
+        ));
+    }
+    assert!(matches!(
+        renewal_fault(server(Value::Null)),
+        Fault::Transient(_)
+    ));
+    assert!(matches!(
+        fault(rpc::Fault::Protocol("config")),
+        Fault::Permanent(_)
+    ));
+    assert!(matches!(
+        renewal_fault(rpc::Fault::Protocol("config")),
+        Fault::Transient(_)
+    ));
+}
+
 pub(super) struct Connection {
     pub audio_bytes: usize,
     pub rpc: Rpc,
@@ -983,7 +1045,7 @@ impl Session {
             .rpc
             .unsubscribe(&connection.thread)
             .await
-            .map_err(fault)?;
+            .map_err(renewal_fault)?;
         // The unsubscribe response follows the last notifications. Drain
         // those now rather than waiting out the normal late usage grace.
         connection.tail = false;
@@ -1040,7 +1102,9 @@ impl State {
             )
             .await
             .map_err(fault)?;
-            self.start(rpc, events, gate, cwd, shared).await
+            self.start(rpc, events, gate, cwd, shared)
+                .await
+                .map_err(fault)
         }
         .await;
         result.map_err(|e| self.failed(e))
@@ -1053,7 +1117,7 @@ impl State {
         gate: Arc<Gate>,
         cwd: tempfile::TempDir,
         shared: &Arc<Shared>,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), rpc::Fault> {
         let started = async {
             rpc.verify_chatgpt_account().await?;
             rpc.start_thread(
@@ -1075,7 +1139,7 @@ impl State {
             Ok(thread) => thread.id,
             Err(error) => {
                 let _ = rpc.shutdown().await;
-                return Err(fault(error));
+                return Err(error);
             }
         };
         self.session = Some(Session::new(Connection::new(
@@ -1328,7 +1392,7 @@ impl Delta {
                     &self.shared,
                 )
                 .await
-                .map_err(|e| state.failed(e))?;
+                .map_err(|e| state.failed(renewal_fault(e)))?;
             rotation.record(
                 app,
                 id,
@@ -1481,6 +1545,6 @@ impl Delta {
         let (rpc, events) = Rpc::connect(reader, writer, bridge, TOOL_TIMEOUT);
         let cwd = tempfile::tempdir().unwrap();
         let result = state.start(rpc, events, gate, cwd, &self.shared).await;
-        result.map_err(|e| state.failed(e))
+        result.map_err(|e| state.failed(fault(e)))
     }
 }

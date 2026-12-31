@@ -82,66 +82,107 @@ fn injected_speech_and_voice_share_the_batch_budget(cx: &mut gpui_kit::TestAppCo
 
 #[gpui_kit::test]
 fn failed_renewal_uses_normal_backoff_and_keeps_the_queue(cx: &mut gpui_kit::TestAppContext) {
-    let (Recording { f, dir, context }, agent) =
-        record_with_persistence(cx, AgentAudio::Single, false);
-    capture(&dir);
-    agent.set_audio_budget(CLIP);
-    let mut server = attach(&f, &agent, context.path());
-    let (client, stream) = duplex(1 << 20);
-    let mut next = peer(stream);
-    let script = f.rt.spawn(async move {
-        server.temporary_or_resume(false).await;
-        server.speech("first", &[1]).await;
-        server
-            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
-            .await;
-        server.respond("thread/unsubscribe", json!({})).await;
-        server.respond("config/read", json!({"config":{}})).await;
-        let req = server.receive().await.unwrap();
-        assert_eq!(req["method"], "thread/start");
-        server
-            .send(
-                json!({"id":req["id"],"error":{"code":-32001,"message":"offline",
-            "data":{"codexErrorInfo":"serverOverloaded"}}}),
-            )
-            .await;
-        assert!(server.receive().await.is_none());
-        next.temporary_or_resume(false).await;
-        let p = next.speech("retry", &[2]).await;
-        assert!(message(&p).contains("Meeting background"));
-        next.answer("retry", &update(json!({})), 100).await;
-        assert!(next.receive().await.is_none());
-    });
-    spin(&f);
-    f.rt.block_on(agent.replace_on_reconnect(client));
-    for count in 1..=2 {
-        act(&f, cx, |v, _, cx| reveal(v, count, cx));
-        update_now(&f, cx);
+    for failure in [
+        "unsubscribe",
+        "start",
+        "overloaded",
+        "unauthorized",
+        "verification",
+    ] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        agent.set_audio_budget(CLIP);
+        let mut server = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let mut next = peer(stream);
+        let script = f.rt.spawn(async move {
+            server.temporary_or_resume(false).await;
+            server.speech("first", &[1]).await;
+            server
+                .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            if failure == "unsubscribe" {
+                server.reject_unsubscribe().await;
+            } else {
+                server.respond("thread/unsubscribe", json!({})).await;
+                server.respond("config/read", json!({"config":{}})).await;
+                let req = server.receive().await.unwrap();
+                assert_eq!(req["method"], "thread/start");
+                if failure == "verification" {
+                    // A saved thread is never an acceptable temporary successor.
+                    server
+                        .send(json!({"id":req["id"],"result":started(&req["params"]["cwd"])}))
+                        .await;
+                    server.respond("thread/unsubscribe", json!({})).await;
+                } else {
+                    let mut error = json!({"code":-32603,"message":"internal"});
+                    if failure == "overloaded" {
+                        error["data"] = json!({"codexErrorInfo":"serverOverloaded"});
+                    } else if failure == "unauthorized" {
+                        error["data"] = json!({"codexErrorInfo":"unauthorized"});
+                    }
+                    server.send(json!({"id":req["id"],"error":error})).await;
+                }
+            }
+            assert!(server.receive().await.is_none());
+            if failure == "unauthorized" {
+                return;
+            }
+            next.temporary_or_resume(false).await;
+            let p = next.speech("retry", &[2]).await;
+            assert!(message(&p).contains("Meeting background"));
+            next.answer("retry", &update(json!({})), 100).await;
+            assert!(next.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        for count in 1..=2 {
+            act(&f, cx, |v, _, cx| reveal(v, count, cx));
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        assert_eq!(agent.listened(), [1].into());
+        if failure == "unauthorized" {
+            act(&f, cx, |v, _, _| {
+                assert!(v.session.failed.contains(&"memory"));
+                assert!(v.session.retry_analysis_at.is_none());
+            });
+            assert_eq!(f.rt.block_on(agent.reconnections()), 0);
+            end(&f, cx, agent);
+            f.rt.block_on(script).unwrap();
+            continue;
+        }
+        act(&f, cx, |v, w, cx| {
+            assert!(v.session.retry_analysis_at.unwrap() > std::time::Instant::now());
+            v.automate(Duration::ZERO, w, cx);
+            assert!(v.streams.is_empty());
+            v.session.retry_analysis_at = Some(std::time::Instant::now());
+            v.automate(Duration::ZERO, w, cx);
+            assert!(v.streams.contains_key("memory"));
+        });
         f.until(cx, idle);
+        assert_eq!(agent.listened(), [1, 2].into());
+        assert_eq!(f.rt.block_on(agent.reconnections()), 1);
+        assert!(
+            !agent
+                .replay_events()
+                .iter()
+                .any(|(_, e)| e["event"] == "rotated")
+        );
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
     }
-    assert_eq!(agent.listened(), [1].into());
-    act(&f, cx, |v, w, cx| {
-        assert!(v.session.retry_analysis_at.unwrap() > std::time::Instant::now());
-        v.automate(Duration::ZERO, w, cx);
-        assert!(v.streams.is_empty());
-        v.session.retry_analysis_at = Some(std::time::Instant::now());
-        v.automate(Duration::ZERO, w, cx);
-        assert!(v.streams.contains_key("memory"));
-    });
-    f.until(cx, idle);
-    assert_eq!(agent.listened(), [1, 2].into());
-    assert_eq!(f.rt.block_on(agent.reconnections()), 1);
-    assert!(
-        !agent
-            .replay_events()
-            .iter()
-            .any(|(_, e)| e["event"] == "rotated")
-    );
-    end(&f, cx, agent);
-    f.rt.block_on(script).unwrap();
 }
 
 impl Peer {
+    async fn reject_unsubscribe(&mut self) {
+        let req = self.receive().await.unwrap();
+        assert_eq!(req["method"], "thread/unsubscribe");
+        self.send(json!({"id":req["id"],"error":{"code":-32603,"message":"internal"}}))
+            .await;
+    }
+
     async fn renew(&mut self, editor: bool) {
         let p = self.respond("thread/unsubscribe", json!({})).await;
         assert_eq!(p["threadId"], "a");
@@ -403,4 +444,117 @@ fn editor_renews_below_its_token_limit(cx: &mut gpui_kit::TestAppContext) {
     );
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn failed_editor_renewal_retries_only_the_new_clip(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+    capture(&dir);
+    agent.set_audio_budget(CLIP);
+    let mut lane = attach_lane(&f, &agent);
+    let first = f.rt.spawn(async move {
+        lane.isolate().await;
+        let p = lane
+            .respond("turn/start", json!({"turn":{"id":"first"}}))
+            .await;
+        assert_eq!(lane_clips(&p), [1]);
+        lane.finish("first", "completed").await;
+        lane.reject_unsubscribe().await;
+        assert!(lane.receive().await.is_none());
+    });
+    spin(&f);
+    for count in 1..=2 {
+        act(&f, cx, |v, w, cx| {
+            reveal(v, count, cx);
+            v.meter["ms"] = json!(count * 40_000);
+            assert!(v.drive_editor(w, cx));
+        });
+        f.until(cx, idle);
+    }
+    let mut next = attach_lane(&f, &agent);
+    let second = f.rt.spawn(async move {
+        next.isolate().await;
+        let p = next
+            .respond("turn/start", json!({"turn":{"id":"retry"}}))
+            .await;
+        assert_eq!(lane_clips(&p), [2]);
+        next.finish("retry", "completed").await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        assert!(!v.drive_editor(w, cx));
+        v.meter["ms"] = json!(95_000);
+        assert!(v.drive_editor(w, cx));
+    });
+    f.until(cx, idle);
+    assert_eq!(
+        agent
+            .replay_events()
+            .iter()
+            .filter(|(_, e)| e["event"] == "accepted")
+            .count(),
+        2
+    );
+    end(&f, cx, agent);
+    f.rt.block_on(first).unwrap();
+    f.rt.block_on(second).unwrap();
+}
+
+#[gpui_kit::test]
+fn failed_renewal_at_stop_drains_more_than_eight_pending_clips(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Single, false);
+    let (lines, rows) = backlog(&dir);
+    agent.set_audio_budget(370_000);
+    let mut server = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        server.temporary_or_resume(false).await;
+        server.speech("first", &[1, 2, 3, 5, 6, 7, 8, 9, 10]).await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        server.reject_unsubscribe().await;
+        assert!(server.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let p = next
+            .speech("retry", &[11, 12, 13, 14, 15, 16, 17, 18])
+            .await;
+        assert!(message(&p).contains("Meeting background"));
+        assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
+        next.answer("retry", &update(json!({})), 100).await;
+        let p = next.speech("last", &[19, 20, 21, 22, 23, 24]).await;
+        assert!(!message(&p).contains("Meeting background"));
+        next.answer("last", &update(json!({"note_ops":complete_note()})), 200)
+            .await;
+        if let Some(req) = next.receive().await {
+            assert_eq!(req["method"], "turn/start");
+            assert!(message(&req["params"]).contains("Recording stopped"));
+            next.send(json!({"id":req["id"],"result":{"turn":{"id":"final"}}}))
+                .await;
+            next.answer("final", &update(json!({"note_ops":complete_note()})), 300)
+                .await;
+        }
+    });
+    spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    act(&f, cx, |v, _, cx| {
+        v.update_captions(lines[..10].join("\n"), rows[..10].to_vec(), cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        v.update_captions(lines.join("\n"), rows, cx)
+    });
+    stop(&f, cx);
+    f.rt.block_on(script).unwrap();
+    assert_eq!(agent.listened(), (1..=24).filter(|id| *id != 4).collect());
+    assert_eq!(f.rt.block_on(agent.reconnections()), 1);
+    let doc = store::document(&dir).unwrap();
+    let (overview, details) = store::note_parts(&doc.summary);
+    let (intro, note) = store::note_layers(overview);
+    assert!(intro.contains("40 trays.") && note.contains("Salmon ordered."));
+    assert!(details.contains("00:01 · Ada"));
 }

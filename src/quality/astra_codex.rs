@@ -50,6 +50,22 @@ pub(super) fn sign_in() -> Fault {
     .into()
 }
 pub(super) fn failure(error: &Value) -> Fault {
+    classify_failure(error, unavailable, None)
+}
+
+pub(super) fn renewal_failure(error: &Value) -> Fault {
+    let status = [
+        &error["httpStatusCode"],
+        &error["data"]["httpStatusCode"],
+        &error["code"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_u64)
+    .find(|status| (400..=499).contains(status));
+    classify_failure(error, disconnected, status)
+}
+
+fn classify_failure(error: &Value, unknown: fn() -> Fault, status: Option<u64>) -> Fault {
     let info = error
         .get("codexErrorInfo")
         .unwrap_or(&error["data"]["codexErrorInfo"]);
@@ -58,7 +74,9 @@ pub(super) fn failure(error: &Value) -> Fault {
     let code = info
         .as_str()
         .or_else(|| variant.map(|(key, _)| key.as_str()));
-    let status = variant.and_then(|(_, v)| v["httpStatusCode"].as_u64());
+    let status = variant
+        .and_then(|(_, v)| v["httpStatusCode"].as_u64())
+        .or(status);
     if matches!(status, Some(400..=499)) {
         return match status {
             Some(401) => sign_in(),
@@ -92,7 +110,7 @@ pub(super) fn failure(error: &Value) -> Fault {
             )
             .into(),
         ),
-        _ => unavailable(),
+        _ => unknown(),
     }
 }
 fn limit_reached() -> Fault {

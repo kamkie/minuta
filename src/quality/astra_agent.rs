@@ -17,6 +17,7 @@ use super::{
     astra_codex::{self, Fault},
     astra_delta::{
         Bill, Bridge, Connection, Delta, Gate, Session, Shared, ToolRequest, ToolSource, fault,
+        renewal_fault,
     },
     listener::{audio_input, prepare_batch, prepare_clips, retry_final, transport},
 };
@@ -1463,7 +1464,7 @@ impl Agent {
                 let (reader, writer) = tokio::io::split(stream);
                 let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
                 let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
-                self.start(state, rpc, events, gate, cwd, self.settle_options())
+                self.start(state, rpc, events, gate, cwd, None)
                     .await
                     .map_err(|e| state.failed(e, false))?;
                 self.link(app, id);
@@ -1478,8 +1479,7 @@ impl Agent {
             let (rpc, events) = Rpc::launch(cwd, Self::bridge(&gate), LaunchOptions::default())
                 .await
                 .map_err(fault)?;
-            self.start(state, rpc, events, gate, cwd, self.settle_options())
-                .await
+            self.start(state, rpc, events, gate, cwd, None).await
         }
         .await;
         self.watch.doing(None);
@@ -1496,8 +1496,9 @@ impl Agent {
         events: Events,
         gate: Arc<Gate>,
         cwd: &Path,
-        requested: AgentOptions,
+        renewal: Option<AgentOptions>,
     ) -> Result<(), Fault> {
+        let requested = renewal.unwrap_or_else(|| self.settle_options());
         let mut instructions = if self.config.kind == AgentKind::Followup {
             FOLLOWUP_GUIDE.to_owned()
         } else {
@@ -1543,7 +1544,8 @@ impl Agent {
                 }
             }
             let thread = rpc.start_thread(&options, None).await;
-            Ok((thread.map_err(fault)?, true))
+            let classify = if renewal.is_some() { renewal_fault } else { fault };
+            Ok((thread.map_err(classify)?, true))
         }
         .await;
         let (thread, new) = match opened {
@@ -1631,9 +1633,16 @@ impl Agent {
         let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
         // This turn already owns its options. A concurrent change applies
         // after it finishes, as on a turn that needs no new thread.
-        self.start(state, old.rpc, old.events, old.gate, cwd, state.effective)
-            .await
-            .map_err(|e| state.failed(e, false))?;
+        self.start(
+            state,
+            old.rpc,
+            old.events,
+            old.gate,
+            cwd,
+            Some(state.effective),
+        )
+        .await
+        .map_err(|e| state.failed(e, false))?;
         // A voice command may have renewed the thread ahead of a scheduled
         // timeout recovery. Keep the retry and its cooldown on this thread.
         self.watch.lock().recovery.reconnect = false;
@@ -2951,9 +2960,7 @@ impl Agent {
         state.reconnections = Some(0);
         let gate = Arc::new(Gate::default());
         let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
-        let result = self
-            .start(&mut state, rpc, events, gate, cwd, self.settle_options())
-            .await;
+        let result = self.start(&mut state, rpc, events, gate, cwd, None).await;
         result.map_err(|e| state.failed(e, false))
     }
 }
