@@ -1114,13 +1114,20 @@ impl Desktop {
                     unlinked_revisions.entry(quote).or_default()
                 };
                 if let Some(previous) = r["revisions"].as_array() {
-                    revisions.extend(previous.iter().filter_map(Value::as_str).map(|text| {
-                        Revision {
-                            time: r["time"].as_str(),
-                            quote,
-                            text,
+                    for version in previous {
+                        let Some(text) = version.as_str().or_else(|| version["text"].as_str())
+                        else {
+                            continue;
+                        };
+                        let time = r["time"].as_str();
+                        // Older split boards also copied timeline rows into evidence.
+                        if !revisions
+                            .iter()
+                            .any(|v| v.time == time && v.quote == quote && v.text == text)
+                        {
+                            revisions.push(Revision { time, quote, text });
                         }
-                    }));
+                    }
                 }
             }
             if !item.quote.is_empty()

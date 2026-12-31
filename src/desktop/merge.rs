@@ -139,17 +139,17 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut adopted = Vec::new();
     let mut evidence = Vec::new();
     let mut shared = Vec::new();
+    let mut renamed = BTreeMap::new();
     let mut counter = dest
         .fields
         .get("next_entry")
         .and_then(Value::as_u64)
         .unwrap_or_default();
     for (i, h) in source.related.iter().enumerate() {
-        if dest
-            .related
-            .iter()
-            .any(|other| other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text)
-        {
+        if let Some(other) = dest.related.iter().find(|other| {
+            other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text
+        }) {
+            renamed.insert(h.entry_id.clone(), other.entry_id.clone());
             continue;
         }
         let mut copy = h.clone();
@@ -165,6 +165,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             dest.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] =
                 json!(tasks::task_id(&source, h, i));
         }
+        renamed.insert(h.entry_id.clone(), copy.entry_id.clone());
         facts.push(json!([i, copy.entry_id]));
         dest.related.push(copy);
     }
@@ -206,8 +207,19 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         if !item.is_object() {
             continue;
         }
-        if let Some(row) = timeline.iter_mut().find(|r| history::same(r, item)) {
-            let added = history::append(row, item);
+        let mut item = item.clone();
+        for revision in item
+            .get_mut("revisions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(old) = revision["entry_id"].as_str() {
+                revision["entry_id"] = json!(renamed.get(old));
+            }
+        }
+        if let Some(row) = timeline.iter_mut().find(|r| history::same(r, &item)) {
+            let added = history::append(row, &item);
             if !added.is_empty() {
                 shared.push(
                     json!({"turn_id":item["turn_id"],"quote":item["quote"],"revisions":added}),
@@ -215,7 +227,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             }
         } else {
             timeline.push(item.clone());
-            evidence.push(item.clone());
+            evidence.push(item);
         }
     }
     timeline.sort_by_key(|v| v["index"].as_u64());

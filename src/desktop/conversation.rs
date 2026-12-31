@@ -1716,7 +1716,7 @@ mod tests {
         assert!(!item.fields.contains_key("summary"));
         assert_eq!(
             item.fields["timeline"][0]["revisions"],
-            json!(["Shift or Ctrl"])
+            json!([{"entry_id":id,"text":"Shift or Ctrl"}])
         );
     }
 

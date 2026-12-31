@@ -113,7 +113,7 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
             previous["revisions"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!(old.text));
+                .push(json!({"entry_id":h.entry_id,"text":old.text}));
         }
         let tracked = topic.fields.contains_key("question")
             || topic.fields.contains_key("asked")

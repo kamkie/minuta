@@ -987,39 +987,7 @@ fn split(
     if let Some(next) = item.fields.get("next_entry") {
         target.fields.insert("next_entry".into(), next.clone());
     }
-    // Copy the cited history. The source still shows how its account evolved.
-    let cited = |row: &Value| {
-        target
-            .related
-            .iter()
-            .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
-            || target
-                .questions
-                .iter()
-                .flat_map(|q| q.sources.iter().chain(&q.answer))
-                .any(|proof| row["turn_id"] == proof["turn_id"])
-    };
-    let mut timeline = Vec::new();
-    for row in item
-        .fields
-        .get("timeline")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .chain(item.fields.get("evidence"))
-    {
-        if cited(row) && !timeline.contains(row) {
-            timeline.push(row.clone());
-        }
-    }
-    timeline.sort_by_key(|row| row["index"].as_u64());
-    if let Some(proof) = timeline.last() {
-        target.fields.insert("evidence".into(), proof.clone());
-        target.quote = proof["quote"].as_str().unwrap_or_default().into();
-        let kind = target.related.last().map_or(Kind::Question, |h| h.kind);
-        target.fields.insert("kind".into(), json!(kind));
-    }
-    target.fields.insert("timeline".into(), json!(timeline));
+    merge::history::split(item, &mut target);
     conversation::sync_questions(&mut target);
     let to = topic_key(&target);
     let (count, left) = (fact_count(&target), fact_count(item));

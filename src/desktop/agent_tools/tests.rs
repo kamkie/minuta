@@ -1134,6 +1134,52 @@ fn delta_stale_question_cannot_replace_a_revised_fact() {
 }
 
 #[test]
+fn topic_history_split_moves_only_the_named_revisions_and_keeps_one_anchor() {
+    let mut live = aligned(&["Beam at the gate", "Cut in 943"]);
+    let created = live.board(json!([{"op":"create_topic","title":"Site"}]));
+    let site = created["results"][0]["topic_id"].as_str().unwrap();
+    let beam = live.fact(site, 1, "Beam at the gate", "Unidentified beam");
+    let gate = live.fact(site, 1, "Beam at the gate", "Unidentified gate");
+    for (id, text) in [(&beam, "Oak beam"), (&gate, "East gate")] {
+        let reply = live.board(
+            json!([{"op":"add_fact","topic_id":site,"kind":"observation","turn_id":1,
+            "text":text,"quote":"Beam at the gate","replaces_entry_id":id}]),
+        );
+        assert_eq!(statuses(&reply), ["ok"]);
+    }
+    let before = live.topics.clone();
+    for different in [false, true] {
+        live.topics = before.clone();
+        if different {
+            let reply = live.board(
+                json!([{"op":"add_fact","topic_id":site,"kind":"observation","turn_id":2,
+                "text":"Oak beam cut in 943","quote":"943","replaces_entry_id":beam}]),
+            );
+            assert_eq!(statuses(&reply), ["ok"]);
+        }
+        let reply = live.board(json!([{"op":"split_topic","source_topic_id":site,
+            "new_title":"Timber","move_entry_ids":[beam]}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        let target = live.topic(reply["results"][0]["topic_id"].as_str().unwrap());
+        let rows = target.fields["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), if different { 2 } else { 1 });
+        assert_eq!(rows[0]["revisions"][0]["entry_id"], beam);
+        assert_eq!(
+            rows[0]["revisions"].as_array().unwrap().len(),
+            if different { 2 } else { 1 }
+        );
+        assert!(target.fields["evidence"].get("revisions").is_none());
+        let left = live.topic(site);
+        assert_eq!(left.fields["timeline"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            left.fields["timeline"][0]["revisions"],
+            json!([{"entry_id":gate,"text":"Unidentified gate"}])
+        );
+    }
+}
+
+#[test]
 fn delta_undo_after_merge_and_split_keeps_every_entry_once() {
     let mut live = Live::new(TALK);
     let made = live.board(json!([
@@ -2080,7 +2126,7 @@ fn topic_history_completion_reuses_the_provisional_id_and_refreshes_the_summary(
         assert_eq!(item.related[0].turn_id, 2);
         assert_eq!(
             item.fields["timeline"][0]["revisions"],
-            json!(["What they founded is unknown"])
+            json!([{"entry_id":entry,"text":"What they founded is unknown"}])
         );
         if ops.as_array().unwrap().len() == 1 {
             assert!(!item.fields.contains_key("summary"));
@@ -2165,7 +2211,7 @@ fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_ki
     assert_eq!(item.related.len(), 2);
     assert_eq!(
         item.fields["timeline"][3]["revisions"],
-        json!(["Hill Fort, 943"])
+        json!([{"entry_id":id,"text":"Hill Fort, 943"}])
     );
     assert_eq!(item.fields["timeline"][3]["quote"], "943");
     for recording in [true, false] {
