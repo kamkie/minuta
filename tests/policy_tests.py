@@ -123,6 +123,21 @@ class PolicyTests(unittest.TestCase):
         cache["observations"][-2]["status"] = "stale"
         self.assertIsNone(compare(spans, cache)["predictions"][-2]["language"])
 
+    def test_contrary_raw_windows_block_carrying_an_early_strong_misread(self):
+        spans = [span("x", 0, 6000), span("reply", 6000, 500, channel="mic")]
+        cache = cache_for(spans, [[.70, .25, .03, .02], CLOSE], sliding=True)
+        cache["observations"][0]["scores"] = EN
+        cache["observations"][-2]["scores"] = CLOSE
+        for mode in ("raw", "meeting", "exchange"):
+            result = compare(spans, cache, mode)
+            self.assertEqual(result["first_predictions"][0]["language"], "en")
+            final, reply = result["predictions"]
+            self.assertTrue(final["conflict"])
+            self.assertIsNone(final["language"])
+            self.assertIsNone(reply["language"])
+        cache["observations"][-3]["scores"] = EN
+        self.assertEqual(compare(spans, cache)["predictions"][0]["language"], "en")
+
     def test_conflict_retains_first_observation_but_never_supplies_context(self):
         spans = [span("x", 0), span("y", 1000)]
         cache = cache_for(spans, [PL, CLOSE], sliding=True)

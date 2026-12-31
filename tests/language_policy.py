@@ -164,6 +164,7 @@ def meeting_decisions(spans, grouped, mode, thresholds):
     owned, latest = set(), {}
     final, first = {}, {}
     evidence = defaultdict(set)
+    latest_clear = {}
     events = []
     for span in spans:
         key = span["id"]
@@ -192,8 +193,10 @@ def meeting_decisions(spans, grouped, mode, thresholds):
         code, reason = choose(row["probs"], span, mode, thresholds, context, evidence[key])
         if reason == "direct":
             evidence[key].add(code)
+        if reason in ("direct", "raw"):
+            latest_clear[key] = code
         decision = abstain(key, reason)
-        if len(evidence[key]) > 1:
+        if len(evidence[key]) > 1 or (reason == "span" and latest_clear[key] != code):
             decision.update(conflict=True, reason="conflict")
         elif code:
             decision.update(language=code, detected_ms=ready, strong=reason in ("direct", "span"))

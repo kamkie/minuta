@@ -24,7 +24,7 @@ Each meeting starts empty. Short turns can anchor the exchange. A clear third la
 
 ## Tune, freeze and evaluate
 
-When a sliding window ends with a close PL/EN call, a single strong language from an earlier timely window of the same span takes precedence over both context sources. The final decision carries the final window's receipt time and can anchor the following reply once. An unavailable final window still abstains.
+When a sliding window ends with a close PL/EN call, a single strong language from an earlier timely window of the same span takes precedence over both context sources only if the most recent clear window still agrees. A contrary raw reading followed by a close final yields a conflict. The final decision carries the final window's receipt time and can anchor the following reply once. An unavailable final window still abstains.
 
 A contrary raw final or a conflict clears the recent exchange without changing meeting votes. An agreeing raw final leaves the original expiry time intact.
 
