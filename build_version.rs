@@ -1,6 +1,7 @@
+use semver::{BuildMetadata, Prerelease, Version};
 use std::{fs, path::Path, process::Command};
 
-pub fn version(root: &Path, package: &str) -> String {
+pub fn version(root: &Path, package: &str) -> Version {
     // An exported tree may itself live inside another checkout.
     if !root.join(".git").exists() {
         let source = fs::read_to_string(root.join("git-version.txt")).unwrap_or_default();
@@ -68,20 +69,38 @@ pub fn version(root: &Path, package: &str) -> String {
     )
 }
 
-fn label(package: &str, sha: &str, description: &str, dirty: bool) -> String {
-    let separator = if package.contains('+') { '.' } else { '+' };
+fn label(package: &str, sha: &str, description: &str, dirty: bool) -> Version {
+    let mut version = Version::parse(package).expect("Cargo package version");
+    let mut metadata = version.build.to_string();
+    if !metadata.is_empty() {
+        metadata.push('.');
+    }
     if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return format!("{package}{separator}unknown");
+        version.build = BuildMetadata::new(&format!("{metadata}unknown")).unwrap();
+        return version;
     }
     if !dirty && description.strip_prefix('v') == Some(package) {
-        return package.to_owned();
+        return version;
     }
-    let distance = if description.starts_with('v') {
-        let count = description.split('-').nth(1).unwrap_or("0");
-        format!("{}.", count.parse::<u64>().unwrap_or_default())
-    } else {
-        String::new()
-    };
+    if let Some(description) = description.strip_prefix('v') {
+        let mut parts = description.split('-');
+        let tag = parts.next().unwrap();
+        if version.pre.is_empty()
+            && let Ok(release) = Version::parse(tag)
+        {
+            // A newer Cargo target wins. Otherwise start the next patch cycle.
+            if !version.cmp_precedence(&release).is_gt() {
+                version = Version::new(release.major, release.minor, release.patch + 1);
+            }
+            version.pre = Prerelease::new("dev").unwrap();
+        }
+        let count = parts
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        metadata.push_str(&format!("{count}."));
+    }
     let suffix = if dirty { ".dirty" } else { "" };
-    format!("{package}{separator}{distance}g{}{suffix}", &sha[..10])
+    version.build = BuildMetadata::new(&format!("{metadata}g{}{suffix}", &sha[..10])).unwrap();
+    version
 }

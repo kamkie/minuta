@@ -6,6 +6,7 @@ publish = false
 
 [build-dependencies]
 embed-resource = "3"
+semver = "1"
 
 [dependencies]
 getrandom = "0.4"
