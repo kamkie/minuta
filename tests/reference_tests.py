@@ -268,6 +268,20 @@ class Alignment(unittest.TestCase):
         self.assertEqual(summary["eligible"]["rows"], 1)
         self.assertEqual(summary["eligibility"]["bypassed"], 2)
 
+    def test_timing_probes_cannot_score_impossible_speaker_choices(self):
+        for path in ("live", "offline"):
+            solo = self.row | dict(activity=[[0, 800, "A"]])
+            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, span())]
+            sample = wx.summarize(rows)["forced"]
+            self.assertEqual(sample["activity"], {"missing": 1, "single_voice": 1})
+            self.assertEqual(sample["control"]["timed"], 4)
+            self.assertEqual(sample["control"]["attribution_words"], 0)
+            self.assertEqual(sample["control"]["unknown"], 0)
+            overlap = self.row | dict(activity=[[0, 800, "A"], [0, 800, "B"]])
+            result = self.compare(path, "pl", s=overlap, probe=True)
+            self.assertEqual(result["activity_kind"], "no_exclusive_voice")
+            self.assertNotIn("attribution_words", result["control"])
+
     def test_word_mismatch_missing_and_reversed_times(self):
         self.raw[1]["word"] = "other"
         self.assertEqual(self.compare()["candidate"]["status"], "mismatch")

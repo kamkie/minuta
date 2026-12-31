@@ -168,6 +168,15 @@ class Models:
         return labels, capture.words
 
 
+def activity_kind(s, data, path):
+    if "activity" not in s and (path == "live" or "offline_activity" not in s):
+        return "missing"
+    choices = {v for v in data["frames"] if v > 0}
+    if not choices:
+        return "no_exclusive_voice"
+    return "competing" if len(choices) > 1 else "single_voice"
+
+
 def assess(s, text, data, labels, raw, path, gate):
     words = text.split()
     if [w["word"] for w in raw] != words:
@@ -184,11 +193,7 @@ def assess(s, text, data, labels, raw, path, gate):
     ref = s.get("words", [])
     comparable = len(ref) == len(words) and all(
         bilingual.tokens(r[0]) == bilingual.tokens(w) for r, w in zip(ref, words))
-    owners = s.get("word_speakers")
-    if owners is None and data["voices"] <= 1:
-        owners = [s["speaker"]] * len(words)
-    if not comparable and s.get("word_speakers"):
-        owners = None
+    owners = s.get("word_speakers") if comparable and activity_kind(s, data, path) == "competing" else None
     score = Counter()
     starts, ends, assigned, errors = [], [], [], []
     last = start
@@ -240,6 +245,7 @@ def compare(s, text, path, selector, languages, decisions, models, audio, probe,
     allowed = [lang for lang in ("pl", "en") if not languages or lang in languages]
     override = label in allowed and len(allowed) > 1 and selector is not None
     result = dict(id=s["id"], text=text, manual_speaker=s.get("manual_speaker"),
+                  activity_kind=activity_kind(s, data, path),
                   gate=gate, eligibility=category, selector=selector, evidence=evidence,
                   selected=label if override else selector, deadline_ms=deadline)
     if not eligible and (not probe or gate in ("mic", "manual", "empty")):
@@ -255,10 +261,12 @@ def compare(s, text, path, selector, languages, decisions, models, audio, probe,
 
 def summarize(rows):
     report = dict(rows=len(rows), gates=Counter(r["gate"] for r in rows),
+                  activity=Counter(r["activity_kind"] for r in rows),
                   eligibility=Counter(r["eligibility"] for r in rows))
     for sample in ("eligible", "forced"):
         subset = [r for r in rows if r.get("sample") == sample]
         stats = dict(rows=len(subset), changed=sum(not r["reused"] for r in subset),
+                     activity=Counter(r["activity_kind"] for r in subset),
                      evidence=Counter(r["evidence"] for r in subset))
         for mode in ("control", "candidate"):
             trials = [r[mode] for r in subset]
