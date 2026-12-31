@@ -179,9 +179,10 @@ class Session:
 
 class Review:
     """A disposable overlay. Controls, confirmed identities and the first pass stay intact."""
-    def __init__(self, first, session, prior=()):
+    def __init__(self, first, session, prior=(), journal=None):
         self.first = first
         self.session = session
+        self.journal = journal
         self.prior = list(prior)
         self.attempts = []
         self.readings = {}
@@ -204,6 +205,8 @@ class Review:
         event = dict(interval(span), id=span["id"], provider="mai", status="pending",
                      seconds=None, usd=None, attempt=len(self.attempts) + 1)
         self.attempts.append(event)
+        if self.journal is not None:
+            append_record(self.journal, event)
         started = time.monotonic()
         try:
             status, generation, raw = send(key, body)
@@ -259,6 +262,8 @@ class Review:
             event.update(status="invalid", reason="invalid request or numeric range")
         finally:
             event["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            if self.journal is not None:
+                append_record(self.journal, event)
 
     def totals(self, selected):
         complete = all(e["usd"] is not None and e["seconds"] is not None for e in self.attempts)
@@ -303,6 +308,30 @@ def prior_intervals(data, digest):
     return data
 
 
+def append_record(journal, record):
+    journal.write(json.dumps(record, ensure_ascii=True, allow_nan=False) + "\n")
+    journal.flush()
+    os.fsync(journal.fileno())
+
+
+def read_prior(path, digest):
+    if path.suffix != ".jsonl":
+        return prior_intervals(json.loads(path.read_text(encoding="utf-8-sig")), digest)
+    with path.open(encoding="utf-8") as journal:
+        header = json.loads(journal.readline())
+        if header.get("format") != "mai-attempts-v1":
+            raise ValueError("Unknown attempt journal")
+        latest = {}
+        for line in journal:
+            # An interrupted final write leaves the already synced pending
+            # record intact, or an unfinished intent that was never sent.
+            if not line.endswith("\n"):
+                break
+            event = json.loads(line)
+            latest[event["attempt"]] = event
+    return prior_intervals(dict(header, attempts=list(latest.values())), digest)
+
+
 def preview(batch, digest, profile):
     rows = [dict(interval(s), id=s["id"], pcm_sha256=hashlib.sha256(pcm).hexdigest())
             for s, pcm in batch]
@@ -343,7 +372,7 @@ def main():
     parser.add_argument("--replay", type=Path, default=Path(__file__).with_name("bilingual.py"),
                         help="location of the #114 bilingual.py scorer")
     parser.add_argument("--astra", type=Path, help="independent matched Astra control")
-    parser.add_argument("--prior", type=Path, help="previous result or JSON list of covered or unresolved intervals")
+    parser.add_argument("--prior", type=Path, help="previous result, attempt journal or JSON list of intervals")
     parser.add_argument("--smoke", help="single synthetic span ID, instead of the eval split")
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--upload-after-stop", metavar="APPROVAL", help="send exactly the previewed audio")
@@ -361,7 +390,7 @@ def main():
     controls = {"first": first}
     if args.astra:
         controls["astra"] = control(shared, spans, digest, args.astra)
-    prior = prior_intervals(shared["read_json"](args.prior), digest) if args.prior else []
+    prior = read_prior(args.prior, digest) if args.prior else []
     batch = plan(spans, first, prior, args.smoke, shared["pcm24"])
     details = preview(batch, digest, args.profile)
     if not args.upload_after_stop:
@@ -372,15 +401,17 @@ def main():
     if not os.environ.get(PROFILES[args.profile]):
         parser.error("Missing selected OpenRouter profile key")
     session = Session(args.profile, enabled=True, stopped=True)
-    review = Review(first, session, prior)
     selected = [s for s, _ in batch]
-    with args.output.open("x", encoding="utf-8") as output:
+    journal_path = Path(str(args.output) + ".attempts.jsonl")
+    with args.output.open("x", encoding="utf-8") as output, journal_path.open("x", encoding="utf-8") as journal:
+        append_record(journal, dict(format="mai-attempts-v1", fixture_sha256=digest, prior=prior))
+        review = Review(first, session, prior, journal)
         elapsed = evaluate(review, batch, post, os.environ)
         report = dict(version=1, fixture_sha256=digest, variant="mai-after-stop",
                       settings=details, predictions=review.predictions(), raw_predictions=list(review.readings.values()),
                       **compare(shared, selected, controls, review),
                       prior=prior, attempts=review.attempts, totals=review.totals(selected), review_ms=elapsed)
-        json.dump(report, output, ensure_ascii=False, indent=2, allow_nan=False)
+        output.write(json.dumps(report, ensure_ascii=True, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

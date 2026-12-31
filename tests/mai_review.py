@@ -307,6 +307,34 @@ class Probe(unittest.TestCase):
             for arm in ("first", "astra", "mai"):
                 self.assertEqual(comparison[group][arm]["eval/synthetic"]["all"]["full"]["rows"], n)
 
+    def test_recover_pending_and_finished_attempts_after_interruption(self):
+        journal = io.StringIO()
+        journal.fileno = lambda: 10
+        prior = [probe.interval(span(4))]
+        self.review.journal = journal
+        path = Path("result.json.attempts.jsonl")
+
+        def interrupted(key, body):
+            self.assertEqual(json.loads(journal.getvalue().splitlines()[-1])["status"], "pending")
+            self.assertEqual(sync.call_count, 4)
+            raise KeyboardInterrupt
+
+        with patch.object(probe.os, "fsync") as sync:
+            probe.append_record(journal, dict(format="mai-attempts-v1", fixture_sha256="hash", prior=prior))
+            self.run_batch(Mock(return_value=response()), 1)
+            self.review.submit(span(1), PCM, interrupted, KEYS)
+            self.assertEqual(sync.call_count, 5)
+        lines = journal.getvalue().splitlines(keepends=True)
+        interrupted_write = "".join(lines[:-1]) + lines[-1][:15]
+        with patch.object(Path, "open", side_effect=lambda **kw: io.StringIO(interrupted_write)):
+            recovered = probe.read_prior(path, "hash")
+            with self.assertRaisesRegex(ValueError, "Mismatched"):
+                probe.read_prior(path, "other")
+        self.assertEqual(recovered[0], prior[0])
+        self.assertEqual((recovered[1]["generation"], recovered[1]["usd"]), ("a", .000014))
+        self.assertEqual(recovered[2]["status"], "pending")
+        self.assertEqual(probe.eligible([s for s, _ in self.batch], self.first, recovered), [span(2), span(3)])
+
     @unittest.skipUnless(REPLAY.is_file(), "paired scoring needs #114 bilingual.py")
     def test_paired_cli_with_real_scorer(self):
         # A stereo recording with one eligible half-second on track 1.
@@ -340,10 +368,13 @@ class Probe(unittest.TestCase):
             details = json.loads(out.getvalue())
             self.assertEqual(details["seconds"], 0.5)
             args.extend(["--upload-after-stop", details["approval"], "--output", "result.json"])
-            output = io.StringIO()
-            with patch.object(Path, "open", return_value=contextlib.nullcontext(output)) as new:
+            output, journal = io.StringIO(), io.StringIO()
+            journal.fileno = lambda: 10
+            streams = [contextlib.nullcontext(output), contextlib.nullcontext(journal)]
+            with patch.object(Path, "open", side_effect=streams) as new, patch.object(probe.os, "fsync"):
                 probe.main()
-                new.assert_called_once_with("x", encoding="utf-8")
+                self.assertEqual(new.call_count, 2)
+                self.assertTrue(all(call.args == ("x",) for call in new.call_args_list))
             send.assert_called_once()
             self.assertEqual(decode(send.call_args.args[1])[1], PCM)
             result = json.loads(output.getvalue())
@@ -354,6 +385,26 @@ class Probe(unittest.TestCase):
                               for score in result["scores"].values()], [2, 1, 0])
             self.assertEqual(shared["score"](shared["load_fixture"](fixture), result["predictions"])
                              ["eval/synthetic"]["all"]["full"]["errors"], 0)
+
+            # Both an unencodable provider string and a failure after the
+            # last paid request must leave durable, parseable evidence.
+            send.return_value = response(text="\ud800", words=[dict(word="\ud800", start=0, end=.5)])
+            for fail in (False, True):
+                output, journal = io.StringIO(), io.StringIO()
+                journal.fileno = lambda: 10
+                streams = [contextlib.nullcontext(output), contextlib.nullcontext(journal)]
+                with patch.object(Path, "open", side_effect=streams), patch.object(probe.os, "fsync"):
+                    if fail:
+                        with patch.object(probe, "compare", side_effect=RuntimeError("scoring failed")):
+                            with self.assertRaisesRegex(RuntimeError, "scoring failed"):
+                                probe.main()
+                    else:
+                        probe.main()
+                        saved = json.loads(output.getvalue().encode("utf-8"))
+                        self.assertEqual(saved["attempts"][0]["generation"], "a")
+                with patch.object(Path, "open", return_value=io.StringIO(journal.getvalue())):
+                    prior = probe.read_prior(Path("result.json.attempts.jsonl"), digest)
+                self.assertEqual((prior[0]["generation"], prior[0]["usd"]), ("a", .000014))
 
 
 if __name__ == "__main__":

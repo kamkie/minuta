@@ -91,7 +91,11 @@ charges by generation ID and provider activity before retrying a failed interval
   known subtotals only. Input duration and price estimates cannot establish billing.
   `review_ms` measures the serial batch. It excludes scoring and final notes.
 - Ctrl+C during a request stops the batch and leaves that charge uncertain.
-  Results are written at the end. A process crash can leave an empty file.
+  The probe flushes a pending record before each upload and its outcome afterward
+  to a local journal beside the report. If the process or scorer fails, use
+  `--prior _scratch/mai-smoke.json.attempts.jsonl` with a fresh output path.
+  The last complete record for each attempt excludes that span even if its status
+  is pending. This resumes coverage only. Keep the earlier journal for charges.
   The original control remains the undo source. Live scheduling, production Undo,
   final-note integration, wrong-speaker word rates and cost per recorded hour
   still require separate evidence before rollout.
