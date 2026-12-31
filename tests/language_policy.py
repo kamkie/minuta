@@ -201,6 +201,9 @@ def meeting_decisions(spans, grouped, mode, thresholds):
             final[key] = decision
             if decision["strong"]:
                 context.add(span, code)
+            elif decision.get("conflict") or (reason == "raw" and context.recent
+                                               and code != context.recent[1]):
+                context.recent = None
     for span in spans:
         key = span["id"]
         yield final[key], first.get(key, final[key])

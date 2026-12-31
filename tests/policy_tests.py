@@ -132,6 +132,20 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(result["predictions"][0]["conflict"])
         self.assertEqual([r["language"] for r in result["predictions"]], [None, None])
 
+    def test_contrary_raw_or_conflicted_final_ends_recent_exchange_without_voting(self):
+        spans = [span("x", 0), span("y", 1000), span("z", 2000)]
+        raw_pl = [.70, .25, .03, .02]
+        rows = decisions(spans, [EN, raw_pl, CLOSE])
+        self.assertEqual([r["reason"] for r in rows], ["direct", "raw", "uncertain"])
+        cache = cache_for(spans, [EN, PL, CLOSE], sliding=True)
+        cache["observations"][2]["scores"] = EN
+        rows = compare(spans, cache)["predictions"]
+        self.assertEqual([r["reason"] for r in rows], ["direct", "conflict", "uncertain"])
+        # A compatible moderate score neither cancels nor extends the initial exchange.
+        self.assertEqual(decisions(spans, [PL, raw_pl, CLOSE])[-1]["reason"], "exchange")
+        spans[-1]["start_ms"], spans[-1]["end_ms"] = 6001, 7001
+        self.assertEqual(decisions(spans, [PL, raw_pl, CLOSE])[-1]["reason"], "uncertain")
+
     def test_receipt_not_audio_end_controls_availability(self):
         spans = [span("a", 0), span("b", 1000, 500), span("c", 1500)]
         cache = cache_for(spans, [EN, CLOSE, CLOSE])
