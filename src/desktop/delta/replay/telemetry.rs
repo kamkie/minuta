@@ -101,7 +101,8 @@ impl Trace {
         };
         let meeting = dir.strip_prefix(output).unwrap();
         let config = json!({"event":"config","meeting":meeting,"duration_ms":talk.duration,
-            "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len()});
+            "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len(),
+            "adaptive":*audio==AgentAudio::Single && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref()==Ok("1")});
         let mut trace = Self {
             file: File::create_new(output.join("events.jsonl")).unwrap(),
             output: output.to_owned(),
@@ -157,6 +158,11 @@ impl Trace {
         match event["event"].as_str() {
             Some("start") if event["ack"] == true => {
                 for id in ids(&event["batch"]["audio"]) {
+                    *self.sent.entry(id).or_default() += 1;
+                }
+            }
+            Some("inject") if event["ack"] == true => {
+                for id in ids(&event["audio"]) {
                     *self.sent.entry(id).or_default() += 1;
                 }
             }

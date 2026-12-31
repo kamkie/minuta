@@ -1081,10 +1081,11 @@ impl Desktop {
             // A partial caption can enrich a request, but only committed speech
             // and explicit events (including pending drafts) schedule work.
             // Agent Q&A already lives on this thread. Fold it into the next batch.
+            let adaptive = self.agent().is_some_and(crate::quality::Agent::adaptive);
             let due = self.agent().is_none() && self.session.qa_due.is_some()
                 || self.session.hint_requested
                 || self.session.urgent
-                || self.session.hint_due.is_some_and(|at| ms >= at)
+                || self.session.hint_due.is_some_and(|at| adaptive || ms >= at)
                 || self.follow_up_ready();
             let changed = self.has_meeting_speech() && self.last_analysis != self.transcript;
             let manual = self.get("manual", cx);
@@ -1114,17 +1115,20 @@ impl Desktop {
                 return;
             }
             let automatic = self.prefs.automatic || self.session.hint_requested;
+            let no_preview = preview.trim().is_empty();
             suggest = automatic
                 && due
-                && (self.has_meeting_speech()
-                    || self.session.hint_requested && !preview.trim().is_empty());
-            let settling = self.session.hint_due.is_some_and(|at| ms < at);
+                && (self.has_meeting_speech() || self.session.hint_requested && !no_preview);
+            let settling = !adaptive && self.session.hint_due.is_some_and(|at| ms < at);
             let analyze = self.session.retry_analysis_at.is_some()
                 || (self.prefs.auto_notes || automatic || self.session.drafts.listener.is_some())
                     && (changed && !settling || note_due);
             // Coalesce passive narration. Local speech and direct questions clear
             // this deadline at commit. A new caption never pushes it further out.
-            if (suggest || analyze) && (self.batch_listening(ms, note_due) || self.editor_busy(ms))
+            if (suggest || analyze)
+                && ((!adaptive && self.batch_listening(ms, note_due))
+                    || self.editor_busy(ms)
+                    || adaptive && changed && !note_due && self.collect_speech(w, cx))
             {
                 return;
             }
@@ -1137,7 +1141,7 @@ impl Desktop {
                 && self.session.note_due.is_none()
                 && self.session.recheck.is_none()
                 && self.streams.is_empty()
-                && preview.trim().is_empty()
+                && no_preview
                 && (self.prefs.automatic || self.prefs.auto_notes)
                 && ms.saturating_sub(self.session.latest_change_ms) >= 10_000
                 && ms >= self.session.next_live_recheck_ms

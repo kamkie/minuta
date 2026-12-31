@@ -106,6 +106,7 @@ fn options(cwd: &Path) -> ThreadOptions<'_> {
         runtime_workspace_roots: None,
         instructions: "Use the supplied context.",
         mode: ThreadMode::Agent {
+            compact_at: None,
             kind: AgentKind::Persisted,
             allowed_mcp: &[],
             fast: false,
@@ -154,6 +155,7 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
     let mut options = options(&cwd);
     options.runtime_workspace_roots = Some(&roots);
     options.mode = ThreadMode::Agent {
+        compact_at: None,
         kind: AgentKind::Persisted,
         allowed_mcp: &["allowed"],
         fast: false,
@@ -283,6 +285,7 @@ async fn resume_rename_update_inject_and_delete() {
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
     options.mode = ThreadMode::Agent {
+        compact_at: None,
         kind: AgentKind::Persisted,
         allowed_mcp: &[],
         fast: true,
@@ -758,6 +761,7 @@ async fn slow_allowed_server_does_not_delay_disabled_server_checks_on_start_or_r
     let cwd = std::env::current_dir().unwrap();
     let mut options = options(&cwd);
     options.mode = ThreadMode::Agent {
+        compact_at: None,
         kind: AgentKind::Persisted,
         allowed_mcp: &["slow"],
         fast: false,
@@ -1161,6 +1165,7 @@ async fn ephemeral_agent_handshake() {
             &ThreadOptions {
                 model: crate::quality::astra_api::MODEL,
                 mode: ThreadMode::Agent {
+                    compact_at: None,
                     kind: AgentKind::Ephemeral,
                     allowed_mcp: &[],
                     fast: true,

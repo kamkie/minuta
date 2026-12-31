@@ -180,6 +180,15 @@ fn record_with_persistence(
     audio: AgentAudio,
     persist: bool,
 ) -> (Recording, Agent) {
+    record_with_options(cx, audio, persist, false)
+}
+
+fn record_with_options(
+    cx: &mut gpui_kit::TestAppContext,
+    audio: AgentAudio,
+    persist: bool,
+    adaptive: bool,
+) -> (Recording, Agent) {
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
     f.run(cx, |entity, _, cx| {
@@ -208,7 +217,7 @@ fn record_with_persistence(
             v.update_captions(String::new(), vec![], cx);
             v.recording = true;
             v.begin_session();
-            v.start_agent(w, cx);
+            v.start_agent_with(adaptive, w, cx);
             v.meter["ms"] = json!(40_000);
             v.update_captions(TALK.into(), rows, cx);
             agent = v.agent().cloned();
@@ -3087,6 +3096,238 @@ fn reveal(v: &mut Desktop, count: usize, cx: &mut gpui_kit::Context<Desktop>) {
     let text = TALK.lines().take(count).collect::<Vec<_>>().join("\n");
     let rows = TranscriptTurn::legacy(TALK)[..count].to_vec();
     v.update_captions(text, rows, cx);
+}
+
+fn live_update(collect: bool, notes: Value) -> String {
+    json!({"hint_ops":[],"board_ops":[],"transcript_ops":[],"note_ops":notes,"collect":collect})
+        .to_string()
+}
+
+#[gpui_kit::test]
+fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for accepted in [true, false] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_options(cx, AgentAudio::Single, true, true);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script=f.rt.spawn(async move{
+            server.persist().await;
+            let p=server.respond("turn/start",json!({"turn":{"id":"a"}})).await;
+            assert_eq!(clips(&p),[1,2]);
+            let steer=server.receive().await.unwrap();
+            assert_eq!(steer["method"],"turn/steer");
+            assert!(message(&steer["params"]).contains("Ben brings the rice"));
+            assert_eq!(steer["params"]["input"].as_array().unwrap().len(),1);
+            if accepted {
+                server.send(json!({"id":steer["id"],"result":{"turnId":"a"}})).await;
+            } else {
+                server.send(json!({"id":steer["id"],"error":{"code":-32600,"message":"no active turn to steer"}})).await;
+            }
+            server.answer("a",&live_update(false,json!([])),100).await;
+            let p=server.respond("turn/start",json!({"turn":{"id":"b"}})).await;
+            assert_eq!(clips(&p),[3]);
+            server.answer("b",&live_update(false,complete_note()),200).await;
+            while let Some(req)=server.receive().await {
+                if req["method"]=="turn/start" {
+                    assert_eq!(req["params"]["outputSchema"],agent_tools::update());
+                    server.send(json!({"id":req["id"],"result":{"turn":{"id":"stop"}}})).await;
+                    server.answer("stop",&update(json!({"note_ops":complete_note()})),300).await;
+                }else{server.send(json!({"id":req["id"],"result":{}})).await;}
+            }
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| reveal(v, 2, cx));
+        update_now(&f, cx);
+        f.until(cx, |v| v.agent().unwrap().running());
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 3, cx);
+            v.click(A::Hint, w, cx);
+            v.automate(Duration::ZERO, w, cx);
+        });
+        stop(&f, cx);
+        assert_eq!(agent.covered().len(), 3);
+        drop(agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for case in ["pause", "refused", "stop"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_options(cx, AgentAudio::Single, true, true);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            let config = server.persist().await;
+            assert_eq!(
+                config["config"]["model_auto_compact_token_limit"],
+                crate::pricing::LONG_CONTEXT_INPUT
+            );
+            assert!(
+                config["developerInstructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hint_ops first")
+            );
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"a"}}))
+                .await;
+            assert_eq!(clips(&p), [1, 2]);
+            assert_eq!(
+                p["outputSchema"]["required"],
+                json!([
+                    "hint_ops",
+                    "board_ops",
+                    "transcript_ops",
+                    "note_ops",
+                    "collect"
+                ])
+            );
+            server
+                .answer("a", &live_update(true, complete_note()), 100)
+                .await;
+            let req = server.receive().await.unwrap();
+            assert_eq!(req["method"], "thread/inject_items");
+            let content = &req["params"]["items"][0]["content"];
+            assert_eq!(content[1]["type"], "input_audio");
+            assert!(
+                content[1]["audio_url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:audio/wav;base64,")
+            );
+            if case == "refused" {
+                server
+                    .send(json!({"id":req["id"],"error":{"code":-32601,"message":"unsupported"}}))
+                    .await;
+            } else {
+                server.send(json!({"id":req["id"],"result":{}})).await;
+            }
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"b"}}))
+                .await;
+            assert!(message(&p).contains("Ben brings the rice"));
+            assert_eq!(clips(&p), if case == "refused" { vec![3] } else { vec![] });
+            server
+                .answer("b", &live_update(false, json!([])), 200)
+                .await;
+            while let Some(req) = server.receive().await {
+                if req["method"] == "turn/start" {
+                    assert_eq!(req["params"]["outputSchema"], agent_tools::update());
+                    server
+                        .send(json!({"id":req["id"],"result":{"turn":{"id":"stop"}}}))
+                        .await;
+                    server
+                        .answer("stop", &update(json!({"note_ops":complete_note()})), 300)
+                        .await;
+                } else {
+                    server.send(json!({"id":req["id"],"result":{}})).await;
+                }
+            }
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 2, cx);
+            v.session.urgent = false;
+            v.session.listening_due = 100_000;
+            v.meter["remote_processed"] = json!(40_000);
+            v.meter["remote_speech_end"] = json!(40_000);
+            v.automate(Duration::ZERO, w, cx);
+            assert!(v.streams.contains_key("memory"));
+        });
+        f.until(cx, idle);
+        assert_eq!(agent.covered().len(), 2);
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 3, cx);
+            v.automate(Duration::ZERO, w, cx);
+            assert!(v.streams.is_empty());
+        });
+        f.until(cx, idle);
+        assert_eq!(agent.covered().len(), 2);
+        if case != "stop" {
+            act(&f, cx, |v, w, cx| {
+                if case == "pause" {
+                    v.automate(Duration::ZERO, w, cx);
+                    assert!(v.streams.is_empty());
+                    v.meter["remote_processed"] = json!(40_050);
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("memory"));
+            });
+            f.until(cx, idle);
+        }
+        stop(&f, cx);
+        assert_eq!(agent.covered().len(), 3);
+        drop(agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn adaptive_previews_the_hint_before_board_and_coalesces_busy_arrivals(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_options(cx, AgentAudio::Single, true, true);
+    capture(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        let p = server
+            .respond("turn/start", json!({"turn":{"id":"a"}}))
+            .await;
+        assert_eq!(clips(&p), [1]);
+        let hints = everything()["hint_ops"].take();
+        server
+            .item(
+                "started",
+                "a",
+                json!({"type":"agentMessage","id":"early","phase":"final_answer"}),
+            )
+            .await;
+        server
+            .delta("a", "early", &format!("{{\"hint_ops\":{hints}"))
+            .await;
+        wait.await.unwrap();
+        let mut reply: Value = serde_json::from_str(&live_update(false, json!([]))).unwrap();
+        reply["hint_ops"] = hints;
+        server.answer("a", &reply.to_string(), 100).await;
+        let p = server
+            .respond("turn/start", json!({"turn":{"id":"b"}}))
+            .await;
+        assert_eq!(clips(&p), [2, 3]);
+        server
+            .answer("b", &live_update(false, complete_note()), 200)
+            .await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        reveal(v, 1, cx);
+        v.session.hint_requested = true;
+        v.request("memory", w, cx).unwrap();
+    });
+    f.until(cx, |v| v.hints.iter().any(|h| !h.hidden));
+    act(&f, cx, |v, w, cx| {
+        assert!(agent.running());
+        for n in [2, 3] {
+            reveal(v, n, cx);
+            v.automate(Duration::ZERO, w, cx);
+        }
+    });
+    go.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| v.automate(Duration::ZERO, w, cx));
+    f.until(cx, idle);
+    assert_eq!(agent.covered().len(), 3);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
 }
 
 #[gpui_kit::test]
