@@ -60,7 +60,7 @@ def captions(child, requests, clock):
     digest = sha256()
     for at, kind, key, data in requests:
         wait_until(clock + at)
-        line = replay.worker_read(child, 30, data)
+        line = replay.worker_read(child, 30, data, assess=kind == "final")
         latency[kind].append(max(0, now() - clock - at))
         if not isinstance(json.loads(line)["text"], str):
             raise ValueError("invalid caption")
@@ -83,13 +83,15 @@ def system_packets(spans):
             offset = 48 * (pos - span["start_ms"])
             packet[48 * (pos - base):48 * (pos - base + count)] = data[offset:offset + 48 * count]
             pos += count
-    return sorted(packets.items())
+    # Keep Nemotron running through mic turns and gaps. No unannotated PCM is read.
+    start = min(s["start_ms"] for s in spans)
+    stop = max(s["end_ms"] for s in spans)
+    silence = bytes(2400)
+    return [(at, packets.get(at, silence)) for at in range(start - start % 50, stop, 50)]
 
 
 def speakers(child, packets, clock):
     # Drain concurrently. Nemotron emits zero or multiple lines per packet.
-    if not packets:
-        return now(), None
     digest = sha256()
 
     def drain():

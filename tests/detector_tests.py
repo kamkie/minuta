@@ -1,4 +1,5 @@
 """Synthetic, stock-Python detector tests. No models or recordings required."""
+import io
 import json
 from pathlib import Path
 import sys
@@ -128,11 +129,23 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual([(t, k, len(p)) for t, k, _, p in requests],
                          [(1100, "preview", 48000), (1125, "final", 49200), (1150, "final", 1200)])
         self.assertEqual(packets[-1], (1100, b"s" * 1200 + b"t" * 1200))
-        with patch.object(d.load, "now", return_value=1200), \
-                patch.object(d.replay, "worker_read", return_value=b'{"text":"private"}'):
-            _, latency, digest = d.load.captions(None, requests, 0)
+        worker = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"text":"private"}\n' * 3),
+                                 kill=lambda: self.fail("unexpected timeout"))
+        with patch.object(d.load, "now", return_value=1200):
+            _, latency, digest = d.load.captions(worker, requests, 0)
+        payload = worker.stdin.getvalue()
+        self.assertEqual([payload[i] for i in (4, 48009, 97214)], [0, 1, 1])
         self.assertEqual(latency, {"preview": [100], "final": [75, 50]})
         self.assertEqual(len(digest), 64)
+
+    def test_speaker_clock_covers_gaps_and_excluded_or_mic_only_intervals(self):
+        spans = [span(channel="mic", start_ms=12, end_ms=97), span(start_ms=125, end_ms=175),
+                 span(muted=True, start_ms=175, end_ms=201)]
+        with patch.object(d.replay, "pcm24", return_value=b"x" * 2400) as read:
+            packets = d.load.system_packets(spans)
+        read.assert_called_once_with(spans[1])
+        self.assertEqual([t for t, _ in packets], [0, 50, 100, 150, 200])
+        self.assertEqual(b"".join(p for _, p in packets), bytes(6000) + b"x" * 2400 + bytes(3600))
 
 
 if __name__ == "__main__":

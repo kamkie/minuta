@@ -392,12 +392,12 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def worker_read(worker, timeout, data=None):
+def worker_read(worker, timeout, data=None, *, assess=False):
     alarm = threading.Timer(timeout, worker.kill)
     alarm.start()
     try:
         if data is not None:
-            worker.stdin.write(struct.pack("<IB", len(data) // 2, 0) + data)
+            worker.stdin.write(struct.pack("<IB", len(data) // 2, assess) + data)
             worker.stdin.flush()
         line = worker.stdout.readline()
         if not line:
