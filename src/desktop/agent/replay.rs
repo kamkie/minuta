@@ -79,8 +79,23 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
         search,
     };
     let output = std::env::var_os("MINUTA_REPLAY_DIR").map(PathBuf::from);
-    let Outcome { meeting, files, .. } =
-        run(cx, &source(), lane, limit(), output.as_deref(), |_, _| {});
+    let Outcome { meeting, files, .. } = run(
+        cx,
+        &source(),
+        lane,
+        limit(),
+        output.as_deref(),
+        |_, listener| {
+            if let Ok(value) = std::env::var("MINUTA_REPLAY_AUDIO_BUDGET_SECONDS") {
+                let seconds: usize = value.parse().expect("expected whole seconds");
+                assert!((1..=1200).contains(&seconds));
+                listener
+                    .as_agent()
+                    .unwrap()
+                    .set_audio_budget(seconds * 48_000);
+            }
+        },
+    );
     println!("meeting copy         {}", files.keep().display());
     if !persist {
         assert!(meeting.codex_thread_id.is_none());

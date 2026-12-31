@@ -819,12 +819,7 @@ impl State {
 
     /// Ask about retained input on the same thread, even if its caption was
     /// covered earlier. Hidden and muted captions are absent from spoken().
-    fn review_clips(
-        &self,
-        all: &[&Value],
-        last: Option<u64>,
-        message: &mut String,
-    ) -> (Vec<u64>, bool) {
+    fn review_clips(&self, all: &[&Value], last: Option<u64>) -> (Vec<u64>, bool) {
         if self.effective.audio != AgentAudio::Single || self.unreviewed.is_empty() {
             return Default::default();
         }
@@ -842,14 +837,17 @@ impl State {
             .collect::<Vec<_>>();
         let more = ids.len() > RECOVERY_CLIPS;
         ids.truncate(RECOVERY_CLIPS);
-        if !ids.is_empty() {
+        (ids, more)
+    }
+
+    fn describe_review(message: &mut String, review: &[u64]) {
+        if !review.is_empty() {
             section(
                 message,
                 "Speech review",
                 "Check the captions in review_clips against their previously supplied audio by turn_id and correct any errors.",
             );
         }
-        (ids, more)
     }
 
     async fn close(&mut self) {
@@ -955,10 +953,19 @@ fn unresumed(error: rpc::Fault) -> Fault {
     }
 }
 
+#[derive(Default)]
+struct SpeechBatch {
+    wav: Vec<u8>,
+    map: Vec<Value>,
+    review: Vec<u64>,
+    more: bool,
+}
+
 struct Step {
     mode: &'static str,
     effort: Effort,
     input: Vec<Value>,
+    audio_bytes: usize,
     /// This turn carries the replacement thread's meeting background.
     rebuilding: bool,
     /// An empty map clears the state of the previous turn.
@@ -1206,6 +1213,12 @@ impl Agent {
         let Some(connection) = state.connection() else {
             return false;
         };
+        let bytes = wav.len();
+        // Fall back to the normal batch for a boundary crossing. Only that
+        // path can refresh the snapshot and reseed outstanding speech.
+        if self.config.kind == AgentKind::Ephemeral && !connection.can_inject(bytes) {
+            return false;
+        }
         let mut audio = audio_input(wav);
         let item = json!({"type":"message","role":"user","content":[
             {"type":"input_text","text":format!("### Speech clips\naudio_map: {}",json!(map))},
@@ -1217,7 +1230,11 @@ impl Agent {
             .await;
         #[cfg(test)]
         self.shared
-            .record(json!({"event":"inject","ack":result.is_ok(),"audio":[clip]}));
+            .record(json!({"event":"inject","ack":result.is_ok(),"thread":connection.thread,"audio":[clip],"audio_bytes":bytes}));
+        // A missing response may still have placed the audio in history.
+        if !matches!(result, Err(rpc::Fault::Server(_))) {
+            connection.audio_bytes += bytes;
+        }
         if result.is_err() {
             // Older servers can reject raw audio. Take the normal turn path
             // with its usual transport error handling for this and later clips.
@@ -1230,6 +1247,13 @@ impl Agent {
         // review transfers a clip to the set the editor skips.
         self.watch.lock().staged.insert(clip);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_audio_budget(&self, bytes: usize) {
+        self.shared
+            .audio_budget
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1439,7 +1463,7 @@ impl Agent {
                 let (reader, writer) = tokio::io::split(stream);
                 let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
                 let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
-                self.start(state, rpc, events, gate, cwd)
+                self.start(state, rpc, events, gate, cwd, self.settle_options())
                     .await
                     .map_err(|e| state.failed(e, false))?;
                 self.link(app, id);
@@ -1454,7 +1478,8 @@ impl Agent {
             let (rpc, events) = Rpc::launch(cwd, Self::bridge(&gate), LaunchOptions::default())
                 .await
                 .map_err(fault)?;
-            self.start(state, rpc, events, gate, cwd).await
+            self.start(state, rpc, events, gate, cwd, self.settle_options())
+                .await
         }
         .await;
         self.watch.doing(None);
@@ -1471,8 +1496,8 @@ impl Agent {
         events: Events,
         gate: Arc<Gate>,
         cwd: &Path,
+        requested: AgentOptions,
     ) -> Result<(), Fault> {
-        let requested = self.settle_options();
         let mut instructions = if self.config.kind == AgentKind::Followup {
             FOLLOWUP_GUIDE.to_owned()
         } else {
@@ -1530,7 +1555,7 @@ impl Agent {
         };
         // A transport failure can replace a thread again halfway through
         // recovery. Keep completed work and bound every subsequent drain.
-        let replacing = state.sequence > 0 || state.started;
+        let replacing = state.sequence > 0 || state.started || state.rebuilding;
         let keep_audio = self.config.kind == AgentKind::Ephemeral || state.bounded;
         if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
@@ -1578,6 +1603,44 @@ impl Agent {
         Ok(())
     }
 
+    async fn rotate_audio(
+        &self,
+        state: &mut State,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        (task, bytes): (&str, usize),
+        priority: bool,
+    ) -> Result<bool, notes::Failure> {
+        if self.config.kind != AgentKind::Ephemeral || state.effective.audio != AgentAudio::Single {
+            return Ok(false);
+        }
+        let Some(rotation) = state
+            .connection()
+            .and_then(|c| c.rotation(bytes, priority, task))
+        else {
+            return Ok(false);
+        };
+        let old = state
+            .session
+            .take()
+            .unwrap()
+            .retire()
+            .await
+            .map_err(|e| state.failed(e, false))?;
+        let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
+        // This turn already owns its options. A concurrent change applies
+        // after it finishes, as on a turn that needs no new thread.
+        self.start(state, old.rpc, old.events, old.gate, cwd, state.effective)
+            .await
+            .map_err(|e| state.failed(e, false))?;
+        // A voice command may have renewed the thread ahead of a scheduled
+        // timeout recovery. Keep the retry and its cooldown on this thread.
+        self.watch.lock().recovery.reconnect = false;
+        rotation.record(app, id, state.connection().unwrap());
+        Ok(true)
+    }
+
     fn link(&self, app: &App, id: &str) {
         let link = self.watch.lock().link.clone();
         if let Some(link) = link
@@ -1598,6 +1661,7 @@ impl Agent {
             mode,
             effort,
             input,
+            audio_bytes,
             rebuilding,
             context,
             limit,
@@ -1661,6 +1725,9 @@ impl Agent {
             }
         };
         state.started = started;
+        if started && let Some(connection) = state.connection() {
+            connection.audio_bytes += audio_bytes;
+        }
         // An acknowledged start delivers the input even if the answer
         // times out or cannot be applied. A lost start still needs a retry.
         if started && rebuilding {
@@ -1766,6 +1833,7 @@ impl Agent {
                     mode: "memory",
                     effort: Effort::Low,
                     input: text(message.into()),
+                    audio_bytes: 0,
                     rebuilding: false,
                     context: None,
                     limit: ORIENT_LIMIT,
@@ -1934,6 +2002,7 @@ impl Agent {
                     mode,
                     effort: Effort::Low,
                     input,
+                    audio_bytes: 0,
                     rebuilding,
                     context: Some(context),
                     limit: if followup { FINAL_LIMIT } else { LIVE_LIMIT },
@@ -2004,13 +2073,18 @@ impl Agent {
         // The clip belongs to this turn only. It is no caption, so it has no
         // entry in audio_map.
         let spoken_command = clip.is_some();
+        let mut audio_bytes = 0;
         let mut input = match &clip {
             Some(pcm) => {
                 let mut input = text(format!(
                     "### Private command\nThe attached audio is the command. Provisional recognition: {}",
                     json!(words)
                 ));
-                input.push(audio_input(astra::clip_wav(pcm)?));
+                let wav = astra::clip_wav(pcm)?;
+                audio_bytes = wav.len();
+                self.rotate_audio(&mut state, app, dir, id, ("voice", audio_bytes), true)
+                    .await?;
+                input.push(audio_input(wav));
                 input
             }
             None => text(format!("### Private command\n{words}")),
@@ -2046,6 +2120,7 @@ impl Agent {
                         mode: "voice",
                         effort: Effort::Low,
                         input,
+                        audio_bytes,
                         rebuilding,
                         context: Some(context),
                         limit: LIVE_LIMIT,
@@ -2119,36 +2194,76 @@ impl Agent {
         self.connect(&mut state, app, dir, id).await?;
         state.check_compaction();
         state.remember(request);
-        let rebuilding = state.rebuilding;
-        let replacement;
-        let delta = if rebuilding {
-            replacement = self.snapshot(&mut state, false).await?;
-            &replacement
-        } else {
-            extra.delta.as_ref().unwrap_or(&Value::Null)
-        };
-        let all = spoken(delta.get("document"));
         // The board cursor moves on after a skipped turn. This does not.
         let last = extra.turns.last().and_then(|t| t["index"].as_u64());
+        let first = extra.turns.first().and_then(|t| t["index"].as_u64());
+        let review_due = extra
+            .delta
+            .as_ref()
+            .is_none_or(|d| d["state"]["note_due"] != false);
+        let priority = extra.explicit_live_request
+            || extra.guidance["requested"] == true
+            || extra.guidance["direct"] == true
+            || review_due
+            || self.draining()
+            || self.watch.lock().suspended;
+        // A new thread needs a fresh view and real clips for any pending
+        // references. Recompute both before committing to this turn.
+        let mut replacement;
+        let (delta, speech) = loop {
+            let delta = if state.rebuilding {
+                replacement = self.snapshot(&mut state, false).await?;
+                &replacement
+            } else {
+                extra.delta.as_ref().unwrap_or(&Value::Null)
+            };
+            let mut speech = SpeechBatch::default();
+            if state.effective.audio == AgentAudio::Single {
+                let all = spoken(delta.get("document"));
+                let (review, more_review) = state.review_clips(&all, last);
+                let known = state.heard.union(&state.excluded).copied().collect();
+                let limit = if state.bounded || self.watch.lock().suspended {
+                    RECOVERY_CLIPS.saturating_sub(review.len())
+                } else if self.config.kind == AgentKind::Ephemeral {
+                    // Even a fresh thread must fit the first batch. Each
+                    // readable clip is at most 30 seconds.
+                    40
+                } else {
+                    usize::MAX
+                };
+                let audible = all
+                    .into_iter()
+                    .filter(|t| t["index"].as_u64() <= last)
+                    .filter(|t| {
+                        t["index"].as_u64() >= first
+                            || t["turn_id"]
+                                .as_u64()
+                                .is_some_and(|id| !state.answered.contains(&id))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let (wav, map, more) =
+                    prepare_batch(app, dir, id, &audible, &known, pending, limit).await?;
+                if self
+                    .rotate_audio(&mut state, app, dir, id, ("memory", wav.len()), priority)
+                    .await?
+                {
+                    continue;
+                }
+                speech.wav = wav;
+                speech.map = map;
+                speech.review = review;
+                speech.more = more || more_review;
+            }
+            break (delta, speech);
+        };
+        let rebuilding = state.rebuilding;
+        let all = spoken(delta.get("document"));
         let Outstanding {
             late,
             edited,
             mut fresh,
         } = self.watch.lock().outstanding(&all, last);
-        // Unanswered captions can be older than the recent ones in the batch. A
-        // new thread no longer knows which ones were skipped.
-        let first = extra.turns.first().and_then(|t| t["index"].as_u64());
-        let audible = all
-            .iter()
-            .filter(|t| t["index"].as_u64() <= last)
-            .filter(|t| {
-                t["index"].as_u64() >= first
-                    || t["turn_id"]
-                        .as_u64()
-                        .is_some_and(|id| !state.answered.contains(&id))
-            })
-            .map(|t| (*t).clone())
-            .collect::<Vec<_>>();
         let mut message = String::new();
         if rebuilding {
             self.background(&mut message, &all);
@@ -2194,25 +2309,17 @@ impl Agent {
                 ),
             );
         }
-        let (review, more_review) = state.review_clips(&all, last, &mut message);
-        let (wav, mut map, more) = if state.effective.audio == AgentAudio::Single {
-            let known = state.heard.union(&state.excluded).copied().collect();
-            let limit = if state.bounded || self.watch.lock().suspended {
-                RECOVERY_CLIPS.saturating_sub(review.len())
-            } else {
-                usize::MAX
-            };
-            prepare_batch(app, dir, id, &audible, &known, pending, limit).await?
-        } else {
-            Default::default()
-        };
+        let SpeechBatch {
+            wav,
+            mut map,
+            review,
+            more,
+        } = speech;
+        let audio_bytes = wav.len();
+        State::describe_review(&mut message, &review);
         // Only preparation knows which batch contains the last readable clip.
-        let last_drain = self.draining() && !more && !more_review;
-        let note_due = last_drain
-            || extra
-                .delta
-                .as_ref()
-                .is_none_or(|d| d["state"]["note_due"] != false);
+        let last_drain = self.draining() && !more;
+        let note_due = last_drain || review_due;
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -2254,7 +2361,7 @@ impl Agent {
         if !map.is_empty() {
             // A clip may arrive in a later batch than its caption.
             for clip in &mut map {
-                if let Some(turn) = audible.iter().find(|t| t["turn_id"] == clip["turn_id"]) {
+                if let Some(turn) = all.iter().find(|t| t["turn_id"] == clip["turn_id"]) {
                     clip["time"] = turn["time"].clone();
                     clip["text"] = turn.get("display_text").unwrap_or(&turn["text"]).clone();
                 }
@@ -2295,6 +2402,7 @@ impl Agent {
                     mode: "memory",
                     effort: Effort::Low,
                     input,
+                    audio_bytes,
                     rebuilding,
                     context: Some(context),
                     limit: LIVE_LIMIT,
@@ -2335,8 +2443,8 @@ impl Agent {
             let mut watch = self.watch.lock();
             watch.activity = None;
             let outcome = if matches!(accepted, Ok(true)) {
-                state.bounded = (more || more_review || lost_review)
-                    && watch.requested.audio == AgentAudio::Single;
+                state.bounded =
+                    (more || lost_review) && watch.requested.audio == AgentAudio::Single;
                 watch.recovery = Recovery {
                     retry: state.bounded,
                     ..Default::default()
@@ -2366,7 +2474,6 @@ impl Agent {
                 && (lost_review
                     || compacted && !clips.is_empty()
                     || more
-                    || more_review
                     || state.unreviewed.len() > RECOVERY_CLIPS
                     || watch.recovery.timeouts >= 2);
             if watch.recovery.retry || !watch.suspended && needs_drain {
@@ -2674,7 +2781,8 @@ impl Agent {
         cited.extend(&fresh);
         let mut signals = json!({"guidance":{"live_hints":false},"note_due":true});
         state.check_compaction();
-        let (review, _) = state.review_clips(&all, None, &mut message);
+        let (review, _) = state.review_clips(&all, None);
+        State::describe_review(&mut message, &review);
         if !review.is_empty() {
             signals["review_clips"] = json!(review);
         }
@@ -2688,6 +2796,7 @@ impl Agent {
                 state,
                 Step {
                     mode: "final",
+                    audio_bytes: 0,
                     effort: Effort::Medium,
                     input: text(message),
                     rebuilding,
@@ -2829,7 +2938,9 @@ impl Agent {
         state.reconnections = Some(0);
         let gate = Arc::new(Gate::default());
         let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
-        let result = self.start(&mut state, rpc, events, gate, cwd).await;
+        let result = self
+            .start(&mut state, rpc, events, gate, cwd, self.settle_options())
+            .await;
         result.map_err(|e| state.failed(e, false))
     }
 }

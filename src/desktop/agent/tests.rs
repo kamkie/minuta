@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::io::{BufReader, duplex, split};
 
+mod audio_budget;
+
 pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday";

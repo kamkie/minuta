@@ -100,6 +100,10 @@ In the app, set `MINUTA_AGENT_ADAPTIVE=1` for the process and start a recording 
 
 Read `summary.json` alongside `events.jsonl`. Times are milliseconds from recording start. `meeting` is relative to the run directory.
 
+Temporary single-session threads and the separate audio editor renew between turns before the next batch would exceed 57,600,000 decoded WAV bytes (about 1,200 seconds). Priority work can defer renewal up to 62,400,000 bytes. A saved meeting thread keeps its ID and audio history. For a short rehearsal set `MINUTA_REPLAY_AUDIO_BUDGET_SECONDS=60` in the ignored replay test. Leave it unset for normal measurements.
+
+The `rotated` event links `previous_thread` to `thread` after a successful renewal. Compare `audio_bytes` plus `next_bytes` with `budget_bytes` and `hard_bytes`. Check the reason, renewal time (`elapsed_ms`) and time to the next accepted update. For single-session runs, `audio_rotations` and `unexpected_thread_changes` separate planned renewals from other changes such as outage recovery.
+
 - Compare `live_ms` with `config.duration_ms`, and inspect `max_arrival_delay_ms`. `stop_ms` ends at note save. `handover_ms` follows it.
 - Each second, `sample` reports pending count and oldest age since actual caption arrival. Compare the live p50, p95 and maximum for `board`, `audio` and `note` across `quarters[0]` through `quarters[3]`. Empty queues count as zero. The Stop drain is separate. A note review can leave sections unchanged. Partial and rejected note updates stay outstanding.
 - Match `caption.id` and `end_ms` to acknowledged `start.batch.audio` or `inject.audio`, then to `accepted.audio`. Check `missing_clips`, `unexpected_clips`, `duplicate_clips`, `recovered_clips` and each queue's `remaining` and `retired` IDs. Hiding a caption retires pending work without erasing missing delivery. Acknowledgment records receipt by Codex. Only a later valid update counts as acceptance. An ambiguous transport failure can leave delivery uncertain.
