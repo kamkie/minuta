@@ -79,7 +79,7 @@ The [replay guide](REPLAYS.md) covers optional device checks, recorded meetings 
 
 ## Diagnostics
 
-Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy meeting path**, the icon before its title, to locate its files. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
+Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy meeting path** to locate its files. The button is before the title during recording and beside **Meeting files** after Stop. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
 
 For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_` times all count from launch. `startup_setup` and `startup_runtime` mark native setup, `startup_window` the created window, `startup_first_frame` its first drawn frame and `startup_ready` the point when devices and accounts are known. Account checks and audio device detection run in parallel. The meeting list loads in the background and does not delay `startup_ready`. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
 

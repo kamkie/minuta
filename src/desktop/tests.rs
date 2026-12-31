@@ -1449,7 +1449,7 @@ fn copy_meeting_path_uses_the_open_recording(cx: &mut TestAppContext) {
             entity.read(cx).ui.notice,
             Some(super::t("Meeting path copied"))
         );
-        assert!(w.find("Folder").bounds().left() >= w.find("CopyMeetingPath").bounds().right());
+        assert!(w.find("Folder").bounds().right() <= w.find("CopyMeetingPath").bounds().left());
     });
 }
 
