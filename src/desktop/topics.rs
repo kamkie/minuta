@@ -917,13 +917,8 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some((id, time, speaker)) = q.sources.first().and_then(location) {
-                    let end = q
-                        .sources
-                        .last()
-                        .and_then(location)
-                        .and_then(|(_, at, _)| at);
-                    let span = time.zip(end).map(|(a, b)| a.through(b)).or(time);
+                if let Some((id, _, speaker)) = q.sources.first().and_then(location) {
+                    let span = sources.question_interval(&q.sources, &self.lines);
                     meta = meta.child(
                         self.control_in(
                             &format!("spoken-{n}-{i}/"),

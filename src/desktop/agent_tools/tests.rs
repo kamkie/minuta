@@ -3020,6 +3020,18 @@ fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
 }
 
 #[test]
+fn timeline_citations_cover_out_of_order_question_sources() {
+    let live = aligned(&["Who", "brings", "the", "rice?"]);
+    let lines = live.transcript.lines().collect::<Vec<_>>();
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    let proofs = [3, 1, 4, 2].map(|id| json!({"turn_id":id,"quote":live.rows[id-1].visible()}));
+    assert_eq!(
+        sources.question_interval(&proofs, &lines).unwrap().label(),
+        "00:00–00:04"
+    );
+}
+
+#[test]
 fn timeline_citations_keep_the_source_when_a_join_grows() {
     use crate::desktop::citations::Citations;
     let mut live = aligned(&["Review", "three entries", "tomorrow"]);

@@ -23,7 +23,7 @@ impl Interval {
 
     pub fn through(self, other: Self) -> Self {
         Self {
-            start: self.start,
+            start: self.start.min(other.start),
             end: self.end.zip(other.end).map(|(a, b)| a.max(b)),
             approximate: self.approximate || other.approximate,
         }
@@ -126,6 +126,18 @@ impl Citations<'_> {
     pub fn proof_interval(&self, proof: &Value, lines: &[impl AsRef<str>]) -> Option<Interval> {
         let quote = proof["quote"].as_str().or_else(|| proof["text"].as_str())?;
         self.interval(proof["turn_id"].as_u64()?, quote, lines)
+    }
+
+    pub fn question_interval(
+        &self,
+        proofs: &[Value],
+        lines: &[impl AsRef<str>],
+    ) -> Option<Interval> {
+        let (first, rest) = proofs.split_first()?;
+        rest.iter()
+            .try_fold(self.proof_interval(first, lines)?, |range, proof| {
+                Some(range.through(self.proof_interval(proof, lines)?))
+            })
     }
 
     pub fn meeting_spans(&self, row: &TranscriptTurn) -> Option<Value> {
