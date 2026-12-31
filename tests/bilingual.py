@@ -223,7 +223,8 @@ def events(rows, found):
                 counts.update(first_replies=1, reply_labeled=int("language" in p),
                               reply_correct=int(label == target))
         if clear and label is not None:
-            if "switch_from" not in s and label != target and label != previous:
+            # A fixture may start at the switch with no earlier detector output.
+            if label != target and label != (previous or s.get("switch_from")):
                 counts["false_switches"] += 1
             previous = label
         first = Counter()

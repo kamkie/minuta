@@ -150,6 +150,19 @@ class Scoring(unittest.TestCase):
         self.assertEqual(groups["meeting/m"]["false_per_hour"], 3600)
         self.assertEqual(groups["tag/overlap"]["spans"], 1)
 
+    def test_third_language_entry_at_switch_is_false_once_even_if_corrected(self):
+        rows = fixture(span("p", 0, 1000), span("q", 1000, 1500, "en", switch_from="pl"),
+                       span("r", 1500, 2000, "en"))
+        for onset, reply, false, missed in [("de", "de", 1, 1), ("de", "en", 1, 0), ("pl", "pl", 0, 1)]:
+            predictions = [dict(id="p", language="pl"), dict(id="q", language=onset),
+                           dict(id="r", language=reply)]
+            report = replay.score(rows, predictions)["eval/synthetic"]
+            self.assertEqual(report["all"]["false_switches"], false)
+            self.assertEqual(report["direction/pl-en"]["false_switches"], false)
+            self.assertEqual(report["all"]["missed"], missed)
+        report = replay.score(rows[1:], predictions[1:])["eval/synthetic"]["all"]
+        self.assertEqual(report["false_switches"], 0)
+
     def test_auto_missing_labels_and_untimed_partial_rows(self):
         rows = fixture(span("a", 0, 5000, "en", switch_from="pl", first_reply=True,
                             words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]))
