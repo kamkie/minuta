@@ -1,5 +1,5 @@
 use super::settings::norm;
-use super::view::{clock, column, heading, left_row, row};
+use super::view::{clock, column, disclosure, heading, left_row, row};
 use super::*;
 
 #[derive(Default)]
@@ -299,12 +299,7 @@ impl Desktop {
         let c = cx.theme().colors;
         let open = self.session.expanded_qa.contains(key);
         let older = self.session.earlier_qa.contains(key);
-        let title = format!(
-            "{}  {} · {}",
-            if open { "▾" } else { "▸" },
-            t("Private Q&A"),
-            indices.len()
-        );
+        let title = format!("{} · {}", t("Private Q&A"), indices.len());
         let mut d = column()
             .gap_1p5()
             .p_2p5()
@@ -322,7 +317,7 @@ impl Desktop {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        self.button(A::ToggleQa(key.into()), title, cx)
+                        self.disclosure_button(A::ToggleQa(key.into()), title, open, cx)
                             .text_xs()
                             .px_0p5()
                             .text_color(c.primary),
@@ -359,13 +354,14 @@ impl Desktop {
         if indices.len() > 1 {
             d = d.child(
                 row().child(
-                    self.button(
+                    self.disclosure_button(
                         A::EarlierQa(key.into()),
                         t(if older {
                             "Hide earlier exchanges"
                         } else {
                             "Show earlier exchanges"
                         }),
+                        older,
                         cx,
                     )
                     .text_xs()
@@ -681,32 +677,20 @@ impl Desktop {
                 continue;
             }
             let selected = self.session.selected == Some(n);
-            if matches!(group, Covered) && !questions_only {
-                let expanded =
-                    self.session.expanded_covered.as_ref() == Some(&super::board::topic_key(item));
-                d = d.child(
-                    self.control(A::ToggleCovered(n), item.title.clone(), expanded, true, cx)
-                        .w_full()
-                        .justify_start()
-                        .child(self.small(if expanded { "▾" } else { "▸" }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .child(item.title.clone()),
-                        )
-                        .child(Self::tag(t("Covered"), c.success)),
-                );
-                if !expanded {
-                    continue;
-                }
-            }
             let key = board::topic_key(item);
             let expanded = self.session.topic_history.contains(&key);
-            let closed = !questions_only && self.session.collapsed.contains(&key);
+            let covered = matches!(group, Covered);
+            let closed = if questions_only {
+                false
+            } else if covered {
+                self.session.expanded_covered.as_ref() != Some(&key)
+            } else {
+                self.session.collapsed.contains(&key)
+            };
             let partial = item.fields.get("progress").is_some_and(|s| s == "partial");
-            let (status, color) = if closed
+            let (status, color) = if covered {
+                (t("Covered"), c.success)
+            } else if closed
                 && item
                     .questions
                     .iter()
@@ -715,8 +699,6 @@ impl Desktop {
                 (tr("Unanswered", "Bez odpowiedzi"), c.warning)
             } else if informational {
                 (tr("Informational", "Informacja"), c.muted_foreground)
-            } else if matches!(group, Covered) {
-                (t("Covered"), c.success)
             } else if matches!(group, Deferred) {
                 (t("Later"), c.warning)
             } else if partial {
@@ -727,22 +709,18 @@ impl Desktop {
             let header = left_row()
                 .id(("topic-header", n))
                 .items_start()
-                .when(selected && self.recording, |d| {
-                    d.anchor_scroll(Some(self.ui.notes.selected.clone()))
+                .gap_1p5()
+                .when(!questions_only, |d| {
+                    d.child(disclosure(!closed, cx).mt(px(3.)))
                 })
-                .child(
-                    self.button(A::ToggleSubject(n), if closed { "▸" } else { "▾" }, cx)
-                        .p_0()
-                        .size(px(19.)),
-                )
                 .child(
                     div()
                         .id(("topic-title", n))
                         .test_support()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .whitespace_normal()
                         .line_height(px(22.))
                         .child(item.title.clone()),
@@ -754,15 +732,33 @@ impl Desktop {
                 .w_full()
                 .flex_shrink_0()
                 .gap_2()
-                .py_2p5()
-                .border_b_1()
+                .pt_1p5()
+                .border_t_1()
                 .border_color(c.border)
-                .when(!matches!(group, Covered), |d| d.child(header))
-                .when(
-                    selected && self.recording && matches!(group, Covered),
-                    |d| d.anchor_scroll(Some(self.ui.notes.selected.clone())),
+                .when(selected && self.recording, |d| {
+                    d.anchor_scroll(Some(self.ui.notes.selected.clone()))
+                });
+            // The Questions filter always shows its answers, independent of the topic folds.
+            if questions_only {
+                card = card.child(header);
+            } else {
+                let action = if covered {
+                    A::ToggleCovered(n)
+                } else {
+                    A::ToggleSubject(n)
+                };
+                card = card.child(
+                    self.control(action, item.title.clone(), false, true, cx)
+                        .toggled(!closed)
+                        .aria_expanded(!closed)
+                        .w_full()
+                        .h_auto()
+                        .p_1()
+                        .when(!closed, |b| b.bg(c.primary.opacity(0.08)))
+                        .child(header),
                 );
-            if closed && !matches!(group, Covered) {
+            }
+            if closed {
                 d = d.child(card);
                 continue;
             }
@@ -784,7 +780,7 @@ impl Desktop {
                 .id(("topic-detail", n))
                 .test_support()
                 .gap_2()
-                .pl_3()
+                .pl_6()
                 .flex_shrink_0();
             let summary = ["summary", "known"]
                 .iter()
@@ -1058,14 +1054,13 @@ impl Desktop {
                 }
                 let show = self.session.topic_issues.contains(&key);
                 let label = format!(
-                    "{} {} · {}",
-                    if show { "▾" } else { "▸" },
+                    "{} · {}",
                     tr("Reported issues", "Zgłoszone problemy"),
                     issues.len()
                 );
                 details = details.child(
                     row().child(
-                        self.button(A::TopicIssues(n), label, cx)
+                        self.disclosure_button(A::TopicIssues(n), label, show, cx)
                             .text_color(c.warning),
                     ),
                 );
@@ -1116,25 +1111,25 @@ impl Desktop {
                         ))
             });
             if total > 0 || has_history {
-                let title = format!(
-                    "{} {}",
-                    if expanded { "▾" } else { "▸" },
-                    t("Discussion history")
-                );
+                let title = t("Discussion history");
                 let label = if total > 0 {
                     format!("{title} · {total}")
                 } else {
-                    title
+                    title.to_owned()
                 };
                 card = card.child(
-                    row().pl_3().child(
-                        self.button(A::TopicHistory(n), label, cx)
-                            .text_xs()
-                            .px_0p5(),
+                    row().pl_6().child(
+                        self.disclosure_button(A::TopicHistory(n), label, expanded, cx)
+                            .text_xs(),
                     ),
                 );
                 if expanded {
-                    let mut log = column().gap_1().pl_3().border_l_1().border_color(c.border);
+                    let mut log = column()
+                        .gap_1()
+                        .ml_8()
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(c.border);
                     for (index, proof) in proofs {
                         let Some(line) = self.lines.get(index) else {
                             log = log.child(self.small(proof.quotes.join(" · ")));
@@ -1163,7 +1158,10 @@ impl Desktop {
                                 true,
                                 cx,
                             )
-                            .label(format!("{} {time}", if reveal { "▾" } else { "▸" }))
+                            .aria_expanded(reveal)
+                            .child(disclosure(reveal, cx))
+                            .child(time.to_owned())
+                            .min_h(px(24.))
                             .text_xs()
                             .px_0p5()
                             .text_color(c.primary);
@@ -1172,7 +1170,13 @@ impl Desktop {
                                 .items_start()
                                 .gap_1()
                                 .child(toggle)
-                                .child(self.small(line).flex_1().min_w_0().whitespace_normal())
+                                .child(
+                                    self.small(line)
+                                        .pt_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                )
                                 .child(
                                     self.control_in(
                                         &proof.scope,

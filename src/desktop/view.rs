@@ -24,6 +24,14 @@ pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
         .size(px(size))
         .flex_shrink_0()
 }
+pub(super) fn disclosure(expanded: bool, cx: &App) -> Svg {
+    let glyph = if expanded {
+        Glyph::ChevronDown
+    } else {
+        Glyph::ChevronRight
+    };
+    icon(glyph, 16., cx)
+}
 pub(super) fn heading(label: impl Into<String>, color: Hsla) -> Div {
     div()
         .flex_shrink_0()

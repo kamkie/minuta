@@ -19,7 +19,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 }
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
-    GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
+    GripVertical, ChevronUp, ChevronDown, ChevronRight, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
     FileText, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,

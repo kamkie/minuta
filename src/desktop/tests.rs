@@ -1884,6 +1884,82 @@ fn drafts_and_open_topic_titles_wrap_without_hiding_details(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 760., 1500.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = false;
+            v.begin_session();
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.topics.topics = (0..4)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({
+                        "id":format!("plan-{i}"), "status":"open", "detail":"Review on Monday",
+                        "title":format!("Weekend opening hours at library branch {i}")
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleNotes(Personal)").expanded(), Some(false));
+        assert_eq!(w.find("ToggleNotes(Topics)").expanded(), Some(true));
+        w.click(("topic-title", 1usize), cx);
+        w.click("ToggleSubject(2)", cx);
+        w.click("FilterTopics(1)", cx);
+        w.render_frame(cx);
+        for i in 0..4usize {
+            let open = i == 0 || i == 3;
+            let toggle = w.find(format!("ToggleSubject({i})"));
+            let button = toggle.bounds();
+            let title = w.find(("topic-title", i)).bounds();
+            let card = w.find(("topic-card", i)).bounds();
+            assert_eq!(toggle.expanded(), Some(open));
+            assert_eq!(w.try_find(("topic-detail", i)).is_some(), open);
+            assert_eq!(w.try_find(("topic-actions", i)).is_some(), open);
+            assert!(title.size.height > px(22.) && title.bottom() <= button.bottom());
+            assert!(button.top() > card.top() && button.right() <= card.right());
+            if i > 0 {
+                assert!(w.find(("topic-card", i - 1)).bounds().bottom() < card.top());
+            }
+        }
+        w.click("ToggleNotes(Topics)", cx);
+        w.click("ToggleNotes(Topics)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(2)").expanded(), Some(false));
+        w.click("ToggleSubject(2)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(2)").expanded(), Some(true));
+        assert_eq!(w.find("ToggleSubject(1)").expanded(), Some(false));
+        entity.update(cx, |v, cx| {
+            for topic in &mut v.topics.topics {
+                topic.status = crate::store::TopicStatus::Covered;
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("FilterTopics(2)", cx);
+        w.click("ToggleCovered(3)", cx);
+        w.render_frame(cx);
+        for i in 0..4usize {
+            let toggle = w.find(format!("ToggleCovered({i})"));
+            let title = w.find(("topic-title", i)).bounds();
+            assert_eq!(toggle.expanded(), Some(i == 3));
+            assert_eq!(w.try_find(("topic-detail", i)).is_some(), i == 3);
+            assert!(title.size.height > px(22.) && title.bottom() <= toggle.bounds().bottom());
+        }
+        w.click("ToggleCovered(1)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleCovered(1)").expanded(), Some(true));
+        assert_eq!(w.find("ToggleCovered(3)").expanded(), Some(false));
+    });
+}
+
+#[gpui_kit::test]
 fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     cx.simulate_window_resize(f.handle, size(px(1260.), px(1500.)));
@@ -1912,7 +1988,8 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
             assert_eq!(w.find_all(("topic-detail",n)).len(),1);
             assert_eq!(w.find_all(("topic-actions",n)).len(),1);
         }
-        assert!(w.find_all(("topic-card",3usize)).is_empty());
+        assert_eq!(w.find("ToggleCovered(3)").expanded(),Some(false));
+        assert!(w.find_all(("topic-detail",3usize)).is_empty());
         let bar=w.find(("topic-actions",0usize)).bounds();
         assert!(bar.top()>=w.find(("topic-detail",0usize)).bounds().bottom());
         for (id,label) in [
@@ -1953,6 +2030,7 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
         assert_eq!(w.find_all("ToggleCovered(3)").len(),1);
         w.click("ToggleCovered(3)",cx);
         w.render_frame(cx);
+        assert_eq!(w.find("ToggleCovered(3)").expanded(),Some(true));
         assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
         assert!(w.find_all("Cover(3)").is_empty());
         assert_eq!(w.find_all("Reopen(3)").len(),1);
@@ -2450,9 +2528,23 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
         assert!(w.find_all("quote-0-2").is_empty());
         let target=r#"TopicQuote("train", 2)"#;
         assert_eq!(w.find_all(target).len(),1);
+        assert_eq!(w.find("TopicHistory(0)").expanded(),Some(true));
+        assert_eq!(w.find(target).expanded(),Some(false));
         w.click(target,cx);
         w.render_frame(cx);
+        assert_eq!(w.find(target).expanded(),Some(true));
         assert_eq!(w.find_all("quote-0-2").len(),1);
+        w.click("ToggleSubject(0)",cx);
+        w.click("FilterTopics(4)",cx);
+        w.render_frame(cx);
+        assert!(w.try_find("ToggleSubject(0)").is_none());
+        assert!(w.try_find("AskPrivately(0, 0)").is_some());
+        w.click("FilterTopics(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(0)").expanded(),Some(false));
+        w.click("ToggleSubject(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(target).expanded(),Some(true));
         w.click("AskPrivately(0, 0)",cx);
         let v=entity.read(cx);
         assert_eq!(v.get("question",cx),"Energy from 160 to 220?");

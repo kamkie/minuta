@@ -1,6 +1,6 @@
 //! Shared recording surface. Manual text, topic evidence and generated
 //! Markdown keep their existing storage and refresh lifecycles.
-use super::view::{column, heading, icon, row};
+use super::view::{column, disclosure, heading, row};
 use super::*;
 use gpui_kit::component::text::TextView;
 
@@ -248,6 +248,23 @@ impl Desktop {
         self.edit_topic(w, cx);
     }
 
+    pub(super) fn disclosure_button(
+        &self,
+        action: A,
+        label: impl Into<String>,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let label = label.into();
+        self.control(action, label.clone(), false, true, cx)
+            .toggled(expanded)
+            .aria_expanded(expanded)
+            .px_0()
+            .min_h(px(24.))
+            .child(disclosure(expanded, cx))
+            .child(label)
+    }
+
     fn note_section(
         &self,
         id: NotesSection,
@@ -261,22 +278,8 @@ impl Desktop {
             .flex_shrink_0()
             .flex_wrap()
             .child(
-                self.control(A::ToggleNotes(id), title.clone(), false, true, cx)
-                    .px_0()
-                    .child(
-                        row()
-                            .gap_1p5()
-                            .child(icon(
-                                if closed {
-                                    Glyph::ChevronDown
-                                } else {
-                                    Glyph::ChevronUp
-                                },
-                                14.,
-                                cx,
-                            ))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
-                    ),
+                self.disclosure_button(A::ToggleNotes(id), title, !closed, cx)
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(div().flex_1().h(px(1.)).bg(c.border))
     }
@@ -373,32 +376,27 @@ impl Desktop {
             .gap_1p5()
             .flex_shrink_0()
             .flex_wrap()
-            .child(heading(t("Live notes"), c.primary))
-            .child(div().flex_1())
-            .when(ai && self.ui.no_hints, |h| {
-                h.child(self.analysis_status(cx))
-                    .children(self.header_stop(cx))
-            })
             .child(
                 self.control(
                     A::Fold,
-                    t(if self.ui.folded { "Expand" } else { "Collapse" }),
+                    t("Live notes"),
                     false,
                     self.ui.can_toggle_pane(&A::Fold, ai),
                     cx,
                 )
-                .p_0()
-                .size(px(26.))
-                .child(icon(
-                    if self.ui.folded {
-                        Glyph::ChevronDown
-                    } else {
-                        Glyph::ChevronUp
-                    },
-                    16.,
-                    cx,
-                )),
-            );
+                .tooltip(t(if self.ui.folded { "Expand" } else { "Collapse" }))
+                .px_0()
+                .h(px(26.))
+                .toggled(!self.ui.folded)
+                .aria_expanded(!self.ui.folded)
+                .child(disclosure(!self.ui.folded, cx))
+                .child(heading(t("Live notes"), c.primary)),
+            )
+            .child(div().flex_1())
+            .when(ai && self.ui.no_hints, |h| {
+                h.child(self.analysis_status(cx))
+                    .children(self.header_stop(cx))
+            });
         let panel = column()
             .px_3()
             .py_2p5()
