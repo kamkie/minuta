@@ -1814,6 +1814,15 @@ impl Captions {
             && let Some(span) = self.spans.get_mut(&(previous, 1))
             && span.0 == end
         {
+            // A suppressed result has no playable caption. Index just the
+            // new audio for diagnostics, leaving the onset with its owner.
+            if let Some(text) = self.filtered.remove(&(start, 1)) {
+                self.filtered.insert((end, 1), text);
+                if let Some(span) = self.spans.remove(&(start, 1)) {
+                    self.spans.insert((end, 1), span);
+                }
+                return;
+            }
             span.0 = start;
             if self.listener_playback_end == self.offset_ms + end {
                 self.listener_edges
@@ -1839,9 +1848,9 @@ pub fn local_final(
     if text.is_empty() {
         return;
     }
-    c.claim_playback_tail(start, source);
     c.spans.insert((start, source), (end, 0));
     c.insert_language(start, source, text, None);
+    c.claim_playback_tail(start, source);
     c.defer_turn = if ended {
         None
     } else {
@@ -1897,7 +1906,6 @@ pub fn recover_gemini_preview(
         return false;
     };
     let key = (start, source);
-    c.claim_playback_tail(start, source);
     c.spans.insert(key, (end.max(start + 50), 0));
     c.commit_line(
         key,
@@ -1906,6 +1914,7 @@ pub fn recover_gemini_preview(
             text.trim().replace(['\n', '\r'], " ")
         ),
     );
+    c.claim_playback_tail(start, source);
     c.revision += 1;
     c.checkpoint(dir);
     true

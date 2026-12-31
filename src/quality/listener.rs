@@ -765,6 +765,47 @@ mod tests {
         assert!(rest.iter().all(|&x| x == 100));
     }
 
+    #[test]
+    fn filtered_playback_continuation_leaves_the_onset_with_visible_speech() {
+        use crate::live;
+        let dir = tempfile::tempdir().unwrap();
+        let file = "audio.wav";
+        let mut writer =
+            hound::WavWriter::create(dir.path().join(file), crate::audio::SPEC).unwrap();
+        for i in 0..8200 * 24 {
+            writer.write_sample(-1i16).unwrap();
+            writer
+                .write_sample(if (7850 * 24..8000 * 24).contains(&i) {
+                    3141i16
+                } else {
+                    100
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let feed = Feed::default();
+        feed.lock().unwrap().languages = vec!["pl".into()];
+        live::local_final(&feed, dir.path(), 1, 0, 8000, "Done.", true);
+        feed.lock().unwrap().playback_tail = Some((0, 8000));
+        live::local_final(&feed, dir.path(), 1, 7600, 8200, "모두", true);
+        let rows = feed.lock().unwrap().turns();
+        assert_eq!(rows.len(), 1);
+        let ids = BTreeSet::from([rows[0].turn_id]);
+        let live = samples(
+            audio(dir.path(), snapshot(&feed), &ids, usize::MAX, Some(&feed))
+                .unwrap()
+                .0,
+        );
+        let c = feed.lock().unwrap();
+        let a = archive(dir.path(), &c, 8200);
+        let saved =
+            Archive::selected_audio(dir.path(), 0, &rows[0], None, &mut String::new()).unwrap();
+        assert!(saved == live);
+        assert_eq!(saved.iter().filter(|&&s| s == 3141).count(), 3600);
+        assert_eq!(a.sheet.turns[1].start, 8000);
+        assert_eq!(c.filtered[&(8000, 1)], "모두");
+    }
+
     #[tokio::test]
     async fn playback_snapshot_keeps_its_samples_across_a_late_handoff() {
         use crate::live;
