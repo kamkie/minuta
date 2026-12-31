@@ -113,6 +113,18 @@ class Fixture(unittest.TestCase):
 
 
 class Scoring(unittest.TestCase):
+    def test_reference_warnings_preserve_explicit_switches_and_reset_per_meeting(self):
+        rows = fixture(span("p", 0, 1000), span("m", 100, 200, "mixed", channel="mic"),
+                       span("q", 500, 1500, "en", channel="mic"), span("s", 1500, 1700, "silence"),
+                       span("r", 1700, 2400, switch_from="de"), span("n", 0, 500, "en", meeting="n"))
+        groups = replay.score(rows, [])["eval/synthetic"]
+        self.assertEqual(groups["all"]["switches"], 1)
+        self.assertEqual(groups["all"]["unmarked_transitions"], 1)
+        self.assertEqual(groups["all"]["contradictory_switches"], 1)
+        self.assertEqual(groups["channel/mic"]["unmarked_transitions"], 1)
+        self.assertEqual(groups["direction/de-pl"]["contradictory_switches"], 1)
+        self.assertEqual(groups["meeting/n"]["unmarked_transitions"], 0)
+
     def test_first_reply_delay_abstention_and_word_cutoff(self):
         rows = fixture(
             span("q", 7500, 8000, "en", switch_from="pl", text="When?", channel="mic"),

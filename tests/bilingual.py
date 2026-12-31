@@ -220,6 +220,7 @@ def predictions_by_id(spans, predictions):
 def events(rows, found):
     """Evaluate in meeting order before grouping so a speaker change retains context."""
     previous = None
+    previous_reference = None
     changes = [i for i, s in enumerate(rows) if "switch_from" in s]
     limits = dict(zip(changes, changes[1:] + [len(rows)]))
     for i, s in enumerate(rows):
@@ -231,6 +232,12 @@ def events(rows, found):
                          abstentions=int("language" in p and label is None),
                          decisions=int(label is not None))
         if clear:
+            if previous_reference is not None:
+                if "switch_from" in s:
+                    counts["contradictory_switches"] = int(s["switch_from"] != previous_reference)
+                elif target != previous_reference:
+                    counts["unmarked_transitions"] = 1
+            previous_reference = target
             counts.update(labeled=int("language" in p), decided=int(label is not None),
                           correct=int(label == target))
             if s.get("first_reply"):
@@ -299,7 +306,7 @@ def summarize(samples, has_language):
             last[meeting] = max(end, span["end_ms"])
     for key in ("spans clear labeled decisions decided correct abstentions unavailable missing_prediction "
                 "switches immediate missed untimed on_time late first_replies reply_labeled reply_correct "
-                "false_switches exposure_ms").split():
+                "false_switches exposure_ms unmarked_transitions contradictory_switches").split():
         counts.setdefault(key, 0)
     if not has_language:
         for key in ("correct", "immediate", "missed", "untimed", "on_time", "late", "reply_correct", "false_switches"):
