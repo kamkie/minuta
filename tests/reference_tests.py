@@ -143,6 +143,22 @@ class Cohere(unittest.TestCase):
         report = cohere.summary(rows)
         self.assertEqual(report["protected_strong_decision"], 3)
         self.assertEqual(report["masked_retry"], 1)
+        self.assertEqual(report["evidence"], {})
+        self.assertEqual(report["control_evidence"], {"untimed": 2, "stale": 1, "abstained": 1})
+
+    def test_arrival_counts_cover_retry_candidates_even_when_they_abstain(self):
+        spans = [span(id=key) for key in ("a", "b", "c")] + [
+            span(id="d", end_ms=3000), span(id="e", language="mixed")]
+        labels = {key: dict(language="pl", strong=True, detected_ms=ms)
+                  for key, ms in (("a", 810), ("b", 830), ("d", 3001), ("e", 900))}
+        rows = [cohere.retry(spans, i, "original", "explicit", labels, ["pl"],
+                             lambda *args: dict(text="original"), auto_ms=20)
+                for i in range(len(spans))]
+        for row in rows:
+            row.update(changed=False, outcome="unchanged")
+        report = cohere.summary(rows)
+        self.assertEqual(report["evidence"], {"after_span": 1, "stale": 1, "abstained": 1})
+        self.assertEqual(report["control_evidence"], {"after_span": 1, "stale": 1})
 
     def test_scored_windows_show_standalone_and_common_denominators(self):
         rows = [span(split="tune", kind="synthetic", end_ms=4000, switch_from="en",
@@ -231,6 +247,25 @@ class Alignment(unittest.TestCase):
             cache = wx.offline_timelines([prior, other])
             self.assertEqual(wx.eligibility(prior, "One two", "offline", cache)[0], expected)
 
+    def test_offline_run_threshold_is_stable_across_frame_phases(self):
+        for start in range(80):
+            for duration, expected in ((170, "not_mixed"), (240, "not_mixed"), (320, "mixed")):
+                s = span(activity=[[0, 800, "A"], [start, start + duration, "B"]])
+                gate, data = wx.eligibility(s, "One two", "offline")
+                self.assertEqual(gate, expected, (start, duration))
+                self.assertEqual(data["frames"].count(-1), 4 if duration == 320 else 0)
+
+    def test_handoff_frame_has_one_owner_even_when_both_captions_see_it(self):
+        for boundary, expected in ((1000, ["mixed", "not_mixed"]),
+                                   (1030, ["not_mixed", "mixed"]),
+                                   (1040, ["not_mixed", "not_mixed"])):
+            rows = [span(end_ms=boundary, activity=[[0, boundary, "A"]]),
+                    span(id="b", start_ms=boundary, end_ms=2000, activity=[[boundary, 2000, "B"]])]
+            cache = wx.offline_timelines(rows)
+            self.assertEqual([wx.eligibility(s, s["text"], "offline", cache)[0] for s in rows], expected)
+            for data in cache.values():
+                self.assertNotIn(-1, data["frames"])
+
     def test_missing_model_then_same_frozen_words_succeed(self):
         for path in ("live", "offline"):
             result = self.compare(path)
@@ -270,17 +305,40 @@ class Alignment(unittest.TestCase):
 
     def test_timing_probes_cannot_score_impossible_speaker_choices(self):
         for path in ("live", "offline"):
-            solo = self.row | dict(activity=[[0, 800, "A"]])
-            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, span())]
+            solo = self.row | dict(activity=[[0, 800, "A"]], word_speakers=["A", "A"])
+            missing = self.row.copy()
+            del missing["activity"]
+            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, missing)]
             sample = wx.summarize(rows)["forced"]
             self.assertEqual(sample["activity"], {"missing": 1, "single_voice": 1})
             self.assertEqual(sample["control"]["timed"], 4)
             self.assertEqual(sample["control"]["attribution_words"], 0)
             self.assertEqual(sample["control"]["unknown"], 0)
+
+    def test_interruption_owner_counts_without_exclusive_frames(self):
+        s = self.row | dict(end_ms=1600, activity=[[0, 1600, "A"], [640, 1120, "B"]],
+                            words=[["Tak", 40, 250], ["tak", 700, 950]])
+        for path, sample in (("offline", "eligible"), ("live", "forced")):
+            for start, end, wrong, unknown in ((.35, .55, 1, 0), (.7, .95, 0, 1)):
+                self.raw[1].update(start=start, end=end)
+                result = self.compare(path, "pl", s=s, probe=True)
+                self.assertEqual(result["sample"], sample)
+                self.assertEqual(result["activity_kind"], "single_voice")
+                metrics = wx.summarize([result])[sample]["control"]
+                self.assertEqual((metrics["attribution_words"], metrics["wrong"], metrics["unknown"]),
+                                 (2, wrong, unknown))
+
+    def test_ownership_survives_missing_voice_and_full_overlap(self):
+        for path in ("live", "offline"):
+            solo = self.row | dict(activity=[[0, 800, "A"]])
+            result = self.compare(path, "pl", s=solo, probe=True)
+            self.assertEqual(result["sample"], "forced")
+            self.assertEqual(result["control"]["wrong"], 1)
             overlap = self.row | dict(activity=[[0, 800, "A"], [0, 800, "B"]])
             result = self.compare(path, "pl", s=overlap, probe=True)
             self.assertEqual(result["activity_kind"], "no_exclusive_voice")
-            self.assertNotIn("attribution_words", result["control"])
+            self.assertEqual(result["control"]["attribution_words"], 2)
+            self.assertEqual(result["control"]["unknown"], 2)
 
     def test_word_mismatch_missing_and_reversed_times(self):
         self.raw[1]["word"] = "other"

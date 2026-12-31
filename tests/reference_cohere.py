@@ -136,11 +136,16 @@ def compare(s, base, candidate):
 
 
 def summary(rows):
+    evidence, control_evidence = Counter(), Counter()
+    for row in rows:
+        if "evidence" in row:
+            bucket = control_evidence if row["status"] in ("long_control", "protected") else evidence
+            bucket[row["evidence"]] += 1
     return dict(rows=len(rows), status=Counter(r["status"] for r in rows),
                 failures=Counter(r["failure"] for r in rows if "failure" in r),
                 protected_strong_decision=sum(r.get("protected_strong_decision", False) for r in rows),
                 masked_retry=sum(r.get("masked_retry", False) for r in rows),
-                evidence=Counter(r["evidence"] for r in rows if "evidence" in r),
+                evidence=evidence, control_evidence=control_evidence,
                 outcomes=Counter(r["outcome"] for r in rows),
                 retried_outcomes=Counter(r["outcome"] for r in rows if r["status"] == "retried"),
                 review_ids=[r["id"] for r in rows if r["changed"]],

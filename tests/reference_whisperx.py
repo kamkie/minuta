@@ -79,7 +79,10 @@ def offline_timelines(spans):
             for a, b, name in s.get("offline_activity", s.get("activity", [])):
                 if not s["start_ms"] <= a < b <= s["end_ms"]:
                     raise ValueError(f"{s['id']}: activity outside clip")
-                intervals[name].append((a // 80, (b + 79) // 80))
+                # Only frame centers in [a, b) count: a <= 80*i + 40 < b.
+                first, stop = (a + 39) // 80, (b + 39) // 80
+                if first < stop:
+                    intervals[name].append((first, stop))
         active = defaultdict(set)
         for name, intervals_for_voice in intervals.items():
             for a, b in filtered_runs(intervals_for_voice):
@@ -177,6 +180,20 @@ def activity_kind(s, data, path):
     return "competing" if len(choices) > 1 else "single_voice"
 
 
+def reference_owners(s, data, path, gate):
+    """Keep reference ownership independent of which voices won frame votes."""
+    owners = s.get("word_speakers")
+    if not owners or gate in ("mixed", "prior"):
+        return owners
+    activity = s.get("activity", [])
+    if path == "offline":
+        activity = s.get("offline_activity", activity)
+    if not activity:
+        return None
+    voices = set(owners).union(data["names"][1:], (name for _, _, name in activity))
+    return owners if len(voices) > 1 else None
+
+
 def assess(s, text, data, labels, raw, path, gate):
     words = text.split()
     if [w["word"] for w in raw] != words:
@@ -193,7 +210,7 @@ def assess(s, text, data, labels, raw, path, gate):
     ref = s.get("words", [])
     comparable = len(ref) == len(words) and all(
         bilingual.tokens(r[0]) == bilingual.tokens(w) for r, w in zip(ref, words))
-    owners = s.get("word_speakers") if comparable and activity_kind(s, data, path) == "competing" else None
+    owners = reference_owners(s, data, path, gate) if comparable else None
     score = Counter()
     starts, ends, assigned, errors = [], [], [], []
     last = start
@@ -204,9 +221,10 @@ def assess(s, text, data, labels, raw, path, gate):
                 return dict(status="invalid_labels")
             last = start + ms
             assigned.append(data["names"][voice])
-            if owners:
-                score.update(attribution_words=1, unknown=int(not voice),
-                             wrong=int(bool(voice) and assigned[-1] != owners[i]))
+        if owners:
+            speaker = None if fallback else assigned[-1]
+            score.update(attribution_words=1, unknown=int(speaker is None),
+                         wrong=int(speaker is not None and speaker != owners[i]))
         if "start" not in segment or "end" not in segment:
             continue
         a, b = (offset + round(1000 * segment[k]) for k in ("start", "end"))
