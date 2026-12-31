@@ -272,6 +272,7 @@ fn update_question(
             known: String::new(),
             gaps: vec![],
             answer: None,
+            withdrawal_rev: None,
         }
     };
     if !intent.is_empty() {
@@ -333,10 +334,7 @@ fn update_question(
             .as_ref()
             .is_some_and(|p| p["index"].as_u64().is_some_and(|i| end > i as usize))
         {
-            q.answer = None;
-            q.known.clear();
-            q.gaps.clear();
-            q.state = Open;
+            q.withdraw();
         }
     }
     if let Some(i) = existing {
@@ -344,9 +342,7 @@ fn update_question(
         // citation with this ID before replacing the stored question.
         match (&item.questions[i].answer, &q.answer) {
             (Some(_), None) => history::withdraw_answer(item, i),
-            (Some(old), Some(new)) if !history::same(old, new) => {
-                history::remember_answer(item, i, false)
-            }
+            (Some(old), Some(new)) if !history::same(old, new) => history::remember_answer(item, i),
             _ => {}
         }
         item.questions[i] = q;
