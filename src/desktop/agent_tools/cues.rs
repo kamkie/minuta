@@ -221,29 +221,40 @@ fn supported(row: &TranscriptTurn, quote: &str) -> bool {
 }
 
 fn check_sources(m: &Meeting, sources: &[u64]) -> Result<(), Reject> {
+    let mut stale = false;
     for &id in sources {
         let Some((row, _)) = m
             .rows
             .iter()
             .zip(m.transcript.lines())
             .find(|(row, _)| row.turn_id == id)
-            .filter(|(row, line)| {
-                !row.hidden() && !row.private_audio && !crate::live::muted_line(line)
-            })
+            .filter(|(row, line)| !row.private_audio && !crate::live::muted_line(line))
         else {
             return Err(Reject::invalid("source_unavailable", ""));
         };
-        if let Some(agent) = m.agent
-            && !agent
-                .hint_source_current(id, row.visible(), m.private_command)
-                .ok_or_else(|| Reject::invalid("source_unavailable", ""))?
+        // A join can empty a caption the current run already saw. Once
+        // that run ends the hidden ID is invalid, even if cited again.
+        if row.hidden()
+            && !m
+                .run
+                .as_ref()
+                .is_some_and(|run| run.joined_sources.contains(&id))
         {
-            return Err(Reject::new(
-                Status::Stale,
-                "source_changed",
-                "Check the corrected captions.",
-            ));
+            return Err(Reject::invalid("source_unavailable", ""));
         }
+        if let Some(agent) = m.agent {
+            stale |= !agent
+                .hint_source_current(id, row.visible(), m.private_command)
+                .ok_or_else(|| Reject::invalid("source_unavailable", ""))?;
+        }
+    }
+    // An unavailable source takes precedence over a stale one in either order.
+    if stale {
+        return Err(Reject::new(
+            Status::Stale,
+            "source_changed",
+            "Check the corrected captions.",
+        ));
     }
     Ok(())
 }

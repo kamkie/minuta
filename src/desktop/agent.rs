@@ -548,6 +548,7 @@ impl Desktop {
                             if let Some(next) = &mut next {
                                 next.prior.retain(|(id, _)| !run.preview.contains(id));
                                 next.dismissed_during.extend(run.dismissed_during);
+                                next.joined_sources.extend(run.joined_sources);
                             }
                         }
                         v.session.hint_run = next;

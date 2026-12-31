@@ -670,6 +670,7 @@ fn unavailable_hint_sources_are_rejected_without_disclosing_the_caption() {
     assert_eq!(decisions[3]["source_count"], 0);
     assert!(!decisions.to_string().contains("source_turn_ids"));
     assert!(!decisions.to_string().contains("Check the date"));
+    assert!(!live.run.as_ref().unwrap().source_changed);
     assert_eq!(live.hints.len(), 1);
 }
 

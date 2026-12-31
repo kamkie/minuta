@@ -16,6 +16,7 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
     pub source_changed: bool,
+    pub joined_sources: HashSet<u64>,
     pub preview_offset: usize,
     pub priority: String,
     pub invited: bool,

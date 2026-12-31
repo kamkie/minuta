@@ -415,6 +415,11 @@ impl Desktop {
                         && out.spelling_only.get(&new.turn_id) == Some(&true);
                     if let Some(agent) = self.agent() {
                         agent.editor_change(new.turn_id, old.visible(), new.visible(), spelling);
+                        if new.hidden()
+                            && let Some(run) = &mut self.session.hint_run
+                        {
+                            run.joined_sources.insert(new.turn_id);
+                        }
                     }
                     if !spelling {
                         changed.insert(new.turn_id);
