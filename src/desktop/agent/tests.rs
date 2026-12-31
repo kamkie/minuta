@@ -3118,7 +3118,9 @@ fn replay_recovers_retained_clips_only_after_a_valid_update(cx: &mut gpui_kit::T
             if invalid {
                 server.answer("a", "{}", 100).await;
             } else {
-                server.finish("a", "interrupted").await;
+                // Like a settled timeout, a completed turn with no final
+                // message retains the input but leaves the batch unanswered.
+                server.finish("a", "completed").await;
             }
             let p = server
                 .respond("turn/start", json!({"turn":{"id":"b"}}))
