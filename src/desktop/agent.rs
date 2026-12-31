@@ -382,7 +382,17 @@ impl Desktop {
         let Some(agent) = self.agent().cloned() else {
             return false;
         };
-        let Some(staged) = agent.collecting() else {
+        let Some(staged) = agent.collecting(|id| {
+            self.turns.iter().zip(self.lines.iter()).any(|(r, l)| {
+                r.turn_id == id
+                    && !r.hidden()
+                    && !r.private_audio
+                    && !live::muted_line(l)
+                    && r.manual_edit.is_none()
+                    && r.correction.is_none()
+                    && r.visible() == r.evidence_text()
+            })
+        }) else {
             return false;
         };
         let mut waiting =

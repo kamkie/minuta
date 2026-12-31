@@ -1044,8 +1044,9 @@ impl Agent {
 
     /// A cue may be needed on the very next caption unless the preceding
     /// accepted update explicitly asked to listen to more narration.
-    pub fn collecting(&self) -> Option<BTreeSet<u64>> {
-        let watch = self.watch.lock();
+    pub fn collecting(&self, eligible: impl Fn(u64) -> bool) -> Option<BTreeSet<u64>> {
+        let mut watch = self.watch.lock();
+        watch.staged.retain(|id| eligible(*id));
         watch.collect.then(|| watch.staged.clone())
     }
 
@@ -2209,7 +2210,9 @@ impl Agent {
             "audio":audio,"recovered":recovered,
             "note_due":watched.note_due,"note_status":watched.note_status,"collect":watched.collect}),
         );
-        watched.staged.retain(|id| !asked.contains_key(id));
+        // Capacity belongs to one collection cycle. The thread retains
+        // delivery independently even if an injected row was since muted.
+        watched.staged.clear();
         if state.effective.audio == AgentAudio::Single {
             watched.listened.extend(asked.keys());
         } else {

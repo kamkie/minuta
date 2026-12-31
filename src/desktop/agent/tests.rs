@@ -3210,7 +3210,7 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
 fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for case in ["pause", "refused", "stop", "cloud"] {
+    for case in ["pause", "refused", "stop", "cloud", "muted"] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, true, true);
         capture(&dir);
@@ -3261,6 +3261,10 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
             } else {
                 server.send(json!({"id":req["id"],"result":{}})).await;
             }
+            if case == "muted" {
+                assert!(server.receive().await.is_none());
+                return;
+            }
             let p = server
                 .respond("turn/start", json!({"turn":{"id":"b"}}))
                 .await;
@@ -3306,6 +3310,18 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
         });
         f.until(cx, idle);
         assert_eq!(agent.covered().len(), 2);
+        if case == "muted" {
+            act(&f, cx, |v, w, cx| {
+                let mut lines = (*v.lines).clone();
+                lines[2] = format!("[00:09] {} · …", crate::live::MUTED);
+                v.update_captions(lines.join("\n"), v.turns.clone(), cx);
+                assert!(!v.collect_speech(w, cx));
+                assert!(agent.collecting(|_| true).unwrap().is_empty());
+            });
+            end(&f, cx, agent);
+            f.rt.block_on(script).unwrap();
+            continue;
+        }
         if case != "stop" {
             act(&f, cx, |v, w, cx| {
                 if matches!(case, "pause" | "cloud") {
