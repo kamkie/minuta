@@ -14,20 +14,48 @@ fn unique(text: &str, quote: &str) -> bool {
         .is_some_and(|at| Some(at) == text.rfind(quote))
 }
 
-// Replay only a recorded physical edit wholly inside the original quote.
-// Archived captions and manual edits don't describe a splice on raw_text.
+// The reversible correction can span several edits, only some of which
+// fall inside the quote. All offsets refer to the original physical turn.
 fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
     let edit = source.correction.as_ref()?;
     let raw = &source.raw_text;
     if edit.likely.trim().is_empty()
         || !unique(raw, quote)
-        || !quote.contains(&edit.heard)
         || !unique(raw, &edit.heard)
         || raw.replacen(&edit.heard, &edit.likely, 1) != source.display_text
     {
         return None;
     }
-    Some(quote.replacen(&edit.heard, &edit.likely, 1))
+    if source.memory_edits.is_empty() {
+        return quote
+            .contains(&edit.heard)
+            .then(|| quote.replacen(&edit.heard, &edit.likely, 1));
+    }
+
+    let start = raw.find(quote)?;
+    let end = start + quote.len();
+    let mut projected = quote.to_owned();
+    let mut replay = raw.clone();
+    let mut right = raw.len();
+    // Replay the entire batch right to left, including the edits outside
+    // the excerpt. A partial overlap can't identify the new quote boundary.
+    for part in source.memory_edits.iter().rev() {
+        let at = raw.find(&part.heard)?;
+        let until = at + part.heard.len();
+        if until > right || raw.rfind(&part.heard)? != at || part.likely.trim().is_empty() {
+            return None;
+        }
+        replay.replace_range(at..until, &part.likely);
+        right = at;
+        if at >= end || until <= start {
+            continue;
+        }
+        if at < start || until > end {
+            return None;
+        }
+        projected.replace_range(at - start..until - start, &part.likely);
+    }
+    (replay == source.display_text && projected != quote).then_some(projected)
 }
 
 fn moved_correction(

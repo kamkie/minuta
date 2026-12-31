@@ -2489,21 +2489,31 @@ fn timeline_citations_render_addressed_hint_excerpts_and_jump_to_the_source(
         });
         let original = TranscriptTurn::new(7, "Plan: Ship Fridy after lunch.");
         let correct = |row| {
-            super::conversation::corrections(&json!({"corrections":[{
-                "turn_id":7,"heard":"Fridy","likely":"Friday","reason":"Spelling","confidence":0.99
-            }]}), &[row]).pop().unwrap()
+            super::conversation::corrections(&json!({"corrections":[
+                {"turn_id":7,"heard":"Fridy","likely":"Friday","reason":"Spelling","confidence":0.99},
+                {"turn_id":7,"heard":"Jon","likely":"John","reason":"Name","confidence":0.99}
+            ]}), &[row]).pop().unwrap()
         };
         let corrected = correct(original.clone());
+        let before_batch = TranscriptTurn::new(7, "Ship Fridy after lunch with Jon");
+        let batch = correct(before_batch.clone());
+        assert_eq!(batch.visible(), "Ship Friday after lunch with John");
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_turns(dir.path(), std::slice::from_ref(&batch)).unwrap();
+        let saved = crate::store::load_turns(dir.path(), batch.visible()).unwrap().pop().unwrap();
+        assert_eq!(saved.memory_edits.len(), 2);
         let repeated = correct(TranscriptTurn::new(7, "Ship Friday. Ship Fridy."));
-        let mut manual = corrected.clone();
+        let mut manual = batch.clone();
         manual.edit_wording("Ship Fridy with the new plan.".into());
         for (row, expected) in [
             (original.clone(), "Ship Fridy"),
-            (corrected.clone(), "Ship Friday"),
+            (corrected, "Ship Friday"),
             (original, "Ship Fridy"), // Undo
             (repeated, "Ship Fridy"),
             (manual, "Ship Fridy"),
-            (corrected, "Ship Friday"),
+            (batch, "Ship Friday"),
+            (before_batch, "Ship Fridy"), // Undo the whole batch
+            (saved, "Ship Friday"),
         ] {
             entity.update(cx, |v, cx| {
                 v.update_captions(format!("[00:07] Ada · {}", row.visible()), vec![row], cx);
@@ -2536,6 +2546,50 @@ fn timeline_citations_render_addressed_hint_excerpts_and_jump_to_the_source(
             "unaddressed"
         );
     });
+}
+
+#[test]
+fn timeline_citations_project_only_complete_verified_edits_from_a_batch() {
+    use super::citations::Citations;
+    use crate::store::{Resegmentation, TranscriptTurn};
+    use serde_json::json;
+    let edit = |heard, likely| json!({"turn_id":7,"heard":heard,"likely":likely,"reason":"Spelling","confidence":0.99});
+    let mut row = super::conversation::corrections(
+        &json!({"corrections":[edit("Jon","John"),edit("Piąt","Piątek"),edit("Łuk","Łukasz")]}),
+        &[TranscriptTurn::new(7, "Łuk: Piąt with Jon")],
+    )
+    .pop()
+    .unwrap();
+    let excerpt = |row: &TranscriptTurn, quote: &str| {
+        Citations::new(std::slice::from_ref(row))
+            .resolution(&json!({"turn_id":7,"quote":quote}))
+            .unwrap()
+            .0
+    };
+    assert_eq!(excerpt(&row, "Piąt with Jon"), "Piątek with John");
+    assert_eq!(excerpt(&row, "with Jon"), "with John");
+    assert_eq!(excerpt(&row, "Piąt with Jo"), "Piąt with Jo");
+    assert_eq!(excerpt(&row, "iąt with Jon"), "iąt with Jon");
+
+    // A cut moves the corrected excerpt into the preceding caption.
+    let mut rows = [TranscriptTurn::new(6, "Plan"), row.clone()];
+    for (r, text) in rows.iter_mut().zip(["Plan Łukasz: Piątek", "with John"]) {
+        r.resegment = Some(Resegmentation {
+            group: vec![6, 7],
+            text: text.into(),
+        });
+    }
+    let evidence = json!({"turn_id":7,"quote":"Łuk: Piąt"});
+    assert_eq!(
+        Citations::new(&rows).resolution(&evidence),
+        Some(("Łukasz: Piątek".into(), Some(0)))
+    );
+
+    // A stale edit outside the excerpt invalidates the batch.
+    row.memory_edits[0].likely = "Leon".into();
+    assert_eq!(excerpt(&row, "with Jon"), "with Jon");
+    row.memory_edits.clear();
+    assert_eq!(excerpt(&row, "with Jon"), "with Jon");
 }
 
 #[gpui_kit::test]
