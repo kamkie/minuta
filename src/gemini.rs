@@ -171,6 +171,10 @@ const GAP_FRAMES: usize = 20;
 // How long faint sound waits for the mute sample that covers it. Teams is read
 // every 700 ms, and a reading takes a while.
 const HOLD_MS: u64 = 1500;
+// This much of the quiet after a phrase is sent with it, for soft endings.
+const TAIL_FRAMES: usize = 3;
+// Quiet after a phrase that ends its turn.
+const PAUSE_FRAMES: usize = 8;
 // Sounds closer together than this count as one range.
 const JOIN_MS: u64 = 500;
 const MAX_RANGES: usize = 32;
@@ -275,14 +279,31 @@ impl Audio {
             return false;
         };
         let p = &first.packet;
+        let speech = queue.iter().any(|h| h.voiced);
+        if p.source == 0 && !stopping && !speech && audible(p) && self.owed() {
+            // Noise from the moment a mute changed can join this session once
+            // its speech is answered. That saves a session of its own.
+            let c = feed.lock().unwrap();
+            let divides = |owed| c.mute.divides(&self.sent, p.ms, p.ms + 50, owed);
+            if divides(true) && !divides(false) {
+                return false;
+            }
+        }
         p.source != 0
             || stopping
-            || self.turn_frames > 0
+            || self.turn_frames > 0 && self.quiet_frames < TAIL_FRAMES
             || !audible(p)
-            || queue.iter().any(|h| h.voiced)
+            || speech
             || last.packet.ms.saturating_sub(p.ms) >= HOLD_MS
             || first.at.elapsed() >= Duration::from_millis(HOLD_MS)
             || feed.lock().unwrap().mute.settled(p.ms + 50)
+    }
+
+    /// Whether a phrase has ended while the quiet after it still waits.
+    fn paused(&self, queue: &VecDeque<Held>) -> bool {
+        self.turn_frames > 0
+            && !queue.iter().any(|h| h.voiced)
+            && self.quiet_frames + queue.len() >= PAUSE_FRAMES
     }
 
     fn hears(&mut self, p: &Packet) -> bool {
@@ -374,10 +395,17 @@ impl Audio {
         }
     }
 
+    /// Whether an answer to detected speech can still be expected.
+    fn owed(&self) -> bool {
+        let now = self.now();
+        let waits = |t: &Turn| t.expires.is_none_or(|expires| expires > now);
+        self.turns.iter().any(waits) || self.closed > Some(now)
+    }
+
     // Gemini never says which audio it answers. Only a new session keeps muted
     // and ordinary speech apart, whatever it answers and however late.
     fn follow_mute(&mut self, feed: &Feed, ms: u64) {
-        let owed = !self.turns.is_empty() || self.closed > Some(self.now());
+        let owed = self.owed();
         let c = feed.lock().unwrap();
         self.mute_changed = c.mute.divides(&self.sent, ms, ms + 50, owed);
     }
@@ -447,7 +475,8 @@ impl Audio {
         if self.turn_frames == 0 {
             return None;
         }
-        if self.quiet_frames >= 8 || (self.turn_frames >= 200 && self.quiet_frames >= 2) {
+        if self.quiet_frames >= PAUSE_FRAMES || (self.turn_frames >= 200 && self.quiet_frames >= 2)
+        {
             Some("speech_pause")
         } else if self.turn_frames >= 300 {
             Some("speech_limit")
@@ -713,6 +742,11 @@ pub async fn stream(
                     audio.flush(&mut ws, feed, source).await?;
                 }
                 continue;
+            }
+            if audio.paused(&queue) {
+                audio.end(&mut ws, feed, source).await?;
+                let (latest, interim) = (audio.latest, audio.interim);
+                crate::diagnostics::speech(dir, "speech_pause", source, latest, interim);
             }
             tokio::select! {
                 packet = rx.recv() => {
