@@ -1,6 +1,6 @@
 //! A citation can scroll to one caption but quote audio from another.
 //! Times belong to the physical contributors, including hidden ones.
-use super::{Citations, TranscriptTurn, Value, agent_tools, corrected_quote};
+use super::{Citations, TranscriptTurn, Value, agent_tools};
 use crate::desktop::meeting::caption_ms;
 use serde_json::json;
 
@@ -88,7 +88,9 @@ impl Citations<'_> {
             return self.approximate(self.resolve(id, quote)?, lines);
         };
         let first = *indices.first()?;
-        let mut start = caption_ms(&self.rows[first], lines.get(first)?.as_ref())?;
+        // SpeakerPart.start can be estimated from text length. The archive
+        // has no per-part timing provenance, so cite the measured parent.
+        let start = caption_ms(&self.rows[first], lines.get(first)?.as_ref())?;
         let mut end = Some(start);
         for &i in &indices {
             let row = &self.rows[i];
@@ -100,23 +102,6 @@ impl Citations<'_> {
                 let span = row.span.filter(|s| s.start >= start && s.start < s.end)?;
                 Some(last.max(span.end))
             });
-        }
-        let row = &self.rows[first];
-        let parts = row.parts(lines[first].as_ref());
-        if !parts.is_empty() && !quote.is_empty() {
-            let corrected = corrected_quote(row, quote);
-            let excerpt = corrected.as_deref().unwrap_or(quote);
-            if super::unique(row.visible(), excerpt)
-                && let Some(part) = parts.iter().find(|p| p.text.contains(excerpt))
-                && start <= part.start
-                && end.is_some_and(|e| part.start < e)
-            {
-                start = part.start;
-                // Speaker boundaries are starts, not known ends of speech.
-                if parts.last() != Some(part) {
-                    end = None;
-                }
-            }
         }
         Some(Interval {
             start,

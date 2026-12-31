@@ -1069,10 +1069,10 @@ fn delta_keeps_staged_dialogue_in_the_window_and_archive(cx: &mut gpui_kit::Test
                 assert_eq!([parts[0].text.as_str(), parts[1].text.as_str()], expected);
                 let sources = crate::desktop::citations::Citations::new(&v.turns);
                 let tokens = format!("[[t1:{}]] / [[t1:{}]]", expected[0].trim(), expected[1]);
-                let last = store::meeting_time(parts[1].start, Some(2000));
+                assert!(parts[1].start > 0);
                 assert_eq!(
                     sources.details(&tokens, &v.transcript),
-                    format!("00:00 / {last}")
+                    "00:00–00:02 / 00:00–00:02"
                 );
                 assert_eq!(store::document(&dir).unwrap().turns, *v.turns);
             }

@@ -3003,6 +3003,23 @@ fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
 }
 
 #[test]
+fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
+    let mut live = aligned(&["A long and rapidly spoken first sentence. Yes."]);
+    live.transcript = live.transcript.replace("Ada", "Speaker 1 (?)");
+    live.voice_choices = json!([[1, null], [2, null]]);
+    live.rows[0].span.as_mut().unwrap().end = 10_000;
+    let base = live.rev("transcript_rev");
+    let split = split_turn(1, "A long and rapidly spoken first sentence.", "Yes.");
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[split]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    assert!(live.rows[0].dialogue[1].start > 8_000);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for token in ["[[t1:first sentence]]", "[[t1:Yes.]]"] {
+        assert_eq!(sources.details(token, &live.transcript), "00:00–00:10");
+    }
+}
+
+#[test]
 fn timeline_citations_keep_the_source_when_a_join_grows() {
     use crate::desktop::citations::Citations;
     let mut live = aligned(&["Review", "three entries", "tomorrow"]);
