@@ -1133,6 +1133,136 @@ fn delta_stale_question_cannot_replace_a_revised_fact() {
     assert_eq!(live.topic(&ids[1]).related[0].text, revised);
 }
 
+#[test]
+fn topic_history_folded_answer_follows_both_ids_and_preserves_a_later_unrelated_answer() {
+    let mut live = aligned(&["When?", "In 941", "Where?", "Actually 943", "Hill Fort"]);
+    let made = live.board(
+        json!([{"op":"create_topic","title":"Timber"},{"op":"create_topic","title":"Site"}]),
+    );
+    let [a, b] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap());
+    let ask = |id| json!({"op":"open_question","topic_id":id,"text":"When?","intent":"year","turn_ids":[1]});
+    let opened = live.board(json!([ask(a),ask(b),
+        {"op":"open_question","topic_id":b,"text":"Where?","intent":"site","turn_ids":[3]}]));
+    let [left, right, site] =
+        [0, 1, 2].map(|i| opened["results"][i]["question_id"].as_str().unwrap());
+    let answer = |id, turn, text| {
+        json!({"op":"update_question","question_id":id,"state":"answered","answer":text,
+        "answer_turn_id":turn,"answer_quote":text})
+    };
+    let reply = live.board(json!([
+        answer(left,2,"941"),answer(right,2,"941"),
+        {"op":"merge_topics","source_topic_ids":[a],"target_topic_id":b},
+        answer(left,4,"943"),answer(site,5,"Hill Fort")
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 5], "{reply}");
+    let merged = live.topics.clone();
+    live.topics = serde_json::from_value(json!(merged)).unwrap();
+    merge::undo(&mut live.topics).unwrap();
+    for (topic, id) in [(a, left), (b, right)] {
+        let item = live.topic(topic);
+        assert_eq!(item.questions[0].question_id, id);
+        assert_eq!(item.questions[0].known, "943");
+        assert!(
+            item.fields["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["turn_id"] == 4)
+        );
+    }
+    assert_eq!(live.topic(b).fields["known"], "Hill Fort");
+    assert_eq!(live.topic(b).fields["evidence"]["turn_id"], 5);
+    assert_eq!(live.topic(b).detail, "Hill Fort");
+
+    // Splitting the shared question first moves both aliases out of the merge.
+    live.topics = merged;
+    let split = live.board(json!([{"op":"split_topic","source_topic_id":b,
+        "new_title":"Dating","move_entry_ids":[right]}]));
+    assert_eq!(statuses(&split), ["ok"], "{split}");
+    merge::undo(&mut live.topics).unwrap();
+    let dating = live.topic(split["results"][0]["topic_id"].as_str().unwrap());
+    assert_eq!(dating.questions[0].known, "943");
+    assert_eq!(dating.fields["timeline"].as_array().unwrap().len(), 3);
+    assert!(live.topic(a).questions.is_empty());
+    assert_eq!(live.topic(b).questions.len(), 1);
+    assert_eq!(live.topic(b).fields["known"], "Hill Fort");
+}
+
+#[gpui_kit::test]
+fn topic_history_merge_undo_returns_the_corrected_answer_and_resets_the_other_card(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::{
+        A,
+        tests::{Fixture, ID},
+    };
+    use gpui_kit::test::TestWindowExt;
+    let mut live = aligned(&[
+        "When was the beam cut?",
+        "In 941",
+        "East gate",
+        "Actually 942",
+        "Correction, 943",
+    ]);
+    let made = live.board(
+        json!([{"op":"create_topic","title":"Timber"},{"op":"create_topic","title":"Site"}]),
+    );
+    let [a, b] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap());
+    live.fact(b, 3, "East gate", "Gate faces east");
+    let opened = live.board(
+        json!([{"op":"open_question","topic_id":a,"text":"When was the beam cut?",
+        "intent":"beam-year","turn_ids":[1]}]),
+    );
+    let id = &opened["results"][0]["question_id"];
+    let answer = |turn, year| {
+        json!({"op":"update_question","question_id":id,"state":"answered","answer":year,
+        "answer_turn_id":turn,"answer_quote":year})
+    };
+    let reply=live.board(json!([answer(2,"941"),{"op":"update_topic","topic_id":a,"summary":"Beam cut in 941"},
+        {"op":"merge_topics","source_topic_ids":[a],"target_topic_id":b},answer(4,"942"),answer(5,"943")]));
+    assert_eq!(statuses(&reply), ["ok"; 5], "{reply}");
+    live.topics.topics[0].title = "Renamed site".into();
+    let f = Fixture::new(cx, false);
+    f.resize(cx, 1360., 1080.);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    crate::store::recover_transcript(&dir, &live.transcript).unwrap();
+    crate::store::save_turns(&dir, &live.rows).unwrap();
+    crate::store::save_topics(&dir, &live.topics).unwrap();
+    f.run(cx, |v, w, cx| {
+        v.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    f.run(cx, |_, w, cx| {
+        w.click("UndoMerge", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("spoken-answer-0-0").label(), Some("943"));
+        assert_eq!(w.find("topic-fact-1-0").label(), Some("Gate faces east"));
+    });
+    live.topics = crate::store::topics(&dir).unwrap();
+    let timber = live.topic(a);
+    assert_eq!(timber.fields["known"], "943");
+    assert_eq!(timber.fields["evidence"]["turn_id"], 5);
+    assert!(!timber.fields.contains_key("summary"));
+    let turns = |topic: &crate::store::Topic| {
+        topic.fields["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["turn_id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(turns(timber), [1, 2, 4, 5]);
+    let site = live.topic(b);
+    assert_eq!(site.title, "Renamed site");
+    assert_eq!(turns(site), [3]);
+    assert_eq!(site.fields["evidence"]["turn_id"], 3);
+    assert_eq!(site.quote, "East gate");
+    assert!(site.detail.is_empty());
+    for key in ["known", "gaps", "intent"] {
+        assert!(!site.fields.contains_key(key), "{key}");
+    }
+}
+
 #[gpui_kit::test]
 fn topic_history_merge_undo_restores_the_corrected_fact_and_its_sources(
     cx: &mut gpui_kit::TestAppContext,
@@ -2219,10 +2349,12 @@ fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction(
             assert_eq!(topic.title, "Renamed");
             assert!(!topic.fields.contains_key("summary"));
             let f = Fixture::new(cx, true);
+            f.resize(cx, 1360., 1080.);
             f.run(cx, |v, w, cx| {
                 v.update(cx, |v, cx| {
                     v.recording = true;
                     v.begin_session();
+                    v.prefs.analysis = true;
                     v.ui.no_hints = true;
                     v.update_captions(live.transcript, live.rows, cx);
                     v.topics = live.topics;

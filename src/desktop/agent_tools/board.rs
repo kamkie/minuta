@@ -835,6 +835,7 @@ pub(super) fn apply(
             if state == AnswerState::Open {
                 // Reopening withdraws the answer. Its evidence stays in history.
                 let item = &mut board.topics[at];
+                merge::history::remember_answer(item, n);
                 let q = &mut item.questions[n];
                 q.state = state;
                 q.answer = None;
@@ -883,6 +884,13 @@ pub(super) fn apply(
                 ));
             }
             let old = board.topics[at].clone();
+            if old.questions[n]
+                .answer
+                .as_ref()
+                .is_some_and(|a| a["turn_id"] != turn_id || a["quote"] != quote)
+            {
+                merge::history::remember_answer(&mut board.topics[at], n);
+            }
             let mut change = json!({"id":owner,"kind":"observation","intent":old.questions[n].intent,
                 "state":state,"known":known,"gaps":missing,"turn_id":turn_id,"quote":quote,
                 "speaker_independent":independent});

@@ -133,6 +133,9 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let source = board.topics.remove(pos);
     let at = index(board, to).ok_or_else(unavailable)?;
     let dest = &mut board.topics[at];
+    let answer_fields = history::answer_fields(dest);
+    let mut folded_questions = Vec::new();
+    let mut paired = BTreeMap::new();
     let mut facts = Vec::new();
     let mut questions = Vec::new();
     let mut aliases = Vec::new();
@@ -190,6 +193,10 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             } else if !q.question_id.is_empty() && q.question_id != same.question_id {
                 aliases.push((q.question_id.clone(), same.question_id.clone()));
             }
+            if !q.question_id.is_empty() {
+                paired.insert(q.question_id.clone(), same.question_id.clone());
+                folded_questions.push(json!([q.question_id, same]));
+            }
             continue;
         }
         questions.push(json!(q));
@@ -201,7 +208,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .or_insert(json!([]))
         .as_array_mut()
         .ok_or_else(unavailable)?;
-    let prior = history::prior_versions(timeline, &folded);
+    let prior = history::prior_versions(timeline, &folded, &paired);
     for item in source
         .fields
         .get("timeline")
@@ -224,6 +231,12 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         {
             if let Some(old) = revision["entry_id"].as_str() {
                 revision["entry_id"] = json!(renamed.get(old));
+            }
+            if let Some(id) = revision["question_id"]
+                .as_str()
+                .and_then(|id| paired.get(id))
+            {
+                revision["question_id"] = json!(id);
             }
         }
         if let Some(row) = timeline.iter_mut().find(|r| history::same(r, &item)) {
@@ -315,6 +328,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         board.memory["merges"] = json!([]);
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
+        "answer_fields":answer_fields,"folded_questions":folded_questions,
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,"shared":shared,"prior":prior,
         "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
@@ -379,6 +393,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         }
     }
+    let mut questions = BTreeMap::new();
     for q in entry["questions"].as_array().into_iter().flatten() {
         if let Some(pos) = dest.questions.iter().position(|v| {
             if let Some(id) = q["question_id"].as_str().filter(|id| !id.is_empty()) {
@@ -390,10 +405,44 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             }
         }) {
             let current = dest.questions.remove(pos);
-            if let Some(old) = source.questions.iter_mut().find(|v| json!(v) == *q) {
-                *old = current;
+            if let Some(i) = source.questions.iter().position(|v| json!(v) == *q) {
+                questions.insert(current.question_id.clone(), current.question_id.clone());
+                history::return_question(&mut source, i, current);
             }
         }
+    }
+    // A folded answer remains on the destination. Copy subsequent changes
+    // back to the original question, preserving its own identity and sources.
+    for pair in entry["folded_questions"].as_array().into_iter().flatten() {
+        let Some(i) = source
+            .questions
+            .iter()
+            .position(|q| pair[0] == q.question_id)
+        else {
+            continue;
+        };
+        let Some(current) = dest
+            .questions
+            .iter()
+            .find(|q| pair[1]["question_id"] == q.question_id)
+        else {
+            continue;
+        };
+        let Ok(before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone()) else {
+            continue;
+        };
+        let mut original = source.questions[i].clone();
+        if history::same_answer(&before, current)
+            || (!before.pending() && !original.pending() && before.known != original.known)
+        {
+            continue;
+        }
+        questions.insert(current.question_id.clone(), original.question_id.clone());
+        original.state = current.state;
+        original.known.clone_from(&current.known);
+        original.answer.clone_from(&current.answer);
+        original.gaps.clone_from(&current.gaps);
+        history::return_question(&mut source, i, original);
     }
     // An unnumbered question lent the source's ID gets its own one later.
     for q in &mut dest.questions {
@@ -402,17 +451,28 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
     }
     let left = |q: &store::SpokenQuestion| {
+        let folded = entry["folded_questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|pair| pair[0] == q.question_id)
+            .and_then(|pair| pair[1]["question_id"].as_str());
         entry[MOVED_QUESTIONS]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|row| row[0] == q.question_id || q.question_id.is_empty() && row[1] == q.text)
+            .any(|row| {
+                if q.question_id.is_empty() {
+                    row[1] == q.text
+                } else {
+                    row[0] == q.question_id || folded.is_some_and(|id| row[0] == id)
+                }
+            })
     };
     let (elsewhere, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut source.questions)
         .into_iter()
         .partition(left);
     source.questions = rest;
-    let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
     let mut facts = Vec::new();
     let mut kept = Vec::new();
     for (i, h) in std::mem::take(&mut source.related).into_iter().enumerate() {
@@ -425,11 +485,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     source.related = kept;
     if !gone.is_empty() || !elsewhere.is_empty() {
         conversation::sync_questions(&mut source);
+        history::discard(&mut source, &facts, &elsewhere);
     }
-    if !facts.is_empty() {
-        history::discard(&mut source, &facts);
-    }
-    history::restore(&mut source, dest, &entry, &returned);
+    let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
+    history::restore(&mut source, dest, &entry, &returned, &questions);
     if entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
         && conversation::open(dest)
