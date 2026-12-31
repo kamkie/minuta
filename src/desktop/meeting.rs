@@ -1208,10 +1208,6 @@ impl Desktop {
         let mut items = column()
             .id("hint-list")
             .test_support()
-            .overflow_y_scroll()
-            .vertical_scrollbar(&self.ui.hint_scroll)
-            .track_scroll(&self.ui.hint_scroll)
-            .flex_1()
             .on_hover(cx.listener(|v, hover, _, cx| {
                 v.hover = *hover;
                 cx.notify();
@@ -1397,7 +1393,7 @@ impl Desktop {
             .py_2p5()
             .gap_1p5()
             .child(header.id("live-hints").test_support())
-            .child(items.min_h_0())
+            .child(view::scroll_panel(items, &self.ui.hint_scroll))
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {

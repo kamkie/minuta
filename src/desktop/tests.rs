@@ -3492,6 +3492,50 @@ fn start_live_note(v: &mut Desktop, w: &mut gpui_kit::Window, cx: &mut gpui_kit:
 }
 
 #[gpui_kit::test]
+fn live_note_scrollbar_can_be_dragged_from_midway_to_the_end(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 900.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            start_live_note(v, w, cx);
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "## TL;DR\n\nLibrary plans.\n\n{}",
+                "### Workshop\n\nBring paper and thread for the bookbinding class.\n\n".repeat(40)
+            );
+            v.click(A::ToggleNotes(super::NotesSection::Working), w, cx);
+        });
+        w.render_frame(cx);
+    });
+    cx.run_until_parked();
+    f.run(cx, |_, w, cx| {
+        let body = w.find("notes-body").bounds();
+        let note = w.find("working-note").bounds();
+        let overflow = note.bottom() - body.bottom();
+        assert!(overflow > body.size.height, "{note:?} in {body:?}");
+        w.scroll(
+            "notes-body",
+            ScrollDelta::Pixels(point(px(0.), -overflow / 2.)),
+            cx,
+        );
+        let middle = w.find("working-note").bounds();
+        assert!(
+            (middle.bottom() - body.bottom() - overflow / 2.).abs() <= px(1.),
+            "{middle:?}"
+        );
+        let x = body.right() - px(6.);
+        w.drag(point(x, body.center().y), point(x, body.bottom()), cx);
+        w.render_frame(cx);
+        let end = w.find("working-note").bounds();
+        assert!(
+            (end.bottom() - body.bottom()).abs() <= px(1.),
+            "{end:?} in {body:?}"
+        );
+        assert!(end.right() <= body.right() - gpui_kit::component::scroll::Scrollbar::width());
+    });
+}
+
+#[gpui_kit::test]
 fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));

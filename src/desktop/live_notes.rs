@@ -409,15 +409,7 @@ impl Desktop {
         if self.session.stopping {
             return panel;
         }
-        let mut body = column()
-            .id("notes-body")
-            .test_support()
-            .flex_1()
-            .gap_1p5()
-            .pr_1()
-            .overflow_y_scroll()
-            .vertical_scrollbar(&state.scroll)
-            .track_scroll(&state.scroll);
+        let mut body = column().id("notes-body").test_support().gap_1p5();
         body = body.child(self.note_section(
             NotesSection::Goal,
             if self.get("goal", cx).is_empty() && self.goal_suggestion().is_some() {
@@ -576,7 +568,7 @@ impl Desktop {
                 )));
             }
         }
-        panel.child(body)
+        panel.child(view::scroll_panel(body, &state.scroll))
     }
 }
 

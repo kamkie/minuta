@@ -18,6 +18,25 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
 
+// GPUI positions the scrollbar overlay inside its parent. Keep it beside the
+// scrolling content so both the thumb and its hit target stay in the viewport.
+#[track_caller] // GPUI uses the call site as the scrollbar ID.
+pub(super) fn scroll_panel(
+    body: impl IntoElement + Styled + StatefulInteractiveElement,
+    scroll: &ScrollHandle,
+) -> Div {
+    column()
+        .relative()
+        .flex_1()
+        .child(
+            body.flex_1()
+                .pr(gpui_kit::component::scroll::Scrollbar::width())
+                .overflow_y_scroll()
+                .track_scroll(scroll),
+        )
+        .vertical_scrollbar(scroll)
+}
+
 pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
     svg()
         .data(&resources::icon_svg(&id.path()))
