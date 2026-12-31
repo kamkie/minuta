@@ -72,6 +72,8 @@ charges by generation ID and provider activity before retrying a failed interval
 - `scores` compares the selected spans with first-pass fallback on failures and
   empty readings. `raw_scores` compares all arms on valid MAI readings, including
   omissions and correct silence. `raw_predictions` contains those readings.
+  Blank text counts as an empty reading with an empty, absent or null word
+  array. Malformed arrays and nonempty text without word timings stay invalid.
   `accepted_scores` restricts every arm to spans with accepted nonempty readings.
   The complete `predictions` array works with the #114 scorer and keeps unselected rows.
 - With `word_support: common`, the #114 helper compares `full`, `first_3s` and

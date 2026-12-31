@@ -97,6 +97,9 @@ def decode_reply(raw, key, event):
         if isinstance(reply.get(name), list):
             data[name] = [fields(row, ("word", "text", "start", "end", "speaker", "speaker_label"))
                           for row in reply[name]]
+        elif name in reply:
+            value = reply[name]
+            data[name] = None if value is None else {"type": type(value).__name__}
     if "error" in reply or event["http"] != 200:
         error = reply.get("error", reply)
         data["error"] = fields({"message": error} if isinstance(error, str) else error, ("code", "message"))
@@ -112,7 +115,10 @@ def decode_reply(raw, key, event):
 def reading(reply, span, attempt):
     """Use one clock per request. Never promote a provider index to a meeting identity."""
     text = reply.get("text")
-    if not isinstance(text, str) or not isinstance(reply.get("words"), list):
+    rows = reply.get("words")
+    if isinstance(text, str) and not text.strip() and rows is None:
+        rows = []
+    if not isinstance(text, str) or not isinstance(rows, list):
         raise ValueError("expected text and word array")
     start = span["start_ms"]
     if "duration" in reply:
@@ -120,7 +126,7 @@ def reading(reply, span, attempt):
         if not number(duration) or round(duration * 1000) != span["end_ms"] - start:
             raise ValueError("duration differs from uploaded span")
     words, speakers, unrecognized = [], [], []
-    for i, row in enumerate(reply["words"]):
+    for i, row in enumerate(rows):
         word, a, b = row.get("word"), row.get("start"), row.get("end")
         if not isinstance(word, str) or not word.strip() or not number(a) or not number(b):
             raise ValueError(f"word {i} has invalid text or timestamps")
