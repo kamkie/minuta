@@ -440,9 +440,12 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let withdrawn = current.withdrawal_rev != before.withdrawal_rev
             || current.withdrawal_rev.is_none()
                 && history::legacy_withdrawal(dest, &entry, &current.question_id);
-        let changed =
-            withdrawn || !history::same_content(&before, current) && current.answer.is_some();
         let mut original = source.questions[i].clone();
+        // Open questions can gain partial information without an answer citation.
+        // Losing a citation alone cannot erase an independent answer.
+        let changed = withdrawn
+            || !history::same_content(&before, current)
+                && (current.answer.is_some() || original.answer.is_none());
         let mut reasked = before.text != current.text;
         if reasked {
             original.text.clone_from(&current.text);

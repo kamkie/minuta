@@ -687,3 +687,30 @@ fn reasking_a_question_with_an_adopted_answer_withdraws_it_on_undo() {
     assert!(!reload_and_export(&mut live).contains("  - 941"));
     assert!(live.topic(&a).questions[0].answer.is_none());
 }
+
+#[test]
+fn open_question_updates_keep_known_parts_on_both_topics() {
+    for open in [true, false] {
+        let mut live = aligned(&["When?"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        ask(&mut live, &b, "When?", "year", 1);
+        merge_topics(&mut live, &a, &b);
+        let mut op = if open {
+            json!({"op":"open_question","topic_id":b,"text":"When?","intent":"year","turn_ids":[1]})
+        } else {
+            json!({"op":"update_question","question_id":left,"state":"open"})
+        };
+        op["known"] = json!("In the 940s");
+        op["gaps"] = json!(["Exact year"]);
+        apply(&mut live, op);
+        reload_and_export(&mut live);
+        merge::undo(&mut live.topics).unwrap();
+        for topic in [&a, &b] {
+            let q = &live.topic(topic).questions[0];
+            assert!(q.pending());
+            assert_eq!(q.known, "In the 940s");
+            assert_eq!(q.gaps, ["Exact year"]);
+        }
+    }
+}
