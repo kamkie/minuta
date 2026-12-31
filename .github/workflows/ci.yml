@@ -33,6 +33,8 @@ jobs:
       - run: python -I -B tests/speakers.py
       - run: python -I -B tests/cohere.py
       - run: python -I -B tests/test_bilingual.py
+      - run: python -I -B tests/detector_tests.py
+      - run: python -I -B tests/policy_tests.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
