@@ -439,13 +439,16 @@ impl Engine {
         ensure_ids(m.topics);
         self.observe(m);
         let mut out = Outcome::default();
+        // The separate audio lane can patch captions between board_ops and
+        // hint_ops. Its turn belongs to the editor, not the board agent.
         let turn = (call.thread_id.clone(), call.turn_id.clone());
-        if self.refs_turn != turn {
+        if !self.separate_editor && self.refs_turn != turn {
             self.refs = Default::default();
             self.refs_turn = turn;
         }
         // An isolated thread calls the same tools without a namespace.
         let known = match call.namespace.as_deref() {
+            _ if self.separate_editor && call.tool != spec::TRANSCRIPT => None,
             None | Some(NAMESPACE) => spec::name(&call.tool),
             Some(_) => None,
         };

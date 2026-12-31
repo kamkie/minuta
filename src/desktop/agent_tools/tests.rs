@@ -2815,6 +2815,46 @@ fn delta_resegment_tracks_hidden_sources_across_later_joins() {
 }
 
 #[test]
+fn agent_board_refs_survive_an_editor_patch_only_for_the_original_turn() {
+    for (thread, turn) in [("thread", "next"), ("other", "turn")] {
+        let mut live = Live::new(TALK);
+        let board = live.board(json!([{"op":"create_topic","title":"Rice","ref":"new-1"}]));
+        let mut call = ToolCall {
+            thread_id: "editor".into(),
+            turn_id: "audio".into(),
+            call_id: "patch".into(),
+            namespace: None,
+            tool: spec::TRANSCRIPT.into(),
+            arguments: json!({"base_rev":live.rev("transcript_rev"),"ops":[
+                {"op":"correct","turn_id":1,"heard":"40","likely":"14","reason":"clip","confidence":0.99}
+            ]}),
+            supported_result_format: None,
+        };
+        live.engine.separate_editor = true;
+        let patch = live.serve(&call);
+        assert_eq!(statuses(&patch), ["ok"], "{patch}");
+        call.call_id = "hint_ops".into();
+        call.tool = spec::HINT.into();
+        call.arguments = json!({"base_rev":live.rev("hint_rev"),"ops":[
+            {"op":"show","kind":"ask","text":"Which day suits you?","why":"No date","topic_id":"new-1","intent":"day"}
+        ]});
+        assert_eq!(live.serve(&call)["code"], "unknown_tool");
+        live.engine.separate_editor = false;
+        call.thread_id = "thread".into();
+        call.turn_id = "turn".into();
+        let hint = live.serve(&call);
+        assert_eq!(statuses(&hint), ["ok"], "{hint}");
+        assert_eq!(live.hints[0].topic, board["results"][0]["topic_id"]);
+
+        call.thread_id = thread.into();
+        call.turn_id = turn.into();
+        call.arguments["base_rev"] = json!(live.rev("hint_rev"));
+        let stale = live.serve(&call);
+        assert_eq!(stale["results"][0]["code"], "unknown_topic", "{stale}");
+    }
+}
+
+#[test]
 fn agent_refs_never_take_over_an_existing_id() {
     let mut live = Live::new(TALK);
     let reply = live.board(json!([{"op":"create_topic","title":"Budget","ref":"new-1"}]));
