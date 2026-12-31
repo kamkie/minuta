@@ -2463,6 +2463,82 @@ fn topic_without_summary_keeps_observations_visible(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn timeline_citations_render_addressed_hint_excerpts_and_jump_to_the_source(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::TranscriptTurn;
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    f.run(cx, |entity, w, cx| {
+        let resolution = json!({"turn_id":7,"quote":"Ship Fridy"});
+        entity.update(cx, |v, _| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            v.ui.no_transcript = true;
+            v.topics = serde_json::from_value(json!({
+                "topics":[{"title":"Release","id":"plan","status":"open"}],
+                "memory":{"history":[{"id":"plan","kind":"ask","text":"When?",
+                    "state":"addressed","resolution":resolution}]}
+            }))
+            .unwrap();
+            v.session.topic_history.insert("plan".into());
+        });
+        let original = TranscriptTurn::new(7, "Plan: Ship Fridy after lunch.");
+        let correct = |row| {
+            super::conversation::corrections(&json!({"corrections":[{
+                "turn_id":7,"heard":"Fridy","likely":"Friday","reason":"Spelling","confidence":0.99
+            }]}), &[row]).pop().unwrap()
+        };
+        let corrected = correct(original.clone());
+        let repeated = correct(TranscriptTurn::new(7, "Ship Friday. Ship Fridy."));
+        let mut manual = corrected.clone();
+        manual.edit_wording("Ship Fridy with the new plan.".into());
+        for (row, expected) in [
+            (original.clone(), "Ship Fridy"),
+            (corrected.clone(), "Ship Friday"),
+            (original, "Ship Fridy"), // Undo
+            (repeated, "Ship Fridy"),
+            (manual, "Ship Fridy"),
+            (corrected, "Ship Friday"),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.update_captions(format!("[00:07] Ada · {}", row.visible()), vec![row], cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find(("resolution-quote", 0usize)).label(), Some(expected));
+            assert_eq!(
+                entity.read(cx).topics.memory["history"][0]["resolution"],
+                resolution
+            );
+        }
+        let jump = "resolution-0/TurnEvidence(7)";
+        assert_eq!(w.find(jump).label(), Some("Ada · 00:07"));
+        assert!(w.find_all(("caption-body", 0usize)).is_empty());
+        w.click(jump, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("caption-body", 0usize)).len(), 1);
+        // A manual replacement of the evidence reopens the hint as before.
+        entity.update(cx, |v, cx| {
+            let mut row = v.turns[0].clone();
+            row.edit_wording("Ship Monday.".into());
+            v.update_captions("[00:07] Ada · Ship Monday.".into(), vec![row], cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all(("resolution-quote", 0usize)).is_empty());
+        assert_eq!(
+            entity.read(cx).topics.memory["history"][0]["state"],
+            "unaddressed"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 960.);

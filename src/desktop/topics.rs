@@ -504,9 +504,15 @@ impl Desktop {
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD),
                 );
-            if let Some(quote) = r["resolution"]["quote"].as_str() {
-                line = line.child(div().child(quote.to_owned()));
-                if let Some(n) = sources.proof(&r["resolution"])
+            if let Some((quote, target)) = sources.resolution(&r["resolution"]) {
+                line = line.child(
+                    div()
+                        .id(("resolution-quote", i))
+                        .test_support()
+                        .aria_label(quote.clone())
+                        .child(quote),
+                );
+                if let Some(n) = target
                     && let Some(raw) = self.lines.get(n)
                 {
                     let (time, speaker, _) = actions::split_line(raw);

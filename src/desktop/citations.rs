@@ -9,23 +9,33 @@ pub(super) struct Citations<'a> {
     positions: BTreeMap<u64, usize>,
 }
 
+fn unique(text: &str, quote: &str) -> bool {
+    text.find(quote)
+        .is_some_and(|at| Some(at) == text.rfind(quote))
+}
+
 // Replay only a recorded physical edit wholly inside the original quote.
 // Archived captions and manual edits don't describe a splice on raw_text.
+fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
+    let edit = source.correction.as_ref()?;
+    let raw = &source.raw_text;
+    if edit.likely.trim().is_empty()
+        || !unique(raw, quote)
+        || !quote.contains(&edit.heard)
+        || !unique(raw, &edit.heard)
+        || raw.replacen(&edit.heard, &edit.likely, 1) != source.display_text
+    {
+        return None;
+    }
+    Some(quote.replacen(&edit.heard, &edit.likely, 1))
+}
+
 fn moved_correction(
     group: &[&TranscriptTurn],
     source: &TranscriptTurn,
     quote: &str,
 ) -> Option<u64> {
-    let edit = source.correction.as_ref()?;
-    let raw = &source.raw_text;
-    if edit.likely.trim().is_empty()
-        || !quote.contains(&edit.heard)
-        || raw.find(&edit.heard) != raw.rfind(&edit.heard)
-        || raw.replacen(&edit.heard, &edit.likely, 1) != source.display_text
-    {
-        return None;
-    }
-    let corrected = quote.replacen(&edit.heard, &edit.likely, 1);
+    let corrected = corrected_quote(source, quote)?;
     let wording = group
         .iter()
         .map(|r| r.display_text.as_str())
@@ -33,7 +43,7 @@ fn moved_correction(
         .join(" ")
         .to_lowercase();
     let needle = corrected.to_lowercase();
-    if wording.find(&needle) != wording.rfind(&needle) {
+    if !unique(&wording, &needle) {
         return None;
     }
     agent_tools::moved_quote(group, source, &corrected)
@@ -54,6 +64,28 @@ impl<'a> Citations<'a> {
     pub fn proof(&self, value: &Value) -> Option<usize> {
         let quote = value["quote"].as_str().or_else(|| value["text"].as_str());
         self.resolve(value["turn_id"].as_u64()?, quote.unwrap_or_default())
+    }
+
+    // Keep the hint's excerpt and jump tied to the same visible caption.
+    // A valid jump alone doesn't prove which words replaced the quote.
+    pub fn resolution(&self, value: &Value) -> Option<(String, Option<usize>)> {
+        let quote = value["quote"].as_str()?;
+        let target = self.proof(value);
+        let excerpt = target.and_then(|i| {
+            let id = value["turn_id"].as_u64()?;
+            let source = &self.rows[*self.positions.get(&id)?];
+            let caption = &self.rows[i];
+            if source.manual_edit.is_some() || caption.manual_edit.is_some() {
+                return None;
+            }
+            let corrected = corrected_quote(source, quote)?;
+            let text = caption.visible();
+            if text.contains(quote) && (!corrected.contains(quote) || !unique(text, quote)) {
+                return None;
+            }
+            unique(text, &corrected).then_some(corrected)
+        });
+        Some((excerpt.unwrap_or_else(|| quote.to_owned()), target))
     }
 
     pub fn resolve(&self, id: u64, quote: &str) -> Option<usize> {
