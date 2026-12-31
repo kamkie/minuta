@@ -335,7 +335,7 @@ impl Engine {
 }
 impl Slot {
     /// Whether a loaded worker still answers. One second of silence also
-    /// replaces the previous audio and text in its buffers.
+    /// replaces the previous audio and text in the buffers of both models.
     async fn check(&mut self) -> bool {
         // Cancelled or failed, the worker is dropped. Its pipe may be mid-reply.
         let Some(mut worker) = self.worker.take() else {
@@ -343,7 +343,7 @@ impl Slot {
         };
         let silence = [0; SECOND];
         let alive = matches!(
-            timeout(CHECK, worker.decode(&silence, false)).await,
+            timeout(CHECK, worker.decode(&silence, true)).await,
             Ok(Ok(_))
         );
         if alive {
@@ -748,6 +748,36 @@ pub(crate) mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_check_clears_both_models() {
+        let (input, mut requests) = tokio::io::duplex(1 << 17);
+        let (mut replies, output) = tokio::io::duplex(1 << 10);
+        let mut slot = Slot {
+            starter: Arc::new(|| Box::pin(async { Err(failed()) })),
+            worker: Some(Worker {
+                _child: None,
+                input: Box::new(input),
+                output: BufReader::new(Box::new(output)),
+            }),
+            failures: 0,
+            failed_starts: 0,
+        };
+        let model = async {
+            let mut frame = vec![0; 5 + SECOND * 2];
+            tokio::io::AsyncReadExt::read_exact(&mut requests, &mut frame)
+                .await
+                .unwrap();
+            // The flag asks Smart Turn to listen as well.
+            assert_eq!(frame[4], 1);
+            assert!(frame[5..].iter().all(|b| *b == 0));
+            replies
+                .write_all(b"{\"text\":\"\",\"ended\":true}\n")
+                .await
+                .unwrap();
+        };
+        assert!(tokio::join!(slot.check(), model).0);
+    }
+
     #[test]
     fn timed_boundary_keeps_the_next_sentence_in_the_preview() {
         let mut r = Reading {

@@ -1437,7 +1437,8 @@ impl Desktop {
         if self.paused || pause_revision != self.session.pause_revision {
             sample.status["currentVoice"] = Value::Null;
         }
-        let repaint = self.slots.inline() || sample.repaints(&self.meter);
+        let spoken = self.session.talk.as_mut().is_some_and(|t| t.changed());
+        let repaint = spoken || self.slots.inline() || sample.repaints(&self.meter);
         let crate::Sample {
             status: mut data,
             transcript,

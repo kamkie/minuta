@@ -872,9 +872,11 @@ fn agent_settings_stay_compatible() {
 fn audio_edit_during_main_batch_invalidates_note_without_aging_lag(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    let (Recording { f, dir, .. }, agent) = record(cx, AgentAudio::Ephemeral);
-    capture(&dir);
-    f.run(cx, |entity,w,cx| {
+    // The lane can finish its last batch after the user picks another mode.
+    for mode in [AgentAudio::Ephemeral, AgentAudio::Single] {
+        let (Recording { f, dir, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+        capture(&dir);
+        f.run(cx, |entity,w,cx| {
         entity.update(cx, |v,cx| {
             let before = v.turns.clone();
             let batch = v.delta_batch().unwrap();
@@ -885,7 +887,9 @@ fn audio_edit_during_main_batch_invalidates_note_without_aging_lag(
                     {"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"clip","confidence":0.99}
                 ]}),
             };
-            let reply = v.delta_call(&call,cx);
+            v.prefs.agent_audio = mode;
+            v.sync_editor();
+            let reply = v.editor_call(&call,cx);
             assert_eq!(reply["status"],"ok","{reply}");
             assert!(v.transcript.contains("salmon"));
             v.finish_delta(TALK,&before);
@@ -897,7 +901,8 @@ fn audio_edit_during_main_batch_invalidates_note_without_aging_lag(
         w.render_frame(cx);
         assert_eq!(w.find("analysis-lag").label(),Some("Agent: Caught up"));
     });
-    end(&f, cx, agent);
+        end(&f, cx, agent);
+    }
 }
 
 #[gpui_kit::test]
@@ -1742,7 +1747,7 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
 /// What the audio lane does to a caption, without its session.
 fn hear_salmon(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
     let rev = v.transcript_revision().unwrap();
-    let reply = v.delta_call(
+    let reply = v.editor_call(
         &crate::quality::ToolCall {
             thread_id: "lane".into(),
             turn_id: "e1".into(),
@@ -3441,7 +3446,8 @@ fn audio_lane_collects_batches_and_starts_over_before_its_thread_grows(
 fn audio_lane_finishes_its_batch_when_the_single_session_takes_over(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for back in [false, true] {
+    // A request can start with the switch, before the lane has noted what it owes.
+    for (back, at_once) in [(false, false), (true, false), (false, true), (true, true)] {
         let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
         capture(&dir);
         let mut server = attach(&f, &agent, context.path());
@@ -3467,14 +3473,25 @@ fn audio_lane_finishes_its_batch_when_the_single_session_takes_over(
         act(&f, cx, |v, w, cx| {
             v.click(A::AgentAudio("single".into()), w, cx);
             reveal(v, 3, cx);
+            if at_once {
+                v.session.hint_due = None;
+                v.session.urgent = false;
+                v.request("memory", w, cx).unwrap();
+                assert!(v.streams.contains_key("memory"));
+            }
         });
         f.until(cx, idle);
-        update_now(&f, cx);
-        f.until(cx, idle);
+        if !at_once {
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
         if back {
             act(&f, cx, |v, w, cx| {
-                // The lane notes what it owes, then the user changes their mind.
-                v.sync_editor();
+                // The user changes their mind, before or after the lane notes
+                // what it owes.
+                if !at_once {
+                    v.sync_editor();
+                }
                 v.click(A::AgentAudio("ephemeral".into()), w, cx);
             });
             f.until(cx, idle);
@@ -3484,6 +3501,19 @@ fn audio_lane_finishes_its_batch_when_the_single_session_takes_over(
             lane.isolate().await;
             let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
             assert_eq!(lane_clips(&p), [1, 2]);
+            // The meeting thread did not make this edit.
+            let batch: Value = serde_json::from_str(message(&p)).unwrap();
+            let reply = lane
+                .call(
+                    "e",
+                    "transcript_patch",
+                    json!({"base_rev":batch["transcript_rev"],"ops":[
+                        {"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"clip","confidence":0.99}
+                    ]}),
+                )
+                .await;
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert!(reply.get("captions").is_none(), "{reply}");
             lane.finish("e", "completed").await;
             assert!(lane.receive().await.is_none());
         });

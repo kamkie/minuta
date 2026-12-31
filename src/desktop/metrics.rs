@@ -196,7 +196,7 @@ impl Slots {
             |_, _, _, _| {},
         )
         .absolute()
-        .size_full()
+        .inset_0()
     }
 }
 
@@ -270,7 +270,7 @@ impl Render for Gauges {
             },
         )
         .absolute()
-        .size_full()
+        .inset_0()
     }
 }
 

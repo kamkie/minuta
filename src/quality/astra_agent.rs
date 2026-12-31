@@ -108,6 +108,10 @@ struct Watched {
     sources: Vec<PathBuf>,
     // Captions the thread contains.
     shown: Versions,
+    // Captions answered in any thread of this recording, by whether that
+    // session gets clips. It never hears those it answered from text alone.
+    texts: BTreeSet<u64>,
+    listened: BTreeSet<u64>,
     // Captions the running turn received, at its start or later. The model
     // matches them with its messages by position, so they keep that order.
     asked: Vec<Value>,
@@ -955,6 +959,17 @@ impl Agent {
         self.watch.lock().covered.keys().copied().collect()
     }
 
+    /// Captions the meeting thread answered without audio and will not hear.
+    pub fn texts(&self) -> BTreeSet<u64> {
+        self.watch.lock().texts.clone()
+    }
+
+    /// Captions the meeting thread answered while it received the clips.
+    pub fn listened(&self) -> BTreeSet<u64> {
+        let state = self.watch.lock();
+        state.listened.difference(&state.texts).copied().collect()
+    }
+
     /// Stop the running turn. What it had already said stays in the thread.
     pub fn skip(&self, answer: bool) -> bool {
         let mut state = self.watch.lock();
@@ -1064,6 +1079,7 @@ impl Agent {
     fn bridge(gate: &Arc<Gate>) -> Bridge {
         // The thread registers no tools, so nothing listens for calls.
         Bridge {
+            source: ToolSource::Update,
             calls: mpsc::unbounded_channel().0,
             gate: gate.clone(),
         }
@@ -1947,6 +1963,11 @@ impl Agent {
             state.excluded.extend(asked.keys());
         }
         let mut watched = self.watch.lock();
+        if state.effective.audio == AgentAudio::Single {
+            watched.listened.extend(asked.keys());
+        } else {
+            watched.texts.extend(asked.keys());
+        }
         watched.covered.extend(asked);
         // The agent knows the wording it chose itself.
         for (id, version) in own {

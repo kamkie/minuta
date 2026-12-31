@@ -259,12 +259,16 @@ impl Desktop {
             return;
         }
         let covered = &self.session.drafts.covered;
+        // An update can finish between the switch and this call. Only the
+        // agent knows which mode it ran in.
         let rest = editor.filter(|e| single && e.closing.is_none()).map(|e| {
+            let texts = self.agent().map(Agent::texts).unwrap_or_default();
             self.unheard(e)
                 .map(|(_, id)| id)
-                .filter(|id| covered.contains(id))
+                .filter(|id| texts.contains(id))
                 .collect::<BTreeSet<_>>()
         });
+        let listened = self.agent().map(Agent::listened).unwrap_or_default();
         let Some(live) = self.session.drafts.agent.as_mut() else {
             return;
         };
@@ -276,10 +280,8 @@ impl Desktop {
                 });
             }
             Some(editor) if enabled => {
-                // The single session heard what it covered in the meantime.
-                if let Some(rest) = editor.closing.take() {
-                    editor.seen.extend(covered.difference(&rest));
-                }
+                editor.closing = None;
+                editor.seen.extend(listened);
             }
             Some(editor) if single && !editor.off => {
                 editor.closing = editor.closing.take().or(rest);
@@ -292,9 +294,6 @@ impl Desktop {
                 }
             }
             _ => live.editor = None,
-        }
-        if let Some(delta) = &mut self.session.drafts.delta {
-            delta.engine.separate_editor = enabled;
         }
     }
 
@@ -330,9 +329,7 @@ impl Desktop {
         let (listener, calls) = Listener::agent(config, summary, self.bill_sink(id));
         self.serve_tools(calls, w, cx);
         self.session.drafts.listener = Some(listener);
-        let mut live = delta::DeltaLive::default();
-        live.engine.separate_editor = audio;
-        self.session.drafts.delta = Some(live);
+        self.session.drafts.delta = Some(Default::default());
         self.session.drafts.agent = Some(AgentLive {
             editor: audio.then(|| Editor {
                 seen: previous,

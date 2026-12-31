@@ -175,6 +175,61 @@ fn levels_and_the_clock_refresh_without_drawing_the_window(cx: &mut TestAppConte
     });
 }
 
+/// Dictated words have their own feed. They must not wait for the next second.
+#[gpui_kit::test]
+fn dictated_words_appear_with_the_next_sample(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let feed = crate::live::Feed::default();
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, cx);
+            v.session.talk = Some(super::super::talk::Talk::holding(feed.clone()));
+        });
+        w.render_frame(cx);
+    });
+    let mut show = |ms| {
+        cx.update_window(f.window(), |_, w, cx| {
+            f.entity().update(cx, |v, cx| {
+                let next = sample(v, ms, [0.25, 0.04]);
+                v.show_sample(next, v.session.pause_revision, w, cx);
+            });
+        })
+        .unwrap();
+        cx.update(|cx| f.entity().read(cx).drawn)
+    };
+    let drawn = show(60_010);
+    assert_eq!(show(60_135), drawn);
+    let word = |n, text: &str| {
+        let mut feed = feed.lock().unwrap();
+        feed.lines.insert((n, 0), text.into());
+    };
+    word(1, "Cover");
+    assert_eq!(show(60_260), drawn + 1);
+    assert_eq!(show(60_385), drawn + 1);
+    word(2, "delivery");
+    assert_eq!(show(60_510), drawn + 2);
+}
+
+#[gpui_kit::test]
+fn the_clock_stays_in_the_recording_bar(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [1400., 960., 600.] {
+        f.resize(cx, width, 900.);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, meeting);
+            w.render_frame(cx);
+            let room = entity.read(cx).slots.0.get();
+            let (clock, graph) = (room.clock.unwrap(), room.graph.unwrap());
+            let pause = at(w, "Pause");
+            for other in [graph, pause] {
+                let gap = clock.center().y - other.center().y;
+                assert!(gap.abs() <= px(1.), "{width}: {clock:?} {other:?}");
+            }
+            assert!(clock.right() <= graph.left() && graph.right() <= pause.left());
+        });
+    }
+}
+
 /// The list on screen and a request under way share the turns of a revision.
 #[gpui_kit::test]
 fn a_new_transcript_is_shared_instead_of_copied(cx: &mut TestAppContext) {
