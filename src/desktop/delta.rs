@@ -1,0 +1,282 @@
+//! Opt-in Astra Live that patches the meeting through the `minuta` tools.
+//! Calls arrive from Tokio and run here, on the thread that owns the meeting.
+use super::{
+    agent_tools::{self, Engine, Meeting},
+    *,
+};
+use crate::quality::{Listener, ToolCall};
+use store::TranscriptTurn;
+
+#[cfg(test)]
+mod replay;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct DeltaLive {
+    pub engine: Engine,
+    // Captions the current batch covers, including the agent's corrections.
+    covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
+    // Cards that arrived while the user was reading another one.
+    queued: Vec<usize>,
+}
+
+/// MINUTA_ASTRA_DELTA overrides the saved choice for scripted comparisons.
+pub(super) fn override_mode() -> Option<bool> {
+    match std::env::var("MINUTA_ASTRA_DELTA").ok()?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn same_words(a: &TranscriptTurn, b: &TranscriptTurn) -> bool {
+    a.turn_id == b.turn_id && a.raw_text == b.raw_text && a.manual_edit == b.manual_edit
+}
+
+impl Desktop {
+    pub(super) fn delta_live(&self) -> bool {
+        override_mode().unwrap_or(self.prefs.astra_live_delta)
+    }
+
+    pub(super) fn start_delta(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id.clone() else { return };
+        let app = self.backend.clone();
+        let summary = store::folder(&app.root, &id)
+            .and_then(|dir| store::saved_summary(&dir))
+            .unwrap_or_default();
+        let (listener, mut calls) = Listener::delta(
+            agent_tools::functions(),
+            summary,
+            Box::new(move |mode, charge| {
+                let dir = store::folder(&app.root, &id)?;
+                crate::bill_once(&app, &dir, &id, |report| {
+                    report.record(mode, "gpt-6.3-astra", charge, true);
+                    Ok(())
+                })
+                .inspect_err(|error| {
+                    crate::diagnostics::log_event(
+                        &app,
+                        &id,
+                        json!({"kind":"billing_failed","mode":mode,"error":error}),
+                    );
+                })
+            }),
+        );
+        self.session.drafts.listener = Some(listener);
+        self.session.drafts.delta = Some(Default::default());
+        let generation = self.generation;
+        cx.spawn_in(w, async move |view, cx| {
+            while let Some(request) = calls.recv().await {
+                // Stop and reload replace the meeting from disk. Apply the call
+                // to the result, not to the state about to be discarded.
+                while view
+                    .update(cx, |v, _| v.generation == generation && v.busy.is_some())
+                    .unwrap_or_default()
+                    && !request.abandoned()
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                }
+                if request.abandoned() {
+                    continue;
+                }
+                // The turn may have ended while this call was queued.
+                let _ = view.update(cx, |v, cx| {
+                    request.apply(|call| {
+                        if v.generation == generation {
+                            v.delta_call(call, cx)
+                        } else {
+                            closed()
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Orientation for the next batch, taken with the captions it will cover.
+    pub(super) fn delta_batch(&mut self) -> Option<Value> {
+        let mut delta = self.session.drafts.delta.take()?;
+        let state = delta.engine.header(&mut Meeting {
+            topics: &mut self.topics,
+            transcript: &self.transcript,
+            rows: &self.turns,
+            notes: None,
+            hints: &mut self.hints,
+            run: None,
+            hold: false,
+            writable: false,
+            recording: false,
+            ms: 0,
+        });
+        let edited = delta.engine.edited(&self.transcript, &self.turns);
+        delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
+        self.session.drafts.delta = Some(delta);
+        Some(json!({"state":state,"edited_turns":edited}))
+    }
+
+    /// Apply one call completely or leave the meeting unchanged.
+    pub(super) fn delta_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
+        let manual = self.get("manual", cx);
+        let (hold, ms) = (self.hold_presentation(), self.ms());
+        let writable = !self.session.stopping;
+        let Some(delta) = &self.session.drafts.delta else {
+            return closed();
+        };
+        let mut engine = delta.engine.clone();
+        let mut topics = self.topics.clone();
+        let mut cards = self.hints.clone();
+        let mut run = self.session.hint_run.clone();
+        let out = engine.call(
+            &mut Meeting {
+                topics: &mut topics,
+                transcript: &self.transcript,
+                rows: &self.turns,
+                notes: self.session.update_highlights.then_some(manual.as_str()),
+                hints: &mut cards,
+                run: run.as_mut(),
+                hold,
+                writable,
+                recording: writable && self.recording,
+                ms,
+            },
+            call,
+        );
+        if out.board {
+            let queued = cards
+                .iter()
+                .filter(|h| h.hidden && !self.hints.iter().any(|old| old.hint_id == h.hint_id))
+                .map(|h| h.hint_id)
+                .collect::<Vec<_>>();
+            let previous = std::mem::replace(&mut self.hints, cards);
+            if let Err(error) = self.commit_topics(topics, cx) {
+                self.hints = previous;
+                return self.unsaved(error, cx);
+            }
+            if let Some(delta) = &mut self.session.drafts.delta {
+                delta.queued.extend(queued);
+            }
+        }
+        // Ranking state follows the cards, so a failed save can be retried.
+        self.session.hint_run = run;
+        if !out.corrections.is_empty() {
+            let ids = out
+                .corrections
+                .iter()
+                .map(|r| r.turn_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Err(error) = self.apply_wording(out.corrections, true, cx) {
+                return self.unsaved(error, cx);
+            }
+            // The note already reflects the agent's own corrections.
+            if let Some((lines, rows)) = self
+                .session
+                .drafts
+                .delta
+                .as_mut()
+                .and_then(|d| d.covered.as_mut())
+            {
+                for (line, row) in self.lines.iter().zip(self.turns.iter()) {
+                    if ids.contains(&row.turn_id)
+                        && let Some(i) = rows.iter().position(|r| r.turn_id == row.turn_id)
+                    {
+                        rows[i] = row.clone();
+                        lines[i].clone_from(line);
+                    }
+                }
+            }
+        }
+        if out.note {
+            let text = engine.note.summary();
+            if let Some(listener) = &self.session.drafts.listener {
+                listener.publish_note(engine.note.title(), text.clone());
+            }
+            self.session.drafts.title = titled(&engine.note);
+            if text.is_empty() {
+                self.session.drafts.ready = None;
+            } else if let Some(draft) = &mut self.session.drafts.ready {
+                draft.text = text;
+            }
+        }
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.engine = engine;
+        }
+        cx.notify();
+        out.reply
+    }
+
+    fn unsaved(&mut self, error: String, cx: &mut Context<Self>) -> Value {
+        self.message.clone_from(&error);
+        cx.notify();
+        json!({"status":"error","code":"save_failed","message":error})
+    }
+
+    /// The batch is complete. Accept the note as covering its captions unless
+    /// somebody else changed them meanwhile.
+    pub(super) fn finish_delta(&mut self, snapshot: &str, rows: &[TranscriptTurn]) {
+        let now = self.ms();
+        let end = rows.len();
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        let Some((lines, covered)) = delta.covered.take() else {
+            return;
+        };
+        delta
+            .engine
+            .deliver(&lines.join("\n"), &covered[..end.min(covered.len())]);
+        if self.turns.len() < end
+            || covered.len() < end
+            || snapshot.lines().count() < end
+            || !covered[..end]
+                .iter()
+                .zip(self.turns.iter())
+                .all(|(a, b)| same_words(a, b))
+        {
+            return;
+        }
+        let speech = crate::notes::speech(&self.lines[..end].join("\n"), &self.turns[..end]);
+        if speech != crate::notes::speech(&lines[..end].join("\n"), &covered[..end]) {
+            return;
+        }
+        let note = &delta.engine.note;
+        self.session.drafts.updated_ms = Some(now);
+        self.session.drafts.title = titled(note);
+        self.session.drafts.ready = (!note.is_empty()).then(|| crate::notes::Draft {
+            speech,
+            text: note.summary(),
+        });
+    }
+
+    pub(super) fn reveal_queued_hints(&mut self) {
+        if self.hold_presentation() {
+            return;
+        }
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        for id in std::mem::take(&mut delta.queued) {
+            let live = |h: &Hint| {
+                h.record
+                    .and_then(|i| opportunities::history(&self.topics).get(i))
+                    .and_then(opportunities::stage)
+                    == Some(Stage::Live)
+            };
+            if let Some(h) = self.hints.iter_mut().find(|h| h.hint_id == id && live(h)) {
+                h.hidden = !self.recording;
+            }
+        }
+    }
+}
+
+// An empty title would be saved as an empty TITLE line.
+fn titled(note: &agent_tools::Note) -> Option<String> {
+    (!note.title().is_empty()).then(|| note.title().to_owned())
+}
+
+fn closed() -> Value {
+    json!({"status":"error","code":"meeting_closed","message":"The meeting is no longer live."})
+}

@@ -11,14 +11,18 @@ const MISSING_SPEECH_MS: u64 = 650;
 mod astra;
 #[expect(
     dead_code,
-    reason = "The persisted agent transport has no production caller yet"
+    reason = "Persisted threads, steering and approvals have no production caller yet"
 )]
 mod astra_agent_rpc;
 mod astra_api;
 mod astra_codex;
+mod astra_delta;
 mod listener;
 pub use astra::{reinterpret_astra, rolling::Rolling};
+pub use astra_agent_rpc::{Function, NamespaceTool, ToolCall, ToolSpec};
 pub use astra_codex::review_login;
+#[cfg(test)]
+pub use astra_delta::ToolRequest;
 pub use listener::Listener;
 mod proposal;
 pub use proposal::{Review, prepare_review};
@@ -248,6 +252,17 @@ impl Turn {
 
     fn parts(&self) -> Option<(&str, &str)> {
         self.line.split_once("] ")?.1.split_once(" · ")
+    }
+    // A live correction changes only the words and keeps the recognized text.
+    fn corrected_to(&self, row: &store::TranscriptTurn, line: &str) -> bool {
+        let label = |s: &str| s.len() - store::TranscriptTurn::words(s).len();
+        row.manual_edit.is_none()
+            && row.visible() == store::TranscriptTurn::words(line)
+            && self.line[..label(&self.line)] == line[..label(line)]
+            && self
+                .layer
+                .as_ref()
+                .is_none_or(|old| old.raw_text == row.raw_text)
     }
     fn speaker(&self) -> &str {
         self.parts().map_or(
@@ -850,7 +865,18 @@ impl Archive {
         // A per-line correction or an external edit remains authoritative.
         if data.sheet.render().replace("\r\n", "\n") != text.replace("\r\n", "\n") {
             let mut lines = text.lines();
-            for turn in data.sheet.turns.iter_mut().filter(|t| !t.line.is_empty()) {
+            // During a resumed recording turns.json also covers later turns.
+            let rows = fs::read(dir.join("turns.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Vec<store::TranscriptTurn>>(&b).ok())
+                .unwrap_or_default();
+            for (i, turn) in data
+                .sheet
+                .turns
+                .iter_mut()
+                .filter(|t| !t.line.is_empty())
+                .enumerate()
+            {
                 let next = lines.next().ok_or(crate::i18n::tr(
                     "The number of turns has changed.",
                     "Zmieniła się liczba wypowiedzi.",
@@ -863,9 +889,11 @@ impl Archive {
                         )
                         .into());
                     }
-                    turn.manual = true;
-                    turn.repaired =
-                        turn.text() != next.split_once(" · ").map_or("", |p| p.1) || turn.repaired;
+                    if !rows.get(i).is_some_and(|row| turn.corrected_to(row, next)) {
+                        turn.manual = true;
+                        turn.repaired = turn.text() != next.split_once(" · ").map_or("", |p| p.1)
+                            || turn.repaired;
+                    }
                     turn.line = next.into();
                 }
             }
@@ -969,6 +997,51 @@ impl Archive {
         }
         Ok(pcm)
     }
+    /// The same turns with the wording they had before this recording's live
+    /// corrections, so one Undo restores it after Stop.
+    fn before_live_corrections(&mut self, c: &Captions) -> Option<Sheet> {
+        let rows = c.turns();
+        let spoken = |t: &&mut Turn| !t.line.is_empty();
+        if self.sheet.turns.iter_mut().filter(spoken).count() != rows.len() {
+            return None;
+        }
+        for (t, row) in self.sheet.turns.iter_mut().filter(spoken).zip(&rows) {
+            t.layer = Some(row.clone());
+        }
+        let mut earlier = self.sheet.clone();
+        let mut changed = false;
+        let prefix = c.prefix_turns.len();
+        for (i, t) in earlier.turns.iter_mut().filter(spoken).enumerate() {
+            let row = &rows[i];
+            let old = if i < prefix {
+                c.prefix_before
+                    .as_ref()
+                    .and_then(|(_, old)| old.get(i))
+                    .filter(|old| *old != row)
+                    .cloned()
+            } else {
+                row.correction
+                    .as_ref()
+                    .filter(|e| {
+                        row.manual_edit.is_none() && e.source == "memory" && e.reason != "astra"
+                    })
+                    .map(|_| {
+                        let mut old = row.clone();
+                        old.correction = None;
+                        old.memory_edits.clear();
+                        old.display_text.clone_from(&old.raw_text);
+                        old
+                    })
+            };
+            let Some(mut old) = old else { continue };
+            t.line = t.format_line(t.speaker(), old.visible());
+            old.reconcile_dialogue(&t.line);
+            t.layer = Some(old);
+            changed = true;
+        }
+        changed.then_some(earlier)
+    }
+
     pub fn correct_words(&mut self, changes: &[store::TranscriptTurn]) {
         for t in &mut self.sheet.turns {
             if let Some(row) = &t.layer
@@ -1129,7 +1202,10 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     }
     archive.languages = settings.languages.clone();
     archive.model = settings.model.clone();
-    archive.undo = None;
+    archive.undo = archive.before_live_corrections(c);
+    if let Some(earlier) = &archive.undo {
+        store::keep_original(dir, &earlier.render())?;
+    }
     archive.save(dir)
 }
 
@@ -1790,13 +1866,7 @@ impl Archive {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
-        let original = dir.join("transcript-original.txt");
-        if !original.try_exists().map_err(|e| e.to_string())? {
-            use std::io::Write;
-            fs::File::create_new(original)
-                .and_then(|mut f| f.write_all(old.as_bytes()))
-                .map_err(|e| e.to_string())?;
-        }
+        store::keep_original(dir, old)?;
         store::replace(&path, &new)?;
         if let Some((_, md)) = &markdown
             && let Err(e) = store::replace(&export, md)

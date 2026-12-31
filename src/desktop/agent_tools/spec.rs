@@ -1,0 +1,211 @@
+//! Wire definitions of the `minuta` namespace for Codex App Server. Every
+//! operation list is one flat object keyed by `op`. The engine validates the
+//! fields each operation needs and reports them per operation.
+use crate::quality::{Function, NamespaceTool, ToolSpec};
+use serde_json::{Value, json};
+
+pub(in crate::desktop) const NAMESPACE: &str = "minuta";
+pub(super) const GET_STATE: &str = "get_state";
+pub(super) const BOARD: &str = "board_apply";
+pub(super) const NOTE: &str = "note_patch";
+pub(super) const TRANSCRIPT: &str = "transcript_patch";
+pub(super) const HINT: &str = "hint";
+
+pub(super) fn name(tool: &str) -> Option<&'static str> {
+    [GET_STATE, BOARD, NOTE, TRANSCRIPT, HINT]
+        .into_iter()
+        .find(|name| *name == tool)
+}
+
+fn text(description: &str) -> Value {
+    json!({"type":"string","description":description})
+}
+fn number(description: &str) -> Value {
+    json!({"type":"integer","description":description})
+}
+fn list(items: &str, description: &str) -> Value {
+    json!({"type":"array","items":{"type":items},"description":description})
+}
+fn choice(values: Value, description: &str) -> Value {
+    json!({"type":"string","enum":values,"description":description})
+}
+
+fn patch(revision: &str, ops: Value) -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "base_rev":number(&format!("The {revision} this patch is based on, from the latest batch or receipt.")),
+            "ops":{"type":"array","minItems":1,"maxItems":super::MAX_OPS,
+                "description":"Applied in order. Each result has its own status.",
+                "items":{"type":"object","properties":ops,"required":["op"],"additionalProperties":false}}
+        },
+        "required":["base_rev","ops"],
+        "additionalProperties":false
+    })
+}
+
+fn state() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "what":{"type":"array","description":"Parts to return. Defaults to summary, or to one topic when topic_id is set. note includes section text.",
+                "items":{"type":"string","enum":["summary","topics","questions","note","turns","hints"]}},
+            "from_turn_id":number("First turn to return with turns."),
+            "limit":number("Most turns to return, 1-100. Default 20."),
+            "topic_id":text("Return this topic with its fact entry IDs and open questions.")
+        },
+        "additionalProperties":false
+    })
+}
+
+fn board() -> Value {
+    patch(
+        "board_rev",
+        json!({
+            "op":choice(json!(["create_topic","update_topic","split_topic","merge_topics","add_fact","open_question","update_question"]),
+                "create_topic: title. update_topic: topic_id and title, status or summary. split_topic: source_topic_id, new_title, move_entry_ids. merge_topics: source_topic_ids, target_topic_id. add_fact: topic_id, kind, text, turn_id, quote. open_question: topic_id, text, intent, turn_ids. update_question: question_id, state, and for any state except open answer_turn_id with answer_quote."),
+            "topic_id":text("Existing topic ID."),
+            "title":text("Descriptive subject title, up to 180 characters."),
+            "summary":text("Current account of the topic, up to 600 characters. Empty removes it."),
+            "status":choice(json!(["open","covered","deferred"]), "Topic status. Settle its open questions before closing it."),
+            "source_topic_id":text("Topic to split."),
+            "new_title":text("Title of the topic split off."),
+            "new_summary":text("Summary of the topic split off."),
+            "move_entry_ids":list("string", "entry_id values to move. Accepts question_id values too."),
+            "source_topic_ids":list("string", "Topics that disappear into the target."),
+            "target_topic_id":text("Topic that keeps its ID."),
+            "combined_title":text("New title for the merged topic."),
+            "replaces_entry_id":text("Fact this one revises. It keeps its ID."),
+            "kind":choice(json!(["decision","action","observation","issue","proposal"]), "Fact kind. A decision needs evidence of agreement."),
+            "text":text("The fact or the question, up to 480 characters."),
+            "turn_id":number("Turn containing quote."),
+            "quote":text("Short contiguous substring copied from the turn's text field."),
+            "owner":text("Person responsible for an action, if stated."),
+            "deadline":text("Deadline of an action, if stated."),
+            "intent":text("Short stable key for what the question asks."),
+            "turn_ids":list("integer", "Turns in which the question was asked."),
+            "question_id":text("Existing question ID."),
+            "state":choice(json!(["open","partial","tentative","unknown","answered","negative","deferred"]),
+                "partial needs gaps. unknown means a participant said they do not know. negative means the answer is no."),
+            "known":text("What participants have established so far."),
+            "gaps":list("string", "What is still missing."),
+            "answer":text("The answer as stated by participants."),
+            "answer_turn_id":number("Turn containing answer_quote."),
+            "answer_quote":text("Short contiguous substring copied from the answering turn's text field."),
+            "speaker_independent":{"type":"boolean","description":"True only if the answer holds regardless of who said it. Needed when the speaker label ends with (?)."}
+        }),
+    )
+}
+
+fn note() -> Value {
+    patch(
+        "note_rev",
+        json!({
+            "op":choice(json!(["set_title","set_tldr","upsert_section","remove_section"]),
+                "set_title: title. set_tldr: markdown. upsert_section: section_id, heading, markdown. remove_section: section_id."),
+            "title":text("Short meeting title, up to 100 characters."),
+            "markdown":text("Body text only. Headings start at ###."),
+            "section_id":text("Stable slug you choose for the section."),
+            "heading":text("Section heading without #."),
+            "after_section_id":text("Place the section after this one. Empty puts it first. Omit to keep its place or append.")
+        }),
+    )
+}
+
+fn transcript() -> Value {
+    patch(
+        "transcript_rev",
+        json!({
+            "op":choice(json!(["correct","resegment"]),
+                "correct: turn_id, heard, likely, reason, confidence. resegment is not available yet."),
+            "turn_id":number("Turn to correct."),
+            "heard":text("Whole words occurring exactly once in the turn as currently displayed."),
+            "likely":text("What was said, in the spoken language, up to 6 words."),
+            "reason":text("Why the correction is right."),
+            "confidence":{"type":"number","description":"0.95-1. Leave uncertain wording alone."},
+            "vocabulary":{"type":"boolean","description":"True for a name or term worth adding to the vocabulary."}
+        }),
+    )
+}
+
+fn hint() -> Value {
+    patch(
+        "hint_rev",
+        json!({
+            "op":choice(json!(["show","resolve"]),
+                "show: kind, text, why, intent, and topic_id or subject. resolve: hint_id, turn_id, quote, resolution."),
+            "kind":choice(json!(["ask","reply","suggest","clarify","remind","challenge","revisit"]), "Kind of cue."),
+            "text":text("Words the local user can use now, up to 600 characters."),
+            "why":text("Why this helps now."),
+            "topic_id":text("Related topic."),
+            "subject":text("Subject of a hint without a topic."),
+            "intent":text("Short stable key. Reuse it to revise the same card."),
+            "requested":{"type":"boolean","description":"True when answering an explicit request."},
+            "request_turn_id":number("Caption containing the request."),
+            "qa":number("Index of the private answer used."),
+            "importance":choice(json!(["low","normal","high"]), "Controls how long the card stays."),
+            "merge_targets":list("string", "Topic IDs to offer for merging."),
+            "hint_id":text("Card to resolve."),
+            "turn_id":number("Turn containing quote."),
+            "quote":text("Exact words that settle the card."),
+            "resolution":choice(json!(["answered","completed","attempted","tested_passed","tested_failed","rejected","superseded"]),
+                "attempted means tried with an unknown result.")
+        }),
+    )
+}
+
+/// Dynamic tools for `thread/start`.
+fn catalog() -> [Function; 5] {
+    let function = |name: &str, description: &str, input_schema| Function {
+        name: name.into(),
+        description: description.into(),
+        input_schema,
+        defer_loading: None,
+    };
+    [
+        function(
+            GET_STATE,
+            "Read revisions, topics, open questions, note sections, active hints or a bounded slice of turns.",
+            state(),
+        ),
+        function(
+            BOARD,
+            "Update topics, evidence-backed facts and questions. Returns new IDs and the fact count per topic.",
+            board(),
+        ),
+        function(
+            NOTE,
+            "Change the title, TL;DR or individual sections of the meeting note. Other sections stay as they are.",
+            note(),
+        ),
+        function(
+            TRANSCRIPT,
+            "Correct misheard words in captions. The recognized text remains available for quotes.",
+            transcript(),
+        ),
+        function(
+            HINT,
+            "Show or resolve cue cards for the local user.",
+            hint(),
+        ),
+    ]
+}
+
+/// The catalog for an isolated thread. Codex 0.180 accepts only standalone
+/// functions there and rejects the thread if they are in a namespace.
+pub(in crate::desktop) fn functions() -> Vec<ToolSpec> {
+    catalog().into_iter().map(ToolSpec::Function).collect()
+}
+
+/// The catalog for a persisted thread, next to that thread's other tools.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Persisted threads have no production caller yet")
+)]
+pub(in crate::desktop) fn tools() -> Vec<ToolSpec> {
+    vec![ToolSpec::Namespace {
+        name: NAMESPACE.into(),
+        description: "Read and patch the live meeting.".into(),
+        tools: catalog().into_iter().map(NamespaceTool::Function).collect(),
+    }]
+}

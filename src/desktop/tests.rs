@@ -306,10 +306,10 @@ fn unreadable_settings_survive_default_save() {
     );
 }
 
-const ID: &str = "20250102030405006";
+pub(super) const ID: &str = "20250102030405006";
 pub(super) struct Fixture {
     _temp: tempfile::TempDir,
-    rt: tokio::runtime::Runtime,
+    pub(super) rt: tokio::runtime::Runtime,
     handle: gpui_kit::AnyWindowHandle,
     entity: gpui_kit::Entity<Desktop>,
 }
@@ -373,6 +373,54 @@ impl Fixture {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("desktop worker did not finish")
+    }
+    /// Advance both schedulers once.
+    pub(super) fn poll(&self, cx: &mut TestAppContext) {
+        for _ in 0..8 {
+            self.rt.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    pub(super) fn until(&self, cx: &mut TestAppContext, done: impl Fn(&Desktop) -> bool) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !cx.update(|cx| done(self.entity.read(cx))) {
+            assert!(std::time::Instant::now() < limit, "desktop did not settle");
+            self.poll(cx);
+        }
+    }
+    /// Run the normal Stop sequence after recording has ended.
+    pub(super) fn finish_within(
+        &self,
+        cx: &mut TestAppContext,
+        limit: std::time::Duration,
+        mut watch: impl FnMut(&Desktop),
+    ) {
+        let limit = std::time::Instant::now() + limit;
+        loop {
+            let (mut finishing, mut busy) = (false, false);
+            self.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    v.automate(std::time::Duration::ZERO, w, cx);
+                    watch(v);
+                    finishing = v.session.finishing || v.pending > 0;
+                    busy = v.busy.is_some();
+                })
+            });
+            if !finishing {
+                return;
+            }
+            assert!(std::time::Instant::now() < limit, "Stop did not finish");
+            if busy {
+                // Tool calls wait on the UI clock while a file is read.
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(25));
+            }
+            self.poll(cx);
+        }
+    }
+    pub(super) fn finish(&self, cx: &mut TestAppContext) {
+        self.finish_within(cx, std::time::Duration::from_secs(20), |_| {});
     }
     pub(super) fn run(
         &self,
@@ -4093,6 +4141,15 @@ fn conversation_content_is_model_classified() {
         ("conversation", include_str!("conversation.rs")),
         ("actions", include_str!("actions.rs")),
         ("workspace", include_str!("workspace.rs")),
+        ("delta", include_str!("delta.rs")),
+        ("agent tools", include_str!("agent_tools.rs")),
+        ("agent board", include_str!("agent_tools/board.rs")),
+        ("agent hints", include_str!("agent_tools/cues.rs")),
+        ("agent note", include_str!("agent_tools/note.rs")),
+        (
+            "agent transcript",
+            include_str!("agent_tools/transcript.rs"),
+        ),
         (
             "teams headers",
             include_str!("../teams.rs")

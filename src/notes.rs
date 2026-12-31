@@ -106,6 +106,9 @@ pub struct Extra {
     pub draft: Option<Draft>,
     #[serde(skip)]
     pub listener: Option<crate::quality::Listener>,
+    /// Revisions, current IDs and outside edits for the tool protocol.
+    #[serde(skip)]
+    pub delta: Option<Value>,
     #[serde(skip)]
     pub note_style: String,
     #[serde(skip)]

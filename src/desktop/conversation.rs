@@ -15,10 +15,10 @@ fn field(v: &Value, key: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
-fn evidence(turn: &Value, quote: &str) -> Value {
+pub(super) fn evidence(turn: &Value, quote: &str) -> Value {
     json!({"turn_id":turn["turn_id"],"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]})
 }
-fn new_id(topics: &[Topic], memory: &Value) -> String {
+pub(super) fn new_id(topics: &[Topic], memory: &Value) -> String {
     let mut n = topics.len() + 1;
     loop {
         let id = format!("item-{n}");
@@ -263,6 +263,7 @@ fn update_question(
         item.questions[i].clone()
     } else {
         SpokenQuestion {
+            question_id: String::new(),
             intent: format!("turn-{}", sources[0]["turn_id"]),
             text: String::new(),
             sources: vec![],

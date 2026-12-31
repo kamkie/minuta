@@ -1,4 +1,4 @@
-use super::{Event, Fault, Request, ToolHandler, nonempty};
+use super::{Event, Fault, Request, ToolCall, ToolHandler, nonempty};
 use crate::quality::astra_codex::usage_delta;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -124,10 +124,14 @@ async fn read(
                                 .map(Value::take)
                                 .ok_or(Fault::Protocol("result"))
                         };
-                        if let (FollowUp::TurnStart(thread), Ok(response)) = (&action, &result)
-                            && let Some(state) = usage.get_mut(thread)
-                        {
-                            state.started(response);
+                        if let (FollowUp::TurnStart(thread), Ok(response)) = (&action, &result) {
+                            if let Some(state) = usage.get_mut(thread) {
+                                state.started(response);
+                            }
+                            handler.observe(
+                                "turn/start",
+                                &json!({"threadId":thread,"turn":response["turn"]}),
+                            );
                         }
                         if let Err(Ok(orphan)) = reply.send(result)
                             && matches!(action, FollowUp::ThreadStart)
@@ -148,7 +152,14 @@ async fn read(
                 if let Some(id) = message.get_mut("id") {
                     let id = id.take();
                     if method == "item/tool/call" {
-                        tools.spawn(tool_response(id, params, handler.clone(), limit));
+                        let call = match serde_json::from_value::<ToolCall>(params) {
+                            Err(_) => Err(("invalidParams", "Invalid tool call".to_owned())),
+                            Ok(call) => match handler.admit(&call) {
+                                Err(message) => Err(("handler", message)),
+                                Ok(()) => Ok(call),
+                            },
+                        };
+                        tools.spawn(tool_response(id, call, handler.clone(), limit));
                     } else {
                         let _ = out.send(decision(id, &method));
                     }
@@ -164,6 +175,7 @@ async fn read(
                             state.started(&params);
                         }
                     }
+                    handler.observe(&method, &params);
                     let _ = events.send(Event { method, params, usage_delta });
                 }
             }
@@ -257,7 +269,7 @@ fn decision(id: Value, method: &str) -> Value {
 
 async fn tool_response(
     id: Value,
-    params: Value,
+    call: Result<ToolCall, (&'static str, String)>,
     handler: Arc<impl ToolHandler>,
     limit: Duration,
 ) -> Value {
@@ -265,8 +277,8 @@ async fn tool_response(
         let text = json!({"error":{"kind":kind,"message":message}}).to_string();
         json!({"success":false,"contentItems":[{"type":"inputText","text":text}]})
     };
-    let result = match serde_json::from_value(params) {
-        Err(_) => failure("invalidParams", "Invalid tool call"),
+    let result = match call {
+        Err((kind, message)) => failure(kind, &message),
         Ok(call) => {
             let invoke = AssertUnwindSafe(async { handler.call(call).await }).catch_unwind();
             match timeout(limit, invoke).await {

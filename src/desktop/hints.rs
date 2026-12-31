@@ -7,7 +7,7 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct HintRun {
     pub reviewing: bool,
     pub qa: Option<(usize, String)>,
@@ -695,6 +695,16 @@ impl HintRun {
             for id in turns {
                 state.memory["handled_requests"][id.to_string()] = json!(true);
             }
+        }
+    }
+    /// Outcome of cards shown one at a time through the agent tools.
+    pub fn published(&self) -> &'static str {
+        if self.timing.shown > 0 {
+            "shown"
+        } else if self.timing.proposed > 0 {
+            "filtered"
+        } else {
+            "silent"
         }
     }
     pub fn discard(&self, live: &mut [Hint]) {

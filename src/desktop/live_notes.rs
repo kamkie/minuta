@@ -471,10 +471,10 @@ impl Desktop {
             }
         }
         if ai && self.live_drafts(cx) {
-            if let Some(draft) = &self.session.drafts.ready {
+            if let Some(text) = self.session.drafts.working() {
                 body = body
                     .child(self.small(tr("Astra · working draft", "Astra · szkic roboczy")))
-                    .child(TextView::markdown("astra-draft", draft.text.clone()));
+                    .child(TextView::markdown("astra-draft", text));
             }
             if self.session.drafts.unavailable() {
                 body = body.child(self.small(tr(

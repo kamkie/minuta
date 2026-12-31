@@ -1,0 +1,416 @@
+//! Opt-in comparison of full snapshots and tool patches on a saved meeting.
+//! Both modes run through the same Desktop scheduler on a disposable copy.
+use super::{override_mode, tests::attach};
+use crate::{
+    desktop::{
+        A, Mode,
+        tests::{Fixture, ID},
+    },
+    quality::Listener,
+    store::{self, TranscriptTurn},
+};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+struct Source {
+    text: Vec<String>,
+    rows: Vec<TranscriptTurn>,
+    ends: Vec<u64>,
+    duration: u64,
+}
+
+fn source() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MINUTA_SUSHI_DIR") {
+        return dir.into();
+    }
+    let meeting = std::env::var_os("MINUTA_LIVE_MEETING")
+        .expect("set MINUTA_SUSHI_DIR, or MINUTA_LIVE_MEETING with MINUTA_PROFILE_ROOT");
+    // An absolute meeting path replaces the root.
+    PathBuf::from(std::env::var_os("MINUTA_PROFILE_ROOT").unwrap_or_default()).join(meeting)
+}
+
+/// Copy audio and recognition into `dir`, without earlier corrections, topics,
+/// notes, costs or the user's personal text. The original is only read.
+fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
+    let mut meeting = store::read(from).unwrap();
+    let doc = store::document(from).unwrap();
+    let archive =
+        crate::quality::Archive::load(from, &doc.transcript, meeting.duration, &meeting.language)
+            .unwrap();
+    let mut archive = json!(archive);
+    let earlier = archive["undo"].take();
+    if earlier.is_object() {
+        archive["sheet"] = earlier;
+    }
+    let mut result = Source {
+        text: vec![],
+        rows: vec![],
+        ends: vec![],
+        duration: meeting.duration.min(limit),
+    };
+    meeting.duration = result.duration;
+    let turns = archive["sheet"]["turns"].as_array_mut().unwrap();
+    turns.retain(|turn| turn["end"].as_u64() <= Some(result.duration));
+    for turn in turns {
+        let line = turn["line"].as_str().unwrap().to_owned();
+        if line.is_empty() {
+            continue;
+        }
+        let (label, spoken) = line.split_once(" · ").unwrap_or((&line, ""));
+        let mut row = serde_json::from_value::<TranscriptTurn>(turn["layer"].clone())
+            .unwrap_or_else(|_| TranscriptTurn::new(result.rows.len() as u64 + 1, spoken));
+        let mut line = line.clone();
+        if row.manual_edit.is_none() {
+            row.correction = None;
+            row.memory_edits.clear();
+            row.display_text.clone_from(&row.raw_text);
+            line = format!("{label} · {}", row.raw_text);
+            row.reconcile_dialogue(&line);
+        }
+        turn["line"] = json!(line);
+        turn["layer"] = json!(row);
+        result.ends.push(turn["end"].as_u64().unwrap());
+        result.text.push(line);
+        result.rows.push(row);
+    }
+    archive["sheet"]["crlf"] = json!(false);
+    archive["sheet"]["trailing"] = json!(false);
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap().path();
+        if file
+            .extension()
+            .is_some_and(|kind| kind == "flac" || kind == "wav")
+        {
+            std::fs::copy(&file, dir.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    meeting.id = ID.into();
+    meeting.title.clear();
+    meeting.manual.clear();
+    meeting.context.clear();
+    store::save(dir, &meeting).unwrap();
+    std::fs::write(dir.join("quality.json"), archive.to_string()).unwrap();
+    store::recover_transcript(dir, &result.text.join("\n")).unwrap();
+    store::save_turns(dir, &result.rows).unwrap();
+    result
+}
+
+/// Files, sizes and modification times, to prove the original was not touched.
+fn state(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut files = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|file| {
+            let file = file.unwrap();
+            let meta = file.metadata().unwrap();
+            (file.path(), meta.len(), meta.modified().unwrap())
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+/// Uses the local Codex ChatGPT plan. MINUTA_ASTRA_DELTA selects the mode.
+#[gpui_kit::test]
+#[ignore]
+fn astra_live_delta_sushi_replay(cx: &mut gpui_kit::TestAppContext) {
+    let limit = std::env::var("MINUTA_REPLAY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(u64::MAX);
+    let delta = override_mode().unwrap_or(false);
+    replay(cx, &source(), delta, limit, |_, _| {});
+}
+
+fn replay(
+    cx: &mut gpui_kit::TestAppContext,
+    from: &Path,
+    delta: bool,
+    limit: u64,
+    connect: impl FnOnce(&Fixture, &Listener),
+) -> (usize, store::Document) {
+    let before = state(from);
+    let f = Fixture::new(cx, false);
+    let mut dir = PathBuf::new();
+    f.run(cx, |entity, _, cx| {
+        dir = store::folder(&entity.read(cx).backend.root, ID).unwrap();
+    });
+    for old in std::fs::read_dir(&dir).unwrap() {
+        std::fs::remove_file(old.unwrap().path()).unwrap();
+    }
+    let talk = copy(from, &dir, limit);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    let mut listener = None;
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.astra_live_delta = delta;
+            v.session.mode = Some(Mode::Device);
+            v.set("final_model", "gpt-6.3-astra", w, cx);
+            v.click(A::AstraNotes("session".into()), w, cx);
+            v.update_captions(String::new(), vec![], cx);
+            v.recording = true;
+            v.begin_session();
+            if v.delta_live() {
+                v.start_delta(w, cx);
+            } else {
+                v.session.drafts.listener = Some(Default::default());
+            }
+            listener = v.session.drafts.listener.clone();
+            // The fields that either mode puts into its requests.
+            assert_eq!(
+                (v.get("manual", cx), v.get("context", cx)),
+                Default::default()
+            );
+        })
+    });
+
+    // Requests take their real time. Silence between them is skipped.
+    connect(&f, &listener.take().unwrap());
+    let wall = Instant::now();
+    let end = talk.duration;
+    let mut now = 0u64;
+    let mut busy = Duration::ZERO;
+    let mut requests = 0;
+    let mut was_busy = false;
+    let mut shown = 0;
+    let mut calls = BTreeMap::new();
+    let mut rejected = BTreeMap::new();
+    let mut last = Instant::now();
+    loop {
+        let step = last.elapsed();
+        last = Instant::now();
+        if was_busy {
+            busy += step;
+            now += step.as_millis() as u64;
+        } else {
+            now += 500;
+        }
+        now = now.min(end);
+        let heard = if now == end {
+            talk.ends.iter().filter(|t| **t <= end).count()
+        } else {
+            // Recognition commits a turn about a second after it ends.
+            talk.ends.iter().take_while(|t| **t + 1_000 <= now).count()
+        };
+        let mut running = false;
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.meter["ms"] = json!(now);
+                if heard > shown {
+                    // Keep corrections already applied to earlier captions.
+                    let mut text = (*v.lines).clone();
+                    let mut rows = (*v.turns).clone();
+                    text.extend_from_slice(&talk.text[shown..heard]);
+                    rows.extend_from_slice(&talk.rows[shown..heard]);
+                    v.update_captions(text.join("\n"), rows, cx);
+                    shown = heard;
+                }
+                let idle = v.streams.is_empty();
+                v.automate(Duration::from_millis(500), w, cx);
+                running = !v.streams.is_empty();
+                requests += usize::from(idle && running);
+                if let Some(delta) = &v.session.drafts.delta {
+                    calls.clone_from(&delta.engine.calls);
+                    rejected.clone_from(&delta.engine.rejected);
+                }
+            })
+        });
+        was_busy = running;
+        f.poll(cx);
+        if now == end {
+            break;
+        }
+    }
+
+    let mut seen = String::new();
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, _| {
+            seen.clone_from(&v.message);
+            v.recording = false;
+            v.end_after = true;
+            v.session.finishing = true;
+        })
+    });
+    let stop = Instant::now();
+    f.finish_within(cx, Duration::from_secs(600), |v| {
+        if let Some(delta) = &v.session.drafts.delta {
+            calls.clone_from(&delta.engine.calls);
+            rejected.clone_from(&delta.engine.rejected);
+        }
+    });
+    let stop = stop.elapsed();
+
+    let topics = store::topics(&dir).unwrap();
+    let doc = store::document(&dir).unwrap();
+    let questions = topics
+        .topics
+        .iter()
+        .flat_map(|t| &t.questions)
+        .collect::<Vec<_>>();
+    let resolved = questions.iter().filter(|q| !q.pending()).count();
+    let costs = json!(doc.costs);
+    let sum = |key: &str| {
+        costs["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t[key].as_u64())
+            .sum::<u64>()
+    };
+    let usd = costs["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["plan_equivalent"]["usd"].as_f64())
+        .sum::<f64>();
+    let facts = topics
+        .topics
+        .iter()
+        .map(|t| {
+            t.related
+                .iter()
+                .filter(|h| h.kind != store::Kind::Question)
+                .count()
+        })
+        .max()
+        .unwrap_or_default();
+    let mode = if delta { "delta" } else { "baseline" };
+    println!("mode                 {mode}");
+    println!("meeting              {:.1} min", end as f64 / 60_000.);
+    println!("replay wall time     {:.1} s", wall.elapsed().as_secs_f64());
+    println!("live requests        {requests}");
+    println!(
+        "busy                 {:.1} %",
+        busy.as_secs_f64() * 1e5 / end.max(1) as f64
+    );
+    println!("Stop wait            {:.0} ms", stop.as_secs_f64() * 1e3);
+    println!("tool calls           {calls:?}");
+    println!("rejected operations  {rejected:?}");
+    println!(
+        "topics               {}, max facts per topic {facts}",
+        topics.topics.len()
+    );
+    println!(
+        "questions            {} open, {resolved} resolved",
+        questions.len() - resolved
+    );
+    println!(
+        "tokens               {} input, {} cached, {} output",
+        sum("input"),
+        sum("cached"),
+        sum("output")
+    );
+    println!("API equivalent       ${usd:.4}");
+    println!("last message         {seen:?}");
+    println!(
+        "note\n{}",
+        doc.summary.chars().take(1_500).collect::<String>()
+    );
+    assert_eq!(state(from), before, "the original meeting changed");
+    let content = doc.summary.replace(store::NOTE_MARKER, "");
+    assert!(!content.trim().is_empty(), "the note has no content");
+    (requests, doc)
+}
+
+const PRIVATE: &str = "Sentinel";
+
+/// The harness itself, with a scripted server and a synthetic meeting.
+#[gpui_kit::test]
+fn delta_replay_runs_the_scheduler_on_an_untouched_source(cx: &mut gpui_kit::TestAppContext) {
+    let from = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    let mut lines = Vec::new();
+    for i in 0..12u64 {
+        let mut row = TranscriptTurn::new(i + 1, &format!("Item {i} is redy"));
+        row.span = Some(store::TurnSpan {
+            start: i * 5_000,
+            end: i * 5_000 + 3_000,
+            source: 1,
+        });
+        if i == 0 {
+            row.display_text = "Item 0 is ready".into();
+            row.correction = Some(store::Correction {
+                vocabulary: false,
+                heard: "redy".into(),
+                likely: "ready".into(),
+                reason: "clip".into(),
+                confidence: 1.,
+                source: "memory".into(),
+            });
+        }
+        lines.push(format!("[00:{:02}] Ada · {}", i * 5, row.visible()));
+        rows.push(row);
+    }
+    let meeting = store::Meeting {
+        private_meeting: false,
+        id: ID.into(),
+        title: format!("{PRIVATE} title"),
+        language: "en".into(),
+        duration: 60_000,
+        context: format!("{PRIVATE} context"),
+        manual: format!("{PRIVATE} manual"),
+    };
+    store::save(from.path(), &meeting).unwrap();
+    store::recover_transcript(from.path(), &lines.join("\n")).unwrap();
+    store::save_turns(from.path(), &rows).unwrap();
+
+    // Both modes read their requests from this copy.
+    let copied = tempfile::tempdir().unwrap();
+    copy(from.path(), copied.path(), u64::MAX);
+    for file in std::fs::read_dir(copied.path()).unwrap() {
+        let file = file.unwrap().path();
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        assert!(!text.contains(PRIVATE), "{} is not clean", file.display());
+    }
+
+    let (requests, doc) = replay(cx, from.path(), true, 45_000, |f, listener| {
+        let (connect, mut peer) = attach(listener);
+        f.rt.spawn(connect);
+        f.rt.spawn(async move {
+            peer.open().await;
+            let mut heard = 0;
+            let mut rev = json!(0);
+            let mut turn = 0u64;
+            while let Some(request) = peer.receive().await {
+                assert_eq!(request["method"], "turn/start");
+                turn += 1;
+                let id = format!("t{turn}");
+                peer.send(json!({"id":request["id"],"result":{"turn":{"id":id}}}))
+                    .await;
+                assert!(!request.to_string().contains(PRIVATE), "{request}");
+                let text = request["params"]["input"][0]["text"].as_str().unwrap();
+                let batch: serde_json::Value = serde_json::from_str(text).unwrap();
+                // Each caption arrives once, in order, as it was recognized.
+                for row in batch["turns"].as_array().unwrap() {
+                    heard += 1;
+                    assert_eq!(row["turn_id"], heard);
+                    assert!(row["text"].as_str().unwrap().ends_with("redy"));
+                }
+                let reply = peer
+                    .call(&id, "note_patch", json!({"base_rev":rev,"ops":[
+                        {"op":"upsert_section","section_id":"stock","heading":"Stock","markdown":format!("- {heard} items")}
+                    ]}))
+                    .await;
+                assert_eq!(reply["status"], "ok", "{reply}");
+                rev = reply["new_rev"].clone();
+                peer.usage(&id, [turn * 100, 0, turn * 10], [100, 0, 10]).await;
+                peer.finish(&id, "completed").await;
+            }
+        });
+    });
+    assert!((2..=5).contains(&requests), "{requests} live requests");
+    assert_eq!(doc.turns.len(), 9);
+    assert!(doc.turns.iter().all(|r| r.correction.is_none()));
+    assert!(
+        doc.summary.ends_with("## Stock\n\n- 9 items"),
+        "{}",
+        doc.summary
+    );
+}

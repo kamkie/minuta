@@ -37,7 +37,7 @@ impl Hint {
 }
 
 use store::TranscriptTurn;
-fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
+pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
     text.lines()
         .zip(rows)
         .enumerate()
@@ -757,7 +757,7 @@ impl Desktop {
         }
     }
 
-    fn hold_presentation(&self) -> bool {
+    pub(super) fn hold_presentation(&self) -> bool {
         self.hover && (!self.session.held_hints.is_empty() || self.hints.iter().any(|h| !h.hidden))
     }
 
@@ -891,6 +891,7 @@ impl Desktop {
             }
             cx.notify();
         }
+        self.reveal_queued_hints();
         if !self.reading_hints() && !self.paused && self.recording {
             let mut expired = Vec::new();
             for h in &mut self.hints {
@@ -991,6 +992,7 @@ impl Desktop {
             } else {
                 self.session.finishing = false;
                 self.session.drafts.listener = None;
+                self.session.drafts.delta = None;
                 self.select_saved_notes(cx);
                 if self.summary.is_empty()
                     && !self.topics.topics.is_empty()
@@ -1303,6 +1305,9 @@ impl Desktop {
             .and_then(|q| q.image.as_ref())
             .map(|img| STANDARD.encode(img));
         if mode == "memory" {
+            if self.session.drafts.delta.is_some() {
+                agent_tools::ensure_ids(&mut self.topics);
+            }
             self.save_topics(cx)?;
         }
         let snapshot = self.transcript.clone();
@@ -1524,6 +1529,7 @@ impl Desktop {
             && self.session.drafts.listener.is_some();
         let model = if live_session {
             extra.listener = self.session.drafts.listener.clone();
+            extra.delta = self.delta_batch();
             extra.explicit_live_request = explicit_live_request;
             extra.note_style = self.get("final_prompt", cx);
             extra.meeting_context = self.get("context", cx);
@@ -2190,6 +2196,15 @@ impl Desktop {
                         crate::chatgpt::status(&v.backend.root, profile);
                 }
                 v.complete(sent, reply, w, cx);
+                if let Some(notice) = v
+                    .session
+                    .drafts
+                    .listener
+                    .as_ref()
+                    .and_then(crate::quality::Listener::notice)
+                {
+                    v.message = notice;
+                }
                 if let Some(queued) = v.take_queued(mode) {
                     if v.busy.is_none() && !v.session.finishing {
                         match v.request_with(mode, queued.clone(), false, w, cx) {
@@ -2587,7 +2602,7 @@ impl Desktop {
         &mut self,
         sent: Sent,
         text: String,
-        run: Option<hints::HintRun>,
+        mut run: Option<hints::HintRun>,
         cx: &mut Context<Self>,
     ) {
         let mode = sent.mode;
@@ -2651,6 +2666,11 @@ impl Desktop {
         let mut held = None;
         let mut outcome = None;
         let reviewed = run.as_ref().is_some_and(|r| r.reviewing);
+        if let Some(run) = run.take_if(|_| self.session.drafts.delta.is_some()) {
+            // Tool calls already published these cards.
+            let result = run.published();
+            outcome = Some((run, result));
+        }
         if let Some(mut run) = run {
             run.timing.hint_skip = hint_skip;
             run.timing.proposed = hints.len();
@@ -2790,6 +2810,7 @@ impl Desktop {
             let now = self.ms();
             self.session.hint_due.get_or_insert(now);
         }
+        self.finish_delta(&sent.snapshot, &sent.rows);
         if note_current
             && let Some(data) = analysis_body(&text)
             && let Some(note) = data["note"].as_str().filter(|s| !s.trim().is_empty())

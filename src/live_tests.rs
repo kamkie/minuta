@@ -1726,3 +1726,181 @@ fn suppressed_silence_does_not_lower_gate_before_boost() {
         }
     }
 }
+
+#[test]
+fn live_corrections_of_a_resumed_meeting_survive_stop_and_reopen() {
+    use crate::{
+        quality::{Action, Archive, capture},
+        store::{self, Correction, TranscriptTurn},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let first =
+        "[00:01] Ja · We ordred fish\r\n[00:03] Ada · My own words\r\n[00:05] Ada · Riice too";
+    std::fs::write(dir.join("transcript.txt"), first).unwrap();
+    let mut rows = TranscriptTurn::legacy(first);
+    rows[1].raw_text = "My on words".into();
+    rows[1].display_text = "My on words".into();
+    rows[1].manual_edit = Some("My own words".into());
+    store::save_turns(dir, &rows).unwrap();
+    let mut settings = config();
+    settings.model = "whisper".into();
+    // The first recording has been indexed.
+    let c = Captions::resume(first.into(), 0);
+    c.lock().unwrap().prefix_turns = rows.clone();
+    capture(dir, &c.lock().unwrap(), "audio.flac", &settings).unwrap();
+
+    let feed = Captions::resume(first.into(), 10_000);
+    let mut c = feed.lock().unwrap();
+    c.prefix_turns = store::document(dir).unwrap().turns;
+    c.insert(1000, 1, "Delivry on Friday");
+    c.insert(3000, 1, "Untouched");
+    let fix = |row: &TranscriptTurn, heard: &str, likely: &str| {
+        let mut row = row.clone();
+        row.display_text = row.raw_text.replace(heard, likely);
+        row.correction = Some(Correction {
+            vocabulary: false,
+            heard: heard.into(),
+            likely: likely.into(),
+            reason: "clip".into(),
+            confidence: 1.,
+            source: "memory".into(),
+        });
+        row
+    };
+    let raw = c.transcript();
+    let turns = c.turns();
+    let changes = [
+        fix(&turns[0], "ordred", "ordered"),
+        fix(&turns[1], "on", "won"),
+        fix(&turns[3], "Delivry", "Delivery"),
+    ];
+    c.correct_words(dir, &changes).unwrap();
+    c.correct_words(dir, &[fix(&turns[2], "Riice", "Rice")])
+        .unwrap();
+    let text = c.transcript();
+    assert!(text.starts_with(
+        "[00:01] Ja · We ordered fish\r\n[00:03] Ada · My own words\r\n[00:05] Ada · Rice too"
+    ));
+    assert!(text.contains("Delivery on Friday"));
+    // Text and rows agree on disk while the recording runs.
+    // An indexed transcript uses one line ending throughout.
+    let lines = |s: &str| s.replace("\r\n", "\n");
+    let check = |text: &str| {
+        let doc = store::document(dir).unwrap();
+        assert_eq!(lines(&doc.transcript), lines(text));
+        let raw = doc
+            .turns
+            .iter()
+            .map(|r| r.raw_text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            raw,
+            [
+                "We ordred fish",
+                "My on words",
+                "Riice too",
+                "Delivry on Friday",
+                "Untouched"
+            ]
+        );
+        let manual = doc
+            .turns
+            .iter()
+            .map(|r| r.manual_edit.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(manual, [false, true, false, false, false]);
+        doc
+    };
+    check(&text);
+
+    // Stop, then reopen.
+    capture(dir, &c, "audio-0002.flac", &settings).unwrap();
+    drop(c);
+    store::save(
+        dir,
+        &store::Meeting {
+            private_meeting: false,
+            id: "20250102030405006".into(),
+            title: String::new(),
+            language: "en".into(),
+            duration: 14_000,
+            context: String::new(),
+            manual: String::new(),
+        },
+    )
+    .unwrap();
+    store::export(dir).unwrap();
+    let doc = check(&text);
+    assert_eq!(doc.turns[0].correction.as_ref().unwrap().heard, "ordred");
+    let original = std::fs::read_to_string(dir.join("transcript-original.txt")).unwrap();
+    assert_eq!(lines(&original), lines(&raw));
+    let mut archive = Archive::load(dir, &text, 14_000, "en").unwrap();
+    let view = archive.view();
+    assert_eq!(view["undo"], true);
+    assert_eq!(view["rows"][0]["manual"], false, "{view}");
+    assert_eq!(view["rows"][0]["repaired"], false);
+    assert_eq!(view["rows"][0]["original"], "We ordred fish");
+
+    // One Undo restores what recognition produced and keeps the user's edit.
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &before, &text).unwrap();
+    let doc = check(&raw);
+    assert!(doc.turns.iter().all(|r| r.correction.is_none()));
+    let ids = |rows: &[TranscriptTurn]| rows.iter().map(|r| r.turn_id).collect::<Vec<_>>();
+    assert_eq!(ids(&doc.turns), ids(&turns));
+}
+
+#[test]
+fn failed_live_correction_leaves_the_feed_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = Captions::resume("[00:01] Ada · Riice".into(), 5000);
+    let mut c = feed.lock().unwrap();
+    let before = (c.transcript(), c.turns());
+    let mut row = before.1[0].clone();
+    row.display_text = "Rice".into();
+    // A directory in the transcript's place makes saving fail.
+    std::fs::create_dir(dir.join("transcript.txt")).unwrap();
+    assert!(c.correct_words(dir, std::slice::from_ref(&row)).is_err());
+    assert_eq!((c.transcript(), c.turns()), before);
+    std::fs::remove_dir(dir.join("transcript.txt")).unwrap();
+    c.correct_words(dir, &[row]).unwrap();
+    assert_eq!(c.transcript(), "[00:01] Ada · Rice");
+}
+
+#[test]
+fn live_correction_saved_without_its_rows_is_taken_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let feed = Captions::resume("[00:01] Ada · Riice".into(), 5000);
+    let mut c = feed.lock().unwrap();
+    c.insert(1000, 1, "Delivry on Friday");
+    let mut rows = c.turns();
+    rows[0].display_text = "Rice".into();
+    rows[1].display_text = "Delivery on Friday".into();
+
+    // Only the rows fail to save, with and without an earlier transcript.
+    let blocker = dir.join("turns.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &rows).is_err());
+    assert!(!dir.join("transcript.txt").exists());
+    std::fs::remove_dir(&blocker).unwrap();
+    c.flush(dir).unwrap();
+    let text = c.transcript();
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(c.correct_words(dir, &rows).is_err());
+    assert_eq!(c.transcript(), text);
+
+    let doc = crate::store::document(dir).unwrap();
+    assert_eq!(doc.transcript, text);
+    assert!(text.contains("Riice") && text.contains("Delivry"));
+    assert!(doc.turns.iter().all(|r| r.manual_edit.is_none()));
+
+    std::fs::remove_dir(&blocker).unwrap();
+    c.correct_words(dir, &rows).unwrap();
+    let doc = crate::store::document(dir).unwrap();
+    assert!(doc.transcript.contains("Rice") && doc.transcript.contains("Delivery"));
+    assert!(doc.turns.iter().all(|r| r.manual_edit.is_none()));
+}

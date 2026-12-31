@@ -33,7 +33,7 @@ impl From<Fault> for String {
 
 type Result<T> = std::result::Result<T, Fault>;
 
-fn unavailable() -> Fault {
+pub(super) fn unavailable() -> Fault {
     tr(
         "Codex did not complete Astra transcription.",
         "Codex nie ukończył transkrypcji Astrą.",
@@ -41,7 +41,7 @@ fn unavailable() -> Fault {
     .to_owned()
     .into()
 }
-fn sign_in() -> Fault {
+pub(super) fn sign_in() -> Fault {
     tr(
         "Sign in to ChatGPT in Codex.",
         "Zaloguj się do ChatGPT w programie Codex.",
@@ -49,7 +49,7 @@ fn sign_in() -> Fault {
     .to_owned()
     .into()
 }
-fn failure(error: &Value) -> Fault {
+pub(super) fn failure(error: &Value) -> Fault {
     let info = error
         .get("codexErrorInfo")
         .unwrap_or(&error["data"]["codexErrorInfo"]);
@@ -104,7 +104,7 @@ fn limit_reached() -> Fault {
         .into(),
     )
 }
-fn deadline() -> Fault {
+pub(super) fn deadline() -> Fault {
     Fault::Transient(
         tr(
             "Codex timed out.",
@@ -113,7 +113,7 @@ fn deadline() -> Fault {
         .into(),
     )
 }
-fn disconnected() -> Fault {
+pub(super) fn disconnected() -> Fault {
     Fault::Transient(unavailable().into())
 }
 
@@ -546,7 +546,7 @@ pub(super) fn usage_delta(total: &Value, previous: Option<&Value>) -> Value {
     usage
 }
 
-fn charge(usage: &Value) -> pricing::Charge {
+pub(super) fn charge(usage: &Value) -> pricing::Charge {
     pricing::price(
         MODEL,
         &json!({"usage":{

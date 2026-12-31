@@ -508,6 +508,8 @@ pub struct Captions {
     pub languages: Vec<String>,
     last_mic_ms: Option<u64>,
     pub prefix_turns: Vec<TranscriptTurn>,
+    // Text and turns before the first live correction of the prefix.
+    pub(crate) prefix_before: Option<(String, Vec<TranscriptTurn>)>,
     pub(crate) turns: BTreeMap<(u64, usize), TranscriptTurn>,
     pub(crate) astra_checked: BTreeMap<u64, (u64, usize, u64)>,
     pub(crate) astra_deferred: BTreeMap<u64, (u64, usize, u64)>,
@@ -540,6 +542,33 @@ pub struct Captions {
     write_error: Option<String>,
     pub error: Option<String>,
 }
+// Replace a row with its accepted correction, unless a person or a separate
+// audio review already settled it.
+fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
+    let Some(new) = changes
+        .iter()
+        .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
+    else {
+        return false;
+    };
+    if row.manual_edit.is_some()
+        || row.correction.as_ref().is_some_and(|c| c.reason == "astra")
+            && new
+                .correction
+                .as_ref()
+                .is_some_and(|c| c.source == "memory")
+    {
+        return false;
+    }
+    let mut next = new.clone();
+    next.dialogue.clone_from(&row.dialogue);
+    if !next.dialogue.is_empty() {
+        next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {}", next.visible()));
+    }
+    *row = next;
+    true
+}
+
 impl Captions {
     pub fn set_pair(&mut self, name: &str) -> Result<()> {
         if !name.is_empty() && name != "Rozmówcy" {
@@ -742,28 +771,56 @@ impl Captions {
         dir: &std::path::Path,
         changes: &[TranscriptTurn],
     ) -> Result<()> {
-        for row in self.turns.values_mut().chain(&mut self.prefix_turns) {
-            if let Some(new) = changes
-                .iter()
-                .find(|r| r.turn_id == row.turn_id && r.raw_text == row.raw_text)
-                && row.manual_edit.is_none()
-                && !(row.correction.as_ref().is_some_and(|c| c.reason == "astra")
-                    && new
-                        .correction
-                        .as_ref()
-                        .is_some_and(|c| c.source == "memory"))
+        let turns = self.turns.clone();
+        let prefix = (self.prefix.clone(), self.prefix_turns.clone());
+        for row in self.turns.values_mut() {
+            amend(row, changes);
+        }
+        // The prefix is stored as text and rows. A difference between them
+        // would read as a manual edit when the meeting is opened again.
+        if self.prefix.lines().count() == self.prefix_turns.len() {
+            let mut text = String::with_capacity(self.prefix.len());
+            for (line, row) in self
+                .prefix
+                .split_inclusive('\n')
+                .zip(&mut self.prefix_turns)
             {
-                let mut next = new.clone();
-                next.dialogue.clone_from(&row.dialogue);
-                if !next.dialogue.is_empty() {
-                    next.reconcile_dialogue(&format!("[00:00] Rozmówcy · {}", next.visible()));
+                let body = line.trim_end_matches(['\r', '\n']);
+                if amend(row, changes) {
+                    let label = body.len() - TranscriptTurn::words(body).len();
+                    text.push_str(&body[..label]);
+                    text.push_str(row.visible());
+                    text.push_str(&line[body.len()..]);
+                } else {
+                    text.push_str(line);
                 }
-                *row = next;
             }
+            self.prefix = text;
+        }
+        let first = self.prefix_before.is_none() && self.prefix_turns != prefix.1;
+        if first {
+            self.prefix_before = Some(prefix.clone());
         }
         self.revision += 1;
+        let saved = crate::store::transcript_path(dir).map(|path| (std::fs::read(&path), path));
         self.checkpoint(dir);
-        self.flush(dir)
+        self.flush(dir).inspect_err(|_| {
+            // The caller reports a failure, so the wording must not appear later.
+            // The text can be saved without its rows. Reopening would then read
+            // the correction as a manual edit.
+            let _ = match saved {
+                Ok((Ok(text), path)) => crate::store::replace(&path, text),
+                Ok((Err(e), path)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::remove_file(path).map_err(|e| e.to_string())
+                }
+                _ => Ok(()),
+            };
+            self.turns = turns;
+            (self.prefix, self.prefix_turns) = prefix;
+            if first {
+                self.prefix_before = None;
+            }
+        })
     }
     #[cfg(test)]
     fn insert(&mut self, ms: u64, src: usize, line: &str) {

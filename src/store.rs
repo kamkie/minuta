@@ -71,6 +71,9 @@ pub enum AnswerState {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SpokenQuestion {
+    // Minted for the agent tools. Survives rewording, status changes and merges.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question_id: String,
     pub intent: String,
     pub text: String,
     pub sources: Vec<serde_json::Value>,
@@ -906,6 +909,41 @@ pub fn recover_transcript(dir: &Path, text: &str) -> Result<String> {
     let name = format!("transcript.recovered-{n}.txt");
     replace(&dir.join(&name), text)?;
     Ok(name)
+}
+
+/// Bytes of the saved note, which need not be valid text after an edit.
+pub fn saved_summary(dir: &Path) -> Result<Vec<u8>> {
+    match fs::read(dir.join("summary.md")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result.map_err(message),
+    }
+}
+
+/// Save a generated note under a new name, without touching any other file.
+pub fn keep_generated(dir: &Path, text: &str) -> Result<String> {
+    use std::io::Write;
+    for n in 1..10_000 {
+        let name = format!("summary.generated-{n}.md");
+        match fs::File::create_new(dir.join(&name)) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes()).map_err(message)?;
+                return Ok(name);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(message(e)),
+        }
+    }
+    Err(crate::i18n::tr("No available backup filename.", "Brak wolnej nazwy kopii.").into())
+}
+
+/// Keep the first transcript of a meeting before its wording changes.
+pub fn keep_original(dir: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    match fs::File::create_new(dir.join("transcript-original.txt")) {
+        Ok(mut file) => file.write_all(text.as_bytes()).map_err(message),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(message(e)),
+    }
 }
 
 pub fn document(dir: &Path) -> Result<Document> {
