@@ -515,18 +515,22 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let mut reanchors = Vec::new();
         for proof in &current.sources {
             // A corrected quote replaces the shared source at its own turn.
-            // Only a new asking turn extends the question's source list.
+            // An independent quote travels only with a new question wording.
             let same_turn =
                 |s: &Value| proof["turn_id"].is_u64() && proof["turn_id"] == s["turn_id"];
             if let Some(prior) = before.sources.iter().find(|s| same_turn(s)) {
-                if !history::same(prior, proof)
-                    && let Some(s) = original
-                        .sources
-                        .iter_mut()
-                        .find(|s| history::same(s, prior))
+                if history::same(prior, proof) {
+                    continue;
+                }
+                if let Some(s) = original
+                    .sources
+                    .iter_mut()
+                    .find(|s| history::same(s, prior))
                 {
                     s.clone_from(proof);
                     reanchors.push((prior, proof));
+                } else if before.text != current.text && !original.sources.iter().any(same_turn) {
+                    original.sources.push(proof.clone());
                 }
             } else if !original
                 .sources

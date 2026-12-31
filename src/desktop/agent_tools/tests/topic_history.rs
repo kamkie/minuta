@@ -794,17 +794,20 @@ fn open_question_updates_keep_known_parts_on_both_topics() {
     }
 }
 
-fn revise_folded_question(reword: bool) {
+fn revise_folded_question(reword: bool, turn: u64) {
     let old = "When was the vally settled?";
-    let mut live = aligned(&[old, "In the 940s"]);
+    let mut live = aligned(&[old, old, "In the 940s"]);
     let [a, b] = topics(&mut live);
-    let ids = [&a, &b].map(|topic| ask(&mut live, topic, old, "year", 1));
+    let ids = [
+        ask(&mut live, &a, old, "year", 1),
+        ask(&mut live, &b, old, "year", turn),
+    ];
     if reword {
         for id in &ids {
             apply(
                 &mut live,
                 json!({"op":"update_question","question_id":id,"state":"partial","known":"In the 940s",
-                "gaps":["Exact year"],"answer_turn_id":2,"answer_quote":"In the 940s"}),
+                "gaps":["Exact year"],"answer_turn_id":3,"answer_quote":"In the 940s"}),
             );
         }
     }
@@ -814,9 +817,9 @@ fn revise_folded_question(reword: bool) {
     } else {
         "When was the valley settled?"
     };
-    live.rows[0].edit_wording(text.into());
+    live.rows[turn as usize - 1].edit_wording(text.into());
     let mut op =
-        json!({"op":"revise_source","topic_id":b,"question_id":ids[1],"turn_id":1,"quote":text});
+        json!({"op":"revise_source","topic_id":b,"question_id":ids[1],"turn_id":turn,"quote":text});
     if reword {
         op["text"] = json!(text);
     } else {
@@ -831,21 +834,32 @@ fn revise_folded_question(reword: bool) {
         let q = &card.questions[0];
         assert_eq!(q.state, AnswerState::Open);
         assert!(q.answer.is_none() && q.known.is_empty() && q.gaps.is_empty());
-        assert_eq!(q.sources.len(), 1);
-        assert_eq!(q.sources[0]["quote"], text);
-        assert_eq!(card.fields["evidence"]["quote"], text);
-        assert_eq!(card.fields["timeline"][0]["quote"], text);
-        assert_eq!(card.related[0].quote, text);
+        let separate = topic == &a && turn == 2;
+        let expected = if separate && !reword { old } else { text };
+        assert_eq!(q.sources.len(), if separate && reword { 2 } else { 1 });
+        assert_eq!(q.sources.last().unwrap()["quote"], expected);
+        assert_eq!(card.fields["evidence"]["quote"], expected);
+        let evidence = card.fields["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["turn_id"] == card.related[0].turn_id)
+            .collect::<Vec<_>>();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["quote"], expected);
+        assert_eq!(card.related[0].quote, expected);
     }
     assert!(!notes.contains("  - Exact year"), "{notes}");
 }
 
 #[test]
 fn folded_reanchor_replaces_the_quote_on_its_original_turn() {
-    revise_folded_question(false);
+    revise_folded_question(false, 1);
+    revise_folded_question(false, 2);
 }
 
 #[test]
 fn folded_rewording_retires_the_answer_to_the_previous_question() {
-    revise_folded_question(true);
+    revise_folded_question(true, 1);
+    revise_folded_question(true, 2);
 }
