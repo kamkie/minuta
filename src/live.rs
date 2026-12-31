@@ -2007,29 +2007,40 @@ pub(crate) struct Detector {
 #[derive(Default)]
 pub(crate) struct RemoteActivity {
     detector: Detector,
-    last: Option<(u64, bool)>,
+    processed: Option<u64>,
+    voice_end: Option<u64>,
+}
+
+/// Match the local recognizer's 15 quiet packets. Silence never moves the
+/// last voiced edge, and the recording clock expires a stalled input.
+pub(crate) fn continuing_speech(now: u64, processed: Option<u64>, voice_end: Option<u64>) -> bool {
+    processed
+        .zip(voice_end)
+        .is_some_and(|(through, voiced)| voiced <= through && now.max(through) - voiced < 750)
 }
 
 impl RemoteActivity {
-    pub(crate) fn observe(&mut self, packet: &Packet, adaptive: bool) {
+    /// Return the raw packet decision separately from the end of speech.
+    pub(crate) fn observe(&mut self, packet: &Packet, adaptive: bool) -> bool {
         if packet.source != 1 {
-            return;
+            return false;
         }
-        if self.last.is_some_and(|(end, _)| end != packet.ms) {
+        if self.processed.is_some_and(|end| end != packet.ms) {
             *self = Self::default();
         }
         let speech = if adaptive {
-            self.detector
-                .speech(&packet.pcm, self.last.is_some_and(|(_, speech)| speech))
+            self.detector.speech(
+                &packet.pcm,
+                self.processed.is_some() && self.processed == self.voice_end,
+            )
         } else {
             rms(&packet.pcm) > 115.
         };
-        self.last = Some((packet.ms + packet.pcm.len() as u64 / 24, speech));
-    }
-
-    pub(crate) fn speaking(&self, ms: u64) -> bool {
-        self.last
-            .is_some_and(|(end, speech)| speech && ms.saturating_sub(end) < 750)
+        self.processed = Some(packet.ms + packet.pcm.len() as u64 / 24);
+        if speech {
+            self.voice_end = self.processed;
+        }
+        speech
     }
 }
 
@@ -2038,7 +2049,10 @@ impl Captions {
         !self.private
             && self.connected[1]
             && self.health[1].failure.is_none()
-            && self.agent_activity.as_ref().is_some_and(|a| a.speaking(ms))
+            && match &self.agent_activity {
+                Some(activity) => continuing_speech(ms, activity.processed, activity.voice_end),
+                None => continuing_speech(ms, self.remote_processed, self.remote_speech_end),
+            }
     }
 }
 impl Detector {

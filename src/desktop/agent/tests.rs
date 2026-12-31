@@ -3226,7 +3226,17 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
 fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for case in ["pause", "refused", "stop", "cloud", "muted", "switch"] {
+    for case in [
+        "local",
+        "refused",
+        "stop",
+        "cloud",
+        "muted",
+        "switch",
+        "expired",
+        "disconnected",
+        "priority",
+    ] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, true, true);
         capture(&dir);
@@ -3304,16 +3314,37 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
             }
         });
         spin(&f);
+        let mut captions = crate::live::Captions::default();
+        captions.connected[1] = true;
+        if case != "local" {
+            captions.agent_activity = Some(Default::default());
+        }
+        let mut local = crate::cohere::ReplayActivity::default();
+        let mut packet =
+            |v: &mut Desktop, captions: &mut crate::live::Captions, end: u64, level: i16| {
+                let p = crate::audio::Packet {
+                    source: 1,
+                    ms: end - 50,
+                    pcm: vec![level; 1200],
+                };
+                if let Some(activity) = &mut captions.agent_activity {
+                    activity.observe(&p, true);
+                } else {
+                    captions.remote_processed = Some(end);
+                    if local.observe(&p) {
+                        captions.remote_speech_end = Some(end);
+                    }
+                    v.meter["remote_processed"] = json!(captions.remote_processed);
+                    v.meter["remote_speech_end"] = json!(captions.remote_speech_end);
+                }
+                v.meter["ms"] = json!(end);
+                v.meter["agent_speaking"] = json!(captions.agent_speaking(end));
+            };
         act(&f, cx, |v, w, cx| {
             reveal(v, 2, cx);
             v.session.urgent = false;
             v.session.listening_due = 100_000;
-            if case == "cloud" {
-                v.meter["agent_speaking"] = json!(true);
-            } else {
-                v.meter["remote_processed"] = json!(40_000);
-                v.meter["remote_speech_end"] = json!(40_000);
-            }
+            packet(v, &mut captions, 40_000, 500);
             v.automate(Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"));
         });
@@ -3375,17 +3406,36 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
         }
         if case != "stop" {
             act(&f, cx, |v, w, cx| {
-                if matches!(case, "pause" | "cloud") {
-                    v.automate(Duration::ZERO, w, cx);
-                    assert!(v.streams.is_empty());
-                    if case == "cloud" {
-                        v.meter["agent_speaking"] = json!(false);
-                    } else {
-                        v.meter["remote_processed"] = json!(40_050);
+                match case {
+                    "cloud" | "local" => {
+                        // A single quiet packet between words keeps the batch
+                        // open. Only 15 quiet packets after the new voice end it.
+                        for i in 1..=17 {
+                            packet(
+                                v,
+                                &mut captions,
+                                40_000 + i * 50,
+                                if i == 2 { 500 } else { 0 },
+                            );
+                            if i < 17 {
+                                v.automate(Duration::ZERO, w, cx);
+                                assert!(v.streams.is_empty(), "{case} packet {i}");
+                            }
+                        }
                     }
+                    "expired" => {
+                        v.meter["ms"] = json!(40_750);
+                        v.meter["agent_speaking"] = json!(captions.agent_speaking(40_750));
+                    }
+                    "disconnected" => {
+                        captions.connected[1] = false;
+                        v.meter["agent_speaking"] = json!(captions.agent_speaking(40_000));
+                    }
+                    "priority" => v.session.hint_requested = true,
+                    _ => {}
                 }
                 v.automate(Duration::ZERO, w, cx);
-                assert!(v.streams.contains_key("memory"));
+                assert!(v.streams.contains_key("memory"), "{case}");
             });
             f.until(cx, idle);
         }

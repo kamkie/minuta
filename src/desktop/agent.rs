@@ -371,8 +371,6 @@ impl Desktop {
             || s.refresh_board
             || !self.streams.is_empty()
             || self.meter["agent_speaking"] != true
-                && (self.meter["remote_processed"].as_u64().is_none()
-                    || self.meter["remote_processed"] != self.meter["remote_speech_end"])
         {
             return false;
         }

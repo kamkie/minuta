@@ -873,13 +873,26 @@ fn adaptive_cloud_activity_tracks_computer_packets_and_expires() {
         .as_mut()
         .unwrap()
         .observe(&packet(50, 1, 0), settings.adaptive);
-    assert!(!c.agent_speaking(100));
+    assert!(c.agent_speaking(100));
     c.agent_activity
         .as_mut()
         .unwrap()
         .observe(&packet(100, 1, 500), settings.adaptive);
+    for i in 1..=15 {
+        let ms = 150 + i * 50;
+        c.agent_activity
+            .as_mut()
+            .unwrap()
+            .observe(&packet(ms - 50, 1, 0), settings.adaptive);
+        assert_eq!(c.agent_speaking(ms), i < 15);
+    }
+    c.agent_activity
+        .as_mut()
+        .unwrap()
+        .observe(&packet(900, 1, 500), settings.adaptive);
+    assert!(c.agent_speaking(950));
     c.connected[1] = false;
-    assert!(!c.agent_speaking(150));
+    assert!(!c.agent_speaking(950));
 }
 
 #[test]

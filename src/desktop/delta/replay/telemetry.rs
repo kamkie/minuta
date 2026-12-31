@@ -187,6 +187,7 @@ impl Billing {
 #[derive(Default)]
 pub(super) struct Activity {
     cloud: bool,
+    adaptive: bool,
     packets: Vec<(u64, Option<u64>)>,
 }
 
@@ -201,6 +202,7 @@ impl Activity {
         };
         let mut activity = Self {
             cloud,
+            adaptive,
             ..Self::default()
         };
         for (&offset, file) in &talk.recordings {
@@ -236,8 +238,7 @@ impl Activity {
             packet.pcm[count..].fill(0);
             let end = packet.ms + 50;
             let speech = if self.cloud {
-                remote.observe(&packet, true);
-                remote.speaking(end)
+                remote.observe(&packet, true)
             } else {
                 local.observe(&packet)
             };
@@ -252,8 +253,10 @@ impl Activity {
     pub(super) fn apply(&self, now: u64, meter: &mut Value) {
         let n = self.packets.partition_point(|(end, _)| *end <= now);
         let current = self.packets[..n].last().filter(|(end, _)| now - end < 750);
-        meter["agent_speaking"] =
-            json!(self.cloud && current.is_some_and(|(end, speech)| Some(*end) == *speech));
+        meter["agent_speaking"] = json!(
+            self.adaptive
+                && live::continuing_speech(now, current.map(|p| p.0), current.and_then(|p| p.1))
+        );
         let local = current.filter(|_| !self.cloud);
         meter["remote_processed"] = json!(local.map(|p| p.0));
         meter["remote_speech_end"] = json!(local.and_then(|p| p.1));
@@ -541,7 +544,7 @@ fn adaptive_activity_replays_remote_packets_only_at_their_arrival() {
     let dir = tempfile::tempdir().unwrap();
     let mut wav =
         hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
-    for level in [0i16, 500, 0] {
+    for level in [0i16, 500, 0, 500].into_iter().chain([0; 15]) {
         for _ in 0..1200 {
             wav.write_sample(600i16).unwrap();
             wav.write_sample(level).unwrap();
@@ -550,33 +553,37 @@ fn adaptive_activity_replays_remote_packets_only_at_their_arrival() {
     wav.finalize().unwrap();
     let talk = Source {
         recordings: BTreeMap::from([(0, "audio.wav".into())]),
-        duration: 150,
+        duration: 950,
         text: vec![],
         rows: vec![],
         ends: vec![],
     };
     for (mode, adaptive) in [
         ("local", true),
+        ("local", false),
         ("cloud", false),
         ("cloud", true),
         ("absent", true),
     ] {
         let activity = Activity::load(dir.path(), &talk, mode, adaptive);
         let mut meter = json!({});
-        for now in [49, 50, 99, 100, 149, 150, 900] {
+        for now in [49, 50, 99, 100, 149, 150, 200, 900, 949, 950, 1700] {
             activity.apply(now, &mut meter);
-            let voiced = (100..150).contains(&now);
             assert_eq!(
                 meter["agent_speaking"],
-                mode == "cloud" && adaptive && voiced
+                mode != "absent" && adaptive && (100..950).contains(&now)
             );
             assert_eq!(
                 meter["remote_processed"].is_number(),
-                mode == "local" && (50..900).contains(&now)
+                mode == "local" && (50..1700).contains(&now)
             );
             assert_eq!(
                 meter["remote_speech_end"] == 100,
-                mode == "local" && (100..900).contains(&now)
+                mode == "local" && (100..200).contains(&now)
+            );
+            assert_eq!(
+                meter["remote_speech_end"] == 200,
+                mode == "local" && (200..1700).contains(&now)
             );
         }
     }
