@@ -163,13 +163,14 @@ pub async fn connect(s: &Settings) -> LaneResult<Socket> {
 
 // Late answers arrive this long after a provider had time to hear the audio.
 const GRACE: Duration = Duration::from_secs(2);
-// A shorter sound is a click. It rarely gets an answer.
+// A shorter sound is a click. It rarely gets an answer, but it can be a word.
 const CLICK_FRAMES: usize = 2;
 // One second of queued speech without an answer is worth a warning.
 const GAP_FRAMES: usize = 20;
 
-// How long faint sound waits for the mute sample that covers it.
-const HOLD_MS: u64 = 500;
+// How long faint sound waits for the mute sample that covers it. Teams is read
+// every 700 ms, and a reading takes a while.
+const HOLD_MS: u64 = 1500;
 // Sounds closer together than this count as one range.
 const JOIN_MS: u64 = 500;
 const MAX_RANGES: usize = 32;
@@ -291,10 +292,12 @@ impl Audio {
     #[cfg(test)]
     fn push(&mut self, p: Packet) {
         let voiced = self.hears(&p);
-        self.take(p, voiced);
+        let at = self.now();
+        self.take(p, voiced, at);
     }
 
-    fn take(&mut self, p: Packet, voiced: bool) {
+    /// Send a packet that arrived at this time.
+    fn take(&mut self, p: Packet, voiced: bool, at: Instant) {
         self.active = true;
         self.finalized = false;
         self.final_grace_frames = self.final_grace_frames.saturating_sub(1);
@@ -306,8 +309,8 @@ impl Audio {
             self.since = p.ms.saturating_sub(lag.as_millis() as u64);
         }
         let length_ms = Duration::from_millis(length);
-        let live = self.pushed.is_none_or(|t| now - t >= length_ms / 2);
-        self.pushed = Some(now);
+        let live = self.pushed.is_none_or(|t| at - t >= length_ms / 2);
+        self.pushed = Some(at);
         self.heard = Some(match self.heard {
             Some(t) if live => t.max(now + length_ms),
             Some(t) => t.max(now) + length_ms,
@@ -402,13 +405,7 @@ impl Audio {
             if now < expires && !(click && self.turns.len() > 1) {
                 break;
             }
-            let (start, end) = (turn.start, turn.end);
-            if click {
-                // With no other sound around it, no words are behind it.
-                let short = 50 * CLICK_FRAMES as u64;
-                self.sent
-                    .retain(|&(a, b)| a < start || b > end || b - a > short);
-            } else if turn.queued {
+            if turn.queued && !click {
                 self.missed += turn.voiced;
             }
             self.closed = self.closed.max(Some(expires));
@@ -608,17 +605,16 @@ async fn drain(
     feed: &Feed,
     dir: &Path,
     source: usize,
+    stopped: bool,
 ) -> LaneResult<()> {
     audio.end(ws, feed, source).await?;
     let now = audio.now();
     let mut quiet = now + Duration::from_secs(2);
-    if audio.mute_changed && !audio.turns.iter().any(|t| t.voiced > CLICK_FRAMES) {
-        // Do not hold up what is said next. All detected speech has been answered.
-        // Faint speech looks like room noise, so its answer gets a moment.
+    let spoken = audio.turns.iter().any(|t| t.voiced > CLICK_FRAMES);
+    if audio.mute_changed && !stopped && !audio.faint && !spoken {
+        // Do not hold up what is said next. All sound has been answered.
         let heard = audio.turns.iter().filter_map(|t| t.expires).max();
-        let heard = heard.max(audio.closed).unwrap_or(now).max(now);
-        let faint = Duration::from_secs(u64::from(audio.faint));
-        quiet = quiet.min(heard.max(now + faint));
+        quiet = quiet.min(heard.max(audio.closed).unwrap_or(now).max(now));
     }
     // Queued audio may have been sent moments ago. Give its answers more time,
     // within the limit after Stop.
@@ -655,7 +651,11 @@ async fn drain(
                 if let Some(event) = parse(msg)? {
                     audio.receive(&event, feed, dir, source)?;
                     if event["serverContent"].get("inputTranscription").is_some() {
-                        quiet = Instant::now() + Duration::from_millis(500);
+                        let next = Instant::now() + Duration::from_millis(500);
+                        // Faint speech looks like room noise. After a mute change its
+                        // answer keeps the full time, even if another one came first.
+                        let faint = audio.mute_changed && audio.faint;
+                        quiet = if faint { quiet.max(next) } else { next };
                     }
                 }
             }
@@ -705,7 +705,7 @@ pub async fn stream(
                 break false;
             }
             if ready && let Some(next) = queue.pop_front() {
-                audio.take(next.packet, next.voiced);
+                audio.take(next.packet, next.voiced, next.at);
                 if let Some(reason) = audio.boundary() {
                     audio.end(&mut ws, feed, source).await?;
                     crate::diagnostics::speech(dir, reason, source, audio.latest, audio.interim);
@@ -764,7 +764,7 @@ pub async fn stream(
             audio.latest,
             audio.interim,
         );
-        if let Err(e) = drain(&mut ws, &mut audio, feed, dir, source).await {
+        if let Err(e) = drain(&mut ws, &mut audio, feed, dir, source, stopped).await {
             crate::diagnostics::speech(
                 dir,
                 "speech_drain_failed",
@@ -915,6 +915,8 @@ mod tests {
             through,
             Some((t + Duration::from_millis(through + 1), false)),
         );
+        // Later samples find the microphone on.
+        c.observe_mute(3_600_000, Some((t + Duration::from_secs(3600), false)));
     }
 
     /// How the row with these words is treated: muted, private audio, command.
@@ -1133,41 +1135,23 @@ mod tests {
         assert_eq!(row(&feed, "words"), (true, true, false));
     }
 
+    // A click can be a short word, so only a new session leaves it behind.
     #[test]
-    fn an_unanswered_click_never_affects_later_speech() {
-        let (feed, dir) = (Feed::default(), tempfile::tempdir().unwrap());
-        let mut a = Audio::default();
-        hear(&mut a, &[(800, 850)], 2000, true);
-        mute(&feed, 0, 1800);
-        hear(&mut a, &[(120_000, 121_000)], 121_400, false);
-        answer(&mut a, &feed, dir.path(), FINAL, "public");
-        assert_eq!(row(&feed, "public"), (false, false, false));
-    }
-
-    // Two loud moments in a faint muted phrase do not make it a click.
-    #[test]
-    fn faint_words_around_a_click_remain_a_possible_source() {
-        let (feed, dir) = (Feed::default(), tempfile::tempdir().unwrap());
-        let mut a = Audio::default();
-        for ms in (0..2000).step_by(50) {
-            let level = match ms {
-                800 | 1150 => 3000,
-                850..1150 => 25,
-                _ => 0,
-            };
-            a.push(Packet {
-                source: 0,
-                ..packet(ms, level)
-            });
-            if a.boundary().is_some() {
-                a.pause();
+    fn a_muted_click_affects_later_speech_only_within_its_session() {
+        for renewed in [true, false] {
+            let (feed, dir) = (Feed::default(), tempfile::tempdir().unwrap());
+            let mut a = Audio::default();
+            hear(&mut a, &[(800, 850)], 2000, true);
+            mute(&feed, 0, 1800);
+            a.follow_mute(&feed, 2000);
+            assert!(a.mute_changed);
+            if renewed {
+                a = Audio::default();
             }
+            hear(&mut a, &[(120_000, 121_000)], 121_400, false);
+            answer(&mut a, &feed, dir.path(), FINAL, "public");
+            assert_eq!(row(&feed, "public"), (!renewed, !renewed, false));
         }
-        assert_eq!(a.turns[0].voiced, 2);
-        mute(&feed, 0, 1800);
-        hear(&mut a, &[(5000, 6000)], 6400, false);
-        answer(&mut a, &feed, dir.path(), FINAL, "unsure");
-        assert_eq!(row(&feed, "unsure"), (true, true, false));
     }
 
     // A preview rescued after the connection breaks is treated the same way.
